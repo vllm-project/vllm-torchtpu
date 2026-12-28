@@ -585,17 +585,20 @@ actions, validates the event payload in an isolated Python script
 
 #### Manual `workflow_dispatch`
 
-Gated by `vars.UBENCH_EVAL_LIVE == 'true'`.
+Submitted `nightly` and `main` dispatches are gated by
+`vars.UBENCH_EVAL_LIVE == 'true'`. Manual `ref_type=pr` dispatches are gated
+separately by `vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`.
 
 | Input | Type | Allowed values |
 |-------|------|----------------|
-| `config_id` | choice | `qwen3_5_35b_a3b_fp8_eval` or `qwen3.5-35b-fp8-tp4-ep` |
-| `ref_type` | choice | `main` (default), `nightly`, or `pr` |
-| `target_ref` | string | 7 to 40 hex commit SHA for `main`, a valid `YYYYMMDD` date for `nightly`, or `<pr_number>@<sha40>` (positive PR number and 40 lowercase hex chars) for `pr` |
+| `config_id` | choice | `qwen3_5_35b_a3b_fp8_eval` (repo-manifest eval IDs such as `qwen3.5-35b-fp8-tp4-ep` will be added once the manifest recipe lands after #5035) |
+| `ref_type` | choice | `nightly` (default), `main`, or `pr` |
+| `target_ref` | string | Valid `YYYYMMDD` date for `nightly`, 7 to 40 hex commit SHA for `main`, or `<pr_number>@<sha40>` (positive PR number and 40 lowercase hex chars) for `pr` |
 
 #### PR comment trigger (`issue_comment`, `types: [created]`)
 
-Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`.
+Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'` and restricted to
+commenters with `OWNER`, `MEMBER`, or `COLLABORATOR` repository association.
 
 Post a new pull-request comment containing exactly one unquoted, unfenced,
 non-indented command line:
@@ -604,14 +607,16 @@ non-indented command line:
 /ubench <eval_id> <sha40>
 ```
 
-The workflow rejects bots, non-PR issues, edited or deleted comments,
+The workflow rejects bots, outside commenters (`author_association` outside
+`OWNER`/`MEMBER`/`COLLABORATOR`), non-PR issues, edited or deleted comments,
 blockquotes, fenced or CommonMark-indented code blocks, multiple `/ubench`
 lines, invalid `<eval_id>` tokens, non-40-char lowercase SHAs, and re-runs
 (`run_attempt != 1`).
 
 ### Repository variables and external poller wire protocol
 
-The workflow stays inert until `vars.UBENCH_EVAL_LIVE` (`workflow_dispatch`)
+The workflow stays inert until `vars.UBENCH_EVAL_LIVE` (submitted `nightly` and
+`main` dispatches), `vars.UBENCH_EVAL_PR_DISPATCH_LIVE` (manual `pr` dispatch),
 and/or `vars.UBENCH_EVAL_PR_COMMENTS_LIVE` (`issue_comment`) are set to `'true'`
 on `vllm-project/vllm-torchtpu`.
 
@@ -632,13 +637,17 @@ a new request ID. For `issue_comment` triggers, re-runs are rejected
 (`run_attempt` must be `1`) so prior PR comments cannot be replayed; post a new
 comment to trigger another run.
 
-For each authorized request, the external poller verifies the actor against a
-Google-held numeric user ID allowlist (and for PR triggers enforces non-fork PR
-head SHA match, unedited comment body, CI/CD completion, allowlisted/owner
-approval rules, and immutable CI-only `@sha256` image digest matching the OCI
-`org.opencontainers.image.revision` label), launches the allowlisted evaluation
-recipe in an isolated namespace, and records verdicts and results internally
-(and via a separate sanitized GitHub Check Run publisher when enabled).
+For submitted `workflow_dispatch` runs, the external poller enforces an
+allowlist of ref types (`nightly` by default) and triggering logins, pins an
+immutable CI-built `@sha256` image digest, launches the allowlisted evaluation
+recipe in an isolated namespace, and records verdicts and results internally.
+PR triggers (`ref_type=pr` and `issue_comment`) remain disabled in both
+repository variables and poller config until the multi-party PR authorization
+gate (all required CI/CD checks green on the exact 40-char SHA, manual
+`APPROVED` review from an allowlisted reviewer or file owner distinct from the
+PR author, numeric actor ID allowlist, non-fork head SHA verification, unedited
+comment body check, and a separate CI-only immutable PR image repository) and
+sanitized GitHub Check Run publisher are implemented and enabled.
 
 ### External runner contract for `run_eval_flow.sh`
 

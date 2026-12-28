@@ -95,6 +95,7 @@ def _make_issue_comment_payload(
     pull_request: object = None,
     include_pull_request: bool = True,
     comment_id: object = 2987654321,
+    author_association: object = "COLLABORATOR",
     comment_user_type: object = "User",
     comment_user_id: object = 257918665,
     sender_type: object = "User",
@@ -115,6 +116,7 @@ def _make_issue_comment_payload(
         "comment": {
             "id": comment_id,
             "body": body,
+            "author_association": author_association,
             "user": {
                 "id": comment_user_id,
                 "login": "reviewer",
@@ -173,13 +175,10 @@ def test_ubench_eval_workflow_security_contract() -> None:
     inputs = triggers["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"config_id", "ref_type", "target_ref"}
     assert inputs["config_id"]["type"] == "choice"
-    assert set(inputs["config_id"]["options"]) == {
-        "qwen3_5_35b_a3b_fp8_eval",
-        "qwen3.5-35b-fp8-tp4-ep",
-    }
+    assert inputs["config_id"]["options"] == ["qwen3_5_35b_a3b_fp8_eval"]
     assert inputs["ref_type"]["type"] == "choice"
-    assert inputs["ref_type"]["default"] == "main"
-    assert set(inputs["ref_type"]["options"]) == {"main", "nightly", "pr"}
+    assert inputs["ref_type"]["default"] == "nightly"
+    assert inputs["ref_type"]["options"] == ["nightly", "main", "pr"]
     assert inputs["target_ref"]["type"] == "string"
 
     assert workflow["permissions"] == {}
@@ -199,10 +198,14 @@ def test_ubench_eval_workflow_security_contract() -> None:
     assert job["timeout-minutes"] == 5
     job_if = job["if"]
     assert "github.repository == 'vllm-project/vllm-torchtpu'" in job_if
+    assert "inputs.ref_type != 'pr'" in job_if
     assert "vars.UBENCH_EVAL_LIVE == 'true'" in job_if
+    assert "inputs.ref_type == 'pr'" in job_if
+    assert "vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'" in job_if
     assert "vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'" in job_if
     assert "github.event.issue.pull_request != null" in job_if
     assert "github.event.sender.type != 'Bot'" in job_if
+    assert "github.event.comment.author_association" in job_if
     assert "contains(github.event.comment.body, '/ubench')" in job_if
 
     # Zero third-party actions, zero checkout, zero expression interpolation
@@ -265,10 +268,10 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
         ("qwen3_5_35b_a3b_fp8_eval", "main", _OTHER_SHA40, 0),
         ("qwen3_5_35b_a3b_fp8_eval", "main", _OTHER_SHA40.upper(), 0),
         ("qwen3_5_35b_a3b_fp8_eval", "nightly", "20261210", 0),
-        ("qwen3.5-35b-fp8-tp4-ep", "main", "61fafa7", 0),
-        ("qwen3.5-35b-fp8-tp4-ep", "nightly", "20261210", 0),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}", 0),
         ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}", 0),
+        ("qwen3.5-35b-fp8-tp4-ep", "main", "61fafa7", 1),
+        ("qwen3.5-35b-fp8-tp4-ep", "nightly", "20261210", 1),
+        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}", 1),
         ("qwen3_5_397b_a17b_fp8_disagg_eval", "main", "61fafa7", 1),
         ("not_allowlisted_config", "main", "61fafa7", 1),
         ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa", 1),
@@ -277,14 +280,14 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
         ("qwen3_5_35b_a3b_fp8_eval", "nightly", "20260230", 1),
         ("qwen3_5_35b_a3b_fp8_eval", "nightly", "2026121", 1),
         ("qwen3_5_35b_a3b_fp8_eval", "pr", "61fafa7", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", "5035@61fafa7", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"0@{_VALID_SHA40}", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"05035@{_VALID_SHA40}", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"-5@{_VALID_SHA40}", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40.upper()}", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}@extra", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}\n", 1),
-        ("qwen3.5-35b-fp8-tp4-ep", "tag", "v1.0.0", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", "5035@61fafa7", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"0@{_VALID_SHA40}", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"05035@{_VALID_SHA40}", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"-5@{_VALID_SHA40}", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40.upper()}", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}@extra", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}\n", 1),
+        ("qwen3_5_35b_a3b_fp8_eval", "tag", "v1.0.0", 1),
     ],
 )
 def test_ubench_eval_workflow_dispatch_validation(
@@ -423,6 +426,9 @@ def test_ubench_eval_workflow_issue_comment_body_validation(
         ({"comment_id": 0}, "1", "Invalid comment id"),
         ({"comment_id": -1}, "1", "Invalid comment id"),
         ({"comment_id": True}, "1", "Invalid comment id"),
+        ({"author_association": "NONE"}, "1", "OWNER, MEMBER, or COLLABORATOR"),
+        ({"author_association": "CONTRIBUTOR"}, "1", "OWNER, MEMBER, or COLLABORATOR"),
+        ({"author_association": None}, "1", "OWNER, MEMBER, or COLLABORATOR"),
         ({"body": None}, "1", "Comment body must be a string"),
         ({}, "2", "run_attempt must be 1"),
     ],
@@ -503,20 +509,20 @@ def test_ubench_eval_workflow_rejects_unsupported_event_and_bad_payloads(
     assert "Missing workflow_dispatch inputs object." in missing_inputs.stderr
 
     # GitHub API workflow_dispatch payloads may omit ref_type when relying on
-    # `default: main`.
+    # `default: nightly`.
     default_ref_type = _run_step(
         tmp_path,
         event_name="workflow_dispatch",
         payload={
             "inputs": {
                 "config_id": "qwen3_5_35b_a3b_fp8_eval",
-                "target_ref": "61fafa7",
+                "target_ref": "20261210",
             },
             "ref": "refs/heads/main",
         },
     )
     assert default_ref_type.returncode == 0, default_ref_type.stderr
-    assert "ref_type=main" in default_ref_type.stdout
+    assert "ref_type=nightly" in default_ref_type.stdout
 
     malformed_path = tmp_path / "broken.json"
     malformed_path.write_text("{not-json", encoding="utf-8")
@@ -616,7 +622,7 @@ def test_ubench_eval_workflow_writes_safe_dispatch_summary(
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(
-            config_id="qwen3.5-35b-fp8-tp4-ep",
+            config_id="qwen3_5_35b_a3b_fp8_eval",
             ref_type="pr",
             target_ref=f"5035@{_VALID_SHA40}",
         ),
@@ -625,7 +631,7 @@ def test_ubench_eval_workflow_writes_safe_dispatch_summary(
     )
     assert pr_result.returncode == 0, pr_result.stderr
     pr_written = pr_summary.read_text(encoding="utf-8")
-    assert "| Config | `qwen3.5-35b-fp8-tp4-ep` |" in pr_written
+    assert "| Config | `qwen3_5_35b_a3b_fp8_eval` |" in pr_written
     assert "| Ref Type | `pr` |" in pr_written
     assert f"| Target Ref | `5035@{_VALID_SHA40}` |" in pr_written
 

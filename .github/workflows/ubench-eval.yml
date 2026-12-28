@@ -20,11 +20,12 @@ run-name: >-
   }}
 
 # Standalone request-only evaluation trigger. Separate from
-# `.github/workflows/ci-command.yml`: supports manual `workflow_dispatch`
-# (`vars.UBENCH_EVAL_LIVE == 'true'`) and PR comment `/ubench <eval_id> <sha40>`
-# triggers (`vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`), declares empty
-# permissions with no secrets or third-party actions, and records a validated
-# request for an external outbound-only uBench poller.
+# `.github/workflows/ci-command.yml`: supports manual `workflow_dispatch` for
+# submitted builds (`vars.UBENCH_EVAL_LIVE == 'true'`), manual `ref_type=pr`
+# dispatch (`vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`), and PR comment
+# `/ubench <eval_id> <sha40>` triggers (`vars.UBENCH_EVAL_PR_COMMENTS_LIVE ==
+# 'true'`), declares empty permissions with no secrets or third-party actions,
+# and records a validated request for an external outbound-only uBench poller.
 
 on:
   issue_comment:
@@ -32,20 +33,19 @@ on:
   workflow_dispatch:
     inputs:
       config_id:
-        description: Allowlisted evaluation config or eval identifier
+        description: Allowlisted evaluation config identifier
         required: true
         type: choice
         options:
           - qwen3_5_35b_a3b_fp8_eval
-          - qwen3.5-35b-fp8-tp4-ep
       ref_type:
-        description: Target reference type (main SHA, nightly date, or PR number@sha40)
+        description: Target reference type (nightly date, main SHA, or PR number@sha40)
         required: true
         type: choice
-        default: main
+        default: nightly
         options:
-          - main
           - nightly
+          - main
           - pr
       target_ref:
         description: Commit SHA (7-40 hex) for main, YYYYMMDD for nightly, or <pr_number>@<sha40> for pr
@@ -69,11 +69,16 @@ jobs:
     if: >-
       github.repository == 'vllm-project/vllm-torchtpu' &&
       ((github.event_name == 'workflow_dispatch' &&
+      inputs.ref_type != 'pr' &&
       vars.UBENCH_EVAL_LIVE == 'true') ||
+      (github.event_name == 'workflow_dispatch' &&
+      inputs.ref_type == 'pr' &&
+      vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true') ||
       (github.event_name == 'issue_comment' &&
       vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true' &&
       github.event.issue.pull_request != null &&
       github.event.sender.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
       contains(github.event.comment.body, '/ubench')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -96,8 +101,10 @@ jobs:
           _ALLOWED_DISPATCH_CONFIG_IDS = frozenset(
               {
                   "qwen3_5_35b_a3b_fp8_eval",
-                  "qwen3.5-35b-fp8-tp4-ep",
               }
+          )
+          _ALLOWED_COMMENT_ASSOCIATIONS = frozenset(
+              {"OWNER", "MEMBER", "COLLABORATOR"}
           )
           _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
           _MAIN_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -154,7 +161,7 @@ jobs:
 
               ref_type = inputs.get("ref_type")
               if ref_type is None:
-                  ref_type = "main"
+                  ref_type = "nightly"
               target_ref = inputs.get("target_ref")
               if not isinstance(ref_type, str) or not isinstance(target_ref, str):
                   _fail("Invalid workflow_dispatch ref_type or target_ref.")
@@ -295,6 +302,16 @@ jobs:
               comment_id = comment.get("id")
               if not _is_positive_int(comment_id):
                   _fail("Invalid comment id.")
+
+              author_association = comment.get("author_association")
+              if (
+                  not isinstance(author_association, str)
+                  or author_association not in _ALLOWED_COMMENT_ASSOCIATIONS
+              ):
+                  _fail(
+                      "Comment author must have OWNER, MEMBER, or COLLABORATOR "
+                      "repository association."
+                  )
 
               comment_user = comment.get("user")
               if not isinstance(comment_user, dict):
