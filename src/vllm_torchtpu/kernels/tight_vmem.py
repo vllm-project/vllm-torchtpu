@@ -38,8 +38,10 @@ import os
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.logger import init_logger
@@ -77,10 +79,20 @@ def _mesh(kw, probe_mesh):
     return jax.sharding.Mesh(np.array(devices[:size]), (axis,))
 
 
+def _is_semaphore(x) -> bool:
+    return any(jnp.issubdtype(x.dtype, t) for t in (pl.semaphore, pltpu.dma_semaphore))
+
+
 def _probe(kernel, kw, compiler_params, mesh):
     """The pallas_call a candidate limit compiles: inside a shard_map over
-    `mesh` for a kernel that communicates."""
-    call = pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
+    `mesh` for a kernel that communicates. Semaphore outputs (a call that
+    hands its DMA semaphores to the next call) cannot be a program's outputs:
+    the probe drops them."""
+    pallas = pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
+
+    def call(*a):
+        return [o for o in jax.tree.leaves(pallas(*a)) if not _is_semaphore(o)]
+
     if mesh is None:
         return call
     return lambda *a: jax.shard_map(
