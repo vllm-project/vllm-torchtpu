@@ -229,6 +229,12 @@ def test_check_tokens_divide_by_tp():
 
 def test_forward_patch_skipped_with_flag_off(monkeypatch):
     """When TPU_MOE_SEQUENCE_PARALLEL=0, methods remain the upstream objects."""
+    for attr in ("__init__", "_project_qkv_gate", "forward"):
+        monkeypatch.setattr(
+            qwen3_next.Qwen3NextAttention,
+            attr,
+            getattr(qwen3_next.Qwen3NextAttention, attr),
+        )
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
     result = maybe_patch_qwen3_next()
     assert result is None
@@ -238,6 +244,12 @@ def test_forward_patch_skipped_with_flag_off(monkeypatch):
 
 def test_forward_patch_applied(monkeypatch):
     """With the flag on, the inherited Qwen3.5 forwards are replaced."""
+    for attr in ("__init__", "_project_qkv_gate", "forward"):
+        monkeypatch.setattr(
+            qwen3_next.Qwen3NextAttention,
+            attr,
+            getattr(qwen3_next.Qwen3NextAttention, attr),
+        )
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(
         qwen3_next.Qwen3NextDecoderLayer,

@@ -137,6 +137,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _PROCESSED_ATTR = "_already_called_process_weights_after_loading"
+_CKPT_WEIGHT_BLOCK_SIZE_ATTR = "_tpu_ckpt_weight_block_size"
 
 
 def _first_processing_call(layer: torch.nn.Module) -> bool:
@@ -1746,12 +1747,16 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                     f"{self.prefix} has {layer.weight.dtype}"
                 )
         if self.quant_config.is_checkpoint_fp8_serialized:
-            raw_layer_block = getattr(layer, "weight_block_size", None)
-            layer_block_size = (
-                raw_layer_block
-                if isinstance(raw_layer_block, (list, tuple))
-                else self.weight_block_size
-            )
+            if hasattr(layer, _CKPT_WEIGHT_BLOCK_SIZE_ATTR):
+                layer_block_size = getattr(layer, _CKPT_WEIGHT_BLOCK_SIZE_ATTR)
+            else:
+                raw_layer_block = getattr(layer, "weight_block_size", None)
+                layer_block_size = (
+                    raw_layer_block
+                    if isinstance(raw_layer_block, (list, tuple))
+                    else self.weight_block_size
+                )
+                setattr(layer, _CKPT_WEIGHT_BLOCK_SIZE_ATTR, layer_block_size)
             weight, weight_scale, requant_dtype_name, requant_block_size = (
                 _process_fp8_linear_weights(
                     layer,

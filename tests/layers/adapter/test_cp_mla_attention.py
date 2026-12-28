@@ -42,6 +42,19 @@ from vllm_torchtpu.layers.adapter import cp_mla_attention as cp_mla
 from vllm_torchtpu.layers.core import attention_interface
 
 
+class _FakeTpuTensor:
+    """Minimal TPU-tagged tensor wrapper for CPU dispatch tests."""
+
+    def __init__(self, inner: torch.Tensor):
+        self._t = inner
+        self.shape = inner.shape
+        self.dtype = inner.dtype
+        self.device = SimpleNamespace(type="tpu")
+
+    def transpose(self, d0: int, d1: int):
+        return self._t.transpose(d0, d1)
+
+
 class _FakeGroup:
     """Serves `all_gather`/`reduce_scatter` from a full stack of rank partials"""
 
@@ -250,6 +263,7 @@ def test_projecting_before_the_merge_and_narrow_scale(dcp_size, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("use_head_major_rescale", [False, True])
 @pytest.mark.parametrize(
     "rs_bf16, is_backbone, want",
     [
@@ -259,7 +273,7 @@ def test_projecting_before_the_merge_and_narrow_scale(dcp_size, monkeypatch):
     ],
 )
 def test_a_projected_partial_crosses_in_the_wire_dtype(
-    rs_bf16, is_backbone, want, monkeypatch
+    rs_bf16, is_backbone, want, use_head_major_rescale, monkeypatch
 ):
     monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", rs_bf16)
     monkeypatch.setattr(cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A", False)
@@ -267,11 +281,24 @@ def test_a_projected_partial_crosses_in_the_wire_dtype(
     group = _FakeGroup(outputs, lses, 0)
     seen, inner = [], group.reduce_scatter
     group.reduce_scatter = lambda t, dim=-1: seen.append(t.dtype) or inner(t, dim)
+    seen_head_major: list[bool | None] = []
+    real_ag_rs = cp_mla.cp_lse_ag_out_rs
+
+    def spy_ag_rs(output, lse, grp, **kwargs):
+        seen_head_major.append(kwargs.get("use_head_major_rescale"))
+        return real_ag_rs(output, lse, grp, **kwargs)
+
+    monkeypatch.setattr(cp_mla, "cp_lse_ag_out_rs", spy_ag_rs)
     monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: group)
     got = cp_mla.merge_lse_partials_scatter_heads(
-        outputs[0], lses[0], is_backbone=is_backbone, wire_dtype=torch.bfloat16
+        outputs[0],
+        lses[0],
+        is_backbone=is_backbone,
+        wire_dtype=torch.bfloat16,
+        use_head_major_rescale=use_head_major_rescale,
     )
     assert seen == [want] and got.dtype == torch.float32
+    assert seen_head_major == [use_head_major_rescale]
 
 
 @pytest.mark.parametrize("chunk,dcp_size", [(3, 2), (8, 8)])
@@ -311,14 +338,6 @@ def test_weight_lse_partials_tpu_wrapper_args_and_fake(monkeypatch):
         vdim=dim,
     )
     monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: _FakeGroup(outputs, lses, 0))
-
-    class _FakeTpuTensor:
-        def __init__(self, inner: torch.Tensor):
-            self._t = inner
-            self.device = SimpleNamespace(type="tpu")
-
-        def transpose(self, d0: int, d1: int):
-            return self._t.transpose(d0, d1)
 
     calls: list[tuple[tuple[int, ...], tuple[int, ...], int, str]] = []
 
@@ -376,12 +395,18 @@ def test_weight_lse_partials_tpu_matches_cpu_reference(monkeypatch):
     )
     assert len(tpu_pieces) == len(cpu_pieces) == 2
     for (tq, ts), (cq, cs) in zip(tpu_pieces, cpu_pieces):
-        got = (tq.cpu().float() * ts.cpu()).numpy()
+        tq_cpu = tq.cpu()
+        ts_np = ts.cpu().numpy()
+        cs_np = cs.numpy()
+        got = (tq_cpu.float() * ts.cpu()).numpy()
         want = (cq.float() * cs).numpy()
         assert not np.isnan(got).any()
-        np.testing.assert_allclose(ts.cpu().numpy(), cs.numpy(), rtol=1e-5, atol=1e-6)
+        nonzero = cs_np > 0
+        assert nonzero.any() and not nonzero.all()
+        np.testing.assert_allclose(ts_np[nonzero], cs_np[nonzero], rtol=1e-5, atol=1e-6)
+        assert (tq_cpu.float().numpy()[(cs_np == 0).squeeze(-1)] == 0).all()
         np.testing.assert_array_less(
-            np.abs(got - want), np.abs(want) / 8 + cs.numpy() / 256 + 1e-6
+            np.abs(got - want), np.abs(want) / 8 + cs_np / 256 + 1e-6
         )
 
 
@@ -402,13 +427,6 @@ def test_cp_lse_ag_out_rs_default_uses_weight_by_lse(monkeypatch):
     def tracked_weight(out, lse, group):
         called.append("weight_by_lse")
         return orig_weight(out._t, lse, group)
-
-    class _FakeTpuTensor:
-        def __init__(self, inner: torch.Tensor):
-            self._t = inner
-            self.shape = inner.shape
-            self.dtype = inner.dtype
-            self.device = SimpleNamespace(type="tpu")
 
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", fake_pallas)
     monkeypatch.setattr(dcp_comm, "weight_by_lse", tracked_weight)

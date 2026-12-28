@@ -54,10 +54,6 @@ from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 def test_mla_attention_interface_mixed_q_split(monkeypatch):
     """Verify mla_attention passes MIXED_Q_SPLIT and MIXED_NUM_QUERIES_PER_BLOCK to
     mla_ragged_paged_attention."""
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-
     from vllm_torchtpu.layers.core import attention_interface
 
     assert "MIXED_Q_SPLIT" in TpuPlatform.additional_env_vars
@@ -1632,13 +1628,13 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         assert mla.W_O_dcp_qrep.data_ptr() == w_ptr
         assert not [r for r in caplog.records if "FP8 o_proj" in r.message]
 
+        assert o_proj.weight_block_size == (1, k_local)
         w2 = torch.randn((n_out, k_local)).to(torch.float8_e4m3fn)
         o_proj.register_parameter("weight", torch.nn.Parameter(w2, requires_grad=False))
         o_proj.register_parameter(
             "weight_scale_inv",
             torch.nn.Parameter(torch.full((1, 2), 0.75), requires_grad=False),
         )
-        o_proj.weight_block_size = (128, 128)
         kv_b_proj.register_parameter(
             "weight", torch.nn.Parameter(torch.ones((16, 8)) * 2.0, requires_grad=False)
         )
@@ -1712,6 +1708,59 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         .reshape(4, 16 * 128)
     )
     torch.testing.assert_close(got, want)
+
+
+def test_fp8_linear_non_block_reentry_and_reload():
+    """Verify `WEIGHT_FLIPPED_ATTR` on `layer.weight` prevents double-transpose on
+    re-entry for non-block square FP8 weights while allowing fresh weight reload."""
+    method = fp8_mod.VllmFp8LinearMethodTPU.__new__(fp8_mod.VllmFp8LinearMethodTPU)
+    method.online_fp8, method.online_fp8_policy, method.linear_config = (
+        False,
+        None,
+        None,
+    )
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    method.block_quant, method.weight_block_size = False, None
+    method._linear_quant_config = ("float8_e4m3fn", torch.float8_e4m3fn, None, False)
+
+    n = 16
+    layer = torch.nn.Module()
+    layer.logical_widths = [n]
+    torch.manual_seed(41)
+    # Asymmetric square weights so an accidental transpose changes values.
+    w1 = torch.triu(torch.randn((n, n)) + 1.5).to(torch.float8_e4m3fn)
+    s1 = torch.full((n, 1), 0.25)
+    layer.register_parameter("weight", torch.nn.Parameter(w1, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(s1, requires_grad=False)
+    )
+
+    method.process_weights_after_loading(layer)
+    first_w = layer.weight.detach().clone()
+    first_s = layer.weight_scale.detach().clone()
+    first_ptr = layer.weight.data_ptr()
+    torch.testing.assert_close(
+        first_w.float() * first_s, (w1.float() * s1).T, rtol=0.15, atol=0.15
+    )
+
+    # Second call with the same Parameter must be a no-op (no double-transpose).
+    method.process_weights_after_loading(layer)
+    assert layer.weight.data_ptr() == first_ptr
+    assert torch.equal(layer.weight, first_w)
+    assert torch.equal(layer.weight_scale, first_s)
+
+    # Fresh weight Parameter (simulating weight reload) must requantize and flip.
+    w2 = torch.tril(torch.randn((n, n)) - 1.5).to(torch.float8_e4m3fn)
+    s2 = torch.full((n, 1), 0.5)
+    layer.register_parameter("weight", torch.nn.Parameter(w2, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(s2, requires_grad=False)
+    )
+    method.process_weights_after_loading(layer)
+    reloaded = layer.weight.float() * layer.weight_scale
+    torch.testing.assert_close(reloaded, (w2.float() * s2).T, rtol=0.15, atol=0.15)
+    assert not torch.allclose(reloaded, w2.float() * s2, rtol=0.15, atol=0.15)
+    assert not torch.allclose(reloaded, first_w.float() * first_s)
 
 
 def test_prequantized_matmul_jax_and_fake():

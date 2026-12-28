@@ -395,13 +395,16 @@ def test_cp_lse_ag_out_scale_bf16_return_lse_and_world_size_one():
     )
 
 
+@pytest.mark.parametrize("tp_size,dcp_size", [(4, 2), (4, 4)])
 @pytest.mark.parametrize("use_fp8", [False, True])
-def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
+def test_dcp_group_row_parallel_linear_bf16_and_fp8(
+    monkeypatch, tp_size, dcp_size, use_fp8
+):
     class _Fp8Cfg(Fp8Config):
         def get_quant_method(self, layer, prefix):
             return VllmFp8LinearMethodTPU(self, prefix=prefix)
 
-    tp_size, dcp_size, tokens, hidden, in_size, blk = 4, 2, 4, 256, 512, 128
+    tokens, hidden, in_size, blk = 4, 256, 512, 128
     eff_tp, part_in = tp_size // dcp_size, in_size // (tp_size // dcp_size)
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -460,10 +463,16 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
         layer = cp_attention.DCPGroupRowParallelLinear(
             in_size, hidden, bias=True, params_dtype=dtype, quant_config=q_cfg
         )
-        assert (layer.group_size, layer.tp_rank, layer.tp_size) == (
+        assert (
+            layer.group_size,
+            layer.tp_rank,
+            layer.tp_size,
+            layer.tp_world_size,
+        ) == (
             dcp_size,
             r // dcp_size,
             eff_tp,
+            tp_size,
         )
         layer.weight.weight_loader(layer.weight, w_full)
         layer.bias.weight_loader(layer.bias, b_full)
@@ -478,7 +487,10 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
         layers.append(layer)
 
     for g in range(eff_tp):
-        torch.testing.assert_close(layers[g * 2].weight, layers[g * 2 + 1].weight)
+        for d in range(1, dcp_size):
+            torch.testing.assert_close(
+                layers[g * dcp_size].weight, layers[g * dcp_size + d].weight
+            )
 
     monkeypatch.setattr(
         "vllm_torchtpu.layers.adapter.quantization.fp8.quantized_matmul",
@@ -488,10 +500,15 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
     rank_xs, group_xs = [], []
     for g in range(eff_tp):
         sl = x_full.narrow(1, g * part_in, part_in)
-        p0 = (sl.float() * 0.5).to(dtype)
-        p1 = (sl.float() - p0.float()).to(dtype)
-        group_xs.append((p0.float() + p1.float()).to(dtype))
-        rank_xs.extend([p0, p1])
+        parts = [
+            (torch.randn(sl.shape, generator=rng) * 0.5).to(dtype)
+            for _ in range(dcp_size - 1)
+        ]
+        parts.append((sl.float() - sum(p.float() for p in parts)).to(dtype))
+        group_xs.append(
+            sum((p.float() for p in parts), torch.zeros_like(sl.float())).to(dtype)
+        )
+        rank_xs.extend(parts)
 
     partials = [
         layers[r].quant_method.apply(layers[r], rank_xs[r], None)
@@ -509,7 +526,9 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
     )
     ref = (
         sum(
-            layers[g * 2].quant_method.apply(layers[g * 2], group_xs[g], None)
+            layers[g * dcp_size].quant_method.apply(
+                layers[g * dcp_size], group_xs[g], None
+            )
             for g in range(eff_tp)
         )
         + b_full
@@ -520,7 +539,7 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
     torch.testing.assert_close(out_0, ref, atol=5e-2, rtol=5e-2)
 
 
-def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
+def test_qwen3_next_dcp_duplicate_o_proj_patches(monkeypatch, caplog):
     caplog.set_level(logging.WARNING)
 
     def mk_cfg(dcp, pcp):
@@ -574,8 +593,22 @@ def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
         True,
         False,
     )
+    assert dummy.attn.impl.dcp_duplicate_o_proj is True
     with pytest.raises(NotImplementedError, match="num_kv_heads == 1"):
         qwen3_next_patch.patched_attention_init(SimpleNamespace(), num_kv_heads=2)
+
+    seen_cls.clear()
+    monkeypatch.setattr(
+        qwen3_next_patch, "is_dcp_duplicate_o_proj_enabled", lambda: False
+    )
+    dummy_off = SimpleNamespace()
+    qwen3_next_patch.patched_attention_init(dummy_off)
+    assert seen_cls == [orig_row] and qwen3_next.RowParallelLinear is orig_row
+    assert (dummy_off.dcp_duplicate_o_proj, dummy_off.use_fused_qk_norm_rope_gate) == (
+        False,
+        True,
+    )
+    assert not hasattr(dummy_off.attn.impl, "dcp_duplicate_o_proj")
 
     tokens, heads, dim, dcp = 3, 4, 64, 2
     rng = torch.Generator().manual_seed(9876)

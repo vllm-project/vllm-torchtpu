@@ -482,11 +482,17 @@ def forward_with_dcp(
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
-        shard, then partials are merged by `cp_lse_ag_out_rs` back to own heads.
+        shard (skipped when `q_dcp_replicated` is True, since the caller
+        already passed the full DCP group's query heads), then partials are
+        merged by `cp_lse_ag_out_rs` back to own heads.
     2. NEW_TOKENS_ONLY: new tokens aren't DCP-sharded (every rank has the
-        full local K/V for this step), so this rank's own heads attend
-            directly; no gather/combine needed.
+        full local K/V for this step), so this rank's own heads (narrowed
+        from `query` when `q_dcp_replicated` is True) attend directly; no
+        gather/combine needed.
 
+    When `dcp_duplicate_o_proj` is True, new-token attention is merged into
+    this rank's head slice of the cache output and `cp_lse_ag_out_scale`
+    returns the whole DCP group's heads LSE-scaled with no reduce-scatter.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:

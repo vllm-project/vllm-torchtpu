@@ -131,7 +131,11 @@ def _uv_paths(cp_mla, merge, w_dev, rank, world):
     local = HEADS // world
     w_local = w_dev[rank * local : (rank + 1) * local].contiguous().clone()
     return {
-        "uv_first": lambda o, lse: merge(cp_mla.project_uv_heads(o, w_dev, None), lse),
+        "uv_first": lambda o, lse: merge(
+            cp_mla.project_uv_heads(o, w_dev, None),
+            lse,
+            use_head_major_rescale=True,
+        ).to(torch.bfloat16),
         "uv_after": lambda o, lse: torch.bmm(
             merge(o, lse).transpose(0, 1), w_local
         ).transpose(0, 1),

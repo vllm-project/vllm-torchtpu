@@ -35,7 +35,7 @@ def _reference(output, lse, merged_lse, out_dtype):
     return jnp.swapaxes(weighted.astype(out_dtype), 0, 1)
 
 
-def _partial(tokens, heads, dim, ranks=4):
+def _partial(tokens, heads, dim, in_dtype="bfloat16", ranks=4):
     """Rank 0's partial, lse and the merged lse. Rank 0 owns none of every
     third token: its lse is -inf there and its partial NaN."""
     rng = np.random.default_rng(tokens * heads + dim)
@@ -45,15 +45,16 @@ def _partial(tokens, heads, dim, ranks=4):
     lses[0, empty] = -np.inf
     output[empty] = np.nan
     merged = jax.nn.logsumexp(jnp.asarray(lses), axis=0)
-    return jnp.asarray(output, jnp.bfloat16), jnp.asarray(lses[0]), merged
+    return jnp.asarray(output, jnp.dtype(in_dtype)), jnp.asarray(lses[0]), merged
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("in_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (8, 128)])
 @pytest.mark.parametrize("tokens", [16, 200, 4096])
-def test_matches_reference(tokens, heads, dim, out_dtype):
-    output, lse, merged = _partial(tokens, heads, dim)
+def test_matches_reference(tokens, heads, dim, in_dtype, out_dtype):
+    output, lse, merged = _partial(tokens, heads, dim, in_dtype=in_dtype)
     got = np.asarray(lse_rescale_head_major(output, lse, merged, out_dtype), np.float32)
     want = np.asarray(_reference(output, lse, merged, out_dtype), np.float32)
     assert got.shape == (heads, tokens, dim)
@@ -63,10 +64,11 @@ def test_matches_reference(tokens, heads, dim, out_dtype):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("in_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 256), (8, 128)])
 @pytest.mark.parametrize("tokens", [16, 200, 2304])
-def test_quantized_matches_reference(tokens, heads, dim):
-    output, lse, merged = _partial(tokens, heads, dim)
+def test_quantized_matches_reference(tokens, heads, dim, in_dtype):
+    output, lse, merged = _partial(tokens, heads, dim, in_dtype=in_dtype)
     head_major = jnp.swapaxes(output, 0, 1)
     chunk = 1024
     q, scale = [], []

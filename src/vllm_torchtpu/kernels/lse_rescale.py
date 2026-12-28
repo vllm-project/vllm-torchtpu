@@ -72,11 +72,12 @@ def _quantize_kernel(lse_ref, merged_ref, x_ref, q_ref, s_ref):
     )
     peak = jnp.max(jnp.where(weight > 0, head_max * weight, 0.0), axis=1, keepdims=True)
     q_max = float(jnp.finfo(q_ref.dtype).max)
-    scale = jnp.where(peak > 0, peak / q_max, 1.0)
-    factor = weight / scale
+    scale_raw = peak / q_max
+    scale = jnp.where(scale_raw > 0, scale_raw, 1.0)
     for head in range(heads):
-        f = factor[:, head : head + 1]
-        x = jnp.where(f > 0, x_ref[head].astype(jnp.float32) * f, 0.0)
+        w = weight[:, head : head + 1]
+        y = x_ref[head].astype(jnp.float32) * w
+        x = jnp.where(w > 0, y / scale, 0.0)
         q_ref[:, head * dim : (head + 1) * dim] = jnp.clip(x, -q_max, q_max).astype(
             q_ref.dtype
         )
