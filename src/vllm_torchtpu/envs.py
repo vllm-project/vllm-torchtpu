@@ -216,6 +216,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_LOG_PREFIX_CACHE_EVENTS: bool = False
+    VLLM_TPU_PIN_PROMPT_MAMBA_CKPT: bool = False
 
 
 def env_with_choices(
@@ -1403,6 +1405,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Log prefix-cache block hits/evictions, prefill scheduler hold steps, and
+    # padded step token buckets for diagnostics (default off).
+    "VLLM_TPU_LOG_PREFIX_CACHE_EVENTS": env_bool(
+        "VLLM_TPU_LOG_PREFIX_CACHE_EVENTS", default=False
+    ),
+    # Opt-in pinning of each active request's prompt-end aligned Mamba
+    # checkpoint block until request finish (default off).
+    "VLLM_TPU_PIN_PROMPT_MAMBA_CKPT": env_bool(
+        "VLLM_TPU_PIN_PROMPT_MAMBA_CKPT", default=False
     ),
 }
 

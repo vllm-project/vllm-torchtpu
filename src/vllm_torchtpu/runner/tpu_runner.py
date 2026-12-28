@@ -4971,6 +4971,30 @@ class TPUModelRunner(GPUModelRunner):
                 scheduler_output=scheduler_output,
             )
             self.phase_based_profiler.step(batch_composition_stats)
+        if envs.VLLM_TPU_LOG_PREFIX_CACHE_EVENTS:
+            from vllm_torchtpu.prefix_cache_pinning import record_step_bucket
+
+            _sched_total = int(scheduler_output.total_num_scheduled_tokens)
+            if _sched_total > 0 and self.num_tokens_paddings:
+                _bucket = (
+                    self.pcp_manager.step_global_padded_num_tokens(
+                        runner=self,
+                        scheduler_output=scheduler_output,
+                    )
+                    if self.pcp_manager is not None
+                    else _get_padded_token_len(self.num_tokens_paddings, _sched_total)
+                )
+                _decode_qlen = int(
+                    getattr(self.vllm_config, "uniform_decode_query_len", 1) or 1
+                )
+                _max_req_tok = int(
+                    max(scheduler_output.num_scheduled_tokens.values(), default=0)
+                )
+                record_step_bucket(
+                    sched_tokens=_sched_total,
+                    bucket_tokens=int(_bucket),
+                    has_prefill=_max_req_tok > max(1, _decode_qlen),
+                )
 
         # Gather mm embeddings AFTER reordering so the mask order matches the
         # request order used by the chunk loop below. is_mm_embed_full spans
