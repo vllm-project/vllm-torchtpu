@@ -43,25 +43,14 @@ def _argv(model: Path, mode: str) -> list[str]:
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_multihost_plan(
-    model: Path, mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for var in (
-        "USE_MOE_FUSED_EP_KERNEL",
-        "MOE_FUSED_EP_KERNEL_MIN_TOKENS",
-        "TPU_GLM52_SGL_MOE_DECODE",
-        "TPU_PRECOMPILE_BIGGEST_FIRST",
-        "TPU_PRECOMPILE_PEER_WAIT_S",
-        "VLLM_ENGINE_READY_TIMEOUT_S",
-    ):
-        monkeypatch.delenv(var, raising=False)
+def test_multihost_plan(model: Path, mode: str) -> None:
     prefill = mode == "prefill"
     hosts, pp, tp, dp, local = (2, 4, 1, 4, 2) if prefill else (4, 1, 2, 16, 4)
     for rank in range(hosts):
         plan = json.loads(
             subprocess.check_output(
                 [sys.executable, *_argv(model, mode), "--dry-run"],
-                env=os.environ | {"HOST_RANK": str(rank)},
+                env={"LEADER_ADDR": "leader.example", "HOST_RANK": str(rank)},
                 cwd=model,
             )
         )
@@ -116,16 +105,27 @@ def test_multihost_plan(
             assert env["TPU_PP_HANDOFF_DEPTH"] == "2"
             assert env["TPU_PARALLEL_PRECOMPILE"] == "0"
             assert env["TPU_PRECOMPILE_PEER_REPLAY"] == "0"
-            assert "USE_MOE_FUSED_EP_KERNEL" not in env
+            assert env["USE_MOE_FUSED_EP_KERNEL"] == "0"
+            assert env["VLLM_TPU_DEVICE_ORDER"] == "0,2,4,6,1,3,5,7"
             assert "MOE_FUSED_EP_KERNEL_MIN_TOKENS" not in env
-            assert "TPU_GLM52_SGL_MOE_DECODE" not in env
+            assert env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
             assert "TPU_PRECOMPILE_BIGGEST_FIRST" not in env
             assert "TPU_PRECOMPILE_PEER_WAIT_S" not in env
         else:
             assert env["USE_MOE_FUSED_EP_KERNEL"] == "1"
             assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
             assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
-            assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "1"
+            for key in (
+                "TPU_PRECOMPILE_BIGGEST_FIRST",
+                "TPU_PARALLEL_PRECOMPILE",
+                "TPU_PRECOMPILE_PEER_REPLAY",
+                "TPU_GREEDY_TOP_TOKENS",
+                "TPU_DP_VOCAB_PARALLEL",
+                "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY",
+                "VLLM_TPU_FUSED_DRAFT_LOOP",
+                "TPU_MOE_SKIP_PADDED_TOKENS",
+            ):
+                assert env[key] == "1"
             assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "3300"
             assert buckets["compile_sizes"] == [16, 32, 48, 1024]
             assert "--async-scheduling" in argv
@@ -142,6 +142,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     text = cfg["text_config"] | {"quantization_config": cfg["quantization_config"]}
     (model / "config.json").write_text(json.dumps(text))
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
     monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
     monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
@@ -199,35 +200,49 @@ def test_invalid_checkpoint(model, section, key, value, error) -> None:
         multihost._check_model(model, "decode")
 
 
-def test_prefill_retain_full_kv(model, monkeypatch, capsys):
-    flags = ["--retain-full-kv", "--dry-run"]
-    before = (model / "config.json").read_bytes()
-    for rank in range(2):
-        monkeypatch.setenv("HOST_RANK", str(rank))
-        monkeypatch.setattr(sys, "argv", _argv(model, "prefill") + flags)
+def test_prefill_isolates_decode_settings(model, monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
+    keys = (
+        "USE_MOE_FUSED_EP_KERNEL",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "TPU_PARALLEL_PRECOMPILE",
+        "TPU_DP_VOCAB_PARALLEL",
+        "VLLM_SERVER_DEV_MODE",
+    )
+    for key in keys:
+        monkeypatch.setenv(key, "1")
+    with (
+        patch.object(sys, "argv", _argv(model, "prefill")),
+        patch.object(os, "execve") as run,
+    ):
         multihost.main()
-        command = json.loads(capsys.readouterr().out)["argv"]
-        assert json.loads(command[command.index("--additional-config") + 1]) == {
-            "loop_kv_cache_swa": False
-        }
-        assert not any(
-            arg.startswith("--prefix-cache-retention-interval") for arg in command
-        )
-        assert (model / "config.json").read_bytes() == before
-    monkeypatch.setattr(sys, "argv", _argv(model, "decode") + flags)
-    with pytest.raises(SystemExit):
-        multihost.main()
-    assert "--retain-full-kv" in capsys.readouterr().err
+    env = run.call_args.args[2]
+    assert all(env[key] == "0" for key in keys)
+    assert "MOE_FUSED_EP_KERNEL_IMPL" not in env
+    assert env["VLLM_TPU_DEVICE_ORDER"] == ""
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_instrumented_launch(model, mode, monkeypatch):
+def test_instrumented_launch(model, mode, monkeypatch, capsys):
+    monkeypatch.setenv("TPU_GREEDY_TOP_TOKENS", "0")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-log")
     results = model / "results"
     args = _argv(model, mode) + ["--result-dir", str(results)]
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run"])
+    multihost.main()
+    plan = json.loads(capsys.readouterr().out)
+    assert not results.exists()
     monkeypatch.setattr(sys, "argv", args)
     with patch.object(os, "execve") as invoke:
         multihost.main()
     _, argv, env = invoke.call_args.args
+    assert plan == json.loads((results / "host-0/launch.json").read_text())
+    assert plan["argv"] == argv
+    assert plan["env"].items() <= env.items()
+    assert plan["env"]["TPU_GREEDY_TOP_TOKENS"] == "0"
+    assert "UNRELATED_SECRET" not in plan["env"]
     assert "--host=127.0.0.1" in argv
     assert "--data-parallel-address=leader.example" in argv
     assert env["VLLM_SERVER_DEV_MODE"] == "1"

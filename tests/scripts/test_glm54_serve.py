@@ -35,18 +35,19 @@ def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TPU_SKIP_MDS_QUERY", raising=False)
     monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
     monkeypatch.setenv("TPU_NAME", "test-host")
-    assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "1"
-    assert serve._launch_env()["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
-    assert serve._launch_env()["TPU_NAME"] == "test-host"
-    assert "USE_MOE_FUSED_EP_KERNEL" not in serve._launch_env()
+    assert serve.launch_env(None)["TPU_SKIP_MDS_QUERY"] == "1"
+    assert serve.launch_env(None)["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
+    assert serve.launch_env(None)["TPU_NAME"] == "test-host"
+    assert "USE_MOE_FUSED_EP_KERNEL" not in serve.launch_env(None)
     monkeypatch.setenv("TPU_SKIP_MDS_QUERY", "0")
     monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "9000")
-    assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "0"
-    assert serve._launch_env()["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"
+    assert serve.launch_env(None)["TPU_SKIP_MDS_QUERY"] == "0"
+    assert serve.launch_env(None)["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
     monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
     monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
-    mtp_env = serve._launch_env("mtp5")
+    mtp_env = serve.launch_env("mtp5")
     assert mtp_env["USE_MOE_FUSED_EP_KERNEL"] == "0"
     assert mtp_env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "1024"
     assert mtp_env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
@@ -55,10 +56,7 @@ def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("mode", "tp", "dp", "dcp"),
     [
-        ("pp1", 1, 8, 1),
         ("pp4", 1, 2, 1),
-        ("dcp1", 2, 4, 1),
-        ("dcp2", 2, 4, 2),
         ("mtp5", 2, 4, 2),
     ],
 )
@@ -68,15 +66,7 @@ def test_dry_run(
     tp: int,
     dp: int,
     dcp: int,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for var in (
-        "USE_MOE_FUSED_EP_KERNEL",
-        "MOE_FUSED_EP_KERNEL_MIN_TOKENS",
-        "TPU_GLM52_SGL_MOE_DECODE",
-        "VLLM_ENGINE_READY_TIMEOUT_S",
-    ):
-        monkeypatch.delenv(var, raising=False)
     result = subprocess.check_output(
         [
             sys.executable,
@@ -87,11 +77,12 @@ def test_dry_run(
             mode,
             "--dry-run",
         ],
+        env={},
         text=True,
     )
     command = json.loads(result)
     argv = command["argv"]
-    assert "--additional-config" not in argv
+    assert ("--additional-config" in argv) == (mode == "mtp5")
     assert argv[1:5] == [
         "-m",
         "vllm.entrypoints.cli.main",
@@ -126,9 +117,10 @@ def test_dry_run(
         assert (
             env["TPU_PRECOMPILE_PEER_REPLAY"] == env["TPU_PARALLEL_PRECOMPILE"] == "0"
         )
-        assert "USE_MOE_FUSED_EP_KERNEL" not in env
+        assert env["USE_MOE_FUSED_EP_KERNEL"] == "0"
+        assert "VLLM_TPU_DEVICE_ORDER" not in env
         assert "MOE_FUSED_EP_KERNEL_MIN_TOKENS" not in env
-        assert "TPU_GLM52_SGL_MOE_DECODE" not in env
+        assert env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
     else:
         env = command["env"]
         assert "VLLM_PP_LAYER_PARTITION" not in env
@@ -148,6 +140,11 @@ def test_dry_run(
         spec = json.loads(argv[argv.index("--speculative-config") + 1])
         assert spec == {"method": "mtp", "num_speculative_tokens": 5}
         assert 48 in buckets
+        assert json.loads(argv[argv.index("--additional-config") + 1]) == {
+            "helper_compile_cache": True
+        }
+        assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "1800"
+        assert env["TPU_PRECOMPILE_PEER_REPLAY"] == "1"
     else:
         assert "--speculative-config" not in argv
 
@@ -174,51 +171,24 @@ def test_full_verify_report(capsys) -> None:
         assert "full_steps=1 returned=[1, 1, 1, 1, 1, 1, 1, 1]" in log
 
 
-def test_eager_debug_omits_compile_buckets(model: Path) -> None:
-    argv = serve._serve_args(model, "pp4", enforce_eager=True)
-    assert "--enforce-eager" in argv
-    assert "--compilation-config" not in argv
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("VLLM_DISABLE_COMPILE_CACHE", "1"),
+        ("VLLM_USE_MEGA_AOT_ARTIFACT", "1"),
+        ("TPU_PARALLEL_PRECOMPILE", "0"),
+    ],
+)
+def test_peer_replay_needs_cache_and_parallel_compile(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    assert serve.launch_env("mtp5")["TPU_PRECOMPILE_PEER_REPLAY"] == "0"
 
 
-def test_full_kv_reference_retains_window_semantics(model: Path) -> None:
-    result = subprocess.check_output(
-        [
-            sys.executable,
-            serve.__file__,
-            "--model",
-            str(model),
-            "--mode",
-            "pp1",
-            "--retain-full-kv",
-            "--dry-run",
-        ],
-        text=True,
-    )
-    argv = json.loads(result)["argv"]
-    assert json.loads(argv[argv.index("--additional-config") + 1]) == {
-        "loop_kv_cache_swa": False
-    }
-    assert not any(arg.startswith("--prefix-cache-retention-interval") for arg in argv)
-    assert json.loads((model / "config.json").read_text())["loop_swa_window"] == 128
-
-
-def test_pp4_depth(model: Path, monkeypatch, capsys) -> None:
-    args = [
-        "serve.py",
-        "--model",
-        str(model),
-        "--dry-run",
-        "--pp-handoff-depth",
-        "1",
-        "--mode",
-        "pp4",
-    ]
-    monkeypatch.setattr(sys, "argv", args)
-    serve.main()
-    assert json.loads(capsys.readouterr().out)["env"]["TPU_PP_HANDOFF_DEPTH"] == "1"
-    args[-1] = "pp1"
-    with pytest.raises(SystemExit):
-        serve.main()
+def test_disable_sharded_head(monkeypatch):
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "off")
+    env = serve.launch_env("mtp5")
+    assert env["TPU_GREEDY_TOP_TOKENS"] == "0"
+    assert env["TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY"] == "0"
 
 
 def test_mtp5_memory_budget(model: Path, monkeypatch, capsys) -> None:
@@ -249,7 +219,7 @@ def test_repeat_with_pinned_kv(model: Path, monkeypatch, capsys) -> None:
         "--model",
         str(model),
         "--mode",
-        "dcp2",
+        "mtp5",
         "--dry-run",
         "--num-gpu-blocks-override",
         "16184",
@@ -273,7 +243,7 @@ def test_refuses_invalid_launch(
         model = model / "missing"
     if case == "wrong-model":
         (model / "config.json").write_text("{}")
-    mode = "pp2" if case == "pp2" else "pp1"
+    mode = "pp2" if case == "pp2" else "pp4"
     monkeypatch.setattr(
         sys, "argv", ["serve.py", "--mode", mode, "--model", str(model), "--dry-run"]
     )

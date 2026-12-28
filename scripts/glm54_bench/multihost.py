@@ -56,11 +56,6 @@ def main() -> None:
     )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument(
-        "--retain-full-kv",
-        action="store_true",
-        help="PP4 only. Retain full Loop 1 KV with the SWA-128 attention mask.",
-    )
-    parser.add_argument(
         "--result-dir",
         type=Path,
         help="Enable benchmark instrumentation and dev RPC on an isolated network",
@@ -69,8 +64,6 @@ def main() -> None:
     args = parser.parse_args()
 
     prefill = args.mode == "prefill"
-    if args.retain_full_kv and not prefill:
-        parser.error("--retain-full-kv requires --mode prefill")
     hosts, local_dp = (2, 2) if prefill else (4, 4)
     leader = os.environ.get("LEADER_ADDR", "").strip()
     if not leader:
@@ -90,34 +83,18 @@ def main() -> None:
         parser.error(str(exc))
 
     mode = "pp4" if prefill else "mtp5"
-    base = serve._serve_args(
+    command = serve.serve_args(
         model,
         mode,
+        hosts=hosts,
+        load_format=args.load_format,
         gpu_memory_utilization=args.gpu_memory_utilization,
-        retain_full_kv=args.retain_full_kv,
+        record=args.result_dir is not None,
     )
-    # Reuse the single-host compute settings, including the exact MTP buckets.
-    # Each DP replica stays on one host. Only the leader runs an API process.
-    replaced = {
-        "--host",
-        "--port",
-        "--api-server-count",
-        "--load-format",
-        "--data-parallel-size",
-        "--data-parallel-size-local",
-    }
-    if not prefill and args.result_dir is not None:
-        replaced.add("--scheduler-cls")
-    command = [arg for arg in base if arg.partition("=")[0] not in replaced]
-    if args.retain_full_kv:
-        command.extend(["--additional-config", '{"loop_kv_cache_swa":false}'])
     command.extend(
         [
             "--language-model-only",
             "--enable-ep-weight-filter",
-            f"--load-format={args.load_format}",
-            f"--data-parallel-size={hosts * local_dp}",
-            f"--data-parallel-size-local={local_dp}",
             f"--data-parallel-address={leader}",
             "--data-parallel-rpc-port=29500",
         ]
@@ -133,44 +110,13 @@ def main() -> None:
     else:
         command.extend(["--headless", f"--data-parallel-start-rank={rank * local_dp}"])
 
-    overrides = {
-        "TPU_MULTIHOST_BACKEND": "mp",
-        "TPU_SKIP_MDS_QUERY": "1",
-        "TPU_GLM_DENSE_INDEXER_V2": "1",
-        "VLLM_ENGINE_READY_TIMEOUT_S": os.environ.get(
-            "VLLM_ENGINE_READY_TIMEOUT_S", "7200"
-        ),
-    }
-    if prefill:
-        overrides.update(
-            VLLM_PP_LAYER_PARTITION="26,28,28,24",
-            TPU_PP_HANDOFF_DEPTH="2",
-            TPU_PP_LONE_PROMPT_CHUNKS="0",
-            TPU_PP_EQUAL_COST_CHUNKS="0",
-            TPU_PARALLEL_PRECOMPILE="0",
-            TPU_PRECOMPILE_PEER_REPLAY="0",
-            TPU_PRECOMPILE_TRACE_FIRST="0",
-        )
-    else:
-        overrides.update(
-            USE_MOE_FUSED_EP_KERNEL=os.environ.get("USE_MOE_FUSED_EP_KERNEL", "1"),
-            MOE_FUSED_EP_KERNEL_MIN_TOKENS=os.environ.get(
-                "MOE_FUSED_EP_KERNEL_MIN_TOKENS", "0"
-            ),
-            TPU_GLM52_SGL_MOE_DECODE=os.environ.get("TPU_GLM52_SGL_MOE_DECODE", "1"),
-            TPU_PRECOMPILE_BIGGEST_FIRST=os.environ.get(
-                "TPU_PRECOMPILE_BIGGEST_FIRST", "1"
-            ),
-            TPU_PRECOMPILE_PEER_WAIT_S=os.environ.get(
-                "TPU_PRECOMPILE_PEER_WAIT_S", "3300"
-            ),
-        )
+    overrides = serve.launch_env(mode, multihost=True)
     if args.result_dir is not None:
         if not args.result_dir.is_absolute():
             parser.error("--result-dir must be absolute")
-        host = args.result_dir / f"host-{rank}"
         overrides.update(
             RESULT_DIR=str(args.result_dir),
+            HOST_RANK=str(rank),
             VLLM_SERVER_DEV_MODE="1",
             USE_PHASED_PROFILER="0",
             HOST_TRACER_LEVEL="1",
@@ -179,11 +125,10 @@ def main() -> None:
             TPU_TRACE_MODE="TRACE_COMPUTE",
             TPU_NUM_SPARSE_CORES_TO_TRACE="1",
         )
-        profiler = dict(profiler="torch", torch_profiler_dir=str(host / "profile"))
-        if not prefill:
-            command.append(
-                "--scheduler-cls=scripts.glm54_bench.verify_scheduler.RecordingScheduler"
-            )
+        profiler = dict(
+            profiler="torch",
+            torch_profiler_dir=str(args.result_dir / f"host-{rank}" / "profile"),
+        )
         command.extend(
             [
                 "--worker-extension-cls=scripts.glm54_bench.profile_worker.ProfileWorker",
@@ -191,24 +136,16 @@ def main() -> None:
                 json.dumps(profiler),
             ]
         )
-        if not args.dry_run:
-            host.mkdir(parents=True, exist_ok=False)
-            (host / "profile").mkdir()
-            (host / "launch.json").write_text(
-                json.dumps(dict(argv=command, env=overrides), indent=2) + "\n"
-            )
+    plan = dict(argv=command, env=overrides)
     if args.dry_run:
-        sys.stdout.write(json.dumps({"argv": command, "env": overrides}) + "\n")
+        sys.stdout.write(json.dumps(plan) + "\n")
         return
-
-    env = os.environ | overrides
-    if not prefill:
-        env.pop("VLLM_PP_LAYER_PARTITION", None)
-    root = Path(__file__).resolve().parents[2]
-    env["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [str(root / "src"), str(root), env.get("PYTHONPATH")])
-    )
-    os.execve(sys.executable, command, env)
+    if args.result_dir is not None:
+        host = args.result_dir / f"host-{rank}"
+        host.mkdir(parents=True, exist_ok=False)
+        (host / "profile").mkdir()
+        (host / "launch.json").write_text(json.dumps(plan, indent=2) + "\n")
+    os.execve(sys.executable, command, serve.server_env(overrides))
 
 
 if __name__ == "__main__":
