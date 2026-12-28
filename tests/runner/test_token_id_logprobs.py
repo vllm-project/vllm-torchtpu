@@ -675,6 +675,7 @@ def test_sample_tokens_plain_topk_caps_host_columns():
         [2],
         model_config=SimpleNamespace(max_logprobs=model_max_lp),
     )
+    runner.gather_logprobs = TPUModelRunner.gather_logprobs.__get__(runner)
     runner.input_batch.max_num_logprobs = batch_max_lp
     runner.input_batch.num_logprobs = {"r0": 2, "r1": batch_max_lp}
     runner.input_batch.logprob_token_ids = {}

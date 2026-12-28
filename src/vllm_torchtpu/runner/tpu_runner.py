@@ -6370,14 +6370,9 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU runner does not support full logprobs (`logprobs=-1`) "
                 "with the merged vLLM v1 sampler path yet."
             )
-        max_logprobs = (
-            self.model_config.max_logprobs
-            if getattr(self, "model_config", None) is not None
-            else 0
-        )
         logprob_plan = token_id_logprobs.plan_step(
             self.input_batch,
-            max_logprobs,
+            self.model_config.max_logprobs,
             _get_padded_token_len,
         )
         needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)

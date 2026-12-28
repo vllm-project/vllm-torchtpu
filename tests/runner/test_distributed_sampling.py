@@ -1167,6 +1167,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _pp_pending_kv_save_nan_check=None,
         execute_model_state=None,
         _update_states=lambda _so: None,
+        model_config=SimpleNamespace(max_logprobs=5),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
