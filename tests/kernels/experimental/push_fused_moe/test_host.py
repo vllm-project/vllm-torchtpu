@@ -609,6 +609,48 @@ def test_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
         )
 
 
+@pytest.mark.parametrize("replicas", [0, 4])
+@pytest.mark.parametrize("t_local", [32, 64])
+def test_scale_slab_on_lanes_matches_the_column_build(t_local, replicas, monkeypatch):
+    """pair_tables_values' scale slab with each source's pairs on lanes is
+    bit-identical to the column build, on hot-skewed payloads of primary
+    slots from idle to all-busy sources, with replica moves, at 2 and 3 pair
+    rows (where pair_tables_values takes it)."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel
+
+    ep, g, topk, block = 8, 48 + replicas, 6, 32
+    e_total, n_rows = ep * g, plan_kernel.pair_payload_rows(t_local, topk)
+    scale_rows = -(-t_local * topk * ep // 128) + 2
+    rng = np.random.default_rng(t_local + replicas)
+
+    def primary(k):
+        return rng.integers(0, ep, k) * g + rng.integers(0, g - replicas, k)
+
+    for trial in range(12):
+        pay = np.full((ep, n_rows + 1, 128), e_total, np.int32)
+        for s in np.flatnonzero(rng.random(ep) < (trial + 1) / 12):
+            n = int(rng.integers(1, t_local + 1)) * topk
+            hot = primary(8)
+            pairs = np.where(rng.random(n) < 0.5, rng.choice(hot, n), primary(n))
+            pay[s, :n_rows].reshape(-1)[:n] = pairs
+        pay[:, n_rows] = rng.integers(-(2**31), 2**31, (ep, 128), dtype=np.int64)
+        run = rng.integers(0, scale_rows * 128 - t_local * topk, (ep, 128))
+        rb = jnp.asarray(rng.integers(0, 4096, (1, 512)).astype(np.int32))
+        moved = jnp.asarray((rng.random((1, 128)) < 0.3).astype(np.int32))
+        slabs = []
+        for lanes in (False, True):
+            monkeypatch.setattr(plan_kernel, "SLAB_PAIRS_ON_LANES", lanes)
+            *_, slab = plan_kernel.pair_tables_values(
+                jnp.int32(trial % ep), jnp.asarray(pay), rb, rb,
+                jnp.asarray(run.astype(np.int32)), moved if replicas else None,
+                ep=ep, g=g, t_local=t_local, topk=topk, block=block,
+                e_total=e_total, scale_rows=scale_rows, replicas=replicas,
+                parts=("slab",),
+            )  # fmt: skip
+            slabs.append(np.asarray(slab).view(np.int32))
+        np.testing.assert_array_equal(slabs[1], slabs[0])
+
+
 @pytest.mark.parametrize("count_at", [2176, 2000, 300])
 def test_relane_counts_matches_the_reshape(count_at):
     """The exchange-tables kernel's re-laning of the exchanged count words

@@ -1296,6 +1296,10 @@ def build_exchange_rows_tables_split(
     )
 
 
+# pair_tables_values builds the scale slab with each source's pairs on lanes
+# (_scale_slab_lanes, MXU one-hots in place of lane reductions) wherever that
+# build is exact; the column build stays for the rest.
+SLAB_PAIRS_ON_LANES = True
 # The chip-pair gate_up kernel's scoped VMEM when its side work hands the
 # expert kernel its gate/up slots (`w1_prefetch`).
 PAIR_SIDE_SLOTS_VMEM = 16 * 1024 * 1024
@@ -1814,6 +1818,17 @@ def pair_tables_values(
     # Operand row r holds byte r // scale_rows of slab row r % scale_rows.
     byte_of = sum((r_a >= b * scale_rows).astype(i32) for b in range(1, 4))
     hi_of = r_a - byte_of * scale_rows
+    # The lanes build pays from two pair rows on, where the column build's
+    # work doubles and sits exposed in the expert kernel's head (at one row it
+    # hides visit 0's row-tile load, and the full decode program ran its
+    # neighbours slower with the lanes build there); it keeps its counts and
+    # run-base bytes exact in bf16 up to three pair rows and 2^16 slab words.
+    if SLAB_PAIRS_ON_LANES and 2 <= n_rows <= 3 and scale_rows * LANES <= 1 << 16:
+        slab = _scale_slab_lanes(
+            pairs, sbits, run, local_slot, r_a=r_a, byte_of=byte_of, hi_of=hi_of,
+            ep=ep, g=g, n=n, topk=topk, scale_rows=scale_rows,
+        )  # fmt: skip
+        return (*pos_rows, slab)
     acc = jnp.zeros((a_rows, LANES), f32)
     for c in range(n_rows):
         q = sub + c * LANES  # the pair's index among the source's
@@ -1843,6 +1858,72 @@ def pair_tables_values(
     for b in range(1, 4):
         w = w | (words[b * scale_rows : (b + 1) * scale_rows] << (8 * b))
     return (*pos_rows, lax.bitcast_convert_type(w, f32))
+
+
+def _scale_slab_lanes(
+    pairs, sbits, run, local_slot, *, r_a, byte_of, hi_of, ep, g, n, topk,
+    scale_rows,
+):  # fmt: skip
+    """pair_tables_values' scale slab, bit for bit, with each source's pairs
+    on lanes ([1, 128] rows) instead of sublanes, so that every per-pair
+    lookup is a one-hot [slot, pair] product on the MXU instead of lane
+    reductions and lane broadcasts: the pair's rank among its source's
+    earlier pairs on its slot (the one-hot times a triangular matrix, then a
+    sublane sum); its run base and its source's pairs on its slot in earlier
+    pair rows (rows of bytes times the one-hot); its token's scale bytes (one
+    matmul for every source); its slab cell (a transposed one-hot). The
+    payload carries primary slots, so distinct experts take distinct slots,
+    and the plan's run bases lie on the slab (below scale_rows * 128, which
+    the caller keeps within 2^16); every integer stays below 2^16 and every
+    product sum has a single nonzero term, so it is exact in f32."""
+    i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
+    shape = (LANES, LANES)
+    sub = lax.broadcasted_iota(i32, shape, 0)
+    lane = lax.broadcasted_iota(i32, shape, 1)
+    earlier = (sub < lane).astype(bf16)  # [q', q]: q' before q
+    q1 = lax.broadcasted_iota(i32, (1, LANES), 1)
+    nt = (((1,), (1,)), ((), ()))  # contract both operands' lanes
+    # [4 * ep, t]: byte b of source s's token t's row-scale bits at row b * ep + s.
+    sbytes = jnp.concatenate([(sbits >> (8 * b)) & 255 for b in range(4)]).astype(bf16)
+    run_hi, run_lo = (run >> 8).astype(bf16), (run & 255).astype(bf16)
+    zero8 = jnp.zeros((8, LANES), bf16)
+    ones8 = jnp.ones((8, LANES), bf16)
+    seen = [None] * ep  # [1, slot]: a source's pairs on the slot in earlier pair rows
+    acc = jnp.zeros(r_a.shape, f32)
+    for c, e_c in enumerate(pairs):
+        tok = (sub == (lane + c * LANES) // topk).astype(bf16)  # [t, q]
+        pb = jnp.dot(sbytes, tok, preferred_element_type=f32).astype(i32)  # [4 ep, q]
+        loc_c = local_slot(e_c)  # [s, q]
+        mine_c = (loc_c >= 0) & (loc_c < g) & (q1 + c * LANES < n)
+        for s in range(ep):
+            on = (sub == loc_c[s : s + 1]) & mine_c[s : s + 1]  # [slot, q]
+            onb = on.astype(bf16)
+            before = jnp.dot(onb, earlier, preferred_element_type=f32)
+            rank = jnp.sum(jnp.where(on, before, 0.0), 0, keepdims=True)  # [1, q]
+            lhs = [run_hi[s : s + 1], run_lo[s : s + 1]]
+            lhs += [] if seen[s] is None else [seen[s]]
+            lhs = jnp.concatenate(lhs + [zero8[: 8 - len(lhs)]])
+            m = jnp.dot(lhs, onb, preferred_element_type=f32)  # [8, q]: the slot's
+            row = m[0:1] * 256 + m[1:2] + rank
+            if seen[s] is not None:
+                row = row + m[2:3]
+            if c + 1 < len(pairs):
+                part = lax.dot_general(ones8, onb, nt, preferred_element_type=f32)[0:1]
+                seen[s] = (part if seen[s] is None else seen[s] + part).astype(bf16)
+            row = jnp.where(mine_c[s : s + 1], row.astype(i32), scale_rows * LANES)
+            byte = jnp.zeros(r_a.shape, i32)
+            for b in range(4):
+                byte = jnp.where(byte_of == b, pb[b * ep + s : b * ep + s + 1], byte)
+            a = _sel((hi_of == row >> 7) & (r_a < 4 * scale_rows), byte)
+            cell = (sub == (row & (LANES - 1))).astype(bf16)  # [lane, q]
+            acc = acc + lax.dot_general(
+                a.astype(bf16), cell, nt, preferred_element_type=f32
+            )
+    words = acc.astype(i32)
+    w = words[0:scale_rows]
+    for b in range(1, 4):
+        w = w | (words[b * scale_rows : (b + 1) * scale_rows] << (8 * b))
+    return lax.bitcast_convert_type(w, f32)
 
 
 def _own_pair_rows(
