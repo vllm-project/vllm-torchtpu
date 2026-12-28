@@ -96,6 +96,7 @@ logger = init_logger(__name__)
 
 _PATCH_FLAG = "_tpu_kv_coord_patch"
 _PLAN_ATTR = "_tpu_kv_coord_plan"
+_EXTRA_GROUPS_ATTR = "_tpu_kv_coord_extra_groups"
 
 # sha256[:16] of the upstream sources this module re-implements (vLLM 0.33 and
 # 0.34; cache_blocks takes per-group cacheable token counts and replay
@@ -431,7 +432,7 @@ class _Plan:
                 calls0 = self.cells[g][0]
                 pool = manager.block_pool
                 if pool is not self.pools[g]:
-                    raise RuntimeError("Mamba leader block pool changed")
+                    raise RuntimeError("Replay leader block pool changed")
                 manager.block_pool = self.proxies[g]
                 try:
                     r = res[i] = call(i, manager)
@@ -506,10 +507,10 @@ class _CountingPool:
         setattr(self._tpu_pool, name, value)
 
 
-def _build_plan(coordinator):
+def _mamba_align_groups(coordinator) -> list[tuple[int, list[int]]]:
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
-    groups = []
+    groups: list[tuple[int, list[int]]] = []
     managers = coordinator.single_type_managers
     for spec_group in coordinator.attention_groups:
         ids = list(spec_group.group_ids)
@@ -526,16 +527,53 @@ def _build_plan(coordinator):
             continue
         ids.sort()
         groups.append((ids[0], ids[1:]))
+    return groups
+
+
+def _build_plan(coordinator):
+    groups: list[tuple[int, list[int]]] = []
+    claimed: set[int] = set()
+    if model_features.current().kv_coord_group_replay:
+        for leader, followers in _mamba_align_groups(coordinator):
+            groups.append((leader, followers))
+            claimed.add(leader)
+            claimed.update(followers)
+    for leader, followers in coordinator.__dict__.get(_EXTRA_GROUPS_ATTR, ()):
+        if leader in claimed or any(f in claimed for f in followers):
+            continue
+        groups.append((leader, list(followers)))
+        claimed.add(leader)
+        claimed.update(followers)
     if not groups:
         return None
+    groups.sort(key=itemgetter(0))
     plan = _Plan(coordinator, groups)
     logger.info(
-        "KV coordinator group replay: %d Mamba align group set(s) of "
-        "sizes %s replay their leader.",
+        "KV coordinator group replay: %d group set(s) of sizes %s replay their leader.",
         len(groups),
         [1 + len(f) for _, f in groups],
     )
     return plan
+
+
+def install_for_coordinator(
+    coordinator: Any,
+    groups: list[tuple[int, list[int]]],
+) -> _Plan | None:
+    """Attach extra eligible replay groups (e.g. FullAttention/SlidingWindow
+    twins) to one ``HybridKVCacheCoordinator`` using the shared dispatcher."""
+    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+
+    if not groups or not isinstance(coordinator, HybridKVCacheCoordinator):
+        return None
+    _install_group_replay()
+    if not getattr(HybridKVCacheCoordinator.remove_skipped_blocks, _PATCH_FLAG, False):
+        return None
+    coordinator.__dict__[_EXTRA_GROUPS_ATTR] = tuple(
+        (leader, tuple(followers)) for leader, followers in groups
+    )
+    coordinator.__dict__.pop(_PLAN_ATTR, None)
+    return _plan(coordinator)
 
 
 def _plan(coordinator):
@@ -692,8 +730,8 @@ def _install_group_replay() -> None:
             return None
 
         def no_checkpoint(manager):
-            # A leader is an align-mode MambaManager, which has _checkpoints.
-            return request_id not in manager._checkpoints
+            checkpoints = getattr(manager, "_checkpoints", None)
+            return checkpoints is None or request_id not in checkpoints
 
         plan.drive(request_id, call, _FILL_NONE, None, no_checkpoint)
 

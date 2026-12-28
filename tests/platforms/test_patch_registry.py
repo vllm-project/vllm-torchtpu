@@ -255,6 +255,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_divergent_hybrid_hits",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_kv_coord",
+        "patch_scheduler_for_twins",
         "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
@@ -285,6 +286,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
     )
     assert newreq_entry.vllm_config is True
+    twin_groups_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_scheduler_for_twins")
+    )
+    assert twin_groups_entry.vllm_config is False
+    assert "patch_scheduler_for_twins" in stages["platform_activation"]
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )
