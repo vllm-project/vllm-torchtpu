@@ -816,7 +816,7 @@ def test_combine_windows_fit_counts_one_window_per_parity():
         # 1,280 KiB do not, but their windows do: streamed from 4 KiB rows
         # (FP8 at hidden 4096, bf16 at 2048) only.
         (16384, 2048, False),
-        (16384, 3968, False),
+        (16384, 4095, False),
         (16384, 4096, True),
         (16384, 8192, True),
     ],
@@ -937,10 +937,11 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     only once its rows are COMBINE_WINDOW_MIN_ROW_BYTES long."""
     from vllm_torchtpu.kernels.fused_moe.v2 import layer
 
-    t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 2, 128, 128
+    t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 4, 128, 128
     hidden = lane_blocks * lanes
-    # f32 rows of 1024 bytes: unlike hidden (256) or t_local (512).
-    row_bytes = hidden * 4
+    # bf16 rows of 1024 bytes: unlike hidden and t_local (512), and unlike
+    # the 2048 bytes hidden would give at the f32 item size of `coef`.
+    row_bytes = hidden * 2
     # 40960 bytes of tables against a 20480-byte budget, which the four
     # windows of a step's 640 entries just fit.
     assert kernel.combine_prefetch_bytes(t_local, topk) == 40960
@@ -953,13 +954,17 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     recv_rows = 64
     args = (
         jnp.asarray(
-            rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes)), jnp.float32
+            rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes)), jnp.bfloat16
         ),
         jnp.asarray(rng.uniform(0.5, 1.5, (2, tile_m)), jnp.float32),
         jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.uniform(0.05, 0.25, (t_local, topk)), jnp.float32),
         jnp.bfloat16,
+    )
+    logged = []
+    monkeypatch.setattr(
+        layer.logger, "info_once", lambda msg, *a: logged.append(msg % a)
     )
     built = []
     sentinel = jnp.zeros((t_local, hidden), jnp.bfloat16)
@@ -971,6 +976,9 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
     assert layer._combine_arrivals(*args).shape == (t_local, hidden)
     assert built == []
+    assert logged[-1].endswith(
+        f"got {row_bytes}-byte rows; using XLA combine epilogue"
+    ), logged
     # One byte above keeps XLA too, so a larger value passed in place of
     # the row bytes would build the kernel here, and a smaller one (the
     # hidden size or t_local) keeps XLA below.
