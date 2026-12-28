@@ -44,6 +44,10 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _ATTR = "_tpu_prompt_token_ids_np"
+# Tokens converted per numpy call. One call holds the GIL throughout; between
+# slices the engine core's busy loop can take it back within its switch
+# interval instead of waiting out the whole prompt (~28 ns per token).
+_SLICE_TOKENS = 8192
 
 
 def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
@@ -51,11 +55,12 @@ def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
     for int32, or not one-dimensional (the slice assignment raises)."""
     if token_ids is None or len(token_ids) < max(1, min_tokens):
         return None
+    arr = np.empty(len(token_ids), dtype=np.int32)
     try:
-        arr = np.asarray(token_ids, dtype=np.int32)
+        for start in range(0, len(arr), _SLICE_TOKENS):
+            stop = start + _SLICE_TOKENS
+            arr[start:stop] = token_ids[start:stop]
     except (OverflowError, TypeError, ValueError):
-        return None
-    if arr.ndim != 1:
         return None
     arr.flags.writeable = False
     return arr

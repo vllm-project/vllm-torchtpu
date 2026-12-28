@@ -122,6 +122,10 @@ def test_on_keeps_lists_when_short_or_changed(monkeypatch, restore_classes):
     cpt.install_compact_prompt_tokens()
     assert cpt.to_compact(list(range(100)), 4096) is None
     assert cpt.to_compact([2**40] * 5000, 4096) is None  # does not fit int32
+    # A bad token in a later slice still refuses the whole prompt.
+    late_wide = list(range(3 * cpt._SLICE_TOKENS)) + [2**40]
+    assert cpt.to_compact(late_wide, 4096) is None
+    assert cpt.to_compact([[1]] * 5000, 4096) is None  # not one-dimensional
     short = list(range(100))
     assert NewRequestData.from_request(_request(short), ([1],)).prompt_token_ids is short
     # The prompt changed after the conversion (e.g. a P/D pop): send the list.
@@ -145,3 +149,10 @@ def test_preprocess_add_request_attaches_array(monkeypatch, restore_classes):
     assert out is req and wave == 3
     arr = getattr(req, cpt._ATTR)
     assert arr.dtype == np.int32 and arr.tolist() == ids
+
+
+def test_to_compact_matches_across_slices():
+    ids = [(7 * i) % 200_003 for i in range(2 * cpt._SLICE_TOKENS + 5)]
+    arr = cpt.to_compact(ids, 4096)
+    assert arr.dtype == np.int32 and not arr.flags.writeable
+    assert arr.tolist() == ids
