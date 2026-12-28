@@ -1921,7 +1921,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         return layer
 
 
-def _only_child(module: torch.nn.Module, cls: type) -> torch.nn.Module | None:
+def _only_child[ModuleT: torch.nn.Module](
+    module: torch.nn.Module, cls: type[ModuleT]
+) -> ModuleT | None:
     """Return the direct child of type `cls` when there is exactly one."""
     found = [child for child in module.children() if isinstance(child, cls)]
     return found[0] if len(found) == 1 else None
@@ -1963,8 +1965,14 @@ def tag_attn_out_relayout_projections(model: torch.nn.Module) -> int:
         # the attention output before `o_proj`. XLA fuses that multiply into
         # the quantization and leaves no `f32` relayout to remove, so a fence
         # there only adds a pass that writes the gated `bf16` tensor to HBM.
+        # Compare widths, not head counts: a lane-folded KV cache registers
+        # each head as several narrower ones.
         qkv_proj = _only_child(module, QKVParallelLinear)
-        if qkv_proj is not None and qkv_proj.num_heads != attn.num_heads:
+        if (
+            qkv_proj is not None
+            and qkv_proj.num_heads * qkv_proj.head_size
+            != attn.num_heads * attn.head_size
+        ):
             continue
         setattr(o_proj, ATTN_OUT_FENCE_OP_ATTR, optimization_barrier_op())
         tagged += 1

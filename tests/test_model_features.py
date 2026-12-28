@@ -267,19 +267,31 @@ def _spy_entry(monkeypatch):
 
 def test_engine_core_configures_before_its_patches(monkeypatch):
     import vllm_torchtpu
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
 
     calls = _spy_entry(monkeypatch)
     cfg = _config()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         vllm_torchtpu._run_engine_core_with_tpu_patches(vllm_config=cfg)
     assert calls == [("configure", cfg), ("apply", "engine_core")]
+    assert tpu_info.get_num_chips() == 4
 
 
 def test_worker_configures_before_its_patches(monkeypatch):
+    from vllm_torchtpu import tpu_info
     from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
 
     calls = _spy_entry(monkeypatch)
     cfg = _config()
+    cfg.additional_config = {tpu_info.TPU_NUM_CHIPS_KEY: 4}
     with pytest.raises(_Stop):
         TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
     assert calls == [("configure", cfg), ("apply", "worker_init")]
+    assert tpu_info.get_num_chips() == 4

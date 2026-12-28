@@ -27,7 +27,6 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.pcp import get_pcp_group
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutDescriptor
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
     effective_step_token_budget,
@@ -70,8 +69,8 @@ def validate_pcp_manager_layers(
     )
     if unsupported:
         raise NotImplementedError(
-            "USE_TPU_PCP_MANAGER=1 does not support these attention layers: "
-            f"{', '.join(unsupported)}."
+            "prefill_context_parallel_size > 1 does not support these attention "
+            f"layers: {', '.join(unsupported)}."
         )
 
 
@@ -93,8 +92,8 @@ class PcpManager:
         return self.sharding_plan.uses_pcp_metadata
 
     @property
-    def sequence_layout_descriptor(self) -> SequenceLayoutDescriptor:
-        return self.sharding_plan.sequence_layout_descriptor
+    def uses_pcp_streaming(self) -> bool:
+        return self.sharding_plan.uses_pcp_streaming
 
     @property
     def local_to_request_major_token_indices(self) -> np.ndarray | None:
