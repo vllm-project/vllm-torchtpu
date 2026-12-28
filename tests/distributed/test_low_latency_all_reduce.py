@@ -27,6 +27,14 @@ from vllm_torchtpu.distributed import low_latency_all_reduce as llar
 HIDDEN = 2048
 
 
+class _Info:
+    num_lanes = 128
+
+    @staticmethod
+    def get_sublane_tiling(dtype):
+        return 16
+
+
 class _Group:
     def __init__(self, ranks):
         self.ranks = list(ranks)
@@ -71,23 +79,25 @@ def test_unsupported_layouts(groups, kwargs, why):
 
 
 @pytest.mark.parametrize(
-    "sizes, hidden, rows",
+    "n, sizes, hidden, rows",
     [
-        ([16, 32, 64, 128], 2048, [16, 32, 64]),
-        ([16, 32, 64, 128], 4096, [16, 32]),
-        ([16, 32, 64, 128], 16384, "no compiled token bucket"),
-        ([8, 16, 32, 64, 128], 2048, "does not split"),
+        (4, [16, 32, 64, 128], 2048, [16, 32, 64]),
+        (4, [16, 32, 64, 128], 4096, [16, 32]),
+        (8, [16, 32, 64, 128], 2048, [16, 32]),
+        (2, [16, 32, 64, 128, 256], 2048, [16, 32, 64, 128]),
+        (4, [4, 8, 16, 48, 64, 128], 2048, [16, 48, 64]),
+        (4, [16, 32, 64, 128], 16384, "no compiled bucket"),
+        (4, [16, 24, 32, 64], 2048, "does not fit"),
     ],
 )
-def test_kernel_rows_are_every_bucket_up_to_the_payload_cap(
-    monkeypatch, sizes, hidden, rows
+def test_kernel_rows_span_the_buckets_under_the_cutoff(
+    monkeypatch, n, sizes, hidden, rows
 ):
     from jax.experimental.pallas import tpu as pltpu
 
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: object())
-    monkeypatch.setattr(llar.butterfly, "supported", lambda n, m, h, info: m % 16 == 0)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: _Info())
     cfg = SimpleNamespace(compilation_config=SimpleNamespace(compile_sizes=sizes))
-    got = llar._kernel_rows(cfg, 4, hidden)
+    got = llar._kernel_rows(cfg, n, hidden)
     assert got == rows if isinstance(rows, list) else rows in got
 
 
@@ -105,6 +115,7 @@ def installed(monkeypatch):
     impl = llar.LowLatencyAllReduce()
     impl._op = _Op()
     impl._rows = (16, 32, 64)
+    impl._below = 8
     impl._hidden = HIDDEN
     monkeypatch.setattr(llar.torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(llar.shape_variants, "in_warmup", lambda: True)
@@ -122,6 +133,7 @@ def test_decode_sized_hidden_state_takes_the_kernel(installed, rows):
     "x",
     [
         torch.zeros(128, HIDDEN, dtype=torch.bfloat16),
+        torch.zeros(8, HIDDEN, dtype=torch.bfloat16),
         torch.zeros(16, HIDDEN, dtype=torch.float32),
         torch.zeros(16, 1024, dtype=torch.bfloat16),
         torch.zeros(4, 16, HIDDEN, dtype=torch.bfloat16),
@@ -145,6 +157,41 @@ def test_outside_the_backbone_warmup_keeps_vllm_all_reduce(
     assert installed._op.calls == []
 
 
+class _Recording:
+    """A token count that records the comparisons made on it, as Dynamo's
+    guards would."""
+
+    def __init__(self):
+        self.seen = []
+
+    def __gt__(self, other):
+        self.seen.append((">", other))
+        return False
+
+    def __le__(self, other):
+        self.seen.append(("<=", other))
+        return False
+
+    def __lt__(self, other):
+        self.seen.append(("<", other))
+        return False
+
+    def __ge__(self, other):
+        self.seen.append((">=", other))
+        return False
+
+
+@pytest.mark.parametrize("below", [None, 8])
+def test_a_single_served_bucket_is_bounded_by_its_neighbours(installed, below):
+    installed._rows, installed._below = (16,), below
+    rows = _Recording()
+    x = SimpleNamespace(dtype=torch.bfloat16, shape=(rows, HIDDEN), dim=lambda: 2)
+    installed.all_reduce((0, 1, 2, 3), x)
+    # Bounds are the served bucket above and the bucket below it, never the
+    # served bucket on both sides (that would pin the token count to 16).
+    assert rows.seen == [(">", 16)] + ([] if below is None else [("<=", below)])
+
+
 def test_setup_declines_without_collectives(groups, monkeypatch):
     groups(ep=None)
     monkeypatch.setattr(
@@ -152,14 +199,6 @@ def test_setup_declines_without_collectives(groups, monkeypatch):
     )
     cfg = SimpleNamespace(model_config=SimpleNamespace(get_hidden_size=lambda: HIDDEN))
     assert llar.LowLatencyAllReduce().setup(None, cfg, "cpu") is None
-
-
-class _Info:
-    num_lanes = 128
-
-    @staticmethod
-    def get_sublane_tiling(dtype):
-        return 16
 
 
 @pytest.mark.parametrize(

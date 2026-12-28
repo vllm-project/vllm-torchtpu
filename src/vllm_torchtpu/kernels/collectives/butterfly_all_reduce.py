@@ -27,8 +27,11 @@ The barrier semaphore gets one signal from each partner and from this rank at
 entry, and is waited for all of them before the first remote copy, so every
 partner's receive buffers are live. A partner can only signal its next call's
 entry after it received this rank's data of the current one, which this rank
-sends after its own wait, so signals never cross calls. Every copy is waited
-before exit, so every semaphore ends at 0.
+sends after its own wait, so signals never cross calls. The same holds against
+the other kernels on collective id 0 in one program (the barrier semaphore is
+the id's): the result depends on every rank, so once a rank has it, every rank
+has passed this call's barrier. Every copy is waited before exit, so every
+semaphore ends at 0.
 """
 
 import functools

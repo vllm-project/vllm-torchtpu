@@ -17,11 +17,13 @@ XLA's TPU all-reduce runs a ring: 2 (n - 1) dependent steps, which at decode
 payloads (tens of KiB) are all latency. The butterfly all-reduce of
 `kernels/collectives/butterfly_all_reduce.py` takes log2(n) exchanges.
 `LowLatencyAllReduce` runs a model's compiled bf16 [tokens, hidden] TP
-all-reduces of up to `MAX_KERNEL_BYTES` per rank on it and leaves every larger
-one to vLLM's all-reduce. The choice is a guard on the token count, which the
-backbone warmup traces each side of (compilation/shape_variants.py); the op
-takes no operand but the tensor (the kernel reads its rank from the mesh), so
-both traces have the same inputs. A model opts in through
+all-reduces on it from the smallest compiled bucket the kernel fits up to
+`MAX_KERNEL_STEP_BYTES` / log2(n) bytes per rank, and leaves the others to
+vLLM's all-reduce. The choice is a guard on the token
+count, which the backbone warmup traces each side of
+(compilation/shape_variants.py); the op takes no operand but the tensor (the
+kernel reads its rank from the mesh), so the traces have the same inputs. A
+model opts in through
 `SupportsModelAllReduce`; `TPU_LOW_LATENCY_ALL_REDUCE=0` keeps XLA's
 all-reduce for every call.
 
@@ -55,11 +57,13 @@ OP_NAME = "pallas::low_latency_all_reduce"
 # exit instead.
 SELFTEST_TIMEOUT_S = 300
 
-# The largest payload the butterfly all-reduce takes. Fitted on tpu7x, 4 ranks
-# over 2 chips (chained bf16 [m, 2048] calls, 64-256 KiB): XLA's ring costs
-# 10.4 us + 8.4 ns/KiB, the kernel 4.1 us + 24.5 ns/KiB, so they cross near
-# 390 KiB. Token buckets double, and 256 KiB is the last one below it.
-MAX_KERNEL_BYTES = 256 * 1024
+# The butterfly moves the whole payload once per step (log2(n) steps), so its
+# cutoff shrinks with the rank count: steps x payload <= this. Measured on tpu7x
+# (chained bf16 [m, h] calls; XLA's ring vs the kernel): 4 ranks over 2 chips
+# cross near 390 KiB (XLA 10.4 us + 8.4 ns/KiB, kernel 4.1 us + 24.5 ns/KiB);
+# 8 ranks over 4 chips between 128 KiB (kernel ahead) and 256 KiB (XLA ahead);
+# 2 ranks still favour the kernel 1.8x at 512 KiB.
+MAX_KERNEL_STEP_BYTES = 512 * 1024
 
 # One jax_op per mesh: torch_tpu registers each name once.
 _OPS: dict[Any, Any] = {}
@@ -86,17 +90,21 @@ def _unsupported_reason() -> str | None:
 
 
 def _kernel_rows(vllm_config: VllmConfig, n: int, hidden: int) -> list[int] | str:
-    """The compiled token buckets of at most MAX_KERNEL_BYTES, which the
-    Pallas all-reduce serves, or why it cannot serve all of them."""
+    """The compiled token buckets the butterfly all-reduce serves: from the
+    smallest it fits to the largest within its cutoff, every bucket between
+    them fitting too; or why it serves none."""
     info = pltpu.get_tpu_info()
+    cap = MAX_KERNEL_STEP_BYTES // (n.bit_length() - 1)
     sizes = vllm_config.compilation_config.compile_sizes or []
-    rows = sorted(int(m) for m in sizes if int(m) * hidden * 2 <= MAX_KERNEL_BYTES)
-    if not rows:
-        return f"no compiled token bucket of [tokens, {hidden}] is {MAX_KERNEL_BYTES} B"
-    unsupported = [m for m in rows if not butterfly.supported(n, m, hidden, info)]
-    if unsupported:
-        return f"[{unsupported}, {hidden}] does not split over {n} ranks"
-    return rows
+    rows = sorted(int(m) for m in sizes if int(m) * hidden * 2 <= cap)
+    fits = [m for m in rows if butterfly.supported(n, m, hidden, info)]
+    if not fits:
+        return f"no compiled bucket of [tokens, {hidden}] fits {n} ranks in {cap} B"
+    served = [m for m in rows if fits[0] <= m <= fits[-1]]
+    if served != fits:
+        gaps = sorted(set(served) - set(fits))
+        return f"[{gaps}, {hidden}] does not fit {n} ranks"
+    return served
 
 
 def _get_op(mesh: Any) -> Any:
@@ -142,23 +150,28 @@ def _gather(obj) -> list:
 
 class LowLatencyAllReduce:
     """`tpu_communicator.ModelAllReduce` for the TP group's compiled bf16
-    [tokens, hidden] all-reduces: the butterfly all-reduce up to
-    `MAX_KERNEL_BYTES`, XLA's above."""
+    [tokens, hidden] all-reduces: the butterfly all-reduce for the buckets
+    `_kernel_rows` admits, XLA's for the others."""
 
     def __init__(self) -> None:
         self._op: Any = None
         self._rows: tuple[int, ...] = ()
+        # The largest compiled bucket under the served ones, if any.
+        self._below: int | None = None
         self._hidden = 0
 
     def setup(
         self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
     ) -> Sequence[int] | None:
         reason = _unsupported_reason()
+        if reason is not None:
+            logger.info("Low-latency all-reduce is off: %s.", reason)
+            return None
         n = parallel_state.get_tp_group().world_size
         hidden = int(vllm_config.model_config.get_hidden_size())
-        rows = reason or _kernel_rows(vllm_config, n, hidden)
+        rows = _kernel_rows(vllm_config, n, hidden)
         if isinstance(rows, str):
-            logger.info("Low-latency all-reduce is off: %s.", rows)
+            logger.warning_once("Low-latency all-reduce is off: %s.", rows)
             return None
         mesh = build_ep_mesh()  # collective: every rank gets here or none does
         mesh_index = ep_mesh_index()
@@ -169,6 +182,8 @@ class LowLatencyAllReduce:
             raise RuntimeError(f"low-latency all-reduce: mesh indices {indices}")
         self._op = _get_op(mesh)
         self._rows = tuple(rows)
+        sizes = vllm_config.compilation_config.compile_sizes or []
+        self._below = max((int(m) for m in sizes if int(m) < rows[0]), default=None)
         self._hidden = hidden
         failures = self._selftest(mesh_index, device)
         seen = _gather(failures)
@@ -213,7 +228,11 @@ class LowLatencyAllReduce:
             return None
         if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] != self._hidden:
             return None
-        # Setup admits every compiled bucket up to the largest it serves.
+        # Every compiled bucket in (below, rows[-1]] is served (setup). The
+        # bounds are buckets on either side, so a trace serving one bucket
+        # does not pin the token count to a constant.
         if x.shape[0] > self._rows[-1]:
+            return None
+        if self._below is not None and x.shape[0] <= self._below:
             return None
         return self._op(x)
