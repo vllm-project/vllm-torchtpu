@@ -161,7 +161,7 @@ class RejectionSampler:
             treats the draft as one-hot (greedy drafting). Used by the
             non-greedy path; the greedy and synthetic decisions ignore it.
           draft_flags: int32 per-draft-token provenance, shaped like
-            draft_token_ids (the DRAFT_FLAG_* values in
+            draft_token_ids and on the same device (the DRAFT_FLAG_* values in
             structured_decoding/gaad.py). A GRAMMAR draft is accepted without
             comparing it with the target; a rejected draft ahead of it still
             rejects it. None treats every draft as MODEL.
@@ -170,6 +170,12 @@ class RejectionSampler:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
           accepted tokens and bonus tokens, padded with PLACEHOLDER_TOKEN_ID.
         """
+        if draft_flags is not None and draft_flags.device != draft_token_ids.device:
+            raise ValueError(
+                f"draft_flags device {draft_flags.device} does not match "
+                f"draft_token_ids device {draft_token_ids.device}; stage "
+                "draft_flags onto the device before calling RejectionSampler."
+            )
         if do_sampling:
             if target_argmax is not None or target_logits is None:
                 raise ValueError(
@@ -400,9 +406,7 @@ def _greedy_rejection_sample(
             # A -1 (grammar-invalidated) draft never equals an argmax token.
             accepted = draft_token_ids == target_logits_argmax
         if draft_flags is not None:
-            is_grammar = (draft_flags.to(device) == DRAFT_FLAG_GRAMMAR) & (
-                draft_token_ids >= 0
-            )
+            is_grammar = (draft_flags == DRAFT_FLAG_GRAMMAR) & (draft_token_ids >= 0)
             accepted = is_grammar | accepted
         mismatch_indices = torch.where(
             valid_slot_mask & ~accepted,
@@ -580,7 +584,7 @@ def _random_rejection_sample_with_segment(
             random_accept,
         )
     if draft_flags is not None:
-        is_grammar = draft_flags.to(device) == DRAFT_FLAG_GRAMMAR
+        is_grammar = draft_flags == DRAFT_FLAG_GRAMMAR
         accepted = is_grammar | accepted
     accepted = accepted & valid_draft_token_ids
 

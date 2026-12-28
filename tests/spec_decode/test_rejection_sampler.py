@@ -1348,3 +1348,75 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
     assert torch.equal(output, expected)
     log.warning_once.assert_called_once()
     assert "ignored" in log.warning_once.call_args.args[0]
+
+
+@pytest.mark.parametrize("do_sampling", [False, True])
+def test_rejection_sampler_rejects_mismatched_draft_flags_device(
+    do_sampling, h2d_copies
+):
+    """`draft_flags` must already be staged onto the sampler's device so the
+    compiled rejection graph never issues a blocking `.to(device)` H2D copy."""
+    copies = h2d_copies("vllm_torchtpu/layers/adapter/sample/rejection_sampler.py")
+    meta = torch.device("meta")
+    kwargs: dict = dict(
+        draft_token_ids=torch.empty(2, dtype=torch.int32, device=meta),
+        num_draft_tokens=torch.empty(1, dtype=torch.int32, device=meta),
+        target_logits=torch.empty((2, 8), dtype=torch.float32, device=meta),
+        bonus_token_ids=torch.empty(1, dtype=torch.int32, device=meta),
+        segment_ids=torch.empty(2, dtype=torch.int64, device=meta),
+        group_indices=torch.empty(2, dtype=torch.int64, device=meta),
+        max_draft_tokens=2,
+        draft_flags=torch.zeros(2, dtype=torch.int32, device="cpu"),
+        do_sampling=do_sampling,
+    )
+    if do_sampling:
+        kwargs.update(
+            temperatures=torch.empty((2, 1), dtype=torch.float32, device=meta),
+            top_k=torch.empty((2, 1), dtype=torch.int32, device=meta),
+            top_p=torch.empty((2, 1), dtype=torch.float32, device=meta),
+            accept_u=torch.empty(2, dtype=torch.float32, device=meta),
+            recover_u=torch.empty((2, 8), dtype=torch.float32, device=meta),
+        )
+    with pytest.raises(ValueError, match="draft_flags device"):
+        RejectionSampler()(**kwargs)
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+
+
+@pytest.mark.parametrize("do_sampling", [False, True])
+def test_rejection_sampler_draft_flags_does_not_call_to_device(
+    do_sampling, monkeypatch
+):
+    """Compiled rejection helpers compare `draft_flags` in place without
+    calling `.to(device)` on it."""
+    case = _grammar_case(torch.device("cpu"))
+    draft_flags = case["draft_flags"]
+    real_to = torch.Tensor.to
+    device_transfers = []
+
+    def tracking_to(self, *args, **kwargs):
+        if self is draft_flags and (
+            isinstance(kwargs.get("device"), torch.device | str)
+            or (args and isinstance(args[0], torch.device | str))
+        ):
+            device_transfers.append((args, kwargs))
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", tracking_to)
+    with torch.compiler.set_stance("force_eager"):
+        if do_sampling:
+            num_tokens = case["draft_token_ids"].shape[0]
+            output = RejectionSampler()(
+                **case,
+                temperatures=torch.ones((num_tokens, 1)),
+                top_k=torch.zeros((num_tokens, 1), dtype=torch.int32),
+                top_p=torch.ones((num_tokens, 1)),
+                accept_u=torch.ones(num_tokens),
+                recover_u=torch.full((num_tokens, 1000), 0.5),
+                do_sampling=True,
+            )
+            assert output[1].tolist() == [100, 200, 300, -1]
+        else:
+            output = RejectionSampler()(**case)
+            assert output.tolist() == [[10, 99, -1, -1], [100, 200, 300, -1]]
+    assert device_transfers == []

@@ -326,16 +326,6 @@
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
     },
     {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unbound-name",
-      "concise_description": "`next_token_ids_np` may be uninitialized"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unbound-name",
-      "concise_description": "`last_token_indices` may be uninitialized"
-    },
-    {
       "path": "src/vllm_torchtpu/tools/merge_xplane.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `XSpace` in module `vllm_torchtpu.tools.xplane_pb2`"

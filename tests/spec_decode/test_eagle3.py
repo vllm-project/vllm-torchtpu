@@ -558,6 +558,8 @@ class _CarryAggregationAfterGatherPlan:
 def test_prepare_draft_inputs(device):
     proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -610,6 +612,8 @@ def test_prepare_draft_inputs_chunk_offset(device):
     rejection counts by the chunk's offset."""
     proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1", "r2", "r3"]),
         device=device,
         requests={},
@@ -3714,10 +3718,36 @@ def test_chunk_loop_inputs(use_max_model_len, rejected):
         assert inputs.rejected_dev.tolist() == [1, 0, 2] + [0] * (knr - 3)
 
 
+def _run_loop_step_attn_inputs_fallback():
+    proposer = _loop_inputs_proposer()
+    chunk = SimpleNamespace(
+        num_reqs=3,
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            seq_lens=torch.tensor([10, 12, 14, 0, 0, 0, 0, 0], dtype=torch.int32),
+        ),
+    )
+    seq_lens, qsl, req_dist = proposer._loop_step_attn_inputs(
+        chunk,
+        seq_lens_delta=2,
+        num_rejected_np=np.array([1, 0, 2], dtype=np.int32),
+        num_rejected_dev=None,
+        loop_query_start_loc=None,
+        loop_request_distribution=None,
+    )
+    assert seq_lens.tolist() == [11, 14, 14, 2, 2, 2, 2, 2]
+    assert qsl.tolist() == [0, 1, 2, 3, 3, 3, 3, 3, 3]
+    assert req_dist.tolist() == [3, 3, 3]
+    return proposer
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
         lambda mp: test_chunk_loop_inputs(True, "tensor"),
+        lambda mp: test_chunk_loop_inputs(True, "array"),
+        lambda mp: test_prepare_draft_inputs(torch.device("cpu")),
+        lambda mp: _run_loop_step_attn_inputs_fallback(),
         lambda mp: test_build_draft_attn_metadata_loop_cache(torch.device("cpu")),
         lambda mp: test_draft_seed_ops_ignore_request_count_and_partial_prefill(
             "device_seed"
@@ -3727,7 +3757,16 @@ def test_chunk_loop_inputs(use_max_model_len, rejected):
         ),
         lambda mp: test_run_dp_dummy_draft_sharded_replays_propose_trace(mp),
     ],
-    ids=["loop", "loop_metadata", "device_seed", "async_seed", "dp_dummy"],
+    ids=[
+        "loop",
+        "loop_array",
+        "sync_seed",
+        "loop_step_fallback",
+        "loop_metadata",
+        "device_seed",
+        "async_seed",
+        "dp_dummy",
+    ],
 )
 def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_copies):
     """The drafter moves its per-step host-built inputs to the device through
@@ -3738,6 +3777,63 @@ def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_c
     assert copies.blocking == []
     assert copies.non_blocking == []
     assert copies.staged
+
+
+def test_sync_draft_uploads_stage_and_retain_without_dead_copy(h2d_copies):
+    """Sync `_prepare_draft_inputs`, `_chunk_loop_inputs` (numpy), and
+    standalone `_loop_step_attn_inputs` stage every host buffer until the next
+    fence and skip the dead unpadded `next_token_ids` upload."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/eagle3.py")
+    proposer = make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=torch.device("cpu"),
+        requests={},
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.arange(11, dtype=torch.int32),
+        position_ids=torch.arange(11, dtype=torch.int32),
+        query_start_loc_np=np.array([0, 4, 11], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=torch.device("cpu"),
+    )
+    proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[[101], [202]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=np.array([1, 3], dtype=np.int32),
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    # Exactly the two bucket-padded [16] uploads (no dead [2] upload).
+    assert copies.staged == [(16,), (16,)]
+    assert len(proposer.runner._unfenced_h2d_sources) == 2
+
+    # _chunk_loop_inputs with non-zero numpy rejections stages all 3 tensors.
+    loop_proposer = _loop_inputs_proposer()
+    loop_chunk = SimpleNamespace(
+        num_reqs=3, attn_ctx=SimpleNamespace(use_max_model_len=True)
+    )
+    copies.staged.clear()
+    loop_proposer._chunk_loop_inputs(loop_chunk, np.array([1, 0, 2], dtype=np.int64))
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged == [(8,), (9,), (3,)]
+    assert len(loop_proposer.runner._unfenced_h2d_sources) == 3
+
+    # Standalone _loop_step_attn_inputs fallback stages all 3 tensors.
+    copies.staged.clear()
+    fb_proposer = _run_loop_step_attn_inputs_fallback()
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged == [(9,), (8,), (3,)]
+    assert len(fb_proposer.runner._unfenced_h2d_sources) == 3
 
 
 def test_max_loop_bucket_is_the_padded_max_num_reqs():

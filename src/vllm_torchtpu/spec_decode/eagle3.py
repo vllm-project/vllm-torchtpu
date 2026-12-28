@@ -736,7 +736,7 @@ class Eagle3Proposer:
         elif num_rejected is not None and np.any(num_rejected):
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
-            rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
+            rejected_dev = stage_h2d_upload(runner, torch.from_numpy(padded_nr))
         qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
         query_start_loc = stage_h2d_upload(runner, torch.from_numpy(qsl_np))
         request_distribution = stage_h2d_upload(
@@ -1792,33 +1792,26 @@ class Eagle3Proposer:
                         else []
                     )
                     next_token_ids_np[i] = ids[-1] if ids else 0
-            next_token_ids = torch.from_numpy(next_token_ids_np).to(runner.device)
-        if next_tokens_device is None and device_seed is None:
-            # Pure sync: build the padded index + values on the host (free H2D,
-            # no recompile), then scatter at the constant [p] shape.
+            # Pure sync: build the padded index + values on the host (no
+            # recompile), then scatter at the constant [p] shape.
             lti_p_np = np.full(p, last_token_indices_np[-1], dtype=np.int64)
             lti_p_np[:num_reqs] = last_token_indices_np
             ntids_p_np = np.full(
                 p, next_token_ids_np[-1], dtype=next_token_ids_np.dtype
             )
             ntids_p_np[:num_reqs] = next_token_ids_np
-            last_token_indices = torch.from_numpy(lti_p_np).to(runner.device)
-            next_token_ids = torch.from_numpy(ntids_p_np).to(runner.device)
-            draft_input_ids = self._draft_seed_input_ids(
-                chunk.input_ids, last_token_indices, next_token_ids
-            )
-            gather_indices = last_token_indices
+            last_token_indices = stage_h2d_upload(runner, torch.from_numpy(lti_p_np))
+            next_token_ids = stage_h2d_upload(runner, torch.from_numpy(ntids_p_np))
+        # Async: the seed scatter runs at the sampler's padded request width
+        # (bucket-shaped, see above). Bootstrap and host-seeded sync run at
+        # loop bucket p. Pad just the async gather index.
+        draft_input_ids = self._draft_seed_input_ids(
+            chunk.input_ids, last_token_indices, next_token_ids
+        )
+        if next_tokens_device is not None:
+            gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
         else:
-            # Async: the seed scatter runs at the sampler's padded request
-            # width (bucket-shaped, see above). Bootstrap: it runs at p like
-            # the host-seeded path's. Pad just the async gather index.
-            draft_input_ids = self._draft_seed_input_ids(
-                chunk.input_ids, last_token_indices, next_token_ids
-            )
-            if next_tokens_device is not None:
-                gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
-            else:
-                gather_indices = last_token_indices
+            gather_indices = last_token_indices
 
         if chunk.pcp_draft_layout is not None:
             draft_input_ids, gather_indices = (
@@ -1895,7 +1888,7 @@ class Eagle3Proposer:
         else:
             qsl_np = np.arange(kernel_num_reqs + 1, dtype=np.int32)
             qsl_np = np.minimum(qsl_np, num_reqs)
-            query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
+            query_start_loc = stage_h2d_upload(runner, torch.from_numpy(qsl_np))
         # Full-length ops on the padded [kernel_num_reqs] seq_lens: the tail
         # [num_reqs:] gets the same delta / a zero subtraction but is ignored
         # by the kernel (query_start_loc caps queries at num_reqs), so this
@@ -1911,7 +1904,7 @@ class Eagle3Proposer:
         # add-only branch; the sub-with-num_rejected variant then recompiled
         # cold on the first real serving rejection (the residual tt_jit_sub at
         # the first reject step). Subtracting zeros is value-identical to the
-        # add-only path, and building num_rejected via from_numpy().to(device)
+        # add-only path, and uploading num_rejected via stage_h2d_upload
         # keeps it a runtime PARAMETER (matching the real-rejection program),
         # not a folded constant. num_rejected_dev (async) is already
         # pre-padded; the tail [num_reqs:] is zeros and ignored by the kernel
@@ -1926,10 +1919,12 @@ class Eagle3Proposer:
         if loop_request_distribution is not None:
             request_distribution = loop_request_distribution
         else:
-            request_distribution = torch.tensor(
-                [num_reqs, num_reqs, num_reqs],
-                dtype=torch.int32,
-                device=runner.device,
+            request_distribution = stage_h2d_upload(
+                runner,
+                torch.tensor(
+                    [num_reqs, num_reqs, num_reqs],
+                    dtype=torch.int32,
+                ),
             )
         return seq_lens, query_start_loc, request_distribution
 
