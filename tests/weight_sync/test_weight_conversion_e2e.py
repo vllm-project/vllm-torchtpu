@@ -32,6 +32,7 @@ from __future__ import annotations
 import gc
 import glob
 import importlib.util
+import json
 import os
 import tempfile
 from collections.abc import Iterator
@@ -199,11 +200,103 @@ def _save_converted_weights(weights: dict[str, torch.Tensor], path: Path) -> Non
     save_file(serializable, str(path))
 
 
+def _build_tiny_qwen3_moe_checkpoint(
+    ckpt_dir: Path,
+    *,
+    vocab_size: int = 151936,
+    hidden_size: int = 512,
+    intermediate_size: int = 1024,
+    moe_intermediate_size: int = 256,
+    num_hidden_layers: int = 2,
+    num_attention_heads: int = 8,
+    num_key_value_heads: int = 4,
+    head_dim: int = 64,
+    num_experts: int = 8,
+    num_experts_per_tok: int = 2,
+    seed: int = 42,
+) -> Path:
+    """Write a deterministic bf16 Qwen3Moe HF checkpoint with per-expert keys."""
+    from safetensors.torch import save_file
+
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    config: dict[str, Any] = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "moe_intermediate_size": moe_intermediate_size,
+        "num_hidden_layers": num_hidden_layers,
+        "num_attention_heads": num_attention_heads,
+        "num_key_value_heads": num_key_value_heads,
+        "head_dim": head_dim,
+        "num_experts": num_experts,
+        "num_experts_per_tok": num_experts_per_tok,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+        "norm_topk_prob": True,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 4096,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+    }
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(config, indent=2), encoding="utf-8"
+    )
+
+    gen = torch.Generator().manual_seed(seed)
+
+    def _rand(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.02).to(
+            torch.bfloat16
+        )
+
+    def _norm(dim: int) -> torch.Tensor:
+        return torch.ones(dim, dtype=torch.bfloat16)
+
+    q_dim = num_attention_heads * head_dim
+    kv_dim = num_key_value_heads * head_dim
+    weights: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": _rand(vocab_size, hidden_size),
+        "model.norm.weight": _norm(hidden_size),
+        "lm_head.weight": _rand(vocab_size, hidden_size),
+    }
+    for layer_idx in range(num_hidden_layers):
+        pfx = f"model.layers.{layer_idx}"
+        weights[f"{pfx}.self_attn.q_proj.weight"] = _rand(q_dim, hidden_size)
+        weights[f"{pfx}.self_attn.k_proj.weight"] = _rand(kv_dim, hidden_size)
+        weights[f"{pfx}.self_attn.v_proj.weight"] = _rand(kv_dim, hidden_size)
+        weights[f"{pfx}.self_attn.o_proj.weight"] = _rand(hidden_size, q_dim)
+        weights[f"{pfx}.self_attn.q_norm.weight"] = _norm(head_dim)
+        weights[f"{pfx}.self_attn.k_norm.weight"] = _norm(head_dim)
+        weights[f"{pfx}.input_layernorm.weight"] = _norm(hidden_size)
+        weights[f"{pfx}.post_attention_layernorm.weight"] = _norm(hidden_size)
+        weights[f"{pfx}.mlp.gate.weight"] = _rand(num_experts, hidden_size)
+        for expert_idx in range(num_experts):
+            epfx = f"{pfx}.mlp.experts.{expert_idx}"
+            weights[f"{epfx}.gate_proj.weight"] = _rand(
+                moe_intermediate_size, hidden_size
+            )
+            weights[f"{epfx}.up_proj.weight"] = _rand(
+                moe_intermediate_size, hidden_size
+            )
+            weights[f"{epfx}.down_proj.weight"] = _rand(
+                hidden_size, moe_intermediate_size
+            )
+    save_file(weights, str(ckpt_dir / "model.safetensors"))
+    return ckpt_dir
+
+
 def run_e2e_parity(
     *,
     model: str = "Qwen/Qwen2.5-0.5B",
     tensor_parallel_size: int = 1,
     enable_expert_parallel: bool = False,
+    expert_axis_grouped: bool = True,
+    tokenizer: str | None = None,
+    dtype: str | None = None,
     max_model_len: int = 256,
     max_tokens: int = 16,
     gpu_memory_utilization: float = 0.6,
@@ -239,6 +332,10 @@ def run_e2e_parity(
         "gpu_memory_utilization": gpu_memory_utilization,
         "enforce_eager": False,
     }
+    if tokenizer is not None:
+        common_kwargs["tokenizer"] = tokenizer
+    if dtype is not None:
+        common_kwargs["dtype"] = dtype
 
     # 1. Baseline: standard vLLM checkpoint load_model()
     with _isolated_tpu_launch_env():
@@ -267,7 +364,15 @@ def run_e2e_parity(
             rl_llm.generate(test_prompts[:1], sampling_params=sampling_params)
             rl_llm.reset_prefix_cache()
 
-            manifests = rl_llm.collective_rpc("get_weight_mapping_manifest")
+            manifest_kwargs = (
+                {"expert_axis_grouped": expert_axis_grouped}
+                if not expert_axis_grouped
+                else None
+            )
+            manifests = rl_llm.collective_rpc(
+                "get_weight_mapping_manifest",
+                kwargs=manifest_kwargs,
+            )
             assert len(manifests) == tensor_parallel_size
             dst_rule = manifests[0]
             assert isinstance(dst_rule, str)
@@ -304,6 +409,31 @@ def run_e2e_parity(
     )
 
 
+def test_build_tiny_qwen3_moe_checkpoint_schema_and_keys(tmp_path: Path) -> None:
+    """Verify the synthetic Qwen3Moe HF checkpoint has expected per-expert keys."""
+    ckpt_dir = _build_tiny_qwen3_moe_checkpoint(
+        tmp_path / "tiny_qwen3_moe",
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=4,
+    )
+    cfg = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg["architectures"] == ["Qwen3MoeForCausalLM"]
+    assert cfg["num_experts"] == 4
+    sd = load_hf_state_dict(str(ckpt_dir))
+    assert sd["model.layers.0.mlp.gate.weight"].shape == (4, 128)
+    assert sd["model.layers.0.mlp.experts.3.gate_proj.weight"].shape == (128, 128)
+    assert sd["model.layers.0.mlp.experts.3.up_proj.weight"].shape == (128, 128)
+    assert sd["model.layers.0.mlp.experts.3.down_proj.weight"].shape == (128, 128)
+    assert all(t.dtype == torch.bfloat16 for t in sd.values())
+
+
 @pytest.mark.tpu_test
 @pytest.mark.spawns_tpu_workers
 @pytest.mark.skipif(
@@ -318,4 +448,42 @@ def test_qwen2_5_weight_conversion_e2e(model: str, tensor_parallel_size: int) ->
         model=model,
         tensor_parallel_size=tensor_parallel_size,
         enable_expert_parallel=False,
+    )
+
+
+@pytest.mark.multichip
+@pytest.mark.nightly
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.timeout(900)
+@pytest.mark.skipif(
+    not _HAS_TORCH_TPU,
+    reason="torch_tpu package is not installed",
+)
+def test_qwen2_5_weight_conversion_e2e_tp_gt_kv_heads() -> None:
+    """Verify live KV-head replication when TP=4 exceeds Qwen2.5-0.5B's 2 KV heads."""
+    run_e2e_parity(
+        model="Qwen/Qwen2.5-0.5B",
+        tensor_parallel_size=4,
+        enable_expert_parallel=False,
+    )
+
+
+@pytest.mark.multichip
+@pytest.mark.nightly
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.timeout(1200)
+@pytest.mark.skipif(
+    not _HAS_TORCH_TPU,
+    reason="torch_tpu package is not installed",
+)
+def test_qwen3_moe_ep_weight_conversion_e2e(tmp_path: Path) -> None:
+    """Verify live MoE + EP parity (exercising _resolve_sharding_coords EP group)."""
+    ckpt_dir = _build_tiny_qwen3_moe_checkpoint(tmp_path / "tiny_qwen3_moe")
+    run_e2e_parity(
+        model=str(ckpt_dir),
+        tokenizer="Qwen/Qwen2.5-0.5B",
+        dtype="bfloat16",
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        expert_axis_grouped=False,
     )
