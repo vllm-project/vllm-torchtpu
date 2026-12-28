@@ -994,6 +994,68 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
+def gmm_vmem_estimate(
+    tm: int,
+    tn: int,
+    tk: int,
+    *,
+    lhs_cfgs: InputConfigs,
+    rhs_cfgs: InputConfigs,
+    fuse_act: str | None,
+    out_dtype: jnp.dtype | None = None,
+    acc_dtype: jnp.dtype | None = None,
+) -> int:
+    """VMEM in bytes the kernel's buffers take at tiles (tm, tn, tk).
+
+    `tn` is the tile of one rhs: with `fuse_act`, the gate and up tiles are
+    both resident, so the rhs, accumulator and output terms double. Without
+    `out_dtype` and `acc_dtype`, the output tile is sized in the lhs dtype and
+    the accumulator in bf16 (quantized lhs) or f32, as the tiling assumes.
+    """
+    lhs_bits = jax.dtypes.itemsize_bits(lhs_cfgs.dtype)
+    rhs_bits = jax.dtypes.itemsize_bits(rhs_cfgs.quant_dtype or rhs_cfgs.dtype)
+    fuse_act_factor = 1 if fuse_act is None else 2
+    # 1. LHS tile (double-buffered HBM load)
+    lhs_tile_bytes = lhs_bits // 8
+    lhs_vmem = 2 * tm * tk * lhs_tile_bytes
+    # If LHS is quantized on-the-fly, we need an extra single-buffered cast
+    # buffer in VMEM.
+    if lhs_cfgs.should_quantize:
+        lhs_quant_bits = jax.dtypes.itemsize_bits(cast(jnp.dtype, lhs_cfgs.quant_dtype))
+        lhs_vmem += tm * tk * (lhs_quant_bits // 8)
+
+    # 2. RHS tile (triple-buffered, includes scale and bias if present)
+    # If fuse_act is enabled, we have both gate and up weights,
+    # so RHS memory is doubled.
+    rhs_weight_vmem = tk * tn * rhs_bits // 8
+    rhs_scale_vmem = 0
+    if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
+        num_quant_blocks_per_tile_k = pl.cdiv(tk, rhs_cfgs.quant_block_size)
+        # Compact E4M3 block scales stay one byte in VMEM.
+        scale_bytes = 1 if rhs_cfgs.has_compact_scale else 4
+        rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * scale_bytes
+    # FP32 per-channel inputs of shape [1, tn]: the bias and the global scale.
+    num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
+    rhs_per_channel_vmem = num_per_channel * tn * 4
+    rhs_vmem = fuse_act_factor * (
+        3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+    )
+
+    # 3. Accumulator
+    acc_cols = fuse_act_factor * tn
+    if acc_dtype is None:
+        acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
+    else:
+        acc_dtype_bytes = jax.dtypes.itemsize_bits(acc_dtype) // 8
+    acc_vmem = tm * acc_cols * acc_dtype_bytes
+
+    # 4. Output tile (double-buffered)
+    out_dtype_bytes = jax.dtypes.itemsize_bits(out_dtype or lhs_cfgs.dtype) // 8
+    out_vmem = 2 * tm * tn * out_dtype_bytes
+
+    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1003,10 +1065,7 @@ def calculate_tiling(
 ) -> TileSizes:
     """Calculate optimal tile sizes for GMM kernel."""
 
-    lhs_dtype = lhs_cfgs.dtype
     rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
-
-    lhs_bits = jax.dtypes.itemsize_bits(lhs_dtype)
     rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
 
     # When using bf16 for lhs and rhs, 128 is the largest tile_m value that is
@@ -1026,12 +1085,10 @@ def calculate_tiling(
     tile_n_limit = min(tile_n_limit, dims.size_n)
 
     size_n_per_rhs = dims.size_n
-    fuse_act_factor = 1
     if fuse_act is not None:
         # When computing activation function, rhs is concatenated along dim n.
-        fuse_act_factor = 2
-        size_n_per_rhs //= fuse_act_factor
-        tile_n_limit //= fuse_act_factor
+        size_n_per_rhs //= 2
+        tile_n_limit //= 2
 
     def _is_tile_k_quant_block_compatible(tk: int) -> bool:
         return (
@@ -1044,45 +1101,9 @@ def calculate_tiling(
     tile_k = align_to(dims.size_k, num_lanes)
     tile_n = align_to(size_n_per_rhs, num_lanes)
 
-    def _gmm_vmem_estimate(tm: int, tn: int, tk: int) -> int:
-        # 1. LHS tile (double-buffered HBM load)
-        lhs_tile_bytes = lhs_bits // 8
-        lhs_vmem = 2 * tm * tk * lhs_tile_bytes
-        # If LHS is quantized on-the-fly, we need an extra single-buffered cast
-        # buffer in VMEM.
-        if lhs_cfgs.should_quantize:
-            lhs_quant_bits = jax.dtypes.itemsize_bits(
-                cast(jnp.dtype, lhs_cfgs.quant_dtype)
-            )
-            lhs_vmem += tm * tk * (lhs_quant_bits // 8)
-
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
-        # If fuse_act is enabled, we have both gate and up weights,
-        # so RHS memory is doubled.
-        rhs_weight_vmem = tk * tn * rhs_bits // 8
-        rhs_scale_vmem = 0
-        if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
-            num_quant_blocks_per_tile_k = pl.cdiv(tk, rhs_cfgs.quant_block_size)
-            # Compact E4M3 block scales stay one byte in VMEM.
-            scale_bytes = 1 if rhs_cfgs.has_compact_scale else 4
-            rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * scale_bytes
-        # FP32 per-channel inputs of shape [1, tn]: the bias and the global scale.
-        num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
-        rhs_per_channel_vmem = num_per_channel * tn * 4
-        rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
-        )
-
-        # 3. Accumulator
-        acc_cols = fuse_act_factor * tn
-        acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
-        acc_vmem = tm * acc_cols * acc_dtype_bytes
-
-        # 4. Output tile (double-buffered)
-        out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
-        out_vmem = 2 * tm * tn * out_dtype_bytes
-
-        return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
+    _gmm_vmem_estimate = functools.partial(
+        gmm_vmem_estimate, lhs_cfgs=lhs_cfgs, rhs_cfgs=rhs_cfgs, fuse_act=fuse_act
+    )
 
     # Multiple k tiles will introduce accumulation overhead. Thus, we first try
     # to fit the tensors into vmem by only adjusting tile_n.
@@ -1426,7 +1447,8 @@ def gmm_v2(
         rhs_bias: The rhs bias of shape [size_group, 1, out_size].
         group_offset: Optional. The group offset of shape [1,].
         tile_info: The tile sizes or tile function to use.
-        vmem_limit_bytes: Optional vmem limit in bytes.
+        vmem_limit_bytes: Optional VMEM budget in bytes the tiles are sized
+            against. The kernel reserves only what its tiles need, up to it.
         precision: Unused. Exists for compatibility reasons.
         preferred_element_type: Optional jnp.dtype for the output matrix.
         acc_dtype: Optional jnp.dtype for the accumulator.
@@ -1543,6 +1565,9 @@ def gmm_v2(
         ),
     ]
 
+    out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
+    # The scratch buffers gmm_vmem_estimate does not count.
+    extra_vmem_bytes = dims.size_lhs_sublane * tiles.tile_n * out_bytes
     num_lanes = pltpu.get_tpu_info().num_lanes
     if cfgs.zero_init:
         # TODO(kyuyeunk): Create better heuristics for determining this value.
@@ -1558,9 +1583,9 @@ def gmm_v2(
         # (which is smallest allowed column size for DMA) and reuse the buffer by
         # size_n//num_lanes times in a single tile, we can significantly increase
         # tile_zero_m without triggering OOM.
-        out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
         tile_zero_m = target_zero_ref_bytes // num_lanes // out_bytes
         tile_zero_m = min(tile_zero_m, dims.size_m)
+        extra_vmem_bytes += tile_zero_m * num_lanes * out_bytes
 
         scratch_shapes += [
             pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
@@ -1568,6 +1593,28 @@ def gmm_v2(
         ]
     else:
         scratch_shapes += [None, None]
+
+    # XLA holds a kernel's VMEM reservation for its whole run, so reserving the
+    # full budget at decode shapes keeps XLA from prefetching the weights of
+    # the ops after the MoE into VMEM during it. Request what the tiles take:
+    # the estimate plus the extra scratch covered Mosaic's allocation on every
+    # fp8, fp4, int4 and bf16 weight shape compiled (16 to 65536 rows), and
+    # doubling the estimate leaves the margin.
+    kernel_vmem_limit_bytes = min(
+        vmem_limit_bytes,
+        2
+        * gmm_vmem_estimate(
+            tiles.tile_m,
+            tiles.tile_n,
+            tiles.tile_k,
+            lhs_cfgs=cfgs.lhs_cfgs,
+            rhs_cfgs=cfgs.rhs_cfgs,
+            fuse_act=fuse_act,
+            out_dtype=cfgs.out_dtype,
+            acc_dtype=cfgs.acc_dtype,
+        )
+        + extra_vmem_bytes,
+    )
 
     aligned_n = align_to(cfgs.out_size_n, num_lanes)
     out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
@@ -1593,7 +1640,7 @@ def gmm_v2(
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=vmem_limit_bytes,
+            vmem_limit_bytes=kernel_vmem_limit_bytes,
             disable_bounds_checks=True,
         ),
         name=get_scope_name(cfgs),
