@@ -1331,8 +1331,21 @@ def _kernel(
             jax.lax.fori_loop(0, count, start, 0)
 
     def zero_accumulators():
-        out_ref[...] = jnp.zeros_like(out_ref)
-        sum_ref[...] = jnp.zeros_like(sum_ref)
+        # A loop: as one store per vreg the zeros were ~4K bundles (a sixth of
+        # the kernel's code) for the same stores.
+        rows = 256
+        zeros = jnp.zeros((rows, head_dim), jnp.float32)
+
+        def zero(i, carry):
+            at = pl.ds(pl.multiple_of(i * rows, rows), rows)
+            out_ref[at] = zeros
+            sum_ref[at] = zeros
+            return carry
+
+        jax.lax.fori_loop(0, out_ref.shape[0] // rows, zero, 0)
+        if tail := out_ref.shape[0] % rows:
+            out_ref[pl.ds(out_ref.shape[0] - tail, tail)] = zeros[:tail]
+            sum_ref[pl.ds(sum_ref.shape[0] - tail, tail)] = zeros[:tail]
 
     if direct:  # later chunks': in the previous chunk's `finish`
         pl.when(chunk_id == 0)(lambda: start_lists(chunk_id))
