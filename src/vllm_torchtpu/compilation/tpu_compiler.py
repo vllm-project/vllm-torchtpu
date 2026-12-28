@@ -260,6 +260,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "RAIDEN_STORAGE_TYPE",
     # Compiles the same spec-decode artifacts, just eagerly at startup.
     "SPEC_WARMUP",
+    # Opts Eagle3/MTP into bucketed device drafts and bucket-grid spec warmup.
+    # Backbone, MTP forward, and helper_compile graphs are identical; Tier-3
+    # keys eager glue graphs by StableHLO IR, so existing compile caches stay
+    # valid across toggles.
+    "TPU_SPEC_WARMUP_BUCKET_GRID",
     "TORCH_TPU_BASE_PORT",
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",

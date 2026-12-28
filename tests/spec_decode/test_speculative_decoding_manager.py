@@ -239,6 +239,43 @@ def test_propose_draft_token_ids_async_bootstrap_returns_device_tensor():
     assert kwargs["device_seed"] is seed
 
 
+def test_propose_draft_token_ids_bucketed_eagle3_takes_and_returns_chunk_lists():
+    """An Eagle3Proposer with bucketed_drafts=True takes a per-chunk device_seed
+    list and returns a per-chunk draft list; when False (or unconfigured mock),
+    it keeps the flat tensor contract."""
+    manager, _, mock_drafter = _make_manager_with_eagle3_drafter(num_reqs=3)
+    mock_drafter.bucketed_drafts = True
+    chunk_drafts = [torch.ones((8, 3), dtype=torch.int32)]
+    mock_drafter.propose.return_value = chunk_drafts
+    seeds = [torch.arange(8, dtype=torch.int32)]
+
+    result = manager.propose_draft_token_ids(
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output="SO",
+        return_device=True,
+        device_seed=seeds,
+    )
+
+    assert result is chunk_drafts
+    _, kwargs = mock_drafter.propose.call_args
+    assert kwargs["device_seed"] is seeds
+    assert kwargs["return_device"] is True
+
+    # Non-bucketed Eagle3 rejects list device_seed.
+    mock_drafter.bucketed_drafts = False
+    with pytest.raises(AssertionError):
+        manager.propose_draft_token_ids(
+            sampled_token_ids=[],
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output="SO",
+            return_device=True,
+            device_seed=seeds,
+        )
+
+
 def test_stage_and_take_draft_token_ids_snapshots_req_ids():
     # Async scheduling: stage launches the D2H copy and snapshots req_ids;
     # take is only called after the NEXT step's execute_model has already

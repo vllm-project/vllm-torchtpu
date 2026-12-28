@@ -3753,3 +3753,242 @@ def test_max_loop_bucket_clamps_to_largest_token_padding():
     proposer.runner.num_tokens_paddings = [512]
     proposer.runner.max_num_reqs = 1024
     assert proposer._max_loop_bucket() == 512
+
+
+@pytest.mark.parametrize(
+    ("env_on", "mtp_prefill_only", "has_pcp", "most_model_len", "expected"),
+    [
+        (False, False, False, None, False),
+        (True, False, False, None, True),
+        (True, True, False, None, False),
+        (True, False, True, None, False),
+        (True, False, False, 4096, False),
+    ],
+)
+def test_eagle3_bucketed_drafts_gating(
+    monkeypatch, env_on, mtp_prefill_only, has_pcp, most_model_len, expected
+):
+    """Eagle3Proposer.bucketed_drafts is opt-in via TPU_SPEC_WARMUP_BUCKET_GRID
+    and stays off for prefill-only MTP, PCP, and most_model_len."""
+    monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1" if env_on else "0")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _mtp_prefill_only=mtp_prefill_only,
+        pcp_manager=object() if has_pcp else None,
+        most_model_len=most_model_len,
+    )
+    assert proposer.bucketed_drafts is expected
+
+
+@pytest.mark.parametrize("seed_source", ["device_seed_local", "next_tokens_device"])
+def test_draft_seed_ops_full_bucket_matches_partial_under_bucketed_drafts(
+    monkeypatch, seed_source
+):
+    """Under TPU_SPEC_WARMUP_BUCKET_GRID=1, a full-bucket count (num_reqs ==
+    width) emits the identical eager op sequence and tensor shapes as partial
+    counts in the same bucket, so full-bucket steps never trigger a second
+    trace."""
+    monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1")
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(8)]
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        most_model_len=None,
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+
+    def seed_ops(num_reqs):
+        qsl = np.arange(0, 2 * num_reqs + 1, 2, dtype=np.int32)
+        chunk = _make_chunk(
+            input_ids=torch.arange(32, dtype=torch.int32),
+            position_ids=torch.arange(32, dtype=torch.int32),
+            query_start_loc_np=qsl,
+            start_index=0,
+            num_reqs=num_reqs,
+            device=device,
+            attn_ctx=SimpleNamespace(
+                query_start_loc=torch.from_numpy(np.pad(qsl, (0, 8 - num_reqs), "edge"))
+            ),
+        )
+        kwargs = (
+            {
+                "device_seed": torch.arange(100, 108, dtype=torch.int32),
+                "device_seed_is_chunk_local": True,
+            }
+            if seed_source == "device_seed_local"
+            else {"next_tokens_device": torch.full((8, 4), 7, dtype=torch.int32)}
+        )
+        with _RecordOpShapes() as rec:
+            proposer._prepare_draft_inputs(
+                chunk,
+                sampled_token_ids=None,
+                discard_sampled_tokens_req_indices=[],
+                num_rejected_tokens_np=None,
+                scheduler_output=SimpleNamespace(
+                    num_scheduled_tokens=dict.fromkeys(req_ids, 2),
+                    scheduled_spec_decode_tokens={},
+                ),
+                **kwargs,
+            )
+        return rec.ops
+
+    seed_ops(5)
+    baseline = seed_ops(5)
+    assert seed_ops(6) == baseline
+    assert seed_ops(8) == baseline
+
+
+def test_propose_bucketed_drafts_returns_padded_chunks_and_chunk_local_seeds(
+    monkeypatch,
+):
+    """With TPU_SPEC_WARMUP_BUCKET_GRID=1, propose(return_device=True) returns
+    one [p, K] tensor per chunk (no exact c.num_reqs slice) and indexes
+    per-chunk device_seed lists locally even when chunk.start_index > 0."""
+    monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1")
+    device = torch.device("cpu")
+    req_ids = ["r0", "r1", "r2", "r3", "r4"]
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        most_model_len=None,
+        input_batch=SimpleNamespace(num_reqs=5, req_ids=req_ids),
+        device=device,
+        requests={},
+        num_tokens_paddings=[8, 16],
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=None,
+        max_num_reqs=8,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    chunk0 = _make_chunk(
+        input_ids=torch.zeros(8, dtype=torch.int32, device=device),
+        position_ids=torch.arange(8, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 2, 4, 6], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((8, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        aux_hidden_states=[],
+    )
+    chunk1 = _make_chunk(
+        input_ids=torch.zeros(8, dtype=torch.int32, device=device),
+        position_ids=torch.arange(8, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        start_index=3,
+        num_reqs=2,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((8, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        aux_hidden_states=[],
+    )
+    proposer.draft_chunks = [chunk0, chunk1]
+
+    def fake_seed(ids, lti, nti):
+        out = ids.clone()
+        out[lti] = nti
+        return out
+
+    proposer._draft_seed_input_ids = fake_seed
+    proposer._forward_draft = lambda *, input_ids, **_kwargs: (
+        input_ids.to(torch.float32).unsqueeze(1) + 1.0,
+        input_ids.to(torch.float32).unsqueeze(1) + 1.0,
+    )
+    proposer._draft_gather_rows = lambda hidden, positions, last_hidden, idx: (
+        hidden[idx],
+        positions[idx],
+        last_hidden[idx],
+    )
+    proposer._draft_propose_token = lambda last_hidden: last_hidden[:, 0].to(
+        torch.int32
+    )
+
+    seed0 = torch.tensor([10, 20, 30, 0, 0, 0, 0, 0], dtype=torch.int32)
+    seed1 = torch.tensor([40, 50, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    out = proposer.propose(
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens=dict.fromkeys(req_ids, 2),
+            scheduled_spec_decode_tokens={},
+        ),
+        return_device=True,
+        device_seed=[seed0, seed1],
+    )
+
+    assert isinstance(out, list) and len(out) == 2
+    # Both chunks keep their loop bucket width p=8 (never sliced to 3 or 2).
+    assert tuple(out[0].shape) == (8, 2)
+    assert tuple(out[1].shape) == (8, 2)
+    # Chunk 0 seeds [10, 20, 30] -> step0=+1, step1=+2; chunk 1 reads local
+    # indices [0, 1] of seed1 -> [40, 50] -> [41, 42], [51, 52].
+    assert out[0][:3].tolist() == [[11, 12], [21, 22], [31, 32]]
+    assert out[1][:2].tolist() == [[41, 42], [51, 52]]
+
+
+@pytest.mark.parametrize("method", ["mtp", "eagle3"])
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
+    monkeypatch, method, uses_mrope
+):
+    """_precompile_draft_gather_rows warms every (T, p) with p <= T, aliasing
+    last_hidden to hidden for MTP and separating them for eagle3."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_args: None
+    )
+    proposer = make_proposer(draft_tp=1, method=method)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_tokens_paddings=[16, 32],
+        num_reqs_paddings=[8, 16, 32],
+        max_num_reqs=32,
+        uses_mrope=uses_mrope,
+        _hidden_states_dtype=torch.bfloat16,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    proposer._draft_hidden_size = lambda: 64
+    seen: list[tuple[int, int, tuple[int, ...], bool]] = []
+
+    def record_gather(x, positions, y, indices):
+        seen.append(
+            (int(x.shape[0]), int(indices.shape[0]), tuple(positions.shape), x is y)
+        )
+        return (x[: indices.shape[0]], positions, y[: indices.shape[0]])
+
+    proposer._draft_gather_rows = record_gather
+    proposer._precompile_draft_gather_rows()
+
+    def expected_pos(t):
+        return (3, t) if uses_mrope else (t,)
+
+    expected_alias = method == "mtp"
+    assert seen == [
+        (16, 8, expected_pos(16), expected_alias),
+        (16, 16, expected_pos(16), expected_alias),
+        (32, 8, expected_pos(32), expected_alias),
+        (32, 16, expected_pos(32), expected_alias),
+        (32, 32, expected_pos(32), expected_alias),
+    ]

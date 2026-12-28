@@ -314,6 +314,24 @@ class Eagle3Proposer:
         """
         return not self._draft_kv_shared
 
+    @property
+    def bucketed_drafts(self) -> bool:
+        """Whether async device drafts and prefill seeds stay at per-chunk
+        bucketed widths instead of slicing to exact `num_reqs`.
+
+        Opt-in via ``TPU_SPEC_WARMUP_BUCKET_GRID=1``; stays False for
+        prefill-only MTP (whose ``handoff_seed_tokens`` consumes a flat seed),
+        under PCP (whose ``localize_token_tensor_and_gather_indices`` slices
+        to ``num_valid_gathers``), and when ``most_model_len`` splits request
+        capacities across short vs long prompts.
+        """
+        return bool(
+            envs.TPU_SPEC_WARMUP_BUCKET_GRID
+            and not getattr(self.runner, "_mtp_prefill_only", False)
+            and getattr(self.runner, "pcp_manager", None) is None
+            and getattr(self.runner, "most_model_len", None) is None
+        )
+
     def load_model(self, target_model) -> None:
         """Load the draft model and share embeddings/lm_head with target.
 
@@ -1303,8 +1321,8 @@ class Eagle3Proposer:
         scheduler_output,
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
-        device_seed: torch.Tensor | None = None,
-    ) -> list[list[int]] | torch.Tensor:
+        device_seed: torch.Tensor | list[torch.Tensor] | None = None,
+    ) -> list[list[int]] | torch.Tensor | list[torch.Tensor]:
         """Generate K draft tokens per request via the eagle3 draft model.
 
         Args:
@@ -1395,6 +1413,10 @@ class Eagle3Proposer:
                     # MTP: does not use combine_hidden_states
                     target_hidden_states = chunk.hidden_states
 
+            chunk_seed_is_local = isinstance(device_seed, list)
+            chunk_device_seed = (
+                device_seed[ci] if isinstance(device_seed, list) else device_seed
+            )
             (input_ids, positions, last_token_indices, num_rejected) = (
                 self._prepare_draft_inputs(
                     chunk,
@@ -1407,7 +1429,8 @@ class Eagle3Proposer:
                         if next_tokens_per_chunk is None
                         else next_tokens_per_chunk[ci]
                     ),
-                    device_seed=device_seed,
+                    device_seed=chunk_device_seed,
+                    device_seed_is_chunk_local=chunk_seed_is_local,
                 )
             )
             rejected_per_chunk.append(num_rejected)
@@ -1564,6 +1587,10 @@ class Eagle3Proposer:
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
         if return_device:
+            if self.bucketed_drafts:
+                # One bucketed `[p, K]` tensor per chunk; never sliced to exact
+                # `c.num_reqs` (consumers fit or trim to the sampler's bucket).
+                return per_chunk_stacked
             return torch.cat(
                 [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
             )
@@ -1608,6 +1635,7 @@ class Eagle3Proposer:
         scheduler_output,
         next_tokens_device: torch.Tensor | None = None,
         device_seed: torch.Tensor | None = None,
+        device_seed_is_chunk_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray | torch.Tensor]:
         """Build draft first-pass inputs for one chunk.
 
@@ -1733,11 +1761,14 @@ class Eagle3Proposer:
             next_token_ids = torch.where(
                 overrides != INVALID_TOKEN_ID, overrides, next_token_ids
             )
-            if width > num_reqs:
+            if width > num_reqs or self.bucketed_drafts:
                 # Padding rows repeat the last real request's seed position and
                 # token (after its partial-prefill override, so the duplicate
                 # scatter writes the same value), and report no rejections.
-                # num_reqs enters as a value, not a shape.
+                # num_reqs enters as a value, not a shape. Under bucketed
+                # drafts run unconditionally even when width == num_reqs (all
+                # True no-op) so full-bucket and partial-bucket counts trace the
+                # identical graph.
                 n_dev = stage_h2d_upload(
                     runner, torch.tensor(num_reqs, dtype=torch.int64)
                 )
@@ -1758,14 +1789,16 @@ class Eagle3Proposer:
             # num_rejected_np is zeros) and last_token_indices = qsl_end-1 (set
             # above) is the last prompt position -- the correct prefill seed.
             num_rejected_out = num_rejected_np
-            # Gathered from the whole device_seed, not the chunk's slice of
-            # it, so no op has the chunk's request count as a shape.
+            # Gathered from the whole device_seed (or this chunk's bucketed
+            # seed tensor when bucketed_drafts is enabled), so no op has the
+            # chunk's request count as a shape.
             rows = np.minimum(np.arange(p), num_reqs - 1)
             last_token_indices = stage_h2d_upload(
                 runner, torch.from_numpy(last_token_indices_np[rows])
             )
+            seed_rows = rows if device_seed_is_chunk_local else start + rows
             seed = device_seed.index_select(
-                0, stage_h2d_upload(runner, torch.from_numpy(start + rows))
+                0, stage_h2d_upload(runner, torch.from_numpy(seed_rows))
             ).to(torch.int32)
             overrides = self._seed_overrides(
                 scheduler_output, req_ids, start, rows, discard_set
@@ -2235,6 +2268,8 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        if self.bucketed_drafts:
+            self._precompile_draft_gather_rows()
         self._precompile_compute_logits()
 
     def _draft_hidden_size(self) -> int:
@@ -2378,6 +2413,45 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+
+    def _precompile_draft_gather_rows(self) -> None:
+        """Warm `_draft_gather_rows` across all reachable `(T, p)` pairs so
+        mixed prefill+verify steps never compile it mid-serving (mirrors
+        `_precompile_draft_seed`)."""
+        from vllm_torchtpu.runner.tpu_runner import _rotate_precompile_sweep
+
+        runner = self.runner
+        max_loop_bucket = self._max_loop_bucket()
+        idx_sizes = sorted(
+            set(runner.num_reqs_paddings)
+            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+        )
+        hidden_size = self._draft_hidden_size()
+        pairs = _rotate_precompile_sweep(
+            [(T, p) for T in runner.num_tokens_paddings for p in idx_sizes if p <= T],
+            "drafter_gather_rows",
+        )
+        # MTP drafts (e.g. Qwen3.5, DeepSeek, Gemma4) return a single bare
+        # tensor so `last_hidden is hidden`; eagle3 returns two distinct tensors.
+        aliased_hidden = self.speculative_config.method == "mtp"
+        with runner._precompile_timed("drafter gather_rows"):
+            for T, p in pairs:
+                x = torch.zeros((T, hidden_size), dtype=runner._hidden_states_dtype).to(
+                    runner.device
+                )
+                positions = torch.zeros(
+                    (3, T) if runner.uses_mrope else (T,), dtype=torch.int32
+                ).to(runner.device)
+                y = (
+                    x
+                    if aliased_hidden
+                    else torch.zeros(
+                        (T, hidden_size), dtype=runner._hidden_states_dtype
+                    ).to(runner.device)
+                )
+                indices = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                out = self._draft_gather_rows(x, positions, y, indices)
+                synchronize_tensors(list(out))
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner

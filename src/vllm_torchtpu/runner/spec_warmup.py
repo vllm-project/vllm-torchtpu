@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import bisect
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -142,8 +144,10 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
         # (`spec_warmup_bucket_grid`), each with a short decode run and a
         # mixed verify+prefill step, covers every count serving visits.
         # Other drafters keep the full count sweep below.
-        if runner.scheduler_config.max_num_seqs > 1 and getattr(
-            getattr(runner, "drafter", None), "bucketed_drafts", False
+        if (
+            runner.scheduler_config.max_num_seqs > 1
+            and getattr(getattr(runner, "drafter", None), "bucketed_drafts", False)
+            is True
         ):
             P_small = int(runner.num_tokens_paddings[0])
             sweep = runner._spec_warmup_bucket_grid(mixed=True)
@@ -159,6 +163,27 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 runner._warmup_spec_batch(
                     int(R), P_small, greedy=False, short=True, mixed=True
                 )
+            if (
+                isinstance(getattr(runner, "drafter", None), Eagle3Proposer)
+                and getattr(runner, "speculative_config", None) is not None
+                and hasattr(runner, "_spec_verify_warm_pairs")
+            ):
+                offdiag = runner._offdiag_spec_warmup_plans(sweep)
+                if offdiag:
+                    logger.info(
+                        "spec-decode warmup: %d off-diagonal verify pairs %s",
+                        len(offdiag),
+                        [(t, r) for t, r, _ in offdiag],
+                    )
+                for _, _, draft_lens in offdiag:
+                    for greedy in (True, False):
+                        runner._warmup_spec_batch(
+                            len(draft_lens),
+                            P_small,
+                            greedy=greedy,
+                            short=True,
+                            draft_lens=draft_lens,
+                        )
         elif runner.scheduler_config.max_num_seqs > 1:
             max_reqs = int(runner.scheduler_config.max_num_seqs)
             prompt_buckets = [
@@ -184,6 +209,55 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
     logger.info("spec-decode warmup compiled %d graphs", runner.num_xla_graphs - n0)
 
 
+def offdiag_spec_warmup_plans(
+    runner: TPUModelRunner, covered_counts: Any
+) -> list[tuple[int, int, list[int]]]:
+    """Reachable ``(padded_logits_length, padded_num_reqs, draft_lens)``
+    verify shapes not hit by uniform ``1 + K`` decode steps."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    assert runner.speculative_config is not None
+    K = runner.speculative_config.num_speculative_tokens
+    max_seqs = int(runner.scheduler_config.max_num_seqs)
+    tokens_paddings = sorted(runner.num_tokens_paddings)
+    reqs_paddings = sorted(runner.num_reqs_paddings)
+    covered: set[tuple[int, int]] = set()
+    for R in (1, *covered_counts):
+        total = int(R) * (1 + K)
+        if total > tokens_paddings[-1]:
+            continue
+        t_pad = tpu_runner._get_padded_token_len(tokens_paddings, total)
+        r_pad = tpu_runner._get_padded_num_reqs_with_upper_limit(
+            int(R), runner.max_num_reqs
+        )
+        covered.add((t_pad, r_pad))
+
+    plans: list[tuple[int, int, list[int]]] = []
+    for num_tokens, num_reqs in runner._spec_verify_warm_pairs():
+        if (num_tokens, num_reqs) in covered:
+            continue
+        t_idx = bisect.bisect_left(tokens_paddings, num_tokens)
+        prev_t = tokens_paddings[t_idx - 1] if t_idx > 0 else 0
+        r_idx = bisect.bisect_left(reqs_paddings, num_reqs)
+        prev_r = reqs_paddings[r_idx - 1] if r_idx > 0 else 0
+        r_start = max(prev_r + 1, 2)
+        r_end = min(num_reqs, max_seqs, num_tokens)
+        chosen: tuple[int, int] | None = None
+        for R in range(r_start, r_end + 1):
+            lo = max(R, prev_t + 1)
+            hi = min(num_tokens, R * (1 + K))
+            if lo <= hi and hi > R:
+                chosen = (R, hi)
+                break
+        if chosen is None:
+            continue
+        R, target_len = chosen
+        extra = target_len - R
+        draft_lens = [min(K, max(0, extra - i * K)) for i in range(R)]
+        plans.append((num_tokens, num_reqs, draft_lens))
+    return plans
+
+
 def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
     """Request counts to warm: the first count at which any program bucket
     of a verify step changes (request pad, token bucket, logits-row bucket,
@@ -196,7 +270,13 @@ def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
     assert runner.speculative_config is not None
     K = runner.speculative_config.num_speculative_tokens
     drafter = runner.drafter
-    block = int(getattr(drafter, "block_size", K + 1))
+    block = int(
+        getattr(
+            drafter,
+            "block_size",
+            1 if isinstance(drafter, Eagle3Proposer) else K + 1,
+        )
+    )
     # A step holds at most max_num_seqs requests, and the input batch may
     # hold no more. runner.max_num_reqs is raised to MIN_NUM_SEQS for request
     # padding, so it caps the pad, as in serving, but not the count.
@@ -459,6 +539,7 @@ def warmup_spec_batch(
     *,
     short: bool = False,
     mixed: bool = False,
+    draft_lens: Sequence[int] | None = None,
 ) -> None:
     """Warm an nr=R decode batch: prefill R synthetic requests then decode
     them together so the multi-request fused programs are compiled.
@@ -546,9 +627,18 @@ def warmup_spec_batch(
             )
             so = SchedulerOutput.make_empty()
             so.scheduled_cached_reqs = creq
-            so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
-            so.total_num_scheduled_tokens = R * (1 + K)
-            so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
+            if draft_lens is None:
+                so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
+                so.total_num_scheduled_tokens = R * (1 + K)
+                so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
+            else:
+                so.num_scheduled_tokens = {
+                    rid: 1 + d for rid, d in zip(rids, draft_lens)
+                }
+                so.total_num_scheduled_tokens = sum(1 + d for d in draft_lens)
+                so.scheduled_spec_decode_tokens = {
+                    rid: [0] * d for rid, d in zip(rids, draft_lens) if d > 0
+                }
             assert runner.execute_model(so) is None
             runner.sample_tokens(None)
             runner.take_draft_token_ids()

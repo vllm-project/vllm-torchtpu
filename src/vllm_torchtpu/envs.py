@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT: str = ""
     SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES: int | None = None
     SPEC_WARMUP: bool = True
+    TPU_SPEC_WARMUP_BUCKET_GRID: bool = False
     RAIDEN_DISABLE_SINGLETON_WORKER: bool = True
     RAIDEN_SHM_KEY: str = ""
     RAIDEN_STORAGE_PATH: str = ""
@@ -1239,6 +1240,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run the real spec-decode dispatch once at startup so the first request
     # does not pay for those compiles. Off skips that warmup.
     "SPEC_WARMUP": env_bool("SPEC_WARMUP", default=True),
+    # Opt Eagle3/MTP drafters into bucketed device drafts (no exact-num_reqs
+    # slices in draft/mamba glue) and sweep _spec_warmup_bucket_grid +
+    # off-diagonal verify pairs instead of range(2, max_num_seqs + 1) and
+    # paddings@P_max. Default off.
+    "TPU_SPEC_WARMUP_BUCKET_GRID": env_bool(
+        "TPU_SPEC_WARMUP_BUCKET_GRID", default=False
+    ),
     # Raiden library switch, on by default. The TPU offloading connector
     # cannot run next to the raiden singleton worker, so it rejects an
     # explicit off and exports the variable as on for the raiden library.

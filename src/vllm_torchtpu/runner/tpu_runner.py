@@ -382,10 +382,56 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
+def _update_read_offsets_impl(
+    read_offsets: torch.Tensor,
+    stacked_groups: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    """Post-verify mamba read-offset scatter for every mamba group in one
+    program. ``stacked_groups`` is ``[G, width]``, ``next_tokens`` is the
+    rejection sampler output (``[>= num_reqs, K+1]``, ``INVALID_TOKEN_ID``-
+    padded), and ``num_reqs`` is a 0-d int32 tensor entering as a value, not a
+    shape, so every live count in the same padded bucket shares one program."""
+    width = stacked_groups.shape[1]
+    rows = next_tokens.shape[0]
+    if rows >= width:
+        nt = next_tokens[:width]
+    else:
+        nt = torch.nn.functional.pad(
+            next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
+        )
+    num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    valid = (
+        torch.arange(width, dtype=torch.int32, device=read_offsets.device) < num_reqs
+    )
+    offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(read_offsets.dtype)
+    num_groups = stacked_groups.shape[0]
+    indices = stacked_groups.reshape(-1).long()
+    values = offsets.repeat(num_groups) if num_groups > 1 else offsets
+    read_offsets.index_put_((indices,), values)
+    return offsets
+
+
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
+_update_read_offsets_compiled = tpu_compile(_update_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
 _spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
+
+
+def _update_read_offsets(
+    read_offsets: torch.Tensor,
+    stacked_groups: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    fn = (
+        _update_read_offsets_compiled
+        if read_offsets.device.type == "tpu"
+        else _update_read_offsets_impl
+    )
+    return fn(read_offsets, stacked_groups, next_tokens, num_reqs)
 
 
 def _reset_read_offsets(
@@ -3605,7 +3651,9 @@ class TPUModelRunner(GPUModelRunner):
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
-        bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+        bucketed = (
+            getattr(getattr(self, "drafter", None), "bucketed_drafts", False) is True
+        )
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -3682,7 +3730,9 @@ class TPUModelRunner(GPUModelRunner):
             "earlier in sample_tokens"
         )
         drafts_per_chunk = self._drafts_per_chunk(drafts, combined_real_lens)
-        bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+        bucketed = (
+            getattr(getattr(self, "drafter", None), "bucketed_drafts", False) is True
+        )
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -5700,6 +5750,25 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
             return None
+        if (
+            next_tokens is not None
+            and getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+            is True
+        ):
+            stacked = (
+                torch.stack(indices_per_group)
+                if len(indices_per_group) > 1
+                else indices_per_group[0].unsqueeze(0)
+            )
+            num_reqs_t = torch.tensor(num_reqs, dtype=torch.int32)
+            num_reqs_dev = (
+                stage_h2d_upload(self, num_reqs_t)
+                if self.mamba_slot_read_offsets.device.type == "tpu"
+                else num_reqs_t.to(self.mamba_slot_read_offsets.device)
+            )
+            return _update_read_offsets(
+                self.mamba_slot_read_offsets, stacked, next_tokens, num_reqs_dev
+            )
         offsets = torch.zeros(
             indices_per_group[0].shape[0],
             dtype=torch.int32,
@@ -6706,7 +6775,7 @@ class TPUModelRunner(GPUModelRunner):
                 # propose takes the sync seed path but reads the seed from
                 # `device_seed`.
                 device_seed: torch.Tensor | list[torch.Tensor]
-                if getattr(self._async_drafter, "bucketed_drafts", False):
+                if getattr(self._async_drafter, "bucketed_drafts", False) is True:
                     # One bucketed tensor per chunk; the drafter masks the
                     # padded tail on device (no exact-count slice here).
                     device_seed = [sel.view(-1) for sel in combined_selected_tokens]
@@ -6765,6 +6834,12 @@ class TPUModelRunner(GPUModelRunner):
             # of the whole forward again.
             if isinstance(eagle3_drafts, torch.Tensor):
                 synchronize_tensors([eagle3_drafts], wait=False)
+            elif (
+                isinstance(eagle3_drafts, list)
+                and eagle3_drafts
+                and isinstance(eagle3_drafts[0], torch.Tensor)
+            ):
+                synchronize_tensors(eagle3_drafts, wait=False)
             copy_state.fence_pending_device_work()
 
         # Save, poll and clear the KV connector only after the drafter. Its
@@ -8774,22 +8849,29 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_substitute_placeholder_token(self) -> None:
         if not self.scheduler_config.async_scheduling:
             return
-        # next_tokens source shapes the runtime produces: [num_reqs, 1] buckets
-        # from non-spec sampling (kept 2D to avoid an eager view program), plus
-        # the bounded 1D stride-(1+K) span an async drafter parks
-        # (`_async_spec_source_rows()` * (1+K); see `_park_async_spec_source`)
-        # so spec substitute doesn't recompile per real num_reqs.
-        next_shapes: list[tuple[int, ...]] = [
-            (nlen, 1) for nlen in self.num_reqs_paddings
+        # next_tokens source shapes and dtypes the runtime produces:
+        # [num_reqs, 1] int64 buckets from non-spec sampling (kept 2D to avoid
+        # an eager view program), plus the bounded 1D stride-(1+K) span an async
+        # drafter parks (`_async_spec_source_rows()` * (1+K); see
+        # `_park_async_spec_source`) so spec substitute doesn't recompile per
+        # real num_reqs. Eagle3/MTP drafts are int32 (`_draft_propose_token`),
+        # so `assemble_spec_next_tokens` and `_assemble_async_prefill_bootstrap`
+        # park an int32 source; DFlash/DSpark drafts are int64 (`argmax`).
+        next_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
+            ((nlen, 1), torch.int64) for nlen in self.num_reqs_paddings
         ]
         if self._is_async_drafter:
             assert self.speculative_config is not None
-            next_shapes.append(
-                (
-                    self._async_spec_source_rows()
-                    * (1 + self.speculative_config.num_speculative_tokens),
-                )
+            spec_shape = (
+                self._async_spec_source_rows()
+                * (1 + self.speculative_config.num_speculative_tokens),
             )
+            spec_dtype = (
+                torch.int32
+                if isinstance(getattr(self, "drafter", None), Eagle3Proposer)
+                else torch.int64
+            )
+            next_specs.append((spec_shape, spec_dtype))
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -8801,8 +8883,8 @@ class TPUModelRunner(GPUModelRunner):
                 pre_next_tokens_indices = torch.full(
                     (num_tokens,), -1, dtype=torch.int32
                 ).to(self.device)
-                for shape in next_shapes:
-                    next_tokens = torch.zeros(shape, dtype=torch.int64).to(self.device)
+                for shape, dtype in next_specs:
+                    next_tokens = torch.zeros(shape, dtype=dtype).to(self.device)
                     out = _substitute_placeholder_token(
                         input_ids,
                         cur_input_indices,
@@ -8811,7 +8893,10 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
                     logger.info(
-                        "  -- num_tokens: %d, next_len: %d", num_tokens, shape[0]
+                        "  -- num_tokens: %d, next_len: %d, dtype: %s",
+                        num_tokens,
+                        shape[0],
+                        dtype,
                     )
 
     def _precompile_rejection_sampler(self) -> None:
@@ -9707,6 +9792,11 @@ class TPUModelRunner(GPUModelRunner):
     def _warmup_spec_decode(self) -> None:
         spec_warmup.warmup_spec_decode(self)
 
+    def _offdiag_spec_warmup_plans(
+        self, covered_counts: Any
+    ) -> list[tuple[int, int, list[int]]]:
+        return spec_warmup.offdiag_spec_warmup_plans(self, covered_counts)
+
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
         return spec_warmup.spec_warmup_bucket_grid(self, mixed)
 
@@ -9739,9 +9829,10 @@ class TPUModelRunner(GPUModelRunner):
         *,
         short: bool = False,
         mixed: bool = False,
+        draft_lens: Sequence[int] | None = None,
     ) -> None:
         spec_warmup.warmup_spec_batch(
-            self, R, P, greedy=greedy, short=short, mixed=mixed
+            self, R, P, greedy=greedy, short=short, mixed=mixed, draft_lens=draft_lens
         )
 
     def _warmup_one_spec_request(

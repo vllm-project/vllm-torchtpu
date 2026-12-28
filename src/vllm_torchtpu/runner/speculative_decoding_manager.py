@@ -22,7 +22,6 @@ from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
-from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -232,7 +231,7 @@ class SpeculativeDecodingManager:
                 sampled_token_ids[:num_reqs] if sampled_token_ids else sampled_token_ids
             )
             discard = discard_sampled_tokens_req_indices or []
-            if isinstance(drafter, DFlashProposer):
+            if getattr(drafter, "bucketed_drafts", False) is True:
                 # Bucketed drafters take one seed tensor per chunk.
                 assert device_seed is None or isinstance(device_seed, list)
                 result = drafter.propose(
