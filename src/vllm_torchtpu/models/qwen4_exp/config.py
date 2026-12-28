@@ -82,6 +82,54 @@ def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
         )
 
 
+def _is_truthy_extra_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def _is_supported_qwen4_raiden_offload(vllm_config: VllmConfig) -> bool:
+    """Admits only an explicit local layer-major TPURaidenOffloadingConnector.
+
+    Rejects bare or combined --kv-offloading-size (vLLM overwrites or
+    synthesizes the connector after model checks), prefill/decode
+    disaggregation, MultiConnector, skip_draft_kv, non-unit chunks, and
+    block-major pools.
+    """
+    if vllm_config.cache_config.kv_offloading_size is not None:
+        return False
+    kv_transfer = vllm_config.kv_transfer_config
+    if kv_transfer is None:
+        return False
+    if getattr(kv_transfer, "kv_connector", None) != "TPURaidenOffloadingConnector":
+        return False
+    if getattr(kv_transfer, "kv_role", None) != "kv_both":
+        return False
+    extra = getattr(kv_transfer, "kv_connector_extra_config", None) or {}
+    cpu_bytes = extra.get("cpu_bytes_to_use")
+    if not isinstance(cpu_bytes, (int, float)) or isinstance(cpu_bytes, bool):
+        try:
+            cpu_bytes = int(cpu_bytes) if cpu_bytes is not None else 0
+        except (TypeError, ValueError):
+            return False
+    if cpu_bytes <= 0:
+        return False
+    if _is_truthy_extra_flag(extra.get("skip_draft_kv")):
+        return False
+    blocks_per_chunk = extra.get("blocks_per_chunk", 1)
+    if blocks_per_chunk != 1:
+        return False
+    if not unified_kv_layout_enabled_for_architecture(
+        vllm_config.model_config.architecture
+    ):
+        return False
+    if unified_block_major_enabled(vllm_config):
+        return False
+    return True
+
+
 def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
     """Rejects what the sparse QSA index pool does not support yet.
 
@@ -102,6 +150,8 @@ def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
             "KV pool; unset TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
         )
     kv_transfer = vllm_config.kv_transfer_config
+    if _is_supported_qwen4_raiden_offload(vllm_config):
+        return
     # DecodeBench fills the KV pool with synthetic data and its outputs are not
     # meaningful, so it may run with an index pool that stays zero.
     has_kv_connector = (
@@ -111,8 +161,10 @@ def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
     if has_kv_connector or vllm_config.cache_config.kv_offloading_size is not None:
         raise NotImplementedError(
             "Qwen4Exp sparse QSA keeps its index keys outside the KV block "
-            "pool, where KV transfer and offload connectors do not see them; "
-            "remove --kv-transfer-config and --kv-offloading-size."
+            "pool, where generic KV transfer and offload connectors do not see "
+            "them; use an explicit local TPURaidenOffloadingConnector "
+            "(kv_both, cpu_bytes_to_use, skip_draft_kv off, without "
+            "--kv-offloading-size) or remove the connector."
         )
 
 
@@ -362,9 +414,18 @@ def _verify_mtp_runtime(
         raise NotImplementedError(
             "Qwen4Exp MTP on TPU does not support --enable-hc-sp yet."
         )
-    if vllm_config.kv_transfer_config is not None:
+    if vllm_config.cache_config.kv_offloading_size is not None:
         raise NotImplementedError(
-            "Qwen4Exp MTP on TPU does not support KV transfer yet."
+            "Qwen4Exp MTP on TPU does not support --kv-offloading-size; "
+            "configure an explicit TPURaidenOffloadingConnector instead."
+        )
+    if vllm_config.kv_transfer_config is not None and not (
+        _is_supported_qwen4_raiden_offload(vllm_config)
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU supports KV transfer only with an explicit "
+            "local TPURaidenOffloadingConnector (kv_both, cpu_bytes_to_use, "
+            "skip_draft_kv off, without --kv-offloading-size)."
         )
     if draft_config.hf_config.to_dict().get("index_share_for_mtp_iteration", False):
         raise NotImplementedError(

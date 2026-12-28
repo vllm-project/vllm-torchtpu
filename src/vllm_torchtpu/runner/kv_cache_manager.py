@@ -2065,6 +2065,13 @@ class KVCacheManager:
         if not has_kv_transfer_group():
             return False
         kv_connector = get_kv_transfer_group()
+        side_caches = qsa_side_caches(self.runner)
+        if (
+            side_caches is not None
+            and side_caches.index_pools
+            and hasattr(kv_connector, "set_companion_kv_caches")
+        ):
+            kv_connector.set_companion_kv_caches(side_caches.index_pools)
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no

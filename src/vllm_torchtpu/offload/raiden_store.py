@@ -1770,6 +1770,120 @@ class RaidenOffloadingManager(OffloadingManager):
             time.sleep(0.0005)
 
 
+@dataclass(frozen=True)
+class CompanionPoolSpec:
+    """Per-kernel-page geometry of a side-tensor pool keyed on parent block IDs."""
+
+    name: str
+    count: int
+    per_kernel_page_shape: tuple[int, ...]
+    dtype: Any
+
+    @property
+    def bytes_per_kernel_page(self) -> int:
+        return math.prod(self.per_kernel_page_shape) * self.dtype.itemsize
+
+    def bytes_per_scheduler_block_per_companion(self, factor: int) -> int:
+        return factor * self.bytes_per_kernel_page
+
+    def total_bytes_per_scheduler_block(self, factor: int) -> int:
+        return self.count * self.bytes_per_scheduler_block_per_companion(factor)
+
+
+# Compressed keys of a QSA index page are packed in pairs along axis 2.
+_QSA_INDEX_POOL_PACKING = 2
+
+
+def resolve_companion_pool_specs(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    *,
+    kernel_block_size: int,
+    device_block_size: int,
+    skip_draft_kv: bool = False,
+) -> tuple[CompanionPoolSpec, ...]:
+    """Derives companion side-tensor pool specs from runtime model and KV config.
+
+    Every geometry dimension (layer count, expansion factor, compressed-key
+    blocks per kernel page, head dimension) comes from runtime metadata rather
+    than hardcoded constants.
+    """
+    del kv_cache_config, device_block_size
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    if model_config is None or hf_text_config is None:
+        return ()
+
+    indexer_budget = getattr(hf_text_config, "indexer_budget", None)
+    compress_ratio = getattr(hf_text_config, "indexer_compress_ratio", None)
+    index_head_dim = getattr(hf_text_config, "indexer_head_dim", None)
+    max_model_len = getattr(model_config, "max_model_len", 0)
+    if (
+        not isinstance(indexer_budget, int)
+        or isinstance(indexer_budget, bool)
+        or not isinstance(compress_ratio, int)
+        or isinstance(compress_ratio, bool)
+        or not isinstance(index_head_dim, int)
+        or isinstance(index_head_dim, bool)
+        or not isinstance(max_model_len, int)
+        or isinstance(max_model_len, bool)
+        or indexer_budget <= 0
+        or compress_ratio <= 0
+        or index_head_dim <= 0
+        or max_model_len <= indexer_budget
+    ):
+        return ()
+
+    layer_types = getattr(hf_text_config, "layer_types", None)
+    if not isinstance(layer_types, (list, tuple)):
+        return ()
+    target_qsa_layers = sum(
+        1 for lt in layer_types if lt in ("indexed_attention", "full_attention")
+    )
+    if target_qsa_layers <= 0:
+        return ()
+
+    draft_qsa_layers = 0
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    if (
+        spec_config is not None
+        and getattr(spec_config, "method", None) == "mtp"
+        and not skip_draft_kv
+    ):
+        draft_layers = getattr(hf_text_config, "mtp_num_hidden_layers", None)
+        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
+            draft_layers = getattr(hf_text_config, "num_nextn_predict_layers", None)
+        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
+            draft_layers = 1
+        draft_qsa_layers = int(draft_layers)
+
+    total_layers = target_qsa_layers + draft_qsa_layers
+
+    tokens_per_pair = int(compress_ratio) * _QSA_INDEX_POOL_PACKING
+    if kernel_block_size <= 0 or kernel_block_size % tokens_per_pair != 0:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: QSA companion index pool requires "
+            f"kernel_block_size ({kernel_block_size}) to be a positive multiple "
+            f"of compress_ratio * {_QSA_INDEX_POOL_PACKING} ({tokens_per_pair})"
+        )
+
+    import torch
+
+    per_kernel_page_shape = (
+        kernel_block_size // tokens_per_pair,
+        _QSA_INDEX_POOL_PACKING,
+        int(index_head_dim),
+    )
+    return (
+        CompanionPoolSpec(
+            name="qsa_index_pool",
+            count=total_layers,
+            per_kernel_page_shape=per_kernel_page_shape,
+            dtype=torch.bfloat16,
+        ),
+    )
+
+
 def derive_offload_namespace(
     vllm_config: VllmConfig,
     *,
@@ -1787,6 +1901,7 @@ def derive_offload_namespace(
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
+    companion_specs: tuple[CompanionPoolSpec, ...] = (),
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1872,6 +1987,17 @@ def derive_offload_namespace(
     if skip_draft_kv:
         # Host blocks without the drafter's arrays are a different layout.
         material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if companion_specs:
+        # Side-tensor companion arrays share the parent block ID; salt the
+        # namespace with their ordered geometry so entries never collide with
+        # layouts lacking companions or using a different companion shape.
+        material_fields += (
+            "tpu-raiden-offload-ns7-companions",
+            tuple(
+                (spec.name, spec.count, spec.per_kernel_page_shape, str(spec.dtype))
+                for spec in companion_specs
+            ),
+        )
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2301,12 +2427,14 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # backend, which is right only when the store has no storage tier:
         # with one, every save needs every worker to write its shard.
         backend_configs: Sequence[object] = (),
+        companion_pool_specs: Sequence[CompanionPoolSpec] = (),
     ):
         import numpy as np
         import torch
 
         # Set before either branch below starts the registration thread.
         self._backend_configs = list(backend_configs)
+        self._companion_pool_specs = tuple(companion_pool_specs)
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)
@@ -2371,10 +2499,31 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             per_block_shape = (block_major_contract.fragment_count,) + per_block_shape
             bytes_per_kernel_block = block_major_contract.bundle_row_bytes
 
+        expected_companions: list[tuple[str, tuple[int, ...], Any]] = [
+            (spec.name, spec.per_kernel_page_shape, spec.dtype)
+            for spec in self._companion_pool_specs
+            for _ in range(spec.count)
+        ]
+        if expected_companions:
+            assert block_major_contract is None, (
+                "companion side-tensor pools are not supported with block-major "
+                "bundling"
+            )
+            assert len(kv_caches.tensors) > len(expected_companions), (
+                "missing companion side-tensor pools during worker registration: "
+                f"total_tensors={len(kv_caches.tensors)}, "
+                f"expected_companions={len(expected_companions)}"
+            )
+            main_kv_tensors = kv_caches.tensors[: -len(expected_companions)]
+            companion_kv_tensors = kv_caches.tensors[-len(expected_companions) :]
+        else:
+            main_kv_tensors = kv_caches.tensors
+            companion_kv_tensors = []
+
         # Rebuild typed tensor views shaped by physical kernel blocks from the
         # underlying storage, ensuring leading dimensions match DMA tile layouts.
         device_tensors: list[torch.Tensor] = []
-        for kv_cache_tensor in kv_caches.tensors:
+        for kv_cache_tensor in main_kv_tensors:
             # Verify that one canonical scheduler page equals exactly
             # device_block_size_factor physical kernel rows. For hybrid models
             # using the unified pool, this confirms that all group pages are
@@ -2407,6 +2556,43 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                 torch.empty(0, dtype=kv_dtype, device=int8_view.device)
                 .set_(int8_view.untyped_storage())
                 .view((num_kernel_blocks,) + per_block_shape)
+            )
+
+        for kv_cache_tensor, (comp_name, comp_shape, comp_dtype) in zip(
+            companion_kv_tensors, expected_companions, strict=True
+        ):
+            comp_bytes_per_kernel_block = (
+                int(np.prod(comp_shape))
+                * torch.empty(0, dtype=comp_dtype).element_size()
+            )
+            assert kv_cache_tensor.page_size_bytes == (
+                device_block_size_factor * comp_bytes_per_kernel_block
+            ), (
+                f"companion {comp_name!r} canonical page size does not match "
+                f"kernel-row geometry: page={kv_cache_tensor.page_size_bytes}, "
+                f"factor={device_block_size_factor}, "
+                f"kernel_row_bytes={comp_bytes_per_kernel_block}"
+            )
+            int8_view = kv_cache_tensor.tensor
+            storage_bytes = int8_view.numel() * int8_view.element_size()
+            assert storage_bytes % comp_bytes_per_kernel_block == 0, (
+                f"companion {comp_name!r} storage must contain whole physical "
+                f"kernel blocks: storage_bytes={storage_bytes}, "
+                f"bytes_per_kernel_block={comp_bytes_per_kernel_block}"
+            )
+            num_kernel_blocks = storage_bytes // comp_bytes_per_kernel_block
+            assert num_kernel_blocks == (
+                int8_view.shape[0] * device_block_size_factor
+            ), (
+                f"companion {comp_name!r} geometry does not match physical "
+                f"kernel-block geometry: canonical={int8_view.shape[0]}, "
+                f"factor={device_block_size_factor}, "
+                f"kernel_blocks={num_kernel_blocks}"
+            )
+            device_tensors.append(
+                torch.empty(0, dtype=comp_dtype, device=int8_view.device)
+                .set_(int8_view.untyped_storage())
+                .view((num_kernel_blocks,) + comp_shape)
             )
 
         self._init_registration(
@@ -3096,6 +3282,24 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     "in the recorded KV cache specs"
                 )
             bytes_per_block_all_ranks -= draft_bytes
+        self.companion_pool_specs = resolve_companion_pool_specs(
+            vllm_config,
+            kv_cache_config,
+            kernel_block_size=kernel_block_size,
+            device_block_size=device_block_size,
+            skip_draft_kv=self.skip_draft_kv,
+        )
+        if self.companion_pool_specs:
+            if self.block_major_contract is not None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: companion side-tensor pools "
+                    "are not supported with block-major unified KV pools"
+                )
+            companion_bytes_per_rank = sum(
+                comp.total_bytes_per_scheduler_block(self.device_block_size_factor)
+                for comp in self.companion_pool_specs
+            )
+            bytes_per_block_all_ranks += companion_bytes_per_rank * self.world_size
         assert bytes_per_block_all_ranks > 0
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -3149,6 +3353,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             ),
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
             skip_draft_kv=self.skip_draft_kv,
+            companion_specs=self.companion_pool_specs,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3302,5 +3507,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 rank=rank,
                 block_major_contract=self.block_major_contract,
                 backend_configs=backend_configs,
+                companion_pool_specs=self.companion_pool_specs,
             )
         return self._worker

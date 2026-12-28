@@ -529,9 +529,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # Registered KV pool byte views whose deferred writes are dispatched before
             # recording fence events.
             self._pool_sync_tensors: list[torch.Tensor] = []
+            # Optional side-tensor companion pools (e.g. QSA index pools) bound
+            # before register_kv_caches so they register and fence atomically
+            # with the parent KV pool.
+            self._companion_kv_caches: list[torch.Tensor] = []
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
+
+    def set_companion_kv_caches(
+        self, companion_tensors: Iterable[torch.Tensor]
+    ) -> None:
+        """Bind side-tensor companion pools before `register_kv_caches`."""
+        self._companion_kv_caches = list(companion_tensors)
 
     # -- scheduler-side hooks ----------------------------------------------
     def reset_cache(self) -> bool | None:
@@ -644,7 +654,74 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 )
             )
 
-        # Retain pool tensor references to dispatch their writes during save fences.
+        companion_specs = getattr(spec, "companion_pool_specs", ())
+        expected_companions = [
+            (comp.name, comp.per_kernel_page_shape, comp.dtype)
+            for comp in companion_specs
+            for _ in range(comp.count)
+        ]
+        companions = list(getattr(self, "_companion_kv_caches", ()))
+        if len(companions) != len(expected_companions):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: expected "
+                f"{len(expected_companions)} companion side-tensor pools, got "
+                f"{len(companions)}"
+            )
+        if expected_companions:
+            factor = getattr(spec, "device_block_size_factor", 1)
+            seen_companion_ptrs: set[int] = set()
+            for idx, (comp_tensor, (comp_name, comp_shape, comp_dtype)) in enumerate(
+                zip(companions, expected_companions, strict=True)
+            ):
+                if comp_tensor.dtype != comp_dtype:
+                    raise ValueError(
+                        f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
+                        f"expected dtype {comp_dtype}, got {comp_tensor.dtype}"
+                    )
+                if tuple(comp_tensor.shape[1:]) != comp_shape:
+                    raise ValueError(
+                        f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
+                        f"expected per-page shape {comp_shape}, got "
+                        f"{tuple(comp_tensor.shape[1:])}"
+                    )
+                expected_pages = num_blocks * factor
+                if comp_tensor.shape[0] != expected_pages:
+                    raise ValueError(
+                        f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
+                        f"expected {expected_pages} pages (num_blocks={num_blocks} * "
+                        f"factor={factor}), got {comp_tensor.shape[0]}"
+                    )
+                storage = comp_tensor.untyped_storage()
+                ptr = storage.data_ptr()
+                if (
+                    ptr in pool_storages
+                    or ptr in skipped_storages
+                    or ptr in seen_companion_ptrs
+                ):
+                    raise ValueError(
+                        f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
+                        "must own a distinct backing storage"
+                    )
+                seen_companion_ptrs.add(ptr)
+                storage_bytes = storage.nbytes()
+                assert storage_bytes % num_blocks == 0, (
+                    f"companion {comp_name!r} storage must hold whole scheduler "
+                    f"blocks: storage_bytes={storage_bytes}, num_blocks={num_blocks}"
+                )
+                page_size_bytes = storage_bytes // num_blocks
+                int8_view = (
+                    torch.empty(0, dtype=torch.int8, device=comp_tensor.device)
+                    .set_(storage)
+                    .view(num_blocks, page_size_bytes)
+                )
+                pool_tensors.append(
+                    CanonicalKVCacheTensor(
+                        tensor=int8_view, page_size_bytes=page_size_bytes
+                    )
+                )
+
+        # Retain pool tensor references (including companions) to dispatch
+        # their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
 
         # One ref list per offloaded group, as vLLM's own registration builds:
