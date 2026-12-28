@@ -36,7 +36,8 @@ layer two torch ops over the armed all-reduce's mesh:
       whose qkv_proj takes `NormedRows` (ar_norm_qkv): the
       projection runs in the stats epilogue per column chunk of r on the
       rows armed for it (`stats_qkv_kernel_args`), else stats then
-      qkv_proj's own math (`quant.widen_norm_planned_matmul`).
+      qkv_proj's own math (`quant.widen_norm_planned_matmul`), or norm then
+      its matmul where that math normalizes in XLA.
 
 x is a TP partial sum. Each op decides on its static row count (the model
 branches only where the base graph does): the kernel
@@ -320,6 +321,16 @@ def _op_bodies(
         if not qkv_plan:
             normed, r = body_norm(x, residual, weight, rank)
             return rar.reference_matmul(normed, w, s), r
+        epilogues = all(
+            kernel_args(armed, rows, hidden, lo, hi, op) is not None
+            for op in ("stats", "norm")
+        )
+        if epilogues and not quant.widen_norm_matmul_kernel(qkv_plan, rows, *w.shape):
+            # qkv_proj's own math would normalize the stats epilogue's rows in
+            # XLA before its matmul: the norm epilogue writes those rows
+            # instead (the same inverse RMS, so the same bits).
+            normed, r = body_norm(x, residual, weight, rank)
+            return quant.widen_planned_matmul(normed, w, s, qkv_plan), r
         r, inv = body_stats(x, residual, rank)
         return quant.widen_norm_planned_matmul(r, inv, weight, w, s, qkv_plan), r
 
@@ -450,7 +461,8 @@ def _selftest(
     all-reduce plus the torch math (r bitwise, inv_rms and normed within
     rounding); norm_o at proj_rows the bits of o_proj's own call followed by
     norm; stats_qkv at qkv_rows stats' r and qkv_proj's own call on its
-    `NormedRows` within rounding; and, when small-row fusion is requested,
+    `NormedRows` within rounding (outside its kernel rows, the norm epilogue
+    and qkv_proj's matmul of its rows); and, when small-row fusion is requested,
     small_norm / small_norm_o / small_stats_qkv at <=32 rows. Collective over
     the TP group; a wrong rank or mesh hangs, so a timeout dumps and exits."""
     op_stats, op_norm, op_norm_o, op_stats_qkv = ops
