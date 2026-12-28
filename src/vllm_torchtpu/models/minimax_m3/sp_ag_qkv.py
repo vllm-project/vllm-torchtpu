@@ -138,7 +138,11 @@ def _make_op(mesh, widths: tuple[int, ...], tab: np.ndarray):
     specs = (P(axis),) * 5
 
     def body(q, scale, w, w_scale, rank):
-        scales = tp_all_reduce.all_gather_small(scale.astype(jnp.float32), rank, n)
+        scale = scale.astype(jnp.float32)
+        if agm.takes_scale_view(q.shape[0]):
+            scales = tp_all_reduce.all_gather_small_view(scale, rank, n)
+        else:
+            scales = tp_all_reduce.all_gather_small(scale, rank, n)
         return agm.ag_matmul(
             q, scales, w, w_scale, rank.reshape(-1)[0], tab, widths=widths
         )

@@ -148,6 +148,30 @@ def test_add_norm_quant_pipelined_matches_grid(monkeypatch, rows, call):
         np.testing.assert_array_equal(_bits(a), _bits(b))
 
 
+@pytest.mark.parametrize("rows", [256, 384, 1024])
+@pytest.mark.parametrize("blocks", [False, True])
+def test_add_norm_quant_rows_vmem_same_bits(rows, blocks):
+    """``rows_vmem`` (the copy ring's e4m3 rows left in VMEM) writes the
+    bits of the HBM rows output, and the same scales."""
+    rng = np.random.default_rng(rows + 2)
+    hidden = 512
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    if blocks:
+        update = tuple(jnp.split(update, 4, axis=1))
+    assert sp_norm._pipeline_rows(rows)
+    call = functools.partial(
+        sp_norm.add_norm_quant, shard, update, weight, eps=EPS, interpret=True
+    )
+    ref = call(res=False)
+    got = call(res=False, rows_vmem=True)
+    assert len(got) == len(ref) == 2
+    for a, b in zip(got, ref):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(_bits(a), _bits(b))
+
+
 @pytest.mark.parametrize("rows", [128, 1024])
 def test_add_norm_quant_ep_rows_are_the_rows(rows):
     """``ep_rows`` is the e4m3 rows output again, row for row, as [S, H/128,

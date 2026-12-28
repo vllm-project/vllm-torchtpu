@@ -15,7 +15,8 @@
 consumes them, over the 8 TensorCores of a tpu7x 2x2x1.
 
 Every rank holds its row shard q [R, K] (e4m3, rank r owns rows
-[r R, (r + 1) R) of the step) and the gathered per-row f32 scales [8 R, 1];
+[r R, (r + 1) R) of the step) and the gathered per-row f32 scales [8 R, 1]
+(or `tp_all_reduce.all_gather_small_view`'s lane-dense view of them);
 the result is ``bf16(dot(gather(q), w) * scale * w_scale)`` [8 R, N] with the
 rank's own weight block w [K, N]: the matmul of a sequence-parallel step's
 all-gathered activations, without waiting for the whole gather.
@@ -88,6 +89,14 @@ def applies(rows: int, k: int, n: int) -> bool:
     return _vmem_limit(rows, k, n, half // chunks(half)) <= _MAX_VMEM
 
 
+def takes_scale_view(rows: int, n_chunks: int = 4) -> bool:
+    """Whether a shard of ``rows`` rows (``n_chunks``: `ag_matmul`'s tuning)
+    can take its gathered scales as `tp_all_reduce.all_gather_small_view`'s
+    [8 m, 128] view: every row chunk's scales sit in one 128-lane row."""
+    half = rows // 2
+    return 128 % (half // chunks(half, n_chunks)) == 0
+
+
 def _vmem_limit(r: int, k: int, n: int, ch: int) -> int:
     """The weight, the row-chunk and out buffers, the gathered scales (one
     lane-padded f32 row each) and the column scales, with a margin."""
@@ -124,8 +133,10 @@ def _fused_call(
     comm: bool = True,
     n_chunks: int = 4,
     tn: int = 512,
+    view_rows: int | None = None,
 ):
-    """(rank [1], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
+    """(rank [1], q [r, k] e4m3, scale [8 r, 1] f32 (with ``view_rows`` m:
+    the [8 m, 128] view, rank j's scales flat from row j m), w [k, n] e4m3,
     w_scale [1, n] f32) -> (one bf16 [8 r, width] per column group of
     ``widths``, which split n in order; the gathered rows). ``table``: the
     flattened `layout_table` [6, 8], compiled in (no table operand to copy
@@ -140,6 +151,8 @@ def _fused_call(
     nc = chunks(h2, n_chunks)
     ch = h2 // nc  # rows per chunk = rows per matmul unit
     tn = math.gcd(n, tn)
+    if view_rows is not None and 128 % ch:
+        raise ValueError(f"{ch}-row chunks straddle the scale view's rows")
     if tn % 128:
         raise ValueError(f"{n} columns are not a multiple of 128")
     groups = len(widths)
@@ -237,26 +250,47 @@ def _fused_call(
                 o_sem.at[b, g],
             )
 
+        def chunk_scales(dst, block, local):
+            """[ch, 1] f32 scales of out rows [dst, dst + ch): rows [local,
+            local + ch) of ``block``'s shard. From the view, the chunk's lanes
+            of one row are moved to sublanes by a one-hot select and lane sum
+            (one nonzero term: the same f32 values)."""
+            if view_rows is None:
+                return s_ref[pl.ds(dst, ch), :]
+            flat = block * (view_rows * 128) + local
+            row = s_ref[pl.ds(flat // 128, 1), :]
+            lane = lax.rem(flat, 128)
+            shape = (ch, 128)
+            pick = lax.broadcasted_iota(jnp.int32, shape, 1) == (
+                lax.broadcasted_iota(jnp.int32, shape, 0) + lane
+            )
+            return jnp.sum(
+                jnp.where(pick, jnp.broadcast_to(row, shape), 0.0),
+                axis=1,
+                keepdims=True,
+            )
+
         def run_units(units):
             """Out rows [dst, dst + ch) from src rows [row, row + ch) for each
-            (src, row, dst) of ``units`` (all landed): every unit's rows are
-            copied to VMEM first, then each is multiplied as its copy lands
-            and its out copies are started once the previous unit's are
-            waited."""
+            (src, row, dst, block, local) of ``units`` (all landed; ``block``,
+            ``local``: the rows' owner and their row in its shard): every
+            unit's rows are copied to VMEM first, then each is multiplied as
+            its copy lands and its out copies are started once the previous
+            unit's are waited."""
             if not compute:
                 return
             copies = []
-            for u, (src, row, _) in enumerate(units):
+            for u, (src, row, *_) in enumerate(units):
                 cp = pltpu.make_async_copy(
                     src.at[pl.ds(row, ch)], xbuf.at[u], x_sem.at[u]
                 )
                 cp.start()
                 copies.append(cp)
-            for u, (cp, (_, _, dst)) in enumerate(zip(copies, units)):
+            for u, (cp, (_, _, dst, block, local)) in enumerate(zip(copies, units)):
                 cp.wait()
                 i = count[0]
                 b = lax.rem(i, 2)
-                s_t = s_ref[pl.ds(dst, ch), :]
+                s_t = chunk_scales(dst, block, local)
                 for j in range(n // tn):
                     acc = jnp.dot(
                         xbuf[u],
@@ -277,7 +311,7 @@ def _fused_call(
 
         def unit(block, d, c):
             row = row0(block, d, c)
-            return xg, row, row
+            return xg, row, row, block, d * h2 + c * ch
 
         ring = (ring_send, ring_recv)
         sibs = (sib_send, sib_recv)
@@ -293,7 +327,7 @@ def _fused_call(
 
         w_copy.wait()
         own = [
-            (q_ref, pl.multiple_of(d * h2 + c * ch, 32), row0(me, d, c))
+            (q_ref, d * h2 + c * ch, row0(me, d, c), me, d * h2 + c * ch)
             for d in range(2)
             for c in range(nc)
         ]
@@ -418,7 +452,9 @@ def ag_matmul(
     **tuning,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Fused call (TPU; ``interpret`` for CPU tests): q [R, K] e4m3 (this
-    rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
+    rank's rows), scale [8 R, 1] f32 (all rows, rank order) or, when
+    `takes_scale_view`, the [8 m, 128] `tp_all_reduce.all_gather_small_view`
+    of the ranks' [R, 1] scales, w [K, N] e4m3,
     w_scale [N] -> bf16 [8 R, N]; with ``widths`` (column groups splitting N
     in order, each a multiple of 128) one bf16 [8 R, width] per group. Call
     under shard_map over the 1-D mesh whose order ``tab`` describes."""
@@ -431,10 +467,20 @@ def ag_matmul(
         raise ValueError(f"ag_matmul_e4m3: column groups {groups} not multiples of 128")
     if sum(groups) != n:
         raise ValueError(f"ag_matmul_e4m3: column groups {groups} do not split {n}")
+    if scale.shape == (_N * r, 1):
+        view_rows = None
+    elif scale.shape[1:] == (128,) and scale.shape[0] % _N == 0:
+        view_rows = scale.shape[0] // _N
+        if view_rows * 128 < r or not takes_scale_view(r, tuning.get("n_chunks", 4)):
+            raise ValueError(f"ag_matmul_e4m3: scale view {scale.shape} for {r} rows")
+    else:
+        raise ValueError(f"ag_matmul_e4m3: scales {scale.shape} for {r} rows")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
     table = tuple(int(v) for v in np.asarray(tab).ravel())
-    call = _fused_call(r, k, groups, table, interpret, compute, comm, **tuning)
+    call = _fused_call(
+        r, k, groups, table, interpret, compute, comm, view_rows=view_rows, **tuning
+    )
     outs = call(rank, q, scale.astype(F32), w, ws)[:-1]
     return outs[0] if widths is None else tuple(outs)
 

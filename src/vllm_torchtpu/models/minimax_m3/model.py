@@ -119,11 +119,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
             # the router's rows) while it runs: nothing reads them before.
             self._add_norm_quant = get_add_norm_quant_op(eps)
             self._add_norm_rows = get_add_norm_quant_op(eps, res=False)
+            # For a consumer that gathers the rows itself (`sp_ag_qkv`).
+            self._add_norm_rows_vmem = get_add_norm_quant_op(
+                eps, res=False, rows_vmem=True
+            )
             self._add_res = get_add_norm_quant_op(eps, rows=False)
             if envs.TPU_MINIMAX_M3_MOE_RS_COL_PIECES:
                 # The attention norm's ops over an update in column blocks.
                 self._add_norm_rows_blocks = get_add_norm_quant_op(
                     eps, res=False, blocks=True
+                )
+                self._add_norm_rows_vmem_blocks = get_add_norm_quant_op(
+                    eps, res=False, blocks=True, rows_vmem=True
                 )
                 self._add_res_blocks = get_add_norm_quant_op(
                     eps, rows=False, blocks=True
@@ -412,7 +419,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
         and are unpacked to those words after the gather. ``shard_rows``
         (with ``fp8``) returns the e4m3 rows and scales un-gathered, as
-        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself.
+        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself (the
+        fused rows op leaves the rows in VMEM for it).
         An ``update`` in column blocks is read in place by the fused rows
         and residual ops, joined on every other path."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
@@ -449,10 +457,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
             weight = norm_hoist.gemma_weight(norm)
             if isinstance(update, tuple):
                 blocks = list(update)
-                q, scale = self._add_norm_rows_blocks(shard, blocks, weight)
+                rows_op = (
+                    self._add_norm_rows_vmem_blocks
+                    if shard_rows
+                    else self._add_norm_rows_blocks
+                )
+                q, scale = rows_op(shard, blocks, weight)
                 (shard,) = self._add_res_blocks(shard, blocks, weight)
             else:
-                q, scale = self._add_norm_rows(shard, update, weight)
+                rows_op = (
+                    self._add_norm_rows_vmem if shard_rows else self._add_norm_rows
+                )
+                q, scale = rows_op(shard, update, weight)
                 (shard,) = self._add_res(shard, update, weight)
         else:
             if update is not None:
