@@ -188,9 +188,9 @@ def replay_starts(
 ) -> Tensor | None:
     # Prefix-hit SWA replay start: prefix-hit token count minus SWA window.
     window_starts = _context_starts("deepseek_v41_window_starts", num_seqs, device)
-    # CED decoder start: max of (prompt length minus SWA window) and above.
-    decoder_starts = _context_starts("deepseek_v41_replay_starts", num_seqs, device)
     if ced_decoder:
+        # CED decoder start: max of (prompt length minus SWA window) and above.
+        decoder_starts = _context_starts("deepseek_v41_replay_starts", num_seqs, device)
         # Decoder SWA (e.g., L20..L39): DeepSeek-V4.1 model forward sets both
         # keys with `decoder_starts` >= `window_starts` from CED tail
         # narrowing; `torch.maximum` enforces the stricter bound if both exist.
@@ -198,9 +198,9 @@ def replay_starts(
             return torch.maximum(window_starts, decoder_starts)
         # Fallback when only one key is populated in ForwardContext.
         return decoder_starts if decoder_starts is not None else window_starts
-        # Encoder SWA (e.g., L0..L19), non-CED, and `non_replay_write_mask`:
-        # ignore decoder tail narrowing so full-prompt encoder SWA and
-        # compressed-KV/index-K writes only honor `deepseek_v41_window_starts`.
+    # Encoder SWA (e.g., L0..L19), non-CED, and `non_replay_write_mask`:
+    # ignore decoder tail narrowing so full-prompt encoder SWA and
+    # compressed-KV/index-K writes only honor `deepseek_v41_window_starts`.
     return window_starts
 
 

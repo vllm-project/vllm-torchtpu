@@ -398,8 +398,8 @@ def test_should_forward_paged_indexer_topk_jax_wrapper(
             q, w, k_pool, bt, sl, cu, 6, 0, 0, 1
         )
 
-    # Verify root-pool folding inside the JAX bridge avoids torch .view copies
-    # for both 3D folded pools and 2D pools, and fails fast on bad page_rows.
+    # Verify root-pool folding inside the JAX bridge for both 3D folded pools
+    # and 2D pools, and fail-fast validation on bad page_rows / ndim.
     folded_3d = jnp.arange(4 * 64 * ROW_WORDS, dtype=jnp.int32).reshape(
         4, 64, ROW_WORDS
     )
@@ -516,6 +516,72 @@ def test_should_fail_fast_when_paged_indexer_inputs_or_device_are_invalid() -> N
             candidate_block_size=16,
             candidate_topk_blocks=4,
             compress_ratio=3,
+        )
+
+    # Public wrappers must forward page_rows and preserve trailing width so
+    # indivisible pools, negative page_rows, and malformed widths fail fast.
+    with pytest.raises(ValueError, match="divisible by page_rows"):
+        dsv41_paged_indexer_topk(
+            q,
+            w,
+            torch.zeros((3, 16, ROW_WORDS), dtype=torch.int32),
+            bt,
+            sl,
+            cu,
+            topk=4,
+            page_rows=32,
+        )
+    with pytest.raises(ValueError, match="divisible by page_rows"):
+        dsv41_paged_indexer_topk_with_candidates(
+            q,
+            w,
+            torch.zeros((3, 16, ROW_WORDS), dtype=torch.int32),
+            bt,
+            sl,
+            cu,
+            topk=4,
+            candidate_block_size=16,
+            candidate_topk_blocks=4,
+            page_rows=32,
+        )
+    with pytest.raises(ValueError, match="k_pool"):
+        dsv41_paged_indexer_topk(
+            q,
+            w,
+            torch.zeros((2, 16, 64), dtype=torch.int32),
+            bt,
+            sl,
+            cu,
+            topk=4,
+            page_rows=8,
+        )
+    with pytest.raises(ValueError, match="k_pool"):
+        dsv41_paged_indexer_topk_with_candidates(
+            q,
+            w,
+            torch.zeros((2, 16, 64), dtype=torch.int32),
+            bt,
+            sl,
+            cu,
+            topk=4,
+            candidate_block_size=16,
+            candidate_topk_blocks=4,
+            page_rows=8,
+        )
+    with pytest.raises(ValueError, match="page_rows"):
+        dsv41_paged_indexer_topk(q, w, pool, bt, sl, cu, topk=4, page_rows=-8)
+    with pytest.raises(ValueError, match="page_rows"):
+        dsv41_paged_indexer_topk_with_candidates(
+            q,
+            w,
+            pool,
+            bt,
+            sl,
+            cu,
+            topk=4,
+            candidate_block_size=16,
+            candidate_topk_blocks=4,
+            page_rows=-8,
         )
 
     v6e_mesh = AbstractMesh((), (), abstract_device=AbstractDevice("TPU v6e", 1, "tpu"))

@@ -26,11 +26,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from jax.sharding import AbstractMesh, Mesh
-from jax.sharding import PartitionSpec as P
-from torch._dynamo.testing import CompileCounterWithBackend
-from torch._subclasses.fake_tensor import FakeTensorMode
-from torch_tpu._internal import pallas as tpu_pallas
+from jax.sharding import Mesh
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import override_forward_context
 from vllm.ir.ops import rms_norm
@@ -327,21 +323,13 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
         assert mask.tolist() == [True, True, True, False, False, True]
 
 
-def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
+def test_should_reexport_and_forward_kv_rope_op_in_model_layers(
     cpu_dist_ctx: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del cpu_dist_ctx
     assert meta_mod.get_kv_rope_op is rope_op_mod.get_kv_rope_op
-    recorded: list[dict[str, object]] = []
-    real_jax_op = tpu_pallas.jax_op
-
-    def _spy_jax_op(name: str, fn: Any, **kwargs: object) -> Any:
-        recorded.append({"name": name, **kwargs})
-        return real_jax_op(name, fn, **kwargs)
-
     monkeypatch.setattr(rope_op_mod, "_kv_rope_op_cache", {})
-    monkeypatch.setattr(tpu_pallas, "jax_op", _spy_jax_op)
 
     def _ref_rope_jax(x: jax.Array, cos_sin: jax.Array) -> jax.Array:
         scale = cos_sin[:, :1]
@@ -354,12 +342,8 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
     single_mesh = Mesh(np.array([jax.devices()[0]]), ("data",))
     with set_vllm_model_wrapper_context(mesh=single_mesh):
         op_single = get_kv_rope_op()
-        assert get_kv_rope_op() is op_single
-        assert len(recorded) == 1
-        assert recorded[-1]["mesh"] is None
-        assert recorded[-1]["input_partition_specs"] is None
 
-        # Verify JAX bridge forwarding without compiling Pallas on CPU.
+        # Verify JAX bridge forwarding through JaxBackedTensor without Pallas.
         x_np = np.arange(2 * 128, dtype=np.float32).reshape(2, 128)
         cs_np = np.arange(2 * 64, dtype=np.float32).reshape(2, 64)
         out = op_single(
@@ -375,27 +359,6 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
             np.asarray(out.to_numpy(), dtype=np.float32),
             np.asarray(expected, dtype=np.float32),
         )
-
-        # Verify FakeTensor + fullgraph torch.compile tracing for 2D & 3D shapes.
-        counter = CompileCounterWithBackend("aot_eager")
-        compiled = torch.compile(
-            lambda x, cs: op_single(x, cs),
-            backend=counter,
-            fullgraph=True,
-        )
-        with FakeTensorMode():
-            out_2d = compiled(
-                torch.empty((4, MAIN_HEAD_DIM), dtype=torch.bfloat16),
-                torch.empty((4, ROPE_HEAD_DIM), dtype=torch.float32),
-            )
-            assert out_2d.shape == (4, MAIN_HEAD_DIM)
-            assert out_2d.dtype == torch.bfloat16
-            out_3d = op_single(
-                torch.empty((4, 4, INDEX_HEAD_DIM), dtype=torch.bfloat16),
-                torch.empty((4, ROPE_HEAD_DIM), dtype=torch.float32),
-            )
-            assert out_3d.shape == (4, 4, INDEX_HEAD_DIM)
-        assert counter.frame_count == 1
 
         # Verify DeepseekCompressor & DeepseekV41Indexer expose kv_rope_op properties.
         assert hasattr(DeepseekCompressor, "kv_rope_op")
@@ -433,30 +396,6 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
             )
         assert comp.kv_rope_op is op_single
         assert idx.kv_rope_op is op_single
-
-    multi_mesh = AbstractMesh((2, 1), ("data", "model"))
-    swapped_mesh = AbstractMesh((1, 2), ("data", "model"))
-    # Avoid world_size=1 mismatch from cpu_dist_ctx on a 2-device AbstractMesh.
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    with set_vllm_model_wrapper_context(mesh=cast(Any, multi_mesh)):
-        op_multi = get_kv_rope_op()
-        assert get_kv_rope_op() is op_multi
-        assert op_multi is not op_single
-        assert len(recorded) == 2
-        assert recorded[-1]["mesh"] is multi_mesh
-        assert recorded[-1]["input_partition_specs"] == (P(), P())
-        with FakeTensorMode():
-            out_m = op_multi(
-                torch.empty((2, MAIN_HEAD_DIM), dtype=torch.bfloat16),
-                torch.empty((2, ROPE_HEAD_DIM), dtype=torch.float32),
-            )
-            assert out_m.shape == (2, MAIN_HEAD_DIM)
-
-    with set_vllm_model_wrapper_context(mesh=cast(Any, swapped_mesh)):
-        op_swapped = get_kv_rope_op()
-        assert op_swapped is not op_multi
-        assert len(recorded) == 3
-        assert recorded[-1]["mesh"] is swapped_mesh
 
 
 def _oracle_pair_compress(
@@ -1074,7 +1013,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del cpu_dist_ctx, cpu_cache_ops
-    # 1. IndexerCache fp8_ds_mla alignment & TpuSparseAttnIndexer fail-fast.
+    # 1. IndexerCache fp8_ds_mla alignment and unbound/empty forward behavior.
     vcfg_fp8 = _make_dsv41_vllm_config(block_size=16, index_n_heads=4, index_topk=4)
     vcfg_fp8.cache_config.cache_dtype = "fp8_ds_mla"
     with set_current_vllm_config(vcfg_fp8):
@@ -1189,9 +1128,8 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
             [-1] * 4,
         ]
 
-    # Spy on single-bank indexer ops to verify root-pool pass-through (no torch
-    # .view copy before op entry), block-max candidate_write routing, and
-    # consumer candidate expansion.
+    # Spy on single-bank indexer ops to verify root-pool pass-through,
+    # block-max candidate_write routing, and consumer candidate expansion.
     calls: list[dict[str, Any]] = []
     cand_calls: list[dict[str, Any]] = []
 
@@ -1396,6 +1334,58 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     assert calls[-1]["page_rows"] == 8
     assert calls[-1]["block_tables"].tolist() == [[1]]
     assert calls[-1]["candidate_indices"] is None
+
+    # Case D: Folded short-context pool distinguishes page_rows (8) from
+    # raw_folded.shape[1] (64) when computing max_keys:
+    # 2 * 1 * page_rows = 16 <= 24 (candidate window) < 2 * 1 * 64 = 128.
+    idx_cache.bind_kv_cache(
+        raw_folded,
+        raw_cache=raw_folded,
+        layout=(
+            (4, 16, INDEX_HEAD_DIM),
+            torch.bfloat16,
+            64 * ROW_BYTES,
+            16 * ROW_BYTES,
+        ),
+    )
+    with override_forward_context(
+        _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_small})
+    ):
+        consumer_idx.indexer_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
+            cast(torch.Tensor, w_s),
+        )
+    assert calls[-1]["k_pool"] is raw_folded
+    assert calls[-1]["page_rows"] == 8
+    assert calls[-1]["block_tables"].tolist() == [[1 * 8 + 2]]
+    assert calls[-1]["candidate_indices"] is None
+
+    # Case E: Misaligned PagedCacheRows layout (offset not divisible by page
+    # byte size) fails fast instead of silently misindexing.
+    idx_cache.bind_kv_cache(
+        raw_folded,
+        raw_cache=raw_folded,
+        layout=(
+            (4, 32, INDEX_HEAD_DIM),
+            torch.bfloat16,
+            64 * ROW_BYTES,
+            8 * ROW_BYTES,
+        ),
+    )
+    with (
+        override_forward_context(
+            _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_small})
+        ),
+        pytest.raises(ValueError, match="page-aligned block layout"),
+    ):
+        consumer_idx.indexer_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
+            cast(torch.Tensor, w_s),
+        )
 
 
 def test_should_skip_replay_window_rows_in_compressor_and_indexer_writes(

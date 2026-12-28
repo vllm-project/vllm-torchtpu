@@ -25,7 +25,6 @@ from jax.sharding import AbstractMesh, Mesh
 from jax.sharding import PartitionSpec as P
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch_tpu._internal import pallas
 
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
     get_kv_rope_op,
@@ -43,24 +42,11 @@ def _reset_kv_rope_op_cache() -> Iterator[None]:
     rope_op._kv_rope_op_cache.clear()  # noqa: SLF001 -- isolate mesh-scoped cache
 
 
-def _capture_jax_op_registrations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[dict[str, object]]:
-    recorded: list[dict[str, object]] = []
-    real_jax_op = pallas.jax_op
-
-    def _spy_jax_op(*args: object, **kwargs: object):
-        recorded.append({"name": args[0], **kwargs})
-        return real_jax_op(*args, **kwargs)
-
-    monkeypatch.setattr(pallas, "jax_op", _spy_jax_op)
-    return recorded
-
-
 def test_should_cache_and_trace_kv_rope_custom_op_across_mesh_modes(
+    jax_op_registrations: list[dict[str, object]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded = _capture_jax_op_registrations(monkeypatch)
+    recorded = jax_op_registrations
     single_mesh = Mesh(np.array([jax.devices()[0]]), ("data",))
     with set_vllm_model_wrapper_context(mesh=single_mesh):
         op_single = get_kv_rope_op()
@@ -71,8 +57,7 @@ def test_should_cache_and_trace_kv_rope_custom_op_across_mesh_modes(
 
         torch.compiler.reset()
         counter = CompileCounterWithBackend("aot_eager")
-        # Call get_kv_rope_op() inside the compiled region on a warm cache hit
-        # to guarantee Dynamo tracing never hits PartitionSpec() construction.
+        # Verify a warm cache hit traces cleanly under fullgraph=True.
         compiled = torch.compile(
             lambda x, cs: get_kv_rope_op()(x, cs), backend=counter, fullgraph=True
         )

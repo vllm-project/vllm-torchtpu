@@ -23,11 +23,12 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.indexer import (
 
 
 def _reshape_k_pool(k_pool: jax.Array, page_rows: int) -> jax.Array:
-    # Avoid PyTorch .view(-1, page_rows, ROW_WORDS) on 3D root pools before
-    # custom-op entry: passing view inputs to the compiled TPU backend adds
-    # extra strided-view copy/relayout overhead. Preserve k_pool.shape[-1] so
-    # malformed last dimensions still fail kernel validation.
-    if page_rows <= 0:
+    # Fold 2D or 3D root pools into [num_pages, page_rows, width] inside the
+    # JAX bridge instead of requiring callers to reshape before custom-op entry.
+    # Preserve k_pool.shape[-1] so malformed last dimensions fail kernel checks.
+    if page_rows < 0:
+        raise ValueError(f"page_rows must be >= 0, got {page_rows}.")
+    if page_rows == 0:
         return k_pool
     if k_pool.ndim == 3 and k_pool.shape[1] == page_rows:
         return k_pool
@@ -182,8 +183,9 @@ def dsv41_paged_indexer_topk(
 
     Scores pre-permuted split ``[even, odd]`` ``q: bf16[T, H, 128]``
     (``[q0, q2, ..., q126 | q1, q3, ..., q127]``) and ``weights: f32[T, H, 1]``
-    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (or a 2D/3D root
-    pool folded inside the JAX bridge when ``page_rows > 0``).
+    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (with
+    ``page_rows % 8 == 0``, or a 2D/3D root pool folded inside the JAX bridge
+    when ``page_rows > 0``).
     """
     return _paged_indexer_topk_op(
         q,
@@ -216,8 +218,9 @@ def dsv41_paged_indexer_topk_with_candidates(
 
     Scores pre-permuted split ``[even, odd]`` ``q: bf16[T, H, 128]``
     (``[q0, q2, ..., q126 | q1, q3, ..., q127]``) and ``weights: f32[T, H, 1]``
-    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (or a 2D/3D root
-    pool folded inside the JAX bridge when ``page_rows > 0``) with
+    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (with
+    ``page_rows % 8 == 0``, or a 2D/3D root pool folded inside the JAX bridge
+    when ``page_rows > 0``) with
     ``candidate_block_size > 0`` and ``candidate_topk_blocks > 0``.
     """
     block_size = int(candidate_block_size)
