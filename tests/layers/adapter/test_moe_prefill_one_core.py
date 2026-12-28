@@ -1291,11 +1291,43 @@ def test_shared_gate_up_body_runs_its_kernel_on_the_tail(monkeypatch):
         "shared_gate_up_quant",
         lambda *a: seen.append(a) or ("mid_q", "mid_scale"),
     )
+    monkeypatch.setattr(shared_gate_up, "unsupported_reason", lambda *a, **k: None)
     rows = (jnp.zeros((tokens, 2, 128), jnp.float8_e4m3fn), jnp.ones((tokens,)))
     gate_up = _gate_up_rows(tokens)
     args = _gate_up_body()(x, *rows, *gate_up, w2s, w2s_scale, *routed_args)
     assert seen == [gate_up]
     assert args[3:] == ("mid_q", "mid_scale", w2s, w2s_scale)
+
+
+def test_shared_gate_up_body_falls_back_where_its_tiles_do_not_divide(monkeypatch):
+    """A tail bucket that is not whole 512-row tiles (2304 = 4.5) feeds
+    combine_shared_down the XLA chain's fp8 intermediate instead of tracing
+    shared_gate_up on rows it does not take."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        combine_shared_down,
+        shared_gate_up,
+    )
+
+    tokens = 2304
+    x, _, w2s, w2s_scale, routed_args, routed = _shared_operands(tokens)
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: _SlabKernelStub(routed))
+    monkeypatch.setattr(mod, "_one_kernel_tail", lambda *shape: True)
+    monkeypatch.setattr(combine_shared_down, "build", lambda **kw: lambda *a: a)
+
+    def refuse(*a):
+        raise AssertionError("shared_gate_up traced on a bucket it refuses")
+
+    monkeypatch.setattr(shared_gate_up, "shared_gate_up_quant", refuse)
+    rows = (jnp.zeros((tokens, 2, 128), jnp.float8_e4m3fn), jnp.ones((tokens,)))
+    gate_up = _gate_up_rows(tokens)
+    args = _gate_up_body()(x, *rows, *gate_up, w2s, w2s_scale, *routed_args)
+    from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
+    want_q, want_scale = quantize_tensor(mod._shared_mid(*gate_up), w2s.dtype)
+    assert np.array_equal(
+        np.asarray(args[3], np.float32), np.asarray(want_q, np.float32)
+    )
+    assert np.array_equal(np.asarray(args[4]), np.asarray(want_scale))
 
 
 def test_shared_gate_up_body_elsewhere_is_the_runners_shared_expert(monkeypatch):

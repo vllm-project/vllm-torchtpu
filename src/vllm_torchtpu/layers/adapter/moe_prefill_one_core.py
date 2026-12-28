@@ -339,7 +339,12 @@ def _shared_body(
                 shared_gate_up,
             )
 
-            mid_q, mid_scale = shared_gate_up.shared_gate_up_quant(*gate_up)
+            if shared_gate_up.unsupported_reason(tokens, hidden, inter) is None:
+                mid_q, mid_scale = shared_gate_up.shared_gate_up_quant(*gate_up)
+            else:
+                # A bucket the gate/up kernel's row tiles do not divide: the
+                # chain it reproduces, bit for bit.
+                mid_q, mid_scale = quantize_tensor(_shared_mid(*gate_up), w2s.dtype)
         return combine_shared_down.build(
             tokens=tokens,
             topk=topk,
@@ -848,7 +853,8 @@ def gate_up_refusal(mlp: Any, quant_method: Any) -> str | None:
     gate_up = mlp.gate_up_proj
     if getattr(gate_up, PREQUANT_ATTR, None) is None:
         return "the norm leaves no fp8 rows for the shared gate_up_proj"
-    if not is_xla_fp8_projection(gate_up) or getattr(gate_up, "gather_output", False):
+    # A TP slice is fine: the op runs this rank's gate and up columns.
+    if not is_xla_fp8_projection(gate_up):
         return "the shared gate_up_proj is not a plain per-channel fp8 XLA linear"
     hidden, width = (int(n) for n in gate_up.weight.shape)
     if width != 2 * int(mlp.down_proj.weight.shape[0]):
