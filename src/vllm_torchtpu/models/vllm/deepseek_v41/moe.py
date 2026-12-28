@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -32,7 +31,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 
 # Self-contained shared MLP so `deepseek_v41` stays independent as a standalone
-# model package without coupling to legacy model packages.
+# model package without coupling to deepseek_v4 (relocation tracked in #4990).
 class _DeepseekV41SharedMLP(nn.Module):
     def __init__(
         self,
@@ -95,7 +94,6 @@ class DeepseekV41MoE(nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
-        self.tp_size = get_tensor_model_parallel_world_size()
         self.reduce_results = reduce_results
         # Attributes inspected by upstream DeepSeek-V4.1 model and weight-loader
         # hooks to confirm the non-mega-MoE, zero-redundant-expert path.
@@ -114,10 +112,10 @@ class DeepseekV41MoE(nn.Module):
                 getattr(config, "dspark_num_experts_per_tok", 0) or n_activated_experts
             )
 
-        if n_routed_experts % self.tp_size != 0:
+        if not (1 <= n_activated_experts <= n_routed_experts):
             raise ValueError(
-                f"n_routed_experts ({n_routed_experts}) must be divisible by "
-                f"tp_size ({self.tp_size})"
+                f"n_activated_experts ({n_activated_experts}) must satisfy "
+                f"1 <= n_activated_experts <= n_routed_experts ({n_routed_experts})"
             )
 
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
@@ -144,10 +142,15 @@ class DeepseekV41MoE(nn.Module):
         )
         self.gate.register_parameter("e_score_correction_bias", e_score_correction_bias)
 
-        if config.n_shared_experts is None:
+        n_shared_experts = config.n_shared_experts
+        if n_shared_experts is not None and n_shared_experts < 0:
+            raise ValueError(
+                f"n_shared_experts must be >= 0 or None, got {n_shared_experts}"
+            )
+        if not n_shared_experts:
             self.shared_experts: nn.Module | None = None
         else:
-            intermediate_size = config.moe_intermediate_size * config.n_shared_experts
+            intermediate_size = config.moe_intermediate_size * n_shared_experts
             self.shared_experts = _DeepseekV41SharedMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,

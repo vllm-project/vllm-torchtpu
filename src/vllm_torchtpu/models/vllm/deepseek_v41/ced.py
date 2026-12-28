@@ -157,7 +157,7 @@ def sync_decoder_replay_plan(
     target_tokens = int(state[1].item())
 
     if plan is None:
-        num_reqs = int(metadata.seq_lens.shape[0])
+        num_reqs = 0 if metadata is None else int(metadata.seq_lens.shape[0])
         return DecoderReplayPlan(
             indices=(),
             query_start_loc=(0,) * (num_reqs + 1),
@@ -186,6 +186,11 @@ def build_decoder_inverse_rows(
     device: torch.device | str,
 ) -> torch.Tensor:
     """Build the conflict-free ``int32[total]`` gather map for decoder outputs."""
+    if padded < 0 or total < 0 or padded < len(indices):
+        raise ValueError(
+            "Invalid decoder inverse row dimensions: "
+            f"padded={padded}, total={total}, num_indices={len(indices)}"
+        )
     kept_row_by_encoder_row = {
         encoder_row: kept_pos for kept_pos, encoder_row in enumerate(indices)
     }

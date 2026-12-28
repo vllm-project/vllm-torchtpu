@@ -20,7 +20,13 @@ from typing import Any
 
 import pytest
 import torch
-from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
@@ -34,9 +40,6 @@ from vllm_torchtpu.models.vllm.deepseek_v41 import (
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     ced as ced_mod,
 )
-from vllm_torchtpu.models.vllm.deepseek_v41 import (
-    moe as moe_mod,
-)
 
 
 def test_should_validate_prefix_replay_flags_and_decoder_replay_metadata() -> None:
@@ -45,14 +48,19 @@ def test_should_validate_prefix_replay_flags_and_decoder_replay_metadata() -> No
         prefix_caching: bool = True,
         bounded_replay: bool = True,
         pcp_size: int = 1,
-    ) -> Any:
-        return SimpleNamespace(
-            cache_config=SimpleNamespace(
+    ) -> VllmConfig:
+        cfg = VllmConfig(
+            cache_config=CacheConfig(
                 enable_prefix_caching=prefix_caching,
                 swa_bounded_replay=bounded_replay,
             ),
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
         )
+        # Assign real ParallelConfig after VllmConfig validation so pcp_size > 1
+        # does not probe physical TPU devices on CPU-only test runners.
+        cfg.parallel_config = ParallelConfig(prefill_context_parallel_size=pcp_size)
+        return cfg
 
     assert ced_mod.prefix_replay_enabled(_cfg()) is True
     assert ced_mod.prefix_replay_enabled(_cfg(), ced_enabled=False) is False
@@ -69,26 +77,122 @@ def test_should_validate_prefix_replay_flags_and_decoder_replay_metadata() -> No
         )
         is None
     )
-    bad_meta = SimpleNamespace(
-        host_schedule=HostScheduleSnapshot(
-            query_start_loc=(0, 10),
-            seq_lens=(4,),
-            prompt_lens=(4,),
-            replay_starts=(0,),
+
+
+@pytest.mark.parametrize(
+    ("window", "num_tokens", "schedule", "match"),
+    [
+        (
+            0,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 4),
+                seq_lens=(4,),
+                prompt_lens=(4,),
+                replay_starts=(0,),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(1, 4),
+                seq_lens=(4,),
+                prompt_lens=(4,),
+                replay_starts=(0,),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 4, 6),
+                seq_lens=(4,),
+                prompt_lens=(4,),
+                replay_starts=(0,),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 4),
+                seq_lens=(4,),
+                prompt_lens=(4, 4),
+                replay_starts=(0,),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 4),
+                seq_lens=(4,),
+                prompt_lens=(4,),
+                replay_starts=(0, 0),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 10),
+                seq_lens=(4,),
+                prompt_lens=(4,),
+                replay_starts=(0,),
+            ),
+            "Invalid decoder replay scheduling",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 3, 2),
+                seq_lens=(3, 2),
+                prompt_lens=(3, 2),
+                replay_starts=(0, 0),
+            ),
+            "Invalid scheduled query",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 5),
+                seq_lens=(3,),
+                prompt_lens=(3,),
+                replay_starts=(0,),
+            ),
+            "Invalid scheduled query",
+        ),
+        (
+            4,
+            8,
+            HostScheduleSnapshot(
+                query_start_loc=(0, 4),
+                seq_lens=(4,),
+                prompt_lens=(-1,),
+                replay_starts=(0,),
+            ),
+            "Invalid scheduled query",
+        ),
+    ],
+)
+def test_should_reject_invalid_decoder_replay_schedules(
+    window: int,
+    num_tokens: int,
+    schedule: HostScheduleSnapshot,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        ced_mod.plan_decoder_replay(
+            SimpleNamespace(host_schedule=schedule), window, num_tokens, (4, 8)
         )
-    )
-    with pytest.raises(ValueError, match="Invalid decoder replay scheduling"):
-        ced_mod.plan_decoder_replay(bad_meta, 4, 8, (4, 8))
-    bad_q = SimpleNamespace(
-        host_schedule=HostScheduleSnapshot(
-            query_start_loc=(0, 5),
-            seq_lens=(3,),
-            prompt_lens=(3,),
-            replay_starts=(0,),
-        )
-    )
-    with pytest.raises(ValueError, match="Invalid scheduled query"):
-        ced_mod.plan_decoder_replay(bad_q, 4, 8, (4, 8))
 
 
 def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
@@ -244,13 +348,31 @@ def test_should_sync_dp_replay_plans_and_scatter_any_rank_without_conflicts(
         padded_num_tokens=8,
         is_identity=False,
     )
+    s_none_idle = ced_mod.sync_decoder_replay_plan(None, None, 8, object())
+    assert s_none_idle == DecoderReplayPlan(
+        indices=(),
+        query_start_loc=(0,),
+        ced_replay_starts=(),
+        padded_num_tokens=8,
+        is_identity=False,
+    )
 
     peer_state = [1, 4]
     assert ced_mod.sync_decoder_replay_plan(plan, meta, 8, object()) is plan
 
     peer_state = [0, 0]
     assert ced_mod.sync_decoder_replay_plan(None, meta, 8, object()) is None
-    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 6
+    assert reduce_calls == [ced_mod.dist.ReduceOp.MAX] * 7
+
+    for bad_indices, bad_padded, bad_total in (
+        ((0, 1, 2), 2, 4),
+        ((), -1, 4),
+        ((), 2, -1),
+    ):
+        with pytest.raises(ValueError, match="Invalid decoder inverse row"):
+            build_decoder_inverse_rows(
+                bad_indices, padded=bad_padded, total=bad_total, device="cpu"
+            )
 
     inv = build_decoder_inverse_rows((1, 3), padded=4, total=5, device="cpu")
     assert inv.tolist() == [4, 0, 4, 1, 4]
@@ -337,22 +459,34 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     ):
         DeepseekV41MoE(bad_act_vcfg, prefix="layers.0.ffn")
 
-    # Routed experts not divisible by TP size fails fast.
-    bad_tp_vcfg = _make_real_vcfg({"n_routed_experts": 3})
-    with (
-        monkeypatch.context() as mp,
-        set_current_vllm_config(bad_tp_vcfg),
-        pytest.raises(ValueError, match="divisible by tp_size"),
+    # Invalid expert counts and negative n_shared_experts fail fast.
+    for bad_overrides, match in (
+        ({"n_routed_experts": 2, "num_experts_per_tok": 0}, "n_activated_experts"),
+        ({"n_routed_experts": 2, "num_experts_per_tok": 3}, "n_activated_experts"),
+        ({"n_shared_experts": -1}, "n_shared_experts"),
     ):
-        mp.setattr(moe_mod, "get_tensor_model_parallel_world_size", lambda: 2)
-        DeepseekV41MoE(bad_tp_vcfg, prefix="layers.0.ffn")
+        bad_vcfg = _make_real_vcfg(bad_overrides)
+        with (
+            set_current_vllm_config(bad_vcfg),
+            pytest.raises(ValueError, match=match),
+        ):
+            DeepseekV41MoE(bad_vcfg, prefix="layers.0.ffn")
 
-    # Shared experts with clamp + noaux_tc correction bias + draft layer override.
+    # n_shared_experts=0 disables shared_experts without building a 0-width MLP.
+    zero_shared_vcfg = _make_real_vcfg({"n_shared_experts": 0})
+    with set_current_vllm_config(zero_shared_vcfg):
+        m_zero_shared = DeepseekV41MoE(zero_shared_vcfg, prefix="layers.0.ffn")
+    assert m_zero_shared.shared_experts is None
+
+    # Shared experts with clamp + noaux_tc correction bias + non-default scaling
+    # factor + draft layer override.
     shared_clamped_vcfg = _make_real_vcfg(
         {
             "n_shared_experts": 1,
             "swiglu_limit": 7.0,
             "topk_method": "noaux_tc",
+            "routed_scaling_factor": 2.5,
+            "scoring_func": "sqrtsoftplus",
             "dspark_n_routed_experts": 4,
             "dspark_num_experts_per_tok": 2,
         }
@@ -368,10 +502,18 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     assert m_draft.n_routed_experts == 4
     assert m_draft.experts.moe_config.experts_per_token == 2
     assert m_draft.gate.e_score_correction_bias is not None
+    assert (
+        m_draft.experts.routed_experts.e_score_correction_bias
+        is m_draft.gate.e_score_correction_bias
+    )
+    assert m_draft.experts.routed_experts.scoring_func == "sqrtsoftplus"
+    assert m_draft.experts.routed_scaling_factor == 2.5
+    assert m_draft.experts.routed_experts.routed_scaling_factor == 1.0
     assert m_draft.shared_experts is not None
+    assert m_draft.shared_experts.down_proj.reduce_results is False
     assert isinstance(m_draft.shared_experts.act_fn, SiluAndMulWithClamp)
-    # Verify SwiGLU clamping matches SiluAndMulWithClamp(7.0) exactly (a wrong
-    # smaller limit like 1.0 would fail equality).
+    # Verify SwiGLU clamping matches SiluAndMulWithClamp(7.0) within tolerance
+    # (a wrong smaller limit like 1.0 would fail).
     clamp_in = torch.tensor([[100.0, 100.0]], dtype=torch.float32)
     clamped_act = m_draft.shared_experts.act_fn(clamp_in)
     with set_current_vllm_config(shared_clamped_vcfg):
@@ -380,14 +522,19 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     shared_out = m_draft.shared_experts(torch.ones((2, 16), dtype=torch.float32))
     assert shared_out.shape == (2, 16)
 
-    # Shared experts without clamp (SiluAndMul) on backbone layer.
-    shared_plain_vcfg = _make_real_vcfg({"n_shared_experts": 1, "swiglu_limit": None})
+    # Shared experts without clamp (SiluAndMul) and alternate scoring_func.
+    shared_plain_vcfg = _make_real_vcfg(
+        {"n_shared_experts": 1, "swiglu_limit": None, "scoring_func": "sigmoid"}
+    )
     with set_current_vllm_config(shared_plain_vcfg):
         m_shared = DeepseekV41MoE(shared_plain_vcfg, prefix="layers.2.ffn")
     assert m_shared.shared_experts is not None
+    assert m_shared.shared_experts.down_proj.reduce_results is False
     assert m_shared.experts.moe_config.experts_per_token == 1
+    assert m_shared.experts.routed_experts.scoring_func == "sigmoid"
     assert type(m_shared.shared_experts.act_fn) is SiluAndMul
     assert m_shared.gate.e_score_correction_bias is None
+    assert m_shared.experts.routed_experts.e_score_correction_bias is None
     assert m_shared.shared_experts(torch.ones((2, 16), dtype=torch.float32)).shape == (
         2,
         16,
