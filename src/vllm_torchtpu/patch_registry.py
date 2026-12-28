@@ -128,6 +128,15 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_hybrid_kv_load_failure_recovery", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
+    # TODO(https://github.com/vllm-project/vllm/pull/62319): Remove once the
+    # pinned vLLM saves every block of a chunked host-buffer prefill (that PR
+    # or https://github.com/vllm-project/vllm/pull/59102).
+    Patch(
+        "vllm_torchtpu.distributed.kv_transfer.nixl_host_buffer_save:"
+        "patch_nixl_host_buffer_save",
+        _ENGINE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.

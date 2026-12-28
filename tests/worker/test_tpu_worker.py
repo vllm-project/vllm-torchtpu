@@ -2833,6 +2833,7 @@ def _run_spawn_probes():
                     model_config=None,
                     parallel_config=ParallelConfig(numa_bind=False),
                     additional_config={},
+                    kv_transfer_config=None,
                 )
             process = context.Process(target=target, args=(child,), kwargs=kwargs)
             process.start()
