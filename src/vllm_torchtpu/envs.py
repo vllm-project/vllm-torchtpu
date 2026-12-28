@@ -632,6 +632,7 @@ if TYPE_CHECKING:
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
     TPU_COMPACT_PROMPT_WIRE: bool = False
+    TPU_REUSE_PROMPT_BLOCK_HASHES: int = 0
     TPU_COMPACT_SCHED_OUTPUT: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
@@ -4641,6 +4642,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # list in chunks. Exact (same token values). Both processes read it: set
     # it for the API server and the engine core alike.
     "TPU_COMPACT_PROMPT_WIRE": env_bool("TPU_COMPACT_PROMPT_WIRE", default=False),
+    # A new request takes the prefix-cache block hashes of the full prompt
+    # blocks it shares with one of this many recent requests, instead of
+    # hashing them again in the engine core's input thread before it is queued
+    # (core/prompt_hash_reuse.py). An agent turn rehashed its whole prompt,
+    # ~10 ms for 200K tokens; the shared prefix is found on the int32 ids of
+    # TPU_COMPACT_PROMPT_WIRE, so it needs that flag. Exact (same hashes).
+    # 0 = off.
+    "TPU_REUSE_PROMPT_BLOCK_HASHES": env_nonnegative_int(
+        "TPU_REUSE_PROMPT_BLOCK_HASHES", 0
+    ),
     # A request that the previous step did not schedule sends only its
     # output-token tail in CachedRequestData.all_token_ids, not its whole
     # context (core/compact_sched_output.py). With prefill spacing, every

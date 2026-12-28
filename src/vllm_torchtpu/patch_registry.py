@@ -152,6 +152,11 @@ PATCHES = (
         "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_wire",
         _ENGINE,
     ),
+    # No-op unless TPU_REUSE_PROMPT_BLOCK_HASHES.
+    Patch(
+        "vllm_torchtpu.core.prompt_hash_reuse:install_prompt_hash_reuse",
+        ("engine_core",),
+    ),
     # No-op unless VLLM_TPU_ENGINE_SWITCH_INTERVAL_US.
     Patch(
         "vllm_torchtpu.core.engine_switch_interval:set_engine_switch_interval",

@@ -251,8 +251,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_LOG_GRAPH_INPUTS",
     "TPU_HOST_PREP_REUSE_VERSION",
     "TPU_HOST_DRAFT_REUSE_TARGET_BT",
-    # Engine-core host knobs (request transport, GIL switch interval).
+    # Engine-core host knobs (request transport, prompt block hashes, GIL
+    # switch interval).
     "TPU_COMPACT_PROMPT_WIRE",
+    "TPU_REUSE_PROMPT_BLOCK_HASHES",
     "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
