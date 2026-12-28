@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Launch a single-host GLM-5.4 dummy server for token-ID requests."""
+"""Launch GLM-5.4 for token-ID requests.
+
+Use prefill or decode for the full checkpoint (set LEADER_ADDR and HOST_RANK
+on every host), or pp4 or mtp5 for the single-host 12-layer dummy model."""
 
 import argparse
 import json
@@ -24,7 +27,7 @@ from pathlib import Path
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _DEVICES = 8
-_MODES = ("pp4", "mtp5")
+_HOSTS = {"pp4": 1, "mtp5": 1, "prefill": 2, "decode": 4}
 
 
 def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
@@ -176,11 +179,13 @@ def serve_args(
     mode: str,
     *,
     gpu_memory_utilization: float,
-    hosts: int = 1,
-    load_format: str = "dummy",
+    rank: int,
+    leader: str,
+    load_format: str,
     record: bool = False,
 ) -> list[str]:
-    prefill = mode == "pp4"
+    hosts = _HOSTS[mode]
+    prefill = mode in ("pp4", "prefill")
     pp, tp = (4, 1) if prefill else (1, 2)
     local_dp = _DEVICES // (tp * pp)
     buckets = [16, 1024] if prefill else [16, 32, 48, 1024]
@@ -231,13 +236,107 @@ def serve_args(
                 f"--scheduler-cls=scripts.glm54_bench.verify_scheduler.{scheduler}",
             ]
         )
+    if hosts == 1:
+        return args
+    args.extend(
+        [
+            "--language-model-only",
+            "--enable-ep-weight-filter",
+            f"--data-parallel-address={leader}",
+            "--data-parallel-rpc-port=29500",
+        ]
+    )
+    # With the EP weight filter, prefetch only the local tensor ranges into
+    # the host page cache. Avoid demand paging remote checkpoints per tensor.
+    if load_format != "dummy":
+        args.append("--safetensors-load-strategy=prefetch")
+    if rank == 0:
+        # The profiling RPC must only be reachable from the local client.
+        bind = "127.0.0.1" if record else "0.0.0.0"
+        args.extend([f"--host={bind}", "--port=8000", "--api-server-count=1"])
+    else:
+        args.extend(["--headless", f"--data-parallel-start-rank={rank * local_dp}"])
+
     return args
+
+
+def _check_model(model: Path, mode: str) -> None:
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    if _HOSTS[mode] == 1:
+        if (
+            config.get("model_type") != "glm_loop_text"
+            or config.get("num_hidden_layers") != 12
+            or (config.get("quantization_config") or {}).get("quant_method") != "fp8"
+        ):
+            raise ValueError("Use the 12-layer FP8 model directory from prepare.py")
+        return
+    text = config.get("text_config") or config
+    quant = config.get("quantization_config") or text.get("quantization_config") or {}
+    if (
+        config.get("model_type") not in ("glm_loop", "glm_loop_text")
+        or text.get("num_hidden_layers") != 78
+        or text.get("loop_prelude_layers", 26) != 26
+        or text.get("loop_layers", 28) != 28
+        or text.get("loop_cycles", 2) != 2
+        or text.get("loop_coda_layers", 24) != 24
+        or quant.get("quant_method") != "fp8"
+    ):
+        raise ValueError("Expected a full 78-layer GLM Loop FP8 checkpoint")
+    if mode == "decode" and text.get("num_nextn_predict_layers", 1) < 1:
+        raise ValueError("Decode needs an MTP layer")
+
+
+def _host(mode: str) -> tuple[str, int]:
+    leader = os.environ.get("LEADER_ADDR", "").strip()
+    if not leader:
+        raise ValueError("Set LEADER_ADDR to host 0's address")
+    try:
+        rank = int(os.environ.get("HOST_RANK", ""))
+    except ValueError as exc:
+        raise ValueError("Set HOST_RANK to a zero-based host index") from exc
+    hosts = _HOSTS[mode]
+    if not 0 <= rank < hosts:
+        raise ValueError(f"HOST_RANK must be in [0, {hosts - 1}] for {mode}")
+    return leader, rank
+
+
+def _instrument(
+    command: list[str], overrides: dict[str, str], result_dir: Path, rank: int
+) -> None:
+    overrides.update(
+        RESULT_DIR=str(result_dir),
+        HOST_RANK=str(rank),
+        VLLM_SERVER_DEV_MODE="1",
+        USE_PHASED_PROFILER="0",
+        HOST_TRACER_LEVEL="1",
+        PYTHON_TRACER_LEVEL="0",
+        DEVICE_TRACER_LEVEL="1",
+        TPU_TRACE_MODE="TRACE_COMPUTE",
+        TPU_NUM_SPARSE_CORES_TO_TRACE="1",
+    )
+    profiler = dict(
+        profiler="torch",
+        torch_profiler_dir=str(result_dir / f"host-{rank}" / "profile"),
+    )
+    command.extend(
+        [
+            "--worker-extension-cls=scripts.glm54_bench.profile_worker.ProfileWorker",
+            "--profiler-config",
+            json.dumps(profiler),
+        ]
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, help="Directory from prepare.py")
-    parser.add_argument("--mode", choices=_MODES)
+    parser.add_argument("--model", type=Path, metavar="DIR")
+    parser.add_argument("--mode", choices=tuple(_HOSTS))
+    parser.add_argument("--load-format", choices=("auto", "safetensors", "dummy"))
+    parser.add_argument(
+        "--result-dir",
+        type=Path,
+        help="Enable benchmark instrumentation and dev RPC on an isolated network",
+    )
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
@@ -253,51 +352,70 @@ def main() -> None:
     action.add_argument("--preflight", action="store_true", help="Probe the host only")
     action.add_argument("--dry-run", action="store_true", help="Show argv without TPU")
     args = parser.parse_args()
-    overrides = launch_env(args.mode)
+    multihost = _HOSTS.get(args.mode, 1) > 1
+    if not multihost and (args.result_dir or args.load_format):
+        parser.error("--result-dir and --load-format require prefill or decode")
+    if multihost and (args.preflight or args.num_gpu_blocks_override is not None):
+        parser.error(
+            "--preflight and --num-gpu-blocks-override are single-host options"
+        )
+    mode = {"prefill": "pp4", "decode": "mtp5"}.get(args.mode, args.mode)
+    overrides = launch_env(mode, multihost=multihost)
     if args.preflight:
         os.environ.update(overrides)
-        _preflight(args.mode)
+        _preflight(mode)
         return
     if args.model is None or args.mode is None:
         parser.error("Specify --model DIR and --mode, or run --preflight alone")
-    model = args.model.resolve()
-    config = model / "config.json"
-    if not config.is_file():
-        parser.error(f"Missing {config}. Run prepare.py --output {model} first.")
-    cfg = json.loads(config.read_text(encoding="utf-8"))
-    if (
-        cfg.get("model_type") != "glm_loop_text"
-        or cfg.get("num_hidden_layers") != 12
-        or (cfg.get("quantization_config") or {}).get("quant_method") != "fp8"
-    ):
-        parser.error("Use the 12-layer FP8 model directory from prepare.py")
     if not 0 < args.gpu_memory_utilization <= 1:
         parser.error("Memory utilization must be in (0, 1]")
+    model = args.model.resolve()
+    try:
+        leader, rank = _host(args.mode) if multihost else ("", 0)
+        _check_model(model, args.mode)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     command = serve_args(
-        model, args.mode, gpu_memory_utilization=args.gpu_memory_utilization
+        model,
+        args.mode,
+        rank=rank,
+        leader=leader,
+        load_format=args.load_format or ("auto" if multihost else "dummy"),
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        record=args.result_dir is not None,
     )
     if args.num_gpu_blocks_override is not None:
         if args.num_gpu_blocks_override <= 0:
             parser.error("KV block count must be positive")
         command.append(f"--num-gpu-blocks-override={args.num_gpu_blocks_override}")
+    if args.result_dir is not None:
+        if not args.result_dir.is_absolute():
+            parser.error("--result-dir must be absolute")
+        _instrument(command, overrides, args.result_dir, rank)
+    plan = dict(argv=command, env=overrides)
     if args.dry_run:
-        sys.stdout.write(json.dumps({"argv": command, "env": overrides}) + "\n")
+        sys.stdout.write(json.dumps(plan) + "\n")
         return
-
+    if args.result_dir is not None:
+        host = args.result_dir / f"host-{rank}"
+        host.mkdir(parents=True, exist_ok=False)
+        (host / "profile").mkdir()
+        (host / "launch.json").write_text(json.dumps(plan, indent=2) + "\n")
     env = server_env(overrides)
-    # PJRT owns TPU devices until process exit. Keep it out of the launcher.
-    subprocess.run(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--mode",
-            args.mode,
-            "--preflight",
-        ],
-        env=env,
-        check=True,
-        timeout=120,
-    )
+    if not multihost:
+        # PJRT owns TPU devices until process exit. Keep it out of the launcher.
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--mode",
+                args.mode,
+                "--preflight",
+            ],
+            env=env,
+            check=True,
+            timeout=120,
+        )
     os.execve(sys.executable, command, env)
 
 

@@ -3,7 +3,7 @@
 Run the commands from the repository root. Each TPU7x host has four chips
 and eight logical devices. Use the same checkout, vLLM environment and
 checkpoint on every host. PP4 needs a torch-tpu build with stage-local
-Pallas meshes. The launchers select the performance settings for each
+Pallas meshes. The launcher selects the performance settings for each
 topology. No performance environment variables are required.
 
 | Server | Chips | PP / TP / DCP | DP global / local | EP | Compile sizes |
@@ -26,7 +26,7 @@ export LEADER_ADDR=host0 HOST_RANK=0
 MODE=prefill  # or decode
 MODEL_DIR=/models/glm-loop
 RESULT_DIR=/tmp/glm-loop-$MODE
-python scripts/glm54_bench/multihost.py --mode "$MODE" --model "$MODEL_DIR" \
+python scripts/glm54_bench/serve.py --mode "$MODE" --model "$MODEL_DIR" \
     --result-dir "$RESULT_DIR"
 ```
 
