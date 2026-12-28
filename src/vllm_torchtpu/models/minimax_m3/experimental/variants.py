@@ -231,6 +231,11 @@ KNOBS: dict[str, Knob] = {
     # (`raiden_staging.set_staging_fused_unpack`). Byte-identical KV; layouts
     # with no fused form keep the XLA unpack. Default off.
     "staging_fused_unpack": Knob(BOOL, False),
+    # Raiden Stage-3 staging on P: pack the XLA-layout rows with one Pallas
+    # kernel (kernels.staging_pack) instead of the XLA gather/concatenate/
+    # scatter (`raiden_staging.set_staging_fused_pack`). Byte-identical rows;
+    # layouts with no fused form keep the XLA pack. Default off.
+    "staging_fused_pack": Knob(BOOL, False),
     # Pallas TP all-reduce: all-reduces whose row count is in "lo-hi" run the
     # one-shot kernel (`tp_all_reduce.all_reduce_oneshot`: every rank pushes
     # its whole activation to every peer and sums the n copies in rank

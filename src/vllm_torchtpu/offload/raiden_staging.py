@@ -1074,6 +1074,41 @@ def _fused_unpack_fn(layout: StagingLayout) -> Callable | None:
     return fn
 
 
+# `set_staging_fused_pack` (MiniMax M3 model_plan `staging_fused_pack`): pack
+# XLA-layout rows with one Pallas kernel; the rows are the XLA pack's, byte for
+# byte. Set at model load, before the first `_device_programs` call; default
+# off.
+_STAGING_FUSED_PACK = False
+
+
+def set_staging_fused_pack(enabled: bool) -> None:
+    """Model opt-in: the fused Pallas pack of XLA-layout rows."""
+    global _STAGING_FUSED_PACK
+    _STAGING_FUSED_PACK = bool(enabled)
+
+
+def _fused_pack_fn(layout: StagingLayout) -> Callable | None:
+    """The one-kernel pack of an XLA-layout row (`kernels.staging_pack`)
+    when `set_staging_fused_pack` is on; None when off or when the layout has
+    no fused form. Slot-indexed and per-array block-range layouts keep the
+    XLA pack, as they keep the XLA unpack (`_fused_unpack_fn`)."""
+    if (
+        not _STAGING_FUSED_PACK
+        or layout.slot_pools
+        or any(p.blocks or p.block_offset or p.block_stride for p in layout.pools)
+    ):
+        return None
+    from vllm_torchtpu.kernels.staging_pack import make_fused_pack
+
+    fn = make_fused_pack(layout)
+    logger.info(
+        "Raiden staging pack: %s (staging_fused_pack on, layout %s)",
+        "fused Pallas kernel" if fn is not None else "XLA, no fused form",
+        layout.signature(),
+    )
+    return fn
+
+
 @functools.cache
 def _device_programs(layout: StagingLayout):
     """The compiled pack and unpack of one layout (torch_tpu only)."""
@@ -1084,7 +1119,11 @@ def _device_programs(layout: StagingLayout):
     if layout.dma:
         pack_fn, unpack_fn = make_dma_programs(layout)
     else:
-        pack_fn = make_pack_fn(layout)
+        pack_fn = _fused_pack_fn(layout)
+        if pack_fn is None:
+            pack_fn = make_pack_fn(layout)
+        else:
+            tag += "_fpack"
         unpack_fn = _fused_unpack_fn(layout)
         if unpack_fn is None:
             unpack_fn = make_unpack_fn(layout)

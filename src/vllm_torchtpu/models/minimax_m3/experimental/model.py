@@ -1973,12 +1973,14 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             model_plan.value("sampler_topp_row_chunk"),
             model_plan.value("sampler_topp_search_probes"),
         )
-        # Shared hook: the fused Pallas unpack of Raiden Stage-3 staging rows.
+        # Shared hooks: the fused Pallas pack and unpack of Raiden Stage-3
+        # staging rows.
         from vllm_torchtpu.offload import raiden_staging
 
         raiden_staging.set_staging_fused_unpack(
             model_plan.value("staging_fused_unpack")
         )
+        raiden_staging.set_staging_fused_pack(model_plan.value("staging_fused_pack"))
         # Shared hook: the SP row reduce-scatter the Pallas all-reduce arms.
         pallas_all_reduce.configure_row_reduce_scatter(
             pallas_all_reduce.RowReduceScatter(
