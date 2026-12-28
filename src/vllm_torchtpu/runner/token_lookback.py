@@ -256,6 +256,9 @@ class TokenLookbackBuffer:
         if not has_valid:
             self.current = self.dummy
             return self.current
+        from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+
+        _l6_fskip.S.n += 1
         staged = self.cpu.to(self.device, non_blocking=True)
         if self.extra_spec_cols > 0:
             if rejected_seq_idx is not None and num_rejected is not None:
