@@ -334,6 +334,8 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
     TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
+    TPU_PREFIX_AWARE_SRPF: bool = False
+    TPU_PREFIX_AWARE_SRPF_CHUNK: int = 0
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
     TPU_RAIDEN_SCHEDULER_COMPLETION: bool = False
@@ -2710,6 +2712,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a running long prefill finishes its final chunk mid-step and short
     # waiting prompts do not fill the remaining step token budget.
     "TPU_PREFIX_AWARE_STEP_FILL": env_bool("TPU_PREFIX_AWARE_STEP_FILL", default=False),
+    # Host-only. PrefixAwareScheduler: each step's token budget goes to prompt
+    # prefills in order of prompt tokens left to compute, shortest first,
+    # running prefills and admittable waiting prompts alike; a prefill with
+    # more than TPU_PREFIX_AWARE_LONG_TOKENS left takes at most
+    # TPU_PREFIX_AWARE_SRPF_CHUNK tokens (core/prefix_aware_scheduler.py).
+    "TPU_PREFIX_AWARE_SRPF": env_bool("TPU_PREFIX_AWARE_SRPF", default=False),
+    # Host-only. With TPU_PREFIX_AWARE_SRPF, each prefill's first share of a
+    # step, and the most a long prefill takes; 0 is half the step.
+    "TPU_PREFIX_AWARE_SRPF_CHUNK": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_SRPF_CHUNK", 0
+    ),
     # Offload tier: serve the whole tier hit when no KV cache group is
     # annotated as an MTP/EAGLE drafter group. The pinned vLLM then flags every
     # group as a drafter group and pops the last chunk of every tier hit (vLLM

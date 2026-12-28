@@ -1319,3 +1319,203 @@ def test_long_srpt_weight_puts_a_deep_cached_prompt_first(
     cold_first = trace.first_token_step["cold"] < trace.first_token_step["giant"]
     assert cold_first == (weight != "1")
     assert trace.computed["deep"] == 20_000
+
+
+# ---------------------------------------------------------------------------
+# Shortest remaining prefill first (TPU_PREFIX_AWARE_SRPF)
+# ---------------------------------------------------------------------------
+
+
+def _make_srpf_scheduler(
+    model_dir: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    srpf_chunk: int = STEP_BUDGET,
+    **kwargs,
+) -> PrefixAwareScheduler:
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SRPF", "1")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SRPF_CHUNK", str(srpf_chunk))
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK", "1")
+    settings = dict(
+        max_long_running=1, long_tokens=32_768, step_fill=True, hold=True, chunk=512
+    )
+    settings.update(kwargs)
+    return _make_scheduler(model_dir, monkeypatch, **settings)
+
+
+def test_srpf_refuses_short_prompts_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(NotImplementedError, match="SRPF"):
+        _make_srpf_scheduler(model_dir, monkeypatch, short_prompts="first")
+
+
+def test_srpf_gives_the_step_to_shorter_prompts_before_a_long_one(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        3: [_make_request("medium", _prompt(2, 10_000))],
+        4: [_make_request("short", _prompt(3, 1_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    # Each prompt takes what it has left, up to the whole step, shortest first;
+    # the long prefill takes what they leave instead of a 512-token chunk each.
+    assert steps[3] == {"medium": STEP_BUDGET}
+    assert steps[4] == {"short": 1_000, "medium": STEP_BUDGET - 1_000}
+    # A prompt scheduled in full holds one token for its output placeholder
+    # (async scheduling) until its output lands.
+    medium_last = 10_000 - 2 * STEP_BUDGET + 1_000
+    assert steps[5] == {"medium": medium_last, "giant": STEP_BUDGET - medium_last - 1}
+    busy = [sum(step.values()) for step in steps if step]
+    assert all(tokens >= STEP_BUDGET - 1 for tokens in busy[:-1])
+    order = sorted(trace.first_token_step, key=trace.first_token_step.get)
+    assert order == ["short", "medium", "giant"]
+    assert trace.computed == {"giant": 100_000, "medium": 10_000, "short": 1_000}
+
+
+def test_srpf_without_it_holds_shorter_prompts_to_one_chunk_beside_a_long_one(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK", "1")
+    sched = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        long_tokens=32_768,
+        step_fill=True,
+        hold=True,
+        chunk=512,
+    )
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        3: [_make_request("medium", _prompt(2, 10_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    assert trace.step_schedules[3] == {"giant": STEP_BUDGET - 512, "medium": 512}
+
+
+def test_srpf_chunk_caps_each_share_before_the_rest_goes_shortest_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch, srpf_chunk=1_024)
+    arrivals = {
+        0: [
+            _make_request("a", _prompt(1, 3_000), arrival_time=1.0),
+            _make_request("m", _prompt(2, 3_100), arrival_time=2.0),
+            _make_request("giant", _prompt(3, 40_000), arrival_time=3.0),
+        ],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    assert steps[0] == {"a": 2_048, "m": 1_024, "giant": 1_024}
+    # One share each again, then the rest in the same order to the prompts
+    # with at most LONG_TOKENS left: the giant keeps its one share.
+    assert steps[1] == {"a": 952, "m": 2_076, "giant": 1_024}
+    assert trace.computed == {"a": 3_000, "m": 3_100, "giant": 40_000}
+
+
+def test_srpf_gives_a_held_prompts_carrier_its_chunk_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch)
+    root = _prompt(1, 16_384)
+    sched.add_request(_make_request("carrier", root + _prompt(2, 3_616)))
+    assert _step_sync(sched) == {"carrier": STEP_BUDGET}
+    sched.add_request(_make_request("held", root[:12_288] + _prompt(3, 500)))
+    sched.add_request(_make_request("fresh", _prompt(4, 6_000)))
+    assert _step_sync(sched) == {"carrier": 512, "fresh": STEP_BUDGET - 512}
+
+
+def test_srpf_running_prefill_past_the_budget_gets_no_tokens(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        2: [
+            _make_request("m1", _prompt(2, 5_000), arrival_time=10.0),
+            _make_request("m2", _prompt(3, 6_000), arrival_time=11.0),
+        ],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    assert steps[2] == {"m1": STEP_BUDGET}
+    assert steps[3] == {"m1": 5_000 - STEP_BUDGET, "m2": 2 * STEP_BUDGET - 5_000}
+    assert trace.first_token_step["m2"] < trace.first_token_step["giant"]
+
+
+def test_srpf_reads_only_written_blocks_with_shared_prefixes(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch, long_tokens=8192)
+    rng = random.Random(7)
+    roots = [_prompt(900 + i, 12_288) for i in range(3)]
+    arrivals: dict[int, list[Request]] = {
+        0: [_make_request("giant", _prompt(1, 60_000))]
+    }
+    for n in range(18):
+        root = rng.choice(roots)
+        cut = rng.choice([2048, 6144, 10_240, 12_288])
+        tail_len = rng.choice([256, 1024, 4096, 10_240])
+        arrivals.setdefault(rng.randrange(0, 12), []).append(
+            _make_request(f"r{n}", root[:cut] + _prompt(950 + n, tail_len))
+        )
+    trace = _run_pipelined(sched, arrivals)
+    assert trace.reads_checked > 0
+    busy = [sum(step.values()) for step in trace.step_schedules if step]
+    assert max(busy) <= STEP_BUDGET
+
+
+def test_srpf_gives_no_share_to_a_prompt_that_loads_tier_chunks_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch)
+    sched.add_request(_make_request("giant", _prompt(1, 100_000)))
+    _step_sync(sched)
+    sched.add_request(_make_request("tiered", _prompt(2, 40_960)))
+    # Its admission would load 24,576 tier tokens before computing the rest.
+    sched._tier = SimpleNamespace()
+    sched._tier_prefix_by_request["tiered"] = 24_576
+    assert _step_sync(sched) == {"giant": STEP_BUDGET}
+    sched._tier = None
+    assert _step_sync(sched) == {"tiered": STEP_BUDGET}
+
+
+def test_srpf_step_after_an_unadmitted_waiting_share_runs_the_running_prefills(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch)
+    sched.add_request(_make_request("a", _prompt(1, 20_000)))
+    assert _step_sync(sched) == {"a": STEP_BUDGET}
+    sched.add_request(_make_request("b", _prompt(2, 6_000)))
+    kvm = sched.kv_cache_manager
+    allocate = kvm.allocate_slots
+
+    def no_blocks_for_b(request, *args, **kwargs):
+        return None if request.request_id == "b" else allocate(request, *args, **kwargs)
+
+    monkeypatch.setattr(kvm, "allocate_slots", no_blocks_for_b)
+    assert _step_sync(sched) == {}
+    assert _step_sync(sched) == {"a": STEP_BUDGET}
+    monkeypatch.setattr(kvm, "allocate_slots", allocate)
+    assert _step_sync(sched) == {"b": STEP_BUDGET}
+
+
+def test_srpf_holds_a_long_prefill_to_one_share_per_step(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch, srpf_chunk=0)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 100_000))],
+        2: [_make_request("medium", _prompt(2, 10_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    # Alone, the long prefill takes half the step (the default share).
+    assert steps[0] == {"giant": STEP_BUDGET // 2}
+    # Beside it, the medium prompt takes its share and then the rest.
+    assert steps[2] == {"medium": STEP_BUDGET // 2, "giant": STEP_BUDGET // 2}
+    assert trace.computed == {"giant": 100_000, "medium": 10_000}
