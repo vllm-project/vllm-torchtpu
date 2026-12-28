@@ -302,20 +302,10 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
 
     pool = DummyBlockPool()
     s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-    s.connector = None
 
     q = s._select_waiting_queue_for_scheduling()
     assert q is not None
     assert [r.request_id for r in q] == ["r2", "r1"]
-    assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
-
-    # _get_local_prefix_cache_hit on the promoted request reuses _paw_hit_cache
-    blocks, num_local, boundary, diverged = s._get_local_prefix_cache_hit(r2)
-    assert num_local == 640
-    assert diverged is False
     assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
 
     # Repeated scheduling step with unchanged epoch does not re-invoke coordinator
@@ -605,120 +595,6 @@ def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
     request = SimpleNamespace(status=RequestStatus.WAITING)
     assert s._reserve_prefill_lookahead(request, 2048, 1000) == 0
     assert s._step_wait_event is None
-
-
-def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
-    """vLLM 0.34 passes ``max_cache_hit_length`` (an aux-output connector's
-    bound); the override must take it, pass it on, and never reuse a memo
-    computed for a different bound."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        seen.append(max_cache_hit_length)
-        return "blocks", 7, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    r = _make_request("r", num_tokens=1000)
-    s = _make_scheduler([r], {"r": 640})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    # A memo for the default bound (num_tokens - 1) exists ...
-    assert s._prefix_warmth(r) == 640
-    # ... so the default lookup reuses it without calling the base ...
-    assert s._get_local_prefix_cache_hit(r)[1] == 640
-    assert seen == []
-    # ... but a lookup with another bound goes to the base with that bound.
-    assert s._get_local_prefix_cache_hit(r, 500)[1] == 7
-    assert seen == [500]
-
-
-def test_the_memo_skips_full_kv_event_reports_and_reads_the_event_switch(
-    monkeypatch,
-):
-    """With KV-cache events on, a request in ``full`` report mode goes to
-    vLLM's lookup, which emits its events. A request without the field (vLLM
-    sets it only for sampling requests, and reads it with the default
-    ``incremental``) reuses the memo. ``enable_kv_cache_events`` is read
-    directly, so a renamed field raises instead of serving the memo."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        seen.append(request.request_id)
-        return "blocks", 7, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    full = _make_request("full")
-    full.kv_cache_report_mode = "full"
-    pooling = _make_request("pooling")
-    s = _make_scheduler([full, pooling], {"full": 640, "pooling": 640})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = True
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    assert s._prefix_warmth(full) == 640
-    assert s._prefix_warmth(pooling) == 640
-    assert s._get_local_prefix_cache_hit(full)[1] == 7
-    assert s._get_local_prefix_cache_hit(pooling)[1] == 640
-    assert seen == ["full"]
-    del s.kv_cache_manager.enable_kv_cache_events
-    with pytest.raises(AttributeError):
-        s._get_local_prefix_cache_hit(pooling)
-
-
-def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
-    """vLLM 0.34 bounds a request's prefix cache hit by its
-    ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
-    first scored row). The memoised warmth lookup takes that bound, and the
-    admission lookup never returns a longer hit from the memo. The admission
-    lookup bounds the hit as ``get_computed_blocks`` does, so every bound at
-    or above the limit reuses the warmth memo, and a tighter bound goes to
-    vLLM's lookup."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        # vLLM's own lookup applies the request's limit.
-        seen.append(max_cache_hit_length)
-        hit = request.get_max_cache_hit_length(max_cache_hit_length)
-        return "blocks", hit, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    r = _make_request("r", num_tokens=1000, prefix_cache_hit_limit=100)
-    s = _make_scheduler([r], {"r": 900})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    assert s._prefix_warmth(r) == 100
-    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
-        r.block_hashes, 100
-    )
-    for bound in (None, 100, 500, 5000):
-        assert s._get_local_prefix_cache_hit(r, bound)[1] == 100
-    # Every one of them came from the memo.
-    assert seen == []
-    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once()
-    assert s._get_local_prefix_cache_hit(r, 50)[1] == 50
-    assert seen == [50]
 
 
 def _init_with(monkeypatch, kv_transfer_config, calls=None):

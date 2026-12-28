@@ -24,7 +24,7 @@ pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
 
 import time
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -36,9 +36,6 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
-
-if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 
 logger = init_logger("vllm." + __name__)
 
@@ -402,50 +399,6 @@ class PrefixAwareScheduler(AsyncScheduler):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0
-
-    def _get_local_prefix_cache_hit(
-        self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple["KVCacheBlocks", int, int, bool]:
-        """Serves vLLM's admission lookup from a still-exact memo, returning what
-        ``KVCacheManager.get_computed_blocks`` would; otherwise asks vLLM.
-        """
-        connector = getattr(self, "connector", None)
-        if connector is None or not connector.supports_divergent_local_hybrid_hits:
-            kvm = self.kv_cache_manager
-            epoch = self._get_prefix_cache_epoch()
-            # The test get_computed_blocks makes before it emits events.
-            # vLLM's Request sets kv_cache_report_mode only for sampling
-            # requests, and vLLM reads it with this same default.
-            if (
-                epoch is not None
-                and not (
-                    kvm.enable_kv_cache_events
-                    and getattr(request, "kv_cache_report_mode", "incremental")
-                    == "full"
-                )
-                and kvm.prefix_cache_lookup_enabled(request)
-            ):
-                # The bound KVCacheManager.get_computed_blocks applies, and the
-                # key _prefix_warmth memoises under.
-                max_len = request.get_max_cache_hit_length(max_cache_hit_length)
-                cached = self._memo_get(request, epoch, max_len)
-                if cached is not None:
-                    computed_blocks, num_new_computed_tokens, num_uncached = cached[2]
-                    shared_prefix_boundary = (
-                        num_new_computed_tokens + num_uncached if num_uncached else 0
-                    )
-                    # Fresh lists, as a fresh lookup returns; the memo itself
-                    # must never be mutated downstream.
-                    blocks = kvm.create_kv_cache_blocks(
-                        tuple(list(b) for b in computed_blocks)
-                    )
-                    return (
-                        blocks,
-                        num_new_computed_tokens,
-                        shared_prefix_boundary,
-                        False,
-                    )
-        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
     def _rank_and_warmth(
         self, request: Request
