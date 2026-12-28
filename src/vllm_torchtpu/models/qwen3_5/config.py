@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -39,9 +40,12 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     forward (``lean_aot_forward``), direct calls of single-partition programs
     (``direct_split_call``) and worker CPU pinning (``cpu_pinning``):
     at 4 concurrent decodes the step's host loop, not the device, sets the
-    decode period."""
+    decode period. In-graph RoPE (``rope_in_graph_flag``): the M-RoPE table
+    gather and the per-step relayout of its column-major table leave the
+    step."""
     additional = cast("dict[str, Any]", vllm_config.additional_config)
     additional.setdefault(cpu_pinning.KEY, True)
+    additional.setdefault(rope_in_graph_flag.KEY, True)
     section = additional.setdefault(compile_options.SECTION, {})
     # Any other type is the user's, and compile_options.get rejects it.
     if isinstance(section, dict):

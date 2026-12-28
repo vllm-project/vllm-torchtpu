@@ -19,6 +19,7 @@ import pytest
 import vllm.model_executor.models.config as models_config_mod
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.models.qwen3_5 import register
 from vllm_torchtpu.worker import cpu_pinning
@@ -71,6 +72,7 @@ def test_hook_runs_upstream_hook_and_turns_on_the_host_options(architecture):
     assert options.lean_aot_forward is True
     assert options.direct_split_call is True
     assert cpu_pinning.enabled(vllm_config) is True
+    assert rope_in_graph_flag.in_graph_enabled(vllm_config) is True
 
 
 @pytest.mark.usefixtures("registered")
@@ -84,6 +86,7 @@ def test_hook_keeps_the_users_values():
                 "direct_split_call": False,
             },
             cpu_pinning.KEY: False,
+            rope_in_graph_flag.KEY: False,
         },
     )
 
@@ -94,6 +97,7 @@ def test_hook_keeps_the_users_values():
     assert options.lean_aot_forward is False
     assert options.direct_split_call is False
     assert cpu_pinning.enabled(vllm_config) is False
+    assert rope_in_graph_flag.in_graph_enabled(vllm_config) is False
 
 
 @pytest.mark.usefixtures("registered")
