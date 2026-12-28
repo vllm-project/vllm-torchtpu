@@ -18,12 +18,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
-import jax
 import torch
 import torch.nn as nn
-from jax.sharding import PartitionSpec as P
 from torch import Tensor
-from torch.tpu import pallas
 from vllm import forward_context
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import (
@@ -32,18 +29,15 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheSpec
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.rope import rope
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
-    get_pallas_op_mesh,
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.rope_op import (
+    get_kv_rope_op,
 )
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 from .cache import DsV41CacheMixin, PagedCacheRows
 
 _DEFAULT_PAGE_SIZE: int = 16
 _SUPPORTED_HEAD_SIZES: tuple[int, ...] = (128, 512, 1024)
-_KV_ROPE_OP_NAME = "pallas::dsv41_kv_rope"
-_kv_rope_op_cache: dict[str, Any] = {}
 
 
 class AttentionBackend(VllmAttentionBackend):
@@ -91,54 +85,6 @@ class AttentionBackend(VllmAttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.BLHNC,)
-
-
-def _kv_rope_jax(
-    inputs: jax.Array,
-    cos_sin: jax.Array,
-) -> jax.Array:
-    return rope(inputs, cos_sin)
-
-
-def _fake_kv_rope(
-    inputs: Tensor,
-    cos_sin: Tensor,
-) -> Tensor:
-    del cos_sin
-    return inputs.new_empty(inputs.shape)
-
-
-def get_kv_rope_op() -> Callable[[Tensor, Tensor], Tensor]:
-    """Return cached ``pallas::dsv41_kv_rope`` op for trailing-channel RoPE.
-
-    Shapes: ``inputs=(T, D)`` or ``(T, H, D)`` bf16 with ``D % 128 == 0``,
-    ``cos_sin=(T, rotary_dim)`` f32 per-token ``[cos | sin]`` rows.
-    """
-    mesh = get_pallas_op_mesh()
-    # Avoid colliding in PyTorch's global custom-op registry across mesh modes:
-    # registering a multi-device mesh under the same name would clobber mesh=None.
-    op_name = (
-        _KV_ROPE_OP_NAME
-        if mesh is None
-        else (
-            f"{_KV_ROPE_OP_NAME}_mesh_"
-            f"{'_'.join(f'{axis}{size}' for axis, size in mesh.shape.items())}"
-        )
-    )
-    op = _kv_rope_op_cache.get(op_name)
-    if op is None:
-        # Avoid inert PartitionSpec tuples on mesh=None calls; attach replicated
-        # P() specs only when distributing across a multi-device mesh.
-        input_partition_specs = (P(), P()) if mesh is not None else None
-        op = pallas.jax_op(
-            op_name,
-            _kv_rope_jax,
-            mesh=mesh,
-            input_partition_specs=input_partition_specs,
-        )
-        op.register_fake(_fake_kv_rope)
-        _kv_rope_op_cache[op_name] = op
-    return cast(Callable[[Tensor, Tensor], Tensor], op)
 
 
 def gather_cos_sin(positions: Tensor, rotary_emb: nn.Module) -> Tensor:
@@ -252,11 +198,10 @@ def replay_starts(
             return torch.maximum(window_starts, decoder_starts)
         # Fallback when only one key is populated in ForwardContext.
         return decoder_starts if decoder_starts is not None else window_starts
-    # Encoder SWA (e.g., L0..L19), non-CED, and `non_replay_write_mask`: ignore
-    # decoder tail narrowing so full-prompt encoder SWA is preserved
-    # (`decoder_starts` is only a fallback when unit tests omit
-    # `deepseek_v41_window_starts`).
-    return window_starts if window_starts is not None else decoder_starts
+        # Encoder SWA (e.g., L0..L19), non-CED, and `non_replay_write_mask`:
+        # ignore decoder tail narrowing so full-prompt encoder SWA and
+        # compressed-KV/index-K writes only honor `deepseek_v41_window_starts`.
+    return window_starts
 
 
 def non_replay_write_mask(

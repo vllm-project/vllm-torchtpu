@@ -30,23 +30,13 @@ from jax.sharding import AbstractMesh, Mesh
 from jax.sharding import PartitionSpec as P
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.tpu import pallas as tpu_pallas
-from vllm.config import (
-    AttentionConfig,
-    CacheConfig,
-    DeviceConfig,
-    ParallelConfig,
-    SchedulerConfig,
-    VllmConfig,
-    set_current_vllm_config,
-)
-from vllm.forward_context import ForwardContext, override_forward_context
+from torch_tpu._internal import pallas as tpu_pallas
+from vllm.config import set_current_vllm_config
+from vllm.forward_context import override_forward_context
 from vllm.ir.ops import rms_norm
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.deepseek_v41 import attention as upstream_attn
 from vllm.models.deepseek_v41 import compressor as compressor_upstream
-from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.attention.backend import (
     AttentionBackend as VllmAttentionBackend,
 )
@@ -54,15 +44,47 @@ from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.core import kv_cache_planning as kcu
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
-    KVCacheConfig,
     KVCacheLayout,
     KVCacheSpec,
     MLAAttentionSpec,
 )
 
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    GIB_BYTES,
+    HIDDEN_SIZE,
+    MAIN_HEAD_DIM,
+    Q_LORA_RANK,
+    ROPE_HEAD_DIM,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    JaxBackedTensor as _JaxBackedTensor,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    RunnerTestHarness as _RunnerTestHarness,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    cpu_trailing_rope as _cpu_trailing_rope,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    forward_ctx as _forward_ctx,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    make_attn_meta as _make_attn_meta,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    make_dsv41_vllm_config as _make_dsv41_vllm_config,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    ref_paged_indexer_topk as _ref_paged_indexer_topk,
+)
+from tests.models.vllm.deepseek_v41.dsv41_test_utils import (
+    ref_paged_indexer_topk_with_candidates as _ref_paged_indexer_topk_with_candidates,
+)
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
+    rope_op as rope_op_mod,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
-    AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
 )
@@ -105,48 +127,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-GIB_BYTES: int = 1 << 30
-MAIN_HEAD_DIM: int = 512
-ROPE_HEAD_DIM: int = 64
-HIDDEN_SIZE: int = 64
-Q_LORA_RANK: int = 32
-SLIDING_WINDOW: int = 8
-KEYS_PER_WORD_ROW: int = 2
-BF16_SHIFT_BITS: int = 16
-BF16_ODD_MASK: int = -65536
-
-
-@pytest.fixture
-def cpu_dist_ctx(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    monkeypatch.setattr(current_platform, "device_name", "cpu")
-    monkeypatch.setattr(current_platform, "device_type", "cpu")
-    request.getfixturevalue("dist_ctx")
-
-
-class _JaxBackedTensor(torch.Tensor):
-    @staticmethod
-    def __new__(cls, elem: jax.Array, env: object = None) -> _JaxBackedTensor:
-        del env
-        dtype_map = {
-            jnp.dtype(jnp.int32): torch.int32,
-            jnp.dtype(jnp.bfloat16): torch.bfloat16,
-            jnp.dtype(jnp.uint8): torch.uint8,
-            jnp.dtype(jnp.float32): torch.float32,
-        }
-        shape = tuple(int(dim) for dim in elem.shape)
-        base = torch.empty(shape, dtype=dtype_map[jnp.dtype(elem.dtype)])
-        return base.as_subclass(cls)
-
-    def __init__(self, elem: jax.Array, env: object = None) -> None:
-        self._elem = elem
-        self._env = env
-
-    def to_numpy(self) -> np.ndarray:
-        return np.asarray(self._elem)
 
 
 def _init_module_bf16(module: nn.Module, seed: int) -> None:
@@ -160,113 +140,6 @@ def _init_module_bf16(module: nn.Module, seed: int) -> None:
                 param.copy_(torch.randn(param.shape, generator=gen) * 0.05)
 
 
-class _StubModelConfig:
-    def __init__(self, hf_config: DeepseekV41Config, max_model_len: int) -> None:
-        self.hf_config = hf_config
-        self.hf_text_config = hf_config
-        self.dtype = torch.bfloat16
-        self.max_model_len = max_model_len
-        self.model = "deepseek-v41"
-        self.tokenizer = "deepseek-v41"
-        self.is_hybrid = False
-        self.encoder_config = None
-        self.disable_sliding_window = False
-        self.quantization = None
-
-    def get_sliding_window(self) -> int | None:
-        return int(self.hf_config.sliding_window)
-
-
-def _make_dsv41_vllm_config(
-    *,
-    block_size: int | None = 16,
-    max_model_len: int = 256,
-    max_num_seqs: int = 4,
-    max_num_batched_tokens: int = 64,
-    index_n_heads: int = 4,
-    index_topk: int = 8,
-    tp_size: int = 1,
-    device: str = "cpu",
-) -> VllmConfig:
-    hf_cfg = DeepseekV41Config(
-        vocab_size=256,
-        hidden_size=HIDDEN_SIZE,
-        intermediate_size=128,
-        moe_intermediate_size=64,
-        num_hidden_layers=40,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        n_routed_experts=4,
-        n_shared_experts=1,
-        num_experts_per_tok=2,
-        kv_lora_rank=MAIN_HEAD_DIM - ROPE_HEAD_DIM,
-        q_lora_rank=Q_LORA_RANK,
-        qk_nope_head_dim=64,
-        qk_rope_head_dim=ROPE_HEAD_DIM,
-        v_head_dim=64,
-        head_dim=MAIN_HEAD_DIM,
-        index_n_heads=index_n_heads,
-        index_head_dim=INDEX_HEAD_DIM,
-        index_topk=index_topk,
-        sliding_window=SLIDING_WINDOW,
-        max_position_embeddings=max_model_len,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        compress_rope_theta=10000.0,
-        text_config={"rope_scaling": {"rope_type": "default"}},
-    )
-    cache_cfg = CacheConfig(block_size=block_size, cache_dtype="auto")
-    cache_cfg.kv_cache_layout = "BLHNC"
-    vcfg = VllmConfig(
-        cache_config=cache_cfg,
-        parallel_config=ParallelConfig(tensor_parallel_size=1),
-        device_config=DeviceConfig(device=device),
-        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=5),
-    )
-    vcfg.parallel_config.tensor_parallel_size = tp_size
-    vcfg.model_config = cast(Any, _StubModelConfig(hf_cfg, max_model_len))
-    vcfg.scheduler_config = SchedulerConfig(
-        max_num_seqs=max_num_seqs,
-        max_num_batched_tokens=max_num_batched_tokens,
-        max_model_len=max_model_len,
-        is_encoder_decoder=False,
-    )
-    return vcfg
-
-
-def _make_attn_meta(
-    block_tables: torch.Tensor,
-    seq_lens: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    positions: torch.Tensor | None = None,
-) -> AttentionMetadata:
-    dev = seq_lens.device
-    pos = (
-        torch.zeros(1, dtype=torch.int32, device=dev)
-        if positions is None
-        else positions
-    )
-    return AttentionMetadata(
-        input_positions=pos,
-        block_tables=block_tables.reshape(-1),
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-        request_distribution=torch.zeros(3, dtype=torch.int32, device=dev),
-    )
-
-
-def _forward_ctx(
-    attn_metadata: Any,
-    additional_kwargs: dict[str, Any] | None = None,
-) -> ForwardContext:
-    return ForwardContext(
-        no_compile_layers={},
-        attn_metadata=attn_metadata,
-        slot_mapping={},
-        additional_kwargs={} if additional_kwargs is None else dict(additional_kwargs),
-    )
-
-
 class _DummyMlaCacheLayer(DsV41CacheMixin, AttentionLayerBase):
     def __init__(self, spec: KVCacheSpec | None) -> None:
         super().__init__()
@@ -276,7 +149,7 @@ class _DummyMlaCacheLayer(DsV41CacheMixin, AttentionLayerBase):
     def get_attn_backend(self) -> type[Any]:
         return AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_spec(self, vllm_config: Any) -> KVCacheSpec | None:
         del vllm_config
         return self.spec
 
@@ -295,20 +168,6 @@ class _DummyRotaryEmb(nn.Module):
         ).reshape(max_pos, rope_dim)
 
 
-def _cpu_trailing_rope(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
-    rot_dim = cos_sin.shape[-1]
-    cs = cos_sin.float()
-    if inputs.ndim == 3:
-        cs = cs.unsqueeze(1)
-    cos, sin = cs.chunk(2, dim=-1)
-    x_rot = inputs[..., -rot_dim:].float()
-    x_even, x_odd = x_rot[..., 0::2], x_rot[..., 1::2]
-    y_even = x_even * cos - x_odd * sin
-    y_odd = x_even * sin + x_odd * cos
-    y_rot = torch.stack((y_even, y_odd), dim=-1).flatten(-2).to(inputs.dtype)
-    return torch.cat((inputs[..., :-rot_dim], y_rot), dim=-1)
-
-
 def _identity_rope_op(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
     positions = (cos_sin[:, 0] // cos_sin.shape[-1]).to(inputs.dtype)
     out = inputs.clone()
@@ -316,243 +175,6 @@ def _identity_rope_op(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tens
         positions.shape[0], *([1] * (inputs.ndim - 2))
     )
     return out
-
-
-class _RunnerTestHarness(TPUModelRunner):
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-        max_num_reqs: int = 4,
-        max_model_len: int = 256,
-    ) -> None:
-        self.vllm_config = vllm_config
-        self.cache_config = vllm_config.cache_config
-        self.model_config = vllm_config.model_config
-        self.parallel_config = vllm_config.parallel_config
-        self.scheduler_config = vllm_config.scheduler_config
-        self.speculative_config = None
-        self.device = device
-        self.kv_cache_dtype = torch.bfloat16
-        self._unified_kv_layout = False
-        self._mamba_num_blocks = None
-        self._uniform_mamba_layout = False
-        self._subpage_kernel_block_size = None
-        self.pcp_manager = None
-        self.use_spmd = False
-        self.enforce_eager = True
-        self.max_num_reqs = max_num_reqs
-        self.most_model_len = max_model_len
-        self.kv_cache_config = None
-        self.kv_caches = []
-        self.kv_cache_raw_tensors = []
-        self.shared_kv_cache_layers = {}
-        self.runner_only_attn_layers = set()
-        self.block_table_cpu = torch.zeros((max_num_reqs, 8), dtype=torch.int32)
-        self.attn_groups = []
-        self._pool_block_split = 1
-        self._mamba_copy_plan = []
-        self.bm_pool_layout = None
-        self._registered_h2d_sources = set()
-        self._free_h2d_sources = {}
-        self._unfenced_h2d_sources = []
-        self.position_ids = torch.zeros(16, dtype=torch.int32, device=device)
-        self.input_batch = SimpleNamespace(block_table=[])
-        self._precompile_dense_kv_cache_block_copies = MagicMock()
-        self._initialize_attention_kernels = MagicMock()
-        self._precompile_substitute_placeholder_token = MagicMock()
-        self._precompile_mamba_state_seed_copies = MagicMock()
-
-    def may_reinitialize_input_batch(
-        self,
-        kv_cache_config: KVCacheConfig,
-        kernel_block_sizes: list[int] | None = None,
-    ) -> None:
-        del kernel_block_sizes
-        tables = [
-            SimpleNamespace(
-                max_num_blocks_per_req=4,
-                get_cpu_tensor=lambda: torch.zeros(
-                    (self.max_num_reqs, 4), dtype=torch.int32
-                ),
-            )
-            for _ in kv_cache_config.kv_cache_groups
-        ]
-        self.input_batch = SimpleNamespace(block_table=tables)
-
-    def set_builder_context(self, ctx: AttentionMetadataBuilderContext) -> None:
-        self._attn_metadata_builder_ctx = ctx
-
-    def zero_blocks_public(self, block_ids: list[int]) -> None:
-        self._zero_block_ids(block_ids)
-
-
-@pytest.fixture
-def cpu_cache_ops(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
-    write_after_flags: list[bool] = []
-
-    def _gather(pool: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-        pool_2d = pool.reshape(-1, ROW_WORDS)
-        valid = (idx >= 0) & (idx < pool_2d.shape[0])
-        safe = idx.masked_fill(~valid, 0).long()
-        return pool_2d.index_select(0, safe).masked_fill(~valid.unsqueeze(-1), 0)
-
-    def _write(
-        bank: torch.Tensor,
-        updates: torch.Tensor,
-        slots: torch.Tensor,
-        *,
-        after: torch.Tensor | None = None,
-        page_tokens: int = 16,
-    ) -> None:
-        assert page_tokens > 0 and (page_tokens & (page_tokens - 1)) == 0, (
-            f"page_tokens must be a positive power of two; got {page_tokens}"
-        )
-        write_after_flags.append(after is not None)
-        sub = bank.view(-1, updates.shape[1])
-        loc = slots.long()
-        valid = (loc >= 0) & (loc < sub.shape[0])
-        sub[loc[valid]] = updates[valid]
-
-    def _pack_fp8(latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        base = latents[:, 0].float().nan_to_num(0.0).to(torch.int32)
-        nope = base.unsqueeze(1).expand(-1, ROW_WORDS).contiguous()
-        rope = (base + 1000).unsqueeze(1).expand(-1, 32).contiguous()
-        return nope, rope
-
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_gather_cache_rows", _gather)
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_write_sub_rows_in_place", _write)
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_pack_fp8_kv_rows", _pack_fp8)
-    return write_after_flags
-
-
-def _unpack_split_bf16_keys(words: torch.Tensor) -> torch.Tensor:
-    keys_words = words.reshape(-1, INDEX_HEAD_DIM // 2)
-    even = (keys_words << BF16_SHIFT_BITS).view(torch.float32).to(torch.bfloat16)
-    odd = (keys_words & BF16_ODD_MASK).view(torch.float32).to(torch.bfloat16)
-    return torch.cat((even, odd), dim=-1).float()
-
-
-def _ref_paged_indexer_topk(
-    q: torch.Tensor,
-    weights: torch.Tensor,
-    k_pool: torch.Tensor,
-    block_tables: torch.Tensor,
-    seq_lens: torch.Tensor,
-    cu_q_lens: torch.Tensor,
-    topk: int,
-    candidate_indices: torch.Tensor | None = None,
-    compress_ratio: int = 1,
-) -> torch.Tensor:
-    num_tokens = q.shape[0]
-    page_rows = k_pool.shape[1]
-    keys_per_page = KEYS_PER_WORD_ROW * page_rows
-    pool_keys = _unpack_split_bf16_keys(k_pool).view(
-        k_pool.shape[0], keys_per_page, INDEX_HEAD_DIM
-    )
-    out = torch.full((num_tokens, topk), -1, dtype=torch.int32, device=q.device)
-    num_seqs = seq_lens.shape[0]
-    for s in range(num_seqs):
-        start = int(cu_q_lens[s].item())
-        end = int(cu_q_lens[s + 1].item())
-        q_len = end - start
-        if q_len <= 0:
-            continue
-        seq_len = int(seq_lens[s].item())
-        ctx_base = seq_len - q_len
-        for row_i in range(start, end):
-            pos = ctx_base + (row_i - start)
-            num_valid = (pos + 1) // compress_ratio
-            if candidate_indices is not None:
-                cands = candidate_indices[row_i].tolist()
-                valid_pos = [c for c in cands if 0 <= c < num_valid]
-            else:
-                valid_pos = list(range(num_valid))
-            if not valid_pos:
-                continue
-            scored: list[tuple[float, int]] = []
-            q_row = q[row_i].float()
-            w_row = weights[row_i].float().squeeze(-1)
-            for kp in valid_pos:
-                page_col = kp // keys_per_page
-                in_page = kp % keys_per_page
-                phys_page = int(block_tables[s, page_col].item())
-                k_vec = pool_keys[phys_page, in_page]
-                dot = torch.relu(q_row @ k_vec)
-                score = float((dot * w_row).sum().item())
-                scored.append((score, kp))
-            scored.sort(key=lambda pair: (-pair[0], pair[1]))
-            chosen = [kp for _, kp in scored[:topk]]
-            out[row_i, : len(chosen)] = torch.tensor(
-                chosen, dtype=torch.int32, device=q.device
-            )
-    return out
-
-
-def _ref_paged_indexer_topk_with_candidates(
-    q: torch.Tensor,
-    weights: torch.Tensor,
-    k_pool: torch.Tensor,
-    block_tables: torch.Tensor,
-    seq_lens: torch.Tensor,
-    cu_q_lens: torch.Tensor,
-    topk: int,
-    candidate_block_size: int,
-    candidate_topk_blocks: int,
-    compress_ratio: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    num_tokens = q.shape[0]
-    page_rows = k_pool.shape[1]
-    keys_per_page = KEYS_PER_WORD_ROW * page_rows
-    pool_keys = _unpack_split_bf16_keys(k_pool).view(
-        k_pool.shape[0], keys_per_page, INDEX_HEAD_DIM
-    )
-    topk_out = torch.full((num_tokens, topk), -1, dtype=torch.int32, device=q.device)
-    cand_out = torch.full(
-        (num_tokens, candidate_topk_blocks), -1, dtype=torch.int32, device=q.device
-    )
-    for s in range(seq_lens.shape[0]):
-        start = int(cu_q_lens[s].item())
-        end = int(cu_q_lens[s + 1].item())
-        q_len = end - start
-        if q_len <= 0:
-            continue
-        seq_len = int(seq_lens[s].item())
-        ctx_base = seq_len - q_len
-        for row_i in range(start, end):
-            pos = ctx_base + (row_i - start)
-            num_valid = (pos + 1) // compress_ratio
-            if num_valid <= 0:
-                continue
-            scored: list[tuple[float, int]] = []
-            block_max: dict[int, float] = {}
-            q_row = q[row_i].float()
-            w_row = weights[row_i].float().squeeze(-1)
-            for kp in range(num_valid):
-                page_col = kp // keys_per_page
-                in_page = kp % keys_per_page
-                phys_page = int(block_tables[s, page_col].item())
-                k_vec = pool_keys[phys_page, in_page]
-                score = float((torch.relu(q_row @ k_vec) * w_row).sum().item())
-                scored.append((score, kp))
-                bid = kp // candidate_block_size
-                if bid not in block_max or score > block_max[bid]:
-                    block_max[bid] = score
-            scored.sort(key=lambda pair: (-pair[0], pair[1]))
-            chosen = [kp for _, kp in scored[:topk]]
-            topk_out[row_i, : len(chosen)] = torch.tensor(
-                chosen, dtype=torch.int32, device=q.device
-            )
-            tail_block = (num_valid - 1) // candidate_block_size
-            block_max[tail_block] = float("inf")
-            ranked_blocks = sorted(
-                block_max.items(), key=lambda pair: (-pair[1], pair[0])
-            )
-            chosen_blocks = [bid for bid, _ in ranked_blocks[:candidate_topk_blocks]]
-            cand_out[row_i, : len(chosen_blocks)] = torch.tensor(
-                chosen_blocks, dtype=torch.int32, device=q.device
-            )
-    return topk_out, cand_out
 
 
 def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> None:
@@ -660,6 +282,12 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
     # Replay starts & non_replay_write_mask coverage across window and decoder starts.
     win_t = torch.tensor([0, 10], dtype=torch.int32)
     dec_t = torch.tensor([4, 6], dtype=torch.int32)
+    rep_meta = _make_attn_meta(
+        torch.ones((2, 2), dtype=torch.int32),
+        torch.tensor([20, 20], dtype=torch.int32),
+        torch.tensor([0, 2, 6], dtype=torch.int32),
+    )
+    rep_pos = torch.tensor([0, 2, 9, 10, 13, 14], dtype=torch.int32)
     with override_forward_context(
         _forward_ctx(
             meta_a,
@@ -671,8 +299,12 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
     ):
         rs_enc = replay_starts(2, torch.device("cpu"), ced_decoder=False)
         rs_dec = replay_starts(2, torch.device("cpu"), ced_decoder=True)
-        assert rs_enc is not None and rs_enc.tolist() == [4, 6]
+        assert rs_enc is None
         assert rs_dec is not None and rs_dec.tolist() == [4, 6]
+        assert (
+            non_replay_write_mask(rep_meta, rep_pos, window_size=4).tolist()
+            == [True] * 6
+        )
     with override_forward_context(
         _forward_ctx(meta_a, {"deepseek_v41_window_starts": win_t})
     ):
@@ -690,12 +322,6 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
         rs_both_dec = replay_starts(2, torch.device("cpu"), ced_decoder=True)
         assert rs_both_enc is not None and rs_both_enc.tolist() == [0, 10]
         assert rs_both_dec is not None and rs_both_dec.tolist() == [4, 10]
-        rep_meta = _make_attn_meta(
-            torch.ones((2, 2), dtype=torch.int32),
-            torch.tensor([20, 20], dtype=torch.int32),
-            torch.tensor([0, 2, 6], dtype=torch.int32),
-        )
-        rep_pos = torch.tensor([0, 2, 9, 10, 13, 14], dtype=torch.int32)
         mask = non_replay_write_mask(rep_meta, rep_pos, window_size=4)
         # Req 0 has start=0 (all writable); req 1 has start=10 -> [10, 14) skipped.
         assert mask.tolist() == [True, True, True, False, False, True]
@@ -706,6 +332,7 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del cpu_dist_ctx
+    assert meta_mod.get_kv_rope_op is rope_op_mod.get_kv_rope_op
     recorded: list[dict[str, object]] = []
     real_jax_op = tpu_pallas.jax_op
 
@@ -713,7 +340,7 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
         recorded.append({"name": name, **kwargs})
         return real_jax_op(name, fn, **kwargs)
 
-    monkeypatch.setattr(meta_mod, "_kv_rope_op_cache", {})
+    monkeypatch.setattr(rope_op_mod, "_kv_rope_op_cache", {})
     monkeypatch.setattr(tpu_pallas, "jax_op", _spy_jax_op)
 
     def _ref_rope_jax(x: jax.Array, cos_sin: jax.Array) -> jax.Array:
@@ -722,7 +349,7 @@ def test_should_cache_and_trace_get_kv_rope_op_across_mesh_modes(
             scale = scale[:, None, :]
         return (x.astype(jnp.float32) + scale).astype(x.dtype)
 
-    monkeypatch.setattr(meta_mod, "rope", _ref_rope_jax)
+    monkeypatch.setattr(rope_op_mod, "rope", _ref_rope_jax)
 
     single_mesh = Mesh(np.array([jax.devices()[0]]), ("data",))
     with set_vllm_model_wrapper_context(mesh=single_mesh):
@@ -1482,14 +1109,15 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
             vcfg.cache_config,
             compress_ratio=2,
         )
-        unbound_op = TpuSparseAttnIndexer(idx_cache, topk_tokens=4)
-        with pytest.raises(RuntimeError, match="callback is unbound"):
-            unbound_op(
+        standalone_op = TpuSparseAttnIndexer(idx_cache, topk_tokens=4)
+        with override_forward_context(_forward_ctx(None)):
+            standalone_out = standalone_op(
                 torch.zeros((2, HIDDEN_SIZE), dtype=torch.bfloat16),
                 torch.zeros((2, 4, INDEX_HEAD_DIM), dtype=torch.bfloat16),
                 torch.tensor([0, 1], dtype=torch.int32),
                 torch.ones((2, 4, 1), dtype=torch.float32),
             )
+            assert standalone_out.tolist() == [[-1] * 4, [-1] * 4]
 
         topk_buf = torch.full((8, 4), -9, dtype=torch.int32)
         cand_buf = torch.full((8, 6), -9, dtype=torch.int32)
@@ -1534,6 +1162,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     q_lora = torch.randn((2, Q_LORA_RANK), dtype=torch.bfloat16)
     idx_w = torch.ones((2, 4), dtype=torch.bfloat16)
     pos2 = torch.tensor([0, 1], dtype=torch.int32)
+    hidden2 = torch.zeros((2, HIDDEN_SIZE), dtype=torch.bfloat16)
     with override_forward_context(_forward_ctx(None)):
         q_split, q_scale, scaled_w = producer_idx(
             q_lora,
@@ -1544,7 +1173,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
         )
         assert q_scale is None
         assert q_split is not None and scaled_w is not None
-        out_empty = producer_idx.select_topk(q_split, scaled_w)
+        out_empty = producer_idx.indexer_op(hidden2, (q_split, None), pos2, scaled_w)
         assert out_empty.tolist() == [[-1] * 4, [-1] * 4]
         assert topk_buf[:2].tolist() == [[-1] * 4, [-1] * 4]
         cq, _, cw = consumer_idx(
@@ -1555,10 +1184,14 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
             rotary,
         )
         assert cq is not None and cw is not None
-        assert consumer_idx.select_topk(cq, cw).tolist() == [[-1] * 4, [-1] * 4]
+        assert consumer_idx.indexer_op(hidden2, (cq, None), pos2, cw).tolist() == [
+            [-1] * 4,
+            [-1] * 4,
+        ]
 
-    # Spy on single-bank indexer ops to verify 3D pool identity, block-max
-    # candidate_write routing, and consumer candidate expansion.
+    # Spy on single-bank indexer ops to verify root-pool pass-through (no torch
+    # .view copy before op entry), block-max candidate_write routing, and
+    # consumer candidate expansion.
     calls: list[dict[str, Any]] = []
     cand_calls: list[dict[str, Any]] = []
 
@@ -1572,6 +1205,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
         topk: int,
         candidate_indices: torch.Tensor | None = None,
         compress_ratio: int = 1,
+        page_rows: int = 0,
     ) -> torch.Tensor:
         del weights, seq_lens, cu_q_lens, compress_ratio
         calls.append(
@@ -1581,6 +1215,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
                 "candidate_indices": None
                 if candidate_indices is None
                 else candidate_indices.clone(),
+                "page_rows": page_rows,
             }
         )
         return (
@@ -1601,6 +1236,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
         candidate_block_size: int,
         candidate_topk_blocks: int,
         compress_ratio: int = 1,
+        page_rows: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del weights, seq_lens, cu_q_lens
         cand_calls.append(
@@ -1611,6 +1247,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
                 "candidate_block_size": candidate_block_size,
                 "candidate_topk_blocks": candidate_topk_blocks,
                 "compress_ratio": compress_ratio,
+                "page_rows": page_rows,
             }
         )
         topk_out = (
@@ -1661,7 +1298,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
             rotary,
         )
         producer_idx.indexer_op(
-            torch.zeros((2, HIDDEN_SIZE), dtype=torch.bfloat16),
+            hidden2,
             (cast(torch.Tensor, q_s), None),
             pos_38_39,
             cast(torch.Tensor, w_s),
@@ -1671,6 +1308,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     assert not calls
     assert len(cand_calls) == 1
     assert cand_calls[-1]["k_pool"] is raw_unit
+    assert cand_calls[-1]["page_rows"] == 16
     assert cand_calls[-1]["block_tables"].tolist() == [[-1, 2]]
     assert cand_calls[-1]["topk"] == 4
     assert cand_calls[-1]["candidate_block_size"] == 4
@@ -1679,6 +1317,7 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     assert cand_buf[1].tolist() == [9, 7, 5, 3, 1, 0]
 
     # Case B: Folded dyadic 3D root pool (scale=4, page_offset=2, raw=(4, 64, 128)).
+    # Pass raw_folded unchanged with page_rows=16 so folding happens in JAX.
     raw_folded = torch.zeros((4, 64, ROW_WORDS), dtype=torch.int32)
     idx_cache.bind_kv_cache(
         raw_folded,
@@ -1693,14 +1332,14 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     with override_forward_context(
         _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_idx})
     ):
-        consumer_idx.select_topk(
-            cast(torch.Tensor, q_s),
+        consumer_idx.indexer_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
             cast(torch.Tensor, w_s),
         )
-    folded_pool = calls[-1]["k_pool"]
-    assert folded_pool.is_contiguous()
-    assert folded_pool.storage_offset() == 0
-    assert folded_pool.shape == (4 * 4, 16, ROW_WORDS)
+    assert calls[-1]["k_pool"] is raw_folded
+    assert calls[-1]["page_rows"] == 16
     assert calls[-1]["block_tables"].tolist() == [[-1, 2 * 4 + 2]]
     assert calls[-1]["candidate_indices"] is not None
     assert calls[-1]["candidate_indices"].shape == (2, 24)
@@ -1717,8 +1356,10 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     with override_forward_context(
         _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_idx})
     ):
-        consumer_idx.select_topk(
-            cast(torch.Tensor, q_s),
+        consumer_idx.indexer_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
             cast(torch.Tensor, w_s),
         )
     exp_row0 = [
@@ -1745,13 +1386,146 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     with override_forward_context(
         _forward_ctx({"model.layers.19.attn.indexer.k_cache": meta_small})
     ):
-        consumer_idx.select_topk(
-            cast(torch.Tensor, q_s),
+        consumer_idx.indexer_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
             cast(torch.Tensor, w_s),
         )
     assert calls[-1]["k_pool"] is dense_idx_pool
+    assert calls[-1]["page_rows"] == 8
     assert calls[-1]["block_tables"].tolist() == [[1]]
     assert calls[-1]["candidate_indices"] is None
+
+
+def test_should_skip_replay_window_rows_in_compressor_and_indexer_writes(
+    cpu_dist_ctx: None,
+    cpu_cache_ops: list[bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non_replay_write_mask protects [start, start + window) in both caches."""
+    del cpu_dist_ctx, cpu_cache_ops
+    vcfg = _make_dsv41_vllm_config(
+        block_size=16,
+        sliding_window=4,
+        index_n_heads=4,
+        index_topk=4,
+    )
+    monkeypatch.setattr(
+        DeepseekCompressor, "kv_rope_op", staticmethod(_identity_rope_op)
+    )
+    monkeypatch.setattr(
+        DeepseekV41Indexer, "kv_rope_op", staticmethod(_identity_rope_op)
+    )
+    with set_current_vllm_config(vcfg):
+        comp = DeepseekCompressor(
+            vllm_config=vcfg,
+            compress_ratio=2,
+            hidden_size=HIDDEN_SIZE,
+            head_dim=MAIN_HEAD_DIM,
+            prefix="model.layers.2.attn.compressor",
+            k_cache_prefix="model.layers.2.attn",
+        )
+        idx_cache = IndexerCache(
+            INDEX_HEAD_DIM,
+            torch.bfloat16,
+            "model.layers.2.attn.indexer.k_cache",
+            vcfg.cache_config,
+            compress_ratio=2,
+        )
+        indexer = DeepseekV41Indexer(
+            vllm_config=vcfg,
+            config=vcfg.model_config.hf_config,
+            hidden_size=HIDDEN_SIZE,
+            q_lora_rank=Q_LORA_RANK,
+            quant_config=None,
+            cache_config=vcfg.cache_config,
+            topk_indices_buffer=None,
+            compress_ratio=2,
+            prefix="model.layers.2.attn.indexer",
+            owns_k=True,
+            k_cache=idx_cache,
+            main_head_dim=MAIN_HEAD_DIM,
+        )
+    _init_module_bf16(comp, 31)
+    _init_module_bf16(indexer, 32)
+
+    # Bind sentinel-filled pools so unwritten replay slots are clearly detectable.
+    sentinel = 777
+    kv_raw = torch.full((2, 8, ROW_WORDS), sentinel, dtype=torch.int32)
+    kv_rope = torch.full((2, 2, ROW_WORDS), sentinel, dtype=torch.int32)
+    kv_layer = _DummyMlaCacheLayer(None)
+    kv_layer.bind_kv_cache(
+        kv_raw,
+        raw_cache=kv_raw,
+        layout=((2, 8, MAIN_HEAD_DIM), torch.uint8, 8 * ROW_BYTES, 0),
+        rope_pool=kv_rope,
+    )
+    vcfg.compilation_config.static_forward_context["model.layers.2.attn"] = kv_layer
+
+    idx_raw = torch.full((2, 8, ROW_WORDS), sentinel, dtype=torch.int32)
+    idx_cache.bind_kv_cache(
+        idx_raw,
+        raw_cache=idx_raw,
+        layout=((2, 16, INDEX_HEAD_DIM), torch.bfloat16, 8 * ROW_BYTES, 0),
+    )
+
+    # Positions 0..7 with compress_ratio=2 emit groups 0..3 at odd positions
+    # 1, 3, 5, 7. With window_start=2 and window_size=4, replay span [2, 6)
+    # covers groups 1 (pos 3) and 2 (pos 5); only groups 0 and 3 may be written.
+    positions = torch.arange(8, dtype=torch.int32)
+    latent = (
+        torch.arange(1, 9, dtype=torch.bfloat16)
+        .unsqueeze(1)
+        .expand(8, MAIN_HEAD_DIM)
+        .contiguous()
+    )
+    rotary = _DummyRotaryEmb(max_pos=32)
+    meta = _make_attn_meta(
+        block_tables=torch.tensor([[1]], dtype=torch.int32),
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+    )
+    meta_map = {
+        "model.layers.2.attn": meta,
+        "model.layers.2.attn.indexer.k_cache": meta,
+    }
+    with override_forward_context(
+        _forward_ctx(
+            meta_map,
+            {"deepseek_v41_window_starts": torch.tensor([2], dtype=torch.int32)},
+        )
+    ):
+        comp.insert_cache(latent, positions, rotary)
+        indexer.produce_k(latent, positions, rotary)
+
+    # Compressed KV bank (block 1, slots 0..3): groups 0 & 3 written; 1 & 2 untouched.
+    assert int(kv_raw[1, 0, 0].item()) != sentinel
+    assert int(kv_raw[1, 3, 0].item()) != sentinel
+    assert torch.all(kv_raw[1, 1] == sentinel)
+    assert torch.all(kv_raw[1, 2] == sentinel)
+
+    # Indexer K bank (block 1, 2 sub-rows per physical row -> groups 0..3 live
+    # in row 0 [0:64, 64:128] and row 1 [0:64, 64:128]): only 0 & 3 written.
+    assert not torch.all(idx_raw[1, 0, :64] == sentinel)
+    assert torch.all(idx_raw[1, 0, 64:] == sentinel)
+    assert torch.all(idx_raw[1, 1, :64] == sentinel)
+    assert not torch.all(idx_raw[1, 1, 64:] == sentinel)
+
+    # Setting only deepseek_v41_replay_starts (no window_starts) must NOT mask
+    # compressed-KV or indexer-K writes, so groups 1 & 2 are now written.
+    with override_forward_context(
+        _forward_ctx(
+            meta_map,
+            {"deepseek_v41_replay_starts": torch.tensor([2], dtype=torch.int32)},
+        )
+    ):
+        comp.insert_cache(latent, positions, rotary)
+        indexer.produce_k(latent, positions, rotary)
+    assert int(kv_raw[1, 1, 0].item()) != sentinel
+    assert int(kv_raw[1, 2, 0].item()) != sentinel
+    assert not torch.all(idx_raw[1, 0, 64:] == sentinel)
+    assert not torch.all(idx_raw[1, 1, :64] == sentinel)
 
 
 def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
@@ -1999,7 +1773,7 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         comp_l2.insert_cache(lat2, positions, rotary)
         q2, _, w2 = indexer_l2(q_lora, lat2, weights, positions, rotary)
         assert q2 is not None and w2 is not None
-        topk_l2 = indexer_l2.select_topk(q2, w2)
+        topk_l2 = indexer_l2.indexer_op(hidden, (q2, None), positions, w2)
         # Row 11 has 6 valid compressed keys (0..5) > topk=4; compare against an
         # unsplit-layout reference computed directly from q_lora/weights/lat2.
         assert topk_l2.shape == (num_tokens, 4)
@@ -2009,14 +1783,14 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
 
         q19, _, w19 = indexer_l19(q_lora, None, weights, positions, rotary)
         assert q19 is not None and w19 is not None
-        indexer_l19.select_topk(q19, w19)
+        indexer_l19.indexer_op(hidden, (q19, None), positions, w19)
         assert sorted(cand_buf[11, :2].tolist()) == [0, 1]
 
         lat20 = comp_l20(comp_l20.project(hidden), positions)
         comp_l20.insert_cache(lat20, positions, rotary)
         q20, _, w20 = indexer_l20(q_lora, lat20, weights, positions, rotary)
         assert q20 is not None and w20 is not None
-        topk_l20 = indexer_l20.select_topk(q20, w20)
+        topk_l20 = indexer_l20.indexer_op(hidden, (q20, None), positions, w20)
         # Consumer `indexer_l20` scores only candidate keys expanded from
         # `cand_buf[11]` (blocks 0 and 1 -> keys 0..7, 8 > topk=4).
         cand_keys_row11 = [
@@ -2521,15 +2295,15 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         comp_l2.insert_cache(lat2, pos_in, rotary)
         q2, _, w2 = indexer_l2(qr_in, lat2, w_in, pos_in, rotary)
         assert q2 is not None and w2 is not None
-        tk2 = indexer_l2.select_topk(q2, w2)
+        tk2 = indexer_l2.indexer_op(h_in, (q2, None), pos_in, w2)
         q19, _, w19 = indexer_l19(qr_in, None, w_in, pos_in, rotary)
         assert q19 is not None and w19 is not None
-        indexer_l19.select_topk(q19, w19)
+        indexer_l19.indexer_op(h_in, (q19, None), pos_in, w19)
         lat20 = comp_l20(comp_l20.project(h_in), pos_in)
         comp_l20.insert_cache(lat20, pos_in, rotary)
         q20, _, w20 = indexer_l20(qr_in, lat20, w_in, pos_in, rotary)
         assert q20 is not None and w20 is not None
-        tk20 = indexer_l20.select_topk(q20, w20)
+        tk20 = indexer_l20.indexer_op(h_in, (q20, None), pos_in, w20)
         return lat2, tk2, tk20
 
     torch.compiler.reset()

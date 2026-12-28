@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import indexer_op
 
-from .cache import ROW_BYTES, ROW_WORDS, DsV41CacheMixin, PagedCacheRows, write_cache
+from .cache import ROW_BYTES, DsV41CacheMixin, PagedCacheRows, write_cache
 from .metadata import (
     AttentionBackend,
     active_cache,
@@ -46,14 +46,6 @@ INDEX_HEAD_DIM: int = 128
 _KEYS_PER_WORD_ROW: int = 2
 _DEFAULT_QUANT_BLOCK_SIZE: int = 128
 _DEFAULT_TOPK_TOKENS: int = 2048
-
-
-def _pool_pages_3d(pool: Tensor, page_rows: int) -> Tensor:
-    # Avoid unconditional .view on unit-scale 3D root pools so donated 3D pools
-    # preserve zero-copy buffer aliasing.
-    if pool.ndim == 3 and pool.shape[1] == page_rows:
-        return pool
-    return pool.view(-1, page_rows, ROW_WORDS)
 
 
 # pyrefly: ignore[inconsistent-inheritance]
@@ -124,12 +116,6 @@ class TpuSparseAttnIndexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.candidate_write = candidate_write
-        self._select_topk: Callable[[Tensor, Tensor], Tensor] | None = None
-
-    def bind_select_topk(
-        self, select_topk_fn: Callable[[Tensor, Tensor], Tensor]
-    ) -> None:
-        self._select_topk = select_topk_fn
 
     def forward(
         self,
@@ -137,12 +123,102 @@ class TpuSparseAttnIndexer(nn.Module):
         q_quant: Tensor | tuple[Tensor, Tensor | None],
         positions: Tensor,
         weights: Tensor,
-    ) -> None:
+    ) -> Tensor:
+        """Select ``int32[T, topk_tokens]`` keys from paged pool and update buffers."""
         del hidden_states, positions
-        if self._select_topk is None:
-            raise RuntimeError("TpuSparseAttnIndexer._select_topk callback is unbound")
-        q_tensor = q_quant[0] if isinstance(q_quant, tuple) else q_quant
-        self._select_topk(q_tensor, weights)
+        query = q_quant[0] if isinstance(q_quant, tuple) else q_quant
+        num_tokens = query.shape[0]
+        k_cache = active_cache(self.k_cache)
+        meta = layer_meta(self.k_cache.prefix)
+        if meta is None or not k_cache.numel():
+            topk = query.new_full((num_tokens, self.topk_tokens), -1, dtype=torch.int32)
+        else:
+            table = block_table(meta)
+            candidate_blocks = self.candidate_blocks
+            candidate_block_size = self.candidate_block_size
+            if isinstance(k_cache, PagedCacheRows):
+                records_per_page = k_cache.shape[1]
+                page_rows = max(
+                    1, (records_per_page * k_cache.record_bytes) // ROW_BYTES
+                )
+                k_pool = k_cache.raw
+                phys_block_tables = k_cache.pages(table)
+                if phys_block_tables is None:
+                    raise ValueError(
+                        "Indexer PagedCacheRows requires page-aligned block layout "
+                        f"(records_per_page={records_per_page}, "
+                        f"page_record_stride={k_cache.page_record_stride}, "
+                        f"record_offset={k_cache.record_offset})"
+                    )
+            else:
+                # Unit-test fallback: tests may assign pre-packed int32 word
+                # rows directly to kv_cache without binding PagedCacheRows.
+                k_pool = k_cache
+                page_rows = k_cache.shape[1]
+                phys_block_tables = table.int()
+
+            seq_lens = cast(Tensor, meta.seq_lens).int()
+            cu_q_lens = cast(Tensor, meta.query_start_loc).int()
+            if (
+                candidate_blocks is not None
+                and self.candidate_write
+                and candidate_block_size > 0
+            ):
+                # Candidate source (e.g., L20): score all valid keys once and
+                # emit both token top-K and block-max candidate block IDs.
+                topk, published = indexer_op.dsv41_paged_indexer_topk_with_candidates(
+                    query,
+                    weights,
+                    k_pool,
+                    phys_block_tables,
+                    seq_lens,
+                    cu_q_lens,
+                    self.topk_tokens,
+                    candidate_block_size,
+                    candidate_blocks.shape[1],
+                    self.compress_ratio,
+                    page_rows,
+                )
+                candidate_blocks[:num_tokens].copy_(published)
+            else:
+                candidate_indices: Tensor | None = None
+                max_keys = _KEYS_PER_WORD_ROW * table.shape[1] * page_rows
+                if (
+                    candidate_blocks is not None
+                    and candidate_block_size > 0
+                    and max_keys > candidate_blocks.shape[1] * candidate_block_size
+                ):
+                    # Candidate consumers (e.g., L24/28/32/36): expand the source
+                    # layer's candidate block IDs into key indices for top-K.
+                    block_ids = candidate_blocks[:num_tokens].unsqueeze(-1)
+                    offsets = torch.arange(
+                        candidate_block_size,
+                        dtype=torch.int32,
+                        device=block_ids.device,
+                    )
+                    expanded = torch.where(
+                        block_ids >= 0,
+                        block_ids * candidate_block_size + offsets,
+                        -1,
+                    )
+                    candidate_indices = expanded.view(num_tokens, -1)
+
+                topk = indexer_op.dsv41_paged_indexer_topk(
+                    query,
+                    weights,
+                    k_pool,
+                    phys_block_tables,
+                    seq_lens,
+                    cu_q_lens,
+                    self.topk_tokens,
+                    candidate_indices,
+                    self.compress_ratio,
+                    page_rows,
+                )
+
+        if self.topk_indices_buffer is not None:
+            self.topk_indices_buffer[:num_tokens].copy_(topk)
+        return topk
 
 
 class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
@@ -191,7 +267,6 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
             candidate_write=candidate_write,
         )
         self.window_size: int = vllm_config.model_config.hf_config.sliding_window
-        self.indexer_op.bind_select_topk(self.select_topk)
 
     def produce_k(
         self,
@@ -255,103 +330,6 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
         return self.forward_q(
             q_lora, q_lora_scale, indexer_weights, positions, rotary_emb
         )
-
-    def select_topk(
-        self,
-        query: Tensor,
-        weights: Tensor,
-    ) -> Tensor:
-        """Select ``int32[T, topk_tokens]`` keys from paged pool and update buffers."""
-        num_tokens = query.shape[0]
-        k_cache = active_cache(self.k_cache)
-        meta = layer_meta(self.k_cache.prefix)
-        if meta is None or not k_cache.numel():
-            topk = query.new_full((num_tokens, self.topk_tokens), -1, dtype=torch.int32)
-        else:
-            indexer_op_module = self.indexer_op
-            table = block_table(meta)
-            candidate_blocks = indexer_op_module.candidate_blocks
-            candidate_block_size = indexer_op_module.candidate_block_size
-            if isinstance(k_cache, PagedCacheRows):
-                records_per_page = k_cache.shape[1]
-                page_rows = max(
-                    1, (records_per_page * k_cache.record_bytes) // ROW_BYTES
-                )
-                k_pool = _pool_pages_3d(k_cache.raw, page_rows)
-                phys_block_tables = k_cache.pages(table)
-                if phys_block_tables is None:
-                    raise ValueError(
-                        "Indexer PagedCacheRows requires page-aligned block layout "
-                        f"(records_per_page={records_per_page}, "
-                        f"page_record_stride={k_cache.page_record_stride}, "
-                        f"record_offset={k_cache.record_offset})"
-                    )
-            else:
-                # Unit-test fallback: tests may assign pre-packed int32 word
-                # rows directly to kv_cache without binding PagedCacheRows.
-                k_pool = k_cache
-                phys_block_tables = table.int()
-
-            seq_lens = cast(Tensor, meta.seq_lens).int()
-            cu_q_lens = cast(Tensor, meta.query_start_loc).int()
-            if (
-                candidate_blocks is not None
-                and indexer_op_module.candidate_write
-                and candidate_block_size > 0
-            ):
-                # Candidate source (e.g., L20): score all valid keys once and
-                # emit both token top-K and block-max candidate block IDs.
-                topk, published = indexer_op.dsv41_paged_indexer_topk_with_candidates(
-                    query,
-                    weights,
-                    k_pool,
-                    phys_block_tables,
-                    seq_lens,
-                    cu_q_lens,
-                    self.topk_tokens,
-                    candidate_block_size,
-                    candidate_blocks.shape[1],
-                    self.compress_ratio,
-                )
-                candidate_blocks[:num_tokens].copy_(published)
-            else:
-                candidate_indices: Tensor | None = None
-                max_keys = _KEYS_PER_WORD_ROW * table.shape[1] * k_pool.shape[1]
-                if (
-                    candidate_blocks is not None
-                    and candidate_block_size > 0
-                    and max_keys > candidate_blocks.shape[1] * candidate_block_size
-                ):
-                    # Candidate consumers (e.g., L24/28/32/36): expand the source
-                    # layer's candidate block IDs into key indices for top-K.
-                    block_ids = candidate_blocks[:num_tokens].unsqueeze(-1)
-                    offsets = torch.arange(
-                        candidate_block_size,
-                        dtype=torch.int32,
-                        device=block_ids.device,
-                    )
-                    expanded = torch.where(
-                        block_ids >= 0,
-                        block_ids * candidate_block_size + offsets,
-                        -1,
-                    )
-                    candidate_indices = expanded.view(num_tokens, -1)
-
-                topk = indexer_op.dsv41_paged_indexer_topk(
-                    query,
-                    weights,
-                    k_pool,
-                    phys_block_tables,
-                    seq_lens,
-                    cu_q_lens,
-                    self.topk_tokens,
-                    candidate_indices,
-                    self.compress_ratio,
-                )
-
-        if self.topk_indices_buffer is not None:
-            self.topk_indices_buffer[:num_tokens].copy_(topk)
-        return topk
 
 
 __all__ = [

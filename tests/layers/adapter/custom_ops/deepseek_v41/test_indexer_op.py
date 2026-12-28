@@ -88,9 +88,11 @@ def test_should_export_single_bank_indexer_op_with_expected_signature() -> None:
         "topk",
         "candidate_indices",
         "compress_ratio",
+        "page_rows",
     ]
     assert sig.parameters["candidate_indices"].default is None
     assert sig.parameters["compress_ratio"].default == 1
+    assert sig.parameters["page_rows"].default == 0
 
     cand_sig = inspect.signature(dsv41_paged_indexer_topk_with_candidates)
     assert list(cand_sig.parameters) == [
@@ -104,6 +106,7 @@ def test_should_export_single_bank_indexer_op_with_expected_signature() -> None:
         "candidate_block_size",
         "candidate_topk_blocks",
         "compress_ratio",
+        "page_rows",
     ]
     assert (
         cand_sig.parameters["candidate_block_size"].default is inspect.Parameter.empty
@@ -112,6 +115,7 @@ def test_should_export_single_bank_indexer_op_with_expected_signature() -> None:
         cand_sig.parameters["candidate_topk_blocks"].default is inspect.Parameter.empty
     )
     assert cand_sig.parameters["compress_ratio"].default == 1
+    assert cand_sig.parameters["page_rows"].default == 0
 
 
 def test_should_not_donate_inputs_on_paged_indexer_op() -> None:
@@ -392,6 +396,50 @@ def test_should_forward_paged_indexer_topk_jax_wrapper(
     with pytest.raises(ValueError, match="candidate_block_size"):
         indexer_op._paged_indexer_topk_with_candidates_jax(  # noqa: SLF001 -- test internal JAX bridge guard directly
             q, w, k_pool, bt, sl, cu, 6, 0, 0, 1
+        )
+
+    # Verify root-pool folding inside the JAX bridge avoids torch .view copies
+    # for both 3D folded pools and 2D pools, and fails fast on bad page_rows.
+    folded_3d = jnp.arange(4 * 64 * ROW_WORDS, dtype=jnp.int32).reshape(
+        4, 64, ROW_WORDS
+    )
+    calls.clear()
+    indexer_op._paged_indexer_topk_jax(  # noqa: SLF001 -- test JAX-side root-pool reshape
+        q, w, folded_3d, bt, sl, cu, 6, None, 1, 16
+    )
+    assert calls[-1]["k_pool"].shape == (16, 16, ROW_WORDS)
+    np.testing.assert_array_equal(
+        np.asarray(calls[-1]["k_pool"]),
+        np.asarray(folded_3d).reshape(16, 16, ROW_WORDS),
+    )
+
+    indexer_op._paged_indexer_topk_with_candidates_jax(  # noqa: SLF001 -- test JAX-side root-pool reshape
+        q, w, folded_3d, bt, sl, cu, 6, 16, 4, 2, 16
+    )
+    assert calls[-1]["k_pool"].shape == (16, 16, ROW_WORDS)
+
+    flat_2d = jnp.zeros((32, ROW_WORDS), dtype=jnp.int32)
+    indexer_op._paged_indexer_topk_jax(  # noqa: SLF001 -- test 2D pool reshape
+        q, w, flat_2d, bt, sl, cu, 6, None, 1, 16
+    )
+    assert calls[-1]["k_pool"].shape == (2, 16, ROW_WORDS)
+
+    with pytest.raises(ValueError, match="divisible by page_rows"):
+        indexer_op._paged_indexer_topk_jax(  # noqa: SLF001 -- test page_rows divisibility check
+            q,
+            w,
+            jnp.zeros((3, 10, ROW_WORDS), dtype=jnp.int32),
+            bt,
+            sl,
+            cu,
+            6,
+            None,
+            1,
+            16,
+        )
+    with pytest.raises(ValueError, match="2D or 3D"):
+        indexer_op._paged_indexer_topk_jax(  # noqa: SLF001 -- test ndim check
+            q, w, jnp.zeros((16,), dtype=jnp.int32), bt, sl, cu, 6, None, 1, 8
         )
 
 
