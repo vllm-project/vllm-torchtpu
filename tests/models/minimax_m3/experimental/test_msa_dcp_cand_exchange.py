@@ -57,6 +57,11 @@ for r in range(dcp):
 miss = rng.random(scores.shape) < missing
 scores[miss] = -np.inf
 blocks[miss] = -1
+# Each list in pick order (score descending, ties to the lower block, missing
+# last), as `candidates_dcp` lists them (dcp_merge_net merges on that).
+order = np.lexsort((np.where(blocks < 0, np.iinfo(np.int32).max, blocks), -scores))
+scores = np.take_along_axis(scores, order, -1)
+blocks = np.take_along_axis(blocks, order, -1)
 cands = msa_dcp.pack_candidates(jnp.asarray(scores), jnp.asarray(blocks))
 cands = cands.reshape(dcp * rows, heads * 2 * topk)
 
@@ -90,7 +95,8 @@ def _d_tree(monkeypatch):
     pin_d_tree(monkeypatch)
 
 
-# 192: shares padded to a lane tile; 136: no send-words block tiles a share
+# 192: shares padded to a lane tile; 136: shares off a sublane tile (words
+# built outside the call), and no send-words block tiles a share
 @pytest.mark.parametrize("rows", [128, 192, 136])
 @pytest.mark.parametrize("ties,missing", [(False, 0.0), (True, 0.3), (False, 1.0)])
 @pytest.mark.parametrize("layout", ["8x4", "2x2"])  # DCP ranks x KV heads

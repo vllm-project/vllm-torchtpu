@@ -2915,18 +2915,28 @@ def _send_head(lists, g, topk, key_bits):
     return _head_words(lists, g, topk)
 
 
+def share_words_t(rows: jax.Array, lanes: int, topk: int, key_bits: int = 0) -> list:
+    """Every head's `candidate_words` of a block of tokens' lists ``rows [Bt,
+    G * 2 * topk]`` f32, tokens on ``lanes >= Bt`` lanes (the padded tokens'
+    words 0): ``[3 * topk // 2, lanes]`` int32 per head (with `key_bits`,
+    ``[topk, lanes]`` keys). In a kernel."""
+    if rows.shape[0] < lanes:  # a share padded to whole lane tiles
+        pad = jnp.zeros((lanes - rows.shape[0], rows.shape[1]), rows.dtype)
+        rows = jnp.concatenate([rows, pad], axis=0)
+    lists = rows.T  # [G * 2 * topk, lanes]
+    return [
+        _send_head(lists, g, topk, key_bits) for g in range(rows.shape[1] // (2 * topk))
+    ]
+
+
 def _send_words_kernel(c_ref, o_ref, *, topk: int, key_bits: int = 0):
     """`candidate_words` of a block of tokens' lists, every head, slot-major:
     ``c_ref [Bt, G * 2 * topk]`` f32 -> ``o_ref [G, 1, 3 * topk // 2, Bt]``
     (or ``Bt`` padded to whole lane tiles, the padded tokens' words 0; with
     `key_bits`, ``[G, 1, topk, Bt]`` keys)."""
-    rows = c_ref[...]
-    if rows.shape[0] < o_ref.shape[-1]:  # a share padded to whole lane tiles
-        pad = jnp.zeros((o_ref.shape[-1] - rows.shape[0], rows.shape[1]), rows.dtype)
-        rows = jnp.concatenate([rows, pad], axis=0)
-    lists = rows.T  # [G * 2 * topk, Bt]
+    heads = share_words_t(c_ref[...], o_ref.shape[-1], topk, key_bits)
     for g in range(o_ref.shape[0]):
-        o_ref[g, 0] = _send_head(lists, g, topk, key_bits)
+        o_ref[g, 0] = heads[g]
 
 
 def _send_words_runs_kernel(c_ref, o_ref, *, topk: int, key_bits: int = 0):
@@ -3047,17 +3057,28 @@ def send_candidate_words(
     return out.reshape(num_heads * split, width, out_part)
 
 
-def merge_words_t(c_ref, topk: int) -> jax.Array:
+def merge_words_t(c_ref, topk: int, in_pick_order: bool = False) -> jax.Array:
     """The picks ``[topk, Bt]`` of one head's candidate words from every rank,
     slot-major ``c_ref [dcp, 3 * topk // 2, Bt]`` (tokens on lanes; in a
-    kernel)."""
-    s, b = [], []
+    kernel). `in_pick_order` (`sorted_merge_supported` lists): every rank's
+    list is in pick order, merged by `_merge_sorted_t` (the same picks)."""
+    lists = []
     for r in range(c_ref.shape[0]):
-        s.append(jax.lax.bitcast_convert_type(c_ref[r, :topk], jnp.float32))
+        s = jax.lax.bitcast_convert_type(c_ref[r, :topk], jnp.float32)
         pairs = c_ref[r, topk:]
-        b += [jax.lax.shift_right_arithmetic(pairs << 16, 16)]
-        b += [jax.lax.shift_right_arithmetic(pairs, 16)]
-    return merge_lists_t(jnp.concatenate(s, axis=0), jnp.concatenate(b, axis=0), topk)
+        b = jnp.concatenate(
+            [
+                jax.lax.shift_right_arithmetic(pairs << 16, 16),
+                jax.lax.shift_right_arithmetic(pairs, 16),
+            ],
+            axis=0,
+        )
+        lists.append((s, b))
+    if in_pick_order:
+        s, b = _merge_sorted_t(lists, topk)
+        return jnp.where(s > _NEG_INF, b, -1)
+    s = jnp.concatenate([s for s, _ in lists], axis=0)
+    return merge_lists_t(s, jnp.concatenate([b for _, b in lists], axis=0), topk)
 
 
 def replica_rows(x: jax.Array, j, replicas: int, run: int) -> jax.Array:
@@ -3279,17 +3300,18 @@ _MERGE_WORDS_BLOCK_TOKENS = 1024
 _MERGE_ONE_BLOCK_MAX_TOKENS = 512
 
 
+def sorted_merge_supported(dcp: int, topk: int) -> bool:
+    """Whether `_merge_sorted_t` merges `dcp` lists of `topk`: a power-of-two
+    number of lists of a power-of-two length."""
+    # topk >= 8: lists of whole sublane tiles, the shapes compiled for TPU.
+    return dcp > 0 and dcp & (dcp - 1) == 0 and topk >= 8 and topk & (topk - 1) == 0
+
+
 def _net_merge_applies(num_tokens: int, dcp: int, topk: int) -> bool:
     """Whether `merge_head_candidates` runs `_merge_kernel_net`: decode-
-    sized steps (one row block), lists of a power-of-two length from a
-    power-of-two number of ranks."""
-    # topk >= 8: lists of whole sublane tiles, the shapes compiled for TPU.
-    return (
-        num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS
-        and dcp > 0
-        and dcp & (dcp - 1) == 0
-        and topk >= 8
-        and topk & (topk - 1) == 0
+    sized steps (one row block), `sorted_merge_supported` lists."""
+    return num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS and sorted_merge_supported(
+        dcp, topk
     )
 
 

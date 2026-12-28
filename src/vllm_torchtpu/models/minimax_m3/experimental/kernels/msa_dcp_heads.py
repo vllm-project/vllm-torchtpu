@@ -886,20 +886,32 @@ def cand_exchange_applies(
 
 @functools.cache
 def _exchange_merge_call(
-    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool,
+    dcp: int,
+    width: int,
+    lanes: int,
+    topk: int,
+    axis: str,
+    interpret: bool,
     num_tokens: int = 0,
+    in_pick_order: bool = False,
+    share_rows: int = 0,
 ):
     """One call of `exchange_selection`'s collectives and merge: ``words
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
     ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``).
-    The words land in VMEM scratch, where the merge reads them."""
+    The words land in VMEM scratch, where the merge reads them
+    (`msa_dcp.merge_words_t`, with `in_pick_order`).
+
+    `share_rows` > 0: the call takes the packed lists ``[T, G * 2 * topk]``
+    f32 instead, shares of `share_rows` tokens, and builds the words in VMEM
+    (`msa_dcp.share_words_t`) while its entry barrier's signals travel."""
 
     def device(d):
         # The CPU interpreter's discharge of a remote DMA takes a bare index
         # on a 1-D mesh; TPU takes the named axis.
         return d if interpret else {axis: d}
 
-    def kernel(rank_ref, words_ref, out_ref, landed, mine, sems, local):
+    def kernel(rank_ref, in_ref, out_ref, landed, mine, sems, local, *words):
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
@@ -909,6 +921,15 @@ def _exchange_merge_call(
                 device_id=device(jnp.int32(d)),
                 device_id_type=pl.DeviceIdType.MESH,
             )
+        if share_rows:
+            (words_ref,) = words
+            replicas = in_ref.shape[0] // share_rows
+            for j in range(replicas):
+                rows = in_ref[pl.ds(j * share_rows, share_rows), :]
+                for h, w in enumerate(msa_dcp.share_words_t(rows, lanes, topk)):
+                    words_ref[h * replicas + j] = w
+        else:
+            words_ref = in_ref
         # Every rank has entered the call: its scratch and output are live
         # until it has received every rank's copies of both stages.
         pl.semaphore_wait(barrier, dcp)
@@ -941,7 +962,7 @@ def _exchange_merge_call(
         sent = stage(
             lambda d: words_ref.at[d], landed, sems.at[0], sems.at[1], local.at[0]
         )
-        mine[...] = msa_dcp.merge_words_t(landed, topk)
+        mine[...] = msa_dcp.merge_words_t(landed, topk, in_pick_order)
         # Stage 2: the merged selection to every rank.
         sent += stage(lambda d: mine, out_ref, sems.at[2], sems.at[3], local.at[1])
         for copy in sent:
@@ -951,14 +972,15 @@ def _exchange_merge_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM if share_rows else pl.ANY)],
             out_specs=[pl.BlockSpec(memory_space=pl.ANY)],
             scratch_shapes=[
                 pltpu.VMEM((dcp, width, lanes), jnp.int32),
                 pltpu.VMEM((topk, lanes), jnp.int32),
                 pltpu.SemaphoreType.DMA((4, dcp)),
                 pltpu.SemaphoreType.DMA((2,)),
-            ],
+            ]
+            + ([pltpu.VMEM((dcp, width, lanes), jnp.int32)] if share_rows else []),
         ),
         out_shape=[jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)],
         # Every copy started is waited for: no exit check of the semaphores.
@@ -968,6 +990,16 @@ def _exchange_merge_call(
         interpret=pltpu.InterpretParams() if interpret else False,
         cost_estimate=cost_hint.estimate("exchange", num_tokens),
         name="minimax_m3_msa_dcp_exchange_selection",
+    )
+
+
+def _exchange_in_pick_order(num_tokens: int, dcp: int, topk: int) -> bool:
+    """Whether the exchange merges the landed lists as pick-ordered ones
+    (`msa_dcp.merge_words_t`): dcp_merge_net, which takes `candidates_dcp`'s
+    lists in pick order, where `msa_dcp.msa_attend_dcp`'s merge does too
+    (`msa_dcp._net_merge_applies`)."""
+    return bool(model_plan.value("dcp_merge_net")) and msa_dcp._net_merge_applies(
+        num_tokens, dcp, topk
     )
 
 
@@ -995,25 +1027,37 @@ def exchange_selection(
     heads = width // (2 * topk)
     replicas = dcp // heads
     part = num_tokens // replicas
-    send = msa_dcp.send_candidate_words(
-        candidates, topk, replicas, interpret, pad_lanes=True
-    )
-    if send is None:  # no token block of the kernel tiles a share
-        lists = candidates.reshape(num_tokens, heads, 2 * topk)
-        words = msa_dcp.candidate_words(lists, topk)  # [T, G, W]
-        send = (
-            words.reshape(replicas, part, heads, -1)
-            .transpose(2, 0, 3, 1)
-            .reshape(dcp, -1, part)
-        )
     # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
     lanes = -(-part // 128) * 128
-    send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
-    call = _exchange_merge_call(
-        dcp, send.shape[1], lanes, topk, axis, interpret, num_tokens
+    call = functools.partial(
+        _exchange_merge_call,
+        dcp,
+        3 * topk // 2,
+        lanes,
+        topk,
+        axis,
+        interpret,
+        num_tokens,
+        _exchange_in_pick_order(num_tokens, dcp, topk),
     )
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
-    picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j
+    if part % 8 == 0:  # each share's lists start on a sublane tile
+        picks = call(share_rows=part)(rank, candidates)[0]
+    else:
+        send = msa_dcp.send_candidate_words(
+            candidates, topk, replicas, interpret, pad_lanes=True
+        )
+        if send is None:  # no token block of the kernel tiles a share
+            lists = candidates.reshape(num_tokens, heads, 2 * topk)
+            words = msa_dcp.candidate_words(lists, topk)  # [T, G, W]
+            send = (
+                words.reshape(replicas, part, heads, -1)
+                .transpose(2, 0, 3, 1)
+                .reshape(dcp, -1, part)
+            )
+        send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
+        picks = call()(rank, send)[0]
+    picks = picks[:, :, :part]  # rank h * replicas + j: head h, share j
     return (
         picks.reshape(heads, replicas, topk, part)
         .transpose(1, 3, 0, 2)
