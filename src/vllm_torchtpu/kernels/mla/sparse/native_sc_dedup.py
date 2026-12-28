@@ -25,12 +25,14 @@ Two kernels:
 - `prepare_dedup_plan` (once per attention call, for all its chunks) maps
   every live entry of the stream-marked row list to its row in its group's
   union, and writes each group's union rows and size. A group whose union
-  exceeds `cap` is gathered from HBM, as the skip-dead gather does.
+  exceeds `2 * cap` is gathered from HBM, as the skip-dead gather does.
 - `dsa_gather_dedup_sc` gathers one chunk: each SparseCore serves every
-  other group, its Spmem holding two groups' unions. Per group, its subcores
-  copy each query's live streams out of Spmem (or HBM), then fill the other
-  buffer with the next group's union (HBM -> VMEM -> Spmem; the first reads
-  issued before the copies), and meet.
+  other group, its Spmem holding two groups' unions of up to `cap` rows
+  ("small") or one of up to `2 * cap` ("big"). Per group, its subcores copy
+  each query's live streams out of Spmem (or HBM), fill a free buffer with
+  the next group's union (HBM -> VMEM -> Spmem; the first reads issued before
+  the copies, or all of them after the copies when a big union leaves no
+  buffer free), and meet.
 """
 
 from __future__ import annotations
@@ -54,9 +56,9 @@ ATOM = G.OCCURRENCES_PER_ATOM
 STREAMS = ATOM // LANES
 # Queries whose live rows share one union.
 GROUP_TOKENS = 16
-# Union rows a group may hold in Spmem. A SparseCore's 2^21 words of memory
-# hold its subcores' VMEM (16 * ~60K words) and two groups' rows (2 * 3840 *
-# 144 words).
+# Union rows of a small group (a big one holds up to twice it). A
+# SparseCore's 2^21 words of memory hold its subcores' VMEM (16 * ~60K
+# words) and two small groups' rows (2 * 3840 * 144 words).
 DEDUP_CAP = 3840
 # The plan's row table, per subcore: 2^SET_BITS sets of WAYS entries, a row's
 # set its low SET_BITS bits. A row that finds its set full is stored in the
@@ -69,7 +71,7 @@ WAYS = 4
 # store updates an entry whole: rows below 2^(SET_BITS + KEY_BITS), union
 # positions below 2^POS_BITS. Stamps run 1..STAMP_PERIOD (0: the cleared
 # table), the table cleared again after each STAMP_PERIOD groups.
-POS_BITS = 12
+POS_BITS = 13
 KEY_BITS = 14
 STAMP_PERIOD = (1 << (31 - POS_BITS - KEY_BITS)) - 1
 # The gather's per-subcore VMEM grows with the chunk (its groups' union
@@ -101,7 +103,7 @@ def dedup_supported(
         and topk % (NUM_SUBCORES * ATOM) == 0
         and GROUP_TOKENS * topk // (NUM_SUBCORES * ATOM) % (2 * RING) == 0
         and cap % (NUM_SUBCORES * LANES) == 0
-        and cap <= 1 << POS_BITS
+        and 2 * cap <= 1 << POS_BITS
     )
 
 
@@ -127,13 +129,18 @@ def _prep_kernel(
     topk: int,
     cap: int,
     num_owners: int,
+    big: bool,
 ):
     owner = lax.axis_index(("core", "subcore"))
     sets = 1 << SET_BITS
     table = WAYS * sets
     pos_mask = (1 << POS_BITS) - 1
     iota = lax.iota(jnp.int32, LANES)
-    per_sub = cap // NUM_SUBCORES
+    # A group's union rows: up to 2 * cap, dealt in pieces of a big union's.
+    max_rows = 2 * cap
+    per_sub = max_rows // NUM_SUBCORES
+    # Largest union kept in Spmem; past it the group is gathered from HBM.
+    limit = max_rows if big else cap
 
     def clear():
         @plsc.parallel_loop(0, table // LANES, unroll=8)
@@ -250,18 +257,18 @@ def _prep_kernel(
                 row_vmem[pl.ds(base + v * LANES, LANES)] = jnp.where(
                     old >= 0, old, jnp.where(new, pos, 0)
                 )
-                plsc.store_scatter(lin_vmem, [pos], e, mask=new & (pos < cap))
+                plsc.store_scatter(lin_vmem, [pos], e, mask=new & (pos < limit))
 
             return total
 
-        # A group past the cap is gathered from HBM and its entries are never
-        # read: stop at the query that crosses it.
+        # A group past the limit is gathered from HBM and its entries are
+        # never read: stop at the query that crosses it.
         _, cnt = lax.while_loop(
-            lambda qc: (qc[0] < GROUP_TOKENS) & (qc[1] <= cap),
+            lambda qc: (qc[0] < GROUP_TOKENS) & (qc[1] <= limit),
             lambda qc: (qc[0] + 1, query(qc[0], qc[1])),
             (jnp.int32(0), jnp.int32(0)),
         )
-        overflow = cnt > cap
+        overflow = cnt > limit
 
         @pl.when(jnp.logical_not(overflow))
         def _entries():
@@ -287,7 +294,7 @@ def _prep_kernel(
                 return c
 
             lax.fori_loop(0, (cnt + LANES - 1) // LANES, deal, 0)
-            pltpu.sync_copy(out_vmem, uni_hbm.at[pl.ds(g * cap, cap)])
+            pltpu.sync_copy(out_vmem, uni_hbm.at[pl.ds(g * max_rows, max_rows)])
 
         meta_vmem[...] = jnp.full(
             (LANES,), jnp.where(overflow, OVERFLOW, cnt), jnp.int32
@@ -298,7 +305,7 @@ def _prep_kernel(
     lax.fori_loop(0, own, group, 0)
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "num_rows", "cap"))
+@functools.partial(jax.jit, static_argnames=("topk", "num_rows", "cap", "big"))
 def prepare_dedup_plan(
     indices: jax.Array,
     kv_lens: jax.Array,
@@ -306,6 +313,7 @@ def prepare_dedup_plan(
     topk: int,
     num_rows: int,
     cap: int = DEDUP_CAP,
+    big: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Each group's union of live rows, and every live entry's place in it.
 
@@ -315,16 +323,19 @@ def prepare_dedup_plan(
 
     Returns `(entries, union, meta)`. `entries`, i32[T * topk] in place of
     `indices`: a live slot's union row, 0 on a live stream's pad lanes, dead
-    streams unchanged; unwritten for a group whose union exceeds `cap`
-    (gathered from `indices`). `union`, i32[T / 16 * cap]: each group's rows,
-    16-row streams dealt subcore-major. `meta`, i32[T / 16 * 16]: each
-    group's union size broadcast, `OVERFLOW` past `cap`.
+    streams unchanged; unwritten for a group whose union exceeds `2 * cap`
+    (`cap` without `big`; gathered from `indices`). `union`,
+    i32[T / 16 * 2 * cap]: each group's rows, 16-row streams dealt
+    subcore-major. `meta`, i32[T / 16 * 16]: each group's union size
+    broadcast, `OVERFLOW` past that limit.
     """
     num_tokens = kv_lens.shape[0]
     if indices.shape != (num_tokens * topk,) or num_tokens % GROUP_TOKENS:
         raise ValueError(f"indices {indices.shape} for {num_tokens} tokens of {topk}")
-    if cap > 1 << POS_BITS or cap % (NUM_SUBCORES * LANES):
-        raise ValueError(f"cap {cap} must be a multiple of 256 up to {1 << POS_BITS}")
+    if 2 * cap > 1 << POS_BITS or cap % (NUM_SUBCORES * LANES):
+        raise ValueError(
+            f"cap {cap} must be a multiple of 256 up to {1 << (POS_BITS - 1)}"
+        )
     num_groups = num_tokens // GROUP_TOKENS
     num_owners = NUM_CORES * NUM_SUBCORES
     if num_rows > 1 << (SET_BITS + KEY_BITS):
@@ -343,10 +354,11 @@ def prepare_dedup_plan(
             topk=topk,
             cap=cap,
             num_owners=num_owners,
+            big=big,
         ),
         out_type=(
             jax.ShapeDtypeStruct((num_tokens * topk,), jnp.int32),
-            jax.ShapeDtypeStruct((num_groups * cap,), jnp.int32),
+            jax.ShapeDtypeStruct((num_groups * 2 * cap,), jnp.int32),
             jax.ShapeDtypeStruct((num_groups * LANES,), jnp.int32),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -362,8 +374,8 @@ def prepare_dedup_plan(
             "cnt_vmem": vmem((topk // LANES + LANES,), jnp.int32),
             "base_vmem": vmem((topk // LANES + LANES,), jnp.int32),
             "kv_vmem": vmem((4 * LANES,), jnp.int32),
-            "lin_vmem": vmem((cap + 2 * LANES,), jnp.int32),
-            "out_vmem": vmem((cap,), jnp.int32),
+            "lin_vmem": vmem((2 * cap + 2 * LANES,), jnp.int32),
+            "out_vmem": vmem((2 * cap,), jnp.int32),
             "meta_vmem": vmem((LANES,), jnp.int32),
             "in_sem": pltpu.SemaphoreType.DMA((2,)),
         },
@@ -407,7 +419,8 @@ def _gather_kernel(
 ):
     core = lax.axis_index("core")
     k = lax.axis_index("subcore")
-    per_sub = cap // NUM_SUBCORES
+    # Union pieces and fills are sized for a big group (2 * cap rows).
+    per_sub = 2 * cap // NUM_SUBCORES
     fill_streams = per_sub // LANES
     atoms = GROUP_TOKENS * topk // ATOM // NUM_SUBCORES  # per subcore per group
     per_query = topk // ATOM // NUM_SUBCORES  # atoms per query per subcore
@@ -426,7 +439,7 @@ def _gather_kernel(
     uni_cps = [
         pltpu.make_async_copy(
             uni_hbm.at[
-                pl.ds((first_group + local_group(j)) * cap + k * per_sub, per_sub)
+                pl.ds((first_group + local_group(j)) * 2 * cap + k * per_sub, per_sub)
             ],
             uni_vmem.at[pl.ds(j * per_sub, per_sub)],
             uni_sem.at[0],
@@ -442,6 +455,18 @@ def _gather_kernel(
     def my_streams(j):
         streams = (jnp.maximum(size_of(j), 0) + LANES - 1) // LANES
         return jnp.maximum(streams - k + NUM_SUBCORES - 1, 0) // NUM_SUBCORES
+
+    def n_any(j):
+        """Group j's union rows held in Spmem (0 when it overflowed)."""
+        return jnp.maximum(size_of(j), 0)
+
+    def is_big(j):
+        """Group j's union takes both Spmem buffers."""
+        return size_of(j) > cap
+
+    def spm_base(j, sb):
+        """First Spmem row of group j's union: buffer sb, or 0 when big."""
+        return jnp.where(is_big(j), 0, sb * cap)
 
     def atom_entry(j, a):
         """Chunk-relative first entry of this subcore's atom `a` of group j."""
@@ -489,11 +514,11 @@ def _gather_kernel(
             ),
         )
 
-    def fill_tick(j, sb, n, t, slot):
+    def fill_tick(j, base, n, t, slot):
         """Step t of group j's fill pipeline (t may be traced; `slot` = t %
         FILL_SLOTS is a Python int): copy stream t - LAG's rows (read LAG
-        ticks ago) into Spmem buffer sb, then issue stream t's reads into
-        the slot it freed."""
+        ticks ago) into Spmem from row `base`, then issue stream t's reads
+        into the slot it freed."""
         lag = t - FILL_LAG
         lag_slot = (slot - FILL_LAG) % FILL_SLOTS
 
@@ -503,7 +528,7 @@ def _gather_kernel(
                 cp.wait()
             # Synchronous: VMEM -> Spmem copies are only waited this way.
             dst = pl.ds(
-                pl.multiple_of(sb * cap + (lag * NUM_SUBCORES + k) * LANES, LANES),
+                pl.multiple_of(base + (lag * NUM_SUBCORES + k) * LANES, LANES),
                 LANES,
             )
             pltpu.sync_copy(fill_nope.at[lag_slot], spm_nope.at[dst])
@@ -518,16 +543,18 @@ def _gather_kernel(
     # ints, and the program stays small, which shortens each call's start).
     fill_rounds = pl.cdiv(fill_streams + FILL_LAG, FILL_SLOTS)
 
-    def fill_ticks(j, sb, n, first_round, last_round):
+    def fill_ticks(j, base, n, first_round, last_round):
         def one_round(r, carry):
             for slot in range(FILL_SLOTS):
-                fill_tick(j, sb, n, r * FILL_SLOTS + slot, slot)
+                fill_tick(j, base, n, r * FILL_SLOTS + slot, slot)
             return carry
 
+        # Rounds past this subcore's n streams (and their lag) do nothing.
+        last_round = jnp.minimum(last_round, pl.cdiv(n + FILL_LAG, FILL_SLOTS))
         lax.fori_loop(first_round, last_round, one_round, 0)
 
-    def fill_now(j, sb):
-        fill_ticks(j, sb, my_streams(j), 0, fill_rounds)
+    def fill_now(j, base):
+        fill_ticks(j, base, my_streams(j), 0, fill_rounds)
 
     def expand(j, ib, src_nope, src_rope, in_sem, row_base):
         """Copy each of this subcore's atoms' live streams out of `src` (its
@@ -639,23 +666,35 @@ def _gather_kernel(
         for slot in range(RING):
             act_writes(atoms - RING + slot, slot, masks[slot], False)
 
-    def serve(j, ib):
-        """Expand group j from Spmem buffer ib (or HBM when it overflowed),
-        then fill buffer 1 - ib with group j + 1. Its first FILL_LAG streams'
-        HBM reads are issued before the expansion; the Spmem copies wait for
-        it (copies into Spmem issued among the ring's Spmem reads hang)."""
-        nb = 1 - ib
-        n = jnp.where(
-            j + 1 < my_groups, my_streams(jnp.minimum(j + 1, my_groups - 1)), 0
-        )
-        lag_rounds = FILL_LAG // FILL_SLOTS
-        fill_ticks(j + 1, nb, n, 0, lag_rounds)
+    def expand_group(j, ib, base):
+        """Copy group j's live streams out of Spmem from row `base`, or out of
+        HBM when it overflowed."""
         overflow = size_of(j) == OVERFLOW
         pl.when(overflow)(lambda: expand(j, ib, nope_hbm, rope_hbm, hbm_sem, 0))
         pl.when(jnp.logical_not(overflow))(
-            lambda: expand(j, ib, spm_nope, spm_rope, spm_read_sem, ib * cap)
+            lambda: expand(j, ib, spm_nope, spm_rope, spm_read_sem, base)
         )
-        fill_ticks(j + 1, nb, n, lag_rounds, fill_rounds)
+
+    def serve(j, ib, sb, nsb, overlap):
+        """Expand group j (Spmem buffer sb, both when big) and fill group
+        j + 1 (buffer nsb, both when big): around the expansion when
+        `overlap`, its first FILL_LAG streams' HBM reads issued before it and
+        the Spmem copies after (copies into Spmem issued among the ring's
+        Spmem reads hang); otherwise after it, once every subcore is done
+        reading group j's rows."""
+        jn = jnp.minimum(j + 1, my_groups - 1)
+        n = jnp.where(j + 1 < my_groups, my_streams(jn), 0)
+        nbase = spm_base(jn, nsb)
+        lag_rounds = FILL_LAG // FILL_SLOTS
+        n_during = jnp.where(overlap, n, 0)
+        fill_ticks(j + 1, nbase, n_during, 0, lag_rounds)
+        expand_group(j, ib, spm_base(j, sb))
+        fill_ticks(j + 1, nbase, n_during, lag_rounds, fill_rounds)
+
+        @pl.when(jnp.logical_not(overlap) & (n_any(jn) > 0) & (j + 1 < my_groups))
+        def _fill_after():
+            pl.when(size_of(j) != OVERFLOW)(plsc.subcore_barrier)
+            fill_ticks(j + 1, nbase, n, 0, fill_rounds)
 
     start_idx(0, 0)
     for cp in uni_cps:
@@ -663,9 +702,10 @@ def _gather_kernel(
     fill_now(0, 0)
     plsc.subcore_barrier()
 
-    def group(j, carry):
-        # Index and Spmem buffers alternate by group (traced: one loop body
-        # keeps the program under the SparseCore's instruction limit).
+    def group(j, sb):
+        # Index buffers alternate by group; `sb` is group j's Spmem buffer
+        # when its union is small (traced: one loop body keeps the program
+        # under the SparseCore's instruction limit).
         ib = j % 2
 
         @pl.when(j + 1 < my_groups)
@@ -673,17 +713,22 @@ def _gather_kernel(
             start_idx(j + 1, 1 - ib)
 
         wait_idx(j, ib)
-        serve(j, ib)
-        # The meeting publishes group j + 1's union and frees buffer ib for
-        # group j + 2's: needless when neither group uses Spmem.
-        hbm_only = (size_of(j) == OVERFLOW) & (
-            (j + 1 >= my_groups)
-            | (size_of(jnp.minimum(j + 1, my_groups - 1)) == OVERFLOW)
+        jn = jnp.minimum(j + 1, my_groups - 1)
+        # Group j + 1 fills during group j's expansion unless one of them is
+        # big (an overflowed group j holds no buffer).
+        overflow = size_of(j) == OVERFLOW
+        overlap = (
+            (j + 1 >= my_groups) | overflow | jnp.logical_not(is_big(j) | is_big(jn))
         )
+        nsb = jnp.where(overlap & jnp.logical_not(overflow), 1 - sb, 0)
+        serve(j, ib, sb, nsb, overlap)
+        # The meeting publishes group j + 1's union and frees group j's
+        # buffer for a later fill: needless when neither group uses Spmem.
+        hbm_only = overflow & ((j + 1 >= my_groups) | (size_of(jn) == OVERFLOW))
         pl.when(jnp.logical_not(hbm_only))(plsc.subcore_barrier)
-        return carry
+        return nsb
 
-    lax.fori_loop(0, my_groups, group, 0)
+    lax.fori_loop(0, my_groups, group, jnp.int32(0))
 
 
 @functools.partial(jax.jit, static_argnames=("chunk", "chunk_tokens", "topk", "cap"))
@@ -720,7 +765,7 @@ def dsa_gather_dedup_sc(
     groups = chunk_tokens // GROUP_TOKENS
     out_size = chunk_tokens * topk
     atoms = GROUP_TOKENS * topk // ATOM // NUM_SUBCORES
-    per_sub = cap // NUM_SUBCORES
+    per_sub = 2 * cap // NUM_SUBCORES
     vmem, shared = pltpu.VMEM, pltpu.VMEM_SHARED
     mesh = plsc.VectorSubcoreMesh(
         num_cores=NUM_CORES,

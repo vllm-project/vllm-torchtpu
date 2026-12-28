@@ -1894,6 +1894,7 @@ def sparse_mla_attention_dcp(
                 envs.TPU_DCP_MLA_KV_RUNGS, topk_idx.shape[-1], dcp_size
             ),
             dcp_gather_dedup=envs.TPU_DCP_MLA_GATHER_DEDUP,
+            dcp_gather_dedup_big=envs.TPU_DCP_MLA_GATHER_DEDUP_BIG,
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_GATHER_SKIP_DEAD: int = 4
     TPU_DCP_MLA_KV_RUNGS: str = "auto"
     TPU_DCP_MLA_GATHER_DEDUP: bool = True
+    TPU_DCP_MLA_GATHER_DEDUP_BIG: bool = True
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
@@ -759,6 +760,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copied out per query from there (`native_sc_dedup`). Same outputs bit
     # for bit. On by default.
     "TPU_DCP_MLA_GATHER_DEDUP": env_bool("TPU_DCP_MLA_GATHER_DEDUP", default=True),
+    # De-dup gather: a group whose union exceeds the Spmem cap is held in both
+    # Spmem buffers instead of being gathered from HBM (outputs unchanged).
+    "TPU_DCP_MLA_GATHER_DEDUP_BIG": env_bool(
+        "TPU_DCP_MLA_GATHER_DEDUP_BIG", default=True
+    ),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),

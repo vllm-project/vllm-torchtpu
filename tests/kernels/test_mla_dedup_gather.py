@@ -14,8 +14,9 @@
 """`native_sc_dedup`: the de-dup plan maps every live entry to a union row
 holding its physical row, and the de-dup gather writes every live stream's
 rows exactly as the skip-dead gather and XLA's gather do: groups that share
-most rows, groups past the Spmem cap (gathered from HBM), short and empty
-rows."""
+most rows, big groups (union past the cap, held in both Spmem buffers),
+groups past twice the cap (gathered from HBM), each next to every other kind,
+and short and empty rows."""
 
 import jax
 import jax.numpy as jnp
@@ -34,15 +35,17 @@ def _require_tpu():
         pytest.skip("the de-dup gather requires a TPU SparseCore")
 
 
-def _rows(rng, pool):
-    """Stream-marked rows: per 16-token group a pool of `pool` rows (overflow
-    when large), kv lens from 0 to TOPK, pad lanes pointing anywhere."""
+def _rows(rng, pools):
+    """Stream-marked rows: 16-token group g draws from a pool of
+    `pools[g % len(pools)]` rows (big or overflowing when large), kv lens
+    from 0 to TOPK, pad lanes pointing anywhere."""
     kv = rng.integers(0, TOPK + 1, TOKENS)
     kv[::37] = 0
     kv[5] = 1
     kv[6] = TOPK
     rows = rng.integers(0, PAGES * PAGE, (TOKENS, TOPK))
     for g in range(TOKENS // dd.GROUP_TOKENS):
+        pool = pools[g % len(pools)]
         cand = rng.choice(PAGES * PAGE, pool, replace=False)
         for t in range(g * 16, g * 16 + 16):
             n = min(kv[t], pool)
@@ -54,11 +57,14 @@ def _rows(rng, pool):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("pool", [1500, 3000, 9000])
-def test_plan_and_gather_match_skip_dead(pool):
+@pytest.mark.parametrize(
+    "pools",
+    [(1500,), (3000,), (5000,), (9000,), (3000, 5000, 9000, 1500, 5000, 5000)],
+)
+def test_plan_and_gather_match_skip_dead(pools):
     _require_tpu()
-    rng = np.random.default_rng(pool)
-    rows, kv = _rows(rng, pool)
+    rng = np.random.default_rng(sum(pools))
+    rows, kv = _rows(rng, pools)
     entries, union, meta = jax.block_until_ready(
         dd.prepare_dedup_plan(
             jnp.asarray(rows.reshape(-1)),
@@ -69,16 +75,18 @@ def test_plan_and_gather_match_skip_dead(pool):
     )
     entries = np.asarray(entries).reshape(TOKENS, TOPK)
     union, meta = np.asarray(union), np.asarray(meta)
-    cap, per_sub = dd.DEDUP_CAP, dd.DEDUP_CAP // 16
+    rows_per_group = 2 * dd.DEDUP_CAP
+    per_sub = rows_per_group // 16
     live = np.arange(TOPK)[None, :] < kv[:, None]
     for g in range(TOKENS // 16):
         q = slice(g * 16, g * 16 + 16)
         size = meta[g * 16]
         assert (meta[g * 16 : g * 16 + 16] == size).all()
         if size == dd.OVERFLOW:  # gathered from `rows`; its entries are unwritten
-            assert np.unique(rows[q][live[q]]).size > cap
+            assert np.unique(rows[q][live[q]]).size > rows_per_group
             continue
-        u = union[g * cap : (g + 1) * cap].reshape(16, per_sub // 16, 16)
+        u = union[g * rows_per_group : (g + 1) * rows_per_group]
+        u = u.reshape(16, per_sub // 16, 16)
         lin = u.transpose(1, 0, 2).reshape(-1)  # undo the subcore-major deal
         assert size >= np.unique(rows[q][live[q]]).size
         assert (entries[q][live[q]] < size).all()

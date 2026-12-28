@@ -4514,6 +4514,7 @@ def prepare_outputs(
         "dcp_gather_skip_dead",
         "dcp_kv_rungs",
         "dcp_gather_dedup",
+        "dcp_gather_dedup_big",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4581,6 +4582,7 @@ def sparse_ragged_paged_attention(
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
     dcp_gather_dedup: bool = False,
+    dcp_gather_dedup_big: bool = True,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4699,6 +4701,9 @@ def sparse_ragged_paged_attention(
         SparseCore memory, and copied out per query from there
         (`native_sc_dedup`); one plan per call serves every chunk. The
         gathered rows are the skip-dead gather's, so outputs are unchanged.
+      dcp_gather_dedup_big: A group whose union exceeds the Spmem cap is held
+        in both Spmem buffers (up to twice the cap) instead of being gathered
+        from HBM; the next group then fills after its expansion.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5362,6 +5367,7 @@ def sparse_ragged_paged_attention(
                 dcp_gather_skip_dead=dcp_gather_skip_dead,
                 sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
                 num_rows=cache_kv_nope.shape[0] * cache_kv_nope.shape[1],
+                big=dcp_gather_dedup_big,
                 usable=(
                     is_dcp_mode
                     and topk_cap is None
@@ -5667,6 +5673,7 @@ def prepare_dedup_gather(
     sparsecore_atoms_per_batch: int,
     num_rows: int,
     usable: bool,
+    big: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None:
     """`dcp_gather_dedup`'s stream-marked rows and their plan for a call's
     uncapped skip-dead chunks (`native_sc_dedup.dsa_gather_dedup_sc`'s
@@ -5702,7 +5709,7 @@ def prepare_dedup_gather(
     return (
         marked,
         *native_sc_dedup.prepare_dedup_plan(
-            marked, kv_lens, topk=topk, num_rows=num_rows
+            marked, kv_lens, topk=topk, num_rows=num_rows, big=big
         ),
     )
 
