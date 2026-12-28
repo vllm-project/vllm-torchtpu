@@ -25,6 +25,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
 class FakeRoutedExperts(RoutedExperts):
     def __init__(self, experts_per_token=2):
         torch.nn.Module.__init__(self)
+        self.layer_name = "model.layers.0.mlp.experts"
         # Gated MoE metadata consumed by native checkpoint allocation.
         self.moe_config = MagicMock(w13_num_shards=2)
         self.moe_config.experts_per_token = experts_per_token
@@ -39,8 +40,9 @@ class FakeRoutedExperts(RoutedExperts):
         self.e_score_correction_bias = None
         self.routed_scaling_factor = 1.0
         self.renormalize = True
-        # Set by VllmMoERunner; moe_routing.route reads it.
+        # Set by VllmMoERunner; moe_routing.route reads them.
         self.capture_fn = None
+        self._tpu_routing_counts = None
 
     def _map_global_expert_id_to_local_expert_id(self, expert_id):
         return expert_id
@@ -430,6 +432,7 @@ def test_mxfp4_initializes_integer_dummy_weights():
 
     vllm_config = MagicMock()
     vllm_config.load_config.load_format = "dummy"
+    vllm_config.model_config.seed = 0
     with patch(
         "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4.get_current_vllm_config_or_none",
         return_value=vllm_config,
@@ -442,6 +445,45 @@ def test_mxfp4_initializes_integer_dummy_weights():
         assert not torch.equal(packed[0], packed[1])
     assert torch.all(layer.w13_weight_scale == 123)  # round(log2(sqrt(128)))
     assert torch.all(layer.w2_weight_scale == 124)  # log2(sqrt(64))
+
+
+def _initialize_dummy_experts(num_experts, ep_size, ep_rank):
+    """Dummy-initialize EP rank `ep_rank`'s experts of a `num_experts` layer."""
+    moe_config = MagicMock(w13_num_shards=2)
+    moe_config.tp_size = 1
+    moe_config.tp_rank = 0
+    method = VllmCompressedTensorsW4ANMxfp4MoEMethod(moe_config)
+    layer = FakeRoutedExperts()
+    layer.global_num_experts = num_experts
+    layer.moe_config.moe_parallel_config.use_ep = ep_size > 1
+    layer.moe_config.ep_size = ep_size
+    layer.moe_config.ep_rank = ep_rank
+    method.create_weights(
+        layer=layer,
+        num_experts=num_experts // ep_size,
+        hidden_size=128,
+        intermediate_size_per_partition=64,
+        params_dtype=torch.bfloat16,
+    )
+    vllm_config = MagicMock()
+    vllm_config.load_config.load_format = "dummy"
+    vllm_config.model_config.seed = 0
+    with patch(
+        "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4.get_current_vllm_config_or_none",
+        return_value=vllm_config,
+    ):
+        method._initialize_dummy_quantized_weights(layer)
+    return layer
+
+
+@pytest.mark.parametrize("ep_size, ep_rank", [(2, 1), (4, 2)])
+def test_mxfp4_dummy_experts_independent_of_ep_size(ep_size, ep_rank):
+    full = _initialize_dummy_experts(4, ep_size=1, ep_rank=0)
+    shard = _initialize_dummy_experts(4, ep_size=ep_size, ep_rank=ep_rank)
+    local = 4 // ep_size
+    experts = slice(ep_rank * local, (ep_rank + 1) * local)
+    for name in ("w13_weight_packed", "w2_weight_packed"):
+        assert torch.equal(getattr(shard, name), getattr(full, name)[experts])
 
 
 def test_mxfp4_preserves_integer_checkpoint_weights():

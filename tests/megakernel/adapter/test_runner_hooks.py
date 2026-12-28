@@ -73,7 +73,9 @@ def test_runner_normalizes_megakernel_output_like_stock(
 
     ids = torch.zeros((3,), dtype=torch.int32)
     pos = torch.zeros((3,), dtype=torch.int32)
-    stock = forward_model(SimpleNamespace(_megakernel=None, model=model), ids, pos)
+    stock = forward_model(
+        SimpleNamespace(_megakernel=None, _token_lookback=None, model=model), ids, pos
+    )
     assert len(stock_calls) == 1
     drv = _Driver(hit=True)
     mk = forward_model(SimpleNamespace(_megakernel=drv, model=model), ids, pos)
@@ -117,7 +119,7 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
             return False, None
 
     drv = _Decline()
-    runner = SimpleNamespace(_megakernel=drv, model=model)
+    runner = SimpleNamespace(_megakernel=drv, _token_lookback=None, model=model)
     ids = torch.zeros((2,), dtype=torch.int32)
     pos = torch.zeros((2,), dtype=torch.int32)
     it = object()
@@ -149,7 +151,7 @@ def test_runner_passes_model_adapter_kwargs_to_the_megakernel_and_stock() -> Non
             return False, None
 
     drv = _Decline()
-    runner = SimpleNamespace(_megakernel=drv, model=model)
+    runner = SimpleNamespace(_megakernel=drv, _token_lookback=None, model=model)
     ids = torch.zeros((2,), dtype=torch.int32)
     pos = torch.zeros((2,), dtype=torch.int32)
     extra = {"adapter_state": object()}
