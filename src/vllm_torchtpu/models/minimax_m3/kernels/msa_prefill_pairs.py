@@ -82,9 +82,15 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # A turn fills and drains its MXU pipeline once: at 16 query heads, 24 blocks
 # a turn ran 5-8% under 12 and 32 another 3% under 24; with the leaner
 # per-row work below, 48 ran 0.3-2.6% under 32; with the page copies in runs,
-# 96 (one turn ahead) ran 3% under 48 (128: no better than 96). The local
-# blocks run in half turns (`_kernel.local_half`).
+# 96 (one turn ahead) ran 3% under 48 (128: no better than 96).
 _TURN = 96
+# Local (masked) blocks a step (`_kernel.local_step`), a divisor of _TURN. A
+# chunk of page-aligned tokens has 4 local blocks per 64 of its tokens, 32 at
+# 512 tokens a core, so 32-block steps run no padding blocks there; a step
+# costs ~2% more per block than half a turn (48): 0.2-1.9% faster a call at
+# 512, 1024, 2048 and 2x2048 tokens a core, 0.1-0.3% slower at 1536 and 2x1536.
+_LOCAL_STEP = 32
+assert _TURN % _LOCAL_STEP == 0, (_TURN, _LOCAL_STEP)
 # Page segments copied together (copied by page): segments [g, g + _RUN) of
 # a run start g (a multiple of _RUN) go to ring slots [g, g + _RUN) % _RING in
 # one copy when their pages are consecutive in the cache (the head-parallel
@@ -1613,23 +1619,24 @@ def _kernel(
             add(out_ref, values(raw, tokens, slot, masked), tokens)
         return carry
 
-    half_turn = _TURN // 2
+    step_blocks = _LOCAL_STEP
+    steps_per_turn = _TURN // step_blocks
 
-    def local_half(h, carry):
-        # The local blocks pad to half a turn: half turn h is half h % 2 of
-        # turn h // 2, whose first half waits and starts the turn's copies
-        # and token words (a whole masked turn ran 2% slower).
-        k, second = h // 2, h % 2
+    def local_step(h, carry):
+        # Step h is part h % steps_per_turn of turn h // steps_per_turn, whose
+        # first part waits and starts the turn's copies and token words (a
+        # whole masked turn ran 2% slower than half turns).
+        k, part = h // steps_per_turn, h % steps_per_turn
 
-        @pl.when(second == 0)
+        @pl.when(part == 0)
         def _():
             next_window(k)
             wait_pages(last_page(k - 1), last_page(k))
             start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
 
-        window = k % windows * _TURN_WORDS + second * (half_turn * PAIR_BLOCK)
-        for r in range(half_turn):
-            raw, tokens, slot = scores(h * half_turn + r, r, window)
+        window = k % windows * _TURN_WORDS + part * (step_blocks * PAIR_BLOCK)
+        for r in range(step_blocks):
+            raw, tokens, slot = scores(h * step_blocks + r, r, window)
             add(out_ref, values(raw, tokens, slot, True), tokens)
         return carry
 
@@ -1637,8 +1644,8 @@ def _kernel(
         if not identity_table:  # else started before the queries' wait
             start_pages(-1, last_page(_AHEAD - 1))
         jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
-        halves = (meta_ref[_META * chunk_id + 4] + half_turn - 1) // half_turn
-        jax.lax.fori_loop(2 * full_turns, halves, local_half, 0)
+        steps = (meta_ref[_META * chunk_id + 4] + step_blocks - 1) // step_blocks
+        jax.lax.fori_loop(steps_per_turn * full_turns, steps, local_step, 0)
 
     def by_blocks():
         for j in range(_AHEAD * _TURN):
