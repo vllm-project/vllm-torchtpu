@@ -61,6 +61,7 @@ DEFER_SLOT = "dcp_send_merge_pair_defer"
 SEND_FIRST_SLOT = "dcp_send_merge_pair_send_first"
 EARLY_SLOT = "dcp_send_merge_pair_early"
 CHUNKS_SLOT = "dcp_send_merge_pair_chunks"
+ORDER_SELECT_SLOT = "dcp_send_merge_order_select"
 DCP = 8
 _LANES = 128
 
@@ -204,6 +205,20 @@ def head_order(
     """`order_table`'s row of `rank` (int32 ``[G]``)."""
     order = jnp.asarray(order_table(table, num_q_heads, num_kv_heads, dcp))
     return order[jnp.asarray(rank, jnp.int32)]
+
+
+def order_heads(selected: jax.Array, order: jax.Array) -> jax.Array:
+    """``selected [T, G, K]`` in a sending call's head order (`head_order`):
+    ``selected[:, order]``. At dcp_send_merge_order_select token counts by a
+    one-hot select over the G heads, a loop fusion, instead of the gather
+    `jnp.take` lowers to (same values: one term of each sum is nonzero)."""
+    if not _in(ORDER_SELECT_SLOT, selected.shape[0]):
+        return jnp.take(selected, order, axis=1)
+    heads = selected.shape[1]
+    pick = order[:, None] == jnp.arange(heads, dtype=order.dtype)[None, :]
+    return jnp.sum(
+        jnp.where(pick[None, :, :, None], selected[:, None], 0), axis=2
+    ).astype(selected.dtype)
 
 
 def tight_vmem_applies(num_tokens: int) -> bool:

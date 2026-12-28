@@ -239,6 +239,21 @@ def test_pairs_pipeline_apply(monkeypatch):
     assert not sm.spec("x", N, defer=True).defer
 
 
+def test_order_heads_select_same_values(monkeypatch):
+    """The one-hot select puts the selections in each rank's call order as
+    `jnp.take` does (ids incl. -1 padding; a fault: the identity order)."""
+    table = msa_dcp_send_merge.order_table(None, G * HG, G, N)
+    sel = np.random.default_rng(0).integers(-1, 5000, (16, G, TOPK)).astype(np.int32)
+    for spec in ("", "16-16"):
+        model_plan.pin_value(msa_dcp_send_merge.ORDER_SELECT_SLOT, spec, monkeypatch)
+        for rank in range(N):
+            order = jnp.asarray(table[rank])
+            got = jax.jit(msa_dcp_send_merge.order_heads)(jnp.asarray(sel), order)
+            np.testing.assert_array_equal(np.asarray(got), sel[:, table[rank]])
+            assert got.dtype == jnp.int32
+    assert not (sel[:, table[0]] == sel).all()
+
+
 def test_order_ends_with_own_head():
     table = msa_dcp_merge_rh.layout_table(
         [
