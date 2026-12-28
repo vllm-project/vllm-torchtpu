@@ -221,11 +221,22 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         # copies with no communication (the outputs are not the stage's).
         return me if local else jax.lax.rem(me + k, dcp)
 
-    def remote(src, dst, kind, k):
+    def remote(src, dst, kind, k, to=None):
         return msa_dcp_fused._remote(
-            src, dst, send_sem.at[kind, k], recv_sem.at[kind, k], peer_axis, peer(k),
-            interpret,
+            src, dst, send_sem.at[kind, k], recv_sem.at[kind, k], peer_axis,
+            peer(k) if to is None else to, interpret,
         )
+
+    # The query heads cross the chip boundary once: DCP ranks 2c and 2c + 1
+    # are the two TensorCores of one chip (tpu7x; consecutive TP ranks), and
+    # sending every peer its own copy put two copies of each head block on
+    # the chip-to-chip path, which they share (the last one landed 5.6 us
+    # after the selection on the odd cores, 2.7 us on the even ones at T96).
+    # Copy k = 1 goes to the partner (me ^ 1), k = 2 to the mirror on the
+    # other chip (me ^ 2), and k = 3 forwards the mirror's heads to the
+    # partner, which takes its mirror's (me ^ 3) heads from it.
+    def q_peer(x):
+        return me if local else jnp.bitwise_xor(me, x)
 
     # 1. Every rank is in the call; its candidates go out first.
     if lanes > 1:
@@ -251,8 +262,8 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
             remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     if not q_gathered:
-        for k in peers:
-            remote(q_ref, q_all.at[mine], _Q, k).start()
+        for k in (1, 2):
+            remote(q_ref, q_all.at[mine], _Q, k, to=q_peer(k)).start()
     # Under the gathers: this rank's own slot and the call's scalars.
     if not q_gathered:
         q_all[mine] = q_ref[...]
@@ -307,8 +318,12 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     if q_gathered:
         q_copy.wait()
     else:
-        for k in peers:
-            msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
+        head_block = q_all.at[pl.ds(0, num_heads)]
+        msa_dcp_fused._wait(head_block, recv_sem.at[_Q, 2])
+        mirror = pl.ds(pl.multiple_of(q_peer(2) * num_heads, num_heads), num_heads)
+        remote(q_all.at[mirror], q_all.at[mirror], _Q, 3, to=q_peer(1)).start()
+        msa_dcp_fused._wait(head_block, recv_sem.at[_Q, 1])
+        msa_dcp_fused._wait(head_block, recv_sem.at[_Q, 3])
     copy.wait()
 
     # 3. The served attention body, step by step of its grid.
