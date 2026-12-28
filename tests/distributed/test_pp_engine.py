@@ -224,3 +224,97 @@ def test_a_single_stage_keeps_its_draft_tokens(monkeypatch, queue):
     single.vllm_config = _config(1)
     assert single.take_draft_token_ids() == "drafts"
     assert executor_cls().take_draft_token_ids() is None
+
+
+_SCHEDULER_CLS = "vllm_torchtpu.core.async_steps_scheduler.AsyncExtraStepsScheduler"
+
+
+def _async_config(
+    pp=1, async_scheduling=True, speculative_config=None, scheduler_cls=None
+):
+    config = _engine_config(pp, async_scheduling)
+    config.speculative_config = speculative_config
+    config.scheduler_config.scheduler_cls = scheduler_cls
+    return config
+
+
+def test_async_extra_steps_are_off_by_default(monkeypatch, queue):
+    from vllm.config import VllmConfig
+
+    monkeypatch.delenv("TPU_ASYNC_EXTRA_STEPS", raising=False)
+    vllm_steps = VllmConfig.max_concurrent_batches
+    pp_engine.patch_async_extra_steps(_async_config())
+    assert VllmConfig.max_concurrent_batches is vllm_steps
+    assert "max_chunks" not in queue(1, 1).kwargs
+
+
+def test_a_single_stage_async_engine_keeps_extra_steps_in_flight(monkeypatch, queue):
+    from vllm.config import VllmConfig
+
+    monkeypatch.setenv("TPU_ASYNC_EXTRA_STEPS", "1")
+    vllm_steps = VllmConfig.max_concurrent_batches.fget
+    config = _async_config()
+    pp_engine.patch_async_extra_steps(config)
+    assert config.scheduler_config.scheduler_cls == _SCHEDULER_CLS
+    steps = VllmConfig.max_concurrent_batches.fget
+    assert steps(_async_config()) == vllm_steps(_async_config()) + 1 == 3
+    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(1, 1)
+    # a synchronous engine and a pipeline keep their own counts
+    sync = _async_config(async_scheduling=False)
+    assert steps(sync) == vllm_steps(sync) == 1
+    pipeline = _async_config(pp=4)
+    assert steps(pipeline) == vllm_steps(pipeline) == 4 + 1
+
+
+def test_the_worker_counts_the_async_extra_steps(monkeypatch, queue):
+    from vllm.config import VllmConfig
+
+    monkeypatch.setenv("TPU_ASYNC_EXTRA_STEPS", "2")
+    pp_engine.widen_message_rings(_async_config())
+    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(1, 2)
+    # the worker's config counts the extra steps as the engine's does
+    assert VllmConfig.max_concurrent_batches.fget(_async_config()) == 2 + 2
+
+
+def test_async_extra_steps_refuse_another_scheduler(monkeypatch):
+    monkeypatch.setenv("TPU_ASYNC_EXTRA_STEPS", "1")
+    with pytest.raises(ValueError, match="needs its own scheduler"):
+        pp_engine.patch_async_extra_steps(_async_config(scheduler_cls="my.Scheduler"))
+    # its own scheduler, set by an earlier call in another process, is kept
+    config = _async_config(scheduler_cls=_SCHEDULER_CLS)
+    pp_engine.patch_async_extra_steps(config)
+    assert config.scheduler_config.scheduler_cls == _SCHEDULER_CLS
+
+
+def test_a_structured_output_request_keeps_one_step_in_flight(monkeypatch):
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    from vllm_torchtpu.core.async_steps_scheduler import AsyncExtraStepsScheduler
+
+    def base_update(self, scheduler_output):
+        for req_id in scheduler_output.num_scheduled_tokens:
+            self.requests[req_id].next_decode_eligible_step = self.current_step + 1
+
+    monkeypatch.setattr(AsyncScheduler, "_update_after_schedule", base_update)
+    monkeypatch.setenv("TPU_ASYNC_EXTRA_STEPS", "1")
+    scheduler = object.__new__(AsyncExtraStepsScheduler)
+    scheduler._structured_output_stagger = 1 + pp_engine.async_extra_steps(
+        _async_config()
+    )
+    scheduler.current_step = 7
+    scheduler.requests = {
+        "grammar": SimpleNamespace(use_structured_output=True, is_prefill_chunk=False),
+        "chunk": SimpleNamespace(use_structured_output=True, is_prefill_chunk=True),
+        "plain": SimpleNamespace(use_structured_output=False, is_prefill_chunk=False),
+    }
+    scheduler._update_after_schedule(
+        SimpleNamespace(num_scheduled_tokens=dict.fromkeys(scheduler.requests, 1))
+    )
+    eligible = {r: q.next_decode_eligible_step for r, q in scheduler.requests.items()}
+    assert eligible == {"grammar": 7 + 2, "chunk": 7 + 1, "plain": 7 + 1}
+
+
+def test_async_extra_steps_refuse_speculative_decoding(monkeypatch):
+    monkeypatch.setenv("TPU_ASYNC_EXTRA_STEPS", "1")
+    with pytest.raises(ValueError, match="speculative decoding"):
+        pp_engine.patch_async_extra_steps(_async_config(speculative_config=object()))

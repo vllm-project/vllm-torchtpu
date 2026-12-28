@@ -1247,6 +1247,10 @@ class TpuPlatform(Platform):
 
             patch_executor_for_pp_buffered(vllm_config)
             _configure_pipeline_chunks(vllm_config)
+        else:
+            from vllm_torchtpu.distributed.pp_engine import patch_async_extra_steps
+
+            patch_async_extra_steps(vllm_config)
 
         from vllm.config import CompilationMode
 

@@ -16,7 +16,9 @@
 The engine keeps ``buffered_extra_steps`` more steps in flight than the
 pipeline has stages, so stage 0's next forward is already queued while the
 engine core prepares the following step, and a pipeline engine takes no
-draft tokens from its workers.
+draft tokens from its workers. An engine of one stage under async scheduling
+can keep ``TPU_ASYNC_EXTRA_STEPS`` more steps in flight for the same reason
+(``patch_async_extra_steps``).
 
 The engine and its workers exchange messages through shared-memory ring
 buffers, vLLM's ``MessageQueue``, which hold ten messages by default: the
@@ -37,6 +39,8 @@ from collections.abc import Callable
 from typing import Any, cast
 
 from vllm.logger import init_logger
+
+from vllm_torchtpu import envs
 
 logger = init_logger(__name__)
 
@@ -70,6 +74,8 @@ def rpc_ring_chunks(stages: int, extra: int = 0) -> int:
 # Messages every ring created in this process must hold: the widest any
 # pipeline in the process asked for.
 _ring_chunks_needed = 0
+# The steps-in-flight line of TPU_ASYNC_EXTRA_STEPS is logged once per process.
+_async_steps_logged = False
 
 
 def _widen_rpc_ring(stages: int, extra: int = 0) -> None:
@@ -110,6 +116,9 @@ def widen_message_rings(vllm_config: Any) -> None:
     if stages > 1:
         _widen_rpc_ring(stages, buffered_extra_steps(stages))
         _raise_steps_in_flight()
+    elif async_extra_steps(vllm_config):
+        _widen_rpc_ring(1, async_extra_steps(vllm_config))
+        _raise_steps_in_flight()
 
 
 def _install_take_draft_token_ids(executor_cls: Any) -> None:
@@ -138,13 +147,14 @@ def _install_take_draft_token_ids(executor_cls: Any) -> None:
 def _raise_steps_in_flight() -> None:
     """Have ``VllmConfig.max_concurrent_batches`` count
     ``buffered_extra_steps`` more steps for a pipeline, so the engine keeps
-    that many steps in flight beyond its stages.
+    that many steps in flight beyond its stages, and ``TPU_ASYNC_EXTRA_STEPS``
+    more for an engine of one stage under async scheduling.
 
     The engine core reads the property when it is built, so this runs from
-    the same places as the executor patch, before it. Pipelines of one
-    stage, and engines with async scheduling, which size the queue for
-    their own overlap, keep vLLM's count. Installed once per process; each
-    config counts the extra steps for its own stage count.
+    the same places as the executor patch, before it. Pipelines with async
+    scheduling, which size the queue for their own overlap, keep vLLM's
+    count. Installed once per process; each config counts the extra steps
+    for its own stage count.
     """
     from vllm.config import VllmConfig
 
@@ -158,7 +168,7 @@ def _raise_steps_in_flight() -> None:
         stages = self.parallel_config.pipeline_parallel_size
         if stages > 1 and not self.scheduler_config.async_scheduling:
             return steps + buffered_extra_steps(stages)
-        return steps
+        return steps + async_extra_steps(self)
 
     # vLLM declares the property through its getter; pyrefly types the class
     # attribute as that function.
@@ -197,3 +207,62 @@ def patch_executor_for_pp_buffered(vllm_config: Any) -> None:
         stages + extra,
         _ring_chunks_needed,
     )
+
+
+def async_extra_steps(vllm_config: Any) -> int:
+    """Steps an engine of one stage under async scheduling keeps in flight
+    beyond vLLM's two (``TPU_ASYNC_EXTRA_STEPS``); 0 for any other engine.
+
+    With two, the engine sends step N+2 only once step N's sampled tokens
+    are back and it has updated and scheduled, and the workers then prepare
+    and dispatch N+2: when that round trip is longer than a device step, the
+    device waits for it every step. Each extra step overlaps one more device
+    step with it.
+    """
+    extra = envs.TPU_ASYNC_EXTRA_STEPS
+    if extra == 0 or int(vllm_config.parallel_config.pipeline_parallel_size) > 1:
+        return 0
+    if not vllm_config.scheduler_config.async_scheduling:
+        return 0
+    return extra
+
+
+def patch_async_extra_steps(vllm_config: Any) -> None:
+    """Install ``TPU_ASYNC_EXTRA_STEPS`` on the engine side: the steps in
+    flight, the rings that hold their calls, and the scheduler that keeps a
+    structured-output request's grammar mask current (``core.
+    async_steps_scheduler``). Install before the engine core is built; safe
+    to call more than once per process.
+
+    Speculative decoding is refused: the scheduler corrects a request's
+    token counts for rejected drafts when the step's output comes back, so a
+    second step scheduled before then would carry counts the workers'
+    one-step correction does not expect.
+    """
+    global _async_steps_logged
+    if vllm_config is None:
+        return
+    extra = async_extra_steps(vllm_config)
+    if extra == 0:
+        return
+    if vllm_config.speculative_config is not None:
+        raise ValueError(
+            "TPU_ASYNC_EXTRA_STEPS does not support speculative decoding; "
+            "unset it or drop --speculative-config."
+        )
+    # Lazy: the scheduler module imports this one.
+    from vllm_torchtpu.core.async_steps_scheduler import SCHEDULER_CLS
+
+    scheduler_config = vllm_config.scheduler_config
+    if scheduler_config.scheduler_cls is None:
+        scheduler_config.scheduler_cls = SCHEDULER_CLS
+    elif scheduler_config.scheduler_cls != SCHEDULER_CLS:
+        raise ValueError(
+            "TPU_ASYNC_EXTRA_STEPS needs its own scheduler; scheduler "
+            f"{scheduler_config.scheduler_cls} is configured."
+        )
+    _widen_rpc_ring(1, extra)
+    _raise_steps_in_flight()
+    if not _async_steps_logged:
+        _async_steps_logged = True
+        logger.info("Async scheduling: %d extra steps in flight", extra)

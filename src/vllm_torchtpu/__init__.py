@@ -784,9 +784,13 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
-    from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
+    from vllm_torchtpu.distributed.pp_engine import (
+        patch_async_extra_steps,
+        patch_executor_for_pp_buffered,
+    )
 
     patch_executor_for_pp_buffered(kwargs.get("vllm_config"))
+    patch_async_extra_steps(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
