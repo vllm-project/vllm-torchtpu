@@ -1451,6 +1451,106 @@ def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
     assert received == [(4, "weight", "bias")]
 
 
+# Two named weights of one dtype and shape, which only their names tell apart.
+SWAPPABLE = dict.fromkeys(["l_self_a_", "l_self_b_"], GRAPHARG)
+
+
+def _sized_trace(order, size):
+    """A stub graph taking the two swappable weights and ``size``: as the
+    placeholder ``n``, an intermediate, or under its symbol's own name, a
+    graph input."""
+    metas = {
+        "l_self_a_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_b_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "n": size,
+        str(size.node.expr): size,
+    }
+    return _stub_graph(order, metas, SWAPPABLE)
+
+
+def _handed_over(stored, current, size=None):
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    return session.get("dir", "key", current, size=size), received
+
+
+def test_handover_refuses_a_sourced_size_against_an_unsourced_one():
+    """A size read from a source is not paired with one that has none (an
+    unbacked size, or one with no single sourced root), wherever it sits:
+    main refuses that pair, and the two can differ at run time."""
+    order = ["l_self_a_", "n", "l_self_b_"]
+    sourced = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    unbacked = ShapeEnv().create_unbacked_symint()
+    for stored, current in ((sourced, unbacked), (unbacked, sourced)):
+        for size in (None, 4):
+            with pytest.raises(
+                shape_variants.ShapeSpecializationError, match="inputs differ"
+            ):
+                _handed_over(
+                    _sized_trace(order, stored), _sized_trace(order, current), size
+                )
+    # Two sizes without a source agree, as on main.
+    compiled = lambda *args: args  # noqa: E731
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _sized_trace(order, unbacked), compiled)
+    other = ShapeEnv().create_unbacked_symint()
+    assert session.get("dir", "key", _sized_trace(order, other)) is compiled
+
+
+def test_handover_refuses_a_dropped_size_while_named_inputs_swap():
+    """Binding a dropped size to the bucket matches the other inputs by
+    position, so it does not apply once two named inputs of one dtype and
+    shape swapped."""
+    size = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    stored = _sized_trace(["n", "l_self_a_", "l_self_b_"], size)
+    pinned = _sized_trace(["l_self_b_", "l_self_a_"], size)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(stored, pinned, size=4)
+    # With the two in their order, the dropped size is bound to the bucket.
+    runnable, received = _handed_over(
+        stored, _sized_trace(["l_self_a_", "l_self_b_"], size), size=4
+    )
+    runnable("a", "b")
+    assert received == [(4, "a", "b")]
+
+
+def test_handover_refuses_a_moved_size_while_named_inputs_swap():
+    """Permuting SymInts by their source also matches the other inputs by
+    position. Here the size is a graph input in one trace and an
+    intermediate in the other, so the match by name does not apply, and the
+    two named inputs swapped."""
+    size = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    stored = _sized_trace([str(size.node.expr), "l_self_a_", "l_self_b_"], size)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(stored, _sized_trace(["l_self_b_", "l_self_a_", "n"], size))
+    # With the two in their order, the size is permuted by its source.
+    runnable, received = _handed_over(
+        stored, _sized_trace(["l_self_a_", "l_self_b_", "n"], size)
+    )
+    runnable("a", "b", 4)
+    assert received == [(4, "a", "b")]
+
+
+def test_handover_by_name_checks_the_source_of_a_moved_size():
+    """Named inputs reordered around a size that moved: the size is paired
+    in its order among the intermediates, and the pair must read one
+    source in both traces."""
+    stored = _sized_trace(
+        ["n", "l_self_a_", "l_self_b_"], _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    )
+    order = ["l_self_b_", "l_self_a_", "n"]
+    runnable, received = _handed_over(
+        stored, _sized_trace(order, _token_symint(ShapeEnv(), POSITIONS_SIZE))
+    )
+    runnable("b", "a", 4)
+    assert received == [(4, "a", "b")]
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(
+            stored, _sized_trace(order, _token_symint(ShapeEnv(), HIDDEN_SIZE))
+        )
+
+
 def test_a_stored_bucket_does_not_keep_its_graph_alive():
     """put() keeps what a handover compares and a refusal names, not the
     placeholder nodes, which would hold their GraphModule until the warmup

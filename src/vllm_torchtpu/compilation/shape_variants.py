@@ -687,19 +687,16 @@ def _symint_bucket_plan(
 
 
 def _symints_agree(perm: Sequence[int], sources: tuple, new_sources: tuple) -> bool:
-    """Whether no SymInt :func:`_input_permutation` paired reads one root
-    source in the stored trace and another in this one (see
-    :func:`_symint_sources`).
+    """Whether every pair :func:`_input_permutation` made reads the same root
+    source in both traces (see :func:`_symint_sources`), as main requires.
 
     Two sizes read from different sources take different values at run time,
     however the two placeholders are named or wherever they sit. A SymInt
-    whose root source either trace does not know is left to the match by
-    name or position.
+    with a source paired with one without (unbacked, or with no single
+    sourced root) is no match either: main refuses that pair, and so does
+    this. Inputs other than SymInts have no source on either side.
     """
-    return all(
-        sources[i] is None or new_sources[j] is None or sources[i] == new_sources[j]
-        for i, j in enumerate(perm)
-    )
+    return all(sources[i] == new_sources[j] for i, j in enumerate(perm))
 
 
 def _other_inputs_keep_their_order(
