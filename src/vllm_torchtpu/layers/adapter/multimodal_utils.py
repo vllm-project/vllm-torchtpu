@@ -39,10 +39,8 @@ def padded_embeddings(
     the rest pad them to a token bucket (`EncoderEmbeds.gather`). None: every
     row is an embedding.
 
-    When `upload` is given (the runner's `stage_h2d_upload`), host-built gather
-    indices and host masks are copied through it without blocking and retained
-    until the runner's input-staging fence; without it, those copies stay
-    blocking.
+    `upload` copies the merge's host indices and mask without blocking, and
+    `None` keeps the blocking copies.
 
     The model's `embed_input_ids` takes vLLM's signature, which carries no row
     count or upload callback, and may merge several times (Qwen3-VL's
