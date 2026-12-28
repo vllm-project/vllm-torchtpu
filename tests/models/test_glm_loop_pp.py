@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Exercise folded GLM stages on CPU with small deterministic decoder layers."""
+"""GLM Loop PP4 admission, stage placement and CPU forward parity."""
 
 from types import SimpleNamespace
 
@@ -23,6 +23,122 @@ from vllm.sequence import IntermediateTensors
 
 from scripts.glm54_bench.prepare import build_config
 from vllm_torchtpu.models.vllm.glm_loop import model
+from vllm_torchtpu.models.vllm.glm_loop.config import (
+    GlmLoopTextConfig,
+    TPUGlmLoopConfig,
+)
+from vllm_torchtpu.models.vllm.glm_loop.layout import expand_glm_loop_config
+
+
+@pytest.fixture
+def config(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setenv("TPU_MOE_SEQUENCE_PARALLEL", "0")
+    hf = GlmLoopTextConfig(**build_config())
+    expand_glm_loop_config(hf)
+    return SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(hf_text_config=hf),
+        load_config=SimpleNamespace(load_format="dummy"),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=4,
+            tensor_parallel_size=1,
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            enable_expert_parallel=True,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            nnodes=1,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=1024,
+            enable_chunked_prefill=True,
+            async_scheduling=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+
+
+def test_folded_pp4_and_unrestricted_single_stage(config) -> None:
+    TPUGlmLoopConfig.verify_and_update_config(config)
+    config.parallel_config.pipeline_parallel_size = 1
+    config.speculative_config = SimpleNamespace(method="mtp")
+    config.load_config.load_format = "auto"
+    TPUGlmLoopConfig.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("parallel_config.pipeline_parallel_size", 2),
+        ("parallel_config.data_parallel_size", 4),
+        ("parallel_config.data_parallel_size_local", 1),
+        ("parallel_config.tensor_parallel_size", 2),
+        ("parallel_config.enable_expert_parallel", False),
+        ("parallel_config.decode_context_parallel_size", 2),
+        ("parallel_config.prefill_context_parallel_size", 2),
+        ("parallel_config.nnodes", 2),
+        ("model_config.hf_text_config.loop_cycles", 3),
+        ("model_config.hf_text_config.index_topk_pattern", "F" * 18),
+        ("model_config.hf_text_config.num_hidden_layers", 12),
+        ("model_config.hf_text_config.index_topk", 1024),
+        ("model_config.hf_text_config.loop_swa_window", 256),
+        ("load_config.load_format", "auto"),
+        ("scheduler_config.async_scheduling", True),
+        ("scheduler_config.enable_chunked_prefill", False),
+        ("scheduler_config.max_num_batched_tokens", 2048),
+        ("speculative_config", SimpleNamespace(method="mtp")),
+        ("kv_transfer_config", object()),
+    ],
+)
+def test_refuse_other_pipelines(config, key: str, value: object) -> None:
+    *path, field = key.split(".")
+    target = config
+    for part in path:
+        target = getattr(target, part)
+    setattr(target, field, value)
+    with pytest.raises(NotImplementedError, match="GLM Loop"):
+        TPUGlmLoopConfig.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [("TPU_PP_HANDOFF_DEPTH", "3"), ("VLLM_PP_LAYER_PARTITION", "4,5,5,4")],
+)
+def test_refuse_invalid_handoff(config, name, value, monkeypatch):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        TPUGlmLoopConfig.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "name", ["TPU_PRECOMPILE_PEER_REPLAY", "TPU_PARALLEL_PRECOMPILE"]
+)
+def test_refuse_out_of_order_precompile(
+    config, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(name, "1")
+    with pytest.raises(NotImplementedError, match="matching forward order"):
+        TPUGlmLoopConfig.verify_and_update_config(config)
+
+
+def test_full_pp4(config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "26,28,28,24")
+    hf = GlmLoopTextConfig(**build_config(full=True))
+    expand_glm_loop_config(hf)
+    config.model_config.hf_text_config = hf
+    config.load_config.load_format = "auto"
+    config.parallel_config.data_parallel_size = 4
+    TPUGlmLoopConfig.verify_and_update_config(config)
+    pattern = hf.index_topk_pattern
+    for i in (0, 26, 82):
+        hf.index_topk_pattern = pattern[:i] + "S" + pattern[i + 1 :]
+        with pytest.raises(NotImplementedError, match="full indexers"):
+            TPUGlmLoopConfig.verify_and_update_config(config)
 
 
 class _Norm(nn.Module):
@@ -94,7 +210,7 @@ def stage(monkeypatch, request):
 
     monkeypatch.setattr(model, "make_layers", make_layers)
 
-    def build(rank, size=4):
+    def build(rank, size=4, *, max_tokens=16):
         pp.rank_in_group, pp.world_size = rank, size
         pp.is_first_rank, pp.is_last_rank = rank == 0, rank == size - 1
         cfg = SimpleNamespace(**build_config(full=full))
@@ -105,7 +221,7 @@ def stage(monkeypatch, request):
             parallel_config=SimpleNamespace(
                 eplb_config=SimpleNamespace(num_redundant_experts=0)
             ),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
             compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         )
         lm = model.GlmLoopForCausalLM(vllm_config=config)
@@ -265,16 +381,9 @@ def test_pp4_pingpong_interleaved_matches_pp1(stage):
 
 
 @torch.no_grad()
-def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(monkeypatch):
+def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatch):
     """Interleaved PP4 Phase 0 visits must not clobber mb0's gathered KV, and
     PP=1 gates cross-cycle caching to <= 64-token buckets."""
-    pp = SimpleNamespace()
-    monkeypatch.setattr(model, "get_pp_group", lambda: pp)
-    monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="cpu"))
-    monkeypatch.setattr(model, "RMSNorm", lambda *a, **k: _Norm())
-    for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor"):
-        monkeypatch.setattr(model, name, nn.Identity)
-
     consumed_log: list[tuple[int, torch.Tensor | None]] = []
 
     class _MockMlaLeaf:
@@ -332,23 +441,12 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(monkeypatch):
                 return captured[0][:, 0, :1].float() / 1000
             return rows[:, :1].float() / 100
 
-    class _MockSourceLayer(nn.Module):
-        def __init__(self, *, config, prefix, topk_indices_buffer, **_kwargs):
-            super().__init__()
-            self.hidden_size = config.hidden_size
-            self.routed_scaling_factor = 1.0
-            self.layer_idx = int(prefix.rsplit(".", 1)[1])
+    class _MockSourceLayer(_Source):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
             self.self_attn = _MockAttn(
-                self.layer_idx,
-                topk_indices_buffer,
-                anchor=self.layer_idx + 1
-                if config.index_topk_pattern[self.layer_idx] == "F"
-                else 0,
+                self.layer_idx, self.self_attn.table, anchor=self.self_attn.anchor
             )
-            self.input_layernorm = _Norm()
-            self.post_attention_layernorm = _Norm()
-            self.mlp = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-            nn.init.constant_(self.mlp.weight, 0.01)
 
         def forward(self, positions, hidden_states, residual):
             if residual is None:
@@ -371,44 +469,8 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(monkeypatch):
     monkeypatch.setattr(model, "DeepseekV2MLAAttention", _MockAttn)
     monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", _MockLaterAttn)
 
-    def make_layers(count, layer_fn, prefix):
-        bounds = (0, 4, 8, 16, 18) if pp.world_size == 4 else (0, count)
-        start, end = bounds[pp.rank_in_group : pp.rank_in_group + 2]
-        return (
-            start,
-            end,
-            nn.ModuleList(
-                layer_fn(prefix=f"{prefix}.{i}")
-                if start <= i < end
-                else model.PPMissingLayer()
-                for i in range(count)
-            ),
-        )
-
-    monkeypatch.setattr(model, "make_layers", make_layers)
-
-    def build(rank, size=4):
-        pp.rank_in_group, pp.world_size = rank, size
-        pp.is_first_rank, pp.is_last_rank = rank == 0, rank == size - 1
-        cfg = SimpleNamespace(**build_config(full=False))
-        cfg.hidden_size, cfg.rms_norm_eps = 4, 1e-6
-        config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=cfg),
-            quant_config=None,
-            parallel_config=SimpleNamespace(
-                eplb_config=SimpleNamespace(num_redundant_experts=0)
-            ),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
-            compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
-        )
-        lm = model.GlmLoopForCausalLM(vllm_config=config)
-        for i, gate in enumerate(lm.model.loop_damp_gates):
-            nn.init.constant_(gate.weight, 0.1)
-            nn.init.constant_(gate.bias, i - 0.5)
-        return lm
-
     # 1. PP=4 ping-pong isolation: Phase0(A) -> Phase0(B) -> Phase1(A) -> Phase1(B)
-    s1 = build(1, 4)
+    s1 = stage(1, max_tokens=128)
     assert len(s1.model._local_loop_source_mlas) == 2
     pos_a = torch.arange(1, 17)  # 16 rows (8-aligned)
     pos_b = torch.arange(20, 28)  # 8 rows (8-aligned)
@@ -449,7 +511,7 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(monkeypatch):
     assert int(consumed_log[2][1][0, 0, 0]) == 20 * 100 + 4
 
     # 2. PP=1 token bucket gate: T=48 caches gathered KV, T=128 (>64) skips caching.
-    pp1 = build(0, 1)
+    pp1 = stage(0, 1, max_tokens=128)
     consumed_log.clear()
     pp1(None, torch.arange(48), inputs_embeds=torch.ones((48, 4)))
     assert len(consumed_log) == 6 and all(t is not None for _, t in consumed_log)

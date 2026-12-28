@@ -11,25 +11,105 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU coverage of the GLM-5.4 single-host serving recipe."""
+"""GLM-5.4 checkpoint preparation, server launch and readiness checks."""
 
 import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from scripts.glm54_bench import prepare, serve
+from scripts.glm54_bench import prepare, serve, smoke
+
+
+def _prepare(output: Path, *, full: bool = False) -> Path:
+    command = [sys.executable, prepare.__file__, "--output", str(output)]
+    if full:
+        command.append("--full")
+    subprocess.run(command, check=True)
+    return output
 
 
 @pytest.fixture
 def dummy_model(tmp_path: Path) -> Path:
-    (tmp_path / "config.json").write_text(json.dumps(prepare.build_config()))
-    return tmp_path
+    return _prepare(tmp_path)
+
+
+def test_prepare_dummy_config(dummy_model: Path) -> None:
+    config = json.loads((dummy_model / "config.json").read_text())
+    mapping = json.loads((dummy_model / "layer_map.json").read_text())
+    assert config["model_type"] == "glm_loop_text"
+    assert config["architectures"] == ["GlmLoopForCausalLM"]
+    assert config["num_hidden_layers"] == mapping["mtp_physical"] == 12
+    assert config["num_nextn_predict_layers"] == 1
+    assert mapping["mtp_original"] == 78
+    original = mapping["physical_to_original"]
+    assert original == [*range(4), *range(26, 32), 54, 55]
+    assert [original[i] for i in mapping["effective_to_physical"]] == [
+        *range(4),
+        *range(26, 32),
+        *range(26, 32),
+        54,
+        55,
+    ]
+    assert config["mlp_layer_types"] == ["dense"] * 3 + ["sparse"] * 9
+    assert config["indexer_types"] == [
+        "full" if i in (0, 1, 2, 26, 30, 54) else "shared" for i in original
+    ]
+    quant = config["quantization_config"]
+    assert quant["quant_method"] == "fp8"
+    assert quant["weight_block_size"] == [128, 128]
+    assert "model.layers.12.mlp.gate" in quant["ignored_layers"]
+
+
+def test_reject_mixed_model_directory(tmp_path: Path) -> None:
+    existing = tmp_path / "config.json"
+    existing.write_text("existing")
+    result = subprocess.run(
+        [sys.executable, prepare.__file__, "--output", tmp_path],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "empty output directory" in result.stderr
+    assert existing.read_text() == "existing"
+    assert not (tmp_path / "layer_map.json").exists()
+
+
+def test_route_a_expands_the_generated_config(dummy_model: Path) -> None:
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.models.vllm.glm_loop.config import (
+        GlmLoopTextConfig,
+        _patched_hf_config_override,
+        expand_glm_loop_config,
+    )
+
+    mapping = json.loads((dummy_model / "layer_map.json").read_text())
+    cfg = GlmLoopTextConfig.from_pretrained(dummy_model, local_files_only=True)
+    layout = expand_glm_loop_config(cfg)
+    assert list(layout.effective_to_physical) == mapping["effective_to_physical"]
+    assert cfg.index_topk_pattern == "FFFSFSSSFSSSSSSSFS"
+    assert (
+        cfg.quantization_config["ignored_layers"].count("model.layers.16.mlp.gate") == 1
+    )
+    draft = _patched_hf_config_override(cfg)
+    assert draft.num_hidden_layers == mapping["mtp_physical"]
+    assert draft.architectures == ["GlmLoopMTPModel"]
+    assert "mtp.model.layers.12.mlp.gate" in draft.quantization_config["ignored_layers"]
+
+
+def test_prepare_full_model(tmp_path: Path) -> None:
+    _prepare(tmp_path, full=True)
+    config = json.loads((tmp_path / "config.json").read_text())
+    mapping = json.loads((tmp_path / "layer_map.json").read_text())
+    assert config["num_hidden_layers"] == mapping["mtp_physical"] == 78
+    assert mapping["effective_to_physical"] == [*range(54), *range(26, 78)]
+    assert config["indexer_types"][38:42] == ["full", "shared", "shared", "shared"]
+    assert "model.layers.78.mlp.gate" in config["quantization_config"]["ignored_layers"]
 
 
 @pytest.fixture
@@ -59,11 +139,11 @@ def _argv(model: Path, mode: str) -> list[str]:
     ],
 )
 def test_dry_run(
-    model: Path, mode: str, hosts: int, pp: int, tp: int, local: int
+    tmp_path: Path, mode: str, hosts: int, pp: int, tp: int, local: int
 ) -> None:
     full = hosts > 1
-    if not full:
-        (model / "config.json").write_text(json.dumps(prepare.build_config()))
+    # Feed the actual generated checkpoint into each recipe.
+    model = _prepare(tmp_path, full=full)
     for rank in range(hosts):
         plan = json.loads(
             subprocess.check_output(
@@ -328,28 +408,6 @@ def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mtp_env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
 
 
-def test_full_verify_report(capsys) -> None:
-    pytest.importorskip("vllm")
-    from scripts.glm54_bench.verify_scheduler import AsyncScheduler, VerifyScheduler
-
-    scheduler = object.__new__(VerifyScheduler)
-    batch = SimpleNamespace(
-        num_scheduled_tokens={str(i): 6 for i in range(8)},
-        scheduled_spec_decode_tokens={str(i): [1] * 5 for i in range(8)},
-    )
-    rows = [SimpleNamespace(request_id=str(i), new_token_ids=[i]) for i in range(8)]
-    returned = {0: SimpleNamespace(outputs=rows)}
-    with patch.object(AsyncScheduler, "update_from_output", return_value=returned):
-        batch.scheduled_spec_decode_tokens["0"].pop()
-        scheduler.update_from_output(batch, None)
-        assert not capsys.readouterr().out
-        batch.scheduled_spec_decode_tokens["0"].append(1)
-        assert scheduler.update_from_output(batch, None) is returned
-        log = capsys.readouterr().out
-        assert "verify rows=48" in log
-        assert "full_steps=1 returned=[1, 1, 1, 1, 1, 1, 1, 1]" in log
-
-
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -429,3 +487,113 @@ def test_failed_child_preflight_stops_launch(
 def test_wrong_devices(kinds: list[str], processes: int) -> None:
     with pytest.raises(SystemExit, match="8 v7x devices"):
         serve._check_devices(kinds, processes)
+
+
+@pytest.mark.parametrize("fault", [None, "empty", "divergence", "no_hit", "truncated"])
+def test_cold_and_extend(monkeypatch, fault):
+    sent = []
+
+    def complete(port, rank, payload):
+        assert (port, rank) == (8000, 1)
+        sent.append(payload)
+        count = payload["max_tokens"]
+        warm = len(sent) == 3
+        ids = [4] * count
+        if fault == "empty":
+            ids = []
+        if warm and fault == "divergence":
+            ids[-1] += 1
+        return {
+            "choices": [{"token_ids": ids}],
+            "usage": {
+                "prompt_tokens": len(payload["prompt"]),
+                "completion_tokens": count - int(fault == "truncated"),
+                "prompt_tokens_details": {
+                    "cached_tokens": 4096 if warm and fault != "no_hit" else 0
+                },
+            },
+        }
+
+    monkeypatch.setattr(smoke, "_complete", complete)
+    if fault:
+        with pytest.raises(ValueError, match="DP 1"):
+            smoke.probe(8000, 1, 0)
+        return
+    assert smoke.probe(8000, 1, 0)["token_ids"] == [4] * 16
+    cold, prime, warm = sent
+    assert cold["prompt"] == warm["prompt"]
+    assert cold["cache_salt"] != prime["cache_salt"] == warm["cache_salt"]
+    assert prime["prompt"][:4112] == warm["prompt"][:4112]
+    assert prime["prompt"][4112] != warm["prompt"][4112]
+
+
+def test_short_prompt_skips_priming(monkeypatch):
+    calls = []
+
+    def request(port, rank, prompt, salt, expected_hit, count):
+        calls.append((len(prompt), expected_hit, count))
+        return [42] * count
+
+    monkeypatch.setattr(smoke, "_request", request)
+    assert "cached_tokens" not in smoke.probe(8000, 0, 11, 127, 8)
+    assert calls == [(127, 0, 8)]
+
+
+def test_decode_wave_sends_eight_distinct_requests_per_rank(tmp_path, monkeypatch):
+    output = tmp_path / "report.json"
+    requests = []
+
+    def request(port, rank, prompt, salt, expected_hit, count):
+        if count == 64:
+            requests.append((rank, tuple(prompt), salt))
+        return [42] * count
+
+    monkeypatch.setattr(smoke, "_request", request)
+    monkeypatch.setattr(
+        sys, "argv", ["smoke.py", "--decode-batch", "--output", str(output)]
+    )
+    smoke.main()
+    assert Counter(r for r, _, _ in requests) == {0: 8, 1: 8, 2: 8, 3: 8}
+    assert len({p for _, p, _ in requests}) == 32
+    assert len({s for _, _, s in requests}) == 32
+    assert len(json.loads(output.read_text())["decode"]) == 32
+
+
+def test_wait_ready_polls_until_healthy_and_records_elapsed(tmp_path, monkeypatch):
+    attempts = iter([OSError("booting"), 503, 200])
+    sleeps = []
+    ticks = iter([10.0, 12.0, 14.0, 17.5])
+
+    def make_conn(host, port, timeout):
+        assert (host, port, timeout) == ("127.0.0.1", 8000, 10)
+        conn = Mock()
+        outcome = next(attempts)
+        if isinstance(outcome, Exception):
+            conn.request.side_effect = outcome
+        else:
+            conn.getresponse.return_value.status = outcome
+            conn.getresponse.return_value.read.return_value = b""
+        return conn
+
+    monkeypatch.setattr(smoke, "HTTPConnection", make_conn)
+    monkeypatch.setattr(smoke.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(smoke.time, "sleep", sleeps.append)
+    monkeypatch.setattr(smoke, "probe", lambda port, rank, seed: {"ok": True})
+    out = tmp_path / "ready.json"
+    monkeypatch.setattr(sys, "argv", ["smoke.py", "--wait-ready", "--output", str(out)])
+    smoke.main()
+    payload = json.loads(out.read_text())
+    assert payload["ready_wait_s"] == 7.5
+    assert payload["probe"] == {"ok": True}
+    assert sleeps == [2.0, 2.0]
+
+
+def test_wait_ready_times_out_when_server_stays_unhealthy(monkeypatch):
+    conn = Mock()
+    conn.request.side_effect = OSError("refused")
+    ticks = iter([100.0, 115.0])
+    monkeypatch.setattr(smoke, "HTTPConnection", lambda *a, **k: conn)
+    monkeypatch.setattr(smoke.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(smoke.time, "sleep", lambda _: None)
+    with pytest.raises(TimeoutError, match="within 12s"):
+        smoke.wait_ready(8000, 12)

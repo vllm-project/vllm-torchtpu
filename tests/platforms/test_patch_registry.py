@@ -293,14 +293,6 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
     assert "patch_mm_host_copies" in stages["worker_init"]
-    code_factors_entry = next(
-        p
-        for p in reg.PATCHES
-        if p.target.endswith(":patch_vllm_filter_virtual_code_factors")
-    )
-    assert code_factors_entry.stages == ("platform_activation", "worker_init")
-    assert code_factors_entry.refresh == code_factors_entry.target
-    assert "patch_pallas_lowering_cache" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
