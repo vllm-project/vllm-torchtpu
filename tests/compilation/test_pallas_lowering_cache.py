@@ -301,6 +301,18 @@ def test_ml_dtypes_no_v1_hash_collision_across_hasher_and_tier2():
     assert len(tier2_keys) == len(quant_dtypes)
 
 
+def _pallas_key(ctx, jaxpr):
+    return pallas_lowering_cache._build_mosaic_lowering_key(
+        "pallas_call",
+        ctx,
+        jaxprs=(jaxpr,),
+        grid_mapping=_FakeGridMapping(),
+        mosaic_params=tpu_core.CompilerParams(),
+        jax_mesh=None,
+        ir_version=18,
+    )
+
+
 def test_enclosing_axis_env_change_invalidates_mosaic_key(monkeypatch):
     """Distinct enclosing `AxisEnv` sizes must yield distinct Tier-2 keys."""
     aval = jax_core.ShapedArray((8, 128), jnp.float32)
@@ -308,25 +320,9 @@ def test_enclosing_axis_env_change_invalidates_mosaic_key(monkeypatch):
     ctx = _make_fake_ctx((aval,), (aval,))
 
     with jax_core.extend_axis_env_nd([("tp", 2)]):
-        k_tp2 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(j,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
+        k_tp2 = _pallas_key(ctx, j)
     with jax_core.extend_axis_env_nd([("tp", 8)]):
-        k_tp8 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(j,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
+        k_tp8 = _pallas_key(ctx, j)
     assert k_tp2 is not None and k_tp8 is not None
     assert k_tp2 != k_tp8
 
@@ -337,18 +333,7 @@ def test_enclosing_axis_env_change_invalidates_mosaic_key(monkeypatch):
         "get_axis_env",
         lambda: (_ for _ in ()).throw(RuntimeError("boom")),
     )
-    assert (
-        pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(j,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
-        is None
-    )
+    assert _pallas_key(ctx, j) is None
 
 
 def test_eqn_ctx_ambient_jax_config_layout_and_top_level_tracer_consts():
@@ -373,25 +358,9 @@ def test_eqn_ctx_ambient_jax_config_layout_and_top_level_tracer_consts():
     aval = jax_core.ShapedArray((8,), jnp.float32)
     ctx = _make_fake_ctx((aval,), (aval,))
     with jax_config.jax_pallas_poison_buffers(False):
-        k_p0 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(j_t,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
+        k_p0 = _pallas_key(ctx, j_t)
     with jax_config.jax_pallas_poison_buffers(True):
-        k_p1 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(j_t,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
+        k_p1 = _pallas_key(ctx, j_t)
     assert k_p0 is not None and k_p1 is not None
     assert k_p0 != k_p1
 
@@ -424,18 +393,7 @@ def test_eqn_ctx_ambient_jax_config_layout_and_top_level_tracer_consts():
         pallas_lowering_cache._CanonicalHasher().feed_jaxpr(
             fake_top_jaxpr, allow_tracer_consts=False
         )
-    assert (
-        pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx,
-            jaxprs=(fake_top_jaxpr,),
-            grid_mapping=_FakeGridMapping(),
-            mosaic_params=tpu_core.CompilerParams(),
-            jax_mesh=None,
-            ir_version=18,
-        )
-        is None
-    )
+    assert _pallas_key(ctx, fake_top_jaxpr) is None
     # Nested equation sub-jaxpr allows DynamicJaxprTracer when constvars fit
     # within the enclosing equation's invars.
     h_nested = pallas_lowering_cache._CanonicalHasher()
@@ -661,82 +619,29 @@ def test_mosaic_lowering_cache_pallas_call_and_mpmd_map(
 
     # 1. `pallas_call_tpu_lowering_rule` miss -> hit -> diff miss -> debug &
     #    uncacheable bypasses.
-    out1 = pcr.pallas_call_tpu_lowering_rule(
-        _make_fake_ctx((aval,), (aval,), "layer0"),
-        "in0",
-        jaxpr=j1,
-        grid_mapping=gm,
-        mesh=None,
-        input_output_aliases=(),
-        debug=False,
-        interpret=False,
-        compiler_params=tpu_core.CompilerParams(),
-        cost_estimate=None,
-        out_avals=(aval,),
-        metadata={"layer": "0"},
-        name="dense_l0",
-    )
-    out2 = pcr.pallas_call_tpu_lowering_rule(
-        _make_fake_ctx((aval,), (aval,), "layer1"),
-        "in1",
-        jaxpr=j2,
-        grid_mapping=gm,
-        mesh=None,
-        input_output_aliases=(),
-        debug=False,
-        interpret=False,
-        compiler_params=tpu_core.CompilerParams(),
-        cost_estimate=None,
-        out_avals=(aval,),
-        metadata={"layer": "1"},
-        name="dense_l1",
-    )
-    out3 = pcr.pallas_call_tpu_lowering_rule(
-        _make_fake_ctx((aval,), (aval,), "layer2"),
-        "in2",
-        jaxpr=j_diff,
-        grid_mapping=gm,
-        mesh=None,
-        input_output_aliases=(),
-        debug=False,
-        interpret=False,
-        compiler_params=tpu_core.CompilerParams(),
-        cost_estimate=None,
-        out_avals=(aval,),
-        metadata={"layer": "2"},
-        name="dense_l2",
-    )
-    pcr.pallas_call_tpu_lowering_rule(
-        _make_fake_ctx((aval,), (aval,), "layer3"),
-        "in3",
-        jaxpr=j1,
-        grid_mapping=gm,
-        mesh=None,
-        input_output_aliases=(),
-        debug=True,
-        interpret=False,
-        compiler_params=tpu_core.CompilerParams(),
-        cost_estimate=None,
-        out_avals=(aval,),
-        metadata={"layer": "3"},
-        name="dense_dbg",
-    )
+    def lower(layer, jaxpr, name, *, debug=False, grid=gm):
+        return pcr.pallas_call_tpu_lowering_rule(
+            _make_fake_ctx((aval,), (aval,), f"layer{layer}"),
+            f"in{layer}",
+            jaxpr=jaxpr,
+            grid_mapping=grid,
+            mesh=None,
+            input_output_aliases=(),
+            debug=debug,
+            interpret=False,
+            compiler_params=tpu_core.CompilerParams(),
+            cost_estimate=None,
+            out_avals=(aval,),
+            metadata={"layer": str(layer)},
+            name=name,
+        )
+
+    out1 = lower(0, j1, "dense_l0")
+    out2 = lower(1, j2, "dense_l1")
+    out3 = lower(2, j_diff, "dense_l2")
+    lower(3, j1, "dense_dbg", debug=True)
     # Opaque grid_mapping must fail closed and increment mosaic_uncacheable.
-    pcr.pallas_call_tpu_lowering_rule(
-        _make_fake_ctx((aval,), (aval,), "layer4"),
-        "in4",
-        jaxpr=j1,
-        grid_mapping=_OpaqueObject(9),
-        mesh=None,
-        input_output_aliases=(),
-        debug=False,
-        interpret=False,
-        compiler_params=tpu_core.CompilerParams(),
-        cost_estimate=None,
-        out_avals=(aval,),
-        metadata={"layer": "4"},
-        name="dense_uncacheable",
-    )
+    lower(4, j1, "dense_uncacheable", grid=_OpaqueObject(9))
 
     assert len(orig_pallas_calls) == 4
     assert out1 == ["out:dense_l0:asm:pallas_mod_1"]
@@ -766,74 +671,41 @@ def test_mosaic_lowering_cache_pallas_call_and_mpmd_map(
         _FakeMesh(tpu_core.CoreType.SC_VECTOR_SUBCORE),
     )
 
-    m_out1 = pcr.mpmd_map_tpu_lowering_rule(
-        _make_fake_ctx((scalar_aval, aval), (aval,), "mpmd0"),
-        "s0",
-        "x0",
-        meshes=single_mesh,
-        jaxprs=(jm1,),
-        out_avals=(aval,),
-        input_output_aliases={1: 0},
-        compiler_params=tpu_core.CompilerParams(),
-        interpret=False,
-        debug=False,
-        cost_estimate=None,
-        metadata={"tile": "0"},
-        name=None,
-        external_meshes=(),
-        num_scratch=0,
+    def lower_mpmd(
+        index, ctx_name, meshes, jaxprs, *, aliases, metadata=None, name=None
+    ):
+        return pcr.mpmd_map_tpu_lowering_rule(
+            _make_fake_ctx((scalar_aval, aval), (aval,), ctx_name),
+            f"s{index}",
+            f"x{index}",
+            meshes=meshes,
+            jaxprs=jaxprs,
+            out_avals=(aval,),
+            input_output_aliases=aliases,
+            compiler_params=tpu_core.CompilerParams(),
+            interpret=False,
+            debug=False,
+            cost_estimate=None,
+            metadata=metadata,
+            name=name,
+            external_meshes=(),
+            num_scratch=0,
+        )
+
+    m_out1 = lower_mpmd(
+        0, "mpmd0", single_mesh, (jm1,), aliases={1: 0}, metadata={"tile": "0"}
     )
-    m_out2 = pcr.mpmd_map_tpu_lowering_rule(
-        _make_fake_ctx((scalar_aval, aval), (aval,), "mpmd1"),
-        "s1",
-        "x1",
-        meshes=single_mesh,
-        jaxprs=(jm2,),
-        out_avals=(aval,),
-        input_output_aliases={1: 0},
-        compiler_params=tpu_core.CompilerParams(),
-        interpret=False,
-        debug=False,
-        cost_estimate=None,
+    m_out2 = lower_mpmd(
+        1,
+        "mpmd1",
+        single_mesh,
+        (jm2,),
+        aliases={1: 0},
         metadata={"tile": "1"},
         name="block_topk_t1",
-        external_meshes=(),
-        num_scratch=0,
     )
-    pcr.mpmd_map_tpu_lowering_rule(
-        _make_fake_ctx((scalar_aval, aval), (aval,), "mpmd_mix0"),
-        "s2",
-        "x2",
-        meshes=mixed_meshes,
-        jaxprs=(jm1, jm1),
-        out_avals=(aval,),
-        input_output_aliases={},
-        compiler_params=tpu_core.CompilerParams(),
-        interpret=False,
-        debug=False,
-        cost_estimate=None,
-        metadata=None,
-        name=None,
-        external_meshes=(),
-        num_scratch=0,
-    )
-    pcr.mpmd_map_tpu_lowering_rule(
-        _make_fake_ctx((scalar_aval, aval), (aval,), "mpmd_mix1"),
-        "s3",
-        "x3",
-        meshes=mixed_meshes,
-        jaxprs=(jm2, jm2),
-        out_avals=(aval,),
-        input_output_aliases={},
-        compiler_params=tpu_core.CompilerParams(),
-        interpret=False,
-        debug=False,
-        cost_estimate=None,
-        metadata=None,
-        name=None,
-        external_meshes=(),
-        num_scratch=0,
-    )
+    lower_mpmd(2, "mpmd_mix0", mixed_meshes, (jm1, jm1), aliases={})
+    lower_mpmd(3, "mpmd_mix1", mixed_meshes, (jm2, jm2), aliases={})
 
     assert len(orig_mpmd_calls) == 2
     assert m_out1 == ["out:_mpmd_scalar_fn:asm:mpmd_mod_1"]
@@ -1000,32 +872,25 @@ def test_real_dense_logits_v2_tier2_key_determinism():
         assert e1.primitive.name == "pallas_call"
         assert len(e1.params["jaxpr"].eqns) >= 100
 
-        ctx1 = _make_fake_ctx(
-            tuple(v.aval for v in e1.invars), tuple(v.aval for v in e1.outvars), "d1"
-        )
-        ctx2 = _make_fake_ctx(
-            tuple(v.aval for v in e2.invars), tuple(v.aval for v in e2.outvars), "d2"
-        )
-        k1 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx1,
-            jaxprs=(e1.params["jaxpr"],),
-            grid_mapping=e1.params["grid_mapping"],
-            mosaic_params=e1.params["compiler_params"],
-            jax_mesh=None,
-            ir_version=18,
-            unzip_debug_locations=False,
-        )
-        k2 = pallas_lowering_cache._build_mosaic_lowering_key(
-            "pallas_call",
-            ctx2,
-            jaxprs=(e2.params["jaxpr"],),
-            grid_mapping=e2.params["grid_mapping"],
-            mosaic_params=e2.params["compiler_params"],
-            jax_mesh=None,
-            ir_version=18,
-            unzip_debug_locations=False,
-        )
+        def key(eqn, layer):
+            ctx = _make_fake_ctx(
+                tuple(v.aval for v in eqn.invars),
+                tuple(v.aval for v in eqn.outvars),
+                layer,
+            )
+            return pallas_lowering_cache._build_mosaic_lowering_key(
+                "pallas_call",
+                ctx,
+                jaxprs=(eqn.params["jaxpr"],),
+                grid_mapping=eqn.params["grid_mapping"],
+                mosaic_params=eqn.params["compiler_params"],
+                jax_mesh=None,
+                ir_version=18,
+                unzip_debug_locations=False,
+            )
+
+        k1 = key(e1, "d1")
+        k2 = key(e2, "d2")
         assert k1 is not None and k2 is not None
         assert k1 == k2
 
