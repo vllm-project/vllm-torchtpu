@@ -2238,13 +2238,9 @@ def _get_msa_dcp_fp4_op(
                 and select_op is None
                 and q_dec is None
                 and q_all is None
-                and msa_dcp_heads.stage_takes_lane_parts(
-                    k.shape[0],
-                    metadata.seq_lens.shape[0],
-                    decode_rows,
-                    dcp=dcp,
-                    num_kv=kv_heads,
-                    num_heads=q.shape[1],
+                and k.shape[0]
+                in _lane_parts_tokens(
+                    metadata.seq_lens.shape[0], decode_rows, dcp, kv_heads, q.shape[1]
                 )
             ):
                 # The DCP-4 stage exchanges the parts over the lanes and
@@ -2576,6 +2572,31 @@ def _get_msa_dcp_fp4_op(
     op.index_reuse = reuse
     op.takes_rotated_q = takes_rotated_q
     return op
+
+
+@torch.compiler.assume_constant_result
+def _lane_parts_tokens(
+    max_num_seqs: int, decode_rows: int, dcp: int, kv_heads: int, num_heads: int
+) -> tuple[int, ...]:
+    """The step sizes `msa_dcp_heads.stage_takes_lane_parts` takes, evaluated
+    eagerly while Dynamo traces the op (the rule reads the env and logs the
+    stage's flag; the step size itself may be symbolic)."""
+    return _lane_parts_tokens_of(max_num_seqs, decode_rows, dcp, kv_heads, num_heads)
+
+
+@functools.cache
+def _lane_parts_tokens_of(
+    max_num_seqs: int, decode_rows: int, dcp: int, kv_heads: int, num_heads: int
+) -> tuple[int, ...]:
+    from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
+
+    return tuple(
+        t
+        for t in range(1, dcp4_stage.MAX_TOKENS + 1)
+        if msa_dcp_heads.stage_takes_lane_parts(
+            t, max_num_seqs, decode_rows, dcp=dcp, num_kv=kv_heads, num_heads=num_heads
+        )
+    )
 
 
 def index_split_max_tokens() -> int:
