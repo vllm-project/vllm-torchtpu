@@ -21,8 +21,8 @@ chunk per fetch block. The TPU tests run decode with explicit chunked block
 sizes against the one-chunk kernel and the reference, without and with a
 sliding window, with one or several fetch blocks per request. With a window,
 decode skips the chunks and pages before the window; KV there is NaN, so
-reading it shows up. MIXED with a window keeps its old path and is only
-checked against the reference.
+reading it shows up. MIXED with a window keeps its old path (it reads that KV)
+and is checked against the one-chunk kernel and the reference.
 """
 
 import jax
@@ -53,30 +53,29 @@ def _decode_sizes(monkeypatch, tpu_version, page_size, pages_per_seq, kv_dtype):
 
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
 @pytest.mark.parametrize(
-    "page_size, pages_per_seq",
-    # 640 and 8208 tokens are page-aligned but not a multiple of the cap.
+    "page_size, pages_per_seq, expected_bf16, expected_fp8",
+    # (bkv_sz, bkv_csz). The fetch block is the v5 one (min(16-bit: 8192,
+    # 8-bit: 16384 tokens, max_kv), page-aligned); 8232 and 8208 tokens are
+    # not a multiple of the cap; 128 and 640 tokens fit one chunk.
     [
-        (16, 512),
-        (128, 64),
-        (256, 32),
-        (392, 21),
-        (1024, 8),
-        (16, 8),
-        (128, 5),
-        (16, 513),
+        (16, 512, (8192, 4096), (8192, 4096)),
+        (128, 64, (8192, 4096), (8192, 4096)),
+        (256, 32, (8192, 4096), (8192, 4096)),
+        (392, 21, (8232, 2744), (8232, 2744)),
+        (1024, 8, (8192, 4096), (8192, 4096)),
+        (16, 8, (128, 128), (128, 128)),
+        (128, 5, (640, 640), (640, 640)),
+        (16, 513, (8192, 4096), (8208, 2736)),
     ],
 )
-def test_v6_decode_compute_block_is_capped_and_valid(
-    monkeypatch, kv_dtype, page_size, pages_per_seq
+def test_v6_decode_block_sizes(
+    monkeypatch, kv_dtype, page_size, pages_per_seq, expected_bf16, expected_fp8
 ):
     bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, kv_dtype)
-    bkv_sz, bkv_csz = bs["bkv_sz"], bs["bkv_csz"]
-    assert bkv_sz % bkv_csz == 0
-    assert bkv_csz % page_size == 0
-    assert bkv_csz == bkv_sz or bkv_csz <= max(page_size, K._DECODE_BKV_CSZ)
-    # The fetch block is the v5 one: never shrunk to whole chunks.
+    expected = expected_bf16 if kv_dtype == jnp.bfloat16 else expected_fp8
+    assert (bs["bkv_sz"], bs["bkv_csz"]) == expected
     v5 = _decode_sizes(monkeypatch, 5, page_size, pages_per_seq, kv_dtype)
-    assert bkv_sz == v5["bkv_sz"]
+    assert bs["bkv_sz"] == v5["bkv_sz"]
 
 
 @pytest.mark.parametrize(
@@ -90,9 +89,12 @@ def test_v6_decode_compute_block_is_capped_and_valid(
         (16384, 128, (4096, 16384)),
         (8192, 1024, (4096, 8192)),
         (16384, 8192, (8192, 16384)),  # page above the cap: one page
+        (6100, 128, (3072, 6144)),  # not page-aligned: aligned up first
+        (6144, 2048, (2048, 6144)),  # chunk of exactly half the cap is kept
         # No page-multiple divisor of at least half the cap: one chunk.
         (8576, 128, (8576, 8576)),  # 67 pages
         (32536, 392, (32536, 32536)),  # 83 pages
+        (6096, 2032, (6096, 6096)),  # 2032 < 2048
         # At most the cap: one chunk.
         (640, 128, (640, 640)),
         (4096, 16, (4096, 4096)),
@@ -207,9 +209,11 @@ def _run_rpa(
     page_size=_PAGE_SIZE,
     pages_per_seq=_PAGES_PER_SEQ,
     num_kv_heads=2,
+    edit_kv=None,
 ):
     """Output rows of the kernel with ``block_sizes`` (bq_sz, bkv_sz, bq_csz,
-    bkv_csz), with the default sizes ("default"), or of the reference (None)."""
+    bkv_csz), with the default sizes ("default"), or of the reference (None).
+    ``edit_kv(k_cache, v_cache, query, slot)`` may overwrite the random data."""
     rng = np.random.default_rng(2)
     num_q_heads, head_dim = 4 * num_kv_heads, 128
     num_seqs = len(seqs)
@@ -233,11 +237,12 @@ def _run_rpa(
             pos % page_size
         )
 
-    flat = merged(
-        r(num_pages * page_size, num_kv_heads, head_dim),
-        r(num_pages * page_size, num_kv_heads, head_dim),
-    )
+    k_cache = r(num_pages * page_size, num_kv_heads, head_dim)
+    v_cache = r(num_pages * page_size, num_kv_heads, head_dim)
     query = r(num_tokens, num_q_heads, head_dim)
+    if edit_kv is not None:
+        edit_kv(k_cache, v_cache, query, slot)
+    flat = merged(k_cache, v_cache)
     keys = r(num_tokens, num_kv_heads, head_dim)
     values = r(num_tokens, num_kv_heads, head_dim)
     cu_q_lens = np.cumsum([0] + [q for q, _ in seqs]).tolist()
@@ -350,20 +355,46 @@ def test_default_decode_at_16k_matches_one_chunk_and_reference(kv_dtype):
     np.testing.assert_allclose(chunked, run(None), atol=_ref_atol(kv_dtype))
 
 
+def _hot(k_cache, v_cache, query, slot, positions, sign):
+    """Request 0 attends almost only to ``positions`` (score ~22 against ~0
+    elsewhere), whose values are ``sign`` in every element."""
+    query[0] = 0.0
+    query[0, :, 0] = 16.0
+    for pos in positions:
+        k_cache[slot(0, pos)] = 0.0
+        k_cache[slot(0, pos), :, 0] = 16.0
+        v_cache[slot(0, pos)] = sign
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("sliding_window", [None, 2048])
 def test_kv_positions_do_not_wrap_past_int16(sliding_window):
-    """83 pages of 392 (32536 tokens) in (31360, 3920) blocks: the last chunk
-    ends at 35280 and, with a window, k_span + window passes 32767; int16
-    positions would wrap there and read stale VMEM through the mask. The v6
-    defaults for this shape are one 32536-token chunk, hence explicit sizes."""
+    """83 pages of 392 tokens (32536) in (7840, 3920) blocks. The last chunk
+    starts at 31360 and ends at 35280; with int16 positions, 32768 and up wrap
+    negative and pass the length mask, so stale VMEM rows (block offsets 1408
+    to 3919 of an earlier fetch) join the softmax. Request 0 attends equally to
+    +1 values at those offsets of every earlier block and to -1 values
+    elsewhere, so its output is 0 and those stale rows move it by about +0.1.
+    With the window, k_span + 2048 wraps from 30720 on and would mask out the
+    only attended (+1) keys, 30800-31299. The v6 defaults for this shape are
+    one 32536-token chunk, hence explicit sizes."""
     _require_tpu()
     if K.get_tpu_version() < 6:
         pytest.skip("int16 KV positions are used on v6 and later only.")
+    if sliding_window is None:
+        blocks = [b * 7840 for b in range(4)]
+        plus = [b + o for b in blocks for o in range(1408, 3920)]
+        minus = [b + o for b in blocks for o in range(4000, 6512)]
+    else:
+        plus, minus = list(range(30800, 31300)), []
+
+    def edit_kv(k_cache, v_cache, query, slot):
+        _hot(k_cache, v_cache, query, slot, plus, 1.0)
+        _hot(k_cache, v_cache, query, slot, minus, -1.0)
 
     def run(block_sizes):
         return _run_rpa(
-            ((1, 32536), (1, 31361), (1, 500)),
+            ((1, 32536), (1, 500)),
             "decode",
             block_sizes,
             jnp.bfloat16,
@@ -371,10 +402,14 @@ def test_kv_positions_do_not_wrap_past_int16(sliding_window):
             page_size=392,
             pages_per_seq=83,
             num_kv_heads=1,
+            edit_kv=edit_kv,
         )
 
+    ref = run(None)
+    expected = 0.0 if sliding_window is None else 1.0
+    np.testing.assert_allclose(ref[0], expected, atol=1e-2)
     np.testing.assert_allclose(
-        run((1, 31360, 1, 3920)), run(None), atol=_ref_atol(jnp.bfloat16)
+        run((1, 7840, 1, 3920)), ref, atol=_ref_atol(jnp.bfloat16)
     )
 
 
