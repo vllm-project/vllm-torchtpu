@@ -673,8 +673,11 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
         assert run(model, config, num_tokens).shape[0] == num_tokens
     assert CALLS == [(16, 0), (16, 1), (2048, 0), (2048, 1), (4096, 0), (4096, 2)]
 
-    # Repeat session on a fresh model: no stale accepted/refused state carries over.
-    backend.compiled.clear()
+    # Repeat session on a fresh model in its own cache root (since
+    # compile_deferred now persists vllm_compile_cache.py and the test stubs
+    # compute_tpu_compilation_hash to a constant "test"): no stale
+    # accepted/refused state carries over.
+    config, backend = prepare(os.path.join(cache_root, "flat"))
     flat = build(FlatModel, config)
     with set_current_vllm_config(config), shape_variants.warmup() as tracked:
         with shape_variants.trace_only() as deferred:

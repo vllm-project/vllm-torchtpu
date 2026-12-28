@@ -1165,3 +1165,78 @@ def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
     assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
     assert tpu_compiler.agree_all_ranks(False) is False
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
+
+
+def test_deferred_saves_each_unique_compiler_manager_once(
+    compile_all_ranges, monkeypatch
+):
+    """compile_deferred() persists vllm_compile_cache.py after deferred compiles:
+    once per unique compiler_manager when no cache_file_path is shared, and
+    merged into a single save when separate trace managers share one path."""
+    _host(monkeypatch, ranks_per_host=None)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    def _make_backend(cm, trace_idx, sub_idx, size):
+        entry = piecewise_backend.RangeEntry(compile_range=Range(size, size))
+        entry._tpu_deferred = "compile"
+        return SimpleNamespace(
+            graph=_GRAPH,
+            vllm_config=None,
+            range_entries={Range(size, size): entry},
+            _tpu_trace=trace_idx,
+            _tpu_serves=None,
+            vllm_backend=SimpleNamespace(
+                compiler_manager=cm,
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=sub_idx,
+            total_piecewise_compiles=2,
+            _log_compile_start=lambda compile_range: None,
+        )
+
+    # Case 1: One compiler_manager shared across two subgraphs -> saved once.
+    saves_shared = []
+    cm_shared = SimpleNamespace(
+        compile=lambda *a, **kw: lambda *x: x,
+        disable_cache=False,
+        save_to_file=lambda: saves_shared.append("shared"),
+    )
+    assert shape_variants._deferred_compiler is not None
+    shape_variants._deferred_compiler(
+        [_make_backend(cm_shared, 0, 0, 16), _make_backend(cm_shared, 0, 1, 32)]
+    )
+    assert saves_shared == ["shared"]
+
+    # Case 2: Separate trace managers sharing cache_file_path -> merged & saved once.
+    saved_payloads = []
+
+    def _make_cm(name, initial_size):
+        cm = SimpleNamespace(
+            cache_file_path="/tmp/shared/vllm_compile_cache.py",
+            cache={},
+            is_cache_updated=False,
+            disable_cache=False,
+        )
+
+        def _compile(graph, args, *rest, compile_range, **kwargs):
+            cm.cache[(compile_range, 0, "tpu")] = name
+            cm.is_cache_updated = True
+            return lambda *x: x
+
+        cm.compile = _compile
+        cm.save_to_file = lambda: saved_payloads.append((name, dict(cm.cache)))
+        return cm
+
+    cm0 = _make_cm("trace0", 16)
+    cm1 = _make_cm("trace1", 32)
+    shape_variants._deferred_compiler(
+        [_make_backend(cm0, 0, 0, 16), _make_backend(cm1, 1, 0, 32)]
+    )
+    assert len(saved_payloads) == 1
+    assert saved_payloads[0][0] == "trace1"
+    assert saved_payloads[0][1] == {
+        (Range(16, 16), 0, "tpu"): "trace0",
+        (Range(32, 32), 0, "tpu"): "trace1",
+    }

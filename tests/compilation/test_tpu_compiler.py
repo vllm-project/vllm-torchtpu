@@ -2182,6 +2182,86 @@ class TestTpuCompilerCache:
         assert compiled == [0]
         assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
+    @pytest.mark.parametrize("peer_replay", ["1", None])
+    def test_compile_try_local_respects_rank_dependent_fingerprint(
+        self, tmp_path, monkeypatch, peer_replay
+    ):
+        """`compile()` replays local artifacts on disk (rescuing caches saved
+        without vllm_compile_cache.py), and for rank-dependent graphs it checks
+        the rank-salted fingerprint just like `load()`."""
+        import pickle
+
+        import torch
+        import torch.distributed as dist
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay=peer_replay
+        )
+        rank = {"value": 0}
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: rank["value"])
+
+        # Cold compile on rank 0 saves a rank-0-salted artifact.
+        _, (key, path_a, _) = compile(a, torch.fx.symbolic_trace(SP()))
+        assert compiled == [0]
+
+        # Calling compile() again on rank 0 replays locally without compiling.
+        replayed.clear()
+        fn_a, handle_a = compile(a, torch.fx.symbolic_trace(SP()))
+        assert fn_a() == "entry-from-rank-0"
+        assert handle_a is not None
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0"]
+
+        # Hard-linking rank 0's artifact into rank 1's dir must NOT replay on
+        # rank 1: compile() refuses the mismatched fingerprint and recompiles.
+        assert b.cache_dir is not None
+        os.makedirs(b.cache_dir)
+        path_b = os.path.join(b.cache_dir, key)
+        os.link(path_a, path_b)
+
+        class Rank1Entry:
+            def __call__(self, *args):
+                return (1,)
+
+            def serialize(self):
+                return "entry-from-rank-1"
+
+        rank["value"] = 1
+        b.rank = 1
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._tpu_backend",
+            lambda graph, example_inputs: compiled.append(1) or Rank1Entry(),
+        )
+        replayed.clear()
+        fn_b, _ = compile(b, torch.fx.symbolic_trace(SP()))
+        assert fn_b() == "entry-from-rank-1"
+        assert compiled == [0, 1]
+        assert not os.path.samefile(path_a, path_b)
+        with open(path_b, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+
+        # Next compile() on rank 1 replays rank 1's own artifact locally.
+        replayed.clear()
+        fn_b2, _ = compile(b, torch.fx.symbolic_trace(SP()))
+        assert fn_b2() == "entry-from-rank-1"
+        assert compiled == [0, 1]
+        assert replayed == ["entry-from-rank-1"]
+
+        # A pre-salting artifact with fingerprint=None is also refused.
+        with open(path_b, "rb") as f:
+            payload = pickle.load(f)
+        payload.fingerprint = None
+        with open(path_b, "wb") as f:
+            pickle.dump(payload, f)
+        replayed.clear()
+        compile(b, torch.fx.symbolic_trace(SP()))
+        assert compiled == [0, 1, 1]
+        assert replayed == ["entry-from-rank-1"]
+
 
 class TestTpuArtifactStore:
     """additional_config["tpu_artifact_store"]: a bucket compiled under one

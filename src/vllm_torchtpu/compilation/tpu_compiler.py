@@ -1590,6 +1590,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            try_local=True,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1621,11 +1622,20 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         compiled_fn: Callable[..., Any] | None = None
         handle: tuple[str, str, bool] | None = None
+        rank_dependent = save_path is not None and graph_is_rank_dependent(graph)
+        check_local_fp = (
+            rank_dependent or envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+        )
+        local_fingerprint: str | None = None
+        local_fp_computed = False
         if try_local and save_path is not None and os.path.exists(save_path):
+            if check_local_fp:
+                local_fingerprint = _graph_fingerprint(graph)
+                local_fp_computed = True
             logger.info(
                 "[TpuCompilerAdaptor] Loading compiled artifact from %s", save_path
             )
-            compiled_fn = self._replay(save_path, graph, was_wrapped)
+            compiled_fn = self._replay(save_path, graph, was_wrapped, local_fingerprint)
             if compiled_fn is not None and key is not None:
                 handle = (key, save_path, was_wrapped)
 
@@ -1645,11 +1655,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         # rank too): `load` checks it (see there).
         caching = compiled_fn is None and save_path is not None
         peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
-        rank_dependent = caching and graph_is_rank_dependent(graph)
+        rank_dependent = caching and rank_dependent
+        need_fingerprint = (
+            peer_replay or rank_dependent or (caching and self._store_enabled)
+        )
         fingerprint = (
-            _graph_fingerprint(graph)
-            if peer_replay or rank_dependent or (caching and self._store_enabled)
-            else None
+            local_fingerprint
+            if need_fingerprint and local_fp_computed
+            else (_graph_fingerprint(graph) if need_fingerprint else None)
         )
         store_path = (
             self._store_path(key, example_inputs, was_wrapped, fingerprint)
