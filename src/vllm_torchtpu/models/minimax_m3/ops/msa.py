@@ -1924,12 +1924,18 @@ def _get_msa_dcp_fp4_op(
             q_raw=q_raw,
         )
     split_max = index_split_max_tokens()
-    split_score_op = split_merge_op = split_merge_mine_op = None
+    split_score_op = split_merge_op = split_merge_mine_op = heads_lanes_op = None
     if split_max:
         split_score_op, split_merge_op, split_merge_mine_op = _get_msa_dcp_split_ops(
             topk, init_blocks, local_blocks, dcp, kv_heads, suffix, scale_row0=scale_row0,
             kv_stack=kv_stack, scale_share=scale_share,
         )
+        lanes = get_tp_group().world_size // dcp
+        if kv_heads > 1 and lanes > 1 and not kv_stack:
+            heads_lanes_op = _get_msa_dcp_heads_op(
+                sm_scale, topk, dcp, kv_head_replicas, decode_rows, suffix,
+                scale_row0=scale_row0, lanes=lanes,
+            )  # fmt: skip
         logger.info_once(
             "MiniMax M3 DCP decode: steps of <= %d tokens score the index keys "
             "split over the DCP groups (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)",
@@ -2101,7 +2107,7 @@ def _get_msa_dcp_fp4_op(
             )
         # Gathers ahead of the scoring op, which they do not feed, so they
         # can overlap the indexer (`msa_dcp_heads.EARLY_Q_GATHER_ENV`).
-        q_all = q_dec = None
+        q_all = q_dec = lane_parts = None
         if early_q_op is not None:
             if msa_dcp_heads.uses_dcp_attention(
                 q.shape[0], metadata.seq_lens.shape[0], decode_rows
@@ -2226,6 +2232,29 @@ def _get_msa_dcp_fp4_op(
                 mine = pallas_all_reduce.tp_group_exchange(
                     by_lane, stride, gather=False
                 )
+            elif (
+                heads_lanes_op is not None
+                and index_reuse is None
+                and select_op is None
+                and q_dec is None
+                and q_all is None
+                and msa_dcp_heads.stage_takes_lane_parts(
+                    k.shape[0],
+                    metadata.seq_lens.shape[0],
+                    decode_rows,
+                    dcp=dcp,
+                    num_kv=kv_heads,
+                    num_heads=q.shape[1],
+                )
+            ):
+                # The DCP-4 stage exchanges the parts over the lanes and
+                # merges them in its call: [lanes, G, T, 2K] -> [T, lanes *
+                # G * 2K], lane l's heads' lists at columns l * G * 2K.
+                lane_parts = (
+                    parts.reshape(tp_size // dcp, -1, *parts.shape[1:])
+                    .permute(2, 0, 1, 3)
+                    .reshape(parts.shape[1], -1)
+                )
             elif kv_heads > 1:
                 # Several index heads per lane (DCP 4 over TP 8: two lanes of
                 # two heads): the index queries took the TP all-gather, but
@@ -2262,6 +2291,8 @@ def _get_msa_dcp_fp4_op(
             )
             if parts_to_fused:
                 candidates = mine.squeeze(1)  # [lanes, T, 2 * topk]
+            elif lane_parts is not None:
+                candidates = lane_parts  # merged in the stage's call
             elif mine is not None:
                 candidates = split_merge_mine_op(mine)
             else:
@@ -2461,6 +2492,19 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 metadata.request_distribution,
+            )
+        if lane_parts is not None:
+            return heads_lanes_op(
+                dcp_rank,
+                q,
+                kv_cache,
+                scale_cache,
+                lane_parts,
+                metadata.seq_lens,
+                metadata.block_tables,
+                metadata.query_start_loc,
+                metadata.request_distribution,
+                dcp_lane,
             )
         if heads_op is not None:
             return heads_op(
@@ -2940,6 +2984,7 @@ def _get_msa_dcp_heads_op(
     q_gathered: bool = False,
     q_dec: bool = False,
     scale_row0: int = 0,
+    lanes: int = 1,
 ) -> Callable[..., torch.Tensor]:
     """The attention half of the 4-bit DCP op over several KV heads, as one
     SPMD op over the DCP mesh (`msa_dcp_heads.attend_and_merge`): its
@@ -2947,19 +2992,34 @@ def _get_msa_dcp_heads_op(
     and their sizes from the step's requests. `q_gathered`: the op takes the
     group's unrotated query heads, gathered by the caller. `q_dec`: the op
     takes one more input, the gathered unrotated heads of a head-parallel
-    step's compacted decode rows."""
+    step's compacted decode rows. `lanes` > 1: the candidates are the split
+    index scoring's parts of every lane's heads, and the op takes one more
+    input, this rank's ``int32[1]`` lane (`stage_takes_lane_parts`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
-    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+    from vllm_torchtpu.distributed.dcp import (
+        DCP_AXIS_NAME,
+        DCP_LANE_AXIS_NAME,
+        get_or_create_dcp_mesh,
+    )
 
     mesh = get_or_create_dcp_mesh()
     sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
-    specs = (sharded,) * 5 + (replicated,) * 4 + ((sharded,) if q_dec else ())
+    extra = q_dec or lanes > 1
+    specs = (sharded,) * 5 + (replicated,) * 4 + ((sharded,) if extra else ())
     fn = msa_dcp_heads.attend_and_merge
     if q_dec:
 
         def fn(*args, **kwargs):
             return msa_dcp_heads.attend_and_merge(*args[:9], q_dec=args[9], **kwargs)
+
+    elif lanes > 1:
+
+        def fn(*args, **kwargs):
+            return msa_dcp_heads.attend_and_merge(
+                *args[:9], lane=args[9], lanes=lanes, lane_axis=DCP_LANE_AXIS_NAME,
+                **kwargs,
+            )
 
     body = jax.shard_map(
         functools.partial(
@@ -3006,7 +3066,7 @@ def _get_msa_dcp_heads_op(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
-    def _attend_dec_jax(
+    def _attend_extra_jax(
         dcp_rank: jax.Array,
         q: jax.Array,
         kv_cache: jax.Array,
@@ -3016,7 +3076,7 @@ def _get_msa_dcp_heads_op(
         block_tables: jax.Array,
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
-        q_dec: jax.Array,
+        extra: jax.Array,  # q_dec, or this rank's lane
     ) -> jax.Array:
         args = (
             dcp_rank,
@@ -3028,7 +3088,7 @@ def _get_msa_dcp_heads_op(
             block_tables,
             query_start_loc,
             request_distribution,
-            q_dec,
+            extra,
         )
         return body(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
@@ -3038,8 +3098,9 @@ def _get_msa_dcp_heads_op(
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_{suffix}_r{decode_rows}"
         + ("_qg" if q_gathered else "")
-        + ("_qd" if q_dec else ""),
-        _attend_dec_jax if q_dec else _attend_jax,
+        + ("_qd" if q_dec else "")
+        + (f"_l{lanes}" if lanes > 1 else ""),
+        _attend_extra_jax if extra else _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
         # A sequence, one spec per output (a bare spec reads as its axes).

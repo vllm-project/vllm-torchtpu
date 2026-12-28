@@ -145,13 +145,16 @@ def _block(ref, block_shape, index):
 
 
 def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
-          barrier_sem=None, q_gathered=False):
+          barrier_sem=None, q_gathered=False, lanes=1, lane_axis=None):
     """The stage body (refs as `_call` hands them). `barrier_sem`: a parent
     kernel's own REGULAR semaphore for the entry barrier (MKB: barrier counts
     are fungible, so a stage must not share the call's barrier semaphore
     with another collective), None = the call's barrier semaphore. `axis`:
     a mesh axis name, or a callable DCP index -> device id
-    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh)."""
+    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh).
+    `lanes` > 1: the candidates are every lane's lists of this rank's part of
+    the split index scoring (`_lanes_entry`); `lane_axis` addresses the
+    lanes (a mesh axis name, or a callable (lane, DCP index) -> device id)."""
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -169,7 +172,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     (
         q_ref,  # [Hl, T, D] this rank's rotated query heads, head-major
         # (`q_gathered`: [dcp Hl, T, D], the group's, in HBM)
-        cand_ref,  # [T, G * 2 * topk] f32 packed candidates
+        cand_ref,  # [T, lanes * G * 2 * topk] f32 packed candidates
         local_page_ref,  # [T, 1]
         local_limit_ref,  # [T, 1]
         base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding rows
@@ -179,7 +182,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         out_ref,  # [G * Hg, T, D]
         lse_ref,  # [G, tiles, 1, Hg * Bq]
         q_all,  # [dcp Hl, T, D]
-        cand_all,  # [dcp, rows, pieces * G * 2 * topk] packed (`_cand_pack`)
+        cand_all,  # [dcp or (dcp + 1) lanes, rows, pieces * G * 2 topk] (`_cand_pack`)
         sel_ref,  # [T, G * topk] i32
         selected_ref,  # [G, T, topk] i32 this rank's page keys
         rows_ref,  # [G * tiles, Bq * topk] i32
@@ -187,8 +190,8 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         work_s,  # SMEM [L]
         heads_s,  # SMEM [2]
         offset_s,  # SMEM [1]
-        send_sem,  # DMA [2, dcp]
-        recv_sem,  # DMA [2, dcp]
+        send_sem,  # DMA [2, dcp * lanes]
+        recv_sem,  # DMA [2, dcp * lanes]
         local_sem,  # DMA [2]: the work list, the gathered query heads
     ), scratch = refs[:22], refs[22:]
     num_tokens = q_ref.shape[1]
@@ -203,6 +206,10 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     me = rank_ref[0]
     shift = dcp.bit_length() - 1
     peers = range(1, dcp)
+    # The DCP group's copies (query heads, partials) address this lane's ranks.
+    peer_axis = axis
+    if lanes > 1:
+        peer_axis = functools.partial(_lane_device, axis, lane_axis, rank_ref[1])
 
     def peer(k):
         # `local` (bench only): every copy to this rank itself, the same
@@ -211,35 +218,32 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
 
     def remote(src, dst, kind, k):
         return msa_dcp_fused._remote(
-            src, dst, send_sem.at[kind, k], recv_sem.at[kind, k], axis, peer(k),
+            src, dst, send_sem.at[kind, k], recv_sem.at[kind, k], peer_axis, peer(k),
             interpret,
         )
 
     # 1. Every rank is in the call; its candidates go out first.
-    if not interpret and not local:
-        barrier = barrier_sem if barrier_sem is not None else pltpu.get_barrier_semaphore()
+    if lanes > 1:
+        _lanes_entry(cand_ref, cand_all, rank_ref, send_sem, recv_sem, axis=axis,
+                     lane_axis=lane_axis, dcp=dcp, lanes=lanes, interpret=interpret)
+    else:
+        if not interpret and not local:
+            barrier = barrier_sem
+            if barrier is None:
+                barrier = pltpu.get_barrier_semaphore()
+            for k in peers:
+                pl.semaphore_signal(
+                    barrier, inc=1,
+                    device_id=msa_dcp_fused._device(axis, peer(k), interpret),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, dcp - 1)
+        # This rank's candidates packed (`_cand_pack`) into its own slot, which
+        # goes out to every peer's slot ``[me]``; they go out before the query
+        # heads, which the attention needs only after the selection.
+        _pack_lists(cand_ref, cand_all.at[me])
         for k in peers:
-            pl.semaphore_signal(
-                barrier, inc=1,
-                device_id=msa_dcp_fused._device(axis, peer(k), interpret),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        pl.semaphore_wait(barrier, dcp - 1)
-    # This rank's candidates packed (`_cand_pack`) into its own slot, which
-    # goes out to every peer's slot ``[me]``; they go out before the query
-    # heads, which the attention needs only after the selection.
-    width = cand_ref.shape[1]
-    pieces, pk_rows = _cand_pack(num_tokens, width)
-    if pieces * pk_rows > num_tokens:
-        cand_all[me] = jnp.zeros(cand_all.shape[1:], cand_all.dtype)
-    for j in range(pieces):
-        n = min(pk_rows, num_tokens - j * pk_rows)
-        if n > 0:
-            cand_all[me, :n, j * width : (j + 1) * width] = cand_ref[
-                j * pk_rows : j * pk_rows + n
-            ]
-    for k in peers:
-        remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
+            remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     if not q_gathered:
         for k in peers:
@@ -251,12 +255,17 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     heads_s[0] = jnp.int32(0)
     heads_s[1] = jnp.int32(0)
     offset_s[0] = jnp.int32(0)
-    for k in peers:
-        msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, k])
+    if lanes > 1:
+        _lanes_wait(cand_all, rank_ref, recv_sem, dcp=dcp, lanes=lanes)
+    else:
+        for k in peers:
+            msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, k])
 
     # 2. The selection, this rank's page keys of it, the work list.
+    width = cand_ref.shape[1] // lanes
+    pieces, pk_rows = _cand_pack(num_tokens, width)
     ranks = []
-    for r in range(dcp):
+    for r in range(dcp * lanes):
         packed = cand_all[r].T  # [pieces * width, pk_rows]
         cols = [packed[j * width : (j + 1) * width] for j in range(pieces)]
         if pieces * pk_rows < merge_padded:
@@ -330,16 +339,95 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         jax.lax.fori_loop(0, attn.num_steps, step, 0)
     else:
         _exchange_steps(
-            step, me, rot, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
+            step, me, rot, out_ref, lse_ref, xchg, axis=peer_axis, dcp=dcp, num_kv=g_,
             num_heads=num_heads, parts=parts, interpret=interpret, local=local,
         )
     for k in peers:
         if not q_gathered:
             msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
-        msa_dcp_fused._wait(cand_all.at[0], send_sem.at[_CAND, k])
+        if lanes == 1:
+            msa_dcp_fused._wait(cand_all.at[0], send_sem.at[_CAND, k])
+    for _ in range(dcp * lanes - 1 if lanes > 1 else 0):
+        msa_dcp_fused._wait(cand_all.at[0], send_sem.at[_CAND, 0])
     if merge:
         _merge(me, xchg, had_ref, merged_ref, dcp=dcp, num_kv=g_,
                num_heads=num_heads, parts=parts, num_tokens=num_tokens)
+
+
+def _pack_lists(src, dst, cols=None):
+    """Packed lists ``src [T, width]`` (columns `cols` of the ref `src`, all
+    by default) into one `cand_all` slot ``dst [rows, pieces * width]``
+    (`_cand_pack`)."""
+    cols = cols or slice(0, src.shape[1])
+    num_tokens, width = src.shape[0], cols.stop - cols.start
+    pieces, pk_rows = _cand_pack(num_tokens, width)
+    if pieces * pk_rows > num_tokens:
+        dst[...] = jnp.zeros(dst.shape, dst.dtype)
+    for j in range(pieces):
+        n = min(pk_rows, num_tokens - j * pk_rows)
+        if n > 0:
+            # Whole rows, then the columns in registers (a ref view's
+            # unaligned lane offset does not lower).
+            rows = src[j * pk_rows : j * pk_rows + n]
+            dst[:n, j * width : (j + 1) * width] = rows[:, cols]
+
+
+def _lane_device(axis, lane_axis, lane, d, interpret):
+    if callable(lane_axis):
+        return lane_axis(lane, d, interpret)
+    return {lane_axis: lane, axis: d}
+
+
+def _lanes_entry(cand_ref, cand_all, rank_ref, send_sem, recv_sem, *, axis,
+                 lane_axis, dcp, lanes, interpret):
+    """The candidate exchange over every lane (`lanes` > 1). This rank (DCP
+    rank ``me`` of lane ``lane``) scored its part of its DCP shard's pages
+    for every lane's heads: ``cand_ref [T, lanes * W]``, lane ``l``'s lists
+    at columns ``[l W, (l + 1) W)``. Lane ``l``'s lists go to every rank of
+    lane ``l``, into slot ``lane * dcp + me`` of ``cand_all``; the ``lanes``
+    slots past the ``dcp * lanes`` received ones stage them. Each rank then
+    holds both parts of every DCP rank's lists of its own heads: what the
+    group exchange of the parts (`pallas_all_reduce.tp_group_exchange`) and
+    their merge (`msa_dcp.split_merge`) give it, unmerged (the top-k of
+    disjoint lists' top-k lists is their top-k: the same selection)."""
+    me, lane = rank_ref[0], rank_ref[1]
+    width = cand_ref.shape[1] // lanes
+    ranks = dcp * lanes
+    mine = lane * dcp + me
+
+    def device(k):
+        # Rank mine + k of the lane-major order: one target per rank and k.
+        lane_k, d = jnp.divmod(jax.lax.rem(mine + k, ranks), dcp)
+        return lane_k, _lane_device(axis, lane_axis, lane_k, d, interpret)
+
+    if not interpret:
+        # Every rank of every lane writes into this rank's slots.
+        barrier = pltpu.get_barrier_semaphore()
+        for k in range(1, ranks):
+            pl.semaphore_signal(
+                barrier, inc=1, device_id=device(k)[1],
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, ranks - 1)
+    for j in range(lanes):
+        _pack_lists(cand_ref, cand_all.at[ranks + j], slice(j * width, (j + 1) * width))
+    for k in range(1, ranks):
+        lane_k, dev = device(k)
+        pltpu.make_async_remote_copy(
+            cand_all.at[ranks + lane_k], cand_all.at[mine],
+            send_sem.at[_CAND, 0], recv_sem.at[_CAND, mine],
+            device_id=dev, device_id_type=pl.DeviceIdType.MESH,
+        ).start()
+    cand_all[mine] = cand_all[ranks + lane]
+
+
+def _lanes_wait(cand_all, rank_ref, recv_sem, *, dcp, lanes):
+    """`_lanes_entry`'s lists from every other rank of every lane are in."""
+    ranks = dcp * lanes
+    mine = rank_ref[1] * dcp + rank_ref[0]
+    for k in range(1, ranks):
+        sender = jax.lax.rem(mine + ranks - k, ranks)
+        msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, sender])
 
 
 def _rotation(me, *, dcp, num_kv):
@@ -485,7 +573,7 @@ def attend_partials(
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
-    q_gathered=False,
+    q_gathered=False, lane=None, lanes=1, lane_axis=None,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
@@ -498,12 +586,16 @@ def attend_merged(
     `q_gathered`: ``q`` is the group's rotated query heads ``[T, dcp * Hl,
     D]`` (with `q_head_major`, ``[dcp * Hl, T, D]``), gathered by the caller
     ahead of the call (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the
-    call sends no query heads; it reads them from HBM."""
+    call sends no query heads; it reads them from HBM. `lanes` > 1:
+    ``candidates [T, lanes * G * 2 * topk]`` are this rank's part of the
+    split index scoring for every lane's heads, exchanged over the lanes in
+    the call (`_lanes_entry`); `lane` (``int32[1]``) is this rank's lane,
+    `lane_axis` the lanes' mesh axis."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
-        q_gathered=q_gathered,
+        q_gathered=q_gathered, lane=lane, lanes=lanes, lane_axis=lane_axis,
     )
 
 
@@ -611,16 +703,19 @@ class StageParts(NamedTuple):
 def stage_parts(
     num_tokens, num_heads, head_dim, dtype, kv_cache, scale_cache, table, width,
     *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None,
-    q_gathered=False,
+    q_gathered=False, lanes=1, lane_axis=None,
 ):
     """The stage's body, operand kinds, outputs and scratch for a step of
     `num_tokens` rows. `kv_cache` / `scale_cache` (its row0 view) / `table`:
     the arrays (or tracers) the call reads; only their shapes reach the
-    body. `width`: the candidates' columns."""
+    body. `width`: the candidates' columns (every lane's, `_lanes_entry`)."""
     if dcp != DCP:
         raise ValueError(f"the DCP-4 stage takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
         raise ValueError("the DCP-4 stage takes 4-bit caches")
+    if lanes > 1 and (local or barrier_sem is not None):
+        raise ValueError("the lanes' candidate exchange takes the call's own barrier")
+    width //= lanes
     num_kv = width // (2 * topk)
     group_heads = dcp * num_heads
     if num_tokens % msa_attention.SMALL_BATCH_BLOCK_Q or num_tokens > MAX_TOKENS:
@@ -661,7 +756,10 @@ def stage_parts(
     ] if merge else []
     scratch = (
         pltpu.VMEM((group_heads, num_tokens, head_dim), dtype),  # q_all
-        pltpu.VMEM((dcp, cand_rows, cand_pieces * width), jnp.float32),
+        pltpu.VMEM(
+            ((dcp + 1) * lanes if lanes > 1 else dcp, cand_rows, cand_pieces * width),
+            jnp.float32,
+        ),
         pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
         pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
         pltpu.VMEM((num_kv * tiles, parts.block_q * topk), jnp.int32),
@@ -669,8 +767,8 @@ def stage_parts(
         pltpu.SMEM((parts.work_length,), jnp.int32),
         pltpu.SMEM((2,), jnp.int32),
         pltpu.SMEM((1,), jnp.int32),
-        pltpu.SemaphoreType.DMA((2, dcp)),
-        pltpu.SemaphoreType.DMA((2, dcp)),
+        pltpu.SemaphoreType.DMA((2, dcp * lanes)),
+        pltpu.SemaphoreType.DMA((2, dcp * lanes)),
         pltpu.SemaphoreType.DMA((2,)),
         *xchg,
         *parts.attn.scratch,
@@ -682,7 +780,7 @@ def stage_parts(
     kern = functools.partial(
         _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
         merge=merge, interpret=interpret, local=local, barrier_sem=barrier_sem,
-        q_gathered=q_gathered,
+        q_gathered=q_gathered, lanes=lanes, lane_axis=lane_axis,
     )
 
     def nbytes(shapes):
@@ -712,7 +810,7 @@ def stage_parts(
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False, q_gathered=False,
+    local=False, q_gathered=False, lane=None, lanes=1, lane_axis=None,
 ):
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
@@ -721,6 +819,10 @@ def _call(
     if q_gathered:
         num_heads //= dcp
     rank = msa_dcp.rank_array(rank)
+    if (lane is None) != (lanes == 1):
+        raise ValueError(f"lanes={lanes} with lane={lane}")
+    if lanes > 1:
+        rank = jnp.concatenate([rank, msa_dcp.rank_array(lane)])  # (me, lane)
     local_page, local_limit, base, table = step_operands(
         rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
         kv_cache=kv_cache, dcp=dcp,
@@ -729,6 +831,7 @@ def _call(
         num_tokens, num_heads, head_dim, q.dtype, kv_cache, scale_cache, table,
         candidates.shape[1], axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=merge, interpret=interpret, local=local, q_gathered=q_gathered,
+        lanes=lanes, lane_axis=lane_axis,
     )
     parts = sp.parts
     attn = parts.attn

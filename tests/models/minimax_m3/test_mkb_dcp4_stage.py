@@ -23,16 +23,17 @@ _ENV = {
 }
 
 
-def _run(*argv, timeout=3000):
+def _run(*argv, timeout=3000, worker=_WORKER, env=None):
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
         XLA_FLAGS="--xla_force_host_platform_device_count=8",
         PYTHONPATH=f"{ROOT}:{ROOT}/src",
         **_ENV,
+        **(env or {}),
     )
     res = subprocess.run(
-        [sys.executable, _WORKER, *argv],
+        [sys.executable, worker, *argv],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -70,6 +71,29 @@ def test_route_xla_q(reqs, pad):
 def test_served_buckets(reqs, pad):
     """T96 / 128 / 192 / 256 / 288 (padding rows at 96, 192, 288)."""
     _run(_ctx(reqs), str(pad), "empty,control,mutate,merge", timeout=6000)
+
+
+_LANES_WORKER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "mkb_dcp4_lanes_spmd.py"
+)
+
+
+@pytest.mark.parametrize("reqs,pad", [(4, 0), (11, 8)])
+def test_lane_parts(reqs, pad):
+    """``lanes=2``: each rank's split-scoring parts of both lanes' heads,
+    exchanged over the lanes in the call, against ``lanes=1`` on each lane's
+    merged lists (T32, and T96 with padding rows), bitwise; routed through
+    `attend_and_merge` (TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS)."""
+    ctx = "5000,3000,700,4000" if reqs == 4 else _ctx(reqs)
+    out = _run(
+        ctx,
+        str(pad),
+        "control,route",
+        timeout=6000,
+        worker=_LANES_WORKER,
+        env={"TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS": "512"},
+    )
+    assert "OK lanes" in out
 
 
 def test_eligible_whole_sublane_steps(monkeypatch):

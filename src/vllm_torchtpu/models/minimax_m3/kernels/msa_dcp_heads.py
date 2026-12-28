@@ -441,6 +441,40 @@ def _stage_max_tokens() -> int:
     return limit
 
 
+def stage_takes_lane_parts(
+    num_tokens: int,
+    max_num_seqs: int,
+    decode_rows: int,
+    *,
+    dcp: int,
+    num_kv: int,
+    num_heads: int,
+    head_parallel_min_tokens: int = HEAD_PARALLEL_MIN_TOKENS,
+) -> bool:
+    """Whether `attend_and_merge` takes a step of these shapes with
+    unexchanged split-scoring parts (``lanes`` > 1): the DCP-4 stage
+    (TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS) takes it, the way
+    `attend_and_merge` routes rotated queries and per-layer caches. The
+    stage's exchange over the lanes then replaces the group exchange of the
+    parts and their merge (`ops.msa`, the split index scoring)."""
+    from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
+
+    limit = _stage_max_tokens()
+    return (
+        limit > 0
+        and uses_dcp_attention(
+            num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
+        )
+        and not heads_fold_applies(
+            num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
+        )
+        and dcp4_stage.eligible(
+            num_tokens, limit, dcp=dcp, scale_cache=True, num_kv=num_kv,
+            num_heads=num_heads,
+        )
+    )
+
+
 _fused4_logged = False
 
 
@@ -2482,6 +2516,9 @@ def attend_and_merge(
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
     q_raw: bool = False,
+    lane: jax.Array | None = None,
+    lanes: int = 1,
+    lane_axis: str | None = None,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -2503,7 +2540,12 @@ def attend_and_merge(
 
     `q_raw` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): ``q`` is unrotated; a
     head-parallel step `q_exchange` tiles rotates and exchanges it in one
-    call, any other step rotates it first (`msa_fp4.rotate_queries`)."""
+    call, any other step rotates it first (`msa_fp4.rotate_queries`).
+
+    `lanes` > 1 (`stage_takes_lane_parts`): ``candidates [T, lanes * G * 2 *
+    topk]`` are this rank's part of the split index scoring for every lane's
+    heads, unexchanged; the DCP-4 stage exchanges them over the lanes
+    (`lane_axis`, this rank's `lane`) and merges them in its call."""
     num_tokens = q.shape[0]
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
     # partition-id that `lax.axis_index` lowers to.
@@ -2550,7 +2592,7 @@ def attend_and_merge(
             stage_limit,
             dcp=dcp,
             scale_cache=scale_cache,
-            num_kv=candidates.shape[1] // (2 * topk),
+            num_kv=candidates.shape[1] // (2 * topk * lanes),
             num_heads=q.shape[1],
         ):
             from vllm_torchtpu import envs
@@ -2583,7 +2625,14 @@ def attend_and_merge(
                 interpret=interpret,
                 q_gathered=xla_q,
                 q_head_major=xla_q,
+                lane=lane,
+                lanes=lanes,
+                lane_axis=lane_axis,
             )
+    if lanes > 1:
+        raise ValueError(
+            f"lane parts of a {num_tokens}-token step the DCP-4 stage does not take"
+        )
     if (
         small
         and not fold
