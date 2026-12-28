@@ -23,23 +23,25 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
+    decode_preparation as prep,
+)
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.cache import (
     encode_csa2_kv,
     gather_csa2_kv_sc,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.csa2 import csa2
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.paged_swa import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.csa2 import csa2
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.paged_swa import (
     _pack_adjacent,
     _pack_native,
     _padded_quarter_block,
     swa_word_pages,
     write_swa_word_pool,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.pipeline import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
 )

@@ -56,11 +56,12 @@ without widening KV to BF16 in VMEM.
 
 ## Coexistence & Legacy Stack Removal
 
-Tracked in RFC #4825. This directory coexists temporarily beside
-`experimental/deepseek_v41/{sparse_mla,cache}` while the v2 kernel and adapter
-stack lands (#4467 CSA2 kernels, #4468 packed FP8 indexer kernels, #4469/#4470
-TorchTPU adapters). Once the model integration switch-over PR (#1459) replaces
-the `attention_op.py` and `cache_op.py` callers and TPU v7x verification
-confirms performance targets, green CPU/TPU CI, and end-to-end accuracy
-(BabyVision / DeepSWE-Bench), `sparse_mla/` and `cache/` will be removed in a
-dedicated follow-up cleanup PR.
+Tracked in RFC #4825. This directory lives under
+`models/deepseek_v41/experimental/kernels/csa2/` and coexists temporarily with
+the legacy `kernels/experimental/deepseek_v41/{sparse_mla,cache}` stack while
+the v2 kernel and adapter stack lands (#4467 CSA2 kernels, #4468 packed FP8
+indexer kernels, #4469/#4470 TorchTPU adapters). Once the model integration
+switch-over PR (#1459) replaces the `attention_op.py` and `cache_op.py` callers
+and TPU v7x verification confirms performance targets, green CPU/TPU CI, and
+end-to-end accuracy (BabyVision / DeepSWE-Bench), the legacy `sparse_mla/` and
+`cache/` directories will be removed in a dedicated follow-up cleanup PR.
