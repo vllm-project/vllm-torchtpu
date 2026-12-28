@@ -806,16 +806,39 @@ def _dcp_attend(
             ),
         )
     if exchange:
-        selected = exchange_selection(
-            candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
-        )
-        if rows != num_tokens:
-            selected = jnp.pad(
-                selected, ((0, rows - num_tokens), (0, 0), (0, 0)),
-                constant_values=-1,
+        keys = selected = None
+        if exchange_keys_apply(num_tokens, candidates.shape[1], dcp=dcp, topk=topk):
+            # The exchange call writes the attention's page keys itself.
+            seq_id, _, valid = msa.token_positions(num_tokens, seq_lens, cu)
+            pages_per_seq = block_tables.size // seq_lens.shape[0]
+            order = (
+                attend["dcp_send"][1]
+                if send
+                else jnp.arange(num_kv_heads, dtype=jnp.int32)
             )
+            keys = exchange_keys(
+                candidates,
+                rank,
+                jnp.where(valid, seq_id * pages_per_seq, -1),
+                order,
+                rows=rows,
+                axis=axis,
+                dcp=dcp,
+                topk=topk,
+                interpret=interpret,
+            )
+        else:
+            selected = exchange_selection(
+                candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
+            )
+            if rows != num_tokens:
+                selected = jnp.pad(
+                    selected,
+                    ((0, rows - num_tokens), (0, 0), (0, 0)),
+                    constant_values=-1,
+                )
         out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
-            q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
+            q_all, kv_cache, selected, seq_lens, block_tables, cu, keys=keys, **attend
         )
     else:
         if cand_all is not None:
@@ -895,6 +918,7 @@ def _exchange_merge_call(
     num_tokens: int = 0,
     in_pick_order: bool = False,
     share_rows: int = 0,
+    keys_rows: int = 0,
 ):
     """One call of `exchange_selection`'s collectives and merge: ``words
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
@@ -905,7 +929,13 @@ def _exchange_merge_call(
 
     `share_rows` > 0: the call takes the packed lists ``[T, G * 2 * topk]``
     f32 instead, shares of `share_rows` tokens, and builds the words in VMEM
-    (`msa_dcp.share_words_t`) while its entry barrier's signals travel."""
+    (`msa_dcp.share_words_t`) while its entry barrier's signals travel.
+
+    `keys_rows` > 0 (with `share_rows`): the call also takes the heads'
+    order ``[G]`` (scalar prefetch, after the rank) and each share's token
+    bases ``[replicas, lanes]`` (`exchange_keys`), and returns the decode
+    attention's page keys of this rank, ``[G, keys_rows, topk]``: slot ``p``
+    holds head ``order[p]``, rows past the tokens -1."""
 
     def device(d):
         # The CPU interpreter's discharge of a remote DMA takes a bare index
@@ -914,9 +944,12 @@ def _exchange_merge_call(
 
     half = topk // 2
 
-    def kernel(
-        rank_ref, in_ref, out_ref, landed, mine, landed_ids, sems, local, *words
-    ):
+    def kernel(rank_ref, *refs):
+        if keys_rows:
+            order_ref, in_ref, base_ref, out_ref, *refs = refs
+        else:
+            in_ref, out_ref, *refs = refs
+        landed, mine, landed_ids, sems, local, *words = refs
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
@@ -973,23 +1006,55 @@ def _exchange_merge_call(
         sent += stage(
             lambda d: mine, landed_ids, sems.at[2], sems.at[3], local.at[1]
         )
-        for d in range(dcp):
+
+        def ids(d):
             pairs = landed_ids[d]
-            out_ref[d] = jnp.concatenate(
+            return jnp.concatenate(
                 [
                     lax.shift_right_arithmetic(pairs << 16, 16),
                     lax.shift_right_arithmetic(pairs, 16),
                 ],
                 axis=0,
             )
+
+        if keys_rows:
+            heads = dcp * share_rows // in_ref.shape[0]
+            replicas = dcp // heads
+            tokens = replicas * share_rows
+            for p in range(heads):
+                head = order_ref[p]
+                for j in range(replicas):
+                    sel = ids(head * replicas + j)  # [topk, lanes]
+                    base = base_ref[pl.ds(j, 1), :]  # [1, lanes]
+                    # `msa_dcp._attend_selected`'s keys, tokens on lanes.
+                    held = (sel >= 0) & (sel % dcp == me) & (base >= 0)
+                    keys = jnp.where(held, base + sel // dcp, -1)
+                    rows = keys.T[:share_rows]  # [share_rows, topk]
+                    out_ref[p, pl.ds(j * share_rows, share_rows), :] = rows
+            if keys_rows > tokens:
+                out_ref[:, pl.ds(tokens, keys_rows - tokens), :] = jnp.full(
+                    (heads, keys_rows - tokens, topk), -1, jnp.int32
+                )
+        else:
+            for d in range(dcp):
+                out_ref[d] = ids(d)
         for copy in sent:
             copy.wait_send()
 
+    if keys_rows and not share_rows:
+        raise ValueError("exchange keys need the lists in the call (share_rows)")
+    in_specs = [pl.BlockSpec(memory_space=pltpu.VMEM if share_rows else pl.ANY)]
+    out_shape = jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)
+    if keys_rows:
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+        out_shape = jax.ShapeDtypeStruct(
+            (dcp * share_rows // num_tokens, keys_rows, topk), jnp.int32
+        )
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM if share_rows else pl.ANY)],
+            num_scalar_prefetch=2 if keys_rows else 1,
+            in_specs=in_specs,
             out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
             scratch_shapes=[
                 pltpu.VMEM((dcp, width, lanes), jnp.int32),
@@ -1000,7 +1065,7 @@ def _exchange_merge_call(
             ]
             + ([pltpu.VMEM((dcp, width, lanes), jnp.int32)] if share_rows else []),
         ),
-        out_shape=[jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)],
+        out_shape=[out_shape],
         # Every copy started is waited for: no exit check of the semaphores.
         compiler_params=pltpu.CompilerParams(
             collective_id=msa_dcp_gather.COLLECTIVE_ID, disable_semaphore_checks=True
@@ -1059,7 +1124,7 @@ def exchange_selection(
         _exchange_in_pick_order(num_tokens, dcp, topk),
     )
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
-    if part % 8 == 0:  # each share's lists start on a sublane tile
+    if exchange_keys_apply(num_tokens, width, dcp=dcp, topk=topk):
         picks = call(share_rows=part)(rank, candidates)[0]
     else:
         send = msa_dcp.send_candidate_words(
@@ -1081,6 +1146,62 @@ def exchange_selection(
         .transpose(1, 3, 0, 2)
         .reshape(num_tokens, heads, topk)
     )
+
+
+def exchange_keys_apply(num_tokens: int, width: int, *, dcp: int, topk: int) -> bool:
+    """Whether the exchange call takes a `cand_exchange_applies` step's
+    ``candidates [num_tokens, width]`` themselves (`exchange_keys`, and
+    `exchange_selection`'s words built in the call): each share's lists
+    start on a sublane tile."""
+    heads = width // (2 * topk)
+    return (num_tokens // (dcp // heads)) % 8 == 0
+
+
+def exchange_keys(
+    candidates: jax.Array,
+    rank: jax.Array,
+    token_base: jax.Array,
+    order: jax.Array,
+    *,
+    rows: int,
+    axis: str,
+    dcp: int,
+    topk: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """`exchange_selection`'s selection as the page keys
+    `msa_dcp.msa_attend_selected_dcp` attends over, ``[rows, G, topk]``,
+    from the same call: ``token_base [T]`` each token's first page key
+    (``seq_id * pages_per_seq``, -1 for a token of no request), ``order
+    [G]`` the call's KV heads (`_attend_selected`'s `dcp_send` order), rows
+    past ``T`` -1. The same keys as ``_attend_selected`` builds from
+    `exchange_selection`, without the gather, the relayouts and the
+    elementwise pass over the selection. `exchange_keys_apply` steps."""
+    num_tokens, width = candidates.shape
+    heads = width // (2 * topk)
+    replicas = dcp // heads
+    part = num_tokens // replicas
+    lanes = -(-part // 128) * 128
+    call = _exchange_merge_call(
+        dcp,
+        3 * topk // 2,
+        lanes,
+        topk,
+        axis,
+        interpret,
+        num_tokens,
+        _exchange_in_pick_order(num_tokens, dcp, topk),
+        share_rows=part,
+        keys_rows=rows,
+    )
+    base = jnp.pad(
+        token_base.astype(jnp.int32).reshape(replicas, part),
+        ((0, 0), (0, lanes - part)),
+        constant_values=-1,
+    )
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    keys = call(rank, jnp.asarray(order, jnp.int32).reshape(heads), candidates, base)[0]
+    return keys.transpose(1, 0, 2)  # head-major in the call, as the attention takes it
 
 
 Q_GATHER_FP8_SLOT = "dcp_q_gather_fp8"

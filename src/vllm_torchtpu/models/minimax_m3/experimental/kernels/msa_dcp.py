@@ -5048,10 +5048,13 @@ def msa_attend_selected_dcp(
     merge_to: tuple | None = None,
     pairs_heads_per_call: int = 0,
     dcp_send=None,
+    keys: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """`msa_attend_dcp` after the candidate merge: attend over the merged
     ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
-    index reuse hands a Full layer's to the Shared layers after it)."""
+    index reuse hands a Full layer's to the Shared layers after it), or with
+    `keys` (``selected`` None) over this rank's page keys of it, already in
+    the `dcp_send` head order (`msa_dcp_heads.exchange_keys`)."""
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
@@ -5077,6 +5080,7 @@ def msa_attend_selected_dcp(
         merge_to=merge_to,
         pairs_heads_per_call=pairs_heads_per_call,
         dcp_send=dcp_send,
+        keys=keys,
     )
 
 
@@ -5100,8 +5104,10 @@ def _attend_selected(
     pairs_heads_per_call: int = 0,
     pairs_fused_epilogue: bool = False,
     dcp_send=None,
+    keys: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
-    """The attention of `msa_attend_dcp` over a merged selection.
+    """The attention of `msa_attend_dcp` over a merged selection (or its page
+    `keys`, as `msa_attend_selected_dcp` takes them).
 
     `merge_to` ``(axis, replicas)`` (dcp_fused_comms; a 4-bit decode step
     over several KV heads that `msa_attention_lse.one_call_decode`): the
@@ -5117,22 +5123,26 @@ def _attend_selected(
     in that head order, the received buffers after it. Not with
     `merge_to`."""
     seq_id, pos, valid = tokens
-    num_heads = selected.shape[1]
     send = None
     if dcp_send is not None:
         spec, order = dcp_send
         send = (spec, order, rank)
-        selected = msa_dcp_send_merge.order_heads(selected, order)
+        if keys is None:
+            selected = msa_dcp_send_merge.order_heads(selected, order)
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
         seq_id * pages_per_seq + own_block // dcp,
         -1,
     )
-    # Page keys (seq * pages_per_seq + logical block) of the selected blocks
-    # this rank holds, as `msa.sparse_attention`; [T, G, topk].
-    mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
-    keys = jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
+    if keys is None:
+        # Page keys (seq * pages_per_seq + logical block) of the selected
+        # blocks this rank holds, as `msa.sparse_attention`; [T, G, topk].
+        mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
+        keys = jnp.where(
+            mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1
+        )
+    num_heads = keys.shape[1]
     small = num_tokens <= DCP_SMALL_BATCH_TOKENS
     decode_opt = {}
     paired = (

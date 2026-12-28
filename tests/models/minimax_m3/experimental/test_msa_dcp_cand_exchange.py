@@ -83,6 +83,34 @@ got = run(
 )
 assert got.shape == ref.shape == (dcp * rows, heads, topk), (got.shape, ref.shape)
 np.testing.assert_array_equal(got, ref)
+
+# exchange_keys: the same call returning this rank's page keys, heads in a
+# rank-local order, padded rows -1 (as `msa_dcp._attend_selected` builds them).
+if msa_dcp_heads.exchange_keys_apply(rows, heads * 2 * topk, dcp=dcp, topk=topk):
+    pps, pad = 1024, 16
+    seq_id = jnp.asarray(rng.integers(0, 64, rows), jnp.int32)
+    valid = jnp.asarray(rng.random(rows) < 0.9)
+    order = jnp.asarray(rng.permutation(heads), jnp.int32)
+
+    def keys_ref(c, r):
+        sel = msa_dcp.merge_head_candidates(
+            jax.lax.all_gather(c, "dcp", axis=0), topk, interpret=True
+        )
+        sel = jnp.take(sel, order, axis=1)
+        mine = (sel >= 0) & (sel % dcp == r[0]) & valid[:, None, None]
+        k = jnp.where(mine, seq_id[:, None, None] * pps + sel // dcp, -1)
+        return jnp.pad(k, ((0, pad), (0, 0), (0, 0)), constant_values=-1)
+
+    want = run(keys_ref)
+    got = run(
+        lambda c, r: msa_dcp_heads.exchange_keys(
+            c, r[0], jnp.where(valid, seq_id * pps, -1), order, rows=rows + pad,
+            axis="dcp", dcp=dcp, topk=topk, interpret=True,
+        )
+    )
+    assert got.shape == want.shape == (dcp * (rows + pad), heads, topk), got.shape
+    assert (want == -1).any() and ((want >= 0).any() or missing == 1.0)
+    np.testing.assert_array_equal(got, want)
 print("OK")
 """
 
