@@ -4664,27 +4664,12 @@ class TestStage3Wave3BFastPath:
             assert rank_ctrl._small_draft_rows is not None
             assert rank_ctrl._small_draft_rows.num_free == 4
 
-    def test_resolve_producer_small_lane_and_controller_bounds(self):
-        """2-lane sizing keeps the large lane reachable for all max_req_blocks,
-        bounds small-lane reservation, and enforces consumer/init invariants."""
-        from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
-            resolve_producer_small_lane,
-        )
-
-        # Target MiniMax 1M (max_req_blocks=1024) + surplus 512 -> (512, 256).
-        assert resolve_producer_small_lane(1536, 1024) == (512, 256)
-        # Large surplus caps small lane at 2 * max_small_pages so large lane grows.
-        assert resolve_producer_small_lane(3072, 1024) == (512, 256)
-        # Short max_model_len (max_req_blocks <= 256) never strands large lane.
-        assert resolve_producer_small_lane(512, 256) == (256, 128)
-        assert resolve_producer_small_lane(256, 128) == (128, 64)
-        # Smaller surplus ensures >=2 concurrent max-small sends.
-        assert resolve_producer_small_lane(1280, 1024) == (256, 128)
-        # Tiny surplus or max_req_blocks < 2 disables 2-lane cleanly.
-        assert resolve_producer_small_lane(1025, 1024) == (0, 0)
-        assert resolve_producer_small_lane(1024, 1024) == (0, 0)
-        assert resolve_producer_small_lane(256, 1) == (0, 0)
-
+    def test_producer_small_lane_controller_bounds_and_unified_admission(
+        self, monkeypatch
+    ):
+        """Optional 2-lane controller bounds remain enforced, while producer
+        Stage-3 admission keeps all packed_staging_rows in one unified FIFO
+        lane (no 512-row small-lane partition starving <=256-page sends)."""
         # Controller rejects unreachable large lane (small_lane_max_pages >= large).
         with pytest.raises(ValueError, match="small_lane_max_pages"):
             PackedStage3StagingController(
@@ -4720,6 +4705,128 @@ class TestStage3Wave3BFastPath:
                 on_drop=lambda *a: None,
                 on_dispatch=lambda *a: None,
             )
+
+        # Real producer admission with surplus packed_staging_rows (1536 vs
+        # max_req_blocks=16) must leave all 1536 target+draft rows unified.
+        import torch
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            MLAAttentionSpec,
+            UniformTypeKVCacheSpecs,
+        )
+
+        from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            TAG_MM3_DRAFT,
+            build_minimax_m3_pool_manifest,
+        )
+        from vllm_torchtpu.offload.raiden_staging import STAGING_LANES
+
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_WIRE_DMA", "0")
+        cfg = minimax_m3_vllm_config(
+            is_producer=True, block_size=128, dcp_size=8, packed_staging_rows=1536
+        )
+        cfg.kv_transfer_config.kv_connector_extra_config["draft_kv_swa_cap"] = True
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=16, num_layers=1, num_draft_layers=2
+        )
+        raw_manifest = build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        target_raw_bytes = sum(
+            raw_manifest.storages[p.storage_index][0].numel()
+            * raw_manifest.storages[p.storage_index].element_size()
+            for p in raw_manifest.pools
+            if p.tag != TAG_MM3_DRAFT
+        )
+        draft_raw_bytes = sum(
+            raw_manifest.storages[p.storage_index][0].numel()
+            * raw_manifest.storages[p.storage_index].element_size()
+            for p in raw_manifest.pools
+            if p.tag == TAG_MM3_DRAFT
+        )
+        leaves_map = {
+            "model.layers.0.self_attn": MLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=target_raw_bytes // 128,
+                dtype=torch.uint8,
+            ),
+            "draft.layers.0.self_attn": FullAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=draft_raw_bytes // (2 * 128),
+                dtype=torch.uint8,
+                sliding_window=4096,
+            ),
+        }
+        kv_cfg = KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    list(leaves_map),
+                    UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=leaves_map),
+                )
+            ],
+        )
+        worker = tc.TPURaidenConnectorWorker.__new__(tc.TPURaidenConnectorWorker)
+        worker.vllm_config = cfg
+        worker.is_producer = True
+        worker.dp_rank = 0
+        worker._stage3_all_gather = tc.ShmObjectAllGather()
+        worker._raiden_transfer_engine = None
+        worker.named_kv_caches = caches
+
+        class _FakeStaging:
+            def __init__(
+                self, pools, *, num_blocks, rows, device, dma=False, wide=None
+            ):
+                self.row_bytes = 4096
+                self.tensor = torch.zeros(
+                    (rows, self.row_bytes // STAGING_LANES, STAGING_LANES),
+                    dtype=torch.int8,
+                )
+
+            def precompile(self, *, max_pairs=None):
+                return None
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.offload.raiden_staging.StagingBuffer", _FakeStaging
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.utils.synchronize_tensors", lambda _t, wait=True: None
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest."
+            "materialize_storages",
+            lambda _m: None,
+        )
+        monkeypatch.setattr(
+            tc, "_resolved_reshard_controller_address", lambda _dp: "127.0.0.1:9999"
+        )
+        worker._maybe_host_reshard_store = lambda: None
+        worker._max_request_blocks = lambda: 16
+        worker._raiden_minimax_admission_topology = lambda: "1P1D_TP8_DCP8"
+        worker._construct_raiden_transfer_engine = lambda _s, num_slots=1: MagicMock()
+        worker._register_raiden_pools = lambda *_a, **_kw: {}
+        worker._register_raiden_stage3_work_unit = lambda **_kw: {}
+
+        fake_runner = SimpleNamespace(kv_cache_config=kv_cfg, kv_cache_raw_tensors=())
+        worker._admit_raiden_minimax_kv_cache(fake_runner)
+        admitted = worker._stage3_packed
+        assert admitted is not None
+        assert admitted.rows.num_free == 1536
+        assert admitted.max_transfer_rows == 1536
+        assert admitted._small_rows is None
+        assert admitted.draft_rows is not None
+        assert admitted.draft_rows.num_free == 1536
+        assert admitted._small_draft_rows is None
 
     def test_producer_two_lane_async_pack_cancel_and_pre_register_rollback(
         self, monkeypatch

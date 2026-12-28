@@ -101,7 +101,6 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
     packed_staging_hbm_reserve_bytes,
     packed_staging_hbm_reserve_from_leaves,
     parse_packed_staging_rows,
-    resolve_producer_small_lane,
     stage3_slice_plan,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
@@ -165,8 +164,6 @@ _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
 # waiting loads do not flood rank 0's serial submit worker during producer
 # staging bursts while still claiming registrations within <=200ms.
 _STAGE3_PACKED_RETRY_MAX_INTERVAL_S = 0.20
-# Max producer small-lane page threshold when surplus staging rows exist.
-_STAGE3_SMALL_LANE_MAX_PAGES = 256
 # Fast status probe cap when packed staging has queued sends waiting for rows
 # or a sibling slice of a multi-slice request already reached a terminal state.
 _STAGE3_FAST_STATUS_PROBE_S = 0.05
@@ -4061,17 +4058,11 @@ class TPURaidenConnectorWorker:
                     ]
                 )
                 self._stage3_raw_manifest = raw_manifest
-                small_lane_rows, small_lane_max_pages = (
-                    resolve_producer_small_lane(
-                        packed_rows,
-                        max_req_blocks,
-                        max_small_pages=_STAGE3_SMALL_LANE_MAX_PAGES,
-                    )
-                    if self.is_producer
-                    and slice_pages <= 0
-                    and draft_rows == packed_rows
-                    else (0, 0)
-                )
+                # Keep all producer packed staging rows in one unified FIFO lane:
+                # 98% of AgentX sends are <=256 pages, so carving off a 512-row
+                # small lane halves effective capacity for normal traffic while
+                # leaving the 1,024-row large lane mostly idle.
+                small_lane_rows, small_lane_max_pages = (0, 0)
                 self._stage3_packed = PackedStage3StagingController(
                     tag=rpm.TAG_MM3_PACKED,
                     staging=target_staging,
@@ -4136,15 +4127,8 @@ class TPURaidenConnectorWorker:
                     row_bytes=staging.row_bytes,
                 )
                 self._stage3_raw_manifest = raw_manifest
-                small_lane_rows, small_lane_max_pages = (
-                    resolve_producer_small_lane(
-                        packed_rows,
-                        max_req_blocks,
-                        max_small_pages=_STAGE3_SMALL_LANE_MAX_PAGES,
-                    )
-                    if self.is_producer and slice_pages <= 0
-                    else (0, 0)
-                )
+                # Unified single-lane FIFO (see draft-coupled branch above).
+                small_lane_rows, small_lane_max_pages = (0, 0)
                 self._stage3_packed = PackedStage3StagingController(
                     tag=rpm.TAG_MM3_PACKED,
                     staging=staging,

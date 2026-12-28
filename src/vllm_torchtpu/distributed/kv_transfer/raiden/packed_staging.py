@@ -63,34 +63,6 @@ _SHM_GATHER_MAX_CHUNK_BYTES = 262144
 _SHM_GATHER_MAX_CHUNKS = 4
 
 
-def resolve_producer_small_lane(
-    packed_rows: int,
-    max_req_blocks: int,
-    *,
-    max_small_pages: int = 256,
-) -> tuple[int, int]:
-    """Derive producer ``(small_lane_rows, small_lane_max_pages)`` from surplus.
-
-    Leaves at least ``max_req_blocks`` rows in the large lane, caps small-lane
-    reservation at ``2 * max_small_pages`` so oversized staging buffers still
-    benefit large requests, and ensures ``small_lane_max_pages`` stays strictly
-    below both half the small lane (``>= 2`` concurrent max-small sends) and
-    half the large lane (keeping the large lane reachable for every
-    ``max_req_blocks >= 2``).
-    """
-    surplus = int(packed_rows) - int(max_req_blocks)
-    if surplus < 2 or int(max_req_blocks) < 2 or int(max_small_pages) <= 0:
-        return 0, 0
-    small_lane_rows = min(surplus, 2 * int(max_small_pages))
-    large_lane_rows = int(packed_rows) - small_lane_rows
-    small_lane_max_pages = min(
-        int(max_small_pages), small_lane_rows // 2, large_lane_rows // 2
-    )
-    if small_lane_max_pages <= 0:
-        return 0, 0
-    return small_lane_rows, small_lane_max_pages
-
-
 class ShmObjectAllGather:
     """Same-node POSIX SHM object all-gather with symmetric Gloo fallback.
 
