@@ -409,6 +409,8 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "_reset_read_offsets_compiled"),
     ("runner.tpu_runner", "_rollback_offsets_seed_compiled"),
     ("runner.tpu_runner", "_rollback_offsets_migrate_compiled"),
+    ("runner.tpu_runner", "_update_read_offsets_verify_compiled"),
+    ("runner.tpu_runner", "_clear_read_offsets_compiled"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_logits"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_top_tokens"),
     ("runner.tpu_runner", "TPUModelRunner.gather_logprobs"),

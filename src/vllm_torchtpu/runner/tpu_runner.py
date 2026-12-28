@@ -382,9 +382,51 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
+def _update_read_offsets_verify_impl(
+    read_offsets: torch.Tensor,
+    next_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    indices_per_group: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    """Compute and scatter verify-step mamba read offsets in one program.
+
+    `live_mask` is `[width]` (1 for active rows `< num_reqs`, 0 for padding),
+    cached on device so `num_reqs` never enters compiled program shapes.
+    """
+    width = indices_per_group[0].shape[0]
+    fitted = fit_rows(next_tokens, width, INVALID_TOKEN_ID)
+    num_valid = (fitted != INVALID_TOKEN_ID).sum(dim=1).to(read_offsets.dtype)
+    offsets = (num_valid - 1).clamp(min=0) * live_mask
+    if len(indices_per_group) == 1:
+        read_offsets.index_put_((indices_per_group[0].long(),), offsets)
+    else:
+        all_indices = torch.cat(indices_per_group, dim=0).long()
+        all_offsets = offsets.repeat(len(indices_per_group))
+        read_offsets.index_put_((all_indices,), all_offsets)
+    return offsets
+
+
+def _clear_read_offsets_impl(
+    read_offsets: torch.Tensor,
+    indices_per_group: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    """Reset chunk mamba read offsets to 0 across all groups in one program."""
+    width = indices_per_group[0].shape[0]
+    offsets = torch.zeros(width, dtype=read_offsets.dtype, device=read_offsets.device)
+    if len(indices_per_group) == 1:
+        read_offsets.index_put_((indices_per_group[0].long(),), offsets)
+    else:
+        all_indices = torch.cat(indices_per_group, dim=0).long()
+        zero = torch.zeros((), dtype=read_offsets.dtype, device=read_offsets.device)
+        read_offsets.index_put_((all_indices,), zero)
+    return offsets
+
+
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
+_update_read_offsets_verify_compiled = tpu_compile(_update_read_offsets_verify_impl)
+_clear_read_offsets_compiled = tpu_compile(_clear_read_offsets_impl)
 _spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 
 
@@ -420,6 +462,51 @@ def _rollback_offsets_migrate(
         else _rollback_offsets_migrate_impl
     )
     fn(read_offsets, src_t, dst_t)
+
+
+def _update_read_offsets_verify(
+    read_offsets: torch.Tensor,
+    next_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    indices_per_group: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    fn = (
+        _update_read_offsets_verify_compiled
+        if read_offsets.device.type == "tpu"
+        else _update_read_offsets_verify_impl
+    )
+    return fn(read_offsets, next_tokens, live_mask, indices_per_group)
+
+
+def _clear_read_offsets(
+    read_offsets: torch.Tensor,
+    indices_per_group: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    fn = (
+        _clear_read_offsets_compiled
+        if read_offsets.device.type == "tpu"
+        else _clear_read_offsets_impl
+    )
+    return fn(read_offsets, indices_per_group)
+
+
+def _get_read_offset_live_mask(
+    cache: object,
+    num_reqs: int,
+    width: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """`[width]` device mask (1 for `< num_reqs`, 0 past), cached per runner."""
+    clamped = max(0, min(num_reqs, width))
+    if not isinstance(cache, dict):
+        return (torch.arange(width) < clamped).to(dtype=dtype).to(device)
+    key = (clamped, width, str(device), dtype)
+    mask = cache.get(key)
+    if mask is None:
+        mask = (torch.arange(width) < clamped).to(dtype=dtype).to(device)
+        cache[key] = mask
+    return mask
 
 
 def _spec_logprob_row_tokens(
@@ -1097,6 +1184,11 @@ class TPUModelRunner(GPUModelRunner):
         self._read_offset_scratch: dict[
             tuple[int, str],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        # Per-(num_reqs, width, device, dtype) device masks for
+        # `_update_mamba_slot_read_offsets`; avoids per-count shape recompiles.
+        self._read_offset_live_masks: dict[
+            tuple[int, int, str, torch.dtype], torch.Tensor
         ] = {}
         # DecodeBench fills local state instead of transferring manager blocks,
         # so it can retain the compact request-indexed Mamba layout.
@@ -5725,27 +5817,19 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
             return None
-        offsets = torch.zeros(
-            indices_per_group[0].shape[0],
-            dtype=torch.int32,
-            device=indices_per_group[0].device,
+        groups = tuple(indices_per_group)
+        if next_tokens is None:
+            return _clear_read_offsets(self.mamba_slot_read_offsets, groups)
+        live_mask = _get_read_offset_live_mask(
+            getattr(self, "_read_offset_live_masks", None),
+            num_reqs,
+            groups[0].shape[0],
+            self.mamba_slot_read_offsets.device,
+            self.mamba_slot_read_offsets.dtype,
         )
-        if next_tokens is not None:
-            # num_valid = accepted drafts + 1 (bonus); the checkpoint of the
-            # last accepted token is at offset num_valid - 1.
-            num_valid = (
-                (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1).to(torch.int32)
-            )
-            offsets[:num_reqs] = (num_valid - 1).clamp(min=0)
-        if len(indices_per_group) == 1:
-            self.mamba_slot_read_offsets.index_put_(
-                (indices_per_group[0].long(),), offsets
-            )
-        else:
-            all_indices = torch.cat(indices_per_group, dim=0).long()
-            all_offsets = offsets.repeat(len(indices_per_group))
-            self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
-        return offsets
+        return _update_read_offsets_verify(
+            self.mamba_slot_read_offsets, next_tokens, live_mask, groups
+        )
 
     def _mamba_state_index_groups(self) -> list[torch.Tensor] | None:
         """This chunk's mamba state slot/block ids, one tensor per group.

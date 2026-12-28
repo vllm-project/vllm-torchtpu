@@ -3172,6 +3172,98 @@ class TestMambaSlotReadOffsets:
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
 
+    @pytest.mark.parametrize("num_reqs", [0, 1, 3, 5, 8])
+    def test_rows_past_live_count_are_masked_without_slicing(self, num_reqs):
+        """Padding rows in next_tokens may contain non-invalid tokens and
+        next_tokens may hold more rows than state slots; rows >= num_reqs
+        must still produce offset 0."""
+        runner = self._make_runner(num_blocks=16)
+        runner._read_offset_live_masks = {}
+        rows = 8
+        state_indices = torch.arange(1, rows + 1, dtype=torch.int32)
+        num_valid = torch.tensor([1, 2, 3, 4, 3, 2, 1, 4])
+        cols = torch.arange(4).unsqueeze(0)
+        next_tokens = torch.where(cols < num_valid.unsqueeze(1), 7, INVALID_TOKEN_ID)
+        # Sampler bucket larger than state slot width.
+        next_tokens = torch.cat([next_tokens, torch.full((4, 4), 7)])
+
+        returned = runner._update_mamba_slot_read_offsets(
+            [state_indices], next_tokens, num_reqs
+        )
+
+        expected_offsets = torch.zeros(rows, dtype=torch.int32)
+        expected_offsets[:num_reqs] = (num_valid[:num_reqs] - 1).to(torch.int32)
+        expected_table = torch.zeros(16, dtype=torch.int32)
+        expected_table[1 : rows + 1] = expected_offsets
+        assert returned is not None
+        assert torch.equal(returned, expected_offsets)
+        assert torch.equal(runner.mamba_slot_read_offsets, expected_table)
+
+    def test_next_tokens_shorter_than_slot_width_pads_with_invalid(self):
+        """When next_tokens has fewer rows than the padded slot bucket,
+        trailing rows receive offset 0 across every mamba group."""
+        runner = self._make_runner(num_blocks=16)
+        runner._read_offset_live_masks = {}
+        group0 = torch.tensor([2, 3, 4, 5], dtype=torch.int32)
+        group1 = torch.tensor([8, 9, 10, 11], dtype=torch.int32)
+        next_tokens = torch.tensor([[10, 11, 12], [20, 21, INVALID_TOKEN_ID]])
+
+        returned = runner._update_mamba_slot_read_offsets(
+            [group0, group1], next_tokens, 2
+        )
+
+        assert returned is not None
+        assert returned.tolist() == [2, 1, 0, 0]
+        for block, expected in (
+            (2, 2),
+            (3, 1),
+            (4, 0),
+            (5, 0),
+            (8, 2),
+            (9, 1),
+            (10, 0),
+            (11, 0),
+        ):
+            assert int(runner.mamba_slot_read_offsets[block]) == expected
+
+    def test_verify_and_clear_dispatch_compiled_on_tpu_device(self, monkeypatch):
+        """TPU-resident read_offsets dispatch through the compiled wrappers."""
+        from vllm_torchtpu.runner import tpu_runner
+
+        calls: list[str] = []
+        fake_tpu_offsets = MagicMock()
+        fake_tpu_offsets.device = SimpleNamespace(type="tpu")
+        fake_tpu_offsets.dtype = torch.int32
+
+        def fake_verify(read_offsets, next_tokens, live_mask, groups):
+            calls.append(f"verify:{len(groups)}:{tuple(live_mask.shape)}")
+            return torch.zeros(groups[0].shape[0], dtype=torch.int32)
+
+        def fake_clear(read_offsets, groups):
+            calls.append(f"clear:{len(groups)}")
+            return torch.zeros(groups[0].shape[0], dtype=torch.int32)
+
+        monkeypatch.setattr(
+            tpu_runner, "_update_read_offsets_verify_compiled", fake_verify
+        )
+        monkeypatch.setattr(tpu_runner, "_clear_read_offsets_compiled", fake_clear)
+        monkeypatch.setattr(
+            tpu_runner,
+            "_get_read_offset_live_mask",
+            lambda _cache, _n, width, _dev, dtype: torch.ones(width, dtype=dtype),
+        )
+
+        runner = MagicMock(spec=TPUModelRunner)
+        runner.mamba_slot_read_offsets = fake_tpu_offsets
+        runner._update_mamba_slot_read_offsets = (
+            TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
+        )
+        g0 = torch.tensor([1, 2, 0, 0], dtype=torch.int32)
+        g1 = torch.tensor([3, 4, 0, 0], dtype=torch.int32)
+        runner._update_mamba_slot_read_offsets([g0, g1], torch.zeros((4, 4)), 2)
+        runner._update_mamba_slot_read_offsets([g0, g1], None, 2)
+        assert calls == ["verify:2:(4,)", "clear:2"]
+
 
 class TestReadOffsetsClearedOnReallocation:
     """A recycled slot/block must not carry a read offset into its next owner.
