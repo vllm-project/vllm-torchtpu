@@ -23,6 +23,7 @@ checks so ``TPUWorker`` stays thin.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +40,7 @@ __all__ = [
     "ShardingCoords",
     "extract_sharding_map",
     "install_converted_weights",
+    "reject_pre_folded_norms",
     "resolve_sharding_coords",
     "slice_tensor_for_shard",
     "stage_converted_weights",
@@ -215,10 +217,14 @@ def validate_stripes(
             )
 
 
-def _reject_pre_folded_norms(model: torch.nn.Module) -> None:
-    """Fail closed before in-place weight install if any TpuGemmaRMSNorm is folded."""
+def reject_pre_folded_norms(model: torch.nn.Module) -> None:
+    """Fail closed before weight sync if any TpuGemmaRMSNorm is pre-folded."""
+    if "vllm_torchtpu.layers.adapter.layernorm" not in sys.modules:
+        return
+    from vllm_torchtpu.layers.adapter.layernorm import TpuGemmaRMSNorm
+
     for mod_name, mod in model.named_modules():
-        if type(mod).__name__ == "TpuGemmaRMSNorm" and mod._fold_weight:
+        if isinstance(mod, TpuGemmaRMSNorm) and mod._fold_weight:
             raise NotImplementedError(
                 f"{mod_name or '<root>'!r}: weight_sync cannot update "
                 "pre-folded TpuGemmaRMSNorm weights in place; unset "
@@ -240,7 +246,7 @@ def stage_converted_weights(
     ``converted_weights`` is sliced, validated for shape/dtype, and verified to
     equal the primary parameter's shard (raising ``ValueError`` on mismatch).
     """
-    _reject_pre_folded_norms(model)
+    reject_pre_folded_norms(model)
     manifest = validate_manifest(manifest_json)
     validate_stripes(manifest, coords)
     sharding_by_key = extract_sharding_map(manifest)
@@ -307,7 +313,7 @@ def install_converted_weights(
     and synchronizes each TPU parameter inside the loop so HBM does not hold a
     second full copy of the model weights.
     """
-    _reject_pre_folded_norms(model)
+    reject_pre_folded_norms(model)
     if isinstance(converted_weights, (str, os.PathLike)):
         from safetensors.torch import load_file  # pyrefly: ignore[missing-import]
 

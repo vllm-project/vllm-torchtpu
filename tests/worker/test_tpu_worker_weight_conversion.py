@@ -36,7 +36,10 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     validate_manifest,
 )
-from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
+from vllm_torchtpu.weight_sync.weight_installer import (
+    ShardingCoords,
+    stage_converted_weights,
+)
 from vllm_torchtpu.worker import tpu_worker as _TW_MOD
 from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
@@ -552,6 +555,14 @@ def test_apply_converted_weights_rejects_folded_gemma_rmsnorm_with_external_mani
 
     folded_model = nn.Module()
     folded_model.norm = norm
+    # Install guard fails closed before opening/reading any safetensors file.
+    with (
+        _mock_parallel_state(),
+        pytest.raises(NotImplementedError, match=FOLD_GEMMA_RMSNORM_WEIGHT_KEY),
+    ):
+        _make_worker(folded_model).apply_converted_weights(
+            str(tmp_path / "missing.safetensors"), manifest_json=m
+        )
     with (
         _mock_parallel_state(),
         pytest.raises(NotImplementedError, match=FOLD_GEMMA_RMSNORM_WEIGHT_KEY),
@@ -561,6 +572,29 @@ def test_apply_converted_weights_rejects_folded_gemma_rmsnorm_with_external_mani
         )
     assert torch.equal(norm.weight, orig_weight)
     assert torch.equal(norm._folded_weight, orig_folded)
+
+    # Direct stage_converted_weights() and TpuGemmaRMSNorm subclasses also fail closed.
+    with pytest.raises(NotImplementedError, match=FOLD_GEMMA_RMSNORM_WEIGHT_KEY):
+        stage_converted_weights(
+            folded_model, {"norm.weight": new_weight}, m, ShardingCoords()
+        )
+
+    class _SubNorm(TpuGemmaRMSNorm):
+        pass
+
+    with set_current_vllm_config(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            additional_config={FOLD_GEMMA_RMSNORM_WEIGHT_KEY: True},
+        )
+    ):
+        sub_norm = _SubNorm(16).to(torch.bfloat16)
+    sub_model = nn.Module()
+    sub_model.norm = sub_norm
+    with pytest.raises(NotImplementedError, match=FOLD_GEMMA_RMSNORM_WEIGHT_KEY):
+        stage_converted_weights(
+            sub_model, {"norm.weight": new_weight}, m, ShardingCoords()
+        )
 
     # Negative control: unfolded TpuGemmaRMSNorm still installs in place.
     with set_current_vllm_config(

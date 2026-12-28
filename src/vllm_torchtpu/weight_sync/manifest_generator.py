@@ -33,13 +33,13 @@ from typing import Any
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.additional_config_flags import FOLD_GEMMA_RMSNORM_WEIGHT_KEY
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
     OpSpec,
     validate_manifest,
 )
+from vllm_torchtpu.weight_sync.weight_installer import reject_pre_folded_norms
 
 # Mirrored from layers/adapter/linear_common.py and dp_vocab_parallel.py to avoid
 # importing torch_tpu / JAX on CPU-only hosts.
@@ -1063,6 +1063,7 @@ def generate_manifest_dict(
     if model_config is None and vllm_config is not None:
         model_config = getattr(vllm_config, "model_config", None)
     _check_supported(model, parallel_config, model_config, vllm_config=vllm_config)
+    reject_pre_folded_norms(model)
     tp, _, ep = _resolve_parallel(model, parallel_config, tp_size, dp_size, ep_size)
     packed = _collect_packed_mapping(model)
     to_hf = _make_to_hf_key(model, packed)
@@ -1137,12 +1138,6 @@ def generate_manifest_dict(
             rules.extend(exp_rules)
         elif cls_name in _NORM_CLASSES:
             _check_leaf(name, leaf, ("weight", "bias"))
-            if cls_name == "TpuGemmaRMSNorm" and mod._fold_weight:
-                raise NotImplementedError(
-                    f"{name!r}: weight_sync cannot update pre-folded "
-                    "TpuGemmaRMSNorm weights in place; unset "
-                    f"additional_config[{FOLD_GEMMA_RMSNORM_WEIGHT_KEY!r}]."
-                )
             rules.append(_rule([to_hf(name)], [name], [], [None] * param.ndim))
         elif leaf in _HEAD_SHARDED_1D_LEAVES and param.ndim == 1:
             mod_tp = int(getattr(mod, "tp_size", tp))
