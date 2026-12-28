@@ -30,9 +30,11 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     cp_local_to_global,
     streamindex_topk,
     streamindex_topk_dcp,
+    streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
     _effective_row_lengths,
+    select_with_glm52_prefill_window,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
@@ -93,6 +95,40 @@ def _decode_sal_pages(cache_np: np.ndarray, page_ids: np.ndarray):
 
 def test_default_env_flag_enabled():
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
+
+
+@pytest.mark.parametrize(
+    ("pages", "lengths", "distribution", "expected_pages"),
+    [
+        (1024, [65536, 49152, 1048576], [0, 2, 2], 64),
+        (1024, [49152, 65536, 1048576], [1, 1, 2], 64),
+        (1024, [49152, 65537, 0], [0, 2, 2], 1024),
+        (1024, [1048576, 49152, 0], [1, 1, 2], 1024),
+        (1024, [49152, 49152, 0], [2, 2, 2], 1024),
+        (32, [16000, 32000, 0], [0, 2, 2], 32),
+    ],
+)
+def test_glm52_prefill_page_window(pages, lengths, distribution, expected_pages):
+    num_seqs = len(lengths)
+    # Distinct physical IDs expose slicing the flattened table across requests.
+    table = (
+        np.random.default_rng(42).permutation(num_seqs * pages).reshape(num_seqs, pages)
+    )
+
+    def probe(page_ids):
+        view = page_ids.reshape(num_seqs, -1)
+        return jnp.pad(view, ((0, 0), (0, pages - view.shape[1])), constant_values=-1)
+
+    @jax.jit
+    def run(page_ids, seq_lens, partitions):
+        return select_with_glm52_prefill_window(probe, page_ids, seq_lens, partitions)
+
+    actual = run(
+        jnp.asarray(table.ravel()), jnp.array(lengths), jnp.array(distribution)
+    )
+    expected = table.copy()
+    expected[:, expected_pages:] = -1
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize("active", [0, 7, 8])
@@ -351,6 +387,30 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
 # ---------------------------------------------------------------------------
 # TPU v7x functional & parity tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.tpu_test
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_glm_streaming_score_words_preserve_ties_and_valid_lengths():
+    width, k = 65537, TOPK
+    if not streaming_topk.is_supported(width, k):
+        pytest.skip("requires a SparseCore with enough scratch memory")
+    lengths = np.array([0, 1, k - 1, k, 49152, width], dtype=np.int32)
+    rng = np.random.default_rng(41)
+    scores = rng.integers(-8, 9, size=(len(lengths), width)).astype(np.float32)
+    expected = np.full((len(lengths), k), -1, dtype=np.int32)
+    for i, length in enumerate(lengths):
+        scores[i, length:] = 100
+        ids = np.argsort(-scores[i, :length], kind="stable")[:k]
+        expected[i, : len(ids)] = np.sort(ids)
+    actual = streaming_topk.streaming_topk(
+        jnp.asarray(scores.view(np.int32)),
+        valid_lengths=jnp.asarray(lengths),
+        k=k,
+        exclude_neg_inf=True,
+        unordered=False,
+    )
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.tpu_test
