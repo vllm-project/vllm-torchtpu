@@ -449,10 +449,10 @@ def dcp_exchange_merge(
     those copies fly, then
     merges the R cache partials and the new-token one in f32, rounded to bf16
     once (the NEW_TOKENS_ONLY pass, `cp_lse_ag_out_rs` and
-    `merge_attn_results` round three times). With `n_valid` (the step's token
-    count) only the partials' valid rows move; the output's padding rows are
-    zero either way. The new tokens are not written to the KV cache here
-    (`batched_rpa.cp_kv_write`)."""
+    `merge_attn_results` round at least three times). With `n_valid` (the
+    step's token count) only the partials' valid rows move; the output's
+    padding rows are zero either way. The new tokens are not written to the KV
+    cache here (`batched_rpa.cp_kv_write`)."""
     num_tokens, all_heads, head_dim = ctx_out.shape
     num_ranks = jax.lax.axis_size(axis)
     heads = all_heads // num_ranks

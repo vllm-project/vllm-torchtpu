@@ -347,7 +347,7 @@ def _xla_forward(monkeypatch, model_tag, events):
         events.append("gather")
         return torch.cat([x, x], dim=dim)
 
-    def merge(out, lse, group, return_lse=False, rs_dtype=None):
+    def merge(out, lse, group, return_lse=False, rs_dtype=None, **kwargs):
         events.append(("merge", rs_dtype))
         return out[:, :8], lse[:, :8]
 
@@ -645,3 +645,45 @@ def test_remote_dma_forward_keeps_the_xla_input_order_in_a_draft(monkeypatch):
 
     assert _first_uses("eagle_head", True, monkeypatch) == xla
     assert _first_uses("backbone", True, monkeypatch) != xla
+
+
+@pytest.mark.parametrize("weight_in_rs_dtype", [False, True])
+def test_merge_weights_in_the_reduce_scatter_dtype(weight_in_rs_dtype):
+    """With weight_in_rs_dtype the partials are weighted in rs_dtype (no f32
+    copy of them) and reach the reduce-scatter in it; a zero-weight NaN row
+    still contributes zeros."""
+    from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+
+    out = torch.tensor([[[1.5, -3.0], [2.0, 0.25]], [[float("nan")] * 2] * 2])
+    out = out.to(torch.bfloat16)  # [T=2, H*group=2, D=2]
+    lse = torch.tensor([[0.0, 1.0], [float("-inf")] * 2])
+    peer_lse = torch.tensor([[0.5, 1.0], [0.0, 0.0]])
+    seen = []
+
+    def reduce_scatter(tensor, dim):
+        seen.append(tensor)
+        return tensor.narrow(dim, 0, 1)
+
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        all_gather=lambda t, dim: torch.cat([t, peer_lse[None]], dim=dim),
+        reduce_scatter=reduce_scatter,
+    )
+    merged = cp_lse_ag_out_rs(
+        out,
+        lse,
+        group,
+        rs_dtype=torch.bfloat16,
+        weight_in_rs_dtype=weight_in_rs_dtype,
+    )
+
+    (sent,) = seen
+    weight = torch.exp(lse - torch.logaddexp(lse, peer_lse)).unsqueeze(-1)
+    if weight_in_rs_dtype:
+        expected = out * weight.to(torch.bfloat16)
+    else:
+        expected = (out.float() * weight).to(torch.bfloat16)
+    expected[1] = 0
+    assert sent.dtype == merged.dtype == torch.bfloat16
+    torch.testing.assert_close(sent, expected, rtol=0, atol=0)

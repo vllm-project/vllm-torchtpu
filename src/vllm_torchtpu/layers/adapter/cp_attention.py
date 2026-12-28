@@ -668,8 +668,9 @@ def forward_with_dcp(
     else:
         query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
         ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
-        # The backbone's weighted partials cross the reduce-scatter in the
-        # output's precision, as the MLA merge's do; the drafter keeps f32.
+        # The backbone's partials are weighted and cross the reduce-scatter in
+        # the output's precision (the MLA merge reduce-scatters in it too); the
+        # drafter keeps f32.
         rs_dtype = (
             ctx_output.dtype
             if envs.TPU_DCP_RS_OUT_PRECISION
@@ -677,7 +678,12 @@ def forward_with_dcp(
             else None
         )
         ctx_output, ctx_lse = cp_lse_ag_out_rs(
-            ctx_output, ctx_lse, dcp_group, return_lse=True, rs_dtype=rs_dtype
+            ctx_output,
+            ctx_lse,
+            dcp_group,
+            return_lse=True,
+            rs_dtype=rs_dtype,
+            weight_in_rs_dtype=True,
         )
 
         new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
