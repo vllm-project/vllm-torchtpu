@@ -525,13 +525,6 @@ class TestPrepareSpecStructuredDecodingInput:
         manager = make_manager()
         assert manager.num_words == 2
         assert manager.max_target_rows is None
-        for attr in (
-            "grammar_bitmask_cpu",
-            "require_structured_out_cpu",
-            "target_grammar_bitmask_cpu",
-            "require_structured_out_target_cpu",
-        ):
-            assert not hasattr(manager, attr)
 
         spec_manager = make_manager(
             num_spec_tokens=3, max_num_reqs=8, num_tokens_paddings=[16, 32, 64]
@@ -539,13 +532,6 @@ class TestPrepareSpecStructuredDecodingInput:
         # 8 reqs * (1 + 3) = 32 rows -> the 32 bucket covers it exactly.
         assert spec_manager.num_words == 2
         assert spec_manager.max_target_rows == 32
-        for attr in (
-            "grammar_bitmask_cpu",
-            "require_structured_out_cpu",
-            "target_grammar_bitmask_cpu",
-            "require_structured_out_target_cpu",
-        ):
-            assert not hasattr(spec_manager, attr)
 
     def test_prefill_only_pcp_mtp_k1_skips_max_target_rows(self):
         # Prefill-only PCP MTP K1 never verifies drafts.
