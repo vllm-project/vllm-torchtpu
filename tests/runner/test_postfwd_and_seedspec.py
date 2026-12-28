@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 import torch
 from runner_input_test_utils import _make_runner, _scheduler_output
 
@@ -278,6 +279,67 @@ class TestPostfwdFused:
         assert runner._postfwd_fused_out is None
         assert out_seq.tolist() == [8, 10]
 
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "no_spec_metadata",
+            "empty_subst_indices",
+            "2d_next_tokens",
+            "no_pre_async_results",
+        ],
+    )
+    def test_ineligible_inputs_fall_back_to_separate_subtraction(self, case):
+        runner = _make_postfwd_runner(warmup_done=False)
+        seq_lens = torch.tensor([9, 10], dtype=torch.int32)
+        num_rejected = torch.tensor([1, 0], dtype=torch.int32)
+        seq_idx = torch.tensor([0, 1], dtype=torch.int32)
+        pos_idx = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
+        cur_np = np.array([1, 2], dtype=np.int32)
+        pre_np = np.array([0, 1], dtype=np.int32)
+        spec_md: SimpleNamespace | None = SimpleNamespace(
+            final_logits_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
+        )
+        if case == "no_spec_metadata":
+            spec_md = None
+        elif case == "empty_subst_indices":
+            cur_np = np.array([], dtype=np.int32)
+            pre_np = np.array([], dtype=np.int32)
+        elif case == "2d_next_tokens":
+            runner._pre_async_results = SimpleNamespace(
+                next_tokens_tpu=torch.zeros((2, 2), dtype=torch.int32)
+            )
+        elif case == "no_pre_async_results":
+            runner._pre_async_results = None
+
+        ref_seq, ref_pos = compiled_subtract_num_rejected_tokens(
+            seq_lens.clone(),
+            runner.position_ids.clone(),
+            num_rejected,
+            seq_idx,
+            pos_idx,
+        )
+        subst_spy = Mock(
+            side_effect=AssertionError("must not stage subst indices when ineligible")
+        )
+
+        out_seq = postfwd_fused.prepare(
+            runner,
+            seq_lens.clone(),
+            (num_rejected, seq_idx, pos_idx),
+            start_index=0,
+            spec_decode_metadata=spec_md,
+            subst_indices_pair=(cur_np, pre_np),
+            pad_and_stage=subst_spy,
+        )
+
+        subst_spy.assert_not_called()
+        assert runner._postfwd_stats == [0, 1]
+        assert len(runner._postfwd_warm_keys) == 0
+        assert runner._postfwd_fused_out is None
+        assert torch.equal(out_seq, ref_seq)
+        assert torch.equal(runner.position_ids, ref_pos)
+
     def test_execute_model_consumes_postfwd_fused_out_handoff(self, monkeypatch):
         fused_ids = torch.tensor([10, 100, 101, 40], dtype=torch.int32)
         fused_drafts = torch.tensor([100, 101], dtype=torch.int32)
@@ -477,6 +539,7 @@ class TestL6SeedSpec:
             _mamba_ckpt_window=4,
             _mamba_offset_seeded={"r_cross", "r_stay"},
             mamba_slot_read_offsets=torch.zeros(32, dtype=torch.int32),
+            _pool_block_split=1,
             requests={"r_cross": object(), "r_stay": object()},
             _mamba_column_stride=lambda: 16,
             input_batch=SimpleNamespace(
@@ -664,3 +727,139 @@ class TestL6SeedSpec:
         )
         assert l6_seedspec.STATS["cross"] == 1
         assert l6_seedspec.STATS["stay"] == 2
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "multi_chunk_copy_state",
+            "no_read_offsets",
+            "non_windowed_ckpt",
+            "multi_block_jump",
+            "first_block_low_negative",
+            "non_canonical_state_pos",
+            "sampled_cpu_already_materialized",
+        ],
+    )
+    def test_edge_rejection_guards_fall_back_to_wait_and_match_stock(
+        self, monkeypatch, case
+    ):
+        l6_seedspec._reset_for_tests()
+        monkeypatch.setattr(
+            tr.model_features,
+            "current",
+            lambda: SimpleNamespace(spec_seed_rows_compiled=False),
+        )
+        monkeypatch.setattr(tr, "stage_h2d_upload", lambda _r, t: t)
+
+        stock = self._make_mamba_runner(seed_spec=False)
+        spec = self._make_mamba_runner(seed_spec=True)
+
+        sampled = torch.tensor(
+            [
+                [1, 2, 3, 4],
+                [5, INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+            ],
+            dtype=torch.int32,
+        )
+        drafts = {0: 3, 1: 3}
+        chunks_cpu = [sampled]
+        sched = SimpleNamespace(num_scheduled_tokens={"r_cross": 4, "r_stay": 4})
+
+        if case == "multi_chunk_copy_state":
+            chunks_cpu = [sampled, sampled]
+        elif case == "no_read_offsets":
+            stock.mamba_slot_read_offsets = None
+            spec.mamba_slot_read_offsets = None
+        elif case == "non_windowed_ckpt":
+            stock._mamba_ckpt_window = 1
+            spec._mamba_ckpt_window = 1
+        elif case == "multi_block_jump":
+            # col_stride=4, computed=5, scheduled=4, drafts=5 => end=8 (high=2),
+            # end - drafts = 3 (low=0), so high != low + 1.
+            sampled = torch.tensor(
+                [
+                    [
+                        1,
+                        2,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                    ],
+                    [
+                        5,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                        INVALID_TOKEN_ID,
+                    ],
+                ],
+                dtype=torch.int32,
+            )
+            chunks_cpu = [sampled]
+            drafts = {0: 5, 1: 5}
+            for r in (stock, spec):
+                r._mamba_column_stride = lambda: 4
+                r.input_batch.num_computed_tokens_cpu = np.array([5, 5], dtype=np.int32)
+        elif case == "first_block_low_negative":
+            # col_stride=16, computed=1, scheduled=2, drafts=3 => end=2 (high=0),
+            # end - drafts = -1 (low=-1); set _mamba_state_pos == -1 so only
+            # low < 0 rejects edge().
+            sched = SimpleNamespace(num_scheduled_tokens={"r_cross": 2, "r_stay": 1})
+            drafts = {0: 3}
+            for r in (stock, spec):
+                r._mamba_state_pos = {"r_cross": -1, "r_stay": 0}
+                r.input_batch.num_computed_tokens_cpu = np.array([1, 1], dtype=np.int32)
+        elif case == "non_canonical_state_pos":
+            # Resumed request without _mamba_state_pos entry fails != low guard.
+            sched = SimpleNamespace(num_scheduled_tokens={"r_cross": 4, "r_stay": 1})
+            drafts = {0: 3}
+            for r in (stock, spec):
+                r._mamba_state_pos.pop("r_cross")
+                r.input_batch.num_computed_tokens_cpu = np.array(
+                    [15, 1], dtype=np.int32
+                )
+        elif case == "sampled_cpu_already_materialized":
+            # Row 0 (r_cross) falls back to wait_for_copy() via non-canonical
+            # state pos; row 1 (r_stay) is otherwise edge-eligible (0 -> 1) but
+            # must NOT stage via edge() because sampled_cpu is already fetched.
+            for r in (stock, spec):
+                r._mamba_state_pos.pop("r_cross")
+
+        def make_prev():
+            waits = [0]
+
+            def wait_for_copy():
+                waits[0] += 1
+                return sampled
+
+            return SimpleNamespace(
+                req_id_to_index_copy={"r_cross": 0, "r_stay": 1},
+                num_draft_per_req=drafts,
+                copy_state=SimpleNamespace(chunks_cpu=chunks_cpu, completed=False),
+                wait_for_copy=wait_for_copy,
+                waits=waits,
+            )
+
+        prev_stock = make_prev()
+        prev_spec = make_prev()
+        stock._pre_async_results = prev_stock
+        spec._pre_async_results = prev_spec
+
+        TPUModelRunner._collect_mamba_state_seed_copies(stock, sched, 0, 2)
+        TPUModelRunner._collect_mamba_state_seed_copies(spec, sched, 0, 2)
+
+        assert prev_stock.waits[0] == 1
+        assert prev_spec.waits[0] == 1
+        assert spec._seedspec_pending == {}
+        assert l6_seedspec.STATS["spec"] == 0
+        assert spec._mamba_state_pos == stock._mamba_state_pos
+        assert len(spec._pending_mamba_state_copies) == len(
+            stock._pending_mamba_state_copies
+        )
+        for (_, spec_src, spec_dst), (_, stock_src, stock_dst) in zip(
+            spec._pending_mamba_state_copies, stock._pending_mamba_state_copies
+        ):
+            assert torch.equal(spec_src, stock_src)
+            assert torch.equal(spec_dst, stock_dst)

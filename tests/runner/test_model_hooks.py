@@ -288,6 +288,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         _add_pipeline_chunk_buckets=step("buckets"),
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=False,
+        warmup_done=False,
         _megakernel=None,
         lora_config=None,
         maybe_setup_dummy_loras=lambda cfg: contextlib.nullcontext(),
@@ -330,6 +331,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
     else:
         assert calls.index("_precompile_spec_boundary_copies") < at
         assert "drafter" not in calls
+    assert runner.warmup_done is True
 
 
 def test_sample_verify_chunk_gets_the_chunk_context_and_can_own_offsets():
