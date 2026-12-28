@@ -1461,14 +1461,14 @@ KNOBS: dict[str, Knob] = {
     # Of the pairs steps, those that merge a non-own grid step's blocks at
     # the next step's end, when the sibling core's block has landed under it
     # (`DcpSend.defer`; same bits); "" none.
-    "dcp_send_merge_pair_defer": Knob(STR, "", values=("192-512",)),
+    "dcp_send_merge_pair_defer": Knob(STR, "", values=("32-32;192-512",)),
     # Of the deferring steps, those whose first grid step (the diagonal
     # chip's head) still merges and sends at its own end (`DcpSend.send_first`).
     "dcp_send_merge_pair_send_first": Knob(STR, "", values=("288-512",)),
     # Of the deferring steps, those whose last non-own grid step starts its
     # sibling copies before the kept merge, each merged block in a buffer of
     # its own (`DcpSend.early`; same bits).
-    "dcp_send_merge_pair_early": Knob(STR, "", values=("192-512",)),
+    "dcp_send_merge_pair_early": Knob(STR, "", values=("32-32;192-512",)),
     # Head chunks of a pairs step's exchange with the sibling core by token
     # count ("<lo>-<hi>:<n>" items joined by ";"); "" the kernel's 4.
     "dcp_send_merge_pair_chunks": Knob(STR, ""),
