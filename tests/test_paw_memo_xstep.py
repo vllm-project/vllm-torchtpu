@@ -70,14 +70,13 @@ _PATCHED_METHODS = (
 
 
 def _patch_pool(monkeypatch):
-    """Applies the registry's patches in its order (the same-step patch, the
-    epoch, the change log) on upstream's methods. Every method they replace
+    """Applies the registry's patches in its order (the same-step patch, then
+    the epoch and change log) on upstream's methods. Every method they replace
     goes through `monkeypatch`, which puts back the process's own after the
     test."""
     for name in ("_remove_cached_block_hashes", "reset_prefix_cache"):
         monkeypatch.setattr(BlockPool, name, inspect.unwrap(getattr(BlockPool, name)))
     apply_patch(monkeypatch)
-    prefix_change_log.install_epoch()
     assert prefix_change_log.install() is None
     assert prefix_change_log.installed()
 
@@ -470,7 +469,7 @@ def test_without_a_counting_epoch_there_is_no_memo(patched_pool, monkeypatch, ca
     s._paw_scoring_broken = False
     if case == "no_epoch_counters":
         assert prefix_change_log.enable_epoch(mgr.block_pool)
-        monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: False)
+        monkeypatch.setattr(prefix_change_log, "installed", lambda: False)
     assert s._get_prefix_cache_epoch() is None
     req = _req("n1", list(range(13)))
     s._prefix_warmth(req)

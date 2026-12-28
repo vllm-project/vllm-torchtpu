@@ -368,7 +368,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             return None
         # Without the epoch counters the epoch never moves, and a same-epoch
         # memo would be reused after the cache changed.
-        if not prefix_change_log.epoch_installed():
+        if not prefix_change_log.installed():
             return None
         return d.get(prefix_change_log.EPOCH)
 

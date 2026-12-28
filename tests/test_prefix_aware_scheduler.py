@@ -293,7 +293,7 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
     r1 = _make_request("r1", num_tokens=1000, arrival_time=now - 10)
     r2 = _make_request("r2", num_tokens=1000, arrival_time=now - 5)
     s = _make_scheduler([r1, r2], {"r1": 128, "r2": 640})
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    monkeypatch.setattr(prefix_change_log, "installed", lambda: True)
 
     class DummyBlockPool:
         def __init__(self):
@@ -647,7 +647,6 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
     def fail():
         raise AssertionError("the scheduler must not install patches")
 
-    monkeypatch.setattr(prefix_change_log, "install_epoch", fail)
     monkeypatch.setattr(prefix_change_log, "install", fail)
     calls = []
     s = _init_with(monkeypatch, _kv_transfer_config(role), calls)
