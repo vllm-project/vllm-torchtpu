@@ -247,7 +247,11 @@ def canonical_candidate_blocks(
             f"got per_query={per_query}"
         )
     unroll = alignment // lanes
-    # TODO: retry 2 on libtpu > 0.0.50; it gave wrong windows with correct counts.
+    # TODO(libtpu >= 0.0.53.3): remove this override and reuse `unroll` once the
+    # repo upgrades to libtpu >= 0.0.53.3 and candidate_metadata TPU tests pass
+    # with `unroll` (8). On libtpu==0.0.50, `unroll = alignment // lanes` (8)
+    # miscompiles the loop-carried offsets in `classify_a`/`classify_b` (wrong
+    # windows with correct counts); fixed in public libtpu==0.0.53.3 and 0.0.55.
     classify_unroll = 4
     shr = lax.shift_right_logical
     table = jnp.pad(
