@@ -147,10 +147,8 @@ if TYPE_CHECKING:
     FUSED_MOE_V2_PAD_TOPK_TO_128: bool = True
     FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY: bool = False
     SGLJAX_SKIP_PREQUANT: bool = False
-    TPU_GLM_DCP_BLOCK_TOPK: bool = False
     TPU_GLM_DENSE_INDEXER_V2: bool = True
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
-    TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -859,8 +857,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
-    # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # ignored with PP, prefill context parallelism, LoRA, pooling or multimodal
+    # models. GLM Loop MTP5 supports DCP2 and greedy top tokens. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # When TPU_DP_VOCAB_PARALLEL is set, shard only ParallelLMHead over EP
@@ -1086,8 +1084,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("1", "true", "t", "yes", "y", "on")
     ),
     "SGLJAX_SKIP_PREQUANT": lambda: bool(os.getenv("SGLJAX_SKIP_PREQUANT")),
-    # Use the block selector on the full-width GLM DCP2 verify branch.
-    "TPU_GLM_DCP_BLOCK_TOPK": env_bool("TPU_GLM_DCP_BLOCK_TOPK", default=False),
     # Use the DSV4.1 packed FP8 dense v2 scorer + SparseCore selector for GLM-5.2
     # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
     "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
@@ -1097,9 +1093,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
-    "TPU_DCP_INDEXER_LOCAL_WINDOW": env_nonnegative_int(
-        "TPU_DCP_INDEXER_LOCAL_WINDOW", 0
-    ),
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),
     # Smallest padded token bucket that takes the all-to-all merge when
     # TPU_DCP_INDEXER_A2A_MERGE is on. The bucket is static, so each compiled

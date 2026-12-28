@@ -504,7 +504,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 self._build_streamidx_dcp_op(
                     dcp_size,
                     self.interleave_size,
-                    glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
                     glm_dense_v2=glm_dense_v2,
                 )
                 if is_glm
@@ -654,7 +653,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         dcp_size: int,
         interleave_size: int,
         *,
-        glm_dcp_block_selector: bool = False,
         glm_dense_v2: bool = False,
     ):
         """The DCP twin of `_build_streamidx_op`.
@@ -766,10 +764,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 num_queries_per_block=queries_per_block,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
-                glm_dcp_block_selector=glm_dcp_block_selector,
-                local_window=(
-                    envs.TPU_DCP_INDEXER_LOCAL_WINDOW if q.shape[0] <= 128 else 0
-                ),
                 a2a_merge=_dcp_indexer_a2a_for_bucket(
                     q.shape[0], a2a_merge, a2a_min_tokens
                 ),
