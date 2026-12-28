@@ -18,6 +18,11 @@ from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estim
 # The decode-step call's measured time and the row counts it covers.
 _DECODE_CALL_US = 4.4
 _DECODE_MAX_TOKENS = 64
+# Up to this many query rows a call runs every tile through the one-tile loop
+# instead of compiling the four-tile steady body as well: such calls rarely
+# have the 9+ tiles a four-tile group needs, and its code (four more copies
+# of the tile body) is half the kernel's instructions.
+_ONE_TILE_LOOP_MAX_TOKENS = 32
 # ``stage``: concurrent row-chunk copies (one large descriptor moves ~2 TB/s,
 # a few in flight ~3 TB/s), each yielding to the attention's own copies.
 STAGE_CHUNKS = 8
@@ -860,9 +865,12 @@ def _csa2_kernel_impl(
         for j in range(4):
             step(1 + 4 * k + j, steady=True, bank=(1 + j) & 1, input_bank=(1 + j) & 3)
 
-    quartets = (end - 1) // 4
-    lax.fori_loop(0, quartets, quartet, None)
-    end = 1 + 4 * quartets
+    if uniform_tiles or tokens > _ONE_TILE_LOOP_MAX_TOKENS:
+        quartets = (end - 1) // 4
+        lax.fori_loop(0, quartets, quartet, None)
+        end = 1 + 4 * quartets
+    else:
+        end = 1
     if uniform_tiles:
         for tile in range(end, count - 1):
             step(tile, steady=False)

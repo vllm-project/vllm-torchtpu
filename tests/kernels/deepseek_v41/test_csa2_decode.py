@@ -157,6 +157,27 @@ def test_decode_first_request_after_row_zero(benchmark):
     np.testing.assert_allclose(actual[lead:], expected, atol=3e-3, rtol=3e-2)
 
 
+@pytest.mark.parametrize(("batch", "rows"), [(9, 3), (16, 2)])
+def test_small_call_with_many_tiles_matches_four_tile_groups(
+    benchmark, monkeypatch, batch, rows
+):
+    """At <= _ONE_TILE_LOOP_MAX_TOKENS rows every tile takes the one-tile loop; with
+    9+ tiles (short requests) it must give the four-tile groups' bits."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Async MXU operations require TPU")
+    from vllm_torchtpu.kernels.deepseek_v41.csa2 import csa2 as module
+
+    host = benchmark.make_inputs(batch, rows, 64, varied_counts=True)
+    assert batch * rows <= module._ONE_TILE_LOOP_MAX_TOKENS
+    expected = benchmark.reference(host, range(batch * rows))
+    actual = np.asarray(csa2(**jax.device_put(host), bq=6), np.float32)
+    np.testing.assert_allclose(actual, expected, atol=3e-3, rtol=3e-2)
+    monkeypatch.setattr(module, "_ONE_TILE_LOOP_MAX_TOKENS", 0)
+    jax.clear_caches()
+    grouped = np.asarray(csa2(**jax.device_put(host), bq=6), np.float32)
+    np.testing.assert_array_equal(actual, grouped)
+
+
 @pytest.mark.parametrize("batch", [8, 48])
 def test_swa_only_matches_reference(benchmark, batch):
     """main_kv=None is attention over the SWA window alone (compress ratio 0)."""
