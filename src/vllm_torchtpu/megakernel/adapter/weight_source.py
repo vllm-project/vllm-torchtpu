@@ -37,7 +37,8 @@ runs. The MoE / library-geometry helpers are in `weight_collector`.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 import torch
@@ -117,9 +118,10 @@ class TorchArrayOps:
         if not any(torch_pad):
             return x
         if x.dtype == torch.float8_e4m3fn:
-            return F.pad(x.view(torch.uint8), tuple(torch_pad), value=0).view(
-                torch.float8_e4m3fn
+            x_u8 = (x if (x.ndim == 0 or x.stride(-1) == 1) else x.contiguous()).view(
+                torch.uint8
             )
+            return F.pad(x_u8, tuple(torch_pad), value=0).view(torch.float8_e4m3fn)
         return F.pad(x, tuple(torch_pad), value=0)
 
     def cast(self, x: torch.Tensor, dtype: Any) -> torch.Tensor:
@@ -185,21 +187,57 @@ def _orient_2d_kn(
     )
 
 
-def _get_attr_or_scale_variant(obj: Any, leaf: str) -> tuple[str, Any] | None:
-    val = getattr(obj, leaf, None)
-    if val is not None:
-        return leaf, val
-    if leaf.endswith("_scale"):
-        alt = f"{leaf}_inv"
-        val = getattr(obj, alt, None)
-        if val is not None:
-            return alt, val
-    elif leaf.endswith("_scale_inv"):
-        alt = leaf[: -len("_inv")]
-        val = getattr(obj, alt, None)
-        if val is not None:
-            return alt, val
+def _unwrap_experts(experts: Any) -> Any:
+    routed = getattr(experts, "routed_experts", None)
+    return experts if routed is None else routed
+
+
+def _find_routed_experts(mlp: Any) -> Any | None:
+    experts = getattr(mlp, "experts", None)
+    target = mlp if experts is None else _unwrap_experts(experts)
+    if hasattr(target, "w13_weight") and hasattr(target, "w2_weight"):
+        return target
     return None
+
+
+def get_routed_experts(mlp: Any) -> Any:
+    """Locate both expert weights on a direct module or a wrapped vLLM MLP."""
+    from vllm_torchtpu.megakernel.core.errors import MegakernelLayoutError
+
+    target = _find_routed_experts(mlp)
+    if target is not None:
+        return target
+    raise MegakernelLayoutError(
+        f"cannot locate routed experts (w13_weight/w2_weight) on {type(mlp).__name__}"
+    )
+
+
+def _get_attr_or_scale_variant(obj: Any, leaf: str) -> tuple[str, Any] | None:
+    base = leaf.removesuffix("_inv")
+    names: tuple[str, ...] = (leaf,)
+    if base.endswith("_scale"):
+        inv = f"{base}_inv"
+        names = (inv, base) if leaf == inv else (base, inv)
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None:
+            return name, val
+    return None
+
+
+def _expert_scale(
+    scale: torch.Tensor, weight: torch.Tensor, source: str
+) -> torch.Tensor:
+    ew, _, width = weight.shape
+    _need(
+        scale.ndim >= 2
+        and scale.shape[0] == ew
+        and scale.shape[-1] == width
+        and scale.numel() == ew * width,
+        f"Expert scale for {source!r} has shape {tuple(scale.shape)}, expected "
+        f"per-channel with leading EW={ew}, trailing {width}, numel={ew * width}",
+    )
+    return scale.reshape(ew, width)
 
 
 def _walk_attr(root: Any, dotted: str) -> tuple[Any, str, Any] | None:
@@ -208,14 +246,14 @@ def _walk_attr(root: Any, dotted: str) -> tuple[Any, str, Any] | None:
     leaf = parts[-1]
     cur = root
     for attr in parts[:-1]:
-        nxt = getattr(cur, attr, None)
-        if nxt is None:
+        if attr == "experts":
+            cur = _find_routed_experts(cur)
+            if leaf.endswith("_scale"):
+                leaf = f"{leaf}_inv"
+        else:
+            cur = getattr(cur, attr, None)
+        if cur is None:
             return None
-        if attr == "experts" and hasattr(nxt, "routed_experts"):
-            rexp = nxt.routed_experts
-            if rexp is not None and _get_attr_or_scale_variant(rexp, leaf) is not None:
-                nxt = rexp
-        cur = nxt
     found = _get_attr_or_scale_variant(cur, leaf)
     if found is None:
         return None
@@ -226,14 +264,26 @@ def _walk_attr(root: Any, dotted: str) -> tuple[Any, str, Any] | None:
 class VLLMWeightSource:
     """`WeightSource` backed by a live vLLM decoder `backbone` (`layers` + `norm`)."""
 
-    def __init__(self, backbone: Any, g: Any) -> None:
-        _need(
-            len(backbone.layers) == g.L,
-            f"expected {g.L} layers, got {len(backbone.layers)}",
-        )
+    def __init__(
+        self, backbone: Any, g: Any, *, device: torch.device | None = None
+    ) -> None:
         self._backbone = backbone
-        self._dev = backbone.norm.weight.device
+        self._dev = device
+        if g is not None:
+            _need(
+                len(self._backbone.layers) == g.L,
+                f"expected {g.L} layers, got {len(self._backbone.layers)}",
+            )
+            if self._dev is None:
+                self._dev = backbone.norm.weight.device
         self._ops = TorchArrayOps(device=self._dev)
+
+    @classmethod
+    def from_layers(
+        cls, layers: Sequence[Any], *, device: torch.device | None = None
+    ) -> VLLMWeightSource:
+        """Resolve aliases on a sequence of layers without requiring a final norm."""
+        return cls(SimpleNamespace(layers=layers), None, device=device)
 
     @property
     def ops(self) -> ArrayOps:
@@ -253,17 +303,22 @@ class VLLMWeightSource:
         return self.has_layer_alias(lyr, ord_idx, param_name)
 
     def _read_scale(
-        self, layer: Any, proj_or_parent: Any, alias: VLLMAlias
+        self,
+        layer: Any,
+        proj_or_parent: Any,
+        alias: VLLMAlias,
+        *,
+        is_direct_tensor: bool = False,
     ) -> torch.Tensor | None:
-        if hasattr(proj_or_parent, "weight"):
-            for s_attr in ("weight_scale_inv", "weight_scale"):
-                s = getattr(proj_or_parent, s_attr, None)
-                if s is not None and isinstance(s, torch.Tensor):
-                    return s.data
         if alias.scale_source is not None:
             res = _walk_attr(layer, alias.scale_source)
             if res is not None and isinstance(res[2], torch.Tensor):
                 return res[2].data
+        if not is_direct_tensor and hasattr(proj_or_parent, "weight"):
+            for s_attr in ("weight_scale_inv", "weight_scale"):
+                s = getattr(proj_or_parent, s_attr, None)
+                if s is not None and isinstance(s, torch.Tensor):
+                    return s.data
         return None
 
     def resolve_alias(
@@ -290,38 +345,42 @@ class VLLMWeightSource:
         assert res is not None
         parent, _, val = res
         is_direct_tensor = isinstance(val, torch.Tensor)
-        if is_direct_tensor:
-            proj_obj = parent
-            w = val.detach()
-        else:
-            proj_obj = val
-            w = val.weight.detach()
-
+        proj_obj = parent if is_direct_tensor else val
+        weight = val if is_direct_tensor else getattr(val, "weight", None)
+        if weight is None or not isinstance(weight, torch.Tensor):
+            raise ValueError(f"Layer {lyr}: expected tensor for {alias.source!r}")
         d0 = target_decls[0]
         s_buf: torch.Tensor | None = None
-
-        if w.ndim == 3 and d0.transform.expert_axis == 0:
+        is_expert = d0.transform.expert_axis == 0
+        w = weight if is_expert else weight.detach()
+        if self._dev is None:
+            self._dev = w.device
+            self._ops._dev = w.device
+        if is_expert:
+            _need(w.ndim == 3, f"{alias.source} must be 3D, got shape {tuple(w.shape)}")
             _need(
                 w.is_contiguous(),
                 "expert weights must be contiguous for zero-copy views",
             )
+            _need(
+                w.storage_offset() == 0, "expert weights must have zero storage offset"
+            )
+            _need(
+                w.dtype in (torch.float8_e4m3fn, torch.bfloat16),
+                f"{alias.source} dtype {w.dtype} must be float8_e4m3fn or bfloat16",
+            )
             # bf16 (unquantized) experts carry no scale; fp8 experts must.
             if self._ops.is_fp8(w):
-                s_raw = self._read_scale(layer, proj_obj, alias)
+                s_raw = self._read_scale(
+                    layer, proj_obj, alias, is_direct_tensor=is_direct_tensor
+                )
                 _need(
                     s_raw is not None,
                     f"FP8 expert weight {alias.source!r} is missing its scale "
-                    "(weight_scale / weight_scale_inv)",
+                    "(per-channel weight_scale / weight_scale_inv)",
                 )
                 assert s_raw is not None
-                exp_e, exp_n = w.shape[0], w.shape[-1]
-                _need(
-                    s_raw.numel() == exp_e * exp_n,
-                    f"Expert scale for {alias.source!r} has shape "
-                    f"{tuple(s_raw.shape)} ({s_raw.numel()} elems), "
-                    f"expected ({exp_e}, {exp_n})",
-                )
-                s_buf = s_raw.float().reshape(exp_e, exp_n).contiguous()
+                s_buf = _expert_scale(s_raw, w, alias.source).float()
             w_buf = w
         elif len(target_decls) == 1 and len(d0.shape) == 1:
             w_buf = w.reshape(-1)
@@ -344,7 +403,9 @@ class VLLMWeightSource:
             w_kn = _orient_2d_kn(w, explicit_flip, alias.source, valid_k, valid_n)
 
             if w_kn.dtype == torch.float8_e4m3fn:
-                s_raw = self._read_scale(layer, proj_obj, alias)
+                s_raw = self._read_scale(
+                    layer, proj_obj, alias, is_direct_tensor=is_direct_tensor
+                )
                 _need(
                     s_raw is not None,
                     f"FP8 projection {alias.source!r} is missing weight_scale",
@@ -382,11 +443,14 @@ class VLLMWeightSource:
                 res = _walk_attr(self._backbone, path)
                 if res is not None:
                     val = res[2]
-                    t = (
-                        val.detach()
+                    raw_t = (
+                        val
                         if isinstance(val, torch.Tensor)
-                        else val.weight.detach()
+                        else getattr(val, "weight", None)
                     )
+                    if not isinstance(raw_t, torch.Tensor):
+                        continue
+                    t = cast(torch.Tensor, raw_t).detach()
                     self._dev = t.device
                     self._ops._dev = t.device
                     if decl.vllm_aliases and decl.transform.shard_axis is not None:
@@ -478,5 +542,6 @@ __all__ = [
     "TorchArrayOps",
     "VLLMWeightSource",
     "find_backbone",
+    "get_routed_experts",
     "load_vllm_weights",
 ]
