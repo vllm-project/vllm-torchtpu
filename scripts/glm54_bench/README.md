@@ -37,7 +37,8 @@ loopback port 8000. DP uses port 29500. Omitting the directory disables
 instrumentation and development RPCs and exposes the API on all interfaces
 of host 0. Profile and max evaluation require the instrumented launch.
 
-On host 0, use the [reference token matrices](../glm52_bench/README.md).
+On host 0, use the reference token matrices below. The expected SHA-256
+digests are pinned in [bench.py](bench.py).
 The client checks the matrix digest, primes fresh prefixes, pins each hot
 request to its original DP rank and verifies cache hits and output lengths.
 For a functional check, substitute `synthetic` for the matrix path.
@@ -73,7 +74,7 @@ Collect the host directories and client JSON files under one result directory.
 Check every rank's profile. For decode, reduce the scheduler logs after flush.
 
 ```bash
-PYTHONPATH=src:. python scripts/glm52_bench/audit_profile.py "$MODE" "$RESULT_DIR" > "$RESULT_DIR/audit.json"
+PYTHONPATH=src:. python scripts/glm54_bench/audit_profile.py "$MODE" "$RESULT_DIR" > "$RESULT_DIR/audit.json"
 if [ "$MODE" = decode ]; then
   python scripts/glm54_bench/steady.py "$RESULT_DIR" > "$RESULT_DIR/steady.json"
 fi

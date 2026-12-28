@@ -454,9 +454,7 @@ def test_memory_snapshot(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setitem(
-        sys.modules,
-        "scripts.glm52_bench.profile_worker",
-        SimpleNamespace(ProfileWorker=object),
+        sys.modules, "vllm_torchtpu.utils", SimpleNamespace(synchronize_device=Mock())
     )
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (5, 12))
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 4)
@@ -535,12 +533,6 @@ def test_decode_profile_runner_steps(
         ),
     )
     path = Path(steady.__file__).with_name("profile_worker.py")
-    base = runpy.run_path(str(path.parents[1] / "glm52_bench" / path.name))
-    monkeypatch.setitem(
-        sys.modules,
-        "scripts.glm52_bench.profile_worker",
-        SimpleNamespace(ProfileWorker=base["ProfileWorker"]),
-    )
     ext = runpy.run_path(str(path))["ProfileWorker"]
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
     monkeypatch.setenv("HOST_RANK", "0")

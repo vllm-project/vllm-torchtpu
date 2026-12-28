@@ -18,7 +18,6 @@ import asyncio
 import hashlib
 import json
 import re
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -27,10 +26,18 @@ from statistics import median
 import aiohttp
 import numpy as np
 
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+DATASETS = {
+    "prefill": "9a393227fb7104feef12440dba1d104dc1c2c6a5a54fc956d9225000b1e25c53",
+    "decode": "25fa180c615737e183500eb542ff66026258245015635fe16063e2401e83f183",
+}
 
-from scripts.glm52_bench.bench import DATASETS, rpc  # noqa: E402
+
+async def rpc(session, method, **kwargs):
+    async with session.post(
+        "/collective_rpc", json={"method": method, "kwargs": kwargs, "timeout": 180}
+    ) as response:
+        response.raise_for_status()
+        await response.read()
 
 
 def load_inputs(mode: str, path: Path) -> tuple[np.ndarray, str]:

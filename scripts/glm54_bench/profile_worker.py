@@ -23,7 +23,7 @@ import torch
 import torch.distributed as dist
 from vllm.distributed import get_dp_group, get_pp_group, get_tp_group
 
-from scripts.glm52_bench.profile_worker import ProfileWorker as BaseProfileWorker
+from vllm_torchtpu.utils import synchronize_device
 
 _SAMPLING_FLAGS = (
     "TPU_DP_VOCAB_PARALLEL",
@@ -144,7 +144,7 @@ def _runner_step(runner, scheduled, start, inputs):
     )
 
 
-class ProfileWorker(BaseProfileWorker):
+class ProfileWorker:
     def glm_sample_stream(self, seeds: list[int]) -> list[dict]:
         """Reset each TP pair to the same seed between evaluation datasets."""
         dp = get_dp_group()
@@ -164,10 +164,113 @@ class ProfileWorker(BaseProfileWorker):
 
     def arm_glm_profile(self, case: str):
         _snapshot(self, case)
-        super().arm_glm_profile(case)
-        if case != "decode-90k-c128":
-            return
+        settings = {
+            "prefill-c16": (8, 4),
+            "prefill-c32": (8, 4),
+            "decode-90k-c128": (0, 6),
+        }
+        warmup, capture = settings[case]
+        if getattr(self, "_glm_armed", False):
+            raise RuntimeError("Previous capture still armed")
+        self._glm_armed = True
+        self._glm_capture_ok = False
+        decode = case == "decode-90k-c128"
+        groups = [get_dp_group().cpu_group]
+        if decode:
+            groups.append(get_tp_group().cpu_group)
         runner = self.model_runner
+        original = runner._dp_coordinated_step
+        if decode:
+            self._record_verify_steps(runner)
+
+        def restore():
+            runner._dp_coordinated_step = original
+            if decode:
+                runner._prepare_inputs = self._glm_original_inputs
+                self._glm_original_inputs = None
+            self._glm_armed = False
+
+        rows = []
+        streak = ticks = 0
+
+        def barrier():
+            for group in groups:
+                dist.barrier(group=group)
+
+        def boundary(*args, **kwargs):
+            nonlocal streak, ticks
+            result = original(*args, **kwargs)
+            if len(rows) == capture:
+                synchronize_device()
+                barrier()
+                self.profile(is_start=False)
+                barrier()
+                restore()
+                self._glm_capture_ok = all(row["ready"] for row in rows)
+                rank = self.profile_rank
+                host = (
+                    Path(os.environ["RESULT_DIR"]) / f"host-{os.environ['HOST_RANK']}"
+                )
+                meta = dict(
+                    rank=rank,
+                    dp=self.vllm_config.parallel_config.data_parallel_rank,
+                    pp=get_pp_group().rank_in_group,
+                    rows=rows,
+                )
+                if decode:
+                    meta["runner_steps"] = self._glm_steps
+                (host / f"{case}-rank{rank}.json").write_text(json.dumps(meta))
+                return result
+            tokens = (
+                args[0]
+                if args
+                else kwargs.get("local_num_tokens", kwargs.get("num_tokens", 0))
+            )
+            count = runner.input_batch.num_reqs
+            ready = tokens == 1024 and count > 0
+            if decode:
+                contexts = runner.input_batch.num_computed_tokens_cpu[:count]
+                ready = tokens == 48 and count == 8 and min(contexts) >= 90044
+            if not rows:
+                for group in groups:
+                    votes = [None] * dist.get_world_size(group)
+                    dist.all_gather_object(votes, bool(ready), group=group)
+                    ready = all(votes)
+                ticks += 1
+                streak = streak + 1 if ready else 0
+                if ticks > 500:
+                    restore()
+                    raise RuntimeError(f"No common steady window for {case}")
+                if streak <= warmup:
+                    return result
+                synchronize_device()
+                barrier()
+                self.profile(
+                    is_start=True,
+                    profile_prefix=case,
+                    profiler_kwargs=dict(
+                        host_tracer_level=1,
+                        python_tracer_level=0,
+                        device_tracer_level=1,
+                    ),
+                )
+                barrier()
+            rows.append(dict(tokens=int(tokens), ready=bool(ready)))
+            return result
+
+        runner._dp_coordinated_step = boundary
+
+    def check_glm_profile(self):
+        group = get_dp_group().cpu_group
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, self._glm_capture_ok, group=group)
+        if not all(states):
+            raise RuntimeError(
+                "Profile did not capture a complete steady window on every DP"
+            )
+        return True
+
+    def _record_verify_steps(self, runner):
         original = runner._prepare_inputs
         self._glm_original_inputs = original
         self._glm_steps = []
@@ -189,30 +292,6 @@ class ProfileWorker(BaseProfileWorker):
             return inputs
 
         runner._prepare_inputs = prepare
-
-    def check_glm_profile(self):
-        original = getattr(self, "_glm_original_inputs", None)
-        if original is None:
-            return super().check_glm_profile()
-        try:
-            ok = super().check_glm_profile()
-        finally:
-            self.model_runner._prepare_inputs = original
-            self._glm_original_inputs = None
-        path = (
-            Path(os.environ["RESULT_DIR"])
-            / f"host-{os.environ['HOST_RANK']}"
-            / f"decode-90k-c128-rank{self.profile_rank}.json"
-        )
-        try:
-            meta = json.loads(path.read_text())
-            meta["runner_steps"] = self._glm_steps
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(meta))
-            tmp.replace(path)
-        except (OSError, ValueError, TypeError) as exc:
-            print("GLM54_RUNNER_STEPS_UNAVAILABLE", type(exc).__name__, flush=True)
-        return ok
 
     def glm_memory_snapshot(self) -> list[dict]:
         """Read HBM after all engines drain. Call on the entire service."""
