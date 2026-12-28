@@ -2050,6 +2050,38 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     )
 
 
+_DENSE_VOCAB_EMBED_OP = None
+
+
+def _get_dense_vocab_embed_op():
+    """Return cached ``pallas::dense_vocab_embed`` op with dense compute attr.
+
+    Stamps ``_xla_compute_type="dense"`` on ``stablehlo.gather`` so
+    ``OffloadGatherToSparseCore`` keeps sharded vocab embeddings (when
+    ``reduce_results=False`` feeds a downstream reduce-scatter) on TensorCore.
+    """
+    global _DENSE_VOCAB_EMBED_OP
+    if _DENSE_VOCAB_EMBED_OP is not None:
+        return _DENSE_VOCAB_EMBED_OP
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import xla_metadata
+    from torch.tpu import pallas
+
+    def _dense_vocab_embed(weight: jax.Array, indices: jax.Array) -> jax.Array:
+        with xla_metadata.set_xla_metadata(_xla_compute_type="dense"):
+            return jnp.take(weight, indices, axis=0, mode="clip")
+
+    op = pallas.jax_op("pallas::dense_vocab_embed", _dense_vocab_embed)
+
+    def _fake(weight, indices):
+        return weight.new_empty((*indices.shape, weight.shape[1]))
+
+    op.register_fake(_fake)
+    _DENSE_VOCAB_EMBED_OP = op
+    return op
+
+
 def _patch_vllm_vocab_parallel_embedding() -> None:
     """Register shard index bounds as module buffers in VocabParallelEmbedding.
 
@@ -2106,33 +2138,33 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             self.register_buffer(
                 "org_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.org_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int32),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
                 torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
+                    self.shard_indices.num_org_vocab_padding, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_end_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
@@ -2170,13 +2202,29 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        dense_embed_op = _DENSE_VOCAB_EMBED_OP
+        if (
+            self.tp_size > 1
+            and not self.reduce_results
+            and dense_embed_op is not None
+            and type(self.quant_method).__name__ == "UnquantizedEmbeddingMethod"
+            and self.weight.device.type == "tpu"
+            and self.weight.ndim == 2
+            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            flat_ids = masked_input.reshape(-1).to(torch.int32)
+            output_parallel = dense_embed_op(self.weight, flat_ids).view(
+                *masked_input.shape, self.weight.shape[1]
+            )
+        else:
+            output_parallel = self.quant_method.embedding(self, masked_input.long())
         if self.tp_size > 1:
             assert input_mask is not None
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-            from vllm.distributed import tensor_model_parallel_all_reduce
+            if self.reduce_results:
+                from vllm.distributed import tensor_model_parallel_all_reduce
 
-            return tensor_model_parallel_all_reduce(output_parallel)
+                return tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
     def patched_get_masked_input_and_mask(
