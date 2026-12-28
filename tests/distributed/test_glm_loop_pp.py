@@ -47,8 +47,9 @@ def column(monkeypatch):
     return local, peers
 
 
-@pytest.mark.parametrize("depth", [1, 2])
-def test_folded_round_trip(monkeypatch, column, depth):
+@pytest.fixture
+def handoff(monkeypatch, column):
+    """One FIFO per peer pair, including the two hops from stage 1 to 2."""
     local, peers = column
     inboxes = {(s, d): queue.Queue() for s in peers for d in peers}
     senders = {}
@@ -71,11 +72,28 @@ def test_folded_round_trip(monkeypatch, column, depth):
     monkeypatch.setattr(pp.IciLink, "send", send)
     monkeypatch.setattr(pp.IciLink, "receive", receive)
 
-    def run(stage):
+    def build(stage, *, depth=2, max_rows=1024):
         local.stage = stage
-        link = pp.GlmLoopHandoff(torch.device("cpu"), 1024, 8, 4, torch.bfloat16, depth)
+        link = pp.GlmLoopHandoff(
+            torch.device("cpu"), max_rows, 8, 4, torch.bfloat16, depth
+        )
         for hop in link.links.values():
             senders[hop] = peers[stage]
+        return link
+
+    yield build
+    assert all(q.empty() for q in inboxes.values())
+
+
+def _run_stages(run):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, range(4)))
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_folded_round_trip(handoff, depth):
+    def run(stage):
+        link = handoff(stage, depth=depth)
         for n, rows in enumerate((16, 1024, 16, 1024)):
             # Warmup, then two different steps with an idle gap.
             if stage and n == 1:
@@ -130,9 +148,7 @@ def test_folded_round_trip(monkeypatch, column, depth):
             assert link.rows == 0
         link.close()
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(run, range(4)))
-    assert all(q.empty() for q in inboxes.values())
+    _run_stages(run)
 
 
 def test_next_step_posts_before_previous_tail_releases_topk(monkeypatch, column):
@@ -238,44 +254,43 @@ def test_step_guards_and_async_send_failure(monkeypatch, column):
         link.start_forward(16)
 
 
-def test_folded_pingpong_interleaved_round_trip(monkeypatch, column):
-    """Stages 1 and 2 interleave microbatches in strict per-peer FIFO ICI order."""
-    local, peers = column
-    # Strict per-(src, dst) FIFO queues mirror TPU ICI ordering across hops 1 & 3.
-    inboxes = {(s, d): queue.Queue() for s in peers for d in peers}
-    senders = {}
+def test_folded_pingpong_interleaved_round_trip(handoff):
     observed_max_recvs = {}
-
-    def send(link, tag, tensors):
-        ack = threading.Event()
-        src = senders[link]
-        inboxes[src, link.peer].put((src, tag, tensors, ack))
-        assert ack.wait(5)
-
-    def receive(link, tag, rows):
-        peer, sent_tag, packet, ack = inboxes[link.peer, peers[local.stage]].get(
-            timeout=5
-        )
-        assert (peer, sent_tag) == (link.peer, tag)
-        assert all(t.shape[0] == rows for t in packet)
-        ack.set()
-        return packet
-
-    monkeypatch.setattr(pp.IciLink, "send", send)
-    monkeypatch.setattr(pp.IciLink, "receive", receive)
-
     schedule = (1024, 16, 1024, 1024, 16)
 
     def run(stage):
-        local.stage = stage
-        link = pp.GlmLoopHandoff(torch.device("cpu"), 1024, 8, 4, torch.bfloat16, 2)
-        for hop in link.links.values():
-            senders[hop] = peers[stage]
+        link = handoff(stage)
         if stage:
             link.begin_step(list(schedule))
 
         def value(n, x, rows, width=8):
             return torch.full((rows, width), n * 10 + x, dtype=torch.bfloat16)
+
+        def finish_previous(previous):
+            pn, pgen, prows, pci, pbeta = previous
+            sec = link.start_phase1(
+                pgen,
+                prows,
+                cycle_input=pci if stage == 1 else None,
+                beta=pbeta if stage == 1 else None,
+            )
+            assert torch.equal(sec["hidden_states"], value(pn, stage + 1, prows))
+            assert torch.equal(sec["cycle_input"], value(pn, 4 + stage, prows))
+            expected_beta = value(pn, 5 + stage, prows, width=1)
+            assert torch.equal(
+                sec["beta"],
+                expected_beta if stage == 1 else expected_beta[:, 0],
+            )
+            link.finish_phase1(
+                pgen,
+                prows,
+                dict(
+                    hidden_states=sec["hidden_states"],
+                    residual=torch.ones_like(sec["hidden_states"]),
+                    cycle_input=value(pn, 6, prows),
+                    beta=value(pn, 7, prows, width=1),
+                ),
+            )
 
         pending = None
         for n, rows in enumerate(schedule):
@@ -311,72 +326,26 @@ def test_folded_pingpong_interleaved_round_trip(monkeypatch, column):
                 )
                 cur = (n, gen, rows, cycle_in, beta)
                 if pending is not None:
-                    pn, pgen, prows, pci, pbeta = pending
-                    sec = link.start_phase1(
-                        pgen,
-                        prows,
-                        cycle_input=pci if stage == 1 else None,
-                        beta=pbeta if stage == 1 else None,
-                    )
-                    assert torch.equal(
-                        sec["hidden_states"], value(pn, stage + 1, prows)
-                    )
-                    assert torch.equal(sec["cycle_input"], value(pn, 4 + stage, prows))
-                    expected_beta = value(pn, 5 + stage, prows, width=1)
-                    assert torch.equal(
-                        sec["beta"],
-                        expected_beta if stage == 1 else expected_beta[:, 0],
-                    )
-                    pzeros = torch.zeros((prows, 8), dtype=torch.bfloat16)
-                    link.finish_phase1(
-                        pgen,
-                        prows,
-                        dict(
-                            hidden_states=sec["hidden_states"],
-                            residual=torch.ones_like(pzeros),
-                            cycle_input=value(pn, 6, prows),
-                            beta=value(pn, 7, prows, width=1),
-                        ),
-                    )
+                    finish_previous(pending)
                 pending = cur
                 link.post_next()
         if pending is not None:
-            pn, pgen, prows, pci, pbeta = pending
-            sec = link.start_phase1(
-                pgen,
-                prows,
-                cycle_input=pci if stage == 1 else None,
-                beta=pbeta if stage == 1 else None,
-            )
-            assert torch.equal(sec["hidden_states"], value(pn, stage + 1, prows))
-            pzeros = torch.zeros((prows, 8), dtype=torch.bfloat16)
-            link.finish_phase1(
-                pgen,
-                prows,
-                dict(
-                    hidden_states=sec["hidden_states"],
-                    residual=torch.ones_like(pzeros),
-                    cycle_input=value(pn, 6, prows),
-                    beta=value(pn, 7, prows, width=1),
-                ),
-            )
+            finish_previous(pending)
             link.post_next()
         link.drain()
         observed_max_recvs[stage] = link._max_observed_recvs
         link.close()
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(run, range(4)))
-    assert all(q.empty() for q in inboxes.values())
+    _run_stages(run)
     assert all(m <= pp._MAX_RECEIVES for m in observed_max_recvs.values())
 
 
-def test_pingpong_defer_propagation_keeps_strict_fifo_order(monkeypatch, column):
+def test_pingpong_defer_propagation_keeps_strict_fifo_order(
+    monkeypatch, column, handoff
+):
     """Mixed defer/drain transitions propagated PP1->PP2 stay FIFO-ordered."""
     local, peers = column
-    inboxes = {(s, d): queue.Queue() for s in peers for d in peers}
     defer_q: queue.Queue[tuple[int, int]] = queue.Queue()
-    senders = {}
 
     monkeypatch.setattr(
         pp,
@@ -398,32 +367,13 @@ def test_pingpong_defer_propagation_keeps_strict_fifo_order(monkeypatch, column)
         buf[0] = val
         return src
 
-    def send(link, tag, tensors):
-        ack = threading.Event()
-        src = senders[link]
-        inboxes[src, link.peer].put((src, tag, tensors, ack))
-        assert ack.wait(5)
-
-    def receive(link, tag, rows):
-        peer, sent_tag, packet, ack = inboxes[link.peer, peers[local.stage]].get(
-            timeout=5
-        )
-        assert (peer, sent_tag) == (link.peer, tag)
-        ack.set()
-        return packet
-
     monkeypatch.setattr(pp.dist, "isend", fake_isend)
     monkeypatch.setattr(pp.dist, "recv", fake_recv)
-    monkeypatch.setattr(pp.IciLink, "send", send)
-    monkeypatch.setattr(pp.IciLink, "receive", receive)
 
     decisions = [True, False, True, True, False]
 
     def run(stage):
-        local.stage = stage
-        link = pp.GlmLoopHandoff(torch.device("cpu"), 32, 8, 4, torch.bfloat16, 2)
-        for hop in link.links.values():
-            senders[hop] = peers[stage]
+        link = handoff(stage, max_rows=32)
         pending = None
         for n, decision in enumerate(decisions):
             if stage:
@@ -486,9 +436,7 @@ def test_pingpong_defer_propagation_keeps_strict_fifo_order(monkeypatch, column)
         assert pending is None
         link.close()
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(run, range(4)))
-    assert all(q.empty() for q in inboxes.values())
+    _run_stages(run)
     assert defer_q.empty()
 
 
