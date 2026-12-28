@@ -228,6 +228,35 @@ def test_gdn_state_routes_tp_major_heads_and_qk_replicas(pcp, tp, k, v, tag):
         ({"dst_dcp_size": 4}, "head"),
         ({"total_kv_heads": 3}, "head"),
         ({"total_kv_heads": 4}, "geometry"),
+        ({"src_dcp_size": 3}, "source DCP"),
+        (
+            {
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "src_dcp_rank": 2,
+            },
+            "src_dcp_rank",
+        ),
+        (
+            {
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 2,
+            },
+            "PCP=1",
+        ),
+        (
+            {
+                "parallelism": 1,
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 1,
+            },
+            "matching",
+        ),
     ],
 )
 def test_fa_rejects_inconsistent_parallel_geometry(kwargs, match):
@@ -244,6 +273,100 @@ def test_fa_rejects_inconsistent_parallel_geometry(kwargs, match):
     args.update(kwargs)
     with pytest.raises(ValueError, match=match):
         sol.lower_fa_spans_sol(**args)
+
+
+@pytest.mark.parametrize(
+    "tp,dcp,dtp,heads",
+    [
+        (8, 2, 8, 4),  # 8ch P (DCP=2) -> 8ch D (DCP=2)
+        (8, 2, 8, 2),  # Head replicas + DCP=2
+        (8, 4, 8, 2),  # 4-way DCP + tail padding across 3 lanes
+        (4, 2, 4, 2),
+    ],
+)
+@pytest.mark.parametrize(
+    "tokens", [1, 64, 127, 128, 129, 640, 1023, 1024, 1025, 3072, 3073, 4225]
+)
+@pytest.mark.parametrize("manager_pages", [1, 3, 9])
+def test_fa_tp_dcp_to_dcp_byte_copy(tp, dcp, dtp, heads, tokens, manager_pages):
+    page_tokens = 128
+    pages = math.ceil(tokens / page_tokens)
+    local_heads = max(1, heads // tp)
+    geometry = sol.SolFaGeometry(2 * local_heads, 64, page_tokens)
+    dest_head_count = max(1, heads // dtp)
+    dest_page_bytes = dest_head_count * geometry.pair_bytes
+    dst_pages_per_block = 2
+    dst_block_bytes = dst_pages_per_block * dest_page_bytes
+    tables, destinations, coverage, expected = [], [], [], []
+    padded_pages = math.ceil(pages / dcp)
+    for rank in range(dtp):
+        owned = list(range(rank % dcp, pages, dcp))
+        owned += [pages - 1] * (padded_pages - len(owned))
+        data = b"".join(
+            _page(_heads(heads, dtp, rank), page, geometry.slab_bytes) for page in owned
+        )
+        ids = [503 + i * 13 for i in range(math.ceil(len(owned) / 2))]
+        tables.append(ids)
+        destinations.append({i: bytearray([255]) * dst_block_bytes for i in ids})
+        coverage.append(np.zeros(len(data), dtype=np.uint8))
+        expected.append(data)
+
+    for t in range(tp):
+        dcp_rank = t % dcp
+        owned = list(range(dcp_rank, pages, dcp))
+        ids = [701 + i * 11 for i in range(math.ceil(len(owned) / manager_pages))]
+        block_bytes = manager_pages * geometry.kernel_page_bytes
+        source = {i: bytearray([254]) * block_bytes for i in ids}
+        for local_page, global_page in enumerate(owned):
+            block, slot = divmod(local_page, manager_pages)
+            start = slot * geometry.kernel_page_bytes
+            source[ids[block]][start : start + geometry.kernel_page_bytes] = _page(
+                _heads(heads, tp, t), global_page, geometry.slab_bytes
+            )
+        reg = sol.lower_fa_spans_sol(
+            num_tokens=tokens,
+            transfer_rank=0,
+            parallelism=1,
+            producer_tp_rank=t,
+            producer_tp_size=tp,
+            total_kv_heads=heads,
+            dst_dcp_size=dcp,
+            src_dcp_size=dcp,
+            src_dcp_rank=dcp_rank,
+            interleave_tokens=128,
+            page_tokens=manager_pages * 128,
+            geometry=geometry,
+            dst_shards=dtp,
+            block_ids=ids,
+        )
+        assert reg.block_ids == tuple(ids)
+        assert reg.dst_space_version == 1
+        assert reg.declared_bytes == sum(s.size_bytes * s.count for s in reg.spans)
+        for span in reg.spans:
+            rank = span.dst_unit_ordinal or 0
+            assert span.count == 1 and span.dst_block_index == 0
+            start, end = span.dst_offset_bytes, span.dst_offset_bytes + span.size_bytes
+            assert 0 <= start < end <= len(expected[rank])
+            assert not coverage[rank][start:end].any(), "duplicate write"
+            coverage[rank][start:end] += 1
+            payload = source[reg.block_ids[span.src_block_ordinal]][
+                span.src_offset_bytes : span.src_offset_bytes + span.size_bytes
+            ]
+            assert len(payload) == span.size_bytes
+            offset = 0
+            while offset < len(payload):
+                block, in_block = divmod(start + offset, dst_block_bytes)
+                size = min(len(payload) - offset, dst_block_bytes - in_block)
+                destinations[rank][tables[rank][block]][in_block : in_block + size] = (
+                    payload[offset : offset + size]
+                )
+                offset += size
+
+    for rank in range(dtp):
+        actual = b"".join(destinations[rank][i] for i in tables[rank])
+        assert actual[: len(expected[rank])] == expected[rank]
+        assert (coverage[rank] == 1).all(), "missing data"
+        assert all(x == 255 for x in actual[len(expected[rank]) :])
 
 
 @pytest.mark.parametrize("src_heads,dst_heads", [(2, 1), (1, 1)])

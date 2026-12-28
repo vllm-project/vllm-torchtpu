@@ -125,6 +125,8 @@ def raiden_qwen35_admission_topology(
             raise ValueError("DCP size must divide TP size")
         if is_producer and tp_size > 1 and dcp_size == 1:
             return f"pcp{pcp_size}tp{tp_size}_prefill"
+        if is_producer and pcp_size == 1 and tp_size > 1 and dcp_size > 1:
+            return f"tp{tp_size}dcp{dcp_size}_prefill"
         if not is_producer and pcp_size == 1 and tp_size > 1:
             return f"tp{tp_size}dcp{dcp_size}_decode"
     if is_producer and pp_size > 1 and pcp_size > 1:

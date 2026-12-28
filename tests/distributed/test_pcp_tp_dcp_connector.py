@@ -292,6 +292,8 @@ def test_consumer_prefix_clip_uses_local_heads_and_dcp_tokens(
     [
         (True, 4, 2, 1, "pcp4tp2_prefill"),
         (True, 16, 2, 1, "pcp16tp2_prefill"),
+        (True, 1, 8, 2, "tp8dcp2_prefill"),
+        (True, 1, 8, 4, "tp8dcp4_prefill"),
         (False, 1, 8, 8, "tp8dcp8_decode"),
         (False, 1, 32, 8, "tp32dcp8_decode"),
     ],

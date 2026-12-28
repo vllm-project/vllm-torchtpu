@@ -362,6 +362,8 @@ def lower_fa_spans_sol(
     producer_tp_rank: int = 0,
     total_kv_heads: int | None = None,
     dst_dcp_size: int = 1,
+    src_dcp_size: int = 1,
+    src_dcp_rank: int = 0,
 ) -> PoolSpanRegistration:
     """Intersect source PCP/TP and destination TP/DCP ownership in HND.
 
@@ -414,6 +416,20 @@ def lower_fa_spans_sol(
             "seq-on-lane manager page must be a whole number of kernel "
             f"pages: page_tokens={page_tokens}, kernel_page={kp_tokens}"
         )
+    if src_dcp_size <= 0 or producer_tp_size % src_dcp_size:
+        raise SeqOnLaneError("source DCP size must divide producer TP degree")
+    if not 0 <= src_dcp_rank < src_dcp_size:
+        raise SeqOnLaneError(
+            f"src_dcp_rank {src_dcp_rank} is outside src_dcp_size {src_dcp_size}"
+        )
+    if src_dcp_size > 1:
+        if parallelism != 1:
+            raise SeqOnLaneError("source DCP lowering requires PCP=1")
+        if dst_dcp_size != src_dcp_size:
+            raise SeqOnLaneError(
+                "source DCP producer requires matching destination DCP size: "
+                f"src_dcp_size={src_dcp_size}, dst_dcp_size={dst_dcp_size}"
+            )
     heads = (
         geometry.num_kv_heads * producer_tp_size
         if total_kv_heads is None
@@ -421,6 +437,19 @@ def lower_fa_spans_sol(
     )
     if producer_tp_size > 1 and total_kv_heads is None:
         raise SeqOnLaneError("total_kv_heads is required for a TP producer")
+    if src_dcp_size > 1:
+        sources = [
+            _tp_head_range(heads, producer_tp_size, rank)
+            for rank in range(producer_tp_size)
+        ]
+        for base in range(0, producer_tp_size, src_dcp_size):
+            if any(
+                head_range != sources[base]
+                for head_range in sources[base : base + src_dcp_size]
+            ):
+                raise SeqOnLaneError(
+                    "source DCP group ranks must own identical KV heads"
+                )
     src_start, src_end = _tp_head_range(heads, producer_tp_size, producer_tp_rank)
     if src_end - src_start != geometry.num_kv_heads:
         raise SeqOnLaneError("source head geometry disagrees with TP ownership")
@@ -435,8 +464,13 @@ def lower_fa_spans_sol(
             for head_range in destinations[base : base + dst_dcp_size]
         ):
             raise SeqOnLaneError("DCP group ranks must own identical KV heads")
-    source_replicas = producer_tp_size // min(heads, producer_tp_size)
-    source_replica = producer_tp_rank % source_replicas
+    if src_dcp_size > 1:
+        src_head_groups = producer_tp_size // src_dcp_size
+        source_replicas = src_head_groups // min(heads, src_head_groups)
+        source_replica = (producer_tp_rank // src_dcp_size) % source_replicas
+    else:
+        source_replicas = producer_tp_size // min(heads, producer_tp_size)
+        source_replica = producer_tp_rank % source_replicas
     dst_replicas = dst_shards // min(heads, dst_shards)
     # Destination shards whose copy of its heads this replica ships.
     is_copy_owner = [
@@ -462,6 +496,8 @@ def lower_fa_spans_sol(
         first_kp = start // kp_tokens
         last_kp = (end + kp_tokens - 1) // kp_tokens  # exclusive; tail whole
         for global_kp in range(first_kp, last_kp):
+            if src_dcp_size > 1 and global_kp % src_dcp_size != src_dcp_rank:
+                continue
             block_ordinal, in_block_kp = divmod(local_kp, kps_per_block)
             for shard, (dst_start, dst_end) in enumerate(destinations):
                 head_start, head_end = max(src_start, dst_start), min(src_end, dst_end)
