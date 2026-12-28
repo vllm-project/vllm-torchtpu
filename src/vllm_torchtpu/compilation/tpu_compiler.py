@@ -656,9 +656,7 @@ def compute_tpu_compilation_hash(
         }
     # RPA kernels bind q/k/v scales as static args; hash non-unit scales (leaving
     # uncalibrated 1.0 runs unchanged) so dummy/calibrated loads do not collide.
-    if getattr(
-        getattr(vllm_config, "compilation_config", None), "static_forward_context", None
-    ):
+    if vllm_config.compilation_config.static_forward_context:
         from vllm.config import get_layers_from_vllm_config
         from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
