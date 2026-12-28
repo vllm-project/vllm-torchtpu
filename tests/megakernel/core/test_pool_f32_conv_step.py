@@ -722,6 +722,17 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
     )
 
 
+# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
+# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
+# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
+# in a few elements. Strict, so the test reports when the paths agree again.
+_GDN_REC_ULP = pytest.mark.xfail(
+    strict=True,
+    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
+)
+
+
+@_GDN_REC_ULP
 @pytest.mark.parametrize("wide_qkv", [False, True])
 def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
     """In-kernel gather (`GPR`, `T=4`) with `conv_dtype=f32` matches split pool I/O

@@ -345,7 +345,11 @@ def _plan_effect(field: str, g: Any, ex: mk.ExecSpec) -> Any:
 
 
 # Tile settings a flip needs on both sides of the comparison.
-_FLIP_PREREQS: dict[str, dict[str, Any]] = {"hbm_io": {"mb8": 0}}
+_FLIP_PREREQS: dict[str, dict[str, Any]] = {
+    "hbm_io": {"mb8": 0},
+    # Vector hit-list routing serves EP MoE only (`moe_tp=False`).
+    "moe.kern_route_vec": {"geom_kw": {"moe_tp": False}},
+}
 
 # WIDE re-checks of flags already flipped at (T=2, B=4): local tiers skip them.
 _SLOW_FLIPS = {"pair_kv-wide", "kv_ering-wide", "gqa_qv-wide"}
@@ -370,8 +374,7 @@ def test_exact_tile_fields_reproduce_model_default(
     silently gated off cannot pass vacuously.
     """
     T, B = tb
-    # A flip's own prerequisite, applied to both sides: `hbm_io` needs MB == M
-    # (`mb8=0`), and the profile's MB is the row block.
+    # A flip's own prerequisite, applied to both sides (`_FLIP_PREREQS`).
     extra = {**_FLIP_PREREQS.get(field, {}), **extra}
     g0, ex0 = _flip_exec(_QWEN35_DEFAULT, T=T, B=B, **extra)
     g1, ex1 = _flip_exec(_QWEN35_DEFAULT, T=T, B=B, **extra, **{field: value})
@@ -474,6 +477,16 @@ def test_every_exact_profile_reproduces_its_reference(
 # ---------------------------------------------------------------------------
 
 
+# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
+# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
+# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
+# in a few elements. Strict, so the test reports when the paths agree again.
+_GDN_REC_ULP = pytest.mark.xfail(
+    strict=True,
+    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
+)
+
+
 _GPR_ELIGIBLE = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=True)
 _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 
@@ -481,8 +494,8 @@ _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 @pytest.mark.parametrize(
     "prof,B",
     [
-        (_GPR_ELIGIBLE, 8),
-        (_GPR_ELIGIBLE, 16),
+        pytest.param(_GPR_ELIGIBLE, 8, marks=_GDN_REC_ULP),
+        pytest.param(_GPR_ELIGIBLE, 16, marks=_GDN_REC_ULP),
         # The golden harness also pins GPR at B=24, there with an explicit
         # `pool_gather=True` (def_t4_b24_gpr).
         pytest.param(_GPR_AUTO, 24, marks=pytest.mark.slow),

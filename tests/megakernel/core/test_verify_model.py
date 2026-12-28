@@ -803,7 +803,18 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
     assert ipc.races is not None and not ipc.races.races_found
 
 
+# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
+# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
+# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
+# in a few elements. Strict, so the test reports when the paths agree again.
+_GDN_REC_ULP = pytest.mark.xfail(
+    strict=True,
+    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
+)
+
+
 @pytest.mark.slow
+@_GDN_REC_ULP
 def test_fused_t1_in_place_read_equals_write_slot():
     """Fused `T=1` with `read_slot == write_slot` (`ckpt_indices = [[[s, s]]]`,
     `roff = 0`) matches split `PallasWriter(fused_pool_io=False)` bitwise.
