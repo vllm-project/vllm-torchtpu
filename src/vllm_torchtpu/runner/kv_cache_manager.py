@@ -155,13 +155,14 @@ def _nixl_kv_views(
     kv_caches: dict[str, LayerKVCache],
     attn_layers: Mapping[str, Attention],
 ) -> dict[str, LayerKVCache]:
-    """Head-major (blocks, heads, tokens, 2 * head_dim) views of the RPA caches.
+    """(blocks, heads, tokens, 2 * head_dim) views of the RPA caches.
 
-    NixlConnector stages KV in that layout, the one GPU vLLM packs K|V in. An
-    LBNHC RPA cache is (blocks, tokens, heads_x2 // packing, packing, head_dim)
-    with each head's K and V adjacent, i.e. (blocks, tokens, heads, 2 * head_dim)
-    in memory (check_and_update_config rejects any other layout). view() rather
-    than reshape(): a silent copy would make NIXL read and write a detached tensor.
+    NixlConnector takes KV caches in that logical order and sizes its host buffer
+    from them. An LBNHC RPA cache is (blocks, tokens, heads_x2 // packing, packing,
+    head_dim) with each head's K and V adjacent, so in memory it is (blocks,
+    tokens, heads, 2 * head_dim). check_and_update_config rejects any other
+    layout. The views use view() rather than reshape(), because a silent copy
+    would make NIXL read and write a detached tensor.
     """
     views: dict[str, LayerKVCache] = {}
     for name, cache in kv_caches.items():

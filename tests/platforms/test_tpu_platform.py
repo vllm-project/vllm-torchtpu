@@ -1075,6 +1075,8 @@ class TestTpuPlatform:
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector=connector_name, kv_role=kv_role
         )
+        if connector_name == "NixlConnector":
+            vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
         if connector_name == "TPUMultiConnector":
             vllm_config.kv_transfer_config.kv_connector_extra_config = {
                 "connectors": [
@@ -1089,7 +1091,7 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
-        "kv_connector, extra_config, permute, layout",
+        "kv_connector, extra_config, buffer_device, layout, match",
         [
             pytest.param(
                 "TPUMultiConnector",
@@ -1098,14 +1100,17 @@ class TestTpuPlatform:
                         {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
                     ]
                 },
-                False,
+                "cpu",
                 None,
+                "top-level kv_connector",
                 id="nixl-as-child",
             ),
-            pytest.param("NixlConnector", {}, True, None, id="permute-local-kv"),
+            pytest.param("NixlConnector", {}, "tpu", None, '"cpu"', id="tpu-kv-buffer"),
             # TPU's LBHNC pages are SEQ_ALONG_LANE, which the runner cannot view
             # head-major for NIXL.
-            pytest.param("NixlConnector", {}, False, "LBHNC", id="seq-along-lane"),
+            pytest.param(
+                "NixlConnector", {}, "cpu", "LBHNC", "LBNHC", id="seq-along-lane"
+            ),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -1119,8 +1124,9 @@ class TestTpuPlatform:
         vllm_config,
         kv_connector,
         extra_config,
-        permute,
+        buffer_device,
         layout,
+        match,
         raiden_pd_env,
     ):
         raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
@@ -1128,18 +1134,18 @@ class TestTpuPlatform:
             kv_connector=kv_connector,
             kv_role="kv_both",
             kv_connector_extra_config=extra_config,
-            enable_permute_local_kv=permute,
+            kv_buffer_device=buffer_device,
         )
         vllm_config.cache_config.block_size = 16
         vllm_config.cache_config.kv_cache_layout = layout
 
-        with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
+        with pytest.raises(NotImplementedError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize("field", _KV_SHARDING_SIZES)
     def test_nixl_rejects_kv_sharded_across_devices(self, field):
         config = SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(enable_permute_local_kv=False),
+            kv_transfer_config=SimpleNamespace(kv_buffer_device="cpu"),
             parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
         )
         TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
@@ -3373,11 +3379,41 @@ def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major, kv_heads):
     assert not cache[[1, 2, 4, 6, 7]].any()
 
 
-def test_host_staging_is_head_major_like_gpu_vllm():
+# Without enable_permute_local_kv, NIXL lays the host buffer of an LBNHC cache out
+# token-major and labels it LBNHC. With it, the buffer is head-major and labeled
+# LBHNC, which is what GPU vLLM's NixlConnector uses by default.
+@pytest.mark.parametrize(
+    "permute, label, head_major_bytes", [(False, "LBNHC", False), (True, "LBHNC", True)]
+)
+def test_block_copies_fill_the_host_buffer_nixl_allocates(
+    permute, label, head_major_bytes
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+
     cache, view = _rpa_cache_and_connector_view(head_major=True)
-    host = torch.zeros(view.shape)  # contiguous (blocks, heads, tokens, 2 * head_dim)
+    original = cache.clone()
+    worker = SimpleNamespace(
+        use_mla=False,
+        kv_cache_layout="LBNHC",
+        host_buffer_kv_cache_layout="LBNHC",
+        kv_transfer_config=SimpleNamespace(enable_permute_local_kv=permute),
+    )
+    NixlBaseConnectorWorker.initialize_host_xfer_buffer(worker, {"layer": view})
+    host = worker.host_xfer_buffers["layer"]
+    host.zero_()
     src, dst = torch.tensor([4, 1]), torch.tensor([0, 3])
 
     TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
-    assert torch.equal(host[dst], cache[src].reshape(2, 4, 2, 256).transpose(1, 2))
-    assert not host[[1, 2, 4, 5, 6, 7]].any()
+    assert worker.host_buffer_kv_cache_layout == label
+    # NIXL sends each block's bytes in memory order.
+    memory = host.as_strided((8, host[0].numel()), (host[0].numel(), 1))
+    blocks = cache[src].reshape(2, 4, 2, 256)  # (blocks, tokens, heads, 2 * head_dim)
+    if head_major_bytes:
+        blocks = blocks.transpose(1, 2)
+    assert torch.equal(memory[dst], blocks.reshape(2, -1))
+    assert not memory[[1, 2, 4, 5, 6, 7]].any()
+    cache.zero_()
+    TpuPlatform.insert_blocks_to_device(host, view, dst, src)
+    assert torch.equal(cache[src], original[src])

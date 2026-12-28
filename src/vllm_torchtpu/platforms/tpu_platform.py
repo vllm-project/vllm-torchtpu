@@ -1244,11 +1244,15 @@ class TpuPlatform(Platform):
         from vllm.v1.kv_cache_layout import KVCacheLayout
 
         assert vllm_config.kv_transfer_config is not None
-        if vllm_config.kv_transfer_config.enable_permute_local_kv:
+        # enable_permute_local_kv is allowed. With an LBNHC cache it only makes
+        # NIXL allocate a head-major (LBHNC) host buffer instead of a token-major
+        # one, and the block copies follow whichever strides the buffer has.
+        buffer_device = vllm_config.kv_transfer_config.kv_buffer_device
+        if buffer_device != "cpu":
             raise NotImplementedError(
-                "NixlConnector on TPU already stages KV head-major, and "
-                "enable_permute_local_kv would permute it again on receive. "
-                "Leave it unset."
+                "NixlConnector on TPU stages KV through host memory, but "
+                f"kv_buffer_device is {buffer_device!r}. Set "
+                '"kv_buffer_device": "cpu" in --kv-transfer-config.'
             )
         # NixlConnector asks for LBHNC, which a backend that supports it adopts.
         # TPU's LBHNC pages are SEQ_ALONG_LANE, not the token-major pages the
@@ -1858,8 +1862,8 @@ class TpuPlatform(Platform):
                 in kv_connector_names(kv_transfer_config, ("TPUMultiConnector",))
             ):
                 raise NotImplementedError(
-                    "NixlConnector on TPU must be the top-level kv_connector; only "
-                    "then does it get the head-major KV views it stages."
+                    "NixlConnector on TPU must be the top-level kv_connector, "
+                    "because only then does the runner give it the KV views it needs."
                 )
             if kv_transfer_config.kv_connector == "NixlConnector":
                 cls._check_nixl_config(vllm_config, layout)
