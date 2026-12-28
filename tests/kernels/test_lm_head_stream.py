@@ -84,12 +84,13 @@ def test_ring_and_slots_fit_budget():
     # MiniMax-M3.1 (H=6144, vs=25008): ring streams up to MAX_ROWS=256.
     for rows in (8, 16, 32, 64, 128, 256):
         assert kernel.fits(rows, 6144, 25008, budget)
-        assert kernel.fits_all_to_all(rows, rows, 6144, 25008, budget)
     assert not kernel.fits(257, 6144, 25008, budget)
-    # All-gather form (8 * rows received): fits low-B buckets T=8, 16, 32, 48.
-    for rows in (8, 16, 32, 48):
-        assert kernel.fits_all_to_all(8 * rows, rows, 6144, 25008, budget)
-    assert not kernel.fits_all_to_all(8 * 128, 128, 6144, 25008, budget)
+    # Fused forms (received rows go to HBM): up to A2A_MAX_ROWS, e.g. the split
+    # verify head's 256 target + 32 bonus rows at the 256-token bucket.
+    for rows in (8, 48, 128, 288, kernel.A2A_MAX_ROWS):
+        assert kernel.fits_all_to_all(rows, 6144, 25008, budget)
+    assert not kernel.fits_all_to_all(kernel.A2A_MAX_ROWS + 8, 6144, 25008, budget)
+    assert not kernel.fits_all_to_all(64, 6144, 25000, budget)  # tail of 424 rows
     # Slots budget preserved for DSpark Markov.
     assert kernel.block_v(16, 6144, budget) == 1792
     assert kernel.block_v(256, 6144, budget) == 1792

@@ -49,6 +49,10 @@ SLOTS = 4
 # The most rows a ring call streams (measured on tpu7x up to 256 rows, where
 # the chunk dot still hides under its weight DMA).
 MAX_ROWS = 256
+# The most rows a fused head + all-to-all call takes: a split verify head's
+# MAX_ROWS head rows plus one bonus row per 8 (its requests), whose unfused
+# head is this ring too (the same logits).
+A2A_MAX_ROWS = MAX_ROWS + MAX_ROWS // 8
 # Output chunks in flight (staging buffers).
 OUT_SLOTS = 2
 # Vocab rows per weight tile for `lm_head_logits_slots` (DSpark Markov layout,
@@ -311,21 +315,16 @@ def padded_vocab(vocab: int) -> int:
     return pl.cdiv(vocab, CHUNK_ROWS) * CHUNK_ROWS
 
 
-def a2a_vmem_bytes(rows_out: int, rows: int, hidden: int, vocab: int) -> int:
-    """VMEM of a `lm_head_logits_all_to_all` call delivering ``rows_out``
-    rows (from every rank) on each rank."""
-    return vmem_bytes(rows, hidden, vocab) + rows_out * padded_vocab(vocab) * 2
-
-
-def fits_all_to_all(
-    rows_out: int, rows: int, hidden: int, vocab: int, budget: int
-) -> bool:
-    """Whether a fused call fits ``budget`` bytes of VMEM (its tail must be
-    a whole number of bf16 sublane tiles: it is zero-padded to a chunk)."""
+def fits_all_to_all(rows: int, hidden: int, vocab: int, budget: int) -> bool:
+    """Whether a ``rows``-row fused call fits: at most `A2A_MAX_ROWS` rows,
+    its buffers within ``budget`` bytes of VMEM (what it delivers goes
+    straight to HBM) and its tail a whole number of bf16 sublane tiles (it
+    is zero-padded to a chunk)."""
     return (
-        fits(rows, hidden, vocab, budget)
+        0 < rows <= A2A_MAX_ROWS
+        and vocab >= CHUNK_ROWS
         and _tail(vocab) % 16 == 0
-        and a2a_vmem_bytes(rows_out, rows, hidden, vocab) <= budget
+        and vmem_bytes(rows, hidden, vocab) <= budget
     )
 
 
@@ -350,8 +349,8 @@ def lm_head_logits_all_to_all(
     same per-row dot, moved); the pad columns are 0. ``gather``: every rank
     receives all of ``x``'s rows instead (an all-gather, ``rpr`` = rows).
 
-    Peers write into a VMEM receive buffer (the same scratch offset on every
-    rank), which goes to the output in HBM once every chunk has arrived."""
+    Peers write each chunk's block straight into the output in HBM (the
+    same buffer on every rank); the call returns once every block arrived."""
     rows, hidden = x.shape
     vocab = w.shape[0]
     blocks = 1 if gather else n
@@ -373,12 +372,10 @@ def lm_head_logits_all_to_all(
         buf,
         tbuf,
         stage,
-        recv,
         sem,
         tsem,
         send_sem,
         recv_sem,
-        out_sem,
     ):
         me = rank_ref[0]
 
@@ -403,7 +400,7 @@ def lm_head_logits_all_to_all(
             sends share a target)."""
             s = c % OUT_SLOTS if isinstance(c, int) else lax.rem(c, OUT_SLOTS)
             src = stage.at[s]
-            dst = recv.at[me, :, cols(c)]
+            dst = o_hbm.at[me, :, cols(c)]
             out = [pltpu.make_async_copy(src.at[block(me)], dst, send_sem.at[s])]
             for step in range(1, n):
                 d = lax.rem(me + step, n)
@@ -457,9 +454,6 @@ def lm_head_logits_all_to_all(
                 return carry
 
             lax.fori_loop(0, chunks, wait_recv, 0)
-        out = pltpu.make_async_copy(recv, o_hbm, out_sem.at[0])
-        out.start()
-        out.wait()
 
     return pl.pallas_call(
         kernel,
@@ -474,19 +468,16 @@ def lm_head_logits_all_to_all(
             pltpu.VMEM((SLOTS, ch, hidden), w.dtype),
             pltpu.VMEM((ch if _tail(vocab) else 16, hidden), w.dtype),
             pltpu.VMEM((OUT_SLOTS, blocks, rpr, ch), x.dtype),
-            pltpu.VMEM((n, rpr, vp), x.dtype),
             pltpu.SemaphoreType.DMA((SLOTS,)),
             pltpu.SemaphoreType.DMA(()),
             pltpu.SemaphoreType.DMA((OUT_SLOTS,)),
             pltpu.SemaphoreType.DMA((n,)),
-            pltpu.SemaphoreType.DMA((1,)),
         ],
         compiler_params=pltpu.CompilerParams(
             # Its barrier spans every rank of the 1-D TP mesh, as the Pallas
             # TP all-reduce's does.
             collective_id=ar.COLLECTIVE_ID,
-            vmem_limit_bytes=a2a_vmem_bytes(n * rpr, rows, hidden, vocab)
-            + VMEM_HEADROOM,
+            vmem_limit_bytes=vmem_bytes(rows, hidden, vocab) + VMEM_HEADROOM,
         ),
         name="lm_head_stream_ag" if gather else "lm_head_stream_a2a",
         interpret=interpret,

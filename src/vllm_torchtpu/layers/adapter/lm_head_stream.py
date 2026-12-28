@@ -121,7 +121,7 @@ def selected_logits_all_gather(
     if (
         a2a is None
         or a2a.gather_op is None
-        or not method.fuses(a2a.n * x.shape[0], x.shape[0], x, head.weight)
+        or not method.fuses(x.shape[0], x, head.weight)
     ):
         return None
     return a2a.gather_op(x.contiguous(), head.weight, a2a.rank)
@@ -153,13 +153,11 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
             rows, weight.shape[1], weight.shape[0], self.vmem_budget
         )
 
-    def fuses(
-        self, rows_out: int, rows: int, x: torch.Tensor, weight: torch.Tensor
-    ) -> bool:
-        """Whether a ``rows``-row call delivering ``rows_out`` rows per rank
-        takes the fused all-to-all / all-gather kernel."""
+    def fuses(self, rows: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        """Whether a ``rows``-row call takes the fused all-to-all / all-gather
+        kernel."""
         return x.dtype == weight.dtype == torch.bfloat16 and kernel.fits_all_to_all(
-            rows_out, rows, weight.shape[1], weight.shape[0], self.vmem_budget
+            rows, weight.shape[1], weight.shape[0], self.vmem_budget
         )
 
     def block(
@@ -235,7 +233,7 @@ def verify_rows_all_to_all(
         a2a is None
         or a2a.op is None
         or rows % a2a.n
-        or not method.fuses(rows, rows, x, head.weight)
+        or not method.fuses(rows, x, head.weight)
     ):
         return None
     return a2a.op(x.contiguous(), head.weight, a2a.rank)
