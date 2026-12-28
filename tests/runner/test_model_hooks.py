@@ -305,6 +305,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         "_precompile_sampling_subgraphs",
         "_precompile_pooler_subgraphs",
         "_precompile_mamba_rollback_helpers",
+        "_precompile_mamba_read_offset_updates",
         "_precompile_spec_boundary_copies",
         "_precompile_sampling_copies",
         "_precompile_rejection_sampler",

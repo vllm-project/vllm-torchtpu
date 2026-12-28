@@ -165,6 +165,7 @@ def test_mamba_read_offset_follows_storage_owner(
     b.block_ids = ([9, 10, 11, 12],)
     runner.requests = {"A": a, "B": b}
     runner.mamba_slot_read_offsets = torch.zeros(16, dtype=torch.int32, device=device)
+    runner._read_offset_num_reqs = {}
     runner._mamba_copy_plan = [(0, [torch.zeros((16, 8), device=device)])]
     runner._mamba_state_block_size = 256
     runner._mamba_ckpt_window = 4

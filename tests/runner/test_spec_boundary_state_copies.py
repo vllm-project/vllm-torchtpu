@@ -89,6 +89,7 @@ def _make_runner(
         device="cpu",
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _read_offset_num_reqs={},
         input_batch=SimpleNamespace(
             req_ids=req_ids,
             num_computed_tokens_cpu=np.zeros(num_reqs, dtype=np.int32),
