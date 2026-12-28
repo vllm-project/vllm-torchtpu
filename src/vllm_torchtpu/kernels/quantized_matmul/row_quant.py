@@ -127,6 +127,13 @@ def quantize_rows(
         in_specs=[vmem],
         out_specs=[vmem, vmem],
         name="fp8_quantize_rows",
+        # The operands are XLA's VMEM buffers; the scoped limit covers the
+        # kernel's intermediates (at most 1.6x the input's bytes on tpu7x at
+        # 16-128 rows). Mosaic's default reserves 32 MiB for the whole call,
+        # which keeps XLA from prefetching weights across it.
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=max(1 << 20, 4 * x.size * x.dtype.itemsize)
+        ),
         interpret=interpret,
     )(x)
     return q, s_wide[:, :1]

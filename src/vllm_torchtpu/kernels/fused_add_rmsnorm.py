@@ -91,6 +91,13 @@ def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
         in_specs=[vmem] * 3,
         out_specs=[vmem] * len(out_shape),
         name="fused_add_rmsnorm" if quant_dtype is None else "fused_add_rmsnorm_fp8",
+        # The operands are XLA's VMEM buffers; the scoped limit covers the
+        # kernel's intermediates (at most 1.6x the input's bytes on tpu7x at
+        # 16-128 rows). Mosaic's default reserves 32 MiB for the whole call,
+        # which keeps XLA from prefetching weights across it.
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=max(1 << 20, 4 * x.size * x.dtype.itemsize)
+        ),
         interpret=interpret,
     )(x, residual, weight.reshape(1, hidden).astype(jnp.float32))
     if quant_dtype is None:
