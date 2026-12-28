@@ -2473,8 +2473,9 @@ def combine_window_entries(t_local: int, topk: int) -> int:
 def combine_tables_fit(t_local: int, topk: int, info=None) -> bool:
     """Whether the combine kernel's scalar-prefetched tables fit SMEM.
 
-    Where they do not, the kernel streams them through SMEM windows instead
-    (combine_windows_fit).
+    Where they do not, the layer streams them through SMEM windows
+    (combine_windows_fit) for rows at least COMBINE_WINDOW_MIN_HIDDEN wide,
+    and keeps the XLA epilogue otherwise.
     """
     return combine_prefetch_bytes(t_local, topk) <= host.smem_budget(info)
 
