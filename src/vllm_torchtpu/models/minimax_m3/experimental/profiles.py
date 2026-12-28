@@ -2274,12 +2274,18 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 # Wave 8 Decode profile (built on GSM8K-certified 96.66%/0-garbles s18c2-v12-w3):
 #   - staging_fused_unpack=on: bit-exact Pallas fused Stage-3 packed-row unpack;
 #   - flat16min512: the indexer's flat stream walks 16 chunks per grid step
-#     from 512 query rows (bit-exact; one MXU fill and drain per 512 pages).
+#     from 512 query rows (bit-exact; one MXU fill and drain per 512 pages);
+#   - the pairs send pipeline of the 192-512-row sending attention calls
+#     (bit-exact; send_first only from 288 rows, where the diagonal chip's
+#     two-hop block is large enough to pay).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
         "staging_fused_unpack": "on",
         "indexer_decode_opt": D_DECODE_V12["indexer_decode_opt"] + "+flat16min512",
+        "dcp_send_merge_pair_defer": "192-512",
+        "dcp_send_merge_pair_early": "192-512",
+        "dcp_send_merge_pair_send_first": "288-512",
     },
 )
 PROFILES["agentx-disagg-decode-s18c2-dk-lc"] = _derive(
