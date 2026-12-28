@@ -739,31 +739,26 @@ def _gather_kernel(
 
     def serve(j, ib, sb, nsb, overlap):
         """Expand group j (Spmem buffer sb, both when big) and fill group
-        j + 1 (buffer nsb, both when big): around the expansion when
-        `overlap`, its first FILL_SLOTS streams' HBM reads issued before it and
-        the Spmem copies after (copies into Spmem issued among the ring's
-        Spmem reads hang); otherwise after it, once every subcore is done
-        reading group j's rows."""
+        j + 1 (buffer nsb, both when big). Its first FILL_SLOTS streams' HBM
+        reads go out before the expansion and the ring slices' reads right
+        after it; the Spmem copies come after the expansion (copies into
+        Spmem issued among the ring's Spmem reads hang) and, unless
+        `overlap`, after every subcore is done reading group j's rows."""
         jn = jnp.minimum(j + 1, my_groups - 1)
         n = jnp.where(j + 1 < my_groups, my_streams(jn), 0)
         nbase = spm_base(jn, nsb)
-        n_during = jnp.where(overlap, n, 0)
         for f in range(FILL_SLOTS):
-            pl.when(f < n_during)(functools.partial(fill_issue, j + 1, f, f))
+            pl.when(f < n)(functools.partial(fill_issue, j + 1, f, f))
         expand_group(j, ib, spm_base(j, sb))
         # The ring is idle now: its slices' streams go out before the streams
         # read during the expansion are moved, the rest in wide batches.
-        ring_slots = tuple(range(FILL_SLOTS, WIDE_SLOTS))
-        for i, slot in enumerate(ring_slots):
-            f = FILL_SLOTS + i
-            pl.when(f < n_during)(functools.partial(fill_issue, j + 1, f, slot))
-        fill_moves(j + 1, nbase, 0, n_during)
-        fill_wide(j + 1, nbase, WIDE_SLOTS, n_during)
-
-        @pl.when(jnp.logical_not(overlap) & (n_any(jn) > 0) & (j + 1 < my_groups))
-        def _fill_after():
-            pl.when(size_of(j) != OVERFLOW)(plsc.subcore_barrier)
-            fill_wide(j + 1, nbase, 0, n)
+        for slot in range(FILL_SLOTS, WIDE_SLOTS):
+            pl.when(slot < n)(functools.partial(fill_issue, j + 1, slot, slot))
+        pl.when(jnp.logical_not(overlap) & (n_any(jn) > 0) & (j + 1 < my_groups))(
+            plsc.subcore_barrier
+        )
+        fill_moves(j + 1, nbase, 0, n)
+        fill_wide(j + 1, nbase, WIDE_SLOTS, n)
 
     start_idx(0, 0)
     for cp in uni_cps:
