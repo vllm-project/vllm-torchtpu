@@ -22,6 +22,7 @@ DCP ranks own *different* Q heads but share one GQA-replicated KV head.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import torch
@@ -289,6 +290,7 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    gray_group: Any | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -301,6 +303,7 @@ def forward_with_dcp(
     dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
+    comm_group = gray_group if gray_group is not None else dcp_group
 
     q_scale = None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
@@ -319,7 +322,7 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
-    query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+    query_across_dcp = comm_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (
         key,
@@ -336,7 +339,7 @@ def forward_with_dcp(
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
     ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True
+        ctx_output, ctx_lse, comm_group, return_lse=True
     )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)

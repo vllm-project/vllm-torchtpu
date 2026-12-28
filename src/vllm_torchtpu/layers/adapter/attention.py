@@ -1455,6 +1455,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            gray_group=getattr(self, "dcp_gray_group", None),
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1696,6 +1697,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                self.dcp_gray_group = None
+                if envs.TPU_DCP_GRAY_ORDER:
+                    from vllm_torchtpu.distributed.dcp_comm import (
+                        get_or_create_dcp_gray_group,
+                    )
+
+                    self.dcp_gray_group = get_or_create_dcp_gray_group(dcp_group)
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,

@@ -200,3 +200,99 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_compute_dcp_gray_order_2x4_and_2x2():
+    from vllm_torchtpu.distributed.dcp_comm import compute_dcp_gray_order
+
+    coords_2x4 = [(x, y, 0) for x in range(2) for y in range(4)]
+    order8, reason8 = compute_dcp_gray_order(coords_2x4)
+    assert order8 == (0, 1, 2, 3, 7, 6, 5, 4), reason8
+    # Every cyclic pair differs by Manhattan distance 1.
+    for i in range(8):
+        a, b = coords_2x4[order8[i]], coords_2x4[order8[(i + 1) % 8]]
+        assert sum(abs(a[d] - b[d]) for d in range(3)) == 1
+
+    coords_2x2 = [(x, y, 1) for x in range(2) for y in range(2)]
+    order4, reason4 = compute_dcp_gray_order(coords_2x2)
+    assert order4 == (0, 1, 3, 2), reason4
+
+    bad_order, _ = compute_dcp_gray_order([(0, 0, 0), (1, 0, 0)])
+    assert bad_order is None
+
+
+def test_forward_with_dcp_uses_gray_group_when_configured(
+    monkeypatch, cpu_vllm_config_context
+):
+    from vllm_torchtpu.distributed import dcp_comm
+
+    calls = []
+    dcp_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=2,
+        all_gather=lambda t, dim=1: (calls.append("orig_ag"), t)[1],
+    )
+    gray_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=3,
+        all_gather=lambda t, dim=1: (
+            calls.append("gray_ag"),
+            torch.cat([t] * 4, dim=dim),
+        )[1],
+    )
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(
+        cp_attention,
+        "build_dcp_kernels",
+        lambda **_kw: (
+            lambda _kv, q, *_a: (torch.ones_like(q), torch.zeros(q.shape[:2])),
+            lambda _kv, q, *_a: (torch.ones_like(q), torch.zeros(q.shape[:2])),
+        ),
+    )
+    monkeypatch.setattr(
+        cp_attention,
+        "cp_lse_ag_out_rs",
+        lambda out, lse, grp, return_lse=False: (
+            calls.append(("rs", grp is gray_group)),
+            (out[:, :8], lse[:, :8]),
+        )[1],
+    )
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([1, 1, 1], dtype=torch.int32),
+    )
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    q = torch.ones(2, 8, 256)
+    k = torch.ones(2, 1, 256)
+    out = cp_attention.forward_with_dcp(
+        layer=layer,
+        query=q,
+        key=k,
+        value=k,
+        kv_cache=torch.empty(1),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=4,
+        dcp_rank=2,
+        gray_group=gray_group,
+    )
+    assert out.shape == q.shape
+    assert calls == ["gray_ag", ("rs", True)]
+
+    monkeypatch.setattr(
+        attention, "_build_dcp_kernels", lambda **_kw: (object(), object())
+    )
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(dcp_comm, "get_or_create_dcp_gray_group", lambda _g: gray_group)
+    monkeypatch.setattr(attention.envs, "TPU_DCP_GRAY_ORDER", True)
+    impl = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl.initialize_kernel(layer)
+    assert impl.dcp_gray_group is gray_group
