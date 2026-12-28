@@ -13,13 +13,16 @@
 # limitations under the License.
 """Unit and TPU parity tests for transposed P @ V in RPA v3."""
 
+import contextlib
 import re
+from types import SimpleNamespace
 from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
@@ -35,8 +38,21 @@ def _require_tpu() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pure CPU unit tests (guard predicate, mask dtype, wave/unroll selection)
+# Pure CPU unit tests (guard predicate, VMEM estimator, tile/wave selection)
 # ---------------------------------------------------------------------------
+
+
+_TPU_7X_INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+
+
+@contextlib.contextmanager
+def _mock_tpu(version: int, *, tpu_info=None):
+    info = _TPU_7X_INFO if tpu_info is None else tpu_info
+    with (
+        mock.patch.object(K, "get_tpu_version", return_value=version, autospec=True),
+        mock.patch.object(K.pltpu, "get_tpu_info", return_value=info, autospec=True),
+    ):
+        yield
 
 
 def test_rpa_transposed_pv_env_flag(monkeypatch):
@@ -241,6 +257,420 @@ def test_should_use_transposed_pv_guards(overrides, expected):
 
 
 @pytest.mark.parametrize(
+    "num_kv_heads, gqa_ratio, bq_sz, bkv_sz",
+    [(4, 4, 256, 1024), (8, 8, 128, 1024), (8, 8, 256, 2048)],
+)
+def test_vmem_estimate_reduction_transposed_pv(num_kv_heads, gqa_ratio, bq_sz, bkv_sz):
+    base = K.get_vmem_estimate_bytes(
+        num_kv_heads,
+        gqa_ratio,
+        128,
+        bq_sz,
+        bkv_sz,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        use_transposed_pv=False,
+    )
+    transposed = K.get_vmem_estimate_bytes(
+        num_kv_heads,
+        gqa_ratio,
+        128,
+        bq_sz,
+        bkv_sz,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        use_transposed_pv=True,
+    )
+    expected_saving = 2 * num_kv_heads * bq_sz * gqa_ratio * (128 - 8) * 4
+    assert base - transposed == expected_saving
+    assert transposed < base
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads, num_q_heads, max_num_tokens, kv_dtype, case, static_q_len,"
+    " kv_update_only, expected_bq",
+    [
+        # Large bf16 prefills on TPU v7 boost bq_sz when TPV is eligible.
+        (2, 32, 16384, jnp.bfloat16, K.RpaCase.MIXED, None, False, (256, 128)),
+        (2, 16, 8192, jnp.bfloat16, K.RpaCase.MIXED, None, False, (512, 256)),
+        (1, 8, 8192, jnp.bfloat16, K.RpaCase.MIXED, None, False, (512, 256)),
+        # Small buckets and small chunk_prefill_size keep base bq_sz.
+        (2, 16, 1024, jnp.bfloat16, K.RpaCase.MIXED, None, False, (256, 128)),
+        (2, 16, 8192, jnp.bfloat16, K.RpaCase.PREFILL, 512, False, (256, 128)),
+        # kv_update_only disables TPV bq_sz boost to stay on upstream defaults.
+        (2, 16, 8192, jnp.bfloat16, K.RpaCase.MIXED, None, True, (256, 128)),
+        # FP8 KV gets TPV bq_sz boost on large prefills; decode stays unchanged.
+        (
+            2,
+            32,
+            16384,
+            jnp.float8_e4m3fn,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            (256, 128),
+        ),
+        (
+            2,
+            16,
+            4096,
+            jnp.float8_e4m3fn,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            (512, 256),
+        ),
+        (2, 16, 8192, jnp.bfloat16, K.RpaCase.DECODE, 1, False, (1, 1)),
+    ],
+)
+def test_v7_default_block_sizes_tpv_boost(
+    num_kv_heads,
+    num_q_heads,
+    max_num_tokens,
+    kv_dtype,
+    case,
+    static_q_len,
+    kv_update_only,
+    expected_bq,
+):
+    """Verifies TPU v7 bq_sz boost triggers only for eligible large prefills."""
+    with _mock_tpu(7):
+        bs = K.get_default_block_sizes(
+            jnp.bfloat16,
+            kv_dtype,
+            num_q_heads,
+            num_kv_heads,
+            128,
+            128,
+            max_num_tokens,
+            1,
+            max(16, max_num_tokens // 128),
+            case=case,
+            static_q_len=static_q_len,
+            kv_update_only=kv_update_only,
+            use_transposed_pv=True,
+        )
+    assert (bs["bq_sz"], bs["bq_csz"]) == expected_bq
+
+
+@pytest.mark.parametrize(
+    "tpu_version, num_kv_heads, num_q_heads, page_size, max_num_tokens,"
+    " pages_per_seq, kv_dtype, case, static_q_len, kv_update_only,"
+    " expected_bkv_sz",
+    [
+        # Long bf16 prefills on TPU v7 within the 44 MiB VMEM budget use 4096.
+        (
+            7,
+            2,
+            32,
+            128,
+            16384,
+            128,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            4096,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            4096,
+        ),
+        (
+            7,
+            4,
+            16,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            4096,
+        ),
+        (
+            7,
+            1,
+            8,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            4096,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            2048,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.PREFILL,
+            2048,
+            False,
+            4096,
+        ),
+        # kv_update_only keeps baseline bkv_sz=2048.
+        (
+            7,
+            2,
+            16,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            True,
+            2048,
+        ),
+        # Shorter max_kv (< 8192) keeps bkv_sz=2048 to avoid over-fetching.
+        (
+            7,
+            2,
+            16,
+            128,
+            4096,
+            32,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            2048,
+            16,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        # Small query buckets (< 1024) keep bkv_sz=2048 even with long max_kv.
+        (
+            7,
+            2,
+            16,
+            128,
+            512,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.PREFILL,
+            512,
+            False,
+            2048,
+        ),
+        # Small page_size (> 32 pages per 4096 block) keeps bkv_sz=2048.
+        (
+            7,
+            2,
+            16,
+            64,
+            8192,
+            128,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        # High H_kv exceeding the 44 MiB VMEM budget keeps bkv_sz=2048.
+        (
+            7,
+            8,
+            64,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        (
+            7,
+            16,
+            64,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        # FP8 KV gets bkv_sz=4096 when eligible; decode and v6e stay unchanged.
+        (
+            7,
+            2,
+            32,
+            128,
+            16384,
+            128,
+            jnp.float8_e4m3fn,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            4096,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            4096,
+            32,
+            jnp.float8_e4m3fn,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            2048,
+        ),
+        (
+            7,
+            2,
+            16,
+            128,
+            8192,
+            64,
+            jnp.bfloat16,
+            K.RpaCase.DECODE,
+            1,
+            False,
+            8192,
+        ),
+        (
+            6,
+            2,
+            32,
+            128,
+            16384,
+            128,
+            jnp.bfloat16,
+            K.RpaCase.MIXED,
+            None,
+            False,
+            1024,
+        ),
+    ],
+)
+def test_v7_default_block_sizes_bkv4096_boost(
+    tpu_version,
+    num_kv_heads,
+    num_q_heads,
+    page_size,
+    max_num_tokens,
+    pages_per_seq,
+    kv_dtype,
+    case,
+    static_q_len,
+    kv_update_only,
+    expected_bkv_sz,
+):
+    """Verifies TPU v7 bkv_sz=4096 gating on length, page count, and VMEM."""
+    with _mock_tpu(tpu_version):
+        bs = K.get_default_block_sizes(
+            jnp.bfloat16,
+            kv_dtype,
+            num_q_heads,
+            num_kv_heads,
+            128,
+            page_size,
+            max_num_tokens,
+            1,
+            pages_per_seq,
+            case=case,
+            static_q_len=static_q_len,
+            kv_update_only=kv_update_only,
+            use_transposed_pv=True,
+        )
+    assert bs["bkv_sz"] == expected_bkv_sz
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads, num_q_heads, head_dim, max_num_tokens, pages_per_seq,"
+    " kv_dtype, expected_bq, expected_bkv",
+    [
+        # D=256 BF16 H_kv=2 boosts bq within 44 MiB VMEM (36.5 MiB at bkv=2048)
+        # while capping bkv_sz at 2048 (bkv=4096 would be 48.5 MiB > 44 MiB).
+        (2, 16, 256, 8192, 64, jnp.bfloat16, (512, 256), 2048),
+        (2, 32, 256, 16384, 128, jnp.bfloat16, (256, 128), 2048),
+        # D=256 BF16 H_kv=4 exceeds 44 MiB at bkv=4096 (64.5 MiB), stays 2048.
+        (4, 16, 256, 8192, 64, jnp.bfloat16, (512, 256), 2048),
+        # D=256 BF16 H_kv=1 fits both bq=512 and bkv=4096 (20.25 MiB <= 44 MiB).
+        (1, 8, 256, 8192, 64, jnp.bfloat16, (512, 256), 4096),
+        # D=256 FP8 KV H_kv=2 fits both bq=512 and bkv=4096 (32.5 MiB <= 44 MiB).
+        (2, 16, 256, 8192, 64, jnp.float8_e4m3fn, (512, 256), 4096),
+        # Padded actual_head_dim=192 aligns to 256 and shares D=256 guards.
+        (2, 16, 192, 8192, 64, jnp.bfloat16, (512, 256), 2048),
+        # D=256 BF16 H_kv=8 exceeds 44 MiB, stays at bkv=2048.
+        (8, 32, 256, 8192, 64, jnp.bfloat16, (512, 256), 2048),
+    ],
+)
+def test_v7_default_block_sizes_d256_vmem_guards(
+    num_kv_heads,
+    num_q_heads,
+    head_dim,
+    max_num_tokens,
+    pages_per_seq,
+    kv_dtype,
+    expected_bq,
+    expected_bkv,
+):
+    """Verifies D=256 VMEM caps prevent OOM while keeping bkv=4096 when safe."""
+    with _mock_tpu(7):
+        bs = K.get_default_block_sizes(
+            jnp.bfloat16,
+            kv_dtype,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            128,
+            max_num_tokens,
+            1,
+            pages_per_seq,
+            case=K.RpaCase.MIXED,
+            use_transposed_pv=True,
+        )
+    assert (bs["bq_sz"], bs["bq_csz"]) == expected_bq
+    assert bs["bkv_sz"] == expected_bkv
+
+
+@pytest.mark.parametrize(
     "q_dtype, tpu_version, max_kv_len, sliding_window, expected",
     [
         (jnp.bfloat16, 6, 32767, None, jnp.int16),
@@ -412,6 +842,51 @@ def test_staggered_and_deferred_schedule_invariants():
     waves = K._build_deferred_tpv_waves([0, 1], [0, 32], 3, 2)
     assert [w[0].is_merge for w in waves] == [i % 2 == 1 for i in range(len(waves))]
     assert [len(w) for w in waves] == [2, 2, 2, 2, 1, 1, 1, 1]
+
+
+def test_v7_default_block_sizes_scales_with_vmem_limit():
+    """Verifies the TPU v7 boost budget tracks vmem_limit_bytes and chip info."""
+    mib = 1024 * 1024
+    # 32 MiB * 0.6875 = 22 MiB: blocks H_kv=2, G=8, D=128 bkv=4096 (24.5 MiB).
+    with _mock_tpu(7, tpu_info=SimpleNamespace(vmem_capacity_bytes=32 * mib)):
+        bs_chip = K.get_default_block_sizes(
+            jnp.bfloat16, jnp.bfloat16, 16, 2, 128, 128, 8192, 1, 64,
+            case=K.RpaCase.MIXED, use_transposed_pv=True,
+        )  # fmt: skip
+    assert bs_chip["bkv_sz"] == 2048
+    with _mock_tpu(7):
+        bs_tight = K.get_default_block_sizes(
+            jnp.bfloat16, jnp.bfloat16, 16, 2, 128, 128, 8192, 1, 64,
+            case=K.RpaCase.MIXED, use_transposed_pv=True,
+            vmem_limit_bytes=32 * mib,
+        )  # fmt: skip
+        # 80 MiB * 0.6875 = 55 MiB: admits D=256 H_kv=2 bkv=4096 (48.5 MiB).
+        bs_wide = K.get_default_block_sizes(
+            jnp.bfloat16, jnp.bfloat16, 16, 2, 256, 128, 8192, 1, 64,
+            case=K.RpaCase.MIXED, use_transposed_pv=True,
+            vmem_limit_bytes=80 * mib,
+        )  # fmt: skip
+    assert bs_tight["bkv_sz"] == 2048
+    assert bs_wide["bkv_sz"] == 4096
+
+
+def test_get_default_block_sizes_attention_interface_contract():
+    """Verifies the 9-positional + case= contract stays unboosted by default."""
+    args = (jnp.bfloat16, jnp.bfloat16, 16, 2, 128, 128, 8192, 4, 64)
+    with (
+        mock.patch.object(K, "get_tpu_version", return_value=7, autospec=True),
+        mock.patch.object(
+            K.pltpu, "get_tpu_info", side_effect=AssertionError("unexpected call")
+        ),
+    ):
+        bs_off = K.get_default_block_sizes(*args, case=K.RpaCase.MIXED)
+    assert set(bs_off) == {"bq_sz", "bkv_sz", "bq_csz", "bkv_csz"}
+    assert (bs_off["bq_sz"], bs_off["bq_csz"], bs_off["bkv_sz"]) == (256, 128, 2048)
+    with _mock_tpu(7):
+        bs_on = K.get_default_block_sizes(
+            *args, case=K.RpaCase.MIXED, use_transposed_pv=True
+        )
+    assert (bs_on["bq_sz"], bs_on["bq_csz"], bs_on["bkv_sz"]) == (512, 256, 4096)
 
 
 # ---------------------------------------------------------------------------
@@ -742,6 +1217,60 @@ def test_tpu_deferred_and_staggered_dispatch():
                 assert (fb_spy.call_count > 0) is (not want_staggered)
         finally:
             K.ragged_paged_attention.clear_cache()
+
+
+@pytest.mark.tpu_test
+def test_tpu_prepare_block_sizes_forwards_tpv_args():
+    """Proves _prepare_block_sizes forwards TPV gating args and vmem_limit_bytes."""
+    _require_tpu()
+    batch = _make_batch(
+        [1, 128, 256],
+        [512, 640, 1024],
+        num_kv_heads=2,
+        num_q_heads=16,
+        distribution=(1, 2, 3),
+        min_tokens=512,
+        seed=9,
+    )
+    vmem_limit = 32 * 1024 * 1024
+    K.ragged_paged_attention.clear_cache()
+    try:
+        with mock.patch.object(
+            K, "get_default_block_sizes", wraps=K.get_default_block_sizes
+        ) as spy:
+            K.ragged_paged_attention.lower(
+                batch["q"],
+                batch["k"],
+                batch["v"],
+                batch["kv_cache"],
+                batch["kv_lens"],
+                batch["page_indices"],
+                batch["cu_q_lens"],
+                batch["distribution"],
+                sm_scale=batch["q"].shape[-1] ** -0.5,
+                chunk_prefill_size=128,
+                out_dtype=jnp.float32,
+                kv_update_only=True,
+                use_transposed_pv=True,
+                vmem_limit_bytes=vmem_limit,
+            )
+            by_case = {c.kwargs["case"]: c.kwargs for c in spy.call_args_list}
+    finally:
+        K.ragged_paged_attention.clear_cache()
+
+    expected_static = {
+        K.RpaCase.DECODE: 1,
+        K.RpaCase.PREFILL: 128,
+        K.RpaCase.MIXED: None,
+    }
+    assert set(by_case) == set(expected_static)
+    for case, static_q in expected_static.items():
+        kw = by_case[case]
+        assert kw["static_q_len"] == static_q
+        assert kw["out_dtype"] == jnp.float32
+        assert kw["kv_update_only"] is True
+        assert kw["use_transposed_pv"] is True
+        assert kw["vmem_limit_bytes"] == vmem_limit
 
 
 @pytest.mark.tpu_test
@@ -1312,6 +1841,41 @@ def test_tpu_parity_sliding_window_unmasked_and_masked():
     )
     _assert_tpv_gate(batch, case=K.RpaCase.MIXED, expected=True)
     _assert_parity(batch, sliding_window=3072)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("gqa_ratio", [8, 6])
+def test_tpu_parity_v7_bq_boost(gqa_ratio):
+    """Covers TPU v7 default bq_sz=512 boost on G=8 and non-pow2 G=6 (N=1536)."""
+    _require_tpu()
+    batch = _make_batch(
+        [512, 640],
+        [2048, 2560],
+        num_kv_heads=2,
+        num_q_heads=2 * gqa_ratio,
+        min_tokens=2048,
+        seed=13,
+    )
+    if K.get_tpu_version() == 7:
+        bs = K.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            2 * gqa_ratio,
+            2,
+            128,
+            128,
+            2048,
+            2,
+            20,
+            case=K.RpaCase.MIXED,
+            use_transposed_pv=True,
+        )
+        assert (bs["bq_sz"], bs["bq_csz"]) == (512, 256)
+    expected_tpv = not (gqa_ratio == 6 and K.get_tpu_version() == 6)
+    scopes = _assert_tpv_gate(batch, case=K.RpaCase.MIXED, expected=expected_tpv)
+    if K.get_tpu_version() == 7:
+        assert all("-bq_512_256-" in name for name in scopes)
+    _assert_parity(batch)
 
 
 @pytest.mark.tpu_test

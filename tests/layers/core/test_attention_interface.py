@@ -539,6 +539,57 @@ class ShardedRaggedPagedAttentionTransposedPvTest(parameterized.TestCase):
             )
         self.assertIs(seen.get("use_transposed_pv"), enabled)
 
+    @parameterized.parameters(False, True)
+    def test_capped_block_sizes_forward_tpv_gating_args(self, enabled):
+        q = jnp.zeros((16, 4, 128))
+        k = jnp.zeros((16, 2, 128))
+        kv_cache = jnp.zeros((8, 16, 2, 2, 128))
+        default_blocks = {"bq_sz": 32, "bkv_sz": 4096, "bq_csz": 32, "bkv_csz": 512}
+
+        def fake_rpa(*args, **kwargs):
+            return args[0], args[3]
+
+        with (
+            mock.patch.object(
+                attention_interface.envs, "VLLM_TPU_RPA_TRANSPOSED_PV", enabled
+            ),
+            mock.patch.object(attention_interface, "ragged_paged_attention", fake_rpa),
+            mock.patch.object(
+                attention_interface.rpa_default,
+                "get_default_block_sizes",
+                return_value=default_blocks,
+            ) as mock_bs,
+        ):
+            attention_interface.sharded_ragged_paged_attention(
+                None,
+                q,
+                k,
+                k,
+                kv_cache,
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((9,), jnp.int32),
+                jnp.zeros((3,), jnp.int32),
+                None,
+                sm_scale=1.0,
+                rpa_func=fake_rpa,
+                shard=False,
+                kv_block_cap=1024,
+                chunk_prefill_size=16,
+                kv_update_only=True,
+            )
+        by_case = {c.kwargs["case"]: c.kwargs for c in mock_bs.call_args_list}
+        expected_static = {
+            attention_interface.rpa_default.RpaCase.DECODE: 1,
+            attention_interface.rpa_default.RpaCase.PREFILL: 16,
+            attention_interface.rpa_default.RpaCase.MIXED: None,
+        }
+        self.assertEqual(set(by_case), set(expected_static))
+        for case, static_q in expected_static.items():
+            self.assertEqual(by_case[case]["static_q_len"], static_q)
+            self.assertIs(by_case[case]["kv_update_only"], True)
+            self.assertIs(by_case[case]["use_transposed_pv"], enabled)
+
 
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
     """Argument checks in `sparse_mla_attention` that fail fast, before the

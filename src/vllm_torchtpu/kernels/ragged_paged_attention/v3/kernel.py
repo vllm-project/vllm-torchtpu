@@ -68,6 +68,19 @@ _TPV_MAX_UNROLLED_WAVES_X_DIM = 64
 _TPV_EPILOGUE_MAX_COLS_PACKED = 512
 _TPV_EPILOGUE_MAX_COLS_UNPACKED = 256
 
+_V7_TPV_MAX_BQ_COLS = 4096
+_V7_TPV_MAX_TOTAL_Q_COLS = 8192
+_V7_TPV_MAX_BQ_SZ = 512
+_V7_TPV_MIN_Q_BLOCKS_FOR_BOOST = 4
+_V7_TPV_BOOSTED_BKV_SZ = 4096
+_V7_TPV_MIN_KV_FOR_4K_BKV = 8192
+_V7_TPV_MIN_Q_FOR_4K_BKV = 1024
+_V7_TPV_MAX_PAGES_PER_BKV = 32
+# Reserve ~31% of VMEM (20 MiB on a 64 MiB TPU7x core, leaving a 44 MiB
+# scratch budget) for compiler-internal scratch and VREG spills that
+# get_vmem_estimate_bytes does not count.
+_V7_TPV_VMEM_FRACTION = 0.6875
+
 # lax.dot_general dimension numbers for 2D matmuls without explicit transposes.
 _DOT_RHS_T = (((1,), (1,)), ((), ()))
 _DOT_NN = (((1,), (0,)), ((), ()))
@@ -1766,7 +1779,28 @@ def get_vmem_estimate_bytes(
     bkv_sz,
     q_dtype,
     kv_dtype,
+    *,
+    use_transposed_pv: bool = False,
 ):
+    """Estimates VMEM scratch bytes for the given block sizes and dtypes.
+
+    When use_transposed_pv is True, l_ref and m_ref shrink from 128 lanes to
+    _NUM_SUBLANES (8) sublanes per query head-token. Both paths count 32 bits
+    per l/m element (exact for transposed FP32 scratch; conservative for BF16).
+
+    Args:
+        actual_num_kv_heads: Unpadded KV head count.
+        actual_num_q_heads_per_kv_head: Unpadded query heads per KV head.
+        actual_head_dim: Unpadded head dimension.
+        bq_sz: Query fetch block size in tokens.
+        bkv_sz: KV fetch block size in tokens.
+        q_dtype: Query tensor dtype.
+        kv_dtype: KV cache tensor dtype.
+        use_transposed_pv: Whether transposed P @ V scratch layout is used.
+
+    Returns:
+        Estimated scratch allocation size in bytes.
+    """
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
@@ -1774,6 +1808,7 @@ def get_vmem_estimate_bytes(
     if has_bank_conflicts(bkv_stride):
         bkv_stride += 1
     head_dim = align_to(actual_head_dim, 128)
+    lm_elements_per_query = _NUM_SUBLANES if use_transposed_pv else _NUM_LANES
 
     total_bits = (
         # bkv_x2_ref
@@ -1785,7 +1820,14 @@ def get_vmem_estimate_bytes(
         * (32 // q_packing)
         +
         # l_ref + m_ref
-        2 * (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * 128) * 32
+        2
+        * (
+            actual_num_kv_heads
+            * bq_sz
+            * num_q_heads_per_kv_head
+            * lm_elements_per_query
+        )
+        * 32
         +
         # acc_ref
         (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim) * 32
@@ -3161,6 +3203,104 @@ def static_validate_inputs(
     del v_scale
 
 
+def _maybe_boost_v7_tpv_block_sizes(
+    *,
+    tpu_version: int,
+    case: RpaCase,
+    q_dtype: jax.typing.DTypeLike,
+    kv_dtype: jax.typing.DTypeLike,
+    out_dtype: jax.typing.DTypeLike | None,
+    actual_num_q_heads: int,
+    actual_num_kv_heads: int,
+    num_q_heads_per_kv_head_p2: int,
+    head_dim: int,
+    page_size: int,
+    max_q: int,
+    max_kv: int,
+    static_q_len: int | None,
+    kv_update_only: bool,
+    vmem_limit_bytes: int | None,
+    bq_sz: int,
+    bkv_sz: int,
+    bq_csz: int,
+    bkv_csz: int,
+) -> tuple[int, int, int]:
+    """Returns boosted (bq_sz, bq_csz, bkv_sz) on TPU v7 when TPV fits VMEM."""
+    if kv_update_only:
+        return bq_sz, bq_csz, bkv_sz
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    vmem_cap_bytes = int(_V7_TPV_VMEM_FRACTION * vmem_limit_bytes)
+    raw_q_heads_per_kv = actual_num_q_heads // actual_num_kv_heads
+    aligned_q_heads_per_kv = align_to(raw_q_heads_per_kv, get_dtype_packing(q_dtype))
+    effective_max_q = max_q if static_q_len is None else min(max_q, static_q_len)
+    aligned_bkv_csz = align_to(bkv_csz, page_size)
+
+    def _fits_tpv_and_vmem(cand_bq_sz: int, cand_bq_csz: int, cand_bkv_sz: int) -> bool:
+        return (
+            _should_use_transposed_pv(
+                tpu_version=tpu_version,
+                case=case,
+                head_dim=head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                bq_sz=cand_bq_sz,
+                bq_csz=cand_bq_csz,
+                bkv_csz=aligned_bkv_csz,
+                num_q_heads_per_kv_head=aligned_q_heads_per_kv,
+                out_dtype=out_dtype,
+                static_q_len=static_q_len,
+                kv_update_only=kv_update_only,
+            )
+            and get_vmem_estimate_bytes(
+                actual_num_kv_heads,
+                raw_q_heads_per_kv,
+                head_dim,
+                cand_bq_sz,
+                cand_bkv_sz,
+                q_dtype,
+                kv_dtype,
+                use_transposed_pv=True,
+            )
+            <= vmem_cap_bytes
+        )
+
+    # Transposed P @ V shrinks l/m VMEM scratch by 16x in elements (8x in bytes
+    # for BF16), allowing larger query tiles that amortize K/V loads and V^T
+    # transposes across more Q sub-tiles
+    # when sequence length is large enough to stay balanced.
+    h_kv_p2 = next_power_of_2(actual_num_kv_heads)
+    target_bq = min(
+        _V7_TPV_MAX_BQ_COLS // num_q_heads_per_kv_head_p2,
+        _V7_TPV_MAX_TOTAL_Q_COLS // (h_kv_p2 * num_q_heads_per_kv_head_p2),
+        _V7_TPV_MAX_BQ_SZ,
+    )
+    if (
+        target_bq > bq_sz
+        and effective_max_q >= _V7_TPV_MIN_Q_BLOCKS_FOR_BOOST * target_bq
+    ):
+        cand_bq_csz = max(bq_csz, target_bq // 2)
+        if _fits_tpv_and_vmem(target_bq, cand_bq_csz, bkv_sz):
+            bq_sz = target_bq
+            bq_csz = cand_bq_csz
+
+    # On long sequences where transposed P @ V is active and VMEM headroom
+    # permits, double bkv_sz to 4096 to halve KV-block pipeline drains.
+    boosted_bkv = _V7_TPV_BOOSTED_BKV_SZ
+    if (
+        max_kv >= _V7_TPV_MIN_KV_FOR_4K_BKV
+        and effective_max_q >= _V7_TPV_MIN_Q_FOR_4K_BKV
+        and boosted_bkv > bkv_sz
+        and boosted_bkv % page_size == 0
+        and boosted_bkv % aligned_bkv_csz == 0
+        and boosted_bkv // page_size <= _V7_TPV_MAX_PAGES_PER_BKV
+        and _fits_tpv_and_vmem(bq_sz, min(bq_csz, bq_sz), boosted_bkv)
+    ):
+        bkv_sz = boosted_bkv
+
+    return bq_sz, bq_csz, bkv_sz
+
+
 def get_default_block_sizes(
     q_dtype,
     kv_dtype,
@@ -3173,10 +3313,40 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    out_dtype: Any = None,
+    static_q_len: int | None = None,
+    kv_update_only: bool = False,
+    use_transposed_pv: bool = False,
+    vmem_limit_bytes: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
     Note the default block sizes are not necessarily optimal.
+
+    Args:
+        q_dtype: Query tensor dtype.
+        kv_dtype: KV cache tensor dtype.
+        actual_num_q_heads: Unpadded query head count.
+        actual_num_kv_heads: Unpadded KV head count.
+        head_dim: Head dimension (aligned to 128 internally).
+        page_size: KV cache page size in tokens.
+        max_num_tokens: Maximum batched query token count.
+        max_num_seqs: Maximum batched sequence count.
+        pages_per_seq: Maximum KV cache pages per sequence.
+        case: Execution regime (DECODE, PREFILL, or MIXED).
+        out_dtype: Optional accumulator/output dtype used to check transposed
+            P @ V eligibility on TPU v7; defaults to q_dtype when None.
+        static_q_len: Optional static query length for chunked prefill or
+            decode; None for dynamic ragged lengths.
+        kv_update_only: If True, attention is skipped so TPV tile boosts are
+            disabled.
+        use_transposed_pv: If True, allow TPU v7 TPV block-size boosts when
+            the transposed P @ V path is eligible and fits the VMEM budget.
+        vmem_limit_bytes: Optional VMEM limit used to bound TPU v7 TPV tile
+            boosts; defaults to pltpu.get_tpu_info().vmem_capacity_bytes.
+
+    Returns:
+        Mapping with keys bq_sz, bkv_sz, bq_csz, and bkv_csz.
     """
     tpu_version = get_tpu_version()
 
@@ -3215,6 +3385,28 @@ def get_default_block_sizes(
                 bkv_sz = min(2048, max_kv)
                 bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
+                if use_transposed_pv:
+                    bq_sz, bq_csz, bkv_sz = _maybe_boost_v7_tpv_block_sizes(
+                        tpu_version=tpu_version,
+                        case=case,
+                        q_dtype=q_dtype,
+                        kv_dtype=kv_dtype,
+                        out_dtype=out_dtype,
+                        actual_num_q_heads=actual_num_q_heads,
+                        actual_num_kv_heads=actual_num_kv_heads,
+                        num_q_heads_per_kv_head_p2=num_q_heads_per_kv_head,
+                        head_dim=head_dim,
+                        page_size=page_size,
+                        max_q=max_q,
+                        max_kv=max_kv,
+                        static_q_len=static_q_len,
+                        kv_update_only=kv_update_only,
+                        vmem_limit_bytes=vmem_limit_bytes,
+                        bq_sz=bq_sz,
+                        bkv_sz=bkv_sz,
+                        bq_csz=bq_csz,
+                        bkv_csz=bkv_csz,
+                    )
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
@@ -3601,7 +3793,7 @@ def ragged_paged_attention(
 
         return run(scalar_prefetches, q, kv, kv_cache)
 
-    def _prepare_block_sizes(block_sizes, case):
+    def _prepare_block_sizes(block_sizes, case, static_q_len=None):
         if block_sizes is None:
             return get_default_block_sizes(
                 q.dtype,
@@ -3614,6 +3806,11 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                out_dtype=out_dtype,
+                static_q_len=static_q_len,
+                kv_update_only=kv_update_only,
+                use_transposed_pv=use_transposed_pv,
+                vmem_limit_bytes=vmem_limit_bytes,
             )
         return {
             "bq_sz": block_sizes[0],
@@ -3626,7 +3823,7 @@ def ragged_paged_attention(
     q, kv_cache = run_rpa_kernel(
         q,
         kv_cache,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
+        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE, static_q_len=1),
         static_q_len=1,
         case=RpaCase.DECODE,
     )
@@ -3635,7 +3832,9 @@ def ragged_paged_attention(
         q, kv_cache = run_rpa_kernel(
             q,
             kv_cache,
-            **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
+            **_prepare_block_sizes(
+                p_block_sizes, RpaCase.PREFILL, static_q_len=chunk_prefill_size
+            ),
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
@@ -3643,7 +3842,7 @@ def ragged_paged_attention(
     q, kv_cache = run_rpa_kernel(
         q,
         kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED, static_q_len=None),
         static_q_len=None,
         case=RpaCase.MIXED,
     )
