@@ -448,6 +448,51 @@ def test_tier_flag_without_capable_connector_falls_back_to_local_cache():
     assert _ids(scheduler.waiting) == ["warm", "cold"]
 
 
+def test_lookup_ttl_uses_monotonic_clock_independently_of_wall_clock():
+    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 0.5)]
+    scheduler, cache = _scheduler(requests, {"warm": 99_000}, aging=10_000.0)
+    scheduler._order_waiting(now=1.0, now_mono=10.0)
+    assert _ids(scheduler.waiting) == ["warm", "cold"]
+    assert cache.lookups == 2
+
+    # Wall clock jumps forward past TTL (and past cold's aging bound), while
+    # monotonic clock stays within TTL: cached lookup is reused (no re-probe)
+    # even though aging uses wall-clock ``now``.
+    cache.warmth = {"warm": 0, "cold": 99_000}
+    scheduler._order_waiting(now=200.0, now_mono=12.0)
+    assert cache.lookups == 2
+    assert _ids(scheduler.waiting) == ["cold", "warm"]
+
+    # Once monotonic clock passes TTL, lookups refresh from the cache.
+    ttl = pp_chunk_scheduler._WARM_FIRST_LOOKUP_TTL_S
+    scheduler._order_waiting(now=200.0, now_mono=10.0 + ttl)
+    assert cache.lookups == 4
+    assert scheduler._uncached["cold"][0] == 1_000
+    assert scheduler._uncached["warm"][0] == 100_000
+
+
+def test_tier_probe_is_skipped_when_prefix_caching_is_disabled():
+    probed: list[str] = []
+
+    class _TierConnector:
+        def peek_external_prefix_tokens(self, request, local_tokens):
+            probed.append(request.request_id)
+            return 90_000
+
+    reqs = [_request("long", 90_000, 0.0), _request("short", 30_000, 1.0)]
+    scheduler, cache = _scheduler(
+        reqs,
+        {"long": 89_000},
+        enable_caching=False,
+        connector=_TierConnector(),
+        connector_warmth=True,
+    )
+    scheduler._order_waiting(now=2.0)
+    assert probed == []
+    assert cache.lookups == 0
+    assert _ids(scheduler.waiting) == ["short", "long"]
+
+
 def test_prefix_warmth_lookup_failure_treats_requests_as_cold():
     class _BrokenCache:
         def find_longest_cache_hit(self, block_hashes, max_len):
@@ -495,17 +540,25 @@ def _seed_prefix_cache(scheduler, shared_prefix, hasher) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "warm_arrival,clock,expected_head",
+    [
+        # Unaged: warm_new arrives within cold's aging bound -> promoted.
+        (0.5, 0.5, "warm_new"),
+        # Aged: cold (48 uncached, t=0) vs warm_new (16 uncached, t=100) at
+        # aging=10 tokens/s (bound 3.2s) -> cold stays ahead of warm_new.
+        (100.0, 100.0, "cold"),
+    ],
+)
 def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
-    _real_model_config, monkeypatch
+    _real_model_config, monkeypatch, warm_arrival, clock, expected_head
 ):
     monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", "10.0")
     shared_prompt = list(range(100, 148))
 
-    # Case 1: unaged — warm_new arrives shortly after cold_fresh (within the
-    # aging bound) and must be promoted ahead of cold_fresh on the real
-    # scheduler. With block_size=16 and a 48-token prompt,
-    # get_max_cache_hit_length() == 47 gives a 32-token hit (16 uncached).
-    sched_promote, hasher = _build_real_scheduler(
+    # With block_size=16 and a 48-token prompt, get_max_cache_hit_length() == 47
+    # gives a 32-token hit (16 uncached tokens).
+    scheduler, hasher = _build_real_scheduler(
         _real_model_config,
         scheduler_cls=TpuPipelineChunkScheduler,
         max_num_seqs=1,
@@ -514,63 +567,26 @@ def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
         cache_aware_admission_window=16,
         cache_aware_admission_threshold=0.0,
     )
-    _seed_prefix_cache(sched_promote, shared_prompt, hasher)
-    cold_fresh = _make_real_request(
-        "cold_fresh", 48, hasher, seed=5, max_tokens=1, arrival_time=0.0
+    _seed_prefix_cache(scheduler, shared_prompt, hasher)
+    cold = _make_real_request(
+        "cold", 48, hasher, seed=5, max_tokens=1, arrival_time=0.0
     )
-    warm_promote = _make_real_request(
+    warm = _make_real_request(
         "warm_new",
         48,
         hasher,
         shared_prefix=shared_prompt,
         max_tokens=1,
-        arrival_time=0.5,
+        arrival_time=warm_arrival,
     )
-    sched_promote.add_request(cold_fresh)
-    sched_promote.add_request(warm_promote)
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
     with (
-        patch.object(pp_chunk_scheduler.time, "time", return_value=0.5),
-        patch.object(pp_chunk_scheduler.time, "monotonic", return_value=0.5),
+        patch.object(pp_chunk_scheduler.time, "time", return_value=clock),
+        patch.object(pp_chunk_scheduler.time, "monotonic", return_value=clock + 50.0),
     ):
-        step_promote = sched_promote.schedule()
-    assert not sched_promote._paw_scoring_broken
-    assert sched_promote._uncached["warm_new"][0] < len(shared_prompt)
-    assert list(step_promote.num_scheduled_tokens) == ["warm_new"]
-    assert sched_promote._wf_sorts == 1
-
-    # Case 2: aged — cold_aged (48 uncached, t=0) vs warm_new (16 uncached,
-    # t=100). At aging=10 tokens/s, cold_aged's bound is 3.2s, so it must stay
-    # ahead of warm_new (a base _reorder_waiting_by_cached_prefix pass would
-    # have wrongly promoted warm_new ahead of it).
-    sched_aged, hasher_aged = _build_real_scheduler(
-        _real_model_config,
-        scheduler_cls=TpuPipelineChunkScheduler,
-        max_num_seqs=1,
-        max_num_batched_tokens=128,
-        async_scheduling=False,
-        cache_aware_admission_window=16,
-        cache_aware_admission_threshold=0.0,
-    )
-    _seed_prefix_cache(sched_aged, shared_prompt, hasher_aged)
-    cold_aged = _make_real_request(
-        "cold_aged", 48, hasher_aged, seed=5, max_tokens=1, arrival_time=0.0
-    )
-    warm_late = _make_real_request(
-        "warm_new",
-        48,
-        hasher_aged,
-        shared_prefix=shared_prompt,
-        max_tokens=1,
-        arrival_time=100.0,
-    )
-    sched_aged.add_request(cold_aged)
-    sched_aged.add_request(warm_late)
-    with (
-        patch.object(pp_chunk_scheduler.time, "time", return_value=100.0),
-        patch.object(pp_chunk_scheduler.time, "monotonic", return_value=100.0),
-    ):
-        step_aged = sched_aged.schedule()
-    assert not sched_aged._paw_scoring_broken
-    assert sched_aged._uncached["warm_new"][0] < len(shared_prompt)
-    assert list(step_aged.num_scheduled_tokens) == ["cold_aged"]
-    assert sched_aged._wf_sorts == 1
+        step = scheduler.schedule()
+    assert not scheduler._paw_scoring_broken
+    assert scheduler._uncached["warm_new"][0] < len(shared_prompt)
+    assert list(step.num_scheduled_tokens) == [expected_head]
+    assert scheduler._wf_sorts == 1

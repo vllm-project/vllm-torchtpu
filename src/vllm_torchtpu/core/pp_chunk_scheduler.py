@@ -207,19 +207,25 @@ class TpuPipelineChunkScheduler(Scheduler):
         cached = self._uncached.get(request.request_id)
         if cached is not None and now - cached[1] < _WARM_FIRST_LOOKUP_TTL_S:
             return cached[0]
-        warmth = self._prefix_warmth(request)
-        if self._tier is not None:
-            tier, ok = probe_external_prefix_warmth(
-                self._tier,
-                request,
-                warmth,
-                log_prefix="Pipeline chunk scheduler",
-            )
-            if not ok:
-                self._tier = None
-            elif tier > 0:
-                self._wf_tier_hits += 1
-                warmth += tier
+        if (
+            not self.kv_cache_manager.enable_caching
+            or request.get_max_cache_hit_length() <= 0
+        ):
+            warmth = 0
+        else:
+            warmth = self._prefix_warmth(request)
+            if self._tier is not None:
+                tier, ok = probe_external_prefix_warmth(
+                    self._tier,
+                    request,
+                    warmth,
+                    log_prefix="Pipeline chunk scheduler",
+                )
+                if not ok:
+                    self._tier = None
+                elif tier > 0:
+                    self._wf_tier_hits += 1
+                    warmth += tier
         uncached = max(request.num_tokens - warmth, 0)
         self._uncached[request.request_id] = (uncached, now)
         self._wf_lookups += 1
