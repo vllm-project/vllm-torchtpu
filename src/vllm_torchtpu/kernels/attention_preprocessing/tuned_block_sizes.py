@@ -22,9 +22,10 @@ class QBRopeConfig:
 
 
 # Head pairs (1024 FP8 columns each) of a decode Q-B call read from an
-# XLA-staged VMEM copy instead of streamed: XLA issues that copy only a few
-# microseconds before the call, so it holds what one DMA moves in that time.
-QB_RESIDENT_HEAD_PAIRS = 4
+# XLA-staged VMEM copy instead of streamed: XLA issues that copy only about a
+# microsecond before the call, so it holds what one DMA moves in that time.
+# Four pairs (5.2 MB) left 1.4-1.7 us of the copy exposed per layer.
+QB_RESIDENT_HEAD_PAIRS = 2
 
 
 @dataclasses.dataclass(frozen=True)
