@@ -1142,6 +1142,17 @@ class TestTpuPlatform:
         with pytest.raises(NotImplementedError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    # The CUSTOM backend resolves LBNHC even with block-major KV.
+    def test_nixl_rejects_block_major_kv_on_an_lbnhc_layout(self, monkeypatch):
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_buffer_device="cpu"),
+            parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
+        )
+        TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+        monkeypatch.setattr(tpu_platform.envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+        with pytest.raises(NotImplementedError, match="VLLM_TPU_BLOCK_MAJOR_KV=1"):
+            TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+
     @pytest.mark.parametrize("field", _KV_SHARDING_SIZES)
     def test_nixl_rejects_kv_sharded_across_devices(self, field):
         config = SimpleNamespace(

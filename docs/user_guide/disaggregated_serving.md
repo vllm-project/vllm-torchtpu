@@ -272,7 +272,9 @@ Upstream vLLM's `NixlConnector` runs on TPU in host-buffer mode. A TPU instance 
 * `NixlConnector` is the top-level `kv_connector`, not a `TPUMultiConnector` child.
 * The KV cache sits on one device (TP, PP, DCP and PCP all 1) in the LBNHC layout, with `VLLM_TPU_BLOCK_MAJOR_KV` unset.
 
-Both peers must use the same block size (128 tokens for `Qwen/Qwen3-8B` on TPU v7x; pass `--block-size 128` on the GPU side) and the same host-buffer layout. GPU vLLM's `NixlConnector` defaults to LBHNC, so set `"enable_permute_local_kv": true` on the TPU side to match it. Two TPU peers work with the flag set on both or on neither. The handshake's compatibility hash covers the vLLM version and attention backend, which differ between a TPU and a GPU build, so a mixed pair also needs `"enforce_handshake_compat": false` on both sides.
+After model load, the runner also rejects KV caches other than the unpadded 5-D ragged paged attention cache, such as MLA and Mamba caches, KV heads padded to the dtype packing, and head_dim 64.
+
+Both peers must use the same block size and the same host-buffer layout. The TPU page size depends on `--max-model-len`, and is 128 tokens above 8192, so pass the GPU the same `--block-size`. GPU vLLM's `NixlConnector` defaults to LBHNC, so set `"enable_permute_local_kv": true` on the TPU side to match it. Two TPU peers work with the flag set on both or on neither. The handshake's compatibility hash covers the vLLM version and attention backend, which differ between a TPU and a GPU build, so a mixed pair also needs `"enforce_handshake_compat": false` on both sides.
 
 A TPU decode instance for a GPU prefill instance:
 

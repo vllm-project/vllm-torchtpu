@@ -1263,6 +1263,14 @@ class TpuPlatform(Platform):
                 f"resolved to {layout.name}. Set VLLM_KV_CACHE_LAYOUT=NHD and "
                 "leave VLLM_TPU_BLOCK_MAJOR_KV unset."
             )
+        # The CUSTOM backend reports LBNHC even with block-major KV, so the layout
+        # check above does not catch it.
+        if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+            raise NotImplementedError(
+                "NixlConnector on TPU needs per-layer KV caches, but "
+                "VLLM_TPU_BLOCK_MAJOR_KV=1 makes them slices of one shared bundle. "
+                "Unset VLLM_TPU_BLOCK_MAJOR_KV, or use TPURaidenConnector."
+            )
         pc = vllm_config.parallel_config
         sharding = {
             "tensor_parallel_size": pc.tensor_parallel_size,
