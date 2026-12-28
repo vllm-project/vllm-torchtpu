@@ -200,12 +200,14 @@ class TestPostfwdFused:
         assert runner._postfwd_fused_out is None
         assert fallback_seq.tolist() == [8, 10, 10]
 
-    def test_prepare_inputs_runs_postfwd_fused_path(self):
+    @pytest.mark.parametrize("uses_mrope", [False, True])
+    def test_prepare_inputs_runs_postfwd_fused_path(self, uses_mrope):
         runner = _make_runner(
             num_computed_tokens=[10, 20],
             prompt_tokens=[8, 16],
             scheduled_tokens=[2, 2],
             token_paddings=[4],
+            uses_mrope=uses_mrope,
             pcp_size=1,
             max_num_reqs=2,
         )
@@ -237,14 +239,24 @@ class TestPostfwdFused:
 
         TPUModelRunner._prepare_inputs(runner, sched, 0, 2, 2)
 
-        assert runner._postfwd_stats == [1, 0]
         assert runner._attn_metadata_builder_ctx.seq_lens.tolist() == [11, 22]
-        assert runner.position_ids.tolist() == [9, 10, 20, 21]
-        assert runner._postfwd_fused_out is not None
-        start_idx, fused_ids, fused_drafts = runner._postfwd_fused_out
-        assert start_idx == 0
-        assert fused_ids.tolist() == [110, 501, 220, 601]
-        assert fused_drafts.tolist() == [501, 601]
+        if uses_mrope:
+            assert runner._postfwd_stats == [0, 0]
+            assert runner._postfwd_fused_out is None
+            assert runner.position_ids.shape == (3, 4)
+            assert runner.position_ids.tolist() == [
+                [-1, 0, 2, 3],
+                [999, 1000, 1002, 1003],
+                [1999, 2000, 2002, 2003],
+            ]
+        else:
+            assert runner._postfwd_stats == [1, 0]
+            assert runner.position_ids.tolist() == [9, 10, 20, 21]
+            assert runner._postfwd_fused_out is not None
+            start_idx, fused_ids, fused_drafts = runner._postfwd_fused_out
+            assert start_idx == 0
+            assert fused_ids.tolist() == [110, 501, 220, 601]
+            assert fused_drafts.tolist() == [501, 601]
 
     def test_unwarmed_serving_shape_skips_subst_indices_staging(self):
         runner = _make_postfwd_runner(warmup_done=True)
