@@ -827,6 +827,10 @@ def shared_down_refusal(runner: Any) -> str | None:
         or getattr(runner.moe_config, "is_sequence_parallel", False)
     ):
         return "the runner transforms, gates or splits the experts' rows"
+    if getattr(runner.moe_config, "dp_size", 1) != 1:
+        # The runner would gather the op's rows over DP and sum its output back
+        # (naive dispatch/combine), counting the shared expert dp_size times.
+        return f"data parallel (dp {runner.moe_config.dp_size})"
     scale = float(runner.routed_scaling_factor)
     if float(torch.tensor(scale, dtype=torch.bfloat16)) != scale:
         return f"routed_scaling_factor {scale} is not exact in bf16"

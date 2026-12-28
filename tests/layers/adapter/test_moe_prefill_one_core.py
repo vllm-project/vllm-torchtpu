@@ -1168,7 +1168,7 @@ def _shared_runner(qm, layer, scale=SCALE, **down_over):
         routed_input_transform=None,
         routed_output_transform=None,
         shared_expert_gate=None,
-        moe_config=SimpleNamespace(is_sequence_parallel=False),
+        moe_config=SimpleNamespace(is_sequence_parallel=False, dp_size=1),
         _select_forward=lambda: "forward without a shared expert",
     )
 
@@ -1238,6 +1238,18 @@ def test_shared_down_admits_a_tp_slice_the_runner_reduces(
     assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
     runner = _shared_runner(qm, layer, tp_size=2, reduce_results=False)
     assert mod.shared_down_refusal(runner) is None
+
+
+@needs_fp4
+def test_shared_down_refuses_data_parallel(kernel, captured_jax_op, v7x_vmem):
+    """Under DP the runner gathers the op's rows and sums its output over the DP
+    group, which would add the shared expert's output dp_size times."""
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    runner = _shared_runner(qm, layer)
+    runner.moe_config.dp_size = 2
+    assert "data parallel" in mod.shared_down_refusal(runner)
 
 
 @needs_fp4
