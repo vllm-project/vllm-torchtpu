@@ -69,6 +69,7 @@ def _runner(seen, speculative=False):
     runner = SimpleNamespace(
         num_reqs_paddings=PADDINGS,
         num_tokens_paddings=VERIFY_PADDINGS,
+        max_num_reqs=PADDINGS[-1],
         device=torch.device("cpu"),
         model_config=SimpleNamespace(max_logprobs=5),
         _hidden_states_dtype=torch.float32,
@@ -85,7 +86,7 @@ def _runner(seen, speculative=False):
         ),
         structured_decoding_manager=manager,
         speculative_config=(
-            SimpleNamespace(num_speculative_tokens=3) if speculative else None
+            SimpleNamespace(num_speculative_tokens=7) if speculative else None
         ),
         _mtp_prefill_only=False,
         _greedy_head_owner=None,

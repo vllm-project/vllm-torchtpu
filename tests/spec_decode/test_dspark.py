@@ -191,13 +191,15 @@ def _host_draft_probs_gather(monkeypatch):
     )
 
 
-def _verify_md(draft_lengths, paddings=(8, 16)):
+def _verify_md(p, draft_lengths, paddings=(8, 16)):
     """The verify chunk metadata get_spec_decode_metadata builds for
     requests with these draft counts."""
     runner = mock.MagicMock()
     runner.device = torch.device("cpu")
     runner.arange_np = np.arange(64, dtype=np.int32)
     runner.num_tokens_paddings = list(paddings)
+    runner.max_num_reqs = p.runner.max_num_reqs
+    runner.speculative_config = p.runner.speculative_config
     num_draft_tokens = np.asarray(draft_lengths, dtype=np.int32)
     cu_num_scheduled = np.cumsum(num_draft_tokens + 1, dtype=np.int32)
     runner.input_ids_cpu = torch.zeros(int(cu_num_scheduled[-1]), dtype=torch.int32)
@@ -207,7 +209,7 @@ def _verify_md(draft_lengths, paddings=(8, 16)):
 
 
 def _gather(p, req_ids, draft_lengths):
-    md = _verify_md(draft_lengths)
+    md = _verify_md(p, draft_lengths)
     return p.gather_draft_probs(
         req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
     )

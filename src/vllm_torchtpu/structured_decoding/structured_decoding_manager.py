@@ -68,21 +68,11 @@ class StructuredDecodingManager:
             if runner.speculative_config is not None
             else 0
         )
-        # Only needed with speculative decoding:
-        # one row per draft position of the chunk's target_logits, which is
-        # padded to a num-tokens bucket (up to max_num_reqs * (1 + K) rows).
-        # Prefill-only MTP skips _precompile_rejection_sampler(), so we
-        # skip it here as well.
+        # Verify metadata and the target masks must use the same row buckets.
         if runner.speculative_config is not None and not runner._mtp_prefill_only:
-            from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+            from vllm_torchtpu.runner.tpu_runner import _spec_verify_paddings
 
-            num_spec_tokens = runner.speculative_config.num_speculative_tokens
-            needed = runner.max_num_reqs * (1 + num_spec_tokens)
-            paddings = runner.num_tokens_paddings
-            # Use min here is because needed can exceed max_num_batched_tokens
-            # (which is the largest bucket), and target_logits rows never exceed
-            # the largest bucket.
-            max_target_rows = _get_padded_token_len(paddings, min(needed, paddings[-1]))
+            max_target_rows = _spec_verify_paddings(runner)[-1]
             self.target_grammar_bitmask_cpu = torch.zeros(
                 (max_target_rows, num_words),
                 dtype=torch.int32,

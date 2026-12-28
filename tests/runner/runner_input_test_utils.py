@@ -602,6 +602,8 @@ def _fresh_metadata_manager(device, input_ids, num_tokens_paddings=(8, 16, 32, 6
     mock_runner.device = device
     mock_runner.arange_np = np.arange(num_tokens_paddings[-1] + 1, dtype=np.int32)
     mock_runner.num_tokens_paddings = list(num_tokens_paddings)
+    mock_runner.max_num_reqs = num_tokens_paddings[-1]
+    mock_runner.speculative_config = SimpleNamespace(num_speculative_tokens=7)
     mock_runner.input_ids_cpu = input_ids
     mock_runner._unfenced_h2d_sources = []
     mock_runner._registered_h2d_sources = set()

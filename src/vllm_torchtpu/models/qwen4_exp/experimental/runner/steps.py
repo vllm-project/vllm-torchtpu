@@ -70,9 +70,7 @@ from vllm_torchtpu.runner import (
     token_id_logprobs,
 )
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, VerifyChunk
-from vllm_torchtpu.runner.tpu_runner import (
-    _get_padded_token_len,
-)
+from vllm_torchtpu.runner.tpu_runner import _spec_verify_paddings
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -428,14 +426,9 @@ class RunnerSteps(ModelHooks):
             runner.speculative_config is not None
             and model_features.current().warm_spec_logits_lengths
         ):
-            k = runner.speculative_config.num_speculative_tokens
-            max_logits_len = _get_padded_token_len(
-                runner.num_tokens_paddings,
-                min(runner.max_num_reqs * (k + 1), runner.num_tokens_paddings[-1]),
-            )
             warmed = set(runner.num_reqs_paddings)
-            for length in runner.num_tokens_paddings:
-                if length > max_logits_len or length in warmed:
+            for length in _spec_verify_paddings(runner):
+                if length in warmed:
                     continue
                 for num_tokens in runner.num_tokens_paddings:
                     if num_tokens >= length:
@@ -533,18 +526,8 @@ class RunnerSteps(ModelHooks):
             plan.value("VLLM_TPU_VERIFY_FUSED") or self._candidate_bounds is not None
         ):
             return
-        assert self.runner.speculative_config is not None
-        k = self.runner.speculative_config.num_speculative_tokens
-        max_logits_len = _get_padded_token_len(
-            self.runner.num_tokens_paddings,
-            min(
-                self.runner.max_num_reqs * (k + 1), self.runner.num_tokens_paddings[-1]
-            ),
-        )
         with self.runner._precompile_timed("verify_fused"):
-            for num_tokens in self.runner.num_tokens_paddings:
-                if num_tokens > max_logits_len:
-                    break
+            for num_tokens in _spec_verify_paddings(self.runner):
                 # dtypes mirror get_spec_decode_metadata.
                 dummy_logits = torch.zeros(
                     (num_tokens, self.runner.vocab_size),
@@ -1309,7 +1292,12 @@ class RunnerSteps(ModelHooks):
         # can hand it (into a scratch copy, so warmup leaves the live
         # offsets untouched).
         projections: list = [None]
-        if plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS"):
+        # A verify-only bucket has no matching backbone hidden-state shape.
+        fold_projection = (
+            plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS")
+            and num_tokens in self.runner.num_tokens_paddings
+        )
+        if fold_projection:
             projections.append(
                 (
                     torch.zeros(
@@ -1354,7 +1342,7 @@ class RunnerSteps(ModelHooks):
         drafter = self._folder_async_drafter()
         if (
             plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED")
-            and plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS")
+            and fold_projection
             and drafter is not None
         ):
             seeds += [

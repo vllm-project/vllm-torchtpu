@@ -562,6 +562,7 @@ def test_update_states_tracks_preempted_requests_again_on_resume(monkeypatch):
 def _precompile_runner(speculative_config, mtp_prefill_only):
     runner = object.__new__(TPUModelRunner)
     runner.num_reqs_paddings = [8, 16]
+    runner.max_num_reqs = runner.num_reqs_paddings[-1]
     runner.num_tokens_paddings = [16, 32, 64, 128]
     runner.speculative_config = speculative_config
     runner._mtp_prefill_only = mtp_prefill_only
@@ -582,7 +583,7 @@ def _precompile_runner(speculative_config, mtp_prefill_only):
     "speculative_config, mtp_prefill_only, expected",
     [
         (None, False, [8, 16]),
-        (object(), False, [8, 16, 32, 64]),
+        (SimpleNamespace(num_speculative_tokens=3), False, [8, 16, 32, 64]),
         # PP > 1 (or PCP) producer: drafts over prefill chunks only, no verify.
         (object(), True, [8, 16]),
     ],
@@ -608,7 +609,7 @@ def test_precompile_covers_the_mask_calls_serving_makes():
     structured row) use the stop-id width and dtypes that were precompiled.
     Both sides take their logits from `_dummy_logits` here, so the logits
     dtype itself is not compared."""
-    runner = _precompile_runner(object(), False)
+    runner = _precompile_runner(SimpleNamespace(num_speculative_tokens=3), False)
     calls = set()
     mask, restore = min_tokens.mask_stop_tokens, min_tokens.restore_all_masked_rows
 

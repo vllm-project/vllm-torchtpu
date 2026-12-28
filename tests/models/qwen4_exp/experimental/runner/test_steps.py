@@ -707,8 +707,10 @@ class _TpuOffsets:
         return "scratch"
 
 
-@pytest.mark.parametrize("folds", [False, True])
-def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds):
+@pytest.mark.parametrize(
+    "folds,pads", [(False, [8, 16]), (True, [8, 16]), (True, [8, 64])]
+)
+def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds, pads):
     """`_precompile_candidate_verify` at one bucket: the plain program, and
     with the folds on the folded projection (hidden rows) at every read-offset
     slot-group set and every async seed key, plus the plain program with the
@@ -729,6 +731,7 @@ def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds)
     monkeypatch.setattr(steps, "synchronize_tensors", lambda *a: None)
     seed_keys = [("ignored", "a"), ("ignored", "b")]
     s = _steps(
+        num_tokens_paddings=pads,
         model_config=SimpleNamespace(get_hidden_size=lambda: 8),
         _hidden_states_dtype=torch.bfloat16,
         device=torch.device("cpu"),
@@ -765,6 +768,10 @@ def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds)
     ro = ("scratch", [(6,), (6,)])
     if not folds:
         assert calls == [((16, 32), None, None, None)]
+        return
+    if 16 not in pads:
+        # No 16-row hidden states for the folded projection or its async seed.
+        assert calls == [((16, 32), None, None, None), ((16, 32), ro, None, None)]
         return
     assert calls == [
         ((16, 32), None, None, None),
