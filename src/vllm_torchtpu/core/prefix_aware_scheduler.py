@@ -15,11 +15,11 @@
 
 Promotes the waiting request with the fewest uncached prompt tokens within a
 lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
-decoders ahead of partial prefills, promotes in both waiting queues and logs
-telemetry; see docs/user_guide/disaggregated_serving.md. Enable with
-``--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``;
-not on a pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing
-off.
+decoders ahead of partial prefills, promotes in both waiting queues, memoises
+prefix-cache lookups across steps and logs telemetry; see
+docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
+vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
+pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
 """
 
 import time
@@ -35,6 +35,8 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_torchtpu.core import prefix_change_log
+
 logger = init_logger("vllm." + __name__)
 
 _LOG_EVERY = 1000
@@ -45,6 +47,16 @@ _SMALL_STEP_BLOCKS = 2
 # Priority tiers: lower values admit earlier.
 _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
+
+
+def _hit_signature(result) -> tuple:
+    """Comparable form of a find_longest_cache_hit result (block ids)."""
+    blocks = result[0]
+    try:
+        ids = tuple(tuple(getattr(b, "block_id", b) for b in group) for group in blocks)
+    except TypeError:
+        ids = None
+    return (result[1], result[2] if len(result) > 2 else None, ids)
 
 
 _WAITING_STATUSES = (RequestStatus.WAITING, RequestStatus.PREEMPTED)
@@ -80,12 +92,115 @@ class PrefixAwareScheduler(AsyncScheduler):
             and kv_transfer_config.is_kv_consumer
             and not kv_transfer_config.is_kv_producer
         )
+        self._memo_xstep = False
+        if self._is_kv_consumer:
+            self._enable_memo_xstep()
 
         logger.info(
-            "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s)",
+            "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
+            "memo_xstep=%s)",
             self.WINDOW,
             self._is_kv_consumer,
+            self._memo_xstep,
         )
+
+    # Cross-step memo of find_longest_cache_hit: a result is reused only while
+    # none of the hashes it probed was logged after its epoch, so it equals a
+    # fresh lookup; the first _MEMO_VERIFY_REUSES reuses are re-checked.
+    _MEMO_LOG_CAP = 65536
+    _MEMO_VERIFY_REUSES = 64
+
+    def _enable_memo_xstep(self) -> None:
+        """Opts this scheduler's block pool into the prefix-cache epoch and
+        change log, unless a KV cache manager reads another pool.
+        """
+        self._memo_xstep = False
+        self._memo_hits = 0
+        self._memo_computes = 0
+        self._memo_verified = 0
+        self._memo_verify_left = self._MEMO_VERIFY_REUSES
+        kvm = self.kv_cache_manager
+        pool = kvm.block_pool
+        # find_longest_cache_hit asks each group's manager's own pool; a
+        # private pool (vLLM's HiSparse host pool) is neither counted nor
+        # logged, so the memo stays off.
+        if any(m.block_pool is not pool for m in kvm.coordinator.single_type_managers):
+            return
+        self._memo_xstep = prefix_change_log.enable_epoch(
+            pool
+        ) and prefix_change_log.enable(pool)
+
+    def _memo_trim_log(self) -> None:
+        prefix_change_log.trim(self.kv_cache_manager.block_pool, self._MEMO_LOG_CAP)
+
+    def _memo_still_exact(self, cached, epoch: int) -> bool:
+        """True iff no hash probed by ``cached`` changed since its epoch."""
+        if len(cached) < 6 or cached[4] is None or cached[0] > epoch:
+            return False
+        return prefix_change_log.unchanged_since(
+            self.kv_cache_manager.block_pool, cached[4], cached[0]
+        )
+
+    def _memo_get(self, request: Request, epoch: int | None, max_len: int):
+        """Return a still-exact memo tuple for ``request`` or None."""
+        if epoch is None:
+            return None
+        cached = getattr(request, "_paw_hit_cache", None)
+        if cached is None or cached[1] != max_len:
+            return None
+        if cached[0] == epoch:
+            return cached
+        if not getattr(self, "_memo_xstep", False):
+            return None
+        if len(cached) < 6 or cached[5] != len(request.block_hashes):
+            return None
+        if not self._memo_still_exact(cached, epoch):
+            return None
+        if self._memo_verify_left > 0:
+            self._memo_verify_left -= 1
+            fresh = self._memo_compute(request, epoch, max_len)
+            if _hit_signature(fresh[2]) != _hit_signature(cached[2]):
+                logger.error(
+                    "PrefixAwareScheduler: cross-step memo mismatch for %s "
+                    "(memo=%s fresh=%s); disabling the cross-step memo.",
+                    getattr(request, "request_id", "?"),
+                    _hit_signature(cached[2])[:2],
+                    _hit_signature(fresh[2])[:2],
+                )
+                self._memo_xstep = False
+                # Nothing trims the change log once the memo is off.
+                prefix_change_log.disable(self.kv_cache_manager.block_pool)
+                return fresh
+            self._memo_verified += 1
+            return fresh
+        cached = (epoch,) + cached[1:]
+        cast(Any, request)._paw_hit_cache = cached
+        self._memo_hits += 1
+        return cached
+
+    def _memo_compute(self, request: Request, epoch: int | None, max_len: int):
+        kvm = self.kv_cache_manager
+        record = epoch is not None and getattr(self, "_memo_xstep", False)
+        probes = None
+        if record:
+            result, probes = prefix_change_log.record_probes(
+                kvm.block_pool,
+                kvm.coordinator.find_longest_cache_hit,
+                request.block_hashes,
+                max_len,
+            )
+            if isinstance(result, tuple) and isinstance(result[0], tuple):
+                result = (tuple(tuple(b) for b in result[0]),) + result[1:]
+        else:
+            result = kvm.coordinator.find_longest_cache_hit(
+                request.block_hashes, max_len
+            )
+        warmth = int(result[1])
+        self._memo_computes = getattr(self, "_memo_computes", 0) + 1
+        cached = (epoch, max_len, result, warmth, probes, len(request.block_hashes))
+        if epoch is not None:
+            cast(Any, request)._paw_hit_cache = cached
+        return cached
 
     def _note_waiting_stop(self, request: Request, reason: str) -> None:
         """Records why the waiting loop stopped at ``request`` (first stop of
@@ -112,6 +227,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._step_wait_event = None
         # Every waiting queue, async_kv_waiting included.
         waiting_at_start = self.get_request_counts()[1]
+        if getattr(self, "_memo_xstep", False):
+            self._memo_trim_log()
         try:
             # Warmest-first promotion, once per step, before vLLM's waiting
             # scan (vLLM's own reorder runs only with cache_aware_window set).
@@ -132,6 +249,17 @@ class PrefixAwareScheduler(AsyncScheduler):
                     out.total_num_scheduled_tokens,
                     self._admission_telemetry(stop),
                 )
+                if getattr(self, "_memo_xstep", False) or getattr(
+                    self, "_memo_computes", 0
+                ):
+                    logger.info(
+                        "paw-memo telemetry: xstep=%s xstep_hits=%d computes=%d "
+                        "verified=%d",
+                        getattr(self, "_memo_xstep", False),
+                        getattr(self, "_memo_hits", 0),
+                        getattr(self, "_memo_computes", 0),
+                        getattr(self, "_memo_verified", 0),
+                    )
             return out
         finally:
             self._step_wait_event = None
@@ -228,6 +356,22 @@ class PrefixAwareScheduler(AsyncScheduler):
         """The scheduler's KV cache block size in tokens."""
         return self.block_size
 
+    def _get_prefix_cache_epoch(self) -> int | None:
+        """Return the prefix-cache mutation epoch of the block pool, or None
+        when the pool does not count mutations (see
+        ``prefix_change_log.enable_epoch``)."""
+        block_pool = getattr(self.kv_cache_manager, "block_pool", None)
+        if block_pool is None:
+            return None
+        d = getattr(block_pool, "__dict__", None)
+        if not isinstance(d, dict):
+            return None
+        # Without the epoch counters the epoch never moves, and a same-epoch
+        # memo would be reused after the cache changed.
+        if not prefix_change_log.epoch_installed():
+            return None
+        return d.get(prefix_change_log.EPOCH)
+
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
         kvm = self.kv_cache_manager
@@ -238,11 +382,13 @@ class PrefixAwareScheduler(AsyncScheduler):
             return 0
         if request.num_computed_tokens > 0:
             return request.num_computed_tokens
+        epoch = self._get_prefix_cache_epoch()
         try:
-            result = kvm.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_hit
-            )
-            return int(result[1])
+            # A memo reuse can recompute the lookup to verify it.
+            cached = self._memo_get(request, epoch, max_hit)
+            if cached is not None:
+                return cached[3]
+            return self._memo_compute(request, epoch, max_hit)[3]
         except Exception:
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True
