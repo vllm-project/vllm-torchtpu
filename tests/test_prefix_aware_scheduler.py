@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import enum
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -22,8 +23,12 @@ from vllm.config import KVTransferConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
 
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    PrefixAwareScheduler,
+    is_waiting_status,
+)
 
 
 def _make_request(
@@ -260,6 +265,17 @@ def test_coordinator_failure_falls_back_to_fcfs():
     assert s._paw_scoring_broken is True
 
 
+def test_waiting_statuses_are_vllms_waiting_and_preempted():
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.WAITING))
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.PREEMPTED))
+    assert not is_waiting_status(SimpleNamespace(status=RequestStatus.RUNNING))
+    # A member of another enum is not one of vLLM's, whatever its name.
+    other = enum.Enum("Other", ["WAITING", "PREEMPTED"])
+    assert not is_waiting_status(SimpleNamespace(status=other.WAITING))
+    with pytest.raises(AttributeError):
+        is_waiting_status(SimpleNamespace())
+
+
 def _running_request(
     request_id: str, prompt: int, computed: int, num_tokens: int | None = None
 ) -> SimpleNamespace:
@@ -368,6 +384,186 @@ def test_no_step_token_cap_with_many_decoders(monkeypatch):
     s.schedule()
     assert seen["budget"] == 8192
     assert s.max_num_scheduled_tokens == 8192
+
+
+def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
+    """A decode-leg step that admits the only waiting request, from
+    ``kv_holding_waiting``, counts as a step with requests waiting, and the
+    telemetry line counts decoding and prefilling requests after the step,
+    as it counts running ones."""
+    from vllm_torchtpu.core import prefix_aware_scheduler
+
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("-inf")
+    loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
+    loading.num_prompt_tokens = 4000
+    loading.is_prefill_chunk = True
+    s.kv_holding_waiting.add_request(loading)
+    out = _step_output(total_num_scheduled_tokens=96)
+
+    def fake_schedule(self, *args, **kwargs):
+        self.kv_holding_waiting.remove(loading)
+        self.running.append(loading)
+        return out
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
+    lines = []
+    monkeypatch.setattr(
+        prefix_aware_scheduler.logger, "info", lambda msg, *a: lines.append(msg % a)
+    )
+    assert s.schedule() is out
+    (line,) = [x for x in lines if x.startswith("prefix-scheduler telemetry:")]
+    assert line.startswith("prefix-scheduler telemetry: decoding=1 prefilling=1 ")
+    assert "stop=drained " in line
+    # vLLM's own stats logger reports running, waiting and KV cache usage.
+    for field in ("running=", "waiting=", "pool_free="):
+        assert f" {field}" not in line
+    assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
+
+
+def test_a_step_with_requests_only_in_async_kv_waiting_is_waiting(monkeypatch):
+    """vLLM 0.34 keeps requests that may load KV asynchronously in
+    ``async_kv_waiting`` (with --max-num-inflight-kv-loads). A step that
+    leaves one there undeferred counts as a step with requests waiting: its
+    stop is not ``idle`` or ``drained``, and a short step is a small step."""
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("inf")  # no telemetry line resets the counters
+    # vLLM's requests are hashable, as the deferred set needs.
+    s.async_kv_waiting.add_request(object())
+    assert s.get_request_counts() == (1, 1)
+    s.schedule()
+    assert s._tm["stops"] == {"other": 1}
+    assert s._tm["small_steps_waiting"] == 1
+
+
+@pytest.mark.parametrize("field", ["preempted_req_ids", "total_num_scheduled_tokens"])
+def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, field):
+    """schedule() reads the step's preempted ids and scheduled tokens from
+    vLLM's SchedulerOutput directly, so a renamed field raises instead of
+    silently turning off the ``preempted`` and ``budget`` stops."""
+    assert field in {f.name for f in dataclasses.fields(SchedulerOutput)}
+    s, seen = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s.kv_holding_waiting.add_request(_make_request("w", num_tokens=4000))
+    fields = vars(_step_output(total_num_scheduled_tokens=96))
+    seen["out"] = SimpleNamespace(**{k: v for k, v in fields.items() if k != field})
+    with pytest.raises(AttributeError, match=field):
+        s.schedule()
+
+
+def test_waiting_loop_stop_reason_and_admission_telemetry():
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s.running = []
+    s.waiting = [object()]
+    s.kv_holding_waiting = []
+    s.async_kv_waiting = []
+    s.max_num_scheduled_tokens = 8192
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s.kv_cache_manager = _kv_manager_with_free_blocks(250)
+    out = _step_output(total_num_scheduled_tokens=640)
+
+    s._step_wait_event = None
+    assert s._waiting_loop_stop_reason(out, 1) == "other"
+    preempted = _step_output(total_num_scheduled_tokens=640, preempted_req_ids={"r"})
+    assert s._waiting_loop_stop_reason(preempted, 1) == "preempted"
+
+    # The first stop of a waiting request wins; running requests are ignored.
+    s._note_waiting_stop(SimpleNamespace(status=RequestStatus.RUNNING), "align0")
+    assert s._step_wait_event is None
+    s._note_waiting_stop(SimpleNamespace(status=RequestStatus.WAITING), "align0")
+    s._note_waiting_stop(SimpleNamespace(status=RequestStatus.WAITING), "later")
+    assert s._waiting_loop_stop_reason(out, 1) == "align0"
+
+    s._step_wait_event = None
+    assert s._waiting_loop_stop_reason(out, 1) == "other"
+    full = _step_output(total_num_scheduled_tokens=8192)
+    assert s._waiting_loop_stop_reason(full, 1) == "budget"
+    # A skipped request back in `waiting` is deferred, not unreached.
+    s.deferred_waiting = set(s.waiting)
+    assert s._waiting_loop_stop_reason(out, 1) == "drained"
+    s.deferred_waiting = set()
+    s.running = [object()] * 32
+    assert s._waiting_loop_stop_reason(out, 1) == "max_running"
+    s.running = []
+    s.waiting = []
+    assert s._waiting_loop_stop_reason(out, 0) == "idle"
+    # Undeferred requests in the other two queues are still waiting.
+    for queue in ("kv_holding_waiting", "async_kv_waiting"):
+        setattr(s, queue, [object()])
+        assert s._waiting_loop_stop_reason(out, 1) == "other"
+        s.deferred_waiting = set(getattr(s, queue))
+        assert s._waiting_loop_stop_reason(out, 1) == "drained"
+        s.deferred_waiting = set()
+        setattr(s, queue, [])
+
+    s.waiting = [object()]
+    s._record_step_telemetry(out, 3, "align0")
+    s._record_step_telemetry(out, 3, "align0")
+    s._record_step_telemetry(full, 0, "idle")
+    # Every waiting request got in: a short step is not a small step then.
+    s.waiting = []
+    s._record_step_telemetry(out, 2, "drained")
+    text = s._admission_telemetry("align0")
+    assert "stop=align0" in text
+    assert "pool_free=" not in text
+    assert "min_steps=4 min_small_steps_waiting=2" in text
+    assert "min_stops=align0:2,drained:1" in text
+    # The per-minute counters restart after each telemetry line.
+    text = s._admission_telemetry("idle")
+    assert "min_steps=0" in text and "min_stops=-" in text
+
+
+@pytest.mark.parametrize("chunk", [0, 640])
+def test_a_zero_mamba_aligned_chunk_is_the_waiting_stop(monkeypatch, chunk):
+    """The override returns vLLM's block-aligned chunk with every argument
+    passed on, and names ``align0`` as the step's waiting stop only when that
+    chunk is 0 tokens."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_split(self, *args):
+        seen.append(args)
+        return chunk
+
+    monkeypatch.setattr(Scheduler, "_mamba_block_aligned_split", base_split)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._mamba_block_aligned_split(request, 1000, 64, 128) == chunk
+    assert seen == [(request, 1000, 64, 128)]
+    assert s._step_wait_event == (None if chunk else "align0")
+
+
+def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
+    """vLLM 0.34 requeues a request whose chunk comes out 0 tokens after the
+    MTP lookahead reserve and keeps scanning, so that names no waiting stop:
+    the scheduler takes vLLM's reserve as is."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    monkeypatch.setattr(Scheduler, "_reserve_prefill_lookahead", lambda *a: 0)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._reserve_prefill_lookahead(request, 2048, 1000) == 0
+    assert s._step_wait_event is None
 
 
 def _init_with(monkeypatch, kv_transfer_config):
