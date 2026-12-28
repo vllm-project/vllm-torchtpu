@@ -469,7 +469,7 @@ def maybe_patch_gated_mlp(
         logger.warning_once(
             "tpu_fused_gated_mlp_fp8 is enabled, but architectures=%r are not "
             "allowlisted; keeping unfused gated MLP.",
-            sorted(archs),
+            tuple(sorted(archs)),
         )
         return False
 
