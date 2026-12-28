@@ -19,10 +19,10 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.spec_decode.ngram_proposer import (
+
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import (
     _find_longest_matched_ngram_and_propose_tokens,
 )
-
 from vllm_torchtpu.spec_decode.ngram_device import DeviceNgramProposer
 
 MAX_MODEL_LEN = 64

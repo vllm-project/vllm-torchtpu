@@ -257,12 +257,12 @@ class DeviceNgramProposer:
 
         A row is current only when the previous step's propose saw the same
         request there and appended its tokens, and the request was not
-        rescheduled from scratch (new under a reused id, or resumed). Every
-        other row (new, moved or re-added request) is stale.
+        rescheduled from scratch (new under a reused id, or resumed: vLLM
+        re-sends a resumed request as a new one). Every other row (new, moved
+        or re-added request) is stale.
         """
         input_batch = self.runner.input_batch
         rescheduled = {r.req_id for r in scheduler_output.scheduled_new_reqs}
-        rescheduled |= scheduler_output.scheduled_cached_reqs.resumed_req_ids
         return [
             row
             for row in range(input_batch.num_reqs)
