@@ -91,14 +91,17 @@ def _assert_bits_equal(got, want):
         assert not diff.any(), f"{diff.sum()} of {diff.size} elements differ"
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [1024, 2048, 2560, 3072, 3584, 4096])
-def test_bitwise_xla_chain_glm52(tpu, tokens):
-    operands = _operands(tokens, 6144, 2048, seed=tokens)
+@pytest.mark.parametrize("inter", [1024, 2048])  # GLM-5.2's shared I at TP2 / TP1
+def test_bitwise_xla_chain_glm52(tpu, tokens, inter):
+    operands = _operands(tokens, 6144, inter, seed=tokens)
     got = jax.jit(sgu.shared_gate_up_quant)(*operands)
     _assert_bits_equal(got, _reference(*operands))
     assert np.all(np.asarray(got[1])[-ZERO_ROWS:] == 1.0)
 
 
+@pytest.mark.tpu_test
 def test_one_ulp_off_is_caught(tpu):
     """Positive control: a scale one ulp off changes the rows."""
     operands = _operands(1024, 6144, 2048)
@@ -111,6 +114,7 @@ def test_one_ulp_off_is_caught(tpu):
         _assert_bits_equal(got, _reference(*operands))
 
 
+@pytest.mark.tpu_test
 def test_reference_keeps_the_silu_rounding(tpu):
     """Positive control for the reference: with excess precision allowed, XLA
     drops the SiLU's bf16 rounding and the intermediate moves."""
