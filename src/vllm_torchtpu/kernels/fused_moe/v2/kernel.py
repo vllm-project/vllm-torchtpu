@@ -2442,10 +2442,11 @@ COMBINE_LAND_VMEM_FRACTION = 0.85
 COMBINE_WINDOW_ALIGNMENT = host.HIDDEN_LANE_BLOCK
 # The kernel issues a DMA per arrival row while XLA's gather is bound by the
 # bytes it moves, so narrow rows favour XLA. Streamed tables are only used
-# from this hidden size: on v7x at t_local 16384 and 32768, topk 8 and 10,
-# windowed over XLA measured 1.19-1.28 at hidden 2048, 0.99-1.04 at 3072,
-# 0.81-0.84 at 4096 and 0.63-0.66 at 7168.
-COMBINE_WINDOW_MIN_HIDDEN = 4096
+# from this row size: on v7x at t_local 16384 and 32768, topk 8 and 10,
+# windowed over XLA measured 1.19-1.28 with 2 KiB rows (FP8 at hidden 2048,
+# bf16 at 1024), 0.99-1.04 with 3 KiB, 0.80-0.84 with 4 KiB (FP8 at 4096,
+# bf16 at 2048) and 0.49-0.66 from 6 KiB up.
+COMBINE_WINDOW_MIN_ROW_BYTES = 4096
 
 
 def _table_bytes(entries: int) -> int:
@@ -2474,7 +2475,7 @@ def combine_tables_fit(t_local: int, topk: int, info=None) -> bool:
     """Whether the combine kernel's scalar-prefetched tables fit SMEM.
 
     Where they do not, the layer streams them through SMEM windows
-    (combine_windows_fit) for rows at least COMBINE_WINDOW_MIN_HIDDEN wide,
+    (combine_windows_fit) for rows of at least COMBINE_WINDOW_MIN_ROW_BYTES,
     and keeps the XLA epilogue otherwise.
     """
     return combine_prefetch_bytes(t_local, topk) <= host.smem_budget(info)
@@ -2488,7 +2489,7 @@ def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
     ) <= host.smem_budget(info)
 
 
-def combine_misfit_reason(t_local: int, topk: int, hidden: int, info=None) -> str:
+def combine_misfit_reason(t_local: int, topk: int, row_bytes: int, info=None) -> str:
     """Why an aligned step's tables, over SMEM, are not streamed either, for
     the error and the XLA fallback's log to name the failing check."""
     if info is None:
@@ -2510,7 +2511,7 @@ def combine_misfit_reason(t_local: int, topk: int, hidden: int, info=None) -> st
     else:
         streams = (
             f"streaming them through SMEM windows only beats XLA from "
-            f"hidden={COMBINE_WINDOW_MIN_HIDDEN}, got hidden={hidden}"
+            f"{COMBINE_WINDOW_MIN_ROW_BYTES}-byte rows, got {row_bytes}-byte rows"
         )
     return (
         f"combine pos and coef tables for t_local={t_local}, topk={topk} "
@@ -2520,13 +2521,14 @@ def combine_misfit_reason(t_local: int, topk: int, hidden: int, info=None) -> st
     )
 
 
-def combine_uses_kernel(t_local: int, topk: int, hidden: int, info=None) -> bool:
+def combine_uses_kernel(t_local: int, topk: int, row_bytes: int, info=None) -> bool:
     """Whether combine dispatches to the Pallas kernel instead of XLA.
 
     Requires an aligned token step (`combine_step_tokens(t_local) > 0`) and
     tables that either fit SMEM whole or stream through windows that do,
-    the latter only from COMBINE_WINDOW_MIN_HIDDEN. Checks the token count
-    first so below-threshold shapes never query the device.
+    the latter only for arrival rows (hidden times the wire's item size) of
+    at least COMBINE_WINDOW_MIN_ROW_BYTES. Checks the token count first so
+    below-threshold shapes never query the device.
     """
     if not combine_step_tokens(t_local):
         return False
@@ -2534,7 +2536,7 @@ def combine_uses_kernel(t_local: int, topk: int, hidden: int, info=None) -> bool
         info = pltpu.get_tpu_info()
     if combine_tables_fit(t_local, topk, info=info):
         return True
-    return hidden >= COMBINE_WINDOW_MIN_HIDDEN and combine_windows_fit(
+    return row_bytes >= COMBINE_WINDOW_MIN_ROW_BYTES and combine_windows_fit(
         t_local, topk, info=info
     )
 
@@ -2598,7 +2600,8 @@ def _build_combine_kernel(
     info = pltpu.get_tpu_info()
     windowed = not combine_tables_fit(t_local, topk, info=info)
     if windowed and not combine_windows_fit(t_local, topk, info=info):
-        raise ValueError(combine_misfit_reason(t_local, topk, hidden, info=info))
+        row_bytes = hidden * jnp.dtype(wire_dtype).itemsize
+        raise ValueError(combine_misfit_reason(t_local, topk, row_bytes, info=info))
     steps = t_local // tb
     gt = COMBINE_GROUP
     groups = tb // gt

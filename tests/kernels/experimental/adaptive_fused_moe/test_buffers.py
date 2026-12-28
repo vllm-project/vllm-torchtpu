@@ -154,13 +154,14 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
         }
 
 
-def test_adaptive_combine_arrivals_passes_its_row_width_to_the_hidden_gate(
-    monkeypatch,
-):
+def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     """Over SMEM with windows that fit, adaptive_fused_moe._combine_arrivals
-    streams the tables only once its rows are COMBINE_WINDOW_MIN_HIDDEN wide."""
+    streams the tables only once its rows are COMBINE_WINDOW_MIN_ROW_BYTES
+    long."""
     t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 2, 128, 128
     hidden = lane_blocks * lanes
+    # f32 rows of 1024 bytes: unlike hidden (256) or t_local (512).
+    row_bytes = hidden * 4
     # 40960 bytes of tables against a 20480-byte budget, which the four
     # windows of a step's 640 entries just fit.
     assert v2_kernel.combine_prefetch_bytes(t_local, topk) == 40960
@@ -175,7 +176,9 @@ def test_adaptive_combine_arrivals_passes_its_row_width_to_the_hidden_gate(
     recv_rows = 64
     with jax.default_device(jax.devices("cpu")[0]):
         args = (
-            jnp.asarray(rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes))),
+            jnp.asarray(
+                rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes)), jnp.float32
+            ),
             jnp.asarray(rng.uniform(0.5, 1.5, (2, tile_m)), jnp.float32),
             jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
             jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
@@ -192,6 +195,12 @@ def test_adaptive_combine_arrivals_passes_its_row_width_to_the_hidden_gate(
         monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args).shape == (t_local, hidden)
         assert built == []
-        monkeypatch.setattr(v2_kernel, "COMBINE_WINDOW_MIN_HIDDEN", hidden)
+        # One byte above keeps XLA too, so a larger value passed in place of
+        # the row bytes would build the kernel here, and a smaller one (the
+        # hidden size or t_local) keeps XLA below.
+        monkeypatch.setattr(v2_kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes + 1)
+        layer._combine_arrivals(*args)
+        assert built == []
+        monkeypatch.setattr(v2_kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes)
         assert layer._combine_arrivals(*args) is sentinel
         assert built == [hidden]

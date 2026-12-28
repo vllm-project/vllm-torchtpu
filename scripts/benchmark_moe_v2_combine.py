@@ -13,7 +13,7 @@
 # limitations under the License.
 """Microbenchmark: the fused EP MoE v2 combine stage on one TPU core.
 
-Times `layer._combine_arrivals` (FP8 wire rows, bf16 out) at prefill shapes
+Times `layer._combine_arrivals` (FP8 or bf16 wire rows, bf16 out) at prefill shapes
 and prints each compiled variant's HBM temp bytes. Arms per point:
 
 * `xla` vs `windowed` where the `pos` and `coef` tables exceed SMEM
@@ -24,8 +24,9 @@ and prints each compiled variant's HBM temp bytes. Arms per point:
   windowed kernel. This is the cost of streaming the tables.
 
 Kernel arms are forced, so `windowed` also runs below
-`kernel.COMBINE_WINDOW_MIN_HIDDEN`, where the layer keeps XLA. Pass several
-`--hidden` sizes to see where it starts to win.
+`kernel.COMBINE_WINDOW_MIN_ROW_BYTES`, where the layer keeps XLA. Pass several
+`--hidden` sizes, and `--wire bf16` for 2-byte rows, to see where it starts to
+win.
 
 Arms of a point run interleaved, best of `--rounds` x `--repeats` means of
 `--iters` back-to-back calls. Compilation and warmup are excluded.
@@ -53,20 +54,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel, layer
 
-WIRE = jnp.float8_e4m3fn
+WIRES = {"fp8": jnp.float8_e4m3fn, "bf16": jnp.bfloat16}
 OUT = jnp.bfloat16
 LANES = 128
 SCALE_LANES = 128
 
 
-def _inputs(t_local, topk, hidden, seed=0):
+def _inputs(t_local, topk, hidden, wire, seed=0):
     """Distinct arrival rows per pair, as a dispatch lands them."""
     rng = np.random.default_rng(seed)
     recv_rows = t_local * topk + 256
     scale_rows = -(-recv_rows // SCALE_LANES)
     arrivals = jnp.asarray(
         rng.standard_normal((recv_rows, hidden // LANES, LANES), dtype=np.float32)
-    ).astype(WIRE)
+    ).astype(wire)
     pos = rng.permutation(recv_rows)[: t_local * topk].reshape(t_local, topk)
     scales = rng.uniform(0.5, 1.5, (scale_rows, SCALE_LANES)).astype(np.float32)
     weights = rng.uniform(0.0, 0.3, (t_local, topk)).astype(np.float32)
@@ -150,9 +151,9 @@ def _bytes(stats, field):
     return "n/a" if value is None else str(value)
 
 
-def bench_point(t_local, arms, topk, hidden, iters, repeats, rounds):
+def bench_point(t_local, arms, topk, hidden, iters, repeats, rounds, wire="fp8"):
     with jax.default_device(jax.devices()[0]):
-        args = _inputs(t_local, topk, hidden)
+        args = _inputs(t_local, topk, hidden, WIRES[wire])
         compiled = {name: _compile(name, args) for name in arms}
         outs = {}
         for name, fn in compiled.items():
@@ -165,14 +166,14 @@ def bench_point(t_local, arms, topk, hidden, iters, repeats, rounds):
             for name, fn in compiled.items():
                 samples[name] += _time(fn, args, iters, repeats)
     info = pltpu.get_tpu_info()
-    moved = t_local * topk * hidden * jnp.dtype(WIRE).itemsize
+    moved = t_local * topk * hidden * jnp.dtype(WIRES[wire]).itemsize
     moved += t_local * hidden * jnp.dtype(OUT).itemsize
     floor = moved / info.mem_bw_bytes_per_second * 1e6
     best = {name: min(s) for name, s in samples.items()}
     for name in arms:
         stats = compiled[name].memory_analysis()
         print(
-            f"BENCH t_local={t_local} topk={topk} hidden={hidden} wire=fp8 "
+            f"BENCH t_local={t_local} topk={topk} hidden={hidden} wire={wire} "
             f"arm={name} best_us={best[name]:.1f} "
             f"median_us={float(np.median(samples[name])):.1f} "
             f"floor_us={floor:.1f} floor_pct={100 * floor / best[name]:.1f} "
@@ -195,13 +196,14 @@ def main(argv=None):
     parser.add_argument("--in-smem", nargs="*", type=int, default=[8192])
     parser.add_argument("--topk", type=int, default=10)
     parser.add_argument("--hidden", nargs="+", type=int, default=[4096])
+    parser.add_argument("--wire", choices=sorted(WIRES), default="fp8")
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--rounds", type=int, default=2)
     args = parser.parse_args(argv)
     if any(h % LANES for h in args.hidden):
         parser.error(f"--hidden must be multiples of {LANES}")
-    timing = (args.iters, args.repeats, args.rounds)
+    timing = (args.iters, args.repeats, args.rounds, args.wire)
     for t_local in args.over_smem:
         if kernel.combine_tables_fit(t_local, args.topk):
             raise SystemExit(f"t_local={t_local}: the tables fit SMEM")

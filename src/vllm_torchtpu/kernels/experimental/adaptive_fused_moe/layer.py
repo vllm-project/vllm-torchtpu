@@ -91,7 +91,7 @@ def _combine_arrivals(
     sees them.
     Everywhere else -- below the minimum token threshold, or where the `pos`
     and `coef` tables neither fit SMEM nor stream through SMEM windows, or
-    only stream and the rows are narrower than COMBINE_WINDOW_MIN_HIDDEN --
+    only stream and the rows are under COMBINE_WINDOW_MIN_ROW_BYTES --
     the fused XLA epilogue below stays.
 
     Both paths fold the arrival row's scale and the router weight into one
@@ -110,7 +110,8 @@ def _combine_arrivals(
     scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
     row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_uses_kernel(t_local, topk, hidden):
+    row_bytes = hidden * jnp.dtype(arrivals.dtype).itemsize
+    if combine_uses_kernel(t_local, topk, row_bytes):
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -123,7 +124,7 @@ def _combine_arrivals(
     if combine_step_tokens(t_local):
         logger.info_once(
             "adaptive_fused_moe: %s; using XLA combine epilogue",
-            combine_misfit_reason(t_local, topk, hidden),
+            combine_misfit_reason(t_local, topk, row_bytes),
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]

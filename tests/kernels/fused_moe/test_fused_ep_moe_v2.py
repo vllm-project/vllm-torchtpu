@@ -1339,7 +1339,8 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     monkeypatch.setattr(kernel, "_COMBINE_CACHE", {})
 
     with jax.default_device(jax.devices()[0]):
-        assert kernel.combine_uses_kernel(t_local, topk, hidden) is (
+        row_bytes = hidden * jnp.dtype(FP8).itemsize
+        assert kernel.combine_uses_kernel(t_local, topk, row_bytes) is (
             combine is not None
         )
         arrivals = jnp.asarray(arrivals_f32).astype(FP8)
@@ -1364,18 +1365,19 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     np.testing.assert_allclose(out, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
 @pytest.mark.parametrize(
     "t_local,landed",
     [(512, False), (512, True), (8192, False)],
     ids=["t512", "t512_landed", "t8192"],
 )
 def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
-    monkeypatch, t_local, landed
+    monkeypatch, t_local, landed, wire_dtype
 ):
     """With SMEM one byte short of the whole tables, the combine streams them
     through windows, compiles, and gives the scalar-prefetch build's output
-    bit for bit (top-10, hidden 4096, FP8 wire), with ``landed`` either way:
-    a windowed build never takes the landed kernel."""
+    bit for bit (top-10, hidden 4096, FP8 and bf16 wire), with ``landed``
+    either way: a windowed build never takes the landed kernel."""
     topk, lane_blocks = 10, 32
     hidden = lane_blocks * 128
     recv_rows = t_local * topk + 256
@@ -1384,7 +1386,7 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
     with jax.default_device(jax.devices()[0]):
         arrivals = jnp.asarray(
             rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
-        ).astype(FP8)
+        ).astype(wire_dtype)
         pos = jnp.asarray(rng.permutation(recv_rows)[: t_local * topk], jnp.int32)
         pos = pos.reshape(t_local, topk)
         coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
@@ -1393,7 +1395,7 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
             topk=topk,
             hidden=hidden,
             lane_blocks=lane_blocks,
-            wire_dtype=FP8,
+            wire_dtype=wire_dtype,
             out_dtype=jnp.bfloat16,
             landed=landed,
         )

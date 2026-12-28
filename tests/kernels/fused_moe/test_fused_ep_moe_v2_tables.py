@@ -768,7 +768,7 @@ def test_mirror_rows_per_tile_refuses_a_partial_lane_row():
 )
 def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits, uses):
     """Combine scalar-prefetch tables fit the chip's SMEM less the headroom;
-    over it, the kernel still applies at hidden 4096 where the tables can
+    over it, the kernel still applies to 4 KiB rows where the tables can
     stream."""
     if smem is None:
         info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
@@ -808,30 +808,31 @@ def test_combine_windows_fit_counts_one_window_per_parity():
 
 
 @pytest.mark.parametrize(
-    "t_local,hidden,uses",
+    "t_local,row_bytes,uses",
     [
         # 640 KiB of tables fit SMEM: the prefetch kernel at any width.
         (8192, 2048, True),
         (8192, 4096, True),
-        # 1,280 KiB do not, but their windows do: streamed from 4096 only.
+        # 1,280 KiB do not, but their windows do: streamed from 4 KiB rows
+        # (FP8 at hidden 4096, bf16 at 2048) only.
         (16384, 2048, False),
         (16384, 3968, False),
         (16384, 4096, True),
-        (16384, 7168, True),
+        (16384, 8192, True),
     ],
 )
-def test_combine_streams_tables_only_from_the_min_hidden(t_local, hidden, uses):
+def test_combine_streams_tables_only_from_the_min_row_bytes(t_local, row_bytes, uses):
     """Streamed tables lose to XLA on narrow rows; tables that fit SMEM keep
     the prefetch kernel."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     assert kernel.combine_windows_fit(t_local, 10, info)
-    assert kernel.combine_uses_kernel(t_local, 10, hidden, info) is uses
+    assert kernel.combine_uses_kernel(t_local, 10, row_bytes, info) is uses
 
 
-def test_combine_misfit_reason_names_the_min_hidden():
+def test_combine_misfit_reason_names_the_min_row_bytes():
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     reason = kernel.combine_misfit_reason(16384, 10, 2048, info)
-    assert reason.endswith("only beats XLA from hidden=4096, got hidden=2048")
+    assert reason.endswith("only beats XLA from 4096-byte rows, got 2048-byte rows")
 
 
 def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
@@ -931,13 +932,15 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
     }
 
 
-def test_combine_arrivals_passes_its_row_width_to_the_hidden_gate(monkeypatch):
+def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     """Over SMEM with windows that fit, _combine_arrivals streams the tables
-    only once its rows are COMBINE_WINDOW_MIN_HIDDEN wide."""
+    only once its rows are COMBINE_WINDOW_MIN_ROW_BYTES long."""
     from vllm_torchtpu.kernels.fused_moe.v2 import layer
 
     t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 2, 128, 128
     hidden = lane_blocks * lanes
+    # f32 rows of 1024 bytes: unlike hidden (256) or t_local (512).
+    row_bytes = hidden * 4
     # 40960 bytes of tables against a 20480-byte budget, which the four
     # windows of a step's 640 entries just fit.
     assert kernel.combine_prefetch_bytes(t_local, topk) == 40960
@@ -949,7 +952,9 @@ def test_combine_arrivals_passes_its_row_width_to_the_hidden_gate(monkeypatch):
     rng = np.random.default_rng(0)
     recv_rows = 64
     args = (
-        jnp.asarray(rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes))),
+        jnp.asarray(
+            rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes)), jnp.float32
+        ),
         jnp.asarray(rng.uniform(0.5, 1.5, (2, tile_m)), jnp.float32),
         jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
@@ -966,7 +971,13 @@ def test_combine_arrivals_passes_its_row_width_to_the_hidden_gate(monkeypatch):
     monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
     assert layer._combine_arrivals(*args).shape == (t_local, hidden)
     assert built == []
-    monkeypatch.setattr(kernel, "COMBINE_WINDOW_MIN_HIDDEN", hidden)
+    # One byte above keeps XLA too, so a larger value passed in place of
+    # the row bytes would build the kernel here, and a smaller one (the
+    # hidden size or t_local) keeps XLA below.
+    monkeypatch.setattr(kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes + 1)
+    layer._combine_arrivals(*args)
+    assert built == []
+    monkeypatch.setattr(kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes)
     assert layer._combine_arrivals(*args) is sentinel
     assert built == [hidden]
 
