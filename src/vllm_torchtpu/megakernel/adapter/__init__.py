@@ -24,13 +24,18 @@ _DRIVER_EXPORTS = frozenset({"ProgramDriver"})
 _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
 
 _WEIGHT_SOURCE_EXPORTS = frozenset(
-    {"TorchArrayOps", "VLLMWeightSource", "WEIGHT_FLIPPED_ATTR", "load_vllm_weights"}
+    {
+        "TorchArrayOps",
+        "VLLMWeightSource",
+        "WEIGHT_FLIPPED_ATTR",
+        "get_routed_experts",
+        "load_vllm_weights",
+    }
 )
 _COLLECTOR_EXPORTS = frozenset(
     {
         "apply_tp_moe_flags",
         "extract_ecopy_layer",
-        "get_routed_experts",
         "reshard_experts_ep_to_tp_local",
         "reshard_layer_experts_ep_to_tp",
     }

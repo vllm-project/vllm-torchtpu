@@ -30,6 +30,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
 
@@ -38,21 +39,30 @@ import vllm_torchtpu.megakernel.adapter.weight_source as ws_mod
 import vllm_torchtpu.megakernel.core as mk
 from tests.megakernel.core.megakernel_fakes import TINY_TILES
 from vllm_torchtpu.megakernel.adapter.weight_collector import (
+    apply_tp_moe_flags,
+    extract_ecopy_layer,
+    load_vllm_weights,
+    reshard_layer_experts_ep_to_tp,
+)
+from vllm_torchtpu.megakernel.adapter.weight_source import (
     WEIGHT_FLIPPED_ATTR,
+    TorchArrayOps,
+    VLLMWeightSource,
+    _fresh_buffer,
     _orient_2d_kn,
     _own,
     _stack,
     find_backbone,
-    load_vllm_weights,
-    reshard_layer_experts_ep_to_tp,
+    get_routed_experts,
 )
-from vllm_torchtpu.megakernel.adapter.weight_source import VLLMWeightSource
+from vllm_torchtpu.megakernel.core import planner
 from vllm_torchtpu.megakernel.core.decls import (
     HFParamDecl,
     ParamTransform,
     ResolvedModuleGeometry,
     VLLMAlias,
 )
+from vllm_torchtpu.megakernel.core.errors import MegakernelLayoutError
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
 from vllm_torchtpu.megakernel.core.model_def import (
@@ -66,6 +76,7 @@ from vllm_torchtpu.megakernel.core.modules import GDN, GQA, Embedding, MoE, Norm
 from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule
 from vllm_torchtpu.megakernel.core.modules.norm import EmbeddingModule
 from vllm_torchtpu.megakernel.core.pool.config import CacheExec
+from vllm_torchtpu.megakernel.core.weights.ops import JaxArrayOps
 
 
 class SynthHybridVLLM(ModelDef):
@@ -291,7 +302,8 @@ def test_synth_backbone_matches_model_def_schedule() -> None:
 
 
 def test_own_and_stack_allocate_base_buffers() -> None:
-    """Verify `_own` and `_stack` return non-view base buffers without extra copy."""
+    """Verify `_own` and `_stack` return non-view exact-storage base buffers,
+    including for `Parameter` leading slices and `_fresh_buffer`'s TPU op path."""
     base = torch.arange(32, dtype=torch.float32).reshape(4, 8).clone()
     assert _own(base).data_ptr() == base.data_ptr()
 
@@ -301,12 +313,174 @@ def test_own_and_stack_allocate_base_buffers() -> None:
     owned = _own(sliced)
     assert not owned._is_view()
     assert owned.storage_offset() == 0
+    assert owned.untyped_storage().nbytes() == owned.numel() * owned.element_size()
     assert torch.equal(owned, sliced)
+
+    # A Parameter wrapping a leading slice has `_is_view() == False` and
+    # `storage_offset() == 0`, yet retains the larger base storage; `_own` must
+    # materialize an exact-sized copy.
+    lead_param = _param(base[:2])
+    assert not lead_param._is_view() and lead_param.storage_offset() == 0
+    assert lead_param.untyped_storage().nbytes() > (
+        lead_param.numel() * lead_param.element_size()
+    )
+    owned_lead = _own(lead_param)
+    assert owned_lead.data_ptr() != lead_param.data_ptr()
+    assert (
+        owned_lead.untyped_storage().nbytes()
+        == owned_lead.numel() * owned_lead.element_size()
+    )
+    assert torch.equal(owned_lead, lead_param)
+
+    # Verify the TPU materialization branch (`force_tpu_op=True`): float8 uses
+    # a bfloat16 round-trip keeping every non-NaN code exact; non-float8 uses `+ 0`.
+    fp8_codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    fp8_fresh = _fresh_buffer(fp8_codes, force_tpu_op=True)
+    nan_mask = torch.isnan(fp8_codes.float())
+    assert fp8_fresh.dtype == torch.float8_e4m3fn
+    assert torch.equal(
+        fp8_fresh.view(torch.uint8)[~nan_mask], fp8_codes.view(torch.uint8)[~nan_mask]
+    )
+    assert torch.isnan(fp8_fresh.float()[nan_mask]).all()
+
+    bf16_fresh = _fresh_buffer(base.to(torch.bfloat16)[:2], force_tpu_op=True)
+    assert bf16_fresh.dtype == torch.bfloat16
+    assert torch.equal(bf16_fresh, base.to(torch.bfloat16)[:2])
 
     stacked = _stack([sliced, sliced])
     assert not stacked._is_view()
     assert stacked.storage_offset() == 0
     assert stacked.shape == (2, 2, 4)
+
+
+def test_weight_flipped_attr_matches_linear_common() -> None:
+    """`WEIGHT_FLIPPED_ATTR` stays equal to its owner in `linear_common.py`."""
+    linear_common_path = (
+        Path(ws_mod.__file__).parents[2] / "layers" / "adapter" / "linear_common.py"
+    )
+    tree = ast.parse(
+        linear_common_path.read_text(encoding="utf-8"),
+        filename=str(linear_common_path),
+    )
+    owner_val: str | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "WEIGHT_FLIPPED_ATTR"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    owner_val = node.value.value
+    assert owner_val is not None
+    assert owner_val == WEIGHT_FLIPPED_ATTR
+
+
+def test_torch_array_ops_matches_jax_array_ops_bitwise() -> None:
+    """Every `TorchArrayOps` method matches `JaxArrayOps` bit for bit."""
+    t_ops = TorchArrayOps(device=torch.device("cpu"))
+    j_ops = JaxArrayOps()
+
+    def _u8_t(t: torch.Tensor) -> np.ndarray:
+        return t.contiguous().view(torch.uint8).numpy()
+
+    def _u8_j(a: jax.Array) -> np.ndarray:
+        return np.asarray(a).view(np.uint8)
+
+    torch.manual_seed(7)
+    x_bf16 = torch.randn((4, 6), dtype=torch.bfloat16)
+    x_bf16_j = jnp.asarray(x_bf16.float().numpy(), dtype=jnp.bfloat16)
+    x_fp8 = _fp8(4, 6)
+    x_fp8_j = jnp.asarray(x_fp8.view(torch.uint8).numpy()).view(jnp.float8_e4m3fn)
+    scale = (torch.rand((1, 6), dtype=torch.float32) + 0.1).contiguous()
+    scale_j = jnp.asarray(scale.numpy(), dtype=jnp.float32)
+
+    # slice_axis: full-range passthrough and sub-slice (positive & negative axis).
+    assert t_ops.slice_axis(x_bf16, 1, 0, 6) is x_bf16
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.slice_axis(x_bf16, -1, 1, 5)),
+        _u8_j(j_ops.slice_axis(x_bf16_j, -1, 1, 5)),
+    )
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.slice_axis(x_fp8, 0, 1, 3)),
+        _u8_j(j_ops.slice_axis(x_fp8_j, 0, 1, 3)),
+    )
+
+    # concat, transpose, and reshape (contiguous + non-contiguous).
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.concat([x_bf16, x_bf16], axis=-1)),
+        _u8_j(j_ops.concat([x_bf16_j, x_bf16_j], axis=-1)),
+    )
+    t_tr = t_ops.transpose(x_bf16, (1, 0))
+    j_tr = j_ops.transpose(x_bf16_j, (1, 0))
+    assert not t_tr.is_contiguous()
+    np.testing.assert_array_equal(_u8_t(t_tr), _u8_j(j_tr))
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.reshape(x_bf16, (2, 12))),
+        _u8_j(j_ops.reshape(x_bf16_j, (2, 12))),
+    )
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.reshape(t_tr, (3, 8))),
+        _u8_j(j_ops.reshape(j_tr, (3, 8))),
+    )
+
+    # pad: zero-pad passthrough, bf16, fp8 contiguous, and fp8 transposed.
+    assert t_ops.pad(x_bf16, ((0, 0), (0, 0))) is x_bf16
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.pad(x_bf16, ((1, 2), (0, 3)))),
+        _u8_j(j_ops.pad(x_bf16_j, ((1, 2), (0, 3)))),
+    )
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.pad(x_fp8, ((0, 1), (2, 1)))),
+        _u8_j(j_ops.pad(x_fp8_j, ((0, 1), (2, 1)))),
+    )
+    fp8_tr = t_ops.transpose(x_fp8, (1, 0))
+    fp8_tr_j = j_ops.transpose(x_fp8_j, (1, 0))
+    assert fp8_tr.stride(-1) != 1
+    np.testing.assert_array_equal(
+        _u8_t(t_ops.pad(fp8_tr, ((1, 1), (0, 2)))),
+        _u8_j(j_ops.pad(fp8_tr_j, ((1, 1), (0, 2)))),
+    )
+
+    # cast, is_fp8, dequantize.
+    assert t_ops.cast(x_bf16, jnp.bfloat16) is x_bf16
+    assert t_ops.cast(x_bf16, torch.bfloat16) is x_bf16
+    np.testing.assert_array_equal(
+        t_ops.cast(x_bf16, jnp.float32).numpy(),
+        np.asarray(j_ops.cast(x_bf16_j, jnp.float32)),
+    )
+    assert t_ops.is_fp8(x_fp8) is True and j_ops.is_fp8(x_fp8_j) is True
+    assert t_ops.is_fp8(x_bf16) is False and j_ops.is_fp8(x_bf16_j) is False
+    for out_dt in (jnp.bfloat16, jnp.float32):
+        np.testing.assert_array_equal(
+            _u8_t(t_ops.dequantize(x_fp8, scale, out_dt)),
+            _u8_j(j_ops.dequantize(x_fp8_j, scale_j, out_dt)),
+        )
+
+    # quantize_fp8: non-zero columns plus an all-zero column (amax == 0).
+    q_in = x_bf16.clone()
+    q_in[:, 2] = 0.0
+    q_in_j = jnp.asarray(q_in.float().numpy(), dtype=jnp.bfloat16)
+    wq_t, sq_t = t_ops.quantize_fp8(q_in)
+    wq_j, sq_j = j_ops.quantize_fp8(q_in_j)
+    np.testing.assert_array_equal(_u8_t(wq_t), _u8_j(wq_j))
+    np.testing.assert_array_equal(sq_t.numpy(), np.asarray(sq_j))
+    assert sq_t[2].item() == 1.0
+
+    # zeros, stack_layers, own.
+    np.testing.assert_array_equal(
+        t_ops.zeros((2, 3), jnp.int32).numpy(),
+        np.asarray(j_ops.zeros((2, 3), jnp.int32)),
+    )
+    stacked_t = t_ops.stack_layers([x_bf16, x_bf16])
+    stacked_j = j_ops.stack_layers([x_bf16_j, x_bf16_j])
+    assert not stacked_t._is_view() and stacked_t.storage_offset() == 0
+    np.testing.assert_array_equal(_u8_t(stacked_t), _u8_j(stacked_j))
+    owned_t = t_ops.own(t_tr)
+    owned_j = j_ops.own(j_tr)
+    assert not owned_t._is_view() and owned_t.storage_offset() == 0
+    np.testing.assert_array_equal(_u8_t(owned_t), _u8_j(owned_j))
 
 
 def test_orient_2d_kn_square_orientation() -> None:
@@ -331,6 +505,12 @@ def test_orient_2d_kn_square_orientation() -> None:
     with pytest.raises(ValueError, match="Ambiguous square weight shape"):
         _orient_2d_kn(w_raw.clone(), None, "sq", {d}, {d})
 
+    # Non-square already-KN (`explicit_flip=None`) returns unchanged; bad shape raises.
+    w_rect = _fp8(16, 32)
+    assert _orient_2d_kn(w_rect, None, "rect", {16}, {32}) is w_rect
+    with pytest.raises(ValueError, match="Unexpected weight shape"):
+        _orient_2d_kn(w_rect, None, "rect", {8}, {8})
+
 
 def test_find_backbone_wrappers() -> None:
     """Verify `find_backbone` locates `(layers, norm)` across nested vLLM wrappers."""
@@ -351,48 +531,306 @@ def test_find_backbone_wrappers() -> None:
 
 
 def test_reshard_layer_experts_ep_to_tp() -> None:
-    """Verify `reshard_layer_experts_ep_to_tp` slices experts and updates MoE flags."""
+    """Verify `reshard_layer_experts_ep_to_tp` slices exact TP columns per rank
+    (gate/up order and scales) and updates MoE flags."""
     g = SynthHybridVLLM.geometry(moe_tp=True, e_slots=0)
     ex_ep = ExecSpec(
         R=2, B=4, T=1, ctx=256, stack_e=False, tiles=TINY_TILES, interpret=True
     )
     g_ep = replace(g, moe_tp=False, e_slots=68)
-    backbone = _synth_backbone(g_ep, ex_ep)
-    mlp = backbone.layers[0].mlp
-    mlp.experts.moe_config = SimpleNamespace(
-        use_ep=True,
-        is_sequence_parallel=True,
-        moe_parallel_config=SimpleNamespace(
-            use_ep=True,
-            ep_size=2,
-            ep_rank=1,
-            tp_size=1,
-            tp_rank=0,
-            sp_size=2,
-            is_sequence_parallel=True,
-        ),
+    er, ir = g_ep.ER(ex_ep.R), g.I // ex_ep.R
+
+    # Build distinct rank-0 and rank-1 primary EP shards so rank-offset, gate/up,
+    # and scale slicing are checked against independent reference slices.
+    torch.manual_seed(11)
+    bb_r0 = _synth_backbone(g_ep, ex_ep)
+    torch.manual_seed(29)
+    bb_r1 = _synth_backbone(g_ep, ex_ep)
+    ex0, ex1 = bb_r0.layers[0].mlp.experts, bb_r1.layers[0].mlp.experts
+    w13_all = torch.cat([ex0.w13_weight.data[:er], ex1.w13_weight.data[:er]], dim=0)
+    w2_all = torch.cat([ex0.w2_weight.data[:er], ex1.w2_weight.data[:er]], dim=0)
+    s13_all = torch.cat(
+        [
+            ex0.w13_weight_scale.data[:er].reshape(er, 2 * g.I),
+            ex1.w13_weight_scale.data[:er].reshape(er, 2 * g.I),
+        ],
+        dim=0,
+    )
+    s2_all = torch.cat(
+        [
+            ex0.w2_weight_scale.data[:er].reshape(er, g.H),
+            ex1.w2_weight_scale.data[:er].reshape(er, g.H),
+        ],
+        dim=0,
     )
 
     with pytest.raises(ValueError, match="all_gather_fn must be provided"):
-        reshard_layer_experts_ep_to_tp(mlp, tp_rank=1, g=g, ex=ex_ep)
+        reshard_layer_experts_ep_to_tp(bb_r0.layers[0].mlp, tp_rank=1, g=g, ex=ex_ep)
 
-    # Simulate 2-rank all_gather by repeating primary `ER=64` experts twice -> `E=128`
-    reshard_layer_experts_ep_to_tp(
-        mlp,
-        tp_rank=1,
-        g=g,
-        ex=ex_ep,
-        all_gather_fn=lambda t: torch.cat([t, t], dim=0),
+    for tp_rank, bb in ((0, bb_r0), (1, bb_r1)):
+        mlp = bb.layers[0].mlp
+        mlp.experts.moe_config = SimpleNamespace(
+            use_ep=True,
+            is_sequence_parallel=True,
+            moe_parallel_config=SimpleNamespace(
+                use_ep=True,
+                ep_size=2,
+                ep_rank=tp_rank,
+                tp_size=1,
+                tp_rank=0,
+                sp_size=2,
+                is_sequence_parallel=True,
+            ),
+        )
+        gather_map = {
+            (er, g.H, 2 * g.I): w13_all,
+            (er, g.I, g.H): w2_all,
+            (er, 2 * g.I): s13_all,
+            (er, g.H): s2_all,
+        }
+        reshard_layer_experts_ep_to_tp(
+            mlp,
+            tp_rank=tp_rank,
+            g=g,
+            ex=ex_ep,
+            all_gather_fn=lambda t, gm=gather_map: gm[tuple(t.shape)],
+        )
+        g0, u0 = tp_rank * ir, g.I + tp_rank * ir
+        want_w13 = torch.cat(
+            [w13_all[:, :, g0 : g0 + ir], w13_all[:, :, u0 : u0 + ir]], dim=-1
+        )
+        want_w2 = w2_all[:, g0 : g0 + ir, :]
+        want_s13 = torch.cat(
+            [s13_all[:, g0 : g0 + ir], s13_all[:, u0 : u0 + ir]], dim=-1
+        ).reshape(g.E, 1, 1, 2 * ir)
+        want_s2 = s2_all.reshape(g.E, 1, 1, g.H)
+
+        assert torch.equal(
+            mlp.experts.w13_weight.data.view(torch.uint8),
+            want_w13.contiguous().view(torch.uint8),
+        )
+        assert torch.equal(
+            mlp.experts.w2_weight.data.view(torch.uint8),
+            want_w2.contiguous().view(torch.uint8),
+        )
+        assert torch.equal(mlp.experts.w13_weight_scale.data, want_s13)
+        assert torch.equal(mlp.experts.w2_weight_scale.data, want_s2)
+        assert not mlp.experts.w13_weight.data._is_view()
+        assert not mlp.experts.w2_weight.data._is_view()
+        assert mlp.experts.moe_config.use_ep is False
+        assert mlp.experts.moe_config.moe_parallel_config.tp_size == 2
+        assert mlp.experts.moe_config.moe_parallel_config.tp_rank == tp_rank
+        assert mlp.experts.moe_config.moe_parallel_config.ep_size == 1
+        assert mlp.experts.moe_config.moe_parallel_config.ep_rank == 0
+        assert mlp.experts.moe_config.moe_parallel_config.sp_size == 1
+
+    # R=1 needs no all_gather_fn.
+    ex_r1 = ExecSpec(
+        R=1, B=4, T=1, ctx=256, stack_e=False, tiles=TINY_TILES, interpret=True
     )
-    ir = g.I // ex_ep.R
-    assert tuple(mlp.experts.w13_weight.shape) == (g.E, g.H, 2 * ir)
-    assert tuple(mlp.experts.w2_weight.shape) == (g.E, ir, g.H)
-    assert not mlp.experts.w13_weight.data._is_view()
-    assert not mlp.experts.w2_weight.data._is_view()
-    assert mlp.experts.moe_config.use_ep is False
-    assert mlp.experts.moe_config.moe_parallel_config.tp_size == 2
-    assert mlp.experts.moe_config.moe_parallel_config.tp_rank == 1
-    assert mlp.experts.moe_config.moe_parallel_config.ep_size == 1
+    g_r1 = replace(g, moe_tp=True, e_slots=0)
+    mlp_r1 = _synth_backbone(g_r1, ex_r1).layers[0].mlp
+    w13_r1_before = mlp_r1.experts.w13_weight.data.clone()
+    reshard_layer_experts_ep_to_tp(mlp_r1, tp_rank=0, g=g_r1, ex=ex_r1)
+    assert torch.equal(
+        mlp_r1.experts.w13_weight.data.view(torch.uint8),
+        w13_r1_before.view(torch.uint8),
+    )
+
+
+def test_apply_tp_moe_flags_clears_ep_ops_fails_fast_and_forwards_prebuild() -> None:
+    """`apply_tp_moe_flags` disarms all EP/decode ops, writes required
+    `moe_parallel_config` fields directly (failing fast on schema drift), and
+    forwards quant-method settings into `prebuild_moe_fn`."""
+
+    class _ParallelCfg:
+        """Mimics `FusedMoEParallelConfig`: writable fields + read-only prop."""
+
+        def __init__(self) -> None:
+            self.use_ep = True
+            self.ep_size = 4
+            self.ep_rank = 2
+            self.tp_size = 1
+            self.tp_rank = 0
+            self.sp_size = 2
+
+        @property
+        def is_sequence_parallel(self) -> bool:
+            return self.sp_size > 1
+
+    class _MoECfg:
+        """Mimics vLLM `FusedMoEConfig`: read-only delegating properties."""
+
+        def __init__(self, p_cfg: _ParallelCfg) -> None:
+            self.moe_parallel_config = p_cfg
+            self.experts_per_token = 8
+
+        @property
+        def use_ep(self) -> bool:
+            return self.moe_parallel_config.use_ep
+
+        @property
+        def is_sequence_parallel(self) -> bool:
+            return self.moe_parallel_config.is_sequence_parallel
+
+    class _RunnerModule(torch.nn.Module):
+        def __init__(self, qm: Any, p_cfg: Any, activation: Any) -> None:
+            super().__init__()
+            self.moe_config = _MoECfg(p_cfg)
+            self.activation = activation
+            self.global_num_experts = 128
+            self.local_num_experts = 32
+            self._fused_moe_decode_armed = True
+            self._quant_method = qm
+            self.register_buffer("_experts_start", torch.tensor(64), persistent=False)
+            self.register_buffer("_expert_map", torch.arange(128), persistent=False)
+            self.expert_mask = torch.ones(128)
+
+    # 1. FP8 quant method with every EP/decode op armed + custom activation/topk dtype.
+    qm_fp8 = SimpleNamespace(
+        _fused_moe_ep_op=object(),
+        _use_adaptive_fused_moe=True,
+        _adaptive_fused_moe_op=object(),
+        _routing_moe_op=object(),
+        _fused_moe_decode_op=object(),
+        _fused_moe_decode_qm_static_dispatch=True,
+        _tpu_activation_str="silu_bf16",
+        _tpu_topk_weights_float32=True,
+    )
+    runner = _RunnerModule(qm_fp8, _ParallelCfg(), SimpleNamespace(value="silu"))
+    calls: list[dict[str, Any]] = []
+    apply_tp_moe_flags(runner, prebuild_moe_fn=lambda **kw: calls.append(kw))
+
+    assert runner.moe_config.use_ep is False
+    assert runner.moe_config.is_sequence_parallel is False
+    assert runner.moe_config.moe_parallel_config.tp_size == 4
+    assert runner.moe_config.moe_parallel_config.tp_rank == 2
+    assert runner.moe_config.moe_parallel_config.ep_size == 1
+    assert runner.moe_config.moe_parallel_config.ep_rank == 0
+    assert runner.moe_config.moe_parallel_config.sp_size == 1
+    assert runner._experts_start is None
+    assert runner._expert_map is None
+    assert runner.expert_mask is None
+    assert runner.local_num_experts == 128
+    assert runner._fused_moe_decode_armed is False
+    assert qm_fp8._fused_moe_ep_op is None
+    assert qm_fp8._use_adaptive_fused_moe is False
+    assert qm_fp8._adaptive_fused_moe_op is None
+    assert qm_fp8._routing_moe_op is None
+    assert qm_fp8._fused_moe_decode_op is None
+    assert qm_fp8._fused_moe_decode_qm_static_dispatch is False
+    assert calls == [
+        {
+            "topk": 8,
+            "activation": "silu_bf16",
+            "use_ep": False,
+            "topk_weights_float32": True,
+        }
+    ]
+
+    # 2. BF16 unquantized quant method forwards `skip_padded_tokens`/`has_row_info`
+    # and falls back to `tgt.activation` when `_tpu_activation_str` is None.
+    qm_bf16 = SimpleNamespace(
+        _tpu_activation_str=None,
+        _tpu_topk_weights_float32=False,
+        _skip_padded_tokens=True,
+    )
+    routed = SimpleNamespace(
+        moe_config=_MoECfg(_ParallelCfg()),
+        activation=SimpleNamespace(value="swiglu"),
+        quant_method=qm_bf16,
+    )
+    wrapper = SimpleNamespace(routed_experts=routed)
+    calls_bf16: list[dict[str, Any]] = []
+    apply_tp_moe_flags(wrapper, prebuild_moe_fn=lambda **kw: calls_bf16.append(kw))
+    assert calls_bf16 == [
+        {
+            "topk": 8,
+            "activation": "swiglu",
+            "use_ep": False,
+            "topk_weights_float32": False,
+            "skip_padded_tokens": True,
+            "has_row_info": True,
+        }
+    ]
+
+    # 3. Load-bearing `moe_parallel_config` writes fail fast on a frozen object.
+    @dataclasses.dataclass(frozen=True)
+    class _FrozenPCfg:
+        use_ep: bool = True
+        ep_size: int = 2
+        ep_rank: int = 0
+        tp_size: int = 1
+        tp_rank: int = 0
+        sp_size: int = 1
+
+    frozen_experts = SimpleNamespace(
+        moe_config=SimpleNamespace(moe_parallel_config=_FrozenPCfg())
+    )
+    with pytest.raises((AttributeError, dataclasses.FrozenInstanceError)):
+        apply_tp_moe_flags(frozen_experts)
+
+    # 4. Already-TP (`ep_size == 1`), `moe_parallel_config=None`, and both
+    # `quant_method` / `_quant_method` set are handled cleanly.
+    p_tp = _ParallelCfg()
+    p_tp.ep_size, p_tp.tp_size = 1, 2
+    qm_dup = SimpleNamespace(_routing_moe_op=object())
+    already_tp = SimpleNamespace(
+        moe_config=_MoECfg(p_tp), quant_method=qm_dup, _quant_method=qm_dup
+    )
+    apply_tp_moe_flags(already_tp)
+    assert p_tp.tp_size == 2 and qm_dup._routing_moe_op is None
+    no_pcfg = SimpleNamespace(moe_config=SimpleNamespace(use_ep=True))
+    apply_tp_moe_flags(no_pcfg)
+    assert no_pcfg.moe_config.use_ep is False
+
+
+def test_reshard_layer_experts_rejects_bad_dtypes_and_bf16_scales() -> None:
+    """`reshard_layer_experts_ep_to_tp` admits only fp8 (with scales) or bf16
+    (without scales), raising `ValueError` for int8, f32, mismatched dtypes,
+    or bf16 experts carrying scales."""
+    g, ex_ep = _ep_geom(), _exec()
+    g_tp = replace(g, moe_tp=True, e_slots=0)
+    kw: dict[str, Any] = dict(
+        tp_rank=0, g=g_tp, ex=ex_ep, all_gather_fn=lambda t: torch.cat([t, t], dim=0)
+    )
+
+    for dt13, dt2, match in (
+        (torch.int8, torch.int8, "float8_e4m3fn or bfloat16.*int8"),
+        (torch.float32, torch.float32, "float8_e4m3fn or bfloat16.*float32"),
+        (torch.float16, torch.float16, "float8_e4m3fn or bfloat16.*float16"),
+        (torch.bfloat16, torch.float32, "dtypes differ"),
+        (torch.float8_e4m3fn, torch.bfloat16, "dtypes differ"),
+    ):
+        mlp = _synth_backbone(g, ex_ep).layers[0].mlp
+        mlp.experts.w13_weight = _param(mlp.experts.w13_weight.data.float().to(dt13))
+        mlp.experts.w2_weight = _param(mlp.experts.w2_weight.data.float().to(dt2))
+        with pytest.raises(ValueError, match=match):
+            reshard_layer_experts_ep_to_tp(mlp, **kw)
+
+    # bf16 experts that still carry a scale tensor are rejected.
+    mlp_bf16_scaled = _synth_backbone(g, ex_ep).layers[0].mlp
+    mlp_bf16_scaled.experts.w13_weight = _param(
+        mlp_bf16_scaled.experts.w13_weight.data.to(torch.bfloat16)
+    )
+    mlp_bf16_scaled.experts.w2_weight = _param(
+        mlp_bf16_scaled.experts.w2_weight.data.to(torch.bfloat16)
+    )
+    with pytest.raises(ValueError, match="bfloat16 experts must not carry w13_weight"):
+        reshard_layer_experts_ep_to_tp(mlp_bf16_scaled, **kw)
+
+    # `I % R != 0` raises in `reshard_experts_ep_to_tp_local`.
+    g_bad = replace(g_tp, I=129)
+    with pytest.raises(ValueError, match="must be divisible by R"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * 129),
+            _fp8(g.E, 129, g.H),
+            None,
+            None,
+            0,
+            g_bad,
+            ex_ep,
+        )
 
 
 def test_load_vllm_weights_does_not_touch_jax_devices(
@@ -469,8 +907,107 @@ def test_incomplete_expert_alias_does_not_block_other_aliases() -> None:
     source = VLLMWeightSource.from_layers([layer])
     assert not source.has_layer_alias(0, 0, "experts.w13_weight")
     assert source.has_layer_alias(0, 0, "w13_weight")
-    with pytest.raises(ValueError, match="w2_weight"):
-        wc_mod.get_routed_experts(layer)
+    with pytest.raises(ValueError, match="w2_weight") as exc_info:
+        get_routed_experts(layer)
+    assert not isinstance(exc_info.value, MegakernelLayoutError)
+
+
+def test_read_layer_ecopy_all_sources_and_protocol() -> None:
+    """`VLLMWeightSource.read_layer_ecopy` / `extract_ecopy_layer` cover `_ecopy`,
+    `_ecopy_cores`, `ExpertCopyPlacement`, non-copy placements, and non-EPLB."""
+    g, ex = _ep_geom(), _exec()
+    er, ew = g.ER(ex.R), g.EW(ex.R)
+    e_cores = mk.default_eplb_cores(g, ex.R)
+    want_l0 = torch.tensor(
+        planner.encode_ecopy(g.E, er, ew, g.moe_tp, e_cores[0]), dtype=torch.float32
+    )
+
+    class _Manifest:
+        def layer_index(self, prefix: str) -> int | None:
+            return 0 if prefix == "model.layers.0.mlp.experts" else None
+
+        def has_copies(self) -> bool:
+            return True
+
+        def slots(self) -> int:
+            return ew
+
+        def global_count(self) -> int:
+            return g.E
+
+        def shards(self) -> int:
+            return ex.R
+
+        def data(self) -> dict[str, Any]:
+            return {"layers": {"0": e_cores[0]}}
+
+        def cores(self, layer_idx: int) -> Any:
+            return e_cores[layer_idx]
+
+    # 1. Explicit `_ecopy` tensor buffer.
+    ec_buf = torch.arange(g.E, dtype=torch.bfloat16)
+    l_buf = SimpleNamespace(mlp=SimpleNamespace(experts=SimpleNamespace(_ecopy=ec_buf)))
+    src_buf = VLLMWeightSource.from_layers([l_buf], device=torch.device("cpu"))
+    got_buf = src_buf.read_layer_ecopy(0, g, ex)
+    assert got_buf is not None and got_buf.dtype == torch.float32
+    assert torch.equal(got_buf, ec_buf.float())
+
+    # 2. Explicit `_ecopy_cores`.
+    l_cores = SimpleNamespace(
+        mlp=SimpleNamespace(experts=SimpleNamespace(_ecopy_cores=e_cores[0]))
+    )
+    got_cores = VLLMWeightSource.from_layers(
+        [l_cores], device=torch.device("cpu")
+    ).read_layer_ecopy(0, g, ex)
+    assert got_cores is not None and torch.equal(got_cores, want_l0)
+
+    # 3. `ExpertCopyPlacement` manifest (via kwarg and via `_expert_placement`,
+    #    including `layer_idx=None` resolved through `layer_index(prefix)`).
+    l_man = SimpleNamespace(
+        mlp=SimpleNamespace(
+            experts=SimpleNamespace(layer_name="model.layers.0.mlp.experts")
+        )
+    )
+    got_man = VLLMWeightSource.from_layers(
+        [l_man], device=torch.device("cpu")
+    ).read_layer_ecopy(0, g, ex, expert_placement=_Manifest())
+    assert got_man is not None and torch.equal(got_man, want_l0)
+
+    l_man.mlp.experts._expert_placement = _Manifest()
+    got_none_idx = extract_ecopy_layer(None, l_man, g, ex, torch.device("cpu"))
+    assert got_none_idx is not None and torch.equal(got_none_idx, want_l0)
+
+    # 4. A permutation-only placement module (lacking `ExpertCopyPlacement`
+    #    methods) cleanly returns `None` instead of raising `AttributeError`,
+    #    and a conforming manifest with `has_copies() == False` returns `None`.
+    perm_only = SimpleNamespace(layer_index=lambda _p: 0)
+    l_plain = SimpleNamespace(mlp=SimpleNamespace(experts=SimpleNamespace()))
+    assert (
+        VLLMWeightSource.from_layers(
+            [l_plain], device=torch.device("cpu")
+        ).read_layer_ecopy(0, g, ex, expert_placement=perm_only)
+        is None
+    )
+
+    class _NoCopiesManifest(_Manifest):
+        def has_copies(self) -> bool:
+            return False
+
+    assert (
+        VLLMWeightSource.from_layers(
+            [l_plain], device=torch.device("cpu")
+        ).read_layer_ecopy(0, g, ex, expert_placement=_NoCopiesManifest())
+        is None
+    )
+
+    # 5. Missing experts path or non-EPLB geometry (`moe_tp=True` / `e_slots <= ER`).
+    assert extract_ecopy_layer(0, SimpleNamespace(), g, ex, torch.device("cpu")) is None
+    assert (
+        extract_ecopy_layer(
+            0, l_cores, replace(g, moe_tp=True, e_slots=0), ex, torch.device("cpu")
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("shape", [(8,), (1, 2, 4), (2, 4, 1), (2, 2, 4)])
@@ -625,10 +1162,28 @@ def test_bf16_experts_load_without_scales() -> None:
     for layer in backbone.layers:
         _to_bf16_experts(layer.mlp.experts)
     got = load_vllm_weights(Bf16Experts, backbone, ex, g=g, tp_rank=1)
+    for l_idx in range(g.L):
+        assert (
+            got["e13"][l_idx].data_ptr()
+            == backbone.layers[l_idx].mlp.experts.w13_weight.data_ptr()
+        )
+        assert (
+            got["e2"][l_idx].data_ptr()
+            == backbone.layers[l_idx].mlp.experts.w2_weight.data_ptr()
+        )
     assert len(got["w_flat"]) == len(ref["w_flat"])
     for a, b in zip(got["w_flat"], ref["w_flat"], strict=True):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    # A wrong-width bf16 fused expert alias raises instead of silently binding.
+    bb_bad_w = _synth_backbone(g, ex)
+    _to_bf16_experts(bb_bad_w.layers[0].mlp.experts)
+    bb_bad_w.layers[0].mlp.experts.w13_weight = _param(
+        bb_bad_w.layers[0].mlp.experts.w13_weight.data[:, :, :-2].contiguous()
+    )
+    with pytest.raises(ValueError, match="width .* != expected"):
+        load_vllm_weights(Bf16Experts, bb_bad_w, ex, g=g, tp_rank=1)
 
     # An fp8 expert weight without its scale is a clear error.
     torch.manual_seed(0)
@@ -710,6 +1265,53 @@ def test_direct_tensor_scale_source_ignores_parent_weight_scale() -> None:
     assert source._dev == w.device
     assert source.ops.zeros((2,), jnp.float32).device == w.device
 
+    # Without `_fused_scale` (or with `scale_source=None`), a direct-tensor alias
+    # must NOT fall back to the parent module's `weight_scale`.
+    delattr(mlp, "_fused_scale")
+    with pytest.raises(ValueError, match="is missing weight_scale"):
+        source.resolve_alias(0, 0, alias, (w_decl,), {"proj_s": s_decl}, R=1, tp_rank=0)
+    alias_no_src = VLLMAlias(
+        "mlp._fused_weight",
+        ("proj",),
+        scale_targets=("proj_s",),
+        scale_source=None,
+        flipped=True,
+    )
+    with pytest.raises(ValueError, match="is missing weight_scale"):
+        source.resolve_alias(
+            0, 0, alias_no_src, (w_decl,), {"proj_s": s_decl}, R=1, tp_rank=0
+        )
+
+    # For a module (not a direct tensor) with `scale_source=None`, `_read_scale`
+    # reads `weight_scale` / `weight_scale_inv` off the projection module.
+    alias_mod = VLLMAlias(
+        "mlp",
+        ("proj",),
+        scale_targets=("proj_s",),
+        scale_source=None,
+        flipped=True,
+    )
+    setattr(mlp, WEIGHT_FLIPPED_ATTR, True)
+    resolved_mod = source.resolve_alias(
+        0, 0, alias_mod, (w_decl,), {"proj_s": s_decl}, R=1, tp_rank=0
+    )
+    assert torch.equal(resolved_mod["proj_s"], s_wrong.reshape(8))
+
+    # Non-tensor attribute without `.weight` tensor raises cleanly.
+    bad_src = VLLMWeightSource.from_layers(
+        [SimpleNamespace(mlp=SimpleNamespace(bad=SimpleNamespace(weight=None)))]
+    )
+    with pytest.raises(ValueError, match="expected tensor for 'mlp.bad'"):
+        bad_src.resolve_alias(
+            0,
+            0,
+            VLLMAlias("mlp.bad", ("proj",)),
+            (w_decl,),
+            {},
+            R=1,
+            tp_rank=0,
+        )
+
 
 def test_reshard_experts_ep_to_tp_local_validates_scales() -> None:
     """`reshard_experts_ep_to_tp_local` rejects mismatched optional scales."""
@@ -740,13 +1342,18 @@ def test_read_model_param_skips_non_tensor_candidate() -> None:
     got = src.read_model_param(decl, R=1, tp_rank=0)
     assert torch.equal(got, norm_w)
 
+    missing_decl = HFParamDecl(
+        "missing_norm", "model.missing.weight", (16,), jnp.bfloat16
+    )
+    with pytest.raises(ValueError, match="Cannot resolve model parameter"):
+        src.read_model_param(missing_decl, R=1, tp_rank=0)
 
-def test_bridge_and_weight_collector_have_no_vllm_imports() -> None:
-    """Verify `exported_bridge`, `weight_collector` and `weight_source` are
-    framework-portable.
 
-    None may import from `vllm` or `vllm_torchtpu` outside
-    `vllm_torchtpu.megakernel.core`, so they can be extracted into a
+def test_weight_source_and_collector_have_no_vllm_imports() -> None:
+    """Verify `weight_collector` and `weight_source` are framework-portable.
+
+    Neither may import from `vllm` or `vllm_torchtpu` outside
+    `vllm_torchtpu.megakernel.{core,adapter}`, so they can be extracted into a
     standalone library alongside `megakernel`.
     """
     allowed_prefixes = (

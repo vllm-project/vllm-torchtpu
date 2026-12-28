@@ -15,13 +15,15 @@
 (`extract_ecopy_layer`), the EP -> TP expert reshard and the TP MoE flags.
 
 The generic weight source (`TorchArrayOps`, `VLLMWeightSource`,
-`load_vllm_weights`, `find_backbone`) is `weight_source`, re-exported here.
+`load_vllm_weights`) lives in `weight_source` and `find_backbone` in
+`backbone`; both are re-exported here for convenience.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import suppress
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 
@@ -38,16 +40,25 @@ from vllm_torchtpu.megakernel.adapter.weight_source import (
     get_routed_experts,
     load_vllm_weights,
 )
-from vllm_torchtpu.megakernel.adapter.weight_source import (
-    _orient_2d_kn as _orient_2d_kn,
-)
-from vllm_torchtpu.megakernel.adapter.weight_source import _stack as _stack
 from vllm_torchtpu.megakernel.core import planner
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 
 
+@runtime_checkable
+class ExpertCopyPlacement(Protocol):
+    """Protocol for an EPLB expert-copy placement manifest."""
+
+    def layer_index(self, prefix: str) -> int | None: ...
+    def has_copies(self) -> bool: ...
+    def slots(self) -> int: ...
+    def global_count(self) -> int: ...
+    def shards(self) -> int: ...
+    def data(self) -> Mapping[str, Any]: ...
+    def cores(self, layer_idx: int) -> Any: ...
+
+
 def _try_set(obj: Any, name: str, value: Any) -> None:
-    """Set an existing attribute on `obj`, skipping read-only properties."""
+    """Set an existing optional attribute on `obj`, skipping read-only properties."""
     if hasattr(obj, name):
         with suppress(AttributeError):
             setattr(obj, name, value)
@@ -92,7 +103,7 @@ def extract_ecopy_layer(
             )
         if expert_placement is None:
             expert_placement = getattr(routed, "_expert_placement", None)
-    if expert_placement is not None:
+    if isinstance(expert_placement, ExpertCopyPlacement):
         if layer_idx is None and routed is not None:
             prefix = getattr(routed, "layer_name", "") or ""
             layer_idx = expert_placement.layer_index(prefix)
@@ -165,55 +176,83 @@ def apply_tp_moe_flags(experts: Any, *, prebuild_moe_fn: Any = None) -> None:
         if moe_cfg is not None:
             p_cfg = getattr(moe_cfg, "moe_parallel_config", None)
             if p_cfg is not None:
-                _try_set(p_cfg, "use_ep", False)
-                if (
-                    getattr(p_cfg, "ep_size", 1) > 1
-                    and getattr(p_cfg, "tp_size", 1) == 1
-                ):
-                    _try_set(p_cfg, "tp_size", p_cfg.ep_size)
-                    _try_set(p_cfg, "tp_rank", getattr(p_cfg, "ep_rank", 0))
-                    _try_set(p_cfg, "ep_size", 1)
-                    _try_set(p_cfg, "ep_rank", 0)
-                _try_set(p_cfg, "sp_size", 1)
+                # Write load-bearing FusedMoEParallelConfig fields directly so a
+                # schema change or frozen dataclass fails fast instead of leaving
+                # EP routing active on TP-resharded weights.
+                p_cfg.use_ep = False
+                if p_cfg.ep_size > 1 and p_cfg.tp_size == 1:
+                    p_cfg.tp_size = p_cfg.ep_size
+                    p_cfg.tp_rank = p_cfg.ep_rank
+                    p_cfg.ep_size = 1
+                    p_cfg.ep_rank = 0
+                p_cfg.sp_size = 1
+                # Read-only @property on real vLLM FusedMoEParallelConfig
+                # (derived from sp_size > 1); plain attribute on lightweight stubs.
                 _try_set(p_cfg, "is_sequence_parallel", False)
+            # Read-only @property on real vLLM FusedMoEConfig (delegates to p_cfg).
             _try_set(moe_cfg, "use_ep", False)
             _try_set(moe_cfg, "is_sequence_parallel", False)
-        _try_set(tgt, "_tpu_fused_ep_eligible", False)
         for buf in ("_experts_start", "_expert_map", "expert_mask"):
             if buf in getattr(tgt, "_buffers", {}):
                 tgt.register_buffer(buf, None, persistent=False)
             else:
                 _try_set(tgt, buf, None)
-        _try_set(tgt, "_gmm_primary_experts", None)
-        _try_set(tgt, "_lowtok_has_copies", False)
+        # Disarm EP fused decode runner dispatch (`fused_moe_decode.RUNNER_ARMED_ATTR`).
+        _try_set(tgt, "_fused_moe_decode_armed", False)
         if hasattr(tgt, "global_num_experts"):
             _try_set(tgt, "local_num_experts", tgt.global_num_experts)
+        primary_qm: Any = None
         for qm_attr in ("quant_method", "_quant_method"):
             qm = getattr(tgt, qm_attr, None)
             if qm is not None:
-                _try_set(qm, "_tpu_fused_ep_eligible", False)
-                _try_set(qm, "_moe_lowtok_scores_op", None)
+                if primary_qm is None:
+                    primary_qm = qm
+                # Clear all EP-only / decode-armed ops so stock fallback uses
+                # TP GMM with its TP all-reduce:
+                # - `_fused_moe_ep_op` (`layers/adapter/fused_moe_ep.py`)
+                # - `_use_adaptive_fused_moe` (`quantization/{fp8,nvfp4}.py`)
+                # - `_adaptive_fused_moe_op` (`adaptive_fused_moe/vllm_adapter.py`)
+                # - `_routing_moe_op` (`layers/adapter/routing_moe.py`)
+                # - `_fused_moe_decode_op` / `_fused_moe_decode_qm_static_dispatch`
+                #   (`layers/adapter/fused_moe_decode.py`)
                 _try_set(qm, "_fused_moe_ep_op", None)
                 _try_set(qm, "_use_adaptive_fused_moe", False)
+                _try_set(qm, "_adaptive_fused_moe_op", None)
+                _try_set(qm, "_routing_moe_op", None)
+                _try_set(qm, "_fused_moe_decode_op", None)
+                _try_set(qm, "_fused_moe_decode_qm_static_dispatch", False)
+        act_val = getattr(primary_qm, "_tpu_activation_str", None)
+        if act_val is None and hasattr(tgt, "activation"):
+            act_val = getattr(tgt.activation, "value", tgt.activation)
         if (
             prebuild_moe_fn is not None
             and moe_cfg is not None
             and hasattr(moe_cfg, "experts_per_token")
-            and hasattr(tgt, "activation")
+            and act_val is not None
         ):
-            act_val = getattr(tgt.activation, "value", tgt.activation)
-            prebuild_moe_fn(
-                topk=moe_cfg.experts_per_token,
-                activation=act_val,
-                use_ep=False,
-            )
+            prebuild_kw: dict[str, Any] = {
+                "topk": moe_cfg.experts_per_token,
+                "activation": act_val,
+                "use_ep": False,
+                "topk_weights_float32": bool(
+                    getattr(primary_qm, "_tpu_topk_weights_float32", False)
+                ),
+            }
+            skip_padded = getattr(primary_qm, "_skip_padded_tokens", None)
+            if skip_padded is not None:
+                prebuild_kw["skip_padded_tokens"] = bool(skip_padded)
+                prebuild_kw["has_row_info"] = bool(skip_padded)
+            prebuild_moe_fn(**prebuild_kw)
 
 
 def _expert_scale_attr(experts: Any, weight: str) -> str:
     found = _get_attr_or_scale_variant(experts, f"{weight}_scale_inv")
-    if found is not None and isinstance(found[1], torch.Tensor):
-        return found[0]
-    raise ValueError(f"FP8 experts are missing {weight}_scale (or _scale_inv)")
+    _need(
+        found is not None and isinstance(found[1], torch.Tensor),
+        f"FP8 experts are missing {weight}_scale (or _scale_inv)",
+    )
+    assert found is not None
+    return found[0]
 
 
 def reshard_layer_experts_ep_to_tp(
@@ -231,12 +270,17 @@ def reshard_layer_experts_ep_to_tp(
     w13_ep = experts.w13_weight.data[:er].contiguous()
     w2_ep = experts.w2_weight.data[:er].contiguous()
 
-    # bf16 (unquantized) experts carry no scales; fp8 experts must.
-    fp8 = w13_ep.dtype == torch.float8_e4m3fn
+    # Accept only fp8 (with scales) or bf16 (without scales).
     _need(
-        fp8 == (w2_ep.dtype == torch.float8_e4m3fn),
+        w13_ep.dtype == w2_ep.dtype,
         f"w13/w2 expert dtypes differ ({w13_ep.dtype} vs {w2_ep.dtype})",
     )
+    _need(
+        w13_ep.dtype in (torch.float8_e4m3fn, torch.bfloat16),
+        f"reshard_layer_experts_ep_to_tp supports float8_e4m3fn or bfloat16 "
+        f"experts, got {w13_ep.dtype}",
+    )
+    fp8 = w13_ep.dtype == torch.float8_e4m3fn
     s13_attr = s2_attr = ""
     s13_ep = s2_ep = None
     if fp8:
@@ -248,6 +292,13 @@ def reshard_layer_experts_ep_to_tp(
         s2_ep = _expert_scale(
             getattr(experts, s2_attr).data, experts.w2_weight, "w2_weight"
         )[:er].contiguous()
+    else:
+        for w_name in ("w13_weight", "w2_weight"):
+            found = _get_attr_or_scale_variant(experts, f"{w_name}_scale_inv")
+            _need(
+                found is None or not isinstance(found[1], torch.Tensor),
+                f"bfloat16 experts must not carry {w_name} scales",
+            )
 
     if all_gather_fn is None:
         _need(
@@ -289,6 +340,7 @@ def reshard_layer_experts_ep_to_tp(
 
 
 __all__ = [
+    "ExpertCopyPlacement",
     "TorchArrayOps",
     "VLLMWeightSource",
     "WEIGHT_FLIPPED_ATTR",
