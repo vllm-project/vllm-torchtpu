@@ -329,11 +329,18 @@ def test_waiting_statuses_are_vllms_waiting_and_preempted():
         is_waiting_status(SimpleNamespace())
 
 
-def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNamespace:
+def _running_request(
+    request_id: str, prompt: int, computed: int, num_tokens: int | None = None
+) -> SimpleNamespace:
+    """A running request after its last scheduled chunk; ``num_tokens``
+    (prompt plus outputs) defaults to the prompt."""
+    num_tokens = prompt if num_tokens is None else num_tokens
     return SimpleNamespace(
         request_id=request_id,
         num_prompt_tokens=prompt,
         num_computed_tokens=computed,
+        # As vLLM's Scheduler._update_after_schedule sets it (no placeholders).
+        is_prefill_chunk=computed < num_tokens,
     )
 
 
@@ -392,6 +399,20 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     assert seen["args"] == ((True,), {})
 
 
+def test_a_resumed_request_replaying_its_outputs_is_not_a_decoder(monkeypatch):
+    """A preempted request resumes from 0 computed tokens and recomputes its
+    prompt and then its earlier outputs. Past the prompt it is still in a
+    prefill chunk, so it stays behind the decoders, as vLLM counts it."""
+    running = [
+        _running_request("resumed", prompt=500, computed=550, num_tokens=600),
+        _running_request("d1", prompt=500, computed=501, num_tokens=501),
+    ]
+    assert running[0].num_computed_tokens >= running[0].num_prompt_tokens
+    s, seen = _make_step_scheduler(running, monkeypatch)
+    s.schedule()
+    assert seen["order"] == ["d1", "resumed"]
+
+
 @pytest.mark.parametrize(
     "running",
     [
@@ -433,6 +454,7 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     s._last_sched_log_t = float("-inf")
     loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
     loading.num_prompt_tokens = 4000
+    loading.is_prefill_chunk = True
     s.kv_holding_waiting.add_request(loading)
     out = _step_output(total_num_scheduled_tokens=96)
 

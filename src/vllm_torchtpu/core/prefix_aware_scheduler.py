@@ -49,10 +49,6 @@ _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
 
-def _is_decoding(request: Request) -> bool:
-    return request.num_computed_tokens >= request.num_prompt_tokens > 0
-
-
 def _hit_signature(result) -> tuple:
     """Comparable form of a find_longest_cache_hit result (block ids)."""
     blocks = result[0]
@@ -223,8 +219,9 @@ class PrefixAwareScheduler(AsyncScheduler):
             return super().schedule(throttle_prefills)
         # Decoders first (stable): a prefill ahead of a decoder can take the
         # step's token budget, and FCFS preemption then takes a prefill first.
-        decoding = [r for r in self.running if _is_decoding(r)]
-        prefilling = [r for r in self.running if not _is_decoding(r)]
+        # A decoder is what vLLM counts as one: not in a prefill chunk.
+        decoding = [r for r in self.running if not r.is_prefill_chunk]
+        prefilling = [r for r in self.running if r.is_prefill_chunk]
         if prefilling and decoding:
             self.running[:] = decoding + prefilling
         self._step_wait_event = None
@@ -243,7 +240,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             if now - getattr(self, "_last_sched_log_t", 0.0) >= 60.0:
                 self._last_sched_log_t = now
                 # Counted after the step.
-                num_decoding = sum(1 for r in self.running if _is_decoding(r))
+                num_decoding = sum(1 for r in self.running if not r.is_prefill_chunk)
                 logger.info(
                     "prefix-scheduler telemetry: decoding=%d prefilling=%d "
                     "sched_tokens=%d %s",
