@@ -375,3 +375,46 @@ def test_requests_window_mode(tracer_factory):
     clock2.us = (clock2.us // 60_000_000) * 60_000_000 + 30_000_000
     hooks._EngineState(t2).on_add(SimpleNamespace(request_id="r1"))
     assert len(sink2.parsed()) == 1
+
+
+def test_admission_spans(tracer_factory):
+    t, clock, sink = tracer_factory(
+        cfg(period_s=0, min_dur_us=0), pid="D-sched", main_tid="loop"
+    )
+    sched = FakeSched(clock)
+
+    class KVM:
+        def get_computed_blocks(self, request):
+            clock.advance(40)
+            return [], 0
+
+        def allocate_slots(self, request, n):
+            clock.advance(60)
+            return []
+
+    class Conn:
+        def get_num_new_matched_tokens(self, request, n):
+            clock.advance(20)
+            return 0, False
+
+        def update_state_after_alloc(self, request, blocks, n):
+            clock.advance(10)
+
+    sched.kv_cache_manager = KVM()
+    sched.connector = Conn()
+    core = SimpleNamespace(scheduler=sched, model_executor=None)
+    hooks._instrument_engine_instance(core, t, hooks._EngineState(t), "")
+    req = SimpleNamespace(request_id="a-int")
+    sched.kv_cache_manager.get_computed_blocks(req)
+    sched.kv_cache_manager.allocate_slots(req, 8)
+    sched.connector.get_num_new_matched_tokens(req, 0)
+    sched.connector.update_state_after_alloc(req, [], 128)
+    names = [p[0] for p in sink.parsed()]
+    for n in ("D.kvm.hit", "D.kvm.alloc", "D.kv.match", "D.kv.alloc"):
+        assert n in names
+    running = SimpleNamespace(
+        request_id="b-int", status=SimpleNamespace(name="RUNNING")
+    )
+    sched.kv_cache_manager.allocate_slots(running, 8)
+    assert [p[0] for p in sink.parsed()].count("D.kvm.alloc") == 1
+    assert f"D.req.kvreq.{ht.req_tag('a-int')}" in names

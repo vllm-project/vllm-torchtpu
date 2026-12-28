@@ -103,6 +103,11 @@ def _runner_bucket(self: Any, so: Any, *args: Any, **kwargs: Any) -> str | None:
     return _sched_bucket(so)
 
 
+def _is_running(request: Any, *args: Any, **kwargs: Any) -> bool:
+    status = getattr(request, "status", None)
+    return getattr(status, "name", None) == "RUNNING"
+
+
 def _intake_bucket(self: Any, request: Any, *args: Any, **kwargs: Any) -> str | None:
     ids = getattr(request, "prompt_token_ids", None)
     return f"t{ht.pow2(len(ids))}" if ids else None
@@ -317,10 +322,30 @@ def _instrument_engine_instance(core: Any, tracer: ht.HostTracer, state, cfg_tex
         sched.add_request = add_request
         ht.wrap_attr(sched, "get_grammar_bitmask", "grammar", names, tid="loop")
 
+        # Admission inside schedule(): the prefix-cache lookup and the
+        # allocation of a new request's blocks (running requests' per-step
+        # allocations are skipped).
+        kvm = getattr(sched, "kv_cache_manager", None)
+        if kvm is not None:
+            ht.wrap_attr(kvm, "get_computed_blocks", "kvm.hit", names, tid="loop")
+            ht.wrap_attr(
+                kvm,
+                "allocate_slots",
+                "kvm.alloc",
+                names,
+                tid="loop",
+                skip_fn=_is_running,
+            )
         conn = getattr(sched, "connector", None)
         if conn is not None:
             ht.wrap_attr(conn, "build_connector_meta", "kv.meta", names, tid="loop")
             ht.wrap_attr(conn, "update_connector_output", "kv.upd", names, tid="loop")
+            ht.wrap_attr(
+                conn, "get_num_new_matched_tokens", "kv.match", names, tid="loop"
+            )
+            ht.wrap_attr(
+                conn, "update_state_after_alloc", "kv.alloc", names, tid="loop"
+            )
             orig_alloc = getattr(conn, "update_state_after_alloc", None)
             if orig_alloc is not None:
 
@@ -366,6 +391,16 @@ def _wrap_offload_scheduler(cfg_text: str, tracer, names: list[str]) -> None:
             cls = rc.TPURaidenOffloadingScheduler
             ht.wrap_attr(cls, "build_connector_meta", "off.meta", names, tid="loop")
             ht.wrap_attr(cls, "update_connector_output", "off.upd", names, tid="loop")
+            # The parts of off.meta: the write-back pass (free-queue window
+            # scan, store-ahead lookups), the base class's jobs, staging.
+            for attr, suffix in (
+                ("_write_back_output_blocks", "off.wb"),
+                ("_wb_window_blocks", "off.wb.window"),
+                ("_wb_store_ahead", "off.wb.ahead"),
+                ("_wb_build_partial", "off.wb.jobs"),
+                ("_build_staged_meta", "off.staged"),
+            ):
+                ht.wrap_attr(cls, attr, suffix, names, tid="loop")
             _wrap_defer(cls, tracer, names)
     if "TPURaidenConnector" in cfg_text:
         try:
@@ -409,8 +444,9 @@ def _patch_engine_core_class(tracer: ht.HostTracer, state, cfg_text) -> list[str
     ht.wrap_attr(EngineCore, "_process_aborts_queue", "aborts", names, tid="loop")
     # The input thread decodes each request (one msgpack call over the whole
     # prompt) and prepares it (block hashes, prompt compaction), holding the
-    # GIL the busy loop needs. `intake` is bucketed by prompt tokens; neither
-    # span covers engine_gc's admit freeze, which shows as its gc span.
+    # GIL the busy loop needs. `intake` is bucketed by prompt tokens. The
+    # wrap is class-wide, so `decode` also counts this process's other
+    # msgpack decodes (utility and coordinator messages), also on tid `input`.
     from vllm.v1.serial_utils import MsgpackDecoder
 
     ht.wrap_attr(MsgpackDecoder, "decode", "decode", names, tid="input")

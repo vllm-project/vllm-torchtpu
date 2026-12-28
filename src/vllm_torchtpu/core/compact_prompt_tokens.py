@@ -47,7 +47,8 @@ _ATTR = "_tpu_prompt_token_ids_np"
 
 
 def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
-    """Returns an int32 copy of `token_ids`, or None if too short or too wide."""
+    """Returns an int32 copy of `token_ids`, or None if too short, too wide
+    for int32, or not one-dimensional (the slice assignment raises)."""
     if token_ids is None or len(token_ids) < max(1, min_tokens):
         return None
     try:
