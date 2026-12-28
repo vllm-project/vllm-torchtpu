@@ -532,7 +532,7 @@ def sharded_ragged_paged_attention(
         pages_per_seq = page_indices.shape[0] // max_num_seqs
         cap_tokens = max(page_size, (kv_block_cap // page_size) * page_size)
 
-        def _capped(case):
+        def _capped(case, static_q_len=None):
             bs = rpa_default.get_default_block_sizes(
                 q.dtype,
                 kv_cache.dtype,
@@ -544,16 +544,23 @@ def sharded_ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                static_q_len=static_q_len,
+                kv_update_only=kv_update_only,
+                use_transposed_pv=use_transposed_pv,
             )
             bkv = min(bs["bkv_sz"], cap_tokens)
             bkv_csz = min(bs["bkv_csz"], bkv)
             return (bs["bq_sz"], bkv, bs["bq_csz"], bkv_csz)
 
-        block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
+        block_kwargs["d_block_sizes"] = _capped(
+            rpa_default.RpaCase.DECODE, static_q_len=1
+        )
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
         # RPA v3 reads p_block_sizes only when chunk_prefill_size is set.
         if chunk_prefill_size is not None:
-            block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
+            block_kwargs["p_block_sizes"] = _capped(
+                rpa_default.RpaCase.PREFILL, static_q_len=chunk_prefill_size
+            )
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
     if kv_update_only:
