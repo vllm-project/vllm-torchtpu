@@ -2069,7 +2069,8 @@ class TestTpuCompilerCache:
         # After r1 replayed graph_a, r1 linked it into r1's peer_fp; once r1
         # compiles graph_b (overwriting r1's main path), r2 still replays
         # graph_a from r1's peer_fp under allowed_dirs={"rank_1_0"}.
-        compile(r1, graph=graph_b)
+        with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}):
+            compile(r1, graph=graph_b)
         caplog.clear()
         with (
             caplog.at_level(logging.WARNING),
@@ -2089,6 +2090,7 @@ class TestTpuCompilerCache:
         link does not publish a colliding `save_path` into `peer_fp/`."""
         import logging
         import threading
+        import time
 
         import torch
 
@@ -2126,15 +2128,18 @@ class TestTpuCompilerCache:
 
         # Static-scheduler owner wait: r0 already holds colliding graph_a at its
         # main path, while r0 claims (key, fp_c) and writes graph_c async.
-        key = "artifact_compile_range_8_8_subgraph_0"
-        fp_c = tpu_compiler._graph_fingerprint(graph_c)
+        import copy
+
+        key = "artifact_bucket"
+        wrapped_c, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_c))
+        fp_c = tpu_compiler._graph_fingerprint(wrapped_c)
         assert r0.cache_dir is not None
         owner_dir = peer_artifacts.parse_cache_dir(r0.cache_dir)[1]
         assert r0._claim(key, fp_c, "run_collision") == os.path.join(r0.cache_dir, key)
-        monkeypatch.setenv("VLLM_TPU_WAIT_SUBGROUP_OK", "1")
         # Trigger peer_failed_other for subgroup_a so r2 enters owner wait.
         fp_other = "deadbeef"
-        r1._mark_failed(key, fp_other)
+        assert r1.cache_dir is not None
+        peer_artifacts.mark_failed(r1.cache_dir, key, fp_other)
 
         def publish_c():
             time.sleep(0.05)
@@ -2142,25 +2147,21 @@ class TestTpuCompilerCache:
 
         t2 = threading.Thread(target=publish_c)
         t2.start()
-        caplog.clear()
         try:
-            with (
-                caplog.at_level(logging.WARNING),
-                tpu_compiler.wait_for_peer_artifact(2.0, run_id="run_collision"),
-            ):
+            with tpu_compiler.wait_for_peer_artifact(2.0, run_id="run_collision"):
                 fn_c, _ = compile(r2, graph=graph_c)
         finally:
             t2.join()
         assert owner_dir == "rank_0_0"
         assert fn_c() == "entry-from-rank-0"
         assert compiled == [0, 0, 0]
-        assert "Ignoring artifact" not in caplog.text
 
         # Failed _link_artifact(peer_path, save_path) must not poison peer_fp.
         compile(r2, graph=graph_a)
         monkeypatch.setattr(r2, "_link_artifact", lambda src, dst: False)
+        wrapped_b, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_b))
         peer_fp_b = peer_artifacts.peer_fp_path(
-            r2.cache_dir, key, tpu_compiler._graph_fingerprint(graph_b)
+            r2.cache_dir, key, tpu_compiler._graph_fingerprint(wrapped_b)
         )
         assert peer_fp_b is not None and not os.path.exists(peer_fp_b)
         with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):

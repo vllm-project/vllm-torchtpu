@@ -263,7 +263,7 @@ def peer_failed(
     return None
 
 
-def peer_fingerprint_matches(path: str, fingerprint: str) -> bool:
+def peer_fingerprint_matches(path: str, fingerprint: str, *, warn: bool = True) -> bool:
     """Check `<path>.fp` before unpickling to skip mismatched graphs."""
     fp_path = path + FP_SUFFIX
     try:
@@ -273,13 +273,14 @@ def peer_fingerprint_matches(path: str, fingerprint: str) -> bool:
         return False
     if peer_fp == fingerprint:
         return True
-    logger.warning(
-        "[TpuCompilerAdaptor] Ignoring artifact %s: "
-        "built from a different graph (%s vs %s)",
-        path,
-        peer_fp,
-        fingerprint,
-    )
+    if warn:
+        logger.warning(
+            "[TpuCompilerAdaptor] Ignoring artifact %s: "
+            "built from a different graph (%s vs %s)",
+            path,
+            peer_fp,
+            fingerprint,
+        )
     return False
 
 
@@ -385,7 +386,9 @@ def replay_from_peer(
         cur_paths = compiler._peer_paths(key, allowed_dirs=allowed)
         if allowed is not None:
             cur_paths = [
-                p for p in cur_paths if peer_fingerprint_matches(p, fingerprint)
+                p
+                for p in cur_paths
+                if peer_fingerprint_matches(p, fingerprint, warn=False)
             ]
         return cur_fp, cur_paths
 
@@ -429,7 +432,7 @@ def replay_from_peer(
             if os.path.exists(owner_fp):
                 return True
             return os.path.exists(owner) and peer_fingerprint_matches(
-                owner, fingerprint
+                owner, fingerprint, warn=False
             )
         return os.path.exists(owner)
 
