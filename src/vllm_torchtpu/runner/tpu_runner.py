@@ -6748,21 +6748,44 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_logits"):
+        lockstep_model = self._lockstep_logits_model
+        # Serving selects under execute_model's no_grad, and dynamo guards on it.
+        with self._precompile_timed("compute_selected_logits"), torch.no_grad():
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                counts = []
                 for num_reqs in self.num_reqs_paddings:
+                    counts.append(num_reqs)
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
+                if (
+                    self._dp_lockstep_enabled()
+                    and self.num_reqs_max_model_len not in counts
+                ):
+                    # An idle lockstep rank's dummy step selects this many rows
+                    # at every bucket (`_run_dp_dummy_chunk`).
+                    counts.append(self.num_reqs_max_model_len)
+                if (
+                    lockstep_model is not None
+                    and lockstep_model.supports_lockstep_logits(dummy_hidden)
+                ):
+                    # A rank's verify rows pad to its own token bucket, below
+                    # the step's: each count is its own row-selection program.
+                    counts += [
+                        n
+                        for n in self.num_tokens_paddings
+                        if n < num_tokens and n not in counts
+                    ]
+                for num_reqs in counts:
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
