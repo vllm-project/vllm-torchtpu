@@ -106,6 +106,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
+        "tpu_attn_tokamax_qsa",
         "tpu_emit_placement",
         "tpu_stage3_park_send_registration",
         "tpu_newreq_blkarr",
