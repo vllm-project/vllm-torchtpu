@@ -173,7 +173,6 @@ def test_dcp_kernel_default_layout_reuses_explicit_nhd(monkeypatch):
         k_scale=None,
         v_scale=None,
         cp_group_size=2,
-        cp_rank=0,
     )
     implicit = cp_attention.build_dcp_kernels(**kwargs)
     explicit = cp_attention.build_dcp_kernels(
@@ -200,3 +199,67 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_runtime_dcp_rank_buffer_shares_ops_and_slices_lse_per_rank(
+    monkeypatch, cpu_vllm_config_context
+):
+    from vllm_torchtpu.distributed import dcp_comm
+
+    built = []
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(
+        cp_attention,
+        "_build_dcp_kernel_op",
+        lambda _name, fn: built.append(fn) or fn,
+    )
+
+    class _DummyLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._k_scale_float = 0.5
+            self._v_scale_float = 0.25
+            self.register_buffer("_k_scale", torch.tensor(0.5))
+
+    impls, layers = [], []
+    for rank in (0, 1):
+        group = SimpleNamespace(world_size=2, rank_in_group=rank)
+        monkeypatch.setattr(attention, "_get_dcp_group", lambda g=group: g)
+        layer = _DummyLayer()
+        impl = _impl()
+        with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+            impl.initialize_kernel(layer)
+        assert layer.dcp_rank.dtype == torch.int32
+        assert layer.dcp_rank.tolist() == [rank]
+        assert "dcp_rank" not in layer.state_dict()
+        impls.append(impl)
+        layers.append(layer)
+
+    assert len(built) == 2
+    assert impls[0].rpa_dcp_cache_kernel is impls[1].rpa_dcp_cache_kernel
+    assert impls[0].rpa_dcp_new_kernel is impls[1].rpa_dcp_new_kernel
+
+    # Rank-agnostic cp_lse_ag_out_rs slices each rank's LSE using rank_tensor.
+    out_full = torch.arange(2 * 4 * 2, dtype=torch.float32).reshape(2, 4, 2)
+    lse_full = torch.tensor(
+        [[0.1, 0.2, 1.1, 1.2], [2.1, 2.2, 3.1, 3.2]], dtype=torch.float32
+    )
+    for rank in (0, 1):
+        grp = SimpleNamespace(
+            world_size=2,
+            rank_in_group=rank,
+            all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
+            reduce_scatter=lambda t, dim=1, r=rank: t.chunk(2, dim=dim)[r],
+        )
+        out_ref, lse_ref = dcp_comm.cp_lse_ag_out_rs(
+            out_full, lse_full, grp, return_lse=True
+        )
+        out_got, lse_got = dcp_comm.cp_lse_ag_out_rs(
+            out_full,
+            lse_full,
+            grp,
+            return_lse=True,
+            rank_tensor=torch.tensor([rank], dtype=torch.int32),
+        )
+        torch.testing.assert_close(out_got, out_ref)
+        torch.testing.assert_close(lse_got, lse_ref)

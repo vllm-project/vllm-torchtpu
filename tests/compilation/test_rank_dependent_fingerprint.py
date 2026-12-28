@@ -138,3 +138,29 @@ def test_mark_rank_dependent_needs_a_schema_prefix(monkeypatch, schema_prefix):
     with pytest.raises(ValueError, match="schema-name prefix"):
         gf.mark_rank_dependent(schema_prefix)
     assert not gf._RANK_DEPENDENT_SCHEMA_PREFIXES
+
+
+@pytest.mark.parametrize(
+    "op_name",
+    [
+        "rpa_dcp_cache_test0",
+        "rpa_dcp_new_test0",
+    ],
+)
+def test_rpa_dcp_ops_share_fingerprint_across_ranks(monkeypatch, op_name):
+    """`pallas::rpa_dcp_*` ops take `cp_rank_arr` as a runtime `int32 [1]`
+    tensor, so all DCP ranks share one graph fingerprint."""
+    schema = f"pallas::{op_name}"
+
+    @torch.library.custom_op(schema, mutates_args=())
+    def _dummy(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    class DcpGraph(torch.nn.Module):
+        def forward(self, x):
+            return getattr(torch.ops.pallas, op_name)(x)
+
+    monkeypatch.setattr(gf, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
+    gm = fx.symbolic_trace(DcpGraph())
+    assert not gf.graph_is_rank_dependent(gm)
+    assert _fp(DcpGraph(), monkeypatch, 0) == _fp(DcpGraph(), monkeypatch, 1)

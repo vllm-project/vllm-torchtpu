@@ -52,6 +52,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[False] = False,
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -62,6 +63,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[True],
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -71,6 +73,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: bool = False,
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Mirror vllm.v1.attention.ops.dcp.cp_lse_ag_out_rs.
 
@@ -100,5 +103,12 @@ def cp_lse_ag_out_rs(
         return merged
 
     heads = merged.shape[1]
+    if rank_tensor is not None:
+        return (
+            merged,
+            merged_lse.reshape(merged_lse.shape[0], int(group.world_size), heads)
+            .index_select(1, rank_tensor.reshape(1).long())
+            .squeeze(1),
+        )
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]
