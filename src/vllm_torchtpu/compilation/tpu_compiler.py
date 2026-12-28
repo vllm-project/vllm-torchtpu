@@ -90,7 +90,7 @@ class TpuCompilationHandle:
 _tpu_backend = TpuBackend()
 
 _PEER_POLL_S = peer_artifacts.DEFAULT_PEER_POLL_S
-_FAILED_SUFFIX = peer_artifacts.FAILED_SUFFIX
+# Re-exported for `__init__.py`, `peer_replay.py`, and existing test monkeypatches.
 _FP_SUFFIX = peer_artifacts.FP_SUFFIX
 _PROCESS_START = peer_artifacts.PROCESS_START
 
@@ -1190,6 +1190,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
+    # Kept for peer_replay.py, existing test monkeypatches, and stacked #5211.
     @staticmethod
     def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
         """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
@@ -1198,47 +1199,9 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _peer_paths(self, key: str, allowed_dirs: set[str] | None = None) -> list[str]:
         return peer_artifacts.peer_paths(self.cache_dir, key, allowed_dirs=allowed_dirs)
 
-    def _mark_failed(self, key: str, fingerprint: str) -> None:
-        assert self.cache_dir is not None
-        peer_artifacts.mark_failed(self.cache_dir, key, fingerprint)
-
-    def _clear_failed(self, key: str) -> None:
-        assert self.cache_dir is not None
-        peer_artifacts.clear_failed(self.cache_dir, key)
-
-    def _peer_failed(
-        self,
-        key: str,
-        fingerprint: str | None,
-        allowed_dirs: set[str] | None = None,
-    ) -> str | None:
-        return peer_artifacts.peer_failed(
-            self, key, fingerprint, allowed_dirs=allowed_dirs
-        )
-
-    @staticmethod
-    def _peer_fingerprint_matches(path: str, fingerprint: str) -> bool:
-        return peer_artifacts.peer_fingerprint_matches(path, fingerprint)
-
     def _claim(self, key: str, fingerprint: str, run_id: str | None) -> str:
         assert self.cache_dir is not None
         return peer_artifacts.claim(self.cache_dir, key, fingerprint, run_id)
-
-    @staticmethod
-    def _owner_failed(owner: str, fingerprint: str) -> bool:
-        return peer_artifacts.owner_failed(owner, fingerprint)
-
-    def _try_replay_paths(
-        self,
-        paths: list[str],
-        graph: fx.GraphModule,
-        was_wrapped: bool,
-        fingerprint: str,
-        seen_inodes: set[tuple[int, int]],
-    ) -> tuple[Callable[..., Any], str] | None:
-        return peer_artifacts.try_replay_paths(
-            self, paths, graph, was_wrapped, fingerprint, seen_inodes
-        )
 
     def _replay_from_peer(
         self,
@@ -1449,10 +1412,11 @@ class TpuCompilerAdaptor(CompilerInterface):
             # No peer waits for a rank-dependent graph's artifact.
             if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
+                assert self.cache_dir is not None
                 if handle is None:
-                    self._mark_failed(key, fingerprint)
+                    peer_artifacts.mark_failed(self.cache_dir, key, fingerprint)
                 else:
-                    self._clear_failed(key)
+                    peer_artifacts.clear_failed(self.cache_dir, key)
 
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the

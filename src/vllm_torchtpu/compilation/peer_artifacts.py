@@ -260,7 +260,7 @@ def try_replay_paths(
 ) -> tuple[Callable[..., Any], str] | None:
     """Replay the first matching, unvisited artifact from `paths`."""
     for path in paths:
-        if not compiler._peer_fingerprint_matches(path, fingerprint):
+        if not peer_fingerprint_matches(path, fingerprint):
             continue
         try:
             st = os.stat(path)
@@ -283,7 +283,7 @@ def replay_from_peer(
     was_wrapped: bool,
     fingerprint: str,
     *,
-    poll_s: float = DEFAULT_PEER_POLL_S,
+    poll_s: float,
 ) -> tuple[Callable[..., Any], str] | None:
     """Replay the artifact another rank saved for this bucket.
 
@@ -304,7 +304,7 @@ def replay_from_peer(
 
     paths = compiler._peer_paths(key, allowed_dirs=allowed)
     while not paths and time.monotonic() < deadline:
-        failed = compiler._peer_failed(key, fingerprint, allowed_dirs=allowed)
+        failed = peer_failed(compiler, key, fingerprint, allowed_dirs=allowed)
         if failed is not None:
             logger.info(
                 "[TpuCompilerAdaptor] %s: its owner could not save it; "
@@ -312,13 +312,13 @@ def replay_from_peer(
                 failed,
             )
             return None
-        if allowed is None and compiler._peer_failed(key, None) is not None:
+        if allowed is None and peer_failed(compiler, key, None) is not None:
             peer_failed_other = True
             break
         time.sleep(poll_s)
         paths = compiler._peer_paths(key, allowed_dirs=allowed)
-    replayed = compiler._try_replay_paths(
-        paths, graph, was_wrapped, fingerprint, seen_inodes
+    replayed = try_replay_paths(
+        compiler, paths, graph, was_wrapped, fingerprint, seen_inodes
     )
     if (
         replayed is not None
@@ -335,7 +335,7 @@ def replay_from_peer(
     if owner == mine:
         return None
     while not os.path.exists(owner):
-        if compiler._owner_failed(owner, fingerprint):
+        if owner_failed(owner, fingerprint):
             logger.info(
                 "[TpuCompilerAdaptor] %s: its owner could not save it; "
                 "compiling it here instead of waiting",
@@ -345,8 +345,8 @@ def replay_from_peer(
         if time.monotonic() >= deadline:
             return None
         time.sleep(poll_s)
-    return compiler._try_replay_paths(
-        [owner], graph, was_wrapped, fingerprint, seen_inodes
+    return try_replay_paths(
+        compiler, [owner], graph, was_wrapped, fingerprint, seen_inodes
     )
 
 
