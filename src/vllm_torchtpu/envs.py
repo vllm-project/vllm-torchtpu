@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_FUSED_ADD_RMSNORM_MAX_ROWS: int = 0
     TPU_ADD_RMSNORM_FP8_MAX_ROWS: int = 0
+    TPU_QK_NORM_ROPE_MAX_ROWS: int = 0
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -546,6 +547,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ADD_RMSNORM_FP8_MAX_ROWS": env_nonnegative_int(
         "TPU_ADD_RMSNORM_FP8_MAX_ROWS", 0
     ),
+    # Opt-in, Qwen3.5. A full-attention layer's per-head q/k RMSNorm, in-graph
+    # RoPE and gate split run as one op (kernels/qk_norm_rope.py); steps of at
+    # most this many padded rows take a VMEM-resident Pallas call. 0 (default)
+    # keeps the unfused path.
+    "TPU_QK_NORM_ROPE_MAX_ROWS": env_nonnegative_int("TPU_QK_NORM_ROPE_MAX_ROWS", 0),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

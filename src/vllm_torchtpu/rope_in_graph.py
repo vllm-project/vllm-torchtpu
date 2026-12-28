@@ -577,6 +577,19 @@ def _prepare_in_graph_positions(
     return pos_1d, pos_1d.shape[0]
 
 
+def in_graph_cos_sin(
+    module: Any, positions: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """The `[num_tokens, rotary_dim]` rows `[cos | sin]` that
+    `in_graph_spec_forward` rotates a `dtype` query with."""
+    spec: RopeInGraphSpec = module._in_graph_spec
+    pos_for_freq, _ = _prepare_in_graph_positions(
+        positions, spec.dim_modalities, is_mrope=spec.is_mrope
+    )
+    target_dtype = dtype if spec.match_query_dtype else spec.cache_dtype
+    return eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+
+
 def in_graph_spec_forward(
     self: Any,
     positions: torch.Tensor,
@@ -590,12 +603,8 @@ def in_graph_spec_forward(
     if offsets is not None and not spec.is_mrope:
         positions = positions + offsets
 
-    pos_for_freq, num_tokens = _prepare_in_graph_positions(
-        positions, spec.dim_modalities, is_mrope=spec.is_mrope
-    )
-
-    target_dtype = query.dtype if spec.match_query_dtype else spec.cache_dtype
-    cos_sin = eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+    cos_sin = in_graph_cos_sin(self, positions, query.dtype)
+    num_tokens = cos_sin.shape[0]
     cos, sin = cos_sin.chunk(2, dim=-1)
     query = rotate_fp32(
         query,
