@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 import torch
@@ -450,7 +450,7 @@ class VLLMWeightSource:
                     )
                     if not isinstance(raw_t, torch.Tensor):
                         continue
-                    t = raw_t.detach()
+                    t = cast(torch.Tensor, raw_t).detach()
                     self._dev = t.device
                     self._ops._dev = t.device
                     if decl.vllm_aliases and decl.transform.shard_axis is not None:
