@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -442,6 +443,25 @@ def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
     runner._unfenced_h2d_sources.append((host, _noop_release))
 
 
+# Host tensors that their owner keeps alive and never rewrites, keyed by `id()`.
+_persistent_h2d_sources: weakref.WeakValueDictionary[int, torch.Tensor] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def persistent_h2d_source(host: torch.Tensor) -> torch.Tensor:
+    """Returns `host`, registered as a tensor its owner keeps alive and never
+    rewrites, so code that did not create it may upload it with
+    `non_blocking=True` (see `is_persistent_h2d_source`)."""
+    _persistent_h2d_sources[id(host)] = host
+    return host
+
+
+def is_persistent_h2d_source(host: torch.Tensor) -> bool:
+    """Whether `host` was registered by `persistent_h2d_source`."""
+    return _persistent_h2d_sources.get(id(host)) is host
+
+
 def zeros_h2d_source(
     runner: Any,
     numel: int,
@@ -619,9 +639,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 else runner.position_ids
             )
         elif ctx.position_ids_override is not None:
-            block_tables_dev = torch.zeros(
-                (target_num_reqs * target_num_blocks,), dtype=torch.int32
-            ).to(runner.device)
+            block_tables_dev = stage_h2d_upload(
+                runner, zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+            )
             input_positions = ctx.position_ids_override
         else:
             # Per-call buffer: a later chunk or draft walk must not overwrite a

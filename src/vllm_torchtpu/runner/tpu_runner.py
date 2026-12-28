@@ -167,6 +167,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     HostScheduleSnapshot,
     attention_block_table_width,
+    persistent_h2d_source,
     retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
@@ -1294,6 +1295,8 @@ class TPUModelRunner(GPUModelRunner):
         self._fenced_h2d_sources: list[tuple[torch.Tensor, Callable[[], None]]] = []
         self._free_h2d_sources: dict[tuple[int, torch.dtype], list[torch.Tensor]] = {}
         self._registered_h2d_sources: set[int] = set()
+        # `_dp_num_tokens_across_dp`'s host counts, one per token count.
+        self._dp_token_counts: dict[int, torch.Tensor] = {}
         self._cached_query_start_loc: torch.Tensor | None = None
         self._cached_logits_indices: torch.Tensor | None = None
         self._idle_logits_indices: dict[int, torch.Tensor] = {}
@@ -1342,6 +1345,7 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_handoff = None
         self._glm_loop_pending = None
         self._glm_loop_next_step_probe = None
+        self._glm_loop_phase1_fence: Any = None
         # A sparse model's shared top-k index table, when this stage's layers
         # cannot all recompute it; set at load time under a pipeline.
         self._pp_topk_buffer: torch.Tensor | None = None
@@ -2237,6 +2241,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def close_glm_loop_handoff(self) -> None:
         self._glm_loop_pending = None
+        self._glm_loop_phase1_fence = None
         if isinstance(self._pp_handoff, GlmLoopHandoff):
             self._pp_handoff.close()
 
@@ -4801,6 +4806,24 @@ class TPUModelRunner(GPUModelRunner):
         if isinstance(handoff, GlmLoopHandoff):
             handoff.post_next()
 
+    def _wait_glm_loop_phase1_fence(self) -> None:
+        """Wait for the previous Phase 1 to finish before Phase 0 allocates
+        fresh gathered-KV outputs, bounding live gathered-KV sets to <= 2."""
+        fence = getattr(self, "_glm_loop_phase1_fence", None)
+        if fence is not None:
+            fence.synchronize()
+            self._glm_loop_phase1_fence = None
+
+    def _record_glm_loop_phase1_fence(self) -> None:
+        if self.device.type != "tpu" or not envs.TPU_GLM_LOOP_SHARE_GATHER_KV:
+            return
+        model_inner = getattr(getattr(self, "model", None), "model", None)
+        if not getattr(model_inner, "_local_loop_source_mlas", ()):
+            return
+        fence = torch.tpu.Event()
+        fence.record()
+        self._glm_loop_phase1_fence = fence
+
     def _glm_loop_run_real_phase0(
         self,
         *,
@@ -4834,6 +4857,7 @@ class TPUModelRunner(GPUModelRunner):
                 f"avg={trace_kwargs['avg_kv_len']} "
                 f"max={trace_kwargs['max_kv_len']}"
             )
+        self._wait_glm_loop_phase1_fence()
         with (
             TraceAnnotation(
                 name=trace_name,
@@ -4935,6 +4959,7 @@ class TPUModelRunner(GPUModelRunner):
             pending.num_tokens_padded,
             self._pp_outgoing_tensors(phase1_out.tensors, pending.num_tokens_padded),
         )
+        self._record_glm_loop_phase1_fence()
 
     def _glm_loop_run_dummy_phase0(
         self, bucket: int, *, dp_lockstep: bool
@@ -4986,6 +5011,7 @@ class TPUModelRunner(GPUModelRunner):
             synchronize_tensors(
                 list(out.tensors.values()), wait=not pending.dp_lockstep
             )
+            self._record_glm_loop_phase1_fence()
 
     def _glm_loop_run_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
         if pending.is_dummy:
@@ -5068,14 +5094,27 @@ class TPUModelRunner(GPUModelRunner):
                 self._async_drafter.run_dp_dummy_draft(num_chunks)
 
     def _dp_num_tokens_across_dp(self, num_tokens: int) -> torch.Tensor | None:
-        if not self._dp_lockstep_enabled():
+        # vLLM builds DP metadata for EP-coupled DP engines and for
+        # sequence-parallel MoE, which TPU admits only at DP1.
+        if not (
+            self._dp_lockstep_enabled()
+            or self.parallel_config.use_sequence_parallel_moe
+        ):
             return None
-        return torch.full(
-            (utils.get_dp_size(self.parallel_config),),
-            num_tokens,
-            dtype=torch.int32,
-            device="cpu",
-        )
+        counts = self._dp_token_counts.get(num_tokens)
+        if counts is None:
+            # Kept for the runner's lifetime and never rewritten, so the
+            # platform copies it to the device without blocking.
+            counts = persistent_h2d_source(
+                torch.full(
+                    (utils.get_dp_size(self.parallel_config),),
+                    num_tokens,
+                    dtype=torch.int32,
+                    device="cpu",
+                )
+            )
+            self._dp_token_counts[num_tokens] = counts
+        return counts
 
     @torch.no_grad()
     def execute_model(
@@ -7908,22 +7947,31 @@ class TPUModelRunner(GPUModelRunner):
                 f"requests, the batch holds {num_reqs}"
             )
         else:
-            input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(self.device)
+            input_ids = stage_h2d_upload(
+                self, torch.zeros((num_tokens), dtype=torch.int32)
+            )
             actual_num_reqs = min(num_tokens, num_reqs)
         inputs_embeds = None
         if self.uses_mrope:
-            position_ids = torch.zeros((3, num_tokens), dtype=torch.int32).to(
-                self.device
+            position_ids = stage_h2d_upload(
+                self, torch.zeros((3, num_tokens), dtype=torch.int32)
             )
         else:
-            position_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+            position_ids = stage_h2d_upload(
+                self, torch.zeros(num_tokens, dtype=torch.int32)
+            )
         if profiling:
             query_lens = profile_query_lens + [0] * (num_reqs - actual_num_reqs)
         else:
             query_lens = [1] * actual_num_reqs + [0] * (num_reqs - actual_num_reqs)
-        query_start_loc = torch.cumsum(
-            torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
-        ).to(self.device)
+        query_start_loc = stage_h2d_upload(
+            self,
+            torch.cumsum(
+                torch.tensor([0] + query_lens, dtype=torch.int32),
+                dim=0,
+                dtype=torch.int32,
+            ),
+        )
         seq_lens_cpu = torch.ones((num_reqs,), dtype=torch.int32)
         if profile_prefix is not None:
             for i, q in enumerate(profile_query_lens):
@@ -7932,7 +7980,7 @@ class TPUModelRunner(GPUModelRunner):
                 seq_lens_cpu[:actual_num_reqs] += profile_prefix
             else:
                 seq_lens_cpu[0] += profile_prefix
-        seq_lens = seq_lens_cpu.to(self.device)
+        seq_lens = stage_h2d_upload(self, seq_lens_cpu)
         # V3: request_distribution = [decode_end, prefill_end, mixed_end].
         # Dummy runs use one scheduled token per active request, so model
         # them as pure decode to match the real single-chip path; a profile
@@ -7946,8 +7994,8 @@ class TPUModelRunner(GPUModelRunner):
             distribution = [0, 0, actual_num_reqs]
         else:
             distribution = [actual_num_reqs] * 3
-        request_distribution = torch.tensor(distribution, dtype=torch.int32).to(
-            self.device
+        request_distribution = stage_h2d_upload(
+            self, torch.tensor(distribution, dtype=torch.int32)
         )
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_dummy(
@@ -7970,7 +8018,7 @@ class TPUModelRunner(GPUModelRunner):
             # never consumed. Shape must match the GDN op's max_reqs
             # (= seq_lens length = num_reqs).
             dummy_mamba_state_indices = (
-                torch.zeros((num_reqs,), dtype=torch.int32).to(self.device)
+                stage_h2d_upload(self, torch.zeros((num_reqs,), dtype=torch.int32))
                 if self._has_mamba_state
                 else None
             )
@@ -7981,8 +8029,8 @@ class TPUModelRunner(GPUModelRunner):
             # _combined_request_distribution_cpu for why).
             dummy_mamba_request_distribution = None
             if self.mamba_slot_read_offsets is not None:
-                combined_device = torch.tensor(distribution * 2, dtype=torch.int32).to(
-                    self.device
+                combined_device = stage_h2d_upload(
+                    self, torch.tensor(distribution * 2, dtype=torch.int32)
                 )
                 request_distribution = combined_device[0:3]
                 dummy_mamba_request_distribution = combined_device[3:6]
@@ -8201,6 +8249,7 @@ class TPUModelRunner(GPUModelRunner):
             started = time.perf_counter()
             if _glm_loop_phase0_capture is not None:
                 assert intermediate_tensors is not None
+                self._wait_glm_loop_phase1_fence()
                 glm_model = cast("GlmLoopForCausalLM", self.model)
                 glm_model.forward_pp4_phase0(
                     input_ids,

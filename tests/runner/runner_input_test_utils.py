@@ -120,6 +120,7 @@ def _make_runner(
         is_moe_model=enable_ep,
         use_sequence_parallel_moe=False,
     )
+    runner._dp_token_counts = {}
     runner._dp_lockstep_enabled = types.MethodType(
         TPUModelRunner._dp_lockstep_enabled,
         runner,

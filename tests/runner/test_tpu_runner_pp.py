@@ -732,3 +732,42 @@ class TestGlmLoopPingPongLockstep:
 
         monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", False)
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner) == base_depth1
+
+    def test_dp_num_tokens_across_dp_registers_persistent_cached_host_counts(self):
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            is_persistent_h2d_source,
+        )
+
+        r = _runner(
+            _dp_token_counts={},
+            parallel_config=SimpleNamespace(
+                data_parallel_size=4,
+                use_sequence_parallel_moe=False,
+            ),
+        )
+        r._dp_lockstep_enabled = lambda: True
+
+        first = TPUModelRunner._dp_num_tokens_across_dp(r, 1024)
+        second = TPUModelRunner._dp_num_tokens_across_dp(r, 1024)
+        other = TPUModelRunner._dp_num_tokens_across_dp(r, 16)
+
+        assert first is not None and first is second
+        assert is_persistent_h2d_source(first) is True
+        assert torch.equal(first, torch.full((4,), 1024, dtype=torch.int32))
+        assert other is not None and other is not first
+        assert is_persistent_h2d_source(other) is True
+
+    def test_glm_loop_phase1_fence_synchronizes_and_clears_before_phase0(self):
+        events: list[str] = []
+
+        class _FakeFence:
+            def synchronize(self):
+                events.append("sync")
+
+        r = _runner(_glm_loop_phase1_fence=_FakeFence())
+        TPUModelRunner._wait_glm_loop_phase1_fence(r)
+        assert events == ["sync"]
+        assert r._glm_loop_phase1_fence is None
+        # Second call is a no-op.
+        TPUModelRunner._wait_glm_loop_phase1_fence(r)
+        assert events == ["sync"]

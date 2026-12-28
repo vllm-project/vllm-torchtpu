@@ -156,8 +156,13 @@ def buffered_extra_steps(stages: int) -> int:
     and stage 0 sits idle for that time every step. Each extra step queues
     one more forward on stage 0's device, so that time overlaps a forward.
     Half the stage count reached the floor on an eight-stage prefill
-    engine; one extra step recovered half of the gain.
+    engine; one extra step recovered half of the gain. Four-stage pipelines
+    keep one additional step (3) so folded PP4 middle stages retain RPC
+    lookahead when host dispatch runs one step ahead of the TPU without
+    increasing per-stage HBM reserve (`min(stages + extra, depth + 1)`).
     """
+    if stages == 4:
+        return 3
     return max(1, stages // 2)
 
 

@@ -2751,3 +2751,29 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_dp_metadata_reaches_device_without_blocking():
+    """The runner's per-forward DP token counts, which it keeps alive and never
+    rewrites, reach the device without blocking, so the host does not wait for
+    the device's queued work before each forward. Other host counts are copied
+    blocking."""
+    from vllm_torchtpu.layers.core.attention_metadata import persistent_h2d_source
+
+    calls = []
+
+    class _HostCounts:
+        device = torch.device("cpu")
+
+        def to(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "device counts"
+
+    for counts in (persistent_h2d_source(_HostCounts()), _HostCounts()):
+        dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=counts)
+        assert TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata) == {}
+        assert dp_metadata.num_tokens_across_dp_cpu == "device counts"
+    assert calls == [
+        (("tpu",), {"non_blocking": True}),
+        (("tpu",), {"non_blocking": False}),
+    ]

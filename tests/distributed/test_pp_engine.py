@@ -90,7 +90,7 @@ def test_worker_side_widening_follows_the_pipeline_size(queue):
     pp_engine.widen_message_rings(_config(1))
     assert "max_chunks" not in queue(1, 1).kwargs
     pp_engine.widen_message_rings(_config(4))
-    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(4, 2)
+    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(4, 3)
 
 
 def test_patch_is_skipped_without_a_pipeline():
@@ -104,7 +104,7 @@ def _step(tokens, step):
 
 def test_the_engine_keeps_half_the_stages_again_in_flight():
     extra = [pp_engine.buffered_extra_steps(stages) for stages in (2, 4, 8)]
-    assert extra == [1, 2, 4]
+    assert extra == [1, 3, 4]
 
 
 def test_the_rings_hold_the_extra_steps(monkeypatch, queue):
@@ -123,7 +123,7 @@ def test_the_worker_rings_hold_the_extra_steps(monkeypatch, queue):
     )
     # the worker's config counts the extra steps as the engine's does
     steps = VllmConfig.max_concurrent_batches.fget
-    assert steps(_engine_config(4, async_scheduling=False)) == 4 + 2
+    assert steps(_engine_config(4, async_scheduling=False)) == 4 + 3
     # the depth caps a stage's send queue, not the engine's steps in flight
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "4")
     pp_engine.widen_message_rings(_config(8))
@@ -168,7 +168,7 @@ def test_the_steps_in_flight_are_raised_once(monkeypatch, queue):
     pp_engine.patch_executor_for_pp_buffered(_config(4))
     assert VllmConfig.max_concurrent_batches is raised
     assert raised.fget(_engine_config(8, async_scheduling=False)) == 8 + 4
-    assert raised.fget(_engine_config(4, async_scheduling=False)) == 4 + 2
+    assert raised.fget(_engine_config(4, async_scheduling=False)) == 4 + 3
     assert raised.fget(_engine_config(2, async_scheduling=False)) == 2 + 1
 
 
@@ -215,7 +215,7 @@ def test_the_executor_keeps_vllms_forward_and_sampling_calls(monkeypatch, queue)
     assert future.result() == ("forward", 1)
     assert executor.take_draft_token_ids() is None
     assert executor.calls == []
-    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(4, 2)
+    assert queue(1, 1).kwargs["max_chunks"] == pp_engine.rpc_ring_chunks(4, 3)
     # the engine keeps more steps in flight than vLLM's one per stage
     assert VllmConfig.max_concurrent_batches is not dispatch_depth
 
