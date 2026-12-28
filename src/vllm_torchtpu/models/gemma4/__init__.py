@@ -14,7 +14,7 @@
 """Gemma 4 model directory.
 
 Gemma 4 runs vLLM's upstream model; this directory holds the TPU patches that
-`patch_registry` applies to it (`patch.py`). It registers nothing, so it is not
-listed in `models.MODEL_DIRECTORIES`, and it stays import-free like every model
-directory.
+`patch_registry` applies to it (`patch.py`, `vision_attention.py`). It
+registers nothing, so it is not listed in `models.MODEL_DIRECTORIES`, and it
+stays import-free like every model directory.
 """
