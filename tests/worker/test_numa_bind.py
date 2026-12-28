@@ -711,6 +711,91 @@ def test_platform_hook_refuses_both_numa_binds():
     apply.assert_not_called()
 
 
+def _pinning_config(pinning, numa_bind=True):
+    return SimpleNamespace(
+        additional_config={
+            "tpu_worker": {"numa_bind": numa_bind},
+            cpu_pinning.KEY: pinning,
+        },
+        parallel_config=SimpleNamespace(numa_bind=False),
+    )
+
+
+@pytest.mark.parametrize(
+    "pinning, named",
+    [
+        ({"mode": "slice"}, ["mode='slice'"]),
+        ({"mode": "core"}, ["mode='core'"]),
+        (
+            {"mode": "slice", "engine": "reserved"},
+            ["mode='slice'", "engine='reserved'"],
+        ),
+        (
+            {"mode": "slice", "engine": "reserved:1"},
+            ["mode='slice'", "engine='reserved:1'"],
+        ),
+        ({"mode": "numa", "migrate": True}, ["migrate=true"]),
+        ({"mode": "core", "migrate": True}, ["mode='core'", "migrate=true"]),
+    ],
+    ids=["slice", "core", "engine", "engine_node", "numa_migrate", "core_migrate"],
+)
+def test_pinning_the_bind_would_drop_is_refused(pinning, named):
+    """A bound worker skips tpu_cpu_pinning, so these settings would be lost
+    while EngineCore and the API server could still be pinned. The error
+    names both settings and every refused value."""
+    with pytest.raises(ValueError) as error:
+        worker_options.check(_pinning_config(pinning))
+    assert (
+        "additional_config.tpu_worker.numa_bind cannot be combined with "
+        f"additional_config.tpu_cpu_pinning {', '.join(named)}: "
+    ) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "pinning",
+    [
+        True,
+        False,
+        {"mode": "numa"},
+        {"mode": "numa", "reserve": 4, "engine": "off"},
+        {"mode": "off"},
+    ],
+    ids=["true", "false", "numa", "numa_engine_off", "off"],
+)
+def test_numa_mode_and_no_pinning_are_allowed_with_the_bind(pinning):
+    """numa mode only does what the bind already did, and the worker skips
+    it, as before."""
+    assert worker_options.check(_pinning_config(pinning)).numa_bind is True
+
+
+def test_pinning_is_not_checked_without_the_bind():
+    config = _pinning_config(
+        {"mode": "slice", "engine": "reserved", "migrate": True}, numa_bind=False
+    )
+    assert worker_options.check(config).numa_bind is False
+
+
+def test_platform_hook_refuses_the_bind_with_slice_pinning():
+    """Before any patch installs and before a worker starts."""
+    from vllm.config import VllmConfig
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    with (
+        patch("vllm_torchtpu.patch_registry.apply") as apply,
+        patch.object(TpuPlatform, "_prepare_singlehost_tpu_env"),
+        patch.object(TpuPlatform, "uses_host_device_handling", return_value=True),
+        pytest.raises(ValueError, match="cannot be combined with"),
+    ):
+        VllmConfig(
+            additional_config={
+                "tpu_worker": {"numa_bind": True},
+                cpu_pinning.KEY: {"mode": "slice"},
+            },
+        )
+    apply.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "raw, message",
     [

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from vllm_torchtpu import config_section
+from vllm_torchtpu.worker import cpu_pinning
 
 SECTION = "tpu_worker"
 
@@ -46,14 +47,17 @@ class WorkerOptions:
     it). The inherited CPU set is only ever narrowed. Cannot be combined with
     vLLM's ``--numa-bind``, which binds the same workers through numactl.
 
-    ``tpu_cpu_pinning`` (``vllm_torchtpu.worker.cpu_pinning``) also limits
-    each worker to its chip's node, but only after warmup, so that compiles
-    use every host CPU, and it finds the node from the worker's open VFIO
-    group rather than by PCI address order. With this option on, the worker
-    skips that pinning, as it does under ``--numa-bind``, so a model
-    directory that turns ``tpu_cpu_pinning`` on by default does not bind its
-    workers twice, possibly to two different nodes. It skips it also for a
-    worker this bind leaves where it is. Off by default."""
+    ``tpu_cpu_pinning`` (``vllm_torchtpu.worker.cpu_pinning``) in its
+    ``numa`` mode (or ``true``) also limits each worker to its chip's node,
+    but only after warmup, so that compiles use every host CPU, and it finds
+    the node from the worker's open VFIO group rather than from the TPU PCI
+    functions. With this option on, the worker skips that pinning, as it
+    does under ``--numa-bind``, so a model directory that turns
+    ``tpu_cpu_pinning`` on by default does not bind its workers twice,
+    possibly to two different nodes. It skips it also for a worker this bind
+    leaves where it is. The other ``tpu_cpu_pinning`` settings, ``slice`` or
+    ``core`` mode, ``engine`` and ``migrate``, are refused together with
+    this option at startup (:func:`check`). Off by default."""
 
 
 def parse(raw: Any) -> WorkerOptions:
@@ -68,13 +72,42 @@ def get(vllm_config: Any) -> WorkerOptions:
 
 def check(vllm_config: Any) -> WorkerOptions:
     """The engine's worker options, refusing ``numa_bind`` together with
-    vLLM's ``--numa-bind``: vLLM starts each worker under ``numactl
-    --membind``, and this bind would then replace that strict memory policy
-    with a preferred one, possibly for another node."""
+    vLLM's ``--numa-bind`` or with a ``tpu_cpu_pinning`` setting that this
+    bind would silently drop.
+
+    vLLM's ``--numa-bind`` starts each worker under ``numactl --membind``,
+    and this bind would then replace that strict memory policy with a
+    preferred one, possibly for another node.
+
+    A bound worker skips ``tpu_cpu_pinning``, so its ``slice`` and ``core``
+    modes and ``migrate`` would not run, while EngineCore and the API server
+    would still be pinned to cores (``engine``, or ``core`` mode) that the
+    bound workers also use. Only ``numa`` mode, whose pinning the bind
+    already does, is allowed with it.
+    """
     options = get(vllm_config)
-    if options.numa_bind and vllm_config.parallel_config.numa_bind:
+    if not options.numa_bind:
+        return options
+    if vllm_config.parallel_config.numa_bind:
         raise ValueError(
             f"additional_config.{SECTION}.numa_bind and --numa-bind both bind "
             "each TPU worker to a NUMA node; turn one of them off."
+        )
+    pinning = cpu_pinning.options(vllm_config)
+    refused = []
+    if pinning.mode in ("slice", "core"):
+        refused.append(f"mode={pinning.mode!r}")
+    if pinning.engine.strip() not in ("", "off"):
+        refused.append(f"engine={pinning.engine.strip()!r}")
+    if pinning.migrate:
+        refused.append("migrate=true")
+    if refused:
+        raise ValueError(
+            f"additional_config.{SECTION}.numa_bind cannot be combined with "
+            f"additional_config.{cpu_pinning.KEY} {', '.join(refused)}: the "
+            "bind places each TPU worker on its chip's NUMA node before "
+            "warmup, and the worker then skips CPU pinning. Turn numa_bind "
+            f"off, or set {cpu_pinning.KEY} to true or to mode 'numa' "
+            "without engine and migrate."
         )
     return options
