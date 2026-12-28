@@ -285,6 +285,44 @@ def test_kv_twin_groups_composes_with_mamba_align_replay(monkeypatch):
     assert on_trace == off_trace
 
 
+def test_kv_twin_groups_does_not_enable_mamba_replay_when_feature_off(monkeypatch):
+    """Enabling tpu_kv_twin_groups when model_features.kv_coord_group_replay is
+    False must include only FullAttention/SlidingWindow twins, not Mamba align."""
+    init_none_hash(sha256)
+    block_size = 16
+    features = model_features.ModelFeatures(kv_coord_group_replay=False)
+    monkeypatch.setattr(model_features, "current", lambda: features)
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((1, 64),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        page_size_padded=attn_spec.page_size_bytes,
+    )
+    config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([f"full_{i}"], attn_spec) for i in range(3)]
+        + [KVCacheGroupSpec([f"mamba_{i}"], mamba_spec) for i in range(3)],
+    )
+    mgr = KVCacheManager(
+        kv_cache_config=config,
+        max_model_len=256,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        enable_caching=True,
+    )
+    plan = kv_twin_groups.install(mgr.coordinator)
+    assert plan is not None
+    assert plan.groups == [(0, [1, 2])]
+
+
 def test_kv_twin_groups_scheduler_transitions_disabled_and_enabled(monkeypatch):
     """patch_scheduler_for_twins wraps Scheduler.__init__ once and respects
     tpu_kv_twin_groups per engine across disabled->enabled and enabled->disabled."""
@@ -322,19 +360,22 @@ def test_kv_twin_groups_scheduler_transitions_disabled_and_enabled(monkeypatch):
 
 def test_kv_twin_groups_preserves_existing_pool_get_new_blocks_wrapper():
     """Twin installation never mutates vars(block_pool) (compatible with #2428's
-    bind_gpu_block_pool) and preserves pre-existing get_new_blocks wrappers."""
+    bind_gpu_block_pool) and preserves pre-existing get_new_blocks wrappers
+    across both admission and tracked replay decode steps."""
     init_none_hash(sha256)
+
+    # First check an unwrapped pool keeps "get_new_blocks" out of vars(pool).
+    unwrapped_mgr = _make_full_swa_manager()
+    assert "get_new_blocks" not in vars(unwrapped_mgr.block_pool)
+    assert kv_twin_groups.install(unwrapped_mgr.coordinator) is not None
+    assert "get_new_blocks" not in vars(unwrapped_mgr.block_pool)
+
+    # Now wrap pool.get_new_blocks BEFORE install() (as #2428's
+    # bind_gpu_block_pool does during Scheduler.__init__) and verify both
+    # admission and a tracked block-boundary decode invoke the wrapper for all
+    # 5 groups (3 full + 2 SWA).
     mgr = _make_full_swa_manager()
     pool = mgr.block_pool
-    assert "get_new_blocks" not in vars(pool)
-
-    # First check install() leaves vars(pool) untouched.
-    plan = kv_twin_groups.install(mgr.coordinator)
-    assert plan is not None
-    assert "get_new_blocks" not in vars(pool)
-
-    # Now wrap pool.get_new_blocks (as #2428's bind_gpu_block_pool does) and
-    # verify every allocation still invokes the wrapper.
     calls = 0
     orig_get = pool.get_new_blocks
 
@@ -344,13 +385,28 @@ def test_kv_twin_groups_preserves_existing_pool_get_new_blocks_wrapper():
         return orig_get(*args, **kwargs)
 
     pool.get_new_blocks = counting_get_new_blocks  # type: ignore[method-assign]
+    plan = kv_twin_groups.install(mgr.coordinator)
+    assert plan is not None
+    assert pool.get_new_blocks is counting_get_new_blocks
+
     hasher = get_request_block_hasher(16, sha256)
+    mgr.new_step_starts()
     r1 = Request(
         "r1", list(range(16)), SamplingParams(max_tokens=8), None, block_hasher=hasher
     )
     computed, num_hit = mgr.get_computed_blocks(r1)[:2]
     assert mgr.allocate_slots(r1, 16, num_hit, computed) is not None
-    assert calls > 0
+    r1.num_computed_tokens = 16
+    assert calls == 5
+    assert plan.tracks("r1")
+
+    # Decode across the block boundary (token 17 -> block 1) via plan.drive()
+    # and _CountingPool: all 5 groups must allocate through counting_get_new_blocks.
+    mgr.new_step_starts()
+    r1.append_output_token_ids(100)
+    assert mgr.allocate_slots(r1, 1) is not None
+    r1.num_computed_tokens += 1
+    assert calls == 10
     mgr.free(r1)
 
 
@@ -384,6 +440,7 @@ def test_kv_twin_groups_remove_skipped_blocks_shared_prefix():
             hash_block_size=bs,
             enable_caching=True,
         )
+        plan = None
         if enable_twins:
             plan = kv_twin_groups.install(mgr.coordinator)
             assert plan is not None
@@ -401,7 +458,10 @@ def test_kv_twin_groups_remove_skipped_blocks_shared_prefix():
             for rid in ("A", "B")
         ]
         for r in reqs:
+            mgr.new_step_starts()
             blocks, hit = mgr.get_computed_blocks(r)[:2]
+            if r.request_id == "B":
+                assert hit > 0
             assert mgr.allocate_slots(r, r.num_tokens - hit, hit, blocks) is not None
             r.num_computed_tokens = r.num_tokens
 
@@ -413,6 +473,8 @@ def test_kv_twin_groups_remove_skipped_blocks_shared_prefix():
                 assert mgr.allocate_slots(r, 1) is not None
                 r.num_computed_tokens += 1
             free.append(mgr.block_pool.get_num_free_blocks())
+        if enable_twins:
+            assert plan is not None and plan.skips > 0
         for r in reqs:
             mgr.free(r)
         return free
@@ -518,13 +580,22 @@ def test_kv_twin_groups_allowlist_and_scalar_eligibility():
     spec = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
     )
+    diff_head_spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
     pool_a = object()
     pool_b = object()
 
-    def _stub(cls, gid: int, pool: object, extra_flag: bool = False):
+    def _stub(
+        cls,
+        gid: int,
+        pool: object,
+        extra_flag: bool = False,
+        kv_spec: object = spec,
+    ):
         m = object.__new__(cls)
         m.kv_cache_group_id = gid
-        m.kv_cache_spec = spec
+        m.kv_cache_spec = kv_spec
         m.block_pool = pool
         m.extra_flag = extra_flag
         return m
@@ -534,10 +605,11 @@ def test_kv_twin_groups_allowlist_and_scalar_eligibility():
             _stub(FullAttentionManager, 0, pool_a),
             _stub(FullAttentionManager, 1, pool_a),
             _stub(FullAttentionManager, 2, pool_a, extra_flag=True),
-            _stub(FullAttentionManager, 3, pool_b),
-            _stub(_FullSub, 4, pool_a),
+            _stub(FullAttentionManager, 3, pool_a, kv_spec=diff_head_spec),
+            _stub(FullAttentionManager, 4, pool_b),
             _stub(_FullSub, 5, pool_a),
-            _stub(SlidingWindowManager, 6, pool_a),
+            _stub(_FullSub, 6, pool_a),
+            _stub(SlidingWindowManager, 7, pool_a),
         ]
     )
     assert kv_twin_groups.eligible_twin_groups(coord) == [(0, [1])]

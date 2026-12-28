@@ -27,13 +27,16 @@ is nulls followed by at most one state block, so
 the first null, after a C-speed ``list.count`` check that everything before
 that null is null too. Any other list falls back to the full sum.
 
-``kv_coord_group_replay`` (``_install_group_replay``): for each set
-of two or more Mamba "align" groups that ``HybridKVCacheCoordinator`` already
-batches for lookup (same spec, manager class and block pool), the first group
-is the leader. In ``remove_skipped_blocks``, ``get_num_blocks_to_allocate``,
-``allocate_new_blocks`` and ``cache_blocks`` the coordinator still visits the
-groups in their order, but after the leader's call it skips the followers
-when all of these hold:
+``kv_coord_group_replay`` (``_install_group_replay``): shared four-hook
+coordinator dispatcher used both for same-spec Mamba "align" groups (gated on
+``model_features.kv_coord_group_replay``) and for identical
+``FullAttentionManager`` / ``SlidingWindowManager`` twin groups attached per
+coordinator via ``install_for_coordinator`` (``core/kv_twin_groups.py``).
+For each eligible set of two or more groups sharing spec, manager class, and
+block pool, the first group is the leader. In ``remove_skipped_blocks``,
+``get_num_blocks_to_allocate``, ``allocate_new_blocks`` and ``cache_blocks``
+the coordinator still visits the groups in their order, but after the leader's
+call it skips the followers when all of these hold:
 
 1. The leader's call changed none of the leader manager's state: every
    dict / set / list length and every scalar attribute is the same before
@@ -58,12 +61,16 @@ own state: the length and null pattern of its block table, its entries in
 ``num_cached_block``, ``last_state_block_idx``, ``_num_retired_blocks``,
 ``_checkpoints``, ``_partial_hit_reqs``, ``_allocated_block_reqs`` (and the
 TPU patches' per-request dicts), the call's inputs, and per-manager constants
-(block size, speculative blocks, checkpoint flags, caching flags, spec). Every
-path that reads anything else (a block's hash or refcount, the pool's hash
-map, free capacity) goes through the block pool, which condition 1 counts,
-except the hash of a pending prefill checkpoint block, which condition 3
-excludes. The sync check compares all of that request state, with blocks
-reduced to their null flag, and the constants, between the leader and each
+(block size, speculative blocks, sliding window, checkpoint flags, caching
+flags, spec). Every path that reads or mutates anything outside the manager
+(a block's hash or refcount, the pool's hash map, free capacity, full/partial
+tail caching via ``cache_full_blocks`` / ``cache_partial_block``, and
+sliding-window in-place block nulling, which always frees the nulled blocks
+via ``block_pool.free_blocks`` even when ``ref_cnt > 1``) goes through the
+block pool, which condition 1 counts, except the hash of a pending Mamba
+prefill checkpoint block, which condition 3 excludes. The sync check compares
+all of that request state, with blocks reduced to their null flag, and the
+constants, between the leader and each
 follower. So when the leader's call was a no-op, each follower's call would
 take the same branches and also be a no-op returning the same value; skipping
 it leaves every manager, the pool and the return value exactly as the
@@ -593,7 +600,10 @@ def _install_group_replay() -> None:
         HybridKVCacheCoordinator,
         replay_boundaries,
     )
-    from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CrossAttentionManager,
+        MambaManager,
+    )
 
     cls = HybridKVCacheCoordinator
     if getattr(cls.remove_skipped_blocks, _PATCH_FLAG, False):
@@ -730,8 +740,10 @@ def _install_group_replay() -> None:
             return None
 
         def no_checkpoint(manager):
-            checkpoints = getattr(manager, "_checkpoints", None)
-            return checkpoints is None or request_id not in checkpoints
+            return (
+                not isinstance(manager, MambaManager)
+                or request_id not in manager._checkpoints
+            )
 
         plan.drive(request_id, call, _FILL_NONE, None, no_checkpoint)
 
@@ -763,8 +775,8 @@ def _install_group_replay() -> None:
     cls.free = free
     cls.pop_blocks_for_free = pop_blocks_for_free
     logger.info(
-        "Applied TPU patch: hybrid KV coordinator replays one Mamba align "
-        "group per same-spec set (kv_coord_group_replay)."
+        "Applied TPU patch: hybrid KV coordinator shared leader-group replay "
+        "dispatcher."
     )
 
 
