@@ -1040,6 +1040,7 @@ class TestTpuPlatform:
             "TPUConnector",
             "TPURaidenConnector",
             "TPUMultiConnector",
+            "NixlConnector",
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -1077,6 +1078,48 @@ class TestTpuPlatform:
         vllm_config.cache_config.block_size = 16
 
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "kv_connector, extra_config, permute",
+        [
+            pytest.param(
+                "TPUMultiConnector",
+                {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
+                    ]
+                },
+                False,
+                id="nixl-as-child",
+            ),
+            pytest.param("NixlConnector", {}, True, id="permute-local-kv"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_nixl_it_cannot_stage(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        kv_connector,
+        extra_config,
+        permute,
+        raiden_pd_env,
+    ):
+        raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=kv_connector,
+            kv_role="kv_both",
+            kv_connector_extra_config=extra_config,
+            enable_permute_local_kv=permute,
+        )
+        vllm_config.cache_config.block_size = 16
+
+        with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
+            TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         (
@@ -3276,3 +3319,36 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def _rpa_cache_and_connector_view(head_major: bool):
+    # RPA cache: (blocks, tokens, heads_x2 // packing, packing, head_dim), K/V adjacent.
+    cache = torch.randn(8, 4, 2, 2, 128)
+    if not head_major:
+        return cache, cache
+    return cache, cache.view(8, 4, 2, 256).permute(0, 2, 1, 3)
+
+
+@pytest.mark.parametrize("head_major", [False, True])
+def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major):
+    cache, view = _rpa_cache_and_connector_view(head_major)
+    original = cache.clone()
+    host = torch.zeros(view.shape)
+    src, dst = torch.tensor([5, 0, 3]), torch.tensor([1, 6, 2])
+
+    TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
+    assert not host[[0, 3, 4, 5, 7]].any()
+    cache.zero_()
+    TpuPlatform.insert_blocks_to_device(host, view, dst, src)
+    assert torch.equal(cache[src], original[src])
+    assert not cache[[1, 2, 4, 6, 7]].any()
+
+
+def test_host_staging_is_head_major_like_gpu_vllm():
+    cache, view = _rpa_cache_and_connector_view(head_major=True)
+    host = torch.zeros(view.shape)  # contiguous (blocks, heads, tokens, 2 * head_dim)
+    src, dst = torch.tensor([4, 1]), torch.tensor([0, 3])
+
+    TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
+    assert torch.equal(host[dst], cache[src].reshape(2, 4, 2, 256).transpose(1, 2))
+    assert not host[[1, 2, 4, 5, 6, 7]].any()

@@ -50,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.runner.runner_input_test_utils import (
@@ -74,6 +75,7 @@ from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    _nixl_kv_views,
     check_kv_caches_cover_block_ids,
     copy_kv_blocks,
     sparse_mla_page_size_bytes,
@@ -4423,3 +4425,69 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"
     )
+
+
+def _attention_layer(num_kv_heads: int, head_size: int) -> Attention:
+    layer = MagicMock(spec=Attention)
+    layer.num_kv_heads = num_kv_heads
+    layer.head_size = head_size
+    return layer
+
+
+def test_nixl_gets_head_major_views_that_write_through_to_the_rpa_cache():
+    # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
+    cache = torch.randn(3, 4, 2, 2, 8)
+
+    view = _nixl_kv_views(
+        {"l0": cache}, VllmKVCacheLayout.LBNHC, {"l0": _attention_layer(2, 8)}
+    )["l0"]
+
+    assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
+    view[1].fill_(5.0)
+    assert (cache[1] == 5.0).all()
+
+
+@pytest.mark.parametrize(
+    "cache, layout, layers",
+    [
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            VllmKVCacheLayout.LBHNC,
+            {"l0": _attention_layer(2, 8)},
+            id="seq-along-lane-layout",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 8),
+            VllmKVCacheLayout.LBNHC,
+            {"l0": _attention_layer(2, 8)},
+            id="not-5d",
+        ),
+        pytest.param(
+            [torch.zeros(3, 4), torch.zeros(3, 4)],
+            VllmKVCacheLayout.LBNHC,
+            {"l0": _attention_layer(2, 8)},
+            id="tensor-list",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            VllmKVCacheLayout.LBNHC,
+            {},
+            id="not-attention",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            VllmKVCacheLayout.LBNHC,
+            {"l0": _attention_layer(1, 8)},
+            id="heads-padded-to-packing",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            VllmKVCacheLayout.LBNHC,
+            {"l0": _attention_layer(2, 4)},
+            id="head-dim-padded",
+        ),
+    ],
+)
+def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layout, layers):
+    with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
+        _nixl_kv_views({"l0": cache}, layout, layers)

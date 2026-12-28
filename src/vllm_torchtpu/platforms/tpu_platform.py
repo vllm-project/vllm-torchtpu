@@ -109,6 +109,20 @@ else:
 
 logger = init_logger(__name__)
 
+
+def _cache_and_physical_order(view: torch.Tensor) -> tuple[torch.Tensor, list[int]]:
+    """The cache tensor behind a connector's view, and the view's dims in memory order.
+
+    NIXL wants KV as logical (blocks, heads, tokens, 2 * head_dim) while the RPA
+    cache stores (blocks, tokens, heads, 2 * head_dim); the connector gets a
+    permuted view, and the block copies translate between the two orders.
+    """
+    cache = view if view._base is None else view._base
+    order = sorted(range(view.dim()), key=lambda d: (-view.stride(d), d))
+    assert order[0] == 0, f"blocks must be outermost, got strides {view.stride()}"
+    return cache, order
+
+
 # Every map below is keyed on the number of devices in the slice, which is
 # what world_size counts and what the slice builder sizes its worker address
 # list against. How that key relates to the topology string differs by
@@ -1795,12 +1809,30 @@ class TpuPlatform(Platform):
                 "TPURaidenConnector",
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
+                "NixlConnector",
             }
             assert kv_transfer_config.kv_connector in _TPU_SUPPORTED_KV_CONNECTORS, (
                 f"TPU only supports the following KV connectors: "
                 f"{_TPU_SUPPORTED_KV_CONNECTORS}, but got "
                 f"'{kv_transfer_config.kv_connector}'."
             )
+            if kv_transfer_config.kv_connector != "NixlConnector" and (
+                "NixlConnector"
+                in kv_connector_names(kv_transfer_config, ("TPUMultiConnector",))
+            ):
+                raise NotImplementedError(
+                    "NixlConnector on TPU must be the top-level kv_connector; only "
+                    "then does it get the head-major KV views it stages."
+                )
+            if (
+                kv_transfer_config.kv_connector == "NixlConnector"
+                and kv_transfer_config.enable_permute_local_kv
+            ):
+                raise NotImplementedError(
+                    "NixlConnector on TPU already stages KV head-major, and "
+                    "enable_permute_local_kv would permute it again on receive. "
+                    "Leave it unset."
+                )
             if any(
                 name in RAIDEN_PD_CONNECTOR_NAMES
                 for name in kv_connector_names(
@@ -1939,6 +1971,39 @@ class TpuPlatform(Platform):
     def supports_v1(cls, model_config: ModelConfig) -> bool:
         # V1 support on TPU is experimental
         return True
+
+    @classmethod
+    def insert_blocks_to_device(
+        cls,
+        src_cache: torch.Tensor,
+        dst_cache: torch.Tensor,
+        src_block_indices: torch.Tensor,
+        dst_block_indices: torch.Tensor,
+    ) -> None:
+        cache, order = _cache_and_physical_order(dst_cache)
+        # Gather straight into the cache's physical order on the host, so the H2D
+        # is one contiguous transfer whatever view the connector holds.
+        blocks = src_cache.permute(order)[src_block_indices].contiguous()
+        blocks = blocks.view(-1, *cache.shape[1:]).to(cache.device)
+        # Assigning through a view makes torch_tpu materialize a copy of the whole
+        # layer (an HBM OOM once the KV cache fills memory), so write to the cache
+        # tensor itself.
+        cache.index_put_((dst_block_indices,), blocks)
+
+    @classmethod
+    def swap_out_blocks_to_host(
+        cls,
+        src_cache: torch.Tensor,
+        dst_cache: torch.Tensor,
+        src_block_indices: torch.Tensor,
+        dst_block_indices: torch.Tensor,
+    ) -> None:
+        cache, order = _cache_and_physical_order(src_cache)
+        # Gather on device first so the D2H is one transfer, not one per block.
+        blocks = cache[src_block_indices].cpu()
+        physical_shape = [blocks.shape[0]] + [src_cache.shape[d] for d in order[1:]]
+        inverse = sorted(range(len(order)), key=order.__getitem__)
+        dst_cache[dst_block_indices] = blocks.view(physical_shape).permute(inverse)
 
     @classmethod
     def validate_request(
