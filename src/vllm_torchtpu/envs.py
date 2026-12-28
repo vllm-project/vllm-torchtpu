@@ -481,6 +481,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT: str = ""
@@ -3625,6 +3626,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # own (same bits). "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose early pairs sends
+    # (TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY) end the
+    # attention call without waiting for the last non-own step's merged o block
+    # (the call's last arrival) or this rank's own such sends: the send-merge
+    # finish waits for them on the call's late semaphores after summing the
+    # partials before that block (same bits). Needs the in-place finish
+    # (TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE), and XLA passing the
+    # attention's outputs and late semaphores to the finish without a copy
+    # (checked in the compiled decode programs at 32-128 tokens). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE", ""
     ),
     # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose raw sends go out
     # from a copy of each grid step's blocks, so no step waits for the sends

@@ -676,6 +676,13 @@ def _dcp_attend(
         and msa_dcp_send_merge.pairs_apply(rows)
         and msa_dcp_send_merge.pairs_ok(rh_table)
     )
+    # `DcpSend.late`: the finish waits for the last non-own step's block (the
+    # same partial of its sum on every rank).
+    late_part = (
+        msa_dcp_send_merge.late_part(rh_table, heads, num_kv_heads, dcp)
+        if pairs and msa_dcp_send_merge.late_applies(rows)
+        else None
+    )
     if send:
         attend["dcp_send"] = (
             msa_dcp_send_merge.spec(
@@ -686,8 +693,10 @@ def _dcp_attend(
                 early=msa_dcp_send_merge.pair_early_applies(rows),
                 stage=msa_dcp_send_merge.stage_applies(rows),
                 chunks=msa_dcp_send_merge.pair_chunks(rows),
+                late=late_part is not None,
             ),
-            msa_dcp_send_merge.head_order(rank, rh_table, heads, num_kv_heads, dcp),
+            msa_dcp_send_merge.head_order(rank, rh_table, heads, num_kv_heads, dcp,
+                                          late=late_part is not None),
         )
     if exchange:
         selected = exchange_selection(
@@ -723,9 +732,11 @@ def _dcp_attend(
             q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
         )
     if send:
+        recv, recv_lse, *late = sent
+        spec = attend["dcp_send"][0]
         return msa_dcp_send_merge.finish(
-            out, lse, *sent, rank, num_kv_heads=num_kv_heads, pairs=pairs,
-            interpret=interpret,
+            out, lse, recv, recv_lse, rank, num_kv_heads=num_kv_heads, pairs=pairs,
+            interpret=interpret, late=(*late, late_part) if spec.late else None,
         )
     return merge_partials(
         out,

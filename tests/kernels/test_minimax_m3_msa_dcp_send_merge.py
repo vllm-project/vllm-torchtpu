@@ -112,10 +112,10 @@ def _table():
 
 
 def _run(args, send, defer=False, send_first=False, early=False, stage=False,
-         chunks=None):
+         chunks=None, late=False):
     """``send``: None (attention, then the one-hop merge), "raw" or "pairs"
-    (`defer` / `send_first` / `early` / `stage` / `chunks`: the `DcpSend`
-    fields)."""
+    (`defer` / `send_first` / `early` / `stage` / `chunks` / `late`: the
+    `DcpSend` fields)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -131,23 +131,28 @@ def _run(args, send, defer=False, send_first=False, early=False, stage=False,
                 rank, out, lse[:, :tokens], hadamard
             )
             return y[None]
-        order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
+        order = msa_dcp_send_merge.head_order(
+            rank[0], rh_table, G * HG, G, N, late=late
+        )
         spec = msa_dcp_send_merge.spec(
             "x", N, pairs=send == "pairs", defer=defer, send_first=send_first,
-            early=early, stage=stage, chunks=chunks,
+            early=early, stage=stage, chunks=chunks, late=late,
         )
         sel_rot = jnp.take(ins[0], order, axis=1)
-        out, lse, *sent = _attend(
+        out, lse, recv, recv_lse, *late_sem = _attend(
             q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
         )
+        part = msa_dcp_send_merge.late_part(rh_table, G * HG, G, N)
         y = msa_dcp_send_merge.finish(
             out,
             lse,
-            *sent,
+            recv,
+            recv_lse,
             rank[0],
             num_kv_heads=G,
             pairs=send == "pairs",
             interpret=not TPU,
+            late=(*late_sem, part) if spec.late else None,
         )
         return y.reshape(tokens, -1)[None]
 
@@ -234,6 +239,20 @@ def test_send_merge_pairs_early_same_bits(served, reqs):
 
 
 @needs_8_tpu
+@pytest.mark.parametrize("reqs", [4, 6, 8, 12, 16])
+def test_send_merge_pairs_late_same_bits(served, monkeypatch, reqs):
+    """Early pairs whose last non-own step's block the finish waits for
+    (`DcpSend.late`, the in-place finish): the bits of the early pairs."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE", "16-128")
+    args = _inputs(reqs, seed=reqs + 11)
+    jax.clear_caches()
+    ref = _run(args, send="pairs", defer=True, early=True)
+    got = _run(args, send="pairs", defer=True, early=True, late=True)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
 @pytest.mark.parametrize("reqs", [4, 12, 16])
 def test_send_merge_pair_chunks_same_bits(served, reqs):
     """Pairs exchanging a step's blocks in 1 / 2 head chunks
@@ -276,6 +295,13 @@ def test_early_stage_apply(monkeypatch):
     assert not msa_dcp_send_merge.spec("x", N, pairs=True, early=True).early
     assert not msa_dcp_send_merge.spec("x", N, pairs=True, stage=True).stage
     assert msa_dcp_send_merge.spec("x", N, stage=True).stage
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE", "32-128",
+                        raising=False)
+    assert msa_dcp_send_merge.pair_late_applies(64)
+    assert not msa_dcp_send_merge.pair_late_applies(160)
+    assert msa_dcp_send_merge.spec("x", N, pairs=True, defer=True, early=True,
+                                   late=True).late
+    assert not msa_dcp_send_merge.spec("x", N, pairs=True, defer=True, late=True).late
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS",
                         "96-128:1", raising=False)
     assert msa_dcp_send_merge.pair_chunks(96) == 1
@@ -300,6 +326,23 @@ def test_order_ends_with_own_head():
     # On the 2x2x1 the first head is the diagonal chip's.
     order = msa_dcp_send_merge.order_table(table, G * HG, G, N)
     assert order[0][0] == 3 and order[2][0] == 2
+    # Every rank's late block (`DcpSend.late`) is partial 3 of its sum: from
+    # the chip two ahead (`finish`'s ``rank + 4``).
+    assert msa_dcp_send_merge.late_part(table, G * HG, G, N) == 3
+    # A mesh whose chips go round the 2x2 (a served decode mesh's order): the
+    # late order ends each rank with the next chip, so every late block is
+    # partial 4 (the chip one behind); both cores keep one order.
+    coords = [(0, 0), (0, 1), (1, 1), (1, 0)]
+    ring = msa_dcp_merge_rh.layout_table(
+        [type("D", (), dict(coords=coords[i // 2] + (0,), core_on_chip=i % 2))
+         for i in range(N)]
+    )
+    late = msa_dcp_send_merge.order_table(ring, G * HG, G, N, late=True)
+    for rank in range(N):
+        assert sorted(late[rank]) == list(range(G)) and late[rank][-1] == rank // 2
+        assert late[rank][-2] == (rank // 2 + 1) % G
+        assert (late[rank] == late[rank ^ 1]).all()
+    assert msa_dcp_send_merge.late_part(ring, G * HG, G, N) == 4
 
 
 @pytest.mark.parametrize("pairs,tokens", [(False, 16), (True, 32), (True, 96)])

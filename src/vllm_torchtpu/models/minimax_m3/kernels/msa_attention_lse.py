@@ -2550,6 +2550,13 @@ class DcpSend(NamedTuple):
     # `pairs`: head chunks of a step's exchange with the sibling core
     # (`msa_dcp_send_merge.pair_chunks`).
     chunks: int = DCP_PAIR_CHUNKS
+    # `early`: the last non-own step's merged o block is the call's last
+    # arrival; the call ends without waiting for it (or for this rank's own
+    # such sends): `msa_dcp_send_merge.finish` waits for both, on the call's
+    # late semaphores, after the work that needs no such block
+    # (`msa_dcp_send_merge.pair_late_applies`). The merged blocks then live in
+    # the receive buffer (an output), so they outlive the call.
+    late: bool = False
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -2673,6 +2680,7 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        kw = dict(send_kw)
         if work_in_call is not None:  # `_work_ids_scratch` + VMEM / SMEM lists, sem
             refs, wl_scratch_refs, wl_vmem, wl_smem, wl_sem = (
                 refs[:-8], refs[-8:-3], *refs[-3:]
@@ -2684,7 +2692,7 @@ def _attention_call(
         if dcp_send is not None:
             pair = None
             if dcp_send.pairs:  # `_dcp_pair_scratch`'s 7 buffers (9: `defer`)
-                n_pair = 9 if dcp_send.defer else 7
+                n_pair = (9 if dcp_send.defer else 7) - dcp_send.late
                 refs, pair = refs[:-n_pair], refs[-n_pair:]
             stage = None
             if dcp_send.stage:  # the staged blocks and their lse rows
@@ -2694,9 +2702,16 @@ def _attention_call(
             head_ref = refs[0 if table_any else 1]
             send = (head_ref, refs[at], refs[at + 1], *refs[at + 2 : at + 4],
                     recv_sem, recv_lse_sem)
-            refs = (*refs[:at + 2], *refs[at + 4:])
+            late_outs = 1 if dcp_send.late else 0
+            if late_outs:
+                # The merged blocks live in the receive buffer's slots no peer
+                # writes (`_dcp_pair_step`'s `mrg`): an output, so they outlive
+                # the call.
+                pair = (*pair[:2], None, *pair[2:])
+                kw["late"] = refs[at + 4]
+            refs = (*refs[:at + 2], *refs[at + 4 + late_outs:])
             _dcp_send_begin(*send, dcp_send, interpret, send_sem, pair=pair,
-                            staged=stage is not None, **send_kw)
+                            staged=stage is not None, **kw)
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2756,7 +2771,7 @@ def _attention_call(
         if send is not None:
             _dcp_send_blocks(
                 *send, send_sem, dcp_send, interpret, num_steps=num_steps, pair=pair,
-                stage=stage, **send_kw,
+                stage=stage, **kw,
             )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
@@ -2903,6 +2918,10 @@ def _attention_call(
             and local % dcp_send.chunks == 0
         ), "dcp_send pairs: two head blocks a KV head, a KV head a chip, whole chunks"
         assert not (dcp_send.pairs and dcp_send.stage), "dcp_send stage: raw sends"
+        assert not dcp_send.late or (
+            dcp_send.early and tiles // tiles_per_step == 4 and heads_per_step == 1
+        ), "dcp_send late: early pairs over 4 steps of one KV head"
+    late_vmem = dcp_send is not None and dcp_send.late
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (steps_per_head or heads_per_step > 1)
@@ -2941,10 +2960,18 @@ def _attention_call(
                 lse_block,
             ),
             # `dcp_send`: the received blocks stay in HBM until the merge
-            # reads them (memory-space assignment must not move them).
+            # reads them (memory-space assignment must not move them);
+            # `DcpSend.late`: VMEM arrays the finish reads in place (recv also
+            # holds the merged blocks, written in the kernel).
             *(
-                (pl.BlockSpec(memory_space=pltpu.HBM),) * 2
+                (pl.BlockSpec(memory_space=pltpu.VMEM if dcp_send.late else pltpu.HBM),)
+                * 2
                 if dcp_send is not None
+                else ()
+            ),
+            *(
+                (pl.BlockSpec(memory_space=pltpu.SEMAPHORE),)
+                if dcp_send is not None and dcp_send.late
                 else ()
             ),
         ],
@@ -3052,10 +3079,12 @@ def _attention_call(
         ),
         grid_spec=grid_spec,
         out_shape=[
-            jax.ShapeDtypeStruct(
+            # `DcpSend.late`: the outputs the finish reads in place are VMEM
+            # arrays (a call with a semaphore output gets no placement).
+            (pltpu.VMEM if late_vmem else jax.ShapeDtypeStruct)(
                 (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
             ),
-            jax.ShapeDtypeStruct(
+            (pltpu.VMEM if late_vmem else jax.ShapeDtypeStruct)(
                 (num_q_heads, lse_cols)
                 if lse_heads
                 else (num_q_heads // num_heads, num_tokens // block_q)
@@ -3145,11 +3174,16 @@ def _dcp_send_cost(num_q_heads, num_tokens, head_dim):
 
 
 def _dcp_send_shapes(spec, num_q_heads, num_tokens, head_dim, lse_cols):
-    """`_attention_call` `dcp_send`'s extra outputs."""
+    """`_attention_call` `dcp_send`'s extra outputs; `DcpSend.late`: VMEM
+    arrays, and the late semaphores (this rank's late sends, the late
+    arrival)."""
     local = num_q_heads // spec.dcp
+    late = (pltpu.SemaphoreType.DMA((2,)),) if spec.late else ()
+    shape = pltpu.VMEM if spec.late else jax.ShapeDtypeStruct
     return (
-        jax.ShapeDtypeStruct((spec.dcp, local, num_tokens, head_dim), jnp.bfloat16),
-        jax.ShapeDtypeStruct((spec.dcp, local, lse_cols), jnp.float32),
+        shape((spec.dcp, local, num_tokens, head_dim), jnp.bfloat16),
+        shape((spec.dcp, local, lse_cols), jnp.float32),
+        *late,
     )
 
 
@@ -3195,7 +3229,9 @@ def _dcp_pair_scratch(
     return (
         pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # sibling's block
         pltpu.VMEM(block + (lse_cols,), jnp.float32),
-        pltpu.VMEM(merged + (num_tokens, head_dim), jnp.bfloat16),  # merged, to send
+        # Merged, to send (`DcpSend.late`: in the receive buffer instead).
+        *(() if spec.late else
+          (pltpu.VMEM(merged + (num_tokens, head_dim), jnp.bfloat16),)),
         pltpu.VMEM(merged + (lse_cols,), jnp.float32),
         pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
         pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
@@ -3246,7 +3282,7 @@ def _dcp_pair_heads(va, vb, out, fac, heads, num_tokens):
 
 def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                    recv_lse_sem, send_sem, spec, interpret, pair, *, heads_per_step,
-                   q_per_head, num_kv_heads, mode, num_steps=None):
+                   q_per_head, num_kv_heads, mode, num_steps=None, late=None):
     """`DcpSend.pairs`: grid step `step`'s copies. ``mode="send"``: per head
     of the step, the own chip's head sends the sibling its raw block; another
     chip's head sends the sibling its raw block bound for the sibling's
@@ -3281,6 +3317,14 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
     sib = me + 1 - 2 * core
     parity = jax.lax.rem(step, 2)
 
+    def mrg(slot, i):
+        """Merged block buffer `slot` (`DcpSend.late`: a receive slot no peer
+        writes, the other core of another chip's, so it outlives the call)."""
+        if mrg_o is not None:
+            return mrg_o.at[slot, i]
+        free = 2 * jax.lax.rem(chip + 1 + slot, spec.dcp // 2) + 1 - core
+        return recv.at[free]
+
     def device(d):
         return d if interpret else {spec.axis: d}
 
@@ -3303,10 +3347,21 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
         sem = send_sem.at[at_parity]
         return [remote(mrg_l.at[slot, i], recv_lse.at[me], sem.at[1],
                        recv_lse_sem, owner)] + [
-            remote(mrg_o.at[slot, i, heads], recv.at[me, heads], sem.at[0],
+            remote(mrg(slot, i).at[heads], recv.at[me, heads], sem.at[0],
                    recv_sem, owner)
             for heads in chunks
         ]
+
+    def late_step(at):
+        """`DcpSend.late`: whether grid step `at`'s merged o block goes on the
+        late semaphores (`late`: this rank's sends, the owner's arrival)."""
+        return False if late is None else at == num_steps - 2
+
+    def late_chunks(i, head, at):
+        owner = head * 2 + core
+        slot = jax.lax.rem(at, slots)
+        return [remote(mrg(slot, i).at[heads], recv.at[me, heads], late.at[0],
+                       late.at[1], owner) for heads in chunks]
 
     def sib_lse_wait(i, at):
         """The wait for the sibling's lse of grid step `at`'s head `i`."""
@@ -3340,13 +3395,20 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                                 o_ref.shape[1])
         sends = to_owner(i, head_ref[2 + at * heads_per_step + i], at, at_parity)
         sends[0].start()
+        is_late = late_step(at)
+        if late is not None:
+            late_sends = late_chunks(i, head_ref[2 + at * heads_per_step + i], at)
         for c, heads in enumerate(chunks):
             part = sib_out.at[heads]
             pltpu.make_async_copy(part, part, rsem.at[1 + c]).wait()
-            _dcp_pair_heads(mine_o, sib_out, mrg_o.at[slot, i], fac,
+            _dcp_pair_heads(mine_o, sib_out, mrg(slot, i), fac,
                             range(heads.start, heads.start + n_chunk),
                             o_ref.shape[1])
-            sends[1 + c].start()
+            if late is None:
+                sends[1 + c].start()
+            else:
+                pl.when(jnp.logical_not(is_late))(sends[1 + c].start)
+                pl.when(is_late)(late_sends[c].start)
 
     for i in range(heads_per_step):
         head = head_ref[2 + step * heads_per_step + i]
@@ -3385,15 +3447,24 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
 
             @pl.when(jnp.logical_not(own))
             def _merged_sent(i=i, head=head, chunks_to_sib=chunks_to_sib):
+                def merged():
+                    lse, *o = to_owner(i, head, step, parity)
+                    # `DcpSend.late`: the late step's merged o sends are the
+                    # consumer's to wait.
+                    here = (None if late is None
+                            else jnp.logical_not(late_step(step)))
+                    return [(lse, None)] + [(c, here) for c in o]
+
                 sent = {
-                    "retire": lambda: (
-                        to_owner(i, head, step, parity) + chunks_to_sib()
-                    ),
-                    "retire_raw": chunks_to_sib,
-                    "retire_merged": lambda: to_owner(i, head, step, parity),
+                    "retire": lambda: merged() + [(c, None) for c in chunks_to_sib()],
+                    "retire_raw": lambda: [(c, None) for c in chunks_to_sib()],
+                    "retire_merged": merged,
                 }[mode]()
-                for c in sent:
-                    op(c)
+                for c, cond in sent:
+                    if cond is None:
+                        op(c)
+                    else:
+                        pl.when(cond)(functools.partial(op, c))
 
             continue
 
@@ -3553,19 +3624,21 @@ def _dcp_send_blocks(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_ls
             ([b - 1] if num_steps > 1 else []) + [b])
         for step in steps:
             _dcp_sends(step, lambda c: c.wait_send(), refs_of(step), pair, kw,
-                       mode="retire")
+                       mode="retire", num_steps=num_steps)
         if pair is not None and spec.defer and num_steps > 2:
             # The merged sends of step b - 2 (deferred), and with `DcpSend.early`
             # of each step whose buffer no merge reused, wait here.
             for back in range(2, _dcp_merged_slots(spec) + 1):
                 if num_steps - 1 - back >= 0:
                     _dcp_sends(b - back, lambda c: c.wait_send(), refs, pair, kw,
-                               mode="retire_merged")
+                               mode="retire_merged", num_steps=num_steps)
         # One block of each peer, or (pairs) of the sibling and of each other
         # chip's same-index core.
         arrivals = spec.dcp - 1 if pair is None else kw["num_kv_heads"]
-        for _ in range(arrivals):
-            pltpu.make_async_copy(recv.at[0], recv.at[0], recv_sem).wait()
+        for k in range(arrivals):
+            # `DcpSend.late`: the last o block lands on the late semaphore.
+            if k < arrivals - spec.late:
+                pltpu.make_async_copy(recv.at[0], recv.at[0], recv_sem).wait()
             pltpu.make_async_copy(recv_lse.at[0], recv_lse.at[0], recv_lse_sem).wait()
 
 
