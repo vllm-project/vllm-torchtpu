@@ -63,6 +63,7 @@ STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
 CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
 ORDER_SELECT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT"
 IN_PLACE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE"
+KEYS_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST"
 DCP = 8
 _LANES = 128
 
@@ -321,6 +322,19 @@ def order_heads(selected: jax.Array, order: jax.Array) -> jax.Array:
     return jnp.sum(
         jnp.where(pick[None, :, :, None], selected[:, None], 0), axis=2
     ).astype(selected.dtype)
+
+
+def keys_first_applies(num_tokens: int) -> bool:
+    """Whether a sending step of `num_tokens` puts its page keys, rather than
+    its selections, in the call's head order (`order_heads`; same values:
+    the keys are per element; TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST token
+    intervals, read at trace time). XLA then computes the keys in the merge's
+    token-minor layout instead of the attention operand's, whose 16-wide
+    minor dim fills 8x the vregs."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(KEYS_FIRST_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
 def tight_vmem_applies(num_tokens: int) -> bool:

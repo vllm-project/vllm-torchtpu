@@ -413,6 +413,9 @@ def test_rank_page_keys_commute_with_order_heads(monkeypatch):
             got = msa_dcp_send_merge.order_heads(keys(sel), order)
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
             assert (np.asarray(got) >= 0).any()
+    monkeypatch.setattr(envs, msa_dcp_send_merge.KEYS_FIRST_ENV, "16-160;256-256")
+    applies = [msa_dcp_send_merge.keys_first_applies(t) for t in (16, 192, 256, 512)]
+    assert applies == [True, False, True, False]
 
 
 def test_applies(served):

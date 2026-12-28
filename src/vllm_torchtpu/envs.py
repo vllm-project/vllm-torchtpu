@@ -528,6 +528,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3979,6 +3980,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # heads instead of a gather (same values). "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT", ""
+    ),
+    # `<lo>-<hi>` token intervals (`,` or `;`): sending steps put their page
+    # keys, not their selections, in the call's head order (same values; the
+    # keys then run in the merge's dense layout). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_KEYS_FIRST", ""
     ),
     # `<lo>-<hi>` token intervals (`,` or `;`): the send-merge finish of
     # these token counts reads the partials where the attention left them
