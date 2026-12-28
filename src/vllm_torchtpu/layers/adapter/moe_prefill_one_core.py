@@ -809,8 +809,10 @@ def shared_down_refusal(runner: Any) -> str | None:
         or getattr(down, PREQUANT_ATTR, None) is not None
     ):
         return "the shared down projection is not a plain per-channel fp8 XLA linear"
-    if getattr(down, "tp_size", 1) != 1:
-        return "the shared down projection is sharded"
+    if getattr(down, "tp_size", 1) != 1 and getattr(down, "reduce_results", True):
+        # Under TP the op returns this rank's partial of shared + routed, which
+        # the runner all-reduces as it does the pair today.
+        return "the sharded shared down projection reduces its own output"
     if float(getattr(layer, "routed_scaling_factor", 1.0)) != 1.0:
         return "the routed layer scales its own weights"
     if (
@@ -846,7 +848,7 @@ def gate_up_refusal(mlp: Any, quant_method: Any) -> str | None:
     gate_up = mlp.gate_up_proj
     if getattr(gate_up, PREQUANT_ATTR, None) is None:
         return "the norm leaves no fp8 rows for the shared gate_up_proj"
-    if not is_xla_fp8_projection(gate_up) or getattr(gate_up, "tp_size", 1) != 1:
+    if not is_xla_fp8_projection(gate_up) or getattr(gate_up, "gather_output", False):
         return "the shared gate_up_proj is not a plain per-channel fp8 XLA linear"
     hidden, width = (int(n) for n in gate_up.weight.shape)
     if width != 2 * int(mlp.down_proj.weight.shape[0]):

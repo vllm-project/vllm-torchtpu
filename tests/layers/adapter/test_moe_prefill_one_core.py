@@ -1214,7 +1214,7 @@ def test_shared_down_arms_a_one_core_layer_and_forwards_its_intermediate(
         ({"scale": 2.51}, "not exact in bf16"),
         ({"_tpu_fp8_pallas_n_out": 6144}, "plain per-channel fp8"),
         ({"bias": torch.zeros((H,))}, "plain per-channel fp8"),
-        ({"tp_size": 2}, "sharded"),
+        ({"tp_size": 2, "reduce_results": True}, "reduces its own output"),
     ],
 )
 def test_shared_down_refusals(kernel, captured_jax_op, v7x_vmem, over, reason):
@@ -1225,6 +1225,19 @@ def test_shared_down_refusals(kernel, captured_jax_op, v7x_vmem, over, reason):
     runner = _shared_runner(qm, layer, scale=over.pop("scale", SCALE), **over)
     got = mod.shared_down_refusal(runner)
     assert got is not None and reason in got, got
+
+
+@needs_fp4
+def test_shared_down_admits_a_tp_slice_the_runner_reduces(
+    kernel, captured_jax_op, v7x_vmem
+):
+    """Under TP the shared down projection is a row-parallel slice whose
+    partial the runner all-reduces with the routed partial: the op owns it."""
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer(tp_size=2)
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    runner = _shared_runner(qm, layer, tp_size=2, reduce_results=False)
+    assert mod.shared_down_refusal(runner) is None
 
 
 @needs_fp4
