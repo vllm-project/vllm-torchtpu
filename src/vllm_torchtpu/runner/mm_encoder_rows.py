@@ -184,7 +184,10 @@ def disabled_reason(runner: TPUModelRunner) -> str | None:
     if has_ec_transfer():
         return "an EC connector saves and loads encoder outputs as tensors"
     if spec is not None and spec.method not in _ROW_HANDLE_DRAFTERS:
-        return f"the {spec.method} drafter is not verified with row handles"
+        return (
+            f"the {spec.method} drafter reads encoder outputs or is not verified "
+            "with row handles"
+        )
     return runner._encoder_outside_budget_graphs() or row_handles_reason(
         runner.vllm_config, runner.model
     )
