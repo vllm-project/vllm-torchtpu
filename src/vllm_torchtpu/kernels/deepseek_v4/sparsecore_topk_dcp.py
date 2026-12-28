@@ -724,13 +724,15 @@ def _vector_body(
             def help_put(i, f, v):
                 help_smem[i * NF + f] = v
 
-            def helped(i, c):
+            def item_rows(i):
                 item = sub + NUM_SUBCORES * i
-                slot = lax.div(item, nrows)
-                j = lax.rem(item, nrows)
+                return lax.div(item, nrows), lax.rem(item, nrows)
+
+            def hist_copies(i):
+                slot, j = item_rows(i)
                 src_row = slot * rank_words + j * NUM_BUCKETS
-                copy_all(
-                    (
+                return [
+                    pltpu.make_async_copy(
                         hist_shared.at[
                             pl.ds(
                                 pl.multiple_of((dcp_size + d) * block + src_row, LANES),
@@ -743,10 +745,42 @@ def _vector_body(
                                 NUM_BUCKETS,
                             )
                         ],
+                        copy_sem,
                     )
                     for d in range(dcp_size)
-                )
+                ]
 
+            def state_copies(i):
+                slot, j = item_rows(i)
+                return [
+                    pltpu.make_async_copy(
+                        state_vmem.at[
+                            pl.ds((d * MAX_ROWS + i) * STATE_WORDS, STATE_WORDS)
+                        ],
+                        state_shared.at[
+                            pl.ds(
+                                pl.multiple_of(
+                                    jnp.where(d == rank, dcp_size + d, d) * state_block
+                                    + slot * state_rows
+                                    + j * STATE_WORDS,
+                                    LANES,
+                                ),
+                                STATE_WORDS,
+                            )
+                        ],
+                        copy_sem,
+                    )
+                    for d in range(dcp_size)
+                ]
+
+            def for_items(body):
+                def loop(i, c):
+                    body(i)
+                    return c
+
+                lax.fori_loop(0, mine_n, loop, 0)
+
+            def pick(i):
                 def publish(d, fields, bucket):
                     del bucket
                     v = jnp.zeros((LANES,), jnp.int32)
@@ -771,28 +805,13 @@ def _vector_body(
                             jnp.zeros((LANES,), jnp.int32)
                         )
 
-                copy_all(
-                    (
-                        state_vmem.at[
-                            pl.ds((d * MAX_ROWS + i) * STATE_WORDS, STATE_WORDS)
-                        ],
-                        state_shared.at[
-                            pl.ds(
-                                pl.multiple_of(
-                                    jnp.where(d == rank, dcp_size + d, d) * state_block
-                                    + slot * state_rows
-                                    + j * STATE_WORDS,
-                                    LANES,
-                                ),
-                                STATE_WORDS,
-                            )
-                        ],
-                    )
-                    for d in range(dcp_size)
-                )
-                return c
-
-            lax.fori_loop(0, mine_n, helped, 0)
+            # Every item's copies in flight at once, both ways: a copy's
+            # latency, not its few bytes, is what each one costs.
+            for_items(lambda i: [c.start() for c in hist_copies(i)])
+            for_items(lambda i: [c.wait() for c in hist_copies(i)])
+            for_items(pick)
+            for_items(lambda i: [c.start() for c in state_copies(i)])
+            for_items(lambda i: [c.wait() for c in state_copies(i)])
 
         if spread_pick:
             spread_picks()
