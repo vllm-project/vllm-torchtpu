@@ -1243,6 +1243,7 @@ class TpuPlatform(Platform):
         """Reject NixlConnector settings its host staging does not handle."""
         from vllm.v1.kv_cache_layout import KVCacheLayout
 
+        assert vllm_config.kv_transfer_config is not None
         if vllm_config.kv_transfer_config.enable_permute_local_kv:
             raise NotImplementedError(
                 "NixlConnector on TPU already stages KV head-major, and "
