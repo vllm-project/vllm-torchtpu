@@ -144,11 +144,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
         # (`spec_warmup_bucket_grid`), each with a short decode run and a
         # mixed verify+prefill step, covers every count serving visits.
         # Other drafters keep the full count sweep below.
-        if (
-            runner.scheduler_config.max_num_seqs > 1
-            and getattr(getattr(runner, "drafter", None), "bucketed_drafts", False)
-            is True
-        ):
+        if runner.scheduler_config.max_num_seqs > 1 and runner._bucketed_drafts:
             P_small = int(runner.num_tokens_paddings[0])
             sweep = runner._spec_warmup_bucket_grid(mixed=True)
             logger.info(
@@ -163,11 +159,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 runner._warmup_spec_batch(
                     int(R), P_small, greedy=False, short=True, mixed=True
                 )
-            if (
-                isinstance(getattr(runner, "drafter", None), Eagle3Proposer)
-                and getattr(runner, "speculative_config", None) is not None
-                and hasattr(runner, "_spec_verify_warm_pairs")
-            ):
+            if isinstance(runner.drafter, Eagle3Proposer):
                 offdiag = runner._offdiag_spec_warmup_plans(sweep)
                 if offdiag:
                     logger.info(
@@ -210,7 +202,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
 
 
 def offdiag_spec_warmup_plans(
-    runner: TPUModelRunner, covered_counts: Any
+    runner: TPUModelRunner, covered_counts: Sequence[int]
 ) -> list[tuple[int, int, list[int]]]:
     """Reachable ``(padded_logits_length, padded_num_reqs, draft_lens)``
     verify shapes not hit by uniform ``1 + K`` decode steps."""
@@ -240,7 +232,7 @@ def offdiag_spec_warmup_plans(
         prev_t = tokens_paddings[t_idx - 1] if t_idx > 0 else 0
         r_idx = bisect.bisect_left(reqs_paddings, num_reqs)
         prev_r = reqs_paddings[r_idx - 1] if r_idx > 0 else 0
-        r_start = max(prev_r + 1, 2)
+        r_start = prev_r + 1
         r_end = min(num_reqs, max_seqs, num_tokens)
         chosen: tuple[int, int] | None = None
         for R in range(r_start, r_end + 1):
@@ -270,13 +262,7 @@ def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
     assert runner.speculative_config is not None
     K = runner.speculative_config.num_speculative_tokens
     drafter = runner.drafter
-    block = int(
-        getattr(
-            drafter,
-            "block_size",
-            1 if isinstance(drafter, Eagle3Proposer) else K + 1,
-        )
-    )
+    block = int(drafter.block_size) if isinstance(drafter, DFlashProposer) else 1
     # A step holds at most max_num_seqs requests, and the input batch may
     # hold no more. runner.max_num_reqs is raised to MIN_NUM_SEQS for request
     # padding, so it caps the pad, as in serving, but not the count.

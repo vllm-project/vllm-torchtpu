@@ -327,9 +327,9 @@ class Eagle3Proposer:
         """
         return bool(
             envs.TPU_SPEC_WARMUP_BUCKET_GRID
-            and not getattr(self.runner, "_mtp_prefill_only", False)
-            and getattr(self.runner, "pcp_manager", None) is None
-            and getattr(self.runner, "most_model_len", None) is None
+            and not self.runner._mtp_prefill_only
+            and self.runner.pcp_manager is None
+            and self.runner.most_model_len is None
         )
 
     def load_model(self, target_model) -> None:
@@ -2414,6 +2414,23 @@ class Eagle3Proposer:
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
 
+    def _draft_gather_hidden_spec(self) -> tuple[int, int, bool]:
+        """Return ``(x_width, y_width, aliased)`` for ``_draft_gather_rows``."""
+        y_width = self._draft_hidden_size()
+        if self.speculative_config.method != "mtp":
+            return y_width, y_width, False
+        if self.draft_model is not None and getattr(
+            self.draft_model, "uses_target_aux_hidden_states", False
+        ):
+            target_width = getattr(self.draft_model, "target_hidden_size", None)
+            if target_width is not None:
+                x_width = int(target_width)
+            else:
+                hc_count = int(getattr(self.draft_model.config, "hc_count", 1))
+                x_width = y_width * hc_count
+            return x_width, y_width, False
+        return y_width, y_width, True
+
     def _precompile_draft_gather_rows(self) -> None:
         """Warm `_draft_gather_rows` across all reachable `(T, p)` pairs so
         mixed prefill+verify steps never compile it mid-serving (mirrors
@@ -2426,17 +2443,14 @@ class Eagle3Proposer:
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
-        hidden_size = self._draft_hidden_size()
+        x_width, y_width, aliased_hidden = self._draft_gather_hidden_spec()
         pairs = _rotate_precompile_sweep(
             [(T, p) for T in runner.num_tokens_paddings for p in idx_sizes if p <= T],
             "drafter_gather_rows",
         )
-        # MTP drafts (e.g. Qwen3.5, DeepSeek, Gemma4) return a single bare
-        # tensor so `last_hidden is hidden`; eagle3 returns two distinct tensors.
-        aliased_hidden = self.speculative_config.method == "mtp"
         with runner._precompile_timed("drafter gather_rows"):
             for T, p in pairs:
-                x = torch.zeros((T, hidden_size), dtype=runner._hidden_states_dtype).to(
+                x = torch.zeros((T, x_width), dtype=runner._hidden_states_dtype).to(
                     runner.device
                 )
                 positions = torch.zeros(
@@ -2445,9 +2459,7 @@ class Eagle3Proposer:
                 y = (
                     x
                     if aliased_hidden
-                    else torch.zeros(
-                        (T, hidden_size), dtype=runner._hidden_states_dtype
-                    ).to(runner.device)
+                    else torch.zeros((T, y_width), dtype=x.dtype).to(runner.device)
                 )
                 indices = torch.zeros(p, dtype=torch.int64).to(runner.device)
                 out = self._draft_gather_rows(x, positions, y, indices)

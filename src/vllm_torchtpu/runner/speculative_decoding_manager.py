@@ -231,7 +231,7 @@ class SpeculativeDecodingManager:
                 sampled_token_ids[:num_reqs] if sampled_token_ids else sampled_token_ids
             )
             discard = discard_sampled_tokens_req_indices or []
-            if getattr(drafter, "bucketed_drafts", False) is True:
+            if drafter.bucketed_drafts:
                 # Bucketed drafters take one seed tensor per chunk.
                 assert device_seed is None or isinstance(device_seed, list)
                 result = drafter.propose(

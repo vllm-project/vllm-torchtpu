@@ -3651,9 +3651,7 @@ class TPUModelRunner(GPUModelRunner):
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
-        bucketed = (
-            getattr(getattr(self, "drafter", None), "bucketed_drafts", False) is True
-        )
+        bucketed = self._bucketed_drafts
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -3730,9 +3728,7 @@ class TPUModelRunner(GPUModelRunner):
             "earlier in sample_tokens"
         )
         drafts_per_chunk = self._drafts_per_chunk(drafts, combined_real_lens)
-        bucketed = (
-            getattr(getattr(self, "drafter", None), "bucketed_drafts", False) is True
-        )
+        bucketed = self._bucketed_drafts
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -5752,8 +5748,8 @@ class TPUModelRunner(GPUModelRunner):
             return None
         if (
             next_tokens is not None
-            and getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
-            is True
+            and envs.TPU_SPEC_WARMUP_BUCKET_GRID
+            and self._bucketed_drafts
         ):
             stacked = (
                 torch.stack(indices_per_group)
@@ -6775,7 +6771,7 @@ class TPUModelRunner(GPUModelRunner):
                 # propose takes the sync seed path but reads the seed from
                 # `device_seed`.
                 device_seed: torch.Tensor | list[torch.Tensor]
-                if getattr(self._async_drafter, "bucketed_drafts", False) is True:
+                if self._async_drafter.bucketed_drafts:
                     # One bucketed tensor per chunk; the drafter masks the
                     # padded tail on device (no exact-count slice here).
                     device_seed = [sel.view(-1) for sel in combined_selected_tokens]
@@ -8867,9 +8863,7 @@ class TPUModelRunner(GPUModelRunner):
                 * (1 + self.speculative_config.num_speculative_tokens),
             )
             spec_dtype = (
-                torch.int32
-                if isinstance(getattr(self, "drafter", None), Eagle3Proposer)
-                else torch.int64
+                torch.int32 if isinstance(self.drafter, Eagle3Proposer) else torch.int64
             )
             next_specs.append((spec_shape, spec_dtype))
         with self._precompile_timed("substitute_placeholder_token"):
@@ -9789,11 +9783,16 @@ class TPUModelRunner(GPUModelRunner):
             for _, raws in self._mamba_copy_plan:
                 synchronize_tensors(raws)
 
+    @property
+    def _bucketed_drafts(self) -> bool:
+        """Whether ``self.drafter`` keeps per-chunk bucketed draft widths."""
+        return self.drafter is not None and self.drafter.bucketed_drafts
+
     def _warmup_spec_decode(self) -> None:
         spec_warmup.warmup_spec_decode(self)
 
     def _offdiag_spec_warmup_plans(
-        self, covered_counts: Any
+        self, covered_counts: Sequence[int]
     ) -> list[tuple[int, int, list[int]]]:
         return spec_warmup.offdiag_spec_warmup_plans(self, covered_counts)
 

@@ -105,6 +105,7 @@ def _make_manager_with_eagle3_drafter(num_reqs=2, dynamic_sd=False):
         dynamic_sd
     )
     mock_drafter = MagicMock(spec=Eagle3Proposer)
+    mock_drafter.bucketed_drafts = False
     mock_runner.drafter = mock_drafter
     mock_runner._async_drafter = mock_drafter
     manager = SpeculativeDecodingManager(mock_runner)
@@ -241,8 +242,8 @@ def test_propose_draft_token_ids_async_bootstrap_returns_device_tensor():
 
 def test_propose_draft_token_ids_bucketed_eagle3_takes_and_returns_chunk_lists():
     """An Eagle3Proposer with bucketed_drafts=True takes a per-chunk device_seed
-    list and returns a per-chunk draft list; when False (or unconfigured mock),
-    it keeps the flat tensor contract."""
+    list and returns a per-chunk draft list; when False, it keeps the flat
+    tensor contract."""
     manager, _, mock_drafter = _make_manager_with_eagle3_drafter(num_reqs=3)
     mock_drafter.bucketed_drafts = True
     chunk_drafts = [torch.ones((8, 3), dtype=torch.int32)]

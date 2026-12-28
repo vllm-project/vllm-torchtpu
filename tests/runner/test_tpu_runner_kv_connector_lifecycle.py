@@ -121,7 +121,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _adaptive_verification=None,
         _routed_experts=None,
         is_pooling_model=False,
-        drafter=SimpleNamespace(),
+        drafter=SimpleNamespace(bucketed_drafts=False),
         spec_decode_manager=SimpleNamespace(propose_draft_token_ids=propose),
         _get_sampling_generator=lambda: None,
         _greedy_sample=lambda _logits: torch.tensor([7]),
@@ -218,21 +218,34 @@ def test_device_drafter_runs_before_kv_connector_save(
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
+@pytest.mark.parametrize("chunked", [False, True])
+def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async, chunked):
     """A Stage-3 producer that registers KV blocks ahead of the finish
     enqueues the drafter's graph through its draft-token output and re-arms
     the sampled-token copy's ready event behind it, after the drafter and
     before the connector save, so the first token leaving the device proves
     the step's KV is written."""
+    if not is_async and chunked:
+        return
     events: list[str] = []
 
     def propose(**kwargs):
         events.append("draft")
-        return torch.tensor([[8]]) if is_async else None
+        if not is_async:
+            return None
+        if chunked:
+            return [torch.tensor([[8]]), torch.tensor([[9]])]
+        return torch.tensor([[8]])
 
     def fence(tensors, *, wait):
         # The drafter's device output (the draft tokens) roots the enqueue.
-        assert len(tensors) == 1 and tensors[0].tolist() == [[8]]
+        if chunked:
+            assert len(tensors) == 2 and [t.tolist() for t in tensors] == [
+                [[8]],
+                [[9]],
+            ]
+        else:
+            assert len(tensors) == 1 and tensors[0].tolist() == [[8]]
         assert wait is False
         events.append("fence")
 

@@ -23,6 +23,8 @@ from vllm.config import VllmConfig
 
 
 class NgramProposer:
+    bucketed_drafts = False
+
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.speculative_config is not None
         assert vllm_config.speculative_config.prompt_lookup_min is not None

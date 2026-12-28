@@ -3949,17 +3949,30 @@ def test_propose_bucketed_drafts_returns_padded_chunks_and_chunk_local_seeds(
     assert out[1][:2].tolist() == [[41, 42], [51, 52]]
 
 
-@pytest.mark.parametrize("method", ["mtp", "eagle3"])
+@pytest.mark.parametrize(
+    ("method", "uses_aux", "hc_count"),
+    [
+        ("mtp", False, 1),
+        ("mtp", True, 4),
+        ("eagle3", False, 1),
+    ],
+)
 @pytest.mark.parametrize("uses_mrope", [False, True])
 def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
-    monkeypatch, method, uses_mrope
+    monkeypatch, method, uses_aux, hc_count, uses_mrope
 ):
     """_precompile_draft_gather_rows warms every (T, p) with p <= T, aliasing
-    last_hidden to hidden for MTP and separating them for eagle3."""
+    last_hidden to hidden for standard MTP and separating them (with widened
+    x) for aux-hidden-state MTP drafts and eagle3."""
     monkeypatch.setattr(
         "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_args: None
     )
     proposer = make_proposer(draft_tp=1, method=method)
+    if uses_aux:
+        proposer.draft_model = SimpleNamespace(
+            uses_target_aux_hidden_states=True,
+            config=SimpleNamespace(hc_count=hc_count),
+        )
     proposer.runner = SimpleNamespace(
         device=torch.device("cpu"),
         num_tokens_paddings=[16, 32],
@@ -3970,11 +3983,18 @@ def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
         _precompile_timed=lambda _name: contextlib.nullcontext(),
     )
     proposer._draft_hidden_size = lambda: 64
-    seen: list[tuple[int, int, tuple[int, ...], bool]] = []
+    seen: list[tuple[int, int, int, int, tuple[int, ...], bool]] = []
 
     def record_gather(x, positions, y, indices):
         seen.append(
-            (int(x.shape[0]), int(indices.shape[0]), tuple(positions.shape), x is y)
+            (
+                int(x.shape[0]),
+                int(x.shape[1]),
+                int(y.shape[1]),
+                int(indices.shape[0]),
+                tuple(positions.shape),
+                x is y,
+            )
         )
         return (x[: indices.shape[0]], positions, y[: indices.shape[0]])
 
@@ -3984,11 +4004,12 @@ def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
     def expected_pos(t):
         return (3, t) if uses_mrope else (t,)
 
-    expected_alias = method == "mtp"
+    expected_x_w = 64 * hc_count if uses_aux else 64
+    expected_alias = method == "mtp" and not uses_aux
     assert seen == [
-        (16, 8, expected_pos(16), expected_alias),
-        (16, 16, expected_pos(16), expected_alias),
-        (32, 8, expected_pos(32), expected_alias),
-        (32, 16, expected_pos(32), expected_alias),
-        (32, 32, expected_pos(32), expected_alias),
+        (16, expected_x_w, 64, 8, expected_pos(16), expected_alias),
+        (16, expected_x_w, 64, 16, expected_pos(16), expected_alias),
+        (32, expected_x_w, 64, 8, expected_pos(32), expected_alias),
+        (32, expected_x_w, 64, 16, expected_pos(32), expected_alias),
+        (32, expected_x_w, 64, 32, expected_pos(32), expected_alias),
     ]

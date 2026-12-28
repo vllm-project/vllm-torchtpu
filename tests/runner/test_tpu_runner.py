@@ -737,6 +737,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _bucketed_drafts=False,
         input_batch=SimpleNamespace(num_reqs=0),
         num_tokens_paddings=[16, 32, 64, 128, 4096, 8192, 16384],
         num_reqs_paddings=[1, 8, 16, 32],
@@ -1005,6 +1006,12 @@ def test_offdiag_spec_warmup_plans_cover_remaining_verify_pairs():
             == num_reqs
         )
 
+    runner.num_tokens_paddings = [2, 8, 16, 32]
+    runner.num_reqs_paddings = [8, 16]
+    small_grid = TPUModelRunner._spec_warmup_bucket_grid(runner, mixed=True)
+    small_plans = TPUModelRunner._offdiag_spec_warmup_plans(runner, small_grid)
+    assert {(t, r): dl for t, r, dl in small_plans}.get((2, 8)) == [1]
+
 
 @pytest.mark.parametrize("bucket_grid_on", [False, True])
 def test_warmup_spec_decode_eagle3_bucket_grid_batch_reduction(
@@ -1060,6 +1067,7 @@ def test_warmup_spec_decode_eagle3_bucket_grid_batch_reduction(
         _warmup_spec_batch=batch,
     )
     drafter.runner = runner
+    runner._bucketed_drafts = TPUModelRunner._bucketed_drafts.fget(runner)
     for method in (
         "_spec_warmup_bucket_grid",
         "_offdiag_spec_warmup_plans",
@@ -3380,6 +3388,8 @@ class TestMambaSlotReadOffsets:
 
     def _make_runner(self, num_blocks=8):
         runner = MagicMock(spec=TPUModelRunner)
+        runner.drafter = SimpleNamespace(bucketed_drafts=False)
+        runner._bucketed_drafts = False
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
@@ -3459,12 +3469,14 @@ class TestMambaSlotReadOffsets:
         "next_rows,width,num_reqs", [(8, 8, 2), (8, 8, 5), (8, 8, 8), (4, 8, 3)]
     )
     def test_bucketed_update_matches_unbucketed_and_ignores_num_reqs_shape(
-        self, num_groups, next_rows, width, num_reqs
+        self, monkeypatch, num_groups, next_rows, width, num_reqs
     ):
         """With bucketed_drafts=True, _update_mamba_slot_read_offsets matches
         unbucketed values across partial/full/padded buckets, and dispatches
         the identical op sequence + tensor shapes regardless of num_reqs."""
         from torch.utils._python_dispatch import TorchDispatchMode
+
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1")
 
         class _RecordOps(TorchDispatchMode):
             def __init__(self):
@@ -3497,8 +3509,10 @@ class TestMambaSlotReadOffsets:
 
         r_unb = self._make_runner(num_blocks=32)
         r_unb.drafter = SimpleNamespace(bucketed_drafts=False)
+        r_unb._bucketed_drafts = False
         r_bkt = self._make_runner(num_blocks=32)
         r_bkt.drafter = SimpleNamespace(bucketed_drafts=True)
+        r_bkt._bucketed_drafts = True
         groups = make_groups(num_reqs)
 
         out_unb = r_unb._update_mamba_slot_read_offsets(groups, nt, num_reqs)
@@ -3511,6 +3525,7 @@ class TestMambaSlotReadOffsets:
         def record_ops(n_live):
             r = self._make_runner(num_blocks=32)
             r.drafter = SimpleNamespace(bucketed_drafts=True)
+            r._bucketed_drafts = True
             g = make_groups(n_live)
             with _RecordOps() as rec:
                 r._update_mamba_slot_read_offsets(g, nt, n_live)
@@ -3519,6 +3534,35 @@ class TestMambaSlotReadOffsets:
         ops_a = record_ops(min(2, next_rows))
         ops_b = record_ops(min(next_rows, width))
         assert ops_a == ops_b
+
+    def test_bucketed_update_read_offsets_impl_compiles_single_graph(self):
+        """With 0-d num_reqs passed as a value tensor, torch.compile traces a
+        single graph with no breaks or recompilations across distinct counts
+        within the same width bucket."""
+        from torch._dynamo.testing import CompileCounter
+
+        cnt = CompileCounter()
+        compiled = torch.compile(
+            tpu_runner._update_read_offsets_impl,
+            backend=cnt,
+            fullgraph=True,
+            dynamic=False,
+        )
+        nt = torch.full((8, 4), INVALID_TOKEN_ID, dtype=torch.int32)
+        for r in range(8):
+            nt[r, : (r % 4) + 1] = 100 + r
+        stacked_groups = torch.tensor(
+            [[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]],
+            dtype=torch.int32,
+        )
+        ro_a = torch.zeros(32, dtype=torch.int32)
+        ro_b = torch.zeros(32, dtype=torch.int32)
+
+        compiled(ro_a, stacked_groups, nt, torch.tensor(2, dtype=torch.int32))
+        compiled(ro_b, stacked_groups, nt, torch.tensor(5, dtype=torch.int32))
+        assert cnt.frame_count == 1
+        assert ro_a[1:9].tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert ro_b[1:9].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
 
 
 class TestReadOffsetsClearedOnReallocation:
@@ -6357,6 +6401,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _bucketed_drafts=False,
         input_batch=SimpleNamespace(num_reqs=0),
         num_xla_graphs=0,
         _precompile_timed=lambda name: contextlib.nullcontext(),

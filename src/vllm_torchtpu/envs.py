@@ -1240,10 +1240,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run the real spec-decode dispatch once at startup so the first request
     # does not pay for those compiles. Off skips that warmup.
     "SPEC_WARMUP": env_bool("SPEC_WARMUP", default=True),
-    # Opt Eagle3/MTP drafters into bucketed device drafts (no exact-num_reqs
-    # slices in draft/mamba glue) and sweep _spec_warmup_bucket_grid +
-    # off-diagonal verify pairs instead of range(2, max_num_seqs + 1) and
-    # paddings@P_max. Default off.
+    # Opt Eagle3/MTP drafters into bucketed device drafts (also switches
+    # serving draft/mamba glue away from exact-num_reqs slices) and sweep
+    # spec_warmup_bucket_grid + off-diagonal verify pairs instead of
+    # range(2, max_num_seqs + 1) and async-sweep across all token buckets.
+    # Default off.
     "TPU_SPEC_WARMUP_BUCKET_GRID": env_bool(
         "TPU_SPEC_WARMUP_BUCKET_GRID", default=False
     ),
