@@ -7748,30 +7748,50 @@ class TPUModelRunner(GPUModelRunner):
 
     def _spec_warmup_lockstep_floors(self) -> list[tuple[int, int, int]]:
         """Lockstep steps the bucket grid never runs: a rank whose request
-        bucket is below the step's DP-wide one.
+        bucket or verify-row bucket is below the step's DP-wide one.
 
-        Under EP-DP lockstep a rank pads its requests to its own bucket but
-        its tokens and its draft rows to the step's DP-wide maxima, so its
-        programs are keyed on (own request bucket, DP token bucket, DP
-        request bucket). The grid runs the same batch on every rank, only
-        the keys where the two request buckets agree. Returns (requests,
-        DP tokens, DP requests) per key to add: the rank decodes as many
-        requests as its bucket holds, under every DP request bucket above
-        it and every token bucket such a step reaches, from one token per
-        request (first steps) up to the step budget. A bucket too small for
-        the rank's own verify windows is left out: the rank could only land
-        there with first steps of its own.
+        Under EP-DP lockstep a rank pads its requests to its own bucket and
+        its verify rows (requests x verify window) to its own token bucket,
+        but its tokens and its draft rows to the step's DP-wide maxima, so
+        its programs are keyed on (own request bucket, own verify-row bucket,
+        DP token bucket, DP request bucket). The grid runs the same batch on
+        every rank, only the keys where own and DP-wide buckets agree.
+        Returns (requests, DP tokens, DP requests) per key to add, one
+        request count per own (request bucket, verify-row bucket):
+        - under every DP request bucket above the rank's, every token bucket
+          such a step reaches, from one token per request (first steps) up
+          to the step budget;
+        - under the rank's own request bucket, the token buckets above its
+          verify rows that a decode step of that bucket reaches.
+        A bucket too small for the rank's own verify windows is left out:
+        the rank could only land there with first steps of its own.
         """
         assert self.speculative_config is not None
         verify = 1 + self.speculative_config.num_speculative_tokens
         pads = [int(b) for b in self.num_tokens_paddings]
         req_pads = [int(r) for r in self.num_reqs_paddings if r <= self.max_num_reqs]
+
+        def bucket(n: int) -> int:
+            return _get_padded_token_len(pads, min(n, pads[-1]))
+
+        # The largest request count of each (request bucket, verify-row bucket).
+        owns: dict[tuple[int, int], int] = {}
+        for below, own_reqs in zip([0, *req_pads], req_pads):
+            for n in range(below + 1, own_reqs + 1):
+                owns[(own_reqs, bucket(n * verify))] = n
         floors = []
-        for below, dp_reqs in zip(req_pads, req_pads[1:]):
-            first = _get_padded_token_len(pads, min(below + 1, pads[-1]))
-            for own in req_pads[: req_pads.index(dp_reqs)]:
-                lowest = max(first, own * verify)
-                floors += [(own, b, dp_reqs) for b in pads if b >= lowest]
+        for below, dp_reqs in zip([0, *req_pads], req_pads):
+            first = bucket(below + 1)
+            top = bucket(dp_reqs * verify)
+            for (own_reqs, own_rows), n in sorted(owns.items()):
+                if own_reqs > dp_reqs:
+                    continue
+                lowest = max(first, n * verify)
+                floors += [
+                    (n, b, dp_reqs)
+                    for b in pads
+                    if b >= lowest and (own_reqs < dp_reqs or own_rows < b <= top)
+                ]
         return floors
 
     @contextlib.contextmanager
