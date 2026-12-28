@@ -44,6 +44,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     tiling,
     wrapper,
 )
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 
 
 def _l2_normalize(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -1752,6 +1753,102 @@ class GDNAttentionTest(parameterized.TestCase):
         np.testing.assert_array_equal(ring_out, pipe_out)
         for ring, pipe in zip(ring_states, pipe_states, strict=True):
             np.testing.assert_array_equal(ring, pipe)
+
+    @parameterized.named_parameters(
+        dict(testcase_name="one_tile", num_tokens=16, num_seqs=3),
+        dict(testcase_name="ragged_wrap", num_tokens=48, num_seqs=37),
+        # Pads the 40-row bucket to 48 rows.
+        dict(testcase_name="padded_rows", num_tokens=40, num_seqs=40),
+        dict(testcase_name="row_blocks_of_32", num_tokens=64, num_seqs=64),
+    )
+    def test_ring_decode_gated_quant_matches_unfused_ops(self, num_tokens, num_seqs):
+        """The gated-quant decode kernel returns exactly what the ring kernel,
+        the gated RMSNorm (RMSNormGated.forward_static) and quantize_tensor
+        compute as separate ops, and leaves the same unified pool."""
+        n_kq, n_v, d_k, d_v, kernel_size, eps = 4, 8, 128, 128, 4, 1e-6
+        dim = 2 * n_kq * d_k + n_v * d_v
+        max_reqs, block_tokens = 128, 640
+        num_blocks = num_seqs + 8
+        rng = np.random.default_rng(num_tokens + num_seqs)
+        q_loc = np.full((max_reqs + 1,), num_seqs, np.int32)
+        q_loc[: num_seqs + 1] = np.arange(num_seqs + 1)
+        state_indices = np.zeros((max_reqs,), np.int32)
+        # Shuffled blocks, as a running pool hands them out.
+        state_indices[:num_seqs] = rng.permutation(np.arange(1, num_blocks))[:num_seqs]
+        seq_lens = np.zeros((max_reqs,), np.int32)
+        # Every third sequence is fresh: its stale state must read as zeros.
+        seq_lens[:num_seqs] = [1 if i % 3 == 0 else 9 for i in range(num_seqs)]
+        proj = jnp.asarray(
+            rng.standard_normal((num_tokens, dim + n_v * d_v)), jnp.bfloat16
+        )
+        ba = jnp.asarray(rng.standard_normal((num_tokens, 2 * n_v)), jnp.bfloat16)
+        # The unified pool as `_as_logical_block_pool` hands it to the kernel.
+        pool = jnp.asarray(
+            0.05 * rng.standard_normal((num_blocks, block_tokens, 1, 1, 256)),
+            jnp.float32,
+        )
+        conv_weight = jnp.asarray(0.5 * rng.standard_normal((dim, 1, kernel_size)))
+        a_log = jnp.asarray(0.3 * rng.standard_normal((n_v,)), jnp.float32)
+        dt_bias = jnp.asarray(0.3 * rng.standard_normal((n_v,)), jnp.bfloat16)
+        norm_weight = jnp.asarray(1 + 0.1 * rng.standard_normal((d_v,)), jnp.float32)
+        metadata = (
+            jnp.asarray(q_loc),
+            jnp.asarray(state_indices),
+            jnp.asarray([num_seqs] * 3, jnp.int32),
+            jnp.asarray(seq_lens),
+        )
+        heads = dict(n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=kernel_size)
+
+        @jax.jit
+        def unfused(proj, ba, pool):
+            pool, out = wrapper.fused_conv1d_gdn(
+                proj[:, :dim],
+                ba[:, :n_v],
+                ba[:, n_v:],
+                pool,
+                conv_weight,
+                None,
+                a_log,
+                dt_bias,
+                *metadata,
+                recurrent_dtype=jnp.dtype(jnp.float32),
+                conv_dtype=jnp.dtype(jnp.float32),
+                batched_only=True,
+                **heads,
+            )
+            x = out.reshape(num_tokens, n_v, d_v).astype(jnp.float32)
+            z = proj[:, dim:].reshape(num_tokens, n_v, d_v).astype(jnp.float32)
+            var = jnp.mean(x * x, axis=-1, keepdims=True)
+            y = x * jax.lax.rsqrt(var + eps) * norm_weight * jax.nn.silu(z)
+            y = y.astype(out.dtype).reshape(num_tokens, -1)
+            return (pool, *quantize_tensor(y, jnp.float8_e4m3fn))
+
+        @jax.jit
+        def fused(proj, ba, pool):
+            return wrapper.fused_conv1d_gdn_decode_gated_quant(
+                proj,
+                ba,
+                pool,
+                conv_weight,
+                None,
+                a_log,
+                dt_bias,
+                norm_weight,
+                *metadata,
+                recurrent_dtype=jnp.dtype(jnp.float32),
+                eps=eps,
+                quant_dtype=jnp.float8_e4m3fn,
+                **heads,
+            )
+
+        for got, want in zip(
+            fused(proj, ba, pool), unfused(proj, ba, pool), strict=True
+        ):
+            self.assertEqual(got.shape, want.shape)
+            np.testing.assert_array_equal(
+                np.asarray(got.astype(jnp.float32)),
+                np.asarray(want.astype(jnp.float32)),
+            )
 
     def test_ring_decode_routing_keeps_large_buckets_pipelined(self):
         """Activations stay whole in VMEM in the ring kernel, so only buckets

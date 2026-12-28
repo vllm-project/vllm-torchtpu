@@ -844,3 +844,108 @@ def fused_conv1d_gdn(
     if recurrent_state_shape is not None:
         out_states = (out_states[0], out_states[1].reshape(recurrent_state_shape))
     return out_states, out_act
+
+
+def fused_conv1d_gdn_decode_gated_quant(
+    proj: jax.Array,  # [num_tokens, dim_size + n_v * d_v]: qkv then z
+    ba: jax.Array,  # [num_tokens, 2 * n_v]: b then a
+    states: jax.Array,  # the unified pool
+    conv_weight: jax.Array,  # [dim_size, 1, kernel_size]
+    conv_bias: jax.Array | None,  # [dim_size]
+    a_log: jax.Array,  # [n_v]
+    dt_bias: jax.Array,  # [n_v]
+    norm_weight: jax.Array,  # [d_v] f32
+    query_start_loc: jax.Array,  # [num_seqs + 1]
+    state_indices: jax.Array,  # [num_seqs]
+    distribution: jax.Array,  # [3]
+    seq_lens: jax.Array,  # [num_seqs]
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    recurrent_dtype: jnp.dtype,
+    eps: float,
+    quant_dtype: jax.typing.DTypeLike,
+    decode_tile_size: int = 4,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """One-token GDN decode of a decode-only batch, through the output norm.
+
+    Same state update as `fused_conv1d_gdn(..., batched_only=True)` on the
+    unified pool, without speculative decoding, followed by the gated RMSNorm
+    (`norm_before_gate`, SiLU gate, per value head) and `quantize_tensor`'s
+    per-row quantization of its bf16 result, all in the decode kernel.
+
+    Returns:
+        (new_states, x_q [num_tokens, n_v * d_v], x_scale [num_tokens, 1] f32).
+    """
+    num_tokens = proj.shape[0]
+    dim = 2 * n_kq * d_k + n_v * d_v
+    assert proj.shape == (num_tokens, dim + n_v * d_v), proj.shape
+    assert ba.shape == (num_tokens, 2 * n_v), ba.shape
+    assert num_tokens <= decode.gated_quant_max_rows(dim, n_v, d_v), num_tokens
+    batch_size = pl.cdiv(num_tokens, decode.GATED_QUANT_ROW_ALIGN) * (
+        decode.GATED_QUANT_ROW_ALIGN
+    )
+    if batch_size != num_tokens:
+        pad = ((0, batch_size - num_tokens), (0, 0))
+        proj = jnp.pad(proj, pad)
+        ba = jnp.pad(ba, pad)
+    assert conv_weight.shape == (dim, 1, kernel_size)
+    assert norm_weight.shape == (d_v,)
+    assert isinstance(states, jax.Array)
+    num_seqs = state_indices.size
+    assert query_start_loc.shape == (num_seqs + 1,)
+    tpu_info = pltpu.get_tpu_info()
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.BATCHED,
+        batch_size=batch_size,
+        kernel_size=kernel_size,
+        tile_size=min(decode_tile_size, batch_size),
+        window_size=1,
+        dim_size=dim,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d_k,
+        v_head_dim=d_v,
+        attention_mode=config.AttentionMode.GDN,
+        gate_lower_bound=None,
+        beta_scale=1.0,
+        dtypes=config.Dtypes(
+            act_in=proj.dtype,
+            act_out=proj.dtype,
+            compute=jnp.dtype(jnp.float32),
+            recurrent_state=jnp.dtype(recurrent_dtype),
+            conv_state=jnp.dtype(jnp.float32),
+        ),
+        is_shared=True,
+        num_lanes=tpu_info.num_lanes,
+        mxu_column_size=int(tpu_info.mxu_column_size),
+    )
+    meta = decode.pack_metadata(
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        read_offsets=jnp.zeros_like(state_indices),
+        ckpt_indices=state_indices.reshape(-1, 1),
+        end_seq=distribution[0],
+    )
+    conv_weights = memory_ref.ConvWeightsRef(
+        weight=conv_weight.swapaxes(0, 2).astype(jnp.float32),
+        bias=None if conv_bias is None else conv_bias.astype(jnp.float32),
+    )
+    weights = memory_ref.WeightRefs(
+        conv=conv_weights, gdn=memory_ref.GDNWeightsRef(a_log=a_log, dt_bias=dt_bias)
+    )
+    x_q, x_scale, states = decode.batched_decode_gated_quant(
+        meta,
+        proj,
+        ba,
+        states,
+        weights,
+        norm_weight.astype(jnp.float32),
+        cfg=cfg,
+        eps=eps,
+        quant_dtype=quant_dtype,
+    )
+    return states, x_q[:num_tokens], x_scale[:num_tokens]

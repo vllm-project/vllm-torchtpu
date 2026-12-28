@@ -23,6 +23,7 @@ from einops import rearrange
 from jax.sharding import PartitionSpec
 from torch.tpu import pallas
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -50,6 +51,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -58,11 +60,13 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
+from vllm_torchtpu.layers.adapter.layernorm import TpuRMSNormGated
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
+    run_jax_gdn_attention_pooled_gated_quant,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -83,6 +87,9 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
         MambaAttentionMetadata,
     )
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        VllmFp8LinearMethodTPU,
+    )
 
     class _GdnAttentionMetadata(MambaAttentionMetadata, Protocol):
         """The per-layer AttentionMetadata fields that GDN reads.
@@ -96,6 +103,9 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+# One gated-quant op per static config, shared by every GDN layer.
+_gated_quant_ops: dict[tuple[Any, ...], Any] = {}
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -359,6 +369,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
     # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
+    # Whether the unified pool's forward runs `_forward_pooled_gated_quant`;
+    # set once weights load.
+    _gated_quant: bool = False
+    gdn_gated_quant_op: Any = None
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -381,6 +395,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
+        if self._gated_quant_configured():
+            fp8_linear_op.register_fp8_linear_ops()
+            self.gdn_gated_quant_op = self._build_gated_quant_op(
+                block_major=self._bm_kernel
+            )
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
         self._keep_qkvz_layout(pcp_enabled)
@@ -553,6 +572,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         """
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
+        if self.gdn_gated_quant_op is not None:
+            self._gated_quant = self._out_proj_takes_prequantized()
+            logger.info_once(
+                "GDN layers %s out_proj FP8 rows quantized by the GDN op.",
+                "feed" if self._gated_quant else "do not feed",
+            )
 
     def get_state_shape(
         self,
@@ -825,6 +850,195 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             (local_num_v_heads, d_v),
             donate_argnums=(3,),
         )
+
+    def _build_gated_quant_op(self, *, block_major: bool = False):
+        """The pooled GDN op that also applies `norm` and quantizes for out_proj.
+
+        Returns (new pool, x_q uint8 `(num_tokens, n_v * d_v)` holding FP8
+        bits, x_scale f32 `(num_tokens, 1)`), this rank's columns
+        (`run_jax_gdn_attention_pooled_gated_quant`).
+        """
+        vllm_context = get_vllm_model_wrapper_context()
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
+        mesh = vllm_context.mesh
+        n_kq = self.tp_head_geometry.local_num_kq_heads
+        local_num_v_heads = self.num_v_heads // self.tp_size
+        recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        d_k = self.head_k_dim
+        d_v = self.head_v_dim
+        kernel_size = self.conv_kernel_size
+        eps = self.norm.eps
+        key = (
+            id(mesh),
+            id(vllm_config),
+            n_kq,
+            local_num_v_heads,
+            d_k,
+            d_v,
+            kernel_size,
+            recurrent_state_dtype,
+            eps,
+            block_major,
+        )
+        op = _gated_quant_ops.get(key)
+        if op is not None:
+            return op
+        # Not get_shared_mamba_jax_op: that helper builds a single output in
+        # the input dtype, and this op returns uint8 rows and f32 scales.
+
+        def wrapped_fn(
+            proj: jax.Array,
+            ba: jax.Array,
+            recurrent_state: jax.Array,
+            conv_weight: jax.Array,
+            conv_bias: jax.Array | None,
+            A_log: jax.Array,
+            dt_bias: jax.Array,
+            norm_weight: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            seq_lens: jax.Array,
+            prefill_ckpt_offsets: jax.Array | None = None,
+            prefill_ckpt_indices: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            pool = kernel_view(recurrent_state) if block_major else recurrent_state
+            new_pool, x_q, x_scale = run_jax_gdn_attention_pooled_gated_quant(
+                proj,
+                ba,
+                pool,
+                conv_weight,
+                conv_bias,
+                A_log,
+                dt_bias,
+                norm_weight,
+                state_indices,
+                query_start_loc,
+                distribution,
+                seq_lens,
+                prefill_ckpt_offsets,
+                prefill_ckpt_indices,
+                n_kq=n_kq,
+                n_v=local_num_v_heads,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                # Read per call, as in `_build_pooled_gdn_op`.
+                pool_block_tokens=vllm_config.cache_config.block_size,
+                mesh=mesh,
+                recurrent_state_dtype=recurrent_state_dtype,
+                eps=eps,
+                quant_dtype=jnp.float8_e4m3fn,
+            )
+            # uint8, as `fp8_linear_op.quantize_fp8_activations` hands it over.
+            x_q = jax.lax.bitcast_convert_type(x_q, jnp.uint8)
+            return new_pool.reshape(recurrent_state.shape), x_q, x_scale
+
+        jax_op = pallas.jax_op(
+            f"pallas::gdn_attention_pooled_gated_quant_{len(_gated_quant_ops)}",
+            wrapped_fn,
+            donate_argnums=(2,),
+        )
+        out_dim = local_num_v_heads * d_v
+
+        def _fake(*args: Any, **_kwargs: Any) -> tuple[torch.Tensor, ...]:
+            proj = cast(torch.Tensor, args[0])
+            num_tokens = proj.size(0)
+            return (
+                torch.empty_like(cast(torch.Tensor, args[2])),
+                proj.new_empty((num_tokens, out_dim), dtype=torch.uint8),
+                proj.new_empty((num_tokens, 1), dtype=torch.float32),
+            )
+
+        jax_op.register_fake(_fake)
+
+        def op(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            new_pool, x_q, x_scale = jax_op(*args)
+            # Donated pool: aliased in place by XLA, as in get_shared_mamba_jax_op.
+            cast(torch.Tensor, args[2]).copy_(new_pool)
+            return x_q, x_scale
+
+        _gated_quant_ops[key] = op
+        return op
+
+    def _gated_quant_configured(self) -> bool:
+        """Whether the layer's config allows `_forward_pooled_gated_quant`.
+
+        Its op reproduces `norm` (TpuRMSNormGated: per value head,
+        norm_before_gate, SiLU) on the unified pool without speculative
+        decoding; out_proj is checked once its weights load.
+        """
+        norm = self.norm
+        vllm_config = get_vllm_model_wrapper_context().vllm_config
+        return (
+            envs.TPU_GDN_DECODE_GATED_QUANT
+            # LoRA wraps out_proj after loading; the fused path would skip it.
+            and (vllm_config is None or vllm_config.lora_config is None)
+            and not self._pcp_streaming_enabled()
+            and self.num_spec == 0
+            and hasattr(self, "in_proj_qkvz")
+            and isinstance(norm, TpuRMSNormGated)
+            and norm.group_size is None
+            and norm.norm_before_gate
+            and norm.activation in ("silu", "swish")
+        )
+
+    def _out_proj_takes_prequantized(self) -> bool:
+        """Whether out_proj takes per-row FP8 activations of bf16 rows.
+
+        Its quant method is VllmFp8LinearMethodTPU, imported only for typing
+        (it imports this module through custom_ops). The pre-quantized matmul
+        returns bf16, as the norm in the decode kernel does.
+        """
+        quant_method = self.out_proj.quant_method
+        return (
+            hasattr(quant_method, "supports_prequantized")
+            and quant_method.supports_prequantized(self.out_proj)
+            and self.out_proj.params_dtype == torch.bfloat16
+        )
+
+    def _forward_pooled_gated_quant(
+        self,
+        hidden_states: torch.Tensor,
+        attn_metadata: "_GdnAttentionMetadata",
+        qkvz_input: QuantizedActivation | None = None,
+    ) -> torch.Tensor:
+        """Unified-pool forward whose GDN op also applies `norm` and quantizes
+        out_proj's input; decode-only buckets run both in the decode kernel."""
+        qkvz_in = hidden_states if qkvz_input is None else qkvz_input
+        mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
+        ba, _ = self.in_proj_ba(hidden_states)
+        kv_cache = self.kv_cache
+        assert kv_cache is not None
+        (recurrent_state,) = kv_cache
+        state_indices, query_start_loc, request_distribution, seq_lens = (
+            extract_mamba_step_metadata(self.prefix, attn_metadata)
+        )
+        prefill_ckpt_offsets, prefill_ckpt_indices = self._prefill_ckpt_operands(
+            attn_metadata
+        )
+        x_q, x_scale = self.gdn_gated_quant_op(
+            mixed_qkvz,
+            ba,
+            recurrent_state,
+            self.conv1d.weight,
+            self.conv1d.bias,
+            self.A_log,
+            self.dt_bias,
+            cast(TpuRMSNormGated, self.norm)._get_f32_weight(),
+            self._bm_state_ids(state_indices),
+            query_start_loc,
+            request_distribution,
+            seq_lens,
+            prefill_ckpt_offsets,
+            prefill_ckpt_indices,
+        )
+        quant_method = cast("VllmFp8LinearMethodTPU", self.out_proj.quant_method)
+        output = quant_method.apply_prequantized(self.out_proj, x_q, x_scale)
+        # RowParallelLinear.forward's reduction; out_proj has no bias.
+        if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(output)
+        return output
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
@@ -1135,6 +1349,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 attn_metadata,
             )
 
+        if (
+            self._gated_quant
+            and kv_cache is not None
+            and len(kv_cache) == 1
+            and kv_cache[0].numel() > 0
+        ):
+            attn_metadata = cast(
+                "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
+            )[self.prefix]
+            return self._forward_pooled_gated_quant(
+                hidden_states, attn_metadata, qkvz_input
+            )
         mixed_qkv, z, b, a = self._project_inputs(hidden_states, qkvz_input)
         return self.forward_projected(mixed_qkv, z, b, a)
 

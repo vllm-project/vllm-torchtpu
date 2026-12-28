@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     VllmGatedDeltaNetAttention,
     gdn_attention_core_tpu_pcp_prefill,
 )
+from vllm_torchtpu.layers.adapter.layernorm import TpuRMSNormGated
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -380,6 +381,11 @@ class TestVllmGatedDeltaNetAttention:
                 return_value=None,
             ),
             patch.object(
+                VllmGatedDeltaNetAttention,
+                "_gated_quant_configured",
+                return_value=False,
+            ),
+            patch.object(
                 VllmGatedDeltaNetAttention, "_build_gdn_op", return_value=regular_op
             ) as mock_build,
             patch.object(
@@ -413,6 +419,11 @@ class TestVllmGatedDeltaNetAttention:
                 "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
                 "QwenGatedDeltaNetAttention.__init__",
                 return_value=None,
+            ),
+            patch.object(
+                VllmGatedDeltaNetAttention,
+                "_gated_quant_configured",
+                return_value=False,
             ),
             patch.object(
                 VllmGatedDeltaNetAttention,
@@ -1774,6 +1785,80 @@ def test_pooled_forward_without_checkpoints_passes_none(mock_get_forward_context
 
     args = attn.gdn_pooled_op.call_args.args
     assert args[14:] == (None, None)
+
+
+def _gated_quant_attn():
+    attn = _pooled_forward_attn((torch.zeros(4, 12, 2),))
+    attn._gated_quant = True
+    attn.x_q = torch.zeros(2, 64, dtype=torch.uint8)
+    attn.x_scale = torch.ones(2, 1)
+    attn.gdn_gated_quant_op = MagicMock(return_value=(attn.x_q, attn.x_scale))
+    attn.in_proj_qkvz = MagicMock(return_value=(torch.randn(2, 160), None))
+    attn.norm = MagicMock(spec=TpuRMSNormGated)
+    attn.norm._get_f32_weight.return_value = torch.ones(16)
+    quant_method = MagicMock()
+    quant_method.apply_prequantized.return_value = torch.randn(2, 32)
+    attn.out_proj = SimpleNamespace(
+        quant_method=quant_method, reduce_results=False, tp_size=1
+    )
+    return attn
+
+
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_gated_quant_forward_feeds_out_proj_quantized_rows(mock_get_forward_context):
+    attn = _gated_quant_attn()
+    offsets = torch.tensor([3072, 0], dtype=torch.int32)
+    ids = torch.tensor([2, -1], dtype=torch.int32)
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(offsets, ids)}
+    )
+
+    output = attn.forward(torch.randn(2, 64))
+
+    attn.gdn_pooled_op.assert_not_called()
+    args = attn.gdn_gated_quant_op.call_args.args
+    assert len(args) == 14
+    assert args[0] is attn.in_proj_qkvz.return_value[0]
+    assert args[1] is attn.in_proj_ba.return_value[0]
+    assert args[2] is attn.kv_cache[0]
+    assert args[7] is attn.norm._get_f32_weight.return_value
+    assert args[8].tolist() == [3, 1]
+    assert args[12] is offsets
+    assert args[13] is ids
+    attn.out_proj.quant_method.apply_prequantized.assert_called_once_with(
+        attn.out_proj, attn.x_q, attn.x_scale
+    )
+    assert output is attn.out_proj.quant_method.apply_prequantized.return_value
+
+
+@pytest.mark.parametrize(
+    ("gated_quant", "kv_cache"),
+    [
+        (False, (torch.zeros(4, 12, 2),)),
+        (True, (torch.zeros(4, 3, 8), torch.zeros(4, 2, 2, 2))),
+    ],
+    ids=["not_armed", "split_pool"],
+)
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_forward_keeps_separate_ops_unless_armed_on_the_unified_pool(
+    mock_get_forward_context, gated_quant, kv_cache
+):
+    attn = _gated_quant_attn()
+    attn._gated_quant = gated_quant
+    attn.kv_cache = kv_cache
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 64))
+
+    attn.gdn_gated_quant_op.assert_not_called()
+
+
+def test_gated_quant_needs_a_prequantized_fp8_out_proj():
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.out_proj = SimpleNamespace(quant_method=SimpleNamespace())
+    assert not attn._out_proj_takes_prequantized()
 
 
 @patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")

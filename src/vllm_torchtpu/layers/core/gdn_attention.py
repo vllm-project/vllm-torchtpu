@@ -32,7 +32,9 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kernels.gdn.v3 import decode as gdn_v3_decode
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 from vllm_torchtpu.layers.core import decode_only_buckets
 from vllm_torchtpu.utils import get_mesh_shape_product
 
@@ -1057,6 +1059,174 @@ def run_jax_gdn_attention_pooled(
     )
 
     return outputs
+
+
+def _gated_rms_norm(
+    x: jnp.ndarray, z: jnp.ndarray, weight: jnp.ndarray, eps: float, head_dim: int
+) -> jnp.ndarray:
+    """`RMSNormGated.forward_static` (norm_before_gate, SiLU) per head of
+    `head_dim` columns, in x's dtype."""
+    n = x.shape[0]
+    xf = x.reshape(n, -1, head_dim).astype(jnp.float32)
+    zf = z.reshape(n, -1, head_dim).astype(jnp.float32)
+    var = jnp.mean(xf * xf, axis=-1, keepdims=True)
+    y = xf * jax.lax.rsqrt(var + eps) * weight * jax.nn.silu(zf)
+    return y.astype(x.dtype).reshape(n, -1)
+
+
+def run_jax_gdn_attention_pooled_gated_quant(
+    j_proj: jnp.ndarray,
+    j_ba: jnp.ndarray,
+    recurrent_state: jnp.ndarray,
+    j_conv_weight: jnp.ndarray,
+    j_conv_bias: jnp.ndarray | None,
+    j_A_log: jnp.ndarray,
+    j_dt_bias: jnp.ndarray,
+    j_norm_weight: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    mesh: jax.sharding.Mesh,
+    recurrent_state_dtype: jax.typing.DTypeLike,
+    eps: float,
+    quant_dtype: jax.typing.DTypeLike,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """`run_jax_gdn_attention_pooled` through the output projection's input.
+
+    Takes each rank's `[q, k, v, z]` projection columns and `[b, a]` as the
+    input projections produce them and returns, per rank, the per-row FP8
+    quantization (`quantize_tensor`) of the gated RMSNorm of the GDN output.
+    Decode-only buckets that fit run it all in the decode kernel
+    (`wrapper.fused_conv1d_gdn_decode_gated_quant`); other buckets run the
+    GDN kernels, then the norm and the quantization as XLA ops. The bucket is
+    static here, so each program holds one of the two.
+
+    Returns:
+        (new pool, x_q `(num_tokens, n_v * d_v)` quant_dtype, this rank's
+        x_scale `(num_tokens, 1)` f32).
+    """
+    pool_spec = P(*([None] * recurrent_state.ndim))
+    in_specs = (
+        P(None, "model"),  # j_proj
+        P(None, "model"),  # j_ba
+        pool_spec,
+        P("model", None, None),  # j_conv_weight
+        P("model") if j_conv_bias is not None else None,
+        P("model"),  # j_A_log
+        P("model"),  # j_dt_bias
+        P(None),  # j_norm_weight: one weight shared by every value head
+        P(None),  # state_indices
+        P(None),  # query_start_loc
+        P(None),  # distribution
+        P(None),  # seq_lens
+        P(None) if prefill_ckpt_offsets is not None else None,
+        P(None) if prefill_ckpt_indices is not None else None,
+    )
+    out_specs = (pool_spec, P(None, "model"), P(None, "model"))
+    tp_size = get_mesh_shape_product(mesh, "model")
+    n_kq //= tp_size
+    n_v //= tp_size
+    dim = 2 * n_kq * d_k + n_v * d_v
+    heads = dict(n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=kernel_size)
+    recurrent_dtype = jnp.dtype(recurrent_state_dtype)
+
+    def local_fn(
+        proj,
+        ba,
+        pool,
+        conv_w,
+        conv_b,
+        a_log,
+        dt_bias,
+        norm_w,
+        idx,
+        qsl,
+        dist,
+        lens,
+        ckpt_offsets,
+        ckpt_indices,
+    ):
+        num_tokens = proj.shape[0]
+        decode_only = decode_only_buckets.is_decode_only(num_tokens)
+        if (
+            decode_only
+            and gdn_v3_decode.gated_quant_kernel_supports(dim, n_v, d_v)
+            and num_tokens <= gdn_v3_decode.gated_quant_max_rows(dim, n_v, d_v)
+        ):
+            new_pool, x_q, x_scale = gdn_v3_wrapper.fused_conv1d_gdn_decode_gated_quant(
+                proj,
+                ba,
+                _as_logical_block_pool(pool, pool_block_tokens),
+                conv_w,
+                conv_b,
+                a_log,
+                dt_bias,
+                norm_w,
+                qsl,
+                idx,
+                dist,
+                lens,
+                recurrent_dtype=recurrent_dtype,
+                eps=eps,
+                quant_dtype=quant_dtype,
+                **heads,
+            )
+            return new_pool.reshape(pool.shape), x_q, x_scale
+        new_pool, out = run_jax_gdn_attention_pooled_local(
+            proj[:, :dim],
+            ba[:, :n_v],
+            ba[:, n_v:],
+            pool,
+            conv_w,
+            conv_b,
+            a_log,
+            dt_bias,
+            qsl,
+            idx,
+            dist,
+            lens,
+            prefill_ckpt_offsets=ckpt_offsets,
+            prefill_ckpt_indices=ckpt_indices,
+            pool_block_tokens=pool_block_tokens,
+            recurrent_state_dtype=recurrent_dtype,
+            batched_only=decode_only,
+            **heads,
+        )
+        normed = _gated_rms_norm(out, proj[:, dim:], norm_w, eps, d_v)
+        return (new_pool, *quantize_tensor(normed, quant_dtype))
+
+    return jax.shard_map(
+        local_fn,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        check_vma=False,
+    )(
+        j_proj,
+        j_ba,
+        recurrent_state,
+        j_conv_weight,
+        j_conv_bias,
+        j_A_log,
+        j_dt_bias,
+        j_norm_weight,
+        state_indices,
+        query_start_loc,
+        distribution,
+        seq_lens,
+        prefill_ckpt_offsets,
+        prefill_ckpt_indices,
+    )
 
 
 def run_jax_gdn_attention_pooled_pcp_prefill_projection(

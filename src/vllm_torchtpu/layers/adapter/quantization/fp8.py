@@ -1848,16 +1848,32 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
 
     def validate_prequantized_config(self, layer: LinearBase) -> None:
         """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""
+        error = self._prequantized_config_error(layer)
+        if error is not None:
+            raise NotImplementedError(error)
+
+    def supports_prequantized(self, layer: LinearBase) -> bool:
+        """Whether `apply_prequantized` accepts `layer` once its weights are loaded."""
+        tpu_layer = cast("TpuLinear", layer)
+        return (
+            self._prequantized_config_error(layer) is None
+            and getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+            and tpu_layer.weight.dtype == torch.float8_e4m3fn
+            and tpu_layer.weight_scale.ndim == 1
+        )
+
+    def _prequantized_config_error(self, layer: LinearBase) -> str | None:
+        """Why `layer`'s config rules out pre-quantized W8A8 FP8, or None."""
         # Static activation scales are ignored at runtime, matching `apply()`.
         if self.w8a16_max_rows:
-            raise NotImplementedError(
+            return (
                 f"{layer.prefix}: pre-quantized FP8 matmul requires "
                 f"w8a16_max_rows=0, got {self.w8a16_max_rows}"
             )
         if self.online_fp8:
             policy = self.online_fp8_policy
             if policy is not None and policy.weight_scheme == "per_block":
-                raise NotImplementedError(
+                return (
                     f"{layer.prefix}: pre-quantized FP8 matmul requires "
                     "per-channel or per-tensor online FP8, got "
                     f"weight_scheme={policy.weight_scheme!r}"
@@ -1867,13 +1883,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 self._linear_quant_config
             )
             if requant_dtype != torch.float8_e4m3fn:
-                raise NotImplementedError(
+                return (
                     f"{layer.prefix}: pre-quantized FP8 matmul requires "
                     "float8_e4m3fn runtime weights, got "
                     f"REQUANTIZE_WEIGHT_DTYPE={desired_dtype!r}"
                 )
             if requant_block_size is not None or blockwise_kernel:
-                raise NotImplementedError(
+                return (
                     f"{layer.prefix}: pre-quantized FP8 matmul requires "
                     "per-channel XLA matmul (REQUANTIZE_BLOCK_SIZE=None, "
                     "ENABLE_QUANTIZED_MATMUL_KERNEL=0), got "
@@ -1883,7 +1899,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or isinstance(
             layer, VocabParallelEmbedding
         ):
-            raise NotImplementedError(
+            return (
                 f"{layer.prefix}: pre-quantized FP8 matmul requires canonical "
                 "(k, n) runtime weight layout"
             )
@@ -1894,10 +1910,11 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 if isinstance(bias, torch.Tensor)
                 else type(bias).__name__
             )
-            raise NotImplementedError(
+            return (
                 f"{layer.prefix}: pre-quantized FP8 matmul requires bias=None, "
                 f"got bias {bias_desc}"
             )
+        return None
 
     def apply_prequantized(
         self, layer: LinearBase, x_q: torch.Tensor, x_scale: torch.Tensor
