@@ -551,21 +551,23 @@ def _select_tpv_epilogue_bq_csz(
 
 
 class _TpvWaveItem(NamedTuple):
-    """Single micro-tile scheduled in a transposed P @ V wave.
+    """Single micro-tile scheduled in a non-staggered transposed P @ V wave.
 
     Attributes:
-        cache_group: Static Python (chunk_slot, head_base) key used to
+        cache_group: Static Python (chunk_or_pair_slot, head_base) key used to
             flush local (K, V^T) cache; bkv_idx itself is a tracer and cannot
             be compared.
         bkv_idx: KV compute chunk index (int or JAX/Pallas tracer).
         kv_head_idx: KV head index for this micro-tile.
         bq_start: Starting query token offset inside the current bq block.
+        is_merge: True for the second (merge) sub-chunk of a deferred pair.
     """
 
     cache_group: tuple[int, int]
     bkv_idx: Any
     kv_head_idx: int
     bq_start: int
+    is_merge: bool = False
 
 
 class _TpvPendingSoftmax(NamedTuple):
@@ -585,6 +587,48 @@ class _TpvPendingPv(NamedTuple):
     probs: Any  # [bkv_csz, n_q]
     v_t: Any  # [head_dim, bkv_csz]
     rescale_prev: Any  # [_NUM_SUBLANES, n_q]
+
+
+class _DeferredPendingSoftmax(NamedTuple):
+    """Stage-1 QK output awaiting local or merge softmax in deferred path."""
+
+    is_merge: bool
+    tile_slice: tuple[int, slice, Any]
+    kv_head_idx: int
+    bq_start: int
+    scores: Any  # [bkv_csz, n_q]
+    v_t: Any  # [head_dim, bkv_csz]
+
+
+class _DeferredLocalPv(NamedTuple):
+    """Local sub-chunk probabilities awaiting register-only PV computation."""
+
+    kv_head_idx: int
+    bq_start: int
+    probs: Any  # [bkv_csz, n_q]
+    v_t: Any  # [head_dim, bkv_csz]
+
+
+class _DeferredMergePv(NamedTuple):
+    """Merge sub-chunk probabilities awaiting fused VMEM accumulator update."""
+
+    tile_slice: tuple[int, slice, Any]
+    kv_head_idx: int
+    bq_start: int
+    probs: Any  # [bkv_csz, n_q]
+    v_t: Any  # [head_dim, bkv_csz]
+    rescale_prev: Any  # [_NUM_SUBLANES, n_q]
+    rescale_local: Any  # [1, n_q]
+
+
+class _StaggeredItem(NamedTuple):
+    """Single micro-tile in one stream of the phase-staggered schedule."""
+
+    group_idx: int
+    is_merge: bool
+    bkv_idx: Any
+    kv_head_idx: int
+    bq_start: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -617,7 +661,7 @@ def _build_standard_tpv_waves(
     actual_num_kv_heads: int,
     wave_cfg: _TpvWaveConfig,
 ) -> list[list[_TpvWaveItem]]:
-    """Builds wave lists for the standard 3-stage pipeline."""
+    """Builds wave lists for the standard (non-deferred) 3-stage pipeline."""
     waves: list[list[_TpvWaveItem]] = []
     # Track slot_i as a static Python int because bkv_idx_c is a JAX/Pallas
     # tracer and cannot be compared in Python for local KV cache invalidation.
@@ -642,6 +686,140 @@ def _build_standard_tpv_waves(
                         ]
                     )
     return waves
+
+
+def _build_deferred_tpv_waves(
+    bkv_indices: Sequence[Any],
+    bq_starts: Sequence[int],
+    actual_num_kv_heads: int,
+    kv_heads_per_wave: int,
+) -> list[list[_TpvWaveItem]]:
+    """Builds local/merge wave pairs for the non-staggered deferred fallback."""
+    waves: list[list[_TpvWaveItem]] = []
+    for pair_i in range(0, len(bkv_indices), 2):
+        chunk_pair = (
+            (False, bkv_indices[pair_i]),
+            (True, bkv_indices[pair_i + 1]),
+        )
+        for h_base in range(0, actual_num_kv_heads, kv_heads_per_wave):
+            head_end = min(h_base + kv_heads_per_wave, actual_num_kv_heads)
+            cache_group = (pair_i, h_base)
+            for bq_start in bq_starts:
+                for is_merge, chunk_idx in chunk_pair:
+                    waves.append(
+                        [
+                            _TpvWaveItem(
+                                cache_group,
+                                chunk_idx,
+                                kv_head_idx,
+                                bq_start,
+                                is_merge,
+                            )
+                            for kv_head_idx in range(h_base, head_end)
+                        ]
+                    )
+    return waves
+
+
+def _build_staggered_streams(
+    bkv_indices: Sequence[Any],
+    bq_starts: Sequence[int],
+    actual_num_kv_heads: int,
+    *,
+    pair_kv_heads: bool,
+) -> tuple[list[_StaggeredItem], list[_StaggeredItem]]:
+    """Builds the two micro-tile streams for phase-staggered deferred execution.
+
+    Each stream alternates local (is_merge=False) and merge (is_merge=True)
+    sub-chunks. When pair_kv_heads is True, streams hold even vs. odd KV heads;
+    otherwise (H_kv == 1 on TPU v7+), streams hold even vs. odd query tiles.
+
+    Args:
+        bkv_indices: Even-length sequence of KV chunk indices.
+        bq_starts: Query tile starting token offsets within the block.
+        actual_num_kv_heads: Number of KV heads per shard.
+        pair_kv_heads: Whether to split streams across KV heads rather than Q
+            tiles.
+
+    Returns:
+        Tuple of (stream0, stream1) of equal length.
+    """
+    stream0: list[_StaggeredItem] = []
+    stream1: list[_StaggeredItem] = []
+    group_idx = 0
+    for pair_i in range(0, len(bkv_indices), 2):
+        chunk_pair = (
+            (False, bkv_indices[pair_i]),
+            (True, bkv_indices[pair_i + 1]),
+        )
+        if pair_kv_heads:
+            for h_base in range(0, actual_num_kv_heads, 2):
+                h0, h1 = h_base, h_base + 1
+                for bq_start in bq_starts:
+                    for is_merge, chunk_idx in chunk_pair:
+                        stream0.append(
+                            _StaggeredItem(group_idx, is_merge, chunk_idx, h0, bq_start)
+                        )
+                        stream1.append(
+                            _StaggeredItem(group_idx, is_merge, chunk_idx, h1, bq_start)
+                        )
+                group_idx += 1
+        else:
+            for q_pair_i in range(0, len(bq_starts), 2):
+                q0, q1 = bq_starts[q_pair_i], bq_starts[q_pair_i + 1]
+                for is_merge, chunk_idx in chunk_pair:
+                    stream0.append(
+                        _StaggeredItem(group_idx, is_merge, chunk_idx, 0, q0)
+                    )
+                    stream1.append(
+                        _StaggeredItem(group_idx, is_merge, chunk_idx, 0, q1)
+                    )
+            group_idx += 1
+    return stream0, stream1
+
+
+def _staggered_stream_order(step: int) -> tuple[int, int]:
+    """Returns merge-first stream execution order for staggered wave step.
+
+    Stream 1 is delayed by 1 wave relative to stream 0, so flipping parity runs
+    the stream executing a merge PV first, freeing its deferred pv0 before the
+    peer allocates a new local pv0 (keeping peak live pv0 at 1 instead of 2).
+
+    Args:
+        step: Zero-based staggered pipeline wave step.
+    """
+    return (0, 1) if (step % 2 == 1) else (1, 0)
+
+
+def _staggered_wave_items(
+    stream0: Sequence[_StaggeredItem],
+    stream1: Sequence[_StaggeredItem],
+    step: int,
+) -> tuple[_StaggeredItem | None, _StaggeredItem | None]:
+    """Returns (stream0_item, delayed_stream1_item) entering QK at wave step."""
+    n_stream = len(stream0)
+    return (
+        stream0[step] if step < n_stream else None,
+        stream1[step - 1] if 1 <= step <= n_stream else None,
+    )
+
+
+def _compute_last_kv_uses(
+    stream0: Sequence[_StaggeredItem],
+    stream1: Sequence[_StaggeredItem],
+) -> dict[tuple[int, bool, int], tuple[int, int]]:
+    """Maps each (group_idx, is_merge, kv_head_idx) to final (step, stream)."""
+    last_use: dict[tuple[int, bool, int], tuple[int, int]] = {}
+    for step in range(len(stream0) + 1):
+        wave_items = _staggered_wave_items(stream0, stream1, step)
+        for stream_id in _staggered_stream_order(step):
+            item = wave_items[stream_id]
+            if item is not None:
+                last_use[(item.group_idx, item.is_merge, item.kv_head_idx)] = (
+                    step,
+                    stream_id,
+                )
+    return last_use
 
 
 def _execute_wave_pipeline[WaveItemT, SoftmaxItemT, PvItemT, WaveStateT](
@@ -1101,6 +1279,42 @@ class _TpvKernelRunner:
         l_tile_ref[...] = rescale_prev * l_prev + p_colsum
         return probs, rescale_prev
 
+    def _stage2_softmax_local(
+        self,
+        scores: Any,  # [bkv_csz, n_q]
+    ) -> tuple[Any, Any, Any]:
+        """Computes local (probs, max, sum) without touching (m, l) refs."""
+        m0 = jnp.max(scores, axis=0, keepdims=True).astype(jnp.float32)
+        p0 = jnp.exp2(scores - m0[0:1, :].astype(self.out_dtype))
+        l0 = jnp.sum(p0, axis=0, keepdims=True, dtype=self.out_dtype).astype(
+            jnp.float32
+        )
+        return p0, m0, l0
+
+    def _stage2_softmax_merge(
+        self,
+        scores: Any,  # [bkv_csz, n_q]
+        m0: Any,  # [1, n_q]
+        l0: Any,  # [1, n_q]
+        l_tile_ref: Any,  # [_NUM_SUBLANES, n_q]
+        m_tile_ref: Any,  # [_NUM_SUBLANES, n_q]
+    ) -> tuple[Any, Any, Any]:
+        """Fuses a deferred local sub-chunk and current sub-chunk into (m, l)."""
+        m1 = jnp.max(scores, axis=0, keepdims=True).astype(jnp.float32)
+        m_pair = jnp.maximum(m0, m1)
+        m_prev = m_tile_ref[...]
+        m_curr = jnp.maximum(m_prev, m_pair)
+        m_tile_ref[...] = m_curr
+        p1 = jnp.exp2(scores - m_curr[0:1, :].astype(self.out_dtype))
+        l1 = jnp.sum(p1, axis=0, keepdims=True, dtype=self.out_dtype).astype(
+            jnp.float32
+        )
+        rescale_prev = jnp.exp2(m_prev - m_curr)  # [_NUM_SUBLANES, n_q]
+        rescale_local = jnp.exp2(m0 - m_curr[0:1, :])  # [1, n_q]
+        l_prev = l_tile_ref[...]
+        l_tile_ref[...] = rescale_prev * l_prev + (rescale_local * l0 + l1)
+        return p1, rescale_prev, rescale_local
+
     def _compute_pv(
         self,
         probs: Any,  # [bkv_csz, n_q]
@@ -1130,6 +1344,26 @@ class _TpvKernelRunner:
         pv = self._compute_pv(probs, v_t)
         o_prev = o_tile_ref[...]
         o_tile_ref[...] = o_prev * rescale_prev[0:1, :].astype(self.out_dtype) + pv
+
+    def _stage3_pv_merge(
+        self,
+        probs: Any,  # [bkv_csz, n_q]
+        v_t: Any,  # [head_dim, bkv_csz]
+        pv0: Any,  # [head_dim, n_q]
+        rescale_prev: Any,  # [_NUM_SUBLANES, n_q]
+        rescale_local: Any,  # [1, n_q]
+        o_tile_ref: Any,  # [head_dim, n_q]
+    ) -> None:
+        """Merges prior accumulator, deferred pv0, and current V^T @ P^T once."""
+        assert rescale_prev.shape == (_NUM_SUBLANES, probs.shape[1])
+        assert o_tile_ref.shape == (self.head_dim, probs.shape[1])
+        pv1 = self._compute_pv(probs, v_t)
+        o_prev = o_tile_ref[...]
+        o_tile_ref[...] = (
+            o_prev * rescale_prev[0:1, :].astype(self.out_dtype)
+            + pv0 * rescale_local.astype(self.out_dtype)
+            + pv1
+        )
 
     def _run_chunks(
         self,
@@ -1204,6 +1438,237 @@ class _TpvKernelRunner:
             interleave_slots=wave_cfg.interleave_slots,
         )
 
+    def _run_chunks_deferred(
+        self,
+        block: _TpvBlockState,
+        bkv_indices: Sequence[Any],
+    ) -> None:
+        """Processes unmasked KV chunk pairs with deferred acc/l/m merging.
+
+        Computes local softmax and P @ V for the first sub-chunk of each pair
+        and merges (m, l, acc) into VMEM once on the second sub-chunk, halving
+        accumulator and statistics VMEM traffic while keeping per-wave score
+        and probability tiles bounded at bkv_csz.
+
+        Args:
+            block: Current KV-block runtime state.
+            bkv_indices: Even-length sequence of unmasked KV chunk indices.
+        """
+        assert len(bkv_indices) % 2 == 0
+        wave_cfg = block.wave_cfg
+        bq_starts = list(range(0, block.actual_bq_sz, wave_cfg.sub_bq_csz))
+        # Keyed by (kv_head_idx, bq_start); populated on local sub-chunks and
+        # popped on the matching merge sub-chunk.
+        deferred_sm: dict[tuple[int, int], tuple[Any, Any]] = {}
+        deferred_pv: dict[tuple[int, int], Any] = {}
+
+        def _run_softmax(
+            entry: _DeferredPendingSoftmax,
+        ) -> _DeferredLocalPv | _DeferredMergePv:
+            tile_key = (entry.kv_head_idx, entry.bq_start)
+            if not entry.is_merge:
+                p0, m0, l0 = self._stage2_softmax_local(entry.scores)
+                deferred_sm[tile_key] = (m0, l0)
+                return _DeferredLocalPv(
+                    entry.kv_head_idx, entry.bq_start, p0, entry.v_t
+                )
+            m0, l0 = deferred_sm.pop(tile_key)
+            p1, rescale_prev, rescale_local = self._stage2_softmax_merge(
+                entry.scores,
+                m0,
+                l0,
+                self.l_ref.at[*entry.tile_slice],
+                self.m_ref.at[*entry.tile_slice],
+            )
+            return _DeferredMergePv(
+                entry.tile_slice,
+                entry.kv_head_idx,
+                entry.bq_start,
+                p1,
+                entry.v_t,
+                rescale_prev,
+                rescale_local,
+            )
+
+        def _run_pv(entry: _DeferredLocalPv | _DeferredMergePv) -> None:
+            tile_key = (entry.kv_head_idx, entry.bq_start)
+            if isinstance(entry, _DeferredLocalPv):
+                deferred_pv[tile_key] = self._compute_pv(entry.probs, entry.v_t)
+            else:
+                pv0 = deferred_pv.pop(tile_key)
+                self._stage3_pv_merge(
+                    entry.probs,
+                    entry.v_t,
+                    pv0,
+                    entry.rescale_prev,
+                    entry.rescale_local,
+                    self.acc_ref.at[*entry.tile_slice],
+                )
+
+        can_stagger_dual_head = (
+            wave_cfg.kv_heads_per_wave == 2 and self.actual_num_kv_heads % 2 == 0
+        )
+        can_stagger_single_head = (
+            self.actual_num_kv_heads == 1
+            and wave_cfg.q_tiles_per_wave == 2
+            and len(bq_starts) % 2 == 0
+        )
+        if can_stagger_dual_head or can_stagger_single_head:
+            self._run_staggered_deferred(
+                block,
+                bkv_indices,
+                bq_starts,
+                pair_kv_heads=can_stagger_dual_head,
+                run_softmax=_run_softmax,
+                run_pv=_run_pv,
+            )
+            assert not deferred_sm and not deferred_pv
+            return
+
+        waves = _build_deferred_tpv_waves(
+            bkv_indices,
+            bq_starts,
+            self.actual_num_kv_heads,
+            wave_cfg.kv_heads_per_wave,
+        )
+        cur_group: tuple[int, int] | None = None
+        kv_cache_local: dict[tuple[bool, int], tuple[Any, Any]] = {}
+
+        def _prepare_wave(wave: Sequence[_TpvWaveItem]) -> Any:
+            nonlocal cur_group
+            first = wave[0]
+            bkv_start = first.bkv_idx * self.bkv_csz
+            if cur_group != first.cache_group:
+                kv_cache_local.clear()
+                cur_group = first.cache_group
+            return bkv_start
+
+        def _emit_qk(item: _TpvWaveItem, bkv_start: Any) -> _DeferredPendingSoftmax:
+            cache_key = (item.is_merge, item.kv_head_idx)
+            cached = kv_cache_local.get(cache_key)
+            if cached is None:
+                cached = self._load_kv(
+                    block, item.kv_head_idx, bkv_start, apply_mask=False
+                )
+                kv_cache_local[cache_key] = cached
+            bk_c, bv_t = cached
+            tile_slice, scores = self._compute_qk_tile(
+                block, item.kv_head_idx, item.bq_start, bk_c
+            )
+            return _DeferredPendingSoftmax(
+                item.is_merge,
+                tile_slice,
+                item.kv_head_idx,
+                item.bq_start,
+                scores,
+                bv_t,
+            )
+
+        _execute_wave_pipeline(
+            waves,
+            _prepare_wave,
+            _emit_qk,
+            _run_softmax,
+            _run_pv,
+            interleave_slots=wave_cfg.interleave_slots,
+        )
+        assert not deferred_sm and not deferred_pv
+
+    def _run_staggered_deferred(
+        self,
+        block: _TpvBlockState,
+        bkv_indices: Sequence[Any],
+        bq_starts: Sequence[int],
+        *,
+        pair_kv_heads: bool,
+        run_softmax: Callable[
+            [_DeferredPendingSoftmax], _DeferredLocalPv | _DeferredMergePv
+        ],
+        run_pv: Callable[[_DeferredLocalPv | _DeferredMergePv], None],
+    ) -> None:
+        """Runs two phase-staggered streams with merge-first alternating order.
+
+        Delays stream 1 by one wave relative to stream 0 and flips stream
+        execution order every wave so each steady-state wave pairs one merge
+        sub-chunk (run first to free its deferred pv0) with one local
+        sub-chunk, spreading merge-side VMEM updates across waves instead of
+        pairing two merges together, while keeping peak live deferred pv0 at 1.
+
+        Args:
+            block: Current KV-block runtime state.
+            bkv_indices: Even-length sequence of unmasked KV chunk indices.
+            bq_starts: Query tile starting token offsets within the block.
+            pair_kv_heads: Whether streams pair KV heads (True) or Q tiles.
+            run_softmax: Callback executing stage-2 local/merge softmax.
+            run_pv: Callback executing stage-3 local/merge PV.
+        """
+        stream0, stream1 = _build_staggered_streams(
+            bkv_indices,
+            bq_starts,
+            self.actual_num_kv_heads,
+            pair_kv_heads=pair_kv_heads,
+        )
+        last_qk_use = _compute_last_kv_uses(stream0, stream1)
+        kv_cache_local: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
+        pending_softmax: list[_DeferredPendingSoftmax | None] = [None, None]
+        pending_pv: list[_DeferredLocalPv | _DeferredMergePv | None] = [
+            None,
+            None,
+        ]
+
+        def _emit_qk(
+            item: _StaggeredItem, step: int, stream_id: int
+        ) -> _DeferredPendingSoftmax:
+            bkv_start = item.bkv_idx * self.bkv_csz
+            cache_key = (item.group_idx, item.is_merge, item.kv_head_idx)
+            is_last = last_qk_use[cache_key] == (step, stream_id)
+            cached = (
+                kv_cache_local.pop(cache_key, None)
+                if is_last
+                else kv_cache_local.get(cache_key)
+            )
+            if cached is None:
+                cached = self._load_kv(
+                    block, item.kv_head_idx, bkv_start, apply_mask=False
+                )
+                if not is_last:
+                    kv_cache_local[cache_key] = cached
+            bk_c, bv_t = cached
+            tile_slice, scores = self._compute_qk_tile(
+                block, item.kv_head_idx, item.bq_start, bk_c
+            )
+            return _DeferredPendingSoftmax(
+                item.is_merge,
+                tile_slice,
+                item.kv_head_idx,
+                item.bq_start,
+                scores,
+                bv_t,
+            )
+
+        # Run N + 1 active waves plus 2 drain waves (step = 0 .. N + 2).
+        for step in range(len(stream0) + 3):
+            wave_items = _staggered_wave_items(stream0, stream1, step)
+            next_softmax: list[_DeferredPendingSoftmax | None] = [None, None]
+            next_pv: list[_DeferredLocalPv | _DeferredMergePv | None] = [
+                None,
+                None,
+            ]
+            for stream_id in _staggered_stream_order(step):
+                pv_item = pending_pv[stream_id]
+                if pv_item is not None:
+                    run_pv(pv_item)
+                sm_item = pending_softmax[stream_id]
+                if sm_item is not None:
+                    next_pv[stream_id] = run_softmax(sm_item)
+                qk_item = wave_items[stream_id]
+                if qk_item is not None:
+                    next_softmax[stream_id] = _emit_qk(qk_item, step, stream_id)
+            pending_pv = next_pv
+            pending_softmax = next_softmax
+
+        assert not kv_cache_local
+
     def _emit_chunk_range(
         self,
         block: _TpvBlockState,
@@ -1215,7 +1680,10 @@ class _TpvKernelRunner:
         """Emits IMEM-guarded unrolled loops over KV chunks [start_c, end_c)."""
 
         def _run_batch(indices: Sequence[Any]) -> None:
-            self._run_chunks(block, indices, apply_mask=apply_mask)
+            if not apply_mask and len(indices) % 2 == 0:
+                self._run_chunks_deferred(block, indices)
+            else:
+                self._run_chunks(block, indices, apply_mask=apply_mask)
 
         def _emit_grouped_loop(
             loop_start: Any, loop_count: Any, group_size: int
@@ -1261,7 +1729,7 @@ class _TpvKernelRunner:
             _emit_odd_remainder(rem_start, num_pairs, rem_count)
         elif unroll == 4:
             # Keep unroll=4 remainders as singles to preserve the original IMEM
-            # footprint instead of emitting a separate pair loop.
+            # footprint instead of emitting a separate deferred-pair loop.
             _emit_singles_loop(start_c + num_groups * 4, end_c)
         else:
             # unroll == 2.
