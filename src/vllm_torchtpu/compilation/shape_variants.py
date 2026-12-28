@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 import sympy
@@ -826,3 +826,38 @@ def _placeholder_runnable(
         return run
 
     return for_size
+
+
+def persist_compiler_managers(backends: Iterable[Any]) -> None:
+    """Persist ``vllm_compile_cache.py`` after deferred precompiles.
+
+    Under ``TPU_PRECOMPILE_TRACE_FIRST``, ``VllmBackend.__call__`` saves each
+    manager while entries are still deferred placeholders, so
+    ``vllm_compile_cache.py`` is never written. Deduplicates managers, merges
+    un-updated managers before updated ones per ``cache_file_path`` so stale
+    preloaded entries never overwrite newly compiled keys, and saves once per
+    updated file.
+    """
+    unique_managers: list[Any] = []
+    seen_managers: set[int] = set()
+    for backend in backends:
+        cm = backend.vllm_backend.compiler_manager
+        if id(cm) not in seen_managers:
+            seen_managers.add(id(cm))
+            unique_managers.append(cm)
+
+    by_cache_file: dict[str, list[Any]] = {}
+    for cm in unique_managers:
+        by_cache_file.setdefault(cm.cache_file_path, []).append(cm)
+
+    for cms in by_cache_file.values():
+        updated = [cm for cm in cms if cm.is_cache_updated]
+        if not updated:
+            continue
+        not_updated = [cm for cm in cms if not cm.is_cache_updated]
+        merged: dict[Any, Any] = {}
+        for cm in (*not_updated, *updated):
+            merged.update(cm.cache)
+        target = updated[-1]
+        target.cache = merged
+        target.save_to_file()

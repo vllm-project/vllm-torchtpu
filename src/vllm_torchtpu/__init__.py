@@ -14,8 +14,6 @@
 # The environment variables override should be imported before any other
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
-from typing import Any
-
 import vllm_torchtpu.env_override  # noqa: F401
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -717,44 +715,9 @@ def _patch_vllm_compile_all_ranges() -> None:
                 )
                 range_entry.compiled = True
 
-        # Under TPU_PRECOMPILE_TRACE_FIRST, VllmBackend.__call__ ran
-        # compiler_manager.save_to_file() while entries were still deferred
-        # placeholders, so vllm_compile_cache.py was never written. Persist
-        # each unique compiler manager now, merging managers that share the
-        # same cache_file_path so a later trace does not overwrite earlier
-        # traces' entries.
-        unique_managers: list[Any] = []
-        seen_managers: set[int] = set()
-        for backend in backends:
-            cm = backend.vllm_backend.compiler_manager
-            if id(cm) not in seen_managers:
-                seen_managers.add(id(cm))
-                unique_managers.append(cm)
+        from vllm_torchtpu.compilation import shape_variants
 
-        by_cache_file: dict[str, list[Any]] = {}
-        for cm in unique_managers:
-            cache_file = getattr(cm, "cache_file_path", None)
-            if isinstance(cache_file, str) and isinstance(
-                getattr(cm, "cache", None), dict
-            ):
-                by_cache_file.setdefault(cache_file, []).append(cm)
-            else:
-                save_to_file = getattr(cm, "save_to_file", None)
-                if save_to_file is not None:
-                    save_to_file()
-
-        for cms in by_cache_file.values():
-            updated = [cm for cm in cms if getattr(cm, "is_cache_updated", False)]
-            if not updated:
-                continue
-            merged: dict[Any, Any] = {}
-            for cm in cms:
-                merged.update(cm.cache)
-            target = updated[-1]
-            target.cache.update(merged)
-            save_to_file = getattr(target, "save_to_file", None)
-            if save_to_file is not None:
-                save_to_file()
+        shape_variants.persist_compiler_managers(backends)
 
     if envs.TPU_PARALLEL_PRECOMPILE:
         from vllm_torchtpu.compilation import shape_variants

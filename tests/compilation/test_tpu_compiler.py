@@ -2261,6 +2261,8 @@ class TestTpuCompilerCache:
         compile(b, torch.fx.symbolic_trace(SP()))
         assert compiled == [0, 1, 1]
         assert replayed == ["entry-from-rank-1"]
+        with open(path_b, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
 
 
 class TestTpuArtifactStore:
@@ -2461,6 +2463,72 @@ class TestTpuArtifactStore:
 
         assert t.fb.compiled == [0, 0]
         assert not t.store.exists()
+
+    @pytest.mark.parametrize(
+        ("peer_replay", "store"),
+        [("1", False), ("0", True)],
+    )
+    def test_compile_try_local_checks_fingerprint_for_rank_independent_graph(
+        self, tmp_path, monkeypatch, peer_replay, store
+    ):
+        """With peer replay or tpu_artifact_store enabled, compile() rejects
+        local rank-independent artifacts whose fingerprint is mismatched or None
+        and writes a fresh fingerprinted artifact."""
+        import pickle
+        import shutil
+
+        import torch
+
+        t = self._setup(tmp_path, monkeypatch, peer_replay=peer_replay)
+        g_saved = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        g_new = torch.fx.symbolic_trace(lambda x: x * 3 + 5)
+
+        _, _, handle = t.compile(
+            vllm_hash="hashA",
+            graph=g_new,
+            cfg=t.config(store=store),
+        )
+        _, path, _ = handle
+
+        # Overwrite local artifact with another graph's payload under the same
+        # key -> compile() must detect the fingerprint mismatch and recompile.
+        other_cache = tmp_path / "other"
+        _, _, other_handle = t.compile(
+            vllm_hash="hashB",
+            cache_dir=str(other_cache),
+            graph=g_saved,
+            cfg=t.config(store=False),
+        )
+        os.replace(other_handle[1], path)
+        if store:
+            shutil.rmtree(t.store, ignore_errors=True)
+        t.fb.compiled.clear()
+        t.compile(
+            vllm_hash="hashA",
+            graph=g_new,
+            cfg=t.config(store=store),
+        )
+        assert t.fb.compiled == [0]
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+
+        # Clear fingerprint to None -> compile() must reject and re-stamp it.
+        with open(path, "rb") as f:
+            payload = pickle.load(f)
+        payload.fingerprint = None
+        with open(path, "wb") as f:
+            pickle.dump(payload, f)
+        if store:
+            shutil.rmtree(t.store, ignore_errors=True)
+        t.fb.compiled.clear()
+        t.compile(
+            vllm_hash="hashA",
+            graph=g_new,
+            cfg=t.config(store=store),
+        )
+        assert t.fb.compiled == [0]
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
 
     @pytest.mark.parametrize("store", [True, False])
     def test_a_disabled_compile_cache_warns_once_with_the_store_on(
