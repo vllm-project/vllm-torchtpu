@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 from vllm_torchtpu.logger import init_logger
 
@@ -24,7 +25,9 @@ class TuningKey:
     # A string identifier for the case, support only:
     # "batched_decode", "decode_only", "mixed"
     case: str
-    max_num_tokens: int  # Maximum number of tokens in the batch
+    # Maximum number of tokens in the batch; None in live_keyed_decode_params,
+    # whose tiles do not depend on it
+    max_num_tokens: int | None
     # Actual number of Q heads, <= num_q_heads in the model config, fixed at 128 for now
     actual_num_q_heads: int
     # Actual NOPE head dimension, <= lkv_dim in the model config, fixed at 512 for now
@@ -1345,11 +1348,56 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
 }
 
 
+# Kimi K3 TP32 8K with FP8 KV, per KV layout and server size. Decode keeps
+# decode_batch_size at 2 so that at most one decode row is left to the slower
+# single-row kernel.
+def _k3_tp32_fp8_8k_params() -> tuple[
+    dict[TuningKey, TunableParams], dict[TuningKey, TunableParams]
+]:
+    decode_params, mixed_params = {}, {}
+    for page, pages_per_seq, max_num_seqs, decode_kv_pages, q_split, mixed_kv_pages in (
+        (16, 160, 32, 48, 8, 64),  # Per-layer KDA caches: 64-token pages.
+        (85, 32, 8, 16, 2, 8),  # Unified pool: 340-token pages.
+        (85, 32, 32, 16, 2, 8),
+    ):
+        key = partial(
+            TuningKey,
+            actual_num_q_heads=3,
+            actual_lkv_dim=512,
+            actual_r_dim=64,
+            q_dtype="bfloat16",
+            page_size_per_kv_packing=page,
+            max_num_seqs=max_num_seqs,
+            pages_per_seq=pages_per_seq,
+        )
+        decode_params[key(case="batched_decode", max_num_tokens=None)] = TunableParams(
+            decode_batch_size=2,
+            num_kv_pages_per_block=decode_kv_pages,
+            num_queries_per_block=1,
+            vmem_limit_bytes=62914560,
+        )
+        mixed_params[key(case="mixed", max_num_tokens=8192)] = TunableParams(
+            q_split=q_split,
+            num_kv_pages_per_block=mixed_kv_pages,
+            num_queries_per_block=512,
+            vmem_limit_bytes=62914560,
+        )
+    return decode_params, mixed_params
+
+
+# Decode tiles looked up by live shapes. Other decode lookups use the model-config key.
+live_keyed_decode_params, _k3_tp32_fp8_8k_mixed_params = _k3_tp32_fp8_8k_params()
+for _key, _params in _k3_tp32_fp8_8k_mixed_params.items():
+    if _key in tuned_params_mapping:
+        raise ValueError(f"Duplicate MLA tuning key: {_key}")
+    tuned_params_mapping[_key] = _params
+
+
 def get_tuned_params(tuning_key: TuningKey) -> TunableParams:
     if tuning_key in tuned_params_mapping:
         return tuned_params_mapping[tuning_key]
     else:
-        logger.warning(
+        logger.warning_once(
             "No tuned parameters found for the given tuning key: %s, "
             "using default parameters",
             tuning_key,
@@ -1368,3 +1416,30 @@ def get_tuned_params(tuning_key: TuningKey) -> TunableParams:
             num_queries_per_block=1,
             vmem_limit_bytes=62914560,
         )
+
+
+def get_decode_tuned_params(
+    live_key: TuningKey, config_key: TuningKey
+) -> TunableParams:
+    """Decode tiles for the live shapes in `live_key`, else for `config_key`."""
+    tuned = live_keyed_decode_params.get(replace(live_key, max_num_tokens=None))
+    if tuned is None:
+        tuned = tuned_params_mapping.get(config_key)
+    if tuned is not None:
+        return tuned
+    logger.warning_once(
+        "No tuned parameters found for the given tuning key: %s, "
+        "using default parameters",
+        live_key,
+    )
+    # Three pages, or on pages under 1024 tokens enough pages for 3072 tokens (three
+    # default pages), up to the pages of one sequence.
+    page_tokens = live_key.page_size_per_kv_packing * live_key.kv_packing
+    return TunableParams(
+        decode_batch_size=4,
+        num_kv_pages_per_block=max(
+            3, min(-(-3072 // page_tokens), live_key.pages_per_seq)
+        ),
+        num_queries_per_block=1,
+        vmem_limit_bytes=62914560,
+    )

@@ -670,7 +670,7 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         device_config=NS(),
         vllm_config=NS(
             parallel_config=NS(use_sequence_parallel_moe=False),
-            additional_config=None,
+            additional_config={},
         ),
         load_config=None,
         mesh=None,
