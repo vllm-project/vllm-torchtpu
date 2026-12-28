@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3.5 MoE model folder (see README.md).
+"""Qwen3.5 MoE model folder (see README.md), and its megakernel model folder
+(`megakernel/`, found by the megakernel adapter's discovery).
 
 Listed in `models.MODEL_DIRECTORIES` for `shared_features()`, which turns on
 this folder's copy of the fused Conv1D-GDN v3 kernel (`kernels/gdn`) for the

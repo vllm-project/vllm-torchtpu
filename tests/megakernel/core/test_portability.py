@@ -329,6 +329,20 @@ def test_collectives_package_is_framework_free():
     _assert_package_is_framework_free("collectives")
 
 
+def _assignment_lines(path: Path, name: str) -> set[int]:
+    """The source lines of the module-level assignment to `name` in `path`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        targets = (
+            [node.target]
+            if isinstance(node, ast.AnnAssign)
+            else getattr(node, "targets", [])
+        )
+        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            return set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+    raise AssertionError(f"{path.name} has no module-level {name!r}")
+
+
 def test_no_model_names_in_core_and_adapter():
     """Forbid model-family substrings in `megakernel/core/` (outside `profiles/`)
     and in `megakernel/adapter/`; models live in model folders
@@ -338,6 +352,12 @@ def test_no_model_names_in_core_and_adapter():
     rt_root = pkg_root.parent / "adapter"
     forbidden_tokens = ("qwen", "llama", "deepseek", "mistral", "gemma")
 
+    # Model folders are plugins; the adapter names them by string in two
+    # tables: the shorthand templates and the replacements of removed exports.
+    allowed = {
+        "adapter/plugin.py": _assignment_lines(rt_root / "plugin.py", "SHORTHANDS"),
+        "adapter/__init__.py": _assignment_lines(rt_root / "__init__.py", "_MOVED"),
+    }
     checked = 0
     for root in (pkg_root, rt_root):
         for path in sorted(root.rglob("*.py")):
@@ -348,6 +368,8 @@ def test_no_model_names_in_core_and_adapter():
             for lineno, line in enumerate(
                 path.read_text(encoding="utf-8").splitlines(), 1
             ):
+                if lineno in allowed.get(rel, ()):
+                    continue
                 low = line.lower()
                 for tok in forbidden_tokens:
                     assert tok not in low, (
@@ -356,10 +378,12 @@ def test_no_model_names_in_core_and_adapter():
                     )
     assert checked >= 40
 
-    # Library code (`src/vllm_torchtpu/`) must never reference frozen artifacts.
+    # Library code (`src/vllm_torchtpu/`) and `test_verify_model.py` must never
+    # reference `frozen_utils`, `MK_FROZEN_QWEN35_DIR`, or `frozen_qwen35`.
     forbidden_frozen = ("frozen_utils", "mk_frozen_qwen35_dir", "frozen_qwen35")
     src_files = sorted(pkg_root.parents[1].rglob("*.py"))
-    for path in src_files:
+    verify_test = pkg_root.parents[3] / "tests/megakernel/core/test_verify_model.py"
+    for path in [*src_files, verify_test]:
         rel = path.as_posix()
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             low = line.lower()

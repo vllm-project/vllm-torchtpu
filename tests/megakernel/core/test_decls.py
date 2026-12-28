@@ -37,6 +37,7 @@ from vllm_torchtpu.megakernel.core.decls import (
     apply_decl_overrides,
     combined_hf_param_shapes,
 )
+from vllm_torchtpu.megakernel.core.derive import instantiate_spec_module
 from vllm_torchtpu.megakernel.core.modules import (
     EmbeddingModule,
     GDNModule,
@@ -389,9 +390,16 @@ def test_builtin_modules_options_consistent_across_init_bind_and_instantiate():
         m_bare = cls(prefix=prefix)
         m_geom = cls(prefix=prefix, geometry=g)
         m_from_res = b.to_module(hf_cfg)
-        assert m_bare.options == m_geom.options == res.options == m_from_res.options, (
-            f"options mismatch for {cls.__name__}"
-        )
+        m_inst = instantiate_spec_module(b, g=g)
+        m_reinst = instantiate_spec_module(m_bare, g=g)
+        assert (
+            m_bare.options
+            == m_geom.options
+            == res.options
+            == m_from_res.options
+            == m_inst.options
+            == m_reinst.options
+        ), f"options mismatch for {cls.__name__}"
 
     for cls, prefix, wd in (
         (GQAModule, "self_attn", {"att_in": "bf16"}),
@@ -403,6 +411,7 @@ def test_builtin_modules_options_consistent_across_init_bind_and_instantiate():
             cls(prefix=prefix, weight_dtypes=wd).options
             == b_wd.resolve(hf_cfg).options
             == b_wd.to_module(hf_cfg).options
+            == instantiate_spec_module(b_wd, g=g).options
         )
 
     # A non-default GDN gate from the geometry / HF config is recorded the same

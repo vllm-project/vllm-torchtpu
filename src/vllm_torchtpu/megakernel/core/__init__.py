@@ -16,16 +16,21 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import types
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     from . import (
+        cache,
+        cache_experimental,
         collectives,
         decls,
         derive,
         dma,
         errors,
         exec_spec,
+        experimental,
         geometry,
         kernel,
         model_def,
@@ -38,10 +43,31 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         profile,
         profiles,
         reference,
+        runtime,
         schedule,
         spec,
         validate,
+        verify,
         weights,
+    )
+    from .cache import (
+        CachePipe,
+        DirectHBM,
+        PallasWriter,
+        check_pooled_step_hlo,
+        default_pool_layout,
+        gather_gdn_states,
+        make_flat_pooled_step,
+        make_pooled_step,
+        pool_to_states,
+        scatter_pool_states,
+        should_fuse_pool_io,
+        states_to_pool,
+    )
+    from .cache_experimental import (
+        check_fused_pooled_step_hlo,
+        make_flat_fused_pooled_step,
+        make_fused_pooled_step,
     )
     from .collectives import AllReduceRing
     from .dma import (
@@ -51,17 +77,8 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         vmem,
     )
     from .dma.vmem import fit_default_tiles, fitted_plan
-    from .errors import (
-        EligibilityResult,
-        MegakernelConfigError,
-        MegakernelLayoutError,
-    )
-    from .exec_spec import (
-        DebugOptions,
-        ExecSpec,
-        Tiles,
-        default_tiles,
-    )
+    from .errors import EligibilityResult, MegakernelConfigError, MegakernelLayoutError
+    from .exec_spec import DebugOptions, ExecSpec, Tiles, default_tiles
     from .geometry import (
         FromHF,
         LMHead,
@@ -98,10 +115,7 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         Norm,
         NormModule,
     )
-    from .ops import (
-        col_chunk,
-        round_up,
-    )
+    from .ops import col_chunk, round_up
     from .planner import encode_ecopy
     from .pool import (
         POOL_STATE_NAME,
@@ -131,12 +145,7 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         model_default_profile,
         register_profile,
     )
-    from .schedule import (
-        Every,
-        FromHFLayerTypes,
-        ResolvedSchedule,
-        Schedule,
-    )
+    from .schedule import Every, FromHFLayerTypes, ResolvedSchedule, Schedule
     from .spec import (
         REQUIRED,
         CompareMode,
@@ -161,6 +170,12 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         VLLMAlias,
         WeightDecl,
     )
+    from .verify import (
+        ModuleOracle,
+        auto_model,
+        verify_model,
+        verify_module,
+    )
     from .verify_metrics import (
         ToleranceSpec,
         VerificationReport,
@@ -169,15 +184,21 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         ArrayOps,
         JaxArrayOps,
         MappingWeightSource,
+        SyntheticVLLMWeightSource,
         WeightSource,
         default_eplb_cores,
         encode_eplb_ecopy,
         load_hf,
         load_logical_weights,
         load_weights,
+        normalize_hf_for_vllm,
+        pack_inputs,
         pack_logical_weights,
         pack_spec_inputs,
         pack_spec_logical_weights,
+        random_hf_weights,
+        random_inputs,
+        random_logical_inputs,
         random_spec_inputs,
         random_spec_logical_weights,
     )
@@ -186,12 +207,15 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
 # (e.g. `runtime.contract`) doesn't import jax through this package.
 _SUBMODULES = frozenset(
     {
+        "cache",
+        "cache_experimental",
         "collectives",
         "decls",
         "derive",
         "dma",
         "errors",
         "exec_spec",
+        "experimental",
         "geometry",
         "kernel",
         "model_def",
@@ -204,13 +228,30 @@ _SUBMODULES = frozenset(
         "profile",
         "profiles",
         "reference",
+        "runtime",
         "schedule",
         "spec",
         "validate",
+        "verify",
         "weights",
     }
 )
 _LAZY: dict[str, str] = {
+    "CachePipe": ".cache",
+    "DirectHBM": ".cache",
+    "PallasWriter": ".cache",
+    "check_pooled_step_hlo": ".cache",
+    "default_pool_layout": ".cache",
+    "gather_gdn_states": ".cache",
+    "make_flat_pooled_step": ".cache",
+    "make_pooled_step": ".cache",
+    "pool_to_states": ".cache",
+    "scatter_pool_states": ".cache",
+    "should_fuse_pool_io": ".cache",
+    "states_to_pool": ".cache",
+    "check_fused_pooled_step_hlo": ".cache_experimental",
+    "make_flat_fused_pooled_step": ".cache_experimental",
+    "make_fused_pooled_step": ".cache_experimental",
     "AllReduceRing": ".collectives",
     "EligibilityResult": ".errors",
     "MegakernelConfigError": ".errors",
@@ -219,18 +260,35 @@ _LAZY: dict[str, str] = {
     "ExecSpec": ".exec_spec",
     "Tiles": ".exec_spec",
     "default_tiles": ".exec_spec",
+    "KernelContext": ".kernel",
+    "build": ".kernel",
+    "fold": ".kernel",
+    "make_step": ".kernel",
+    "unfold": ".kernel",
+    "Every": ".schedule",
+    "FromHF": ".geometry",
+    "FromHFLayerTypes": ".schedule",
+    "LMHead": ".geometry",
+    "ModelDef": ".model_def",
+    "ModelGeometry": ".geometry",
+    "ResolvedSchedule": ".schedule",
+    "Schedule": ".schedule",
+    "find_model": ".model_def",
+    "get_model": ".model_def",
+    "list_models": ".model_def",
+    "register_model": ".model_def",
     "GDN": ".modules",
-    "GDNModule": ".modules",
     "GQA": ".modules",
-    "GQAModule": ".modules",
-    "MoE": ".modules",
-    "MoEModule": ".modules",
     "Embedding": ".modules",
     "EmbeddingModule": ".modules",
     "GDNLinInLayout": ".modules",
+    "GDNModule": ".modules",
     "GDNParams": ".modules",
+    "GQAModule": ".modules",
     "GQAParams": ".modules",
+    "MoE": ".modules",
     "MoEDebug": ".modules",
+    "MoEModule": ".modules",
     "MoEParams": ".modules",
     "Norm": ".modules",
     "NormModule": ".modules",
@@ -284,58 +342,51 @@ _LAZY: dict[str, str] = {
     "VLLMAlias": ".spec",
     "WeightDecl": ".spec",
     "TwoRing": ".dma.stream",
+    "ModuleOracle": ".verify",
+    "auto_model": ".verify",
+    "verify_model": ".verify",
+    "verify_module": ".verify",
     "ToleranceSpec": ".verify_metrics",
     "VerificationReport": ".verify_metrics",
     "fit_default_tiles": ".dma.vmem",
     "fitted_plan": ".dma.vmem",
     "pool_alias": ".dma",
+    "stream": ".dma",
+    "vmem": ".dma",
     "ArrayOps": ".weights",
     "JaxArrayOps": ".weights",
     "MappingWeightSource": ".weights",
+    "SyntheticVLLMWeightSource": ".weights",
     "WeightSource": ".weights",
     "default_eplb_cores": ".weights",
     "encode_eplb_ecopy": ".weights",
     "load_hf": ".weights",
     "load_logical_weights": ".weights",
     "load_weights": ".weights",
+    "normalize_hf_for_vllm": ".weights",
+    "pack_inputs": ".weights",
     "pack_logical_weights": ".weights",
     "pack_spec_inputs": ".weights",
     "pack_spec_logical_weights": ".weights",
+    "random_hf_weights": ".weights",
+    "random_inputs": ".weights",
+    "random_logical_inputs": ".weights",
     "random_spec_inputs": ".weights",
     "random_spec_logical_weights": ".weights",
-    "stream": ".dma",
-    "vmem": ".dma",
-    "FromHF": ".geometry",
-    "LMHead": ".geometry",
-    "ModelDef": ".model_def",
-    "ModelGeometry": ".geometry",
-    "find_model": ".model_def",
-    "get_model": ".model_def",
-    "list_models": ".model_def",
-    "register_model": ".model_def",
-    "Every": ".schedule",
-    "FromHFLayerTypes": ".schedule",
-    "ResolvedSchedule": ".schedule",
-    "Schedule": ".schedule",
-    "KernelContext": ".kernel",
-    "build": ".kernel",
-    "fold": ".kernel",
-    "make_step": ".kernel",
-    "unfold": ".kernel",
 }
 
 __all__ = [
     "DEFAULT_PROFILE",
-    "GDN",
-    "GQA",
     "POOL_STATE_NAME",
     "REQUIRED",
     "AllReduceRing",
     "ArrayOps",
     "Baseline",
     "CacheExec",
+    "CachePipe",
     "CompareMode",
     "DebugOptions",
+    "DirectHBM",
     "EligibilityResult",
     "Embedding",
     "EmbeddingModule",
@@ -345,9 +396,11 @@ __all__ = [
     "FromHF",
     "FromHFLayerTypes",
     "FrozenDict",
+    "GDN",
     "GDNLinInLayout",
     "GDNModule",
     "GDNParams",
+    "GQA",
     "GQAModule",
     "GQAParams",
     "HFParamDecl",
@@ -368,9 +421,11 @@ __all__ = [
     "ModelSpec",
     "Module",
     "ModuleBinding",
+    "ModuleOracle",
     "Norm",
     "NormModule",
     "OutputRole",
+    "PallasWriter",
     "ParamInit",
     "ParamTransform",
     "PoolBackend",
@@ -385,6 +440,7 @@ __all__ = [
     "Spec",
     "StateDecl",
     "SwitchSlot",
+    "SyntheticVLLMWeightSource",
     "TileContext",
     "TileRule",
     "Tiles",
@@ -395,13 +451,19 @@ __all__ = [
     "WeightDecl",
     "WeightSource",
     "allocate_test_layout",
+    "auto_model",
     "build",
+    "cache",
     "cache_exec",
+    "cache_experimental",
+    "check_fused_pooled_step_hlo",
+    "check_pooled_step_hlo",
     "col_chunk",
     "collectives",
     "conv_to_raw_page",
     "decls",
     "default_eplb_cores",
+    "default_pool_layout",
     "default_tiles",
     "derive",
     "derive_pool_layout",
@@ -410,10 +472,12 @@ __all__ = [
     "encode_eplb_ecopy",
     "errors",
     "exec_spec",
+    "experimental",
     "find_model",
     "fit_default_tiles",
     "fitted_plan",
     "fold",
+    "gather_gdn_states",
     "geometry",
     "get_model",
     "get_profile",
@@ -424,22 +488,32 @@ __all__ = [
     "load_hf",
     "load_logical_weights",
     "load_weights",
+    "make_flat_fused_pooled_step",
+    "make_flat_pooled_step",
+    "make_fused_pooled_step",
     "make_pool_backend",
+    "make_pooled_step",
     "make_step",
     "model_def",
     "model_default_profile",
     "module",
     "module_options",
     "modules",
+    "normalize_hf_for_vllm",
     "ops",
+    "pack_inputs",
     "pack_logical_weights",
     "pack_spec_inputs",
     "pack_spec_logical_weights",
     "planner",
     "pool",
     "pool_alias",
+    "pool_to_states",
     "profile",
     "profiles",
+    "random_hf_weights",
+    "random_inputs",
+    "random_logical_inputs",
     "random_spec_inputs",
     "random_spec_logical_weights",
     "raw_page_to_conv",
@@ -449,12 +523,19 @@ __all__ = [
     "register_model",
     "register_profile",
     "round_up",
+    "runtime",
+    "scatter_pool_states",
     "schedule",
+    "should_fuse_pool_io",
     "spec",
     "ssm_to_raw_pages",
+    "states_to_pool",
     "stream",
     "unfold",
     "validate",
+    "verify",
+    "verify_model",
+    "verify_module",
     "vmem",
     "weights",
     "with_cache",
@@ -476,3 +557,21 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__) | _SUBMODULES)
+
+
+# `verify_module` names both a submodule and the function `verify` exports.
+# The import system binds a loaded submodule on its package, which would
+# shadow the lazily resolved function; the name stays the function, as with
+# the eager `from .verify import verify_module` (the submodule stays importable
+# through `sys.modules`).
+_FUNCTION_NAMED_SUBMODULES = frozenset({"verify_module"})
+
+
+class _Package(types.ModuleType):
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _FUNCTION_NAMED_SUBMODULES and isinstance(value, types.ModuleType):
+            return
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _Package
