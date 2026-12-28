@@ -218,18 +218,12 @@ def stage_meshes(monkeypatch):
     )
 
 
-def test_accepts_standalone_tp4_prefill(stage_meshes):
+def test_accepts_standalone_tp4_prefill():
     validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True))
 
 
-def test_rejects_tp4_prefill_on_world_size_meshes(monkeypatch):
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
-    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
-        validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True))
-
-
 @pytest.mark.parametrize("extra", [{"kv_transfer": RAIDEN}, {"dcp": 2}, {"dp": 2}])
-def test_rejects_other_tp4_layouts(stage_meshes, extra):
+def test_rejects_other_tp4_layouts(extra):
     with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
         validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True, **extra))
 
@@ -246,6 +240,13 @@ def test_rejects_context_parallel_stages_until_served():
 def test_rejects_expert_parallel_stages_until_served():
     with pytest.raises(NotImplementedError, match="stages of several devices"):
         validate_pipeline_parallel_config(_config(pp=4, dp=2, ep=True))
+
+
+@pytest.mark.parametrize("dp", [2, 4])
+def test_accepts_glm_loop_pp4_dp_ep(dp):
+    cfg = _config(pp=4, dp=dp, ep=True)
+    cfg.model_config.architectures = ["GlmLoopForCausalLM"]
+    validate_pipeline_parallel_config(cfg)
 
 
 def test_pipeline_stages_of_one_device_skip_the_stage_check(monkeypatch):

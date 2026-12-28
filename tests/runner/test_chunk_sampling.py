@@ -305,6 +305,9 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     runner.input_batch.req_ids = ["r0", "r1", "r2"]
     sampler = runner.rejection_sampler
     runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.forward_fused_logits = MagicMock(
+        side_effect=lambda **kw: sampler.forward_fused_logits(**kw)
+    )
     runner.rejection_sampler.synthetic_mode = False
     vocab = 128
 
@@ -358,10 +361,12 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     assert out0[:2].tolist() == [[30, 50], [31, 51]]
     assert out1[0].tolist() == [32, 52]
 
-    # The same chunk verified as one-hot (no q) rejects r0's draft.
+    # The same chunk verified as one-hot (no q) rejects r0's draft via the
+    # fused-logits path without gathering draft_probs.
     drafter.probabilistic = False
     out0 = _verify(runner, logits0, _two_request_verify_md((30, 31)), 0, 2)
-    assert calls[-1].kwargs["draft_probs"] is None
+    assert len(gathers) == 2
+    assert runner.rejection_sampler.forward_fused_logits.call_count == 1
     assert out0[:2].tolist() == [[40, -1], [31, 51]]
 
 
@@ -372,6 +377,9 @@ def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
     runner.input_batch.req_ids = ["r0", "r1"]
     sampler = runner.rejection_sampler
     runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.forward_fused_logits = MagicMock(
+        side_effect=lambda **kw: sampler.forward_fused_logits(**kw)
+    )
     runner.rejection_sampler.synthetic_mode = False
     drafter = object.__new__(DSparkProposer)
     drafter.probabilistic = True

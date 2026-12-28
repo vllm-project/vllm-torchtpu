@@ -179,9 +179,25 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         and parallel_config.enable_expert_parallel
         and vllm_config.kv_transfer_config is None
     )
-    if parallel_config.tensor_parallel_size > 1 and not (
-        standalone_tp4 and _torch_tpu_builds_stage_meshes()
-    ):
+    model_config = getattr(vllm_config, "model_config", None)
+    architectures = (
+        getattr(model_config, "architectures", None) or ()
+        if model_config is not None
+        else ()
+    )
+    glm_loop_dp_ep = (
+        any(
+            arch in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration")
+            for arch in architectures
+        )
+        and parallel_config.pipeline_parallel_size == 4
+        and parallel_config.tensor_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.data_parallel_size > 1
+        and parallel_config.enable_expert_parallel
+    )
+    if parallel_config.tensor_parallel_size > 1 and not standalone_tp4:
         unsupported = "tensor parallelism inside a stage"
         remedy = " Use --tensor-parallel-size 1."
     elif (
@@ -189,6 +205,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         or (
             parallel_config.data_parallel_size > 1
             and parallel_config.enable_expert_parallel
+            and not glm_loop_dp_ep
         )
     ) and not _serves_stages_of_several_devices():
         # A stage of several devices builds its meshes, and the hand-off its

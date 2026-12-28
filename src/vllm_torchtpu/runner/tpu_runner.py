@@ -4970,9 +4970,9 @@ class TPUModelRunner(GPUModelRunner):
             if received_topk is not None:
                 boundary_topk = fresh_buffer(received_topk)
         self._pp_take_topk_indices(phase0_inputs, num_tokens_padded)
-        plan = self._last_sequence_layout_plan
-        if plan is not None and plan.kind is SequenceLayoutKind.ALL:
-            valid_tokens = min(plan.local_num_tokens, num_tokens_padded)
+        local_num_tokens = self._last_non_pcp_local_num_tokens
+        if self.pcp_manager is None and local_num_tokens is not None:
+            valid_tokens = min(local_num_tokens, num_tokens_padded)
         else:
             valid_tokens = num_tokens_padded
         trace_name = f"ModelForwardPhase0: {num_reqs} reqs, {num_tokens_padded} toks"
@@ -6739,7 +6739,12 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
                 )
-            elif not all_greedy and grammar_output is None and not processors:
+            elif (
+                not all_greedy
+                and grammar_output is None
+                and not processors
+                and sampling_drafter(self.drafter) is None
+            ):
                 # Fused full-vocab non-greedy bonus + target verification directly
                 # on raw verify logits[R, V] without copying bonus/target rows.
                 row_temps, row_top_k, row_top_p = self._build_spec_row_sampling_params(
