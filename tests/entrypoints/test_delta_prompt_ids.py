@@ -143,6 +143,27 @@ def test_extending_request_reuses_the_held_prompts_blocks(monkeypatch):
     assert len(seeded) > t.count // 2 and not block_hash_bytes._seeds
 
 
+def test_routing_hashes_reuse_the_prompt_a_turn_extends(monkeypatch):
+    from vllm_torchtpu.core import dp_prefix_affinity as affinity
+
+    chunk = 8
+    t = Traffic(1, 32)
+    reused = 0
+    for _, prompt, _ in _conversations(t, convs=6, turns=6, sticky=1.0):
+        ids, kept, prefix = t.seg.encode_prompt(prompt)
+        ids = list(ids)
+        dpi.PROMPT_SOURCES.add(
+            ids, kept, prefix.prompt if prefix else None, prefix.ids if prefix else 0
+        )
+        known = prefix.prompt.boundary_hashes if prefix else None
+        reused += known is not None and prefix.ids >= chunk
+        hashes = affinity.prompt_boundary_hashes(ids, chunk)
+        assert hashes == affinity.boundary_hashes(ids, chunk)
+        assert kept.boundary_hashes == (chunk, tuple(hashes))
+        assert dpi.PROMPT_SOURCES.take(ids) is not None  # left for the send
+    assert reused > 20
+
+
 def test_unlinked_request_sent_as_is_and_decodes():
     t = Traffic(1, 32)
     req = _request("a", [1, 2, 3])

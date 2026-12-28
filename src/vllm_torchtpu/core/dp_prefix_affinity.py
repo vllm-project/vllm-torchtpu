@@ -75,6 +75,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 
 from vllm_torchtpu.core.dp_load_budget import HYSTERESIS, TAU_S, smooth
+from vllm_torchtpu.delta_prompt_ids import PROMPT_SOURCES
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -82,14 +83,39 @@ logger = init_logger(__name__)
 LOG_EVERY_REQUESTS = 100
 
 
-def boundary_hashes(token_ids: Sequence[int], chunk_tokens: int) -> list[int]:
+def boundary_hashes(
+    token_ids: Sequence[int], chunk_tokens: int, known: Sequence[int] = ()
+) -> list[int]:
     """One hash per whole chunk of the prompt; hash k covers tokens
-    [0, (k + 1) * chunk_tokens), chained so equal hashes mean equal prefixes."""
-    hashes: list[int] = []
-    previous = 0
-    for end in range(chunk_tokens, len(token_ids) + 1, chunk_tokens):
+    [0, (k + 1) * chunk_tokens), chained so equal hashes mean equal prefixes.
+    ``known`` are the prompt's first hashes, already computed."""
+    hashes = list(known)
+    previous = hashes[-1] if hashes else 0
+    for end in range(
+        (len(hashes) + 1) * chunk_tokens, len(token_ids) + 1, chunk_tokens
+    ):
         previous = hash((previous, tuple(token_ids[end - chunk_tokens : end])))
         hashes.append(previous)
+    return hashes
+
+
+def prompt_boundary_hashes(token_ids: Sequence[int], chunk_tokens: int) -> list[int]:
+    """``boundary_hashes`` of a prompt, reusing those of the recent prompt the
+    segment tokenizer built it from (delta_prompt_ids.PROMPT_SOURCES): a
+    multi-turn prompt hashes only the chunks past the previous turn's.
+    Without VLLM_TPU_DELTA_PROMPT_IDS no prompt has a source."""
+    link = PROMPT_SOURCES.peek(token_ids)
+    if link is None:
+        return boundary_hashes(token_ids, chunk_tokens)
+    prompt, source, shared = link
+    known = getattr(source, "boundary_hashes", None)
+    if known is None or known[0] != chunk_tokens:
+        hashes = boundary_hashes(token_ids, chunk_tokens)
+    else:
+        hashes = boundary_hashes(
+            token_ids, chunk_tokens, known[1][: shared // chunk_tokens]
+        )
+    prompt.boundary_hashes = (chunk_tokens, tuple(hashes))
     return hashes
 
 
@@ -260,7 +286,7 @@ def make_router(
         if table is None:
             table = self._prefix_table = PrefixTable(capacity)
 
-        hashes = boundary_hashes(token_ids, chunk_tokens)
+        hashes = prompt_boundary_hashes(token_ids, chunk_tokens)
         depth, match = table.deepest_match(hashes)
         prefix_tokens = depth * chunk_tokens
         chosen_index = None

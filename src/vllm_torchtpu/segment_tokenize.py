@@ -129,6 +129,9 @@ class TokenizedPrompt:
     # The number the engine-core client gave the prompt when it sent it
     # (delta_prompt_ids.py), so a later prompt can name it.
     sent_as: int | None = None
+    # (chunk tokens, hashes) of the prompt's data-parallel routing boundaries
+    # (core/dp_prefix_affinity.py), which a later prompt extends.
+    boundary_hashes: tuple[int, tuple[int, ...]] | None = None
 
 
 @dataclass

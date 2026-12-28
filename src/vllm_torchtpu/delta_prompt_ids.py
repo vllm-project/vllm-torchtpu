@@ -88,6 +88,16 @@ class PromptSources:
     def take(self, ids: list[int]) -> tuple[Any, Any, int] | None:
         with self._lock:
             entry = self._lists.pop(id(ids), None)
+        return self._link(ids, entry)
+
+    def peek(self, ids: list[int]) -> tuple[Any, Any, int] | None:
+        """``take`` that leaves the entry for the request's send."""
+        with self._lock:
+            entry = self._lists.get(id(ids))
+        return self._link(ids, entry)
+
+    @staticmethod
+    def _link(ids, entry) -> tuple[Any, Any, int] | None:
         if entry is None or entry[0] is not ids or entry[1] != len(ids):
             return None
         return entry[2], entry[3], entry[4]
