@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for the DeepSeek-V4.1 packed FP8 indexer adapter and selection."""
 
+import functools
 import types
 
 import jax
@@ -347,6 +348,216 @@ def test_select_indices_from_scores_publishes_ascending_and_filters_candidates()
         )
         live = np.asarray(filtered[r])[np.asarray(filtered[r]) >= 0]
         assert live.size == min(topk, allowed_visible)
+
+
+def test_select_indices_from_scores_tiled_start_fills_out_of_range_rows():
+    """Tiled sparse_logits slicing via start= fills out-of-range rows with -1."""
+    width, topk, block_size = 32, 4, 4
+    # 5 real queries across the batch; tile starts at offset=3 with count=4
+    # so tile rows 2 and 3 exceed candidates.shape[0] (3 + 4 > 5).
+    candidates = jnp.array(
+        [
+            [0, 3],
+            [1, 4],
+            [2, 6],
+            [1, 5],  # tile row 0 -> tokens 4..7 and 20..23
+            [2, -1],  # tile row 1 -> tokens 8..11
+        ],
+        dtype=jnp.int32,
+    )
+    # Non-candidate blocks carry higher scores (100.0) so any leak or
+    # mode="clip" fallback on out-of-range rows would select wrong IDs.
+    scores_np = np.full((4, width), 100.0, dtype=np.float32)
+    scores_np[0, 4:8] = [1.0, 9.0, 7.0, 2.0]  # winners: 5 (9.0), 6 (7.0)
+    scores_np[0, 20:24] = [8.0, 3.0, 6.0, 4.0]  # winners: 20 (8.0), 22 (6.0)
+    scores_np[1, 8:12] = [5.0, 4.0, 9.0, 8.0]  # length=10 clips 10, 11 -> 8, 9
+    scores = jnp.asarray(scores_np)
+    # Out-of-range tile rows 2 and 3 deliberately have positive lengths and
+    # finite scores to verify mode="fill", fill_value=-1 masks them to all -1.
+    lengths = jnp.array([32, 10, 32, 16], dtype=jnp.int32)
+    batch_max = jnp.array([32], dtype=jnp.int32)
+
+    selected, passthrough = indexer_select.select_indices_from_scores(
+        scores,
+        lengths,
+        candidates,
+        topk=topk,
+        block_size=block_size,
+        candidate_write=False,
+        sparse_logits=True,
+        unordered=False,
+        batch_max=batch_max,
+        start=jnp.int32(3),
+    )
+    expected = np.array(
+        [
+            [5, 6, 20, 22],
+            [8, 9, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+        dtype=np.int32,
+    )
+    np.testing.assert_array_equal(np.asarray(selected), expected)
+    np.testing.assert_array_equal(np.asarray(passthrough), np.asarray(candidates))
+
+    # Traced dynamic start inside jax.jit matches eager execution.
+    jitted = jax.jit(
+        lambda s, n, c, bm, off: indexer_select.select_indices_from_scores(
+            s,
+            n,
+            c,
+            topk=topk,
+            block_size=block_size,
+            candidate_write=False,
+            sparse_logits=True,
+            unordered=False,
+            batch_max=bm,
+            start=off,
+        )
+    )
+    jit_selected, jit_passthrough = jitted(
+        scores, lengths, candidates, batch_max, jnp.int32(3)
+    )
+    np.testing.assert_array_equal(np.asarray(jit_selected), expected)
+    np.testing.assert_array_equal(np.asarray(jit_passthrough), np.asarray(candidates))
+
+
+def test_select_indices_and_blocks_unaligned_sparse_logits_fallback(monkeypatch):
+    """Unaligned sparse_logits falls back to dense filtering with safe flags."""
+    tokens, count, topk, block_size, width = 4, 4, 4, 8, 64
+    layout = PackedFP8Layout(pages=4, page_size=128)
+    layout_args = (
+        layout.pages,
+        layout.page_stride,
+        layout.page_offset,
+        layout.page_size,
+    )
+    assert not index_candidates.can_gather_candidate_keys(
+        block_size, count, width, layout.page_size, alignment=128
+    )
+
+    captured: list[dict] = []
+
+    def _spy_select_topk_indices(
+        q,
+        banks,
+        page_table,
+        weights,
+        lengths,
+        requests,
+        batch_max,
+        query_start_loc,
+        layout_arg,
+        topk_arg,
+        unordered_arg,
+        score_width_arg,
+        *,
+        from_scores,
+        blocks=None,
+        narrow_prefill=True,
+    ):
+        del (
+            q,
+            banks,
+            page_table,
+            weights,
+            requests,
+            batch_max,
+            query_start_loc,
+            layout_arg,
+        )
+        captured.append(
+            {
+                "topk": topk_arg,
+                "unordered": unordered_arg,
+                "score_width": score_width_arg,
+                "from_scores": from_scores,
+                "blocks": blocks,
+                "narrow_prefill": narrow_prefill,
+            }
+        )
+        # Drive the captured from_scores partial with synthetic scores so the
+        # sparse_logits=True filtering path executes end-to-end as well.
+        scores = jnp.broadcast_to(
+            jnp.arange(score_width_arg, dtype=jnp.float32)[None, :],
+            (lengths.shape[0], score_width_arg),
+        )
+        selected, _ = from_scores(scores, lengths)
+        return selected
+
+    monkeypatch.setattr(
+        index_candidates, "select_topk_indices", _spy_select_topk_indices
+    )
+
+    q = jnp.zeros((tokens, 32, 128), jnp.float8_e4m3fn)
+    banks = (jnp.zeros((layout.pages * layout.page_stride, 128), jnp.int32),)
+    page_table = jnp.zeros((2, 1), jnp.int32)
+    weights = jnp.ones((tokens, 32), jnp.float32)
+    lengths = jnp.array([64, 20, 64, 0], dtype=jnp.int32)
+    candidates = jnp.array(
+        [
+            [1, -1, -1, -1],  # tokens 8..15 -> top-4: 12, 13, 14, 15
+            [2, -1, -1, -1],  # tokens 16..23 clipped to <20 -> 16..19
+            [0, 3, -1, -1],  # tokens 0..7, 24..31 -> top-4: 28, 29, 30, 31
+            [1, -1, -1, -1],  # length 0 -> all -1
+        ],
+        dtype=jnp.int32,
+    )
+    requests = jnp.array([0, 0, 1, -1], dtype=jnp.int32)
+    batch_max = jnp.array([64], dtype=jnp.int32)
+    query_start_loc = jnp.array([0, 2, 3], dtype=jnp.int32)
+
+    def _invoke_and_verify():
+        captured.clear()
+        selected, passthrough = index_candidates.select_indices_and_blocks(
+            q,
+            banks,
+            page_table,
+            weights,
+            lengths,
+            candidates,
+            requests,
+            batch_max,
+            query_start_loc,
+            layout_args,
+            topk=topk,
+            block_size=block_size,
+            candidate_write=False,
+            sparse_logits=True,
+            unordered=True,
+            score_width=width,
+        )
+        assert len(captured) == 1
+        call = captured[0]
+        assert call["unordered"] is False
+        assert call["narrow_prefill"] is False
+        assert call["blocks"] is None
+        from_scores = call["from_scores"]
+        assert isinstance(from_scores, functools.partial)
+        assert from_scores.func is index_candidates.select_indices_from_scores
+        assert from_scores.keywords["sparse_logits"] is True
+        assert from_scores.keywords["candidate_write"] is False
+        expected = np.array(
+            [
+                [12, 13, 14, 15],
+                [16, 17, 18, 19],
+                [28, 29, 30, 31],
+                [-1, -1, -1, -1],
+            ],
+            dtype=np.int32,
+        )
+        np.testing.assert_array_equal(np.asarray(selected), expected)
+        np.testing.assert_array_equal(np.asarray(passthrough), np.asarray(candidates))
+
+    # 1. Native CPU backend (non-SparseCore) with unaligned candidate count.
+    _invoke_and_verify()
+
+    # 2. TPU v7x backend where only the non-128-aligned count disables gather.
+    v7x_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x_info)
+    _invoke_and_verify()
 
 
 def test_select_from_prepared_candidates_unifies_skip_and_candidate_token_branches(
