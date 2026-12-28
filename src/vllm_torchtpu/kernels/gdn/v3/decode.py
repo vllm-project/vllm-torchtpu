@@ -20,6 +20,7 @@ so the reads of the next `num_groups - 1` tiles and the writes of finished ones
 stay in flight while one tile computes. Decode is bound by this state stream.
 """
 
+import dataclasses
 import functools
 import math
 
@@ -64,7 +65,14 @@ def pack_metadata(
 
 
 def fits_in_vmem(cfg: config.GDNConfig) -> bool:
-    """Whether the batch's activations, kept whole in VMEM, fit beside the ring."""
+    """Whether the batch's activations, kept whole in VMEM, fit beside the ring.
+
+    VMEM budget of one call: the ring takes up to half the limit
+    (`batched_decode`), qkv/b/a and the output block up to an eighth (here),
+    which leaves 3/8 for the conv/GDN weights (~40 KiB) and one tile's
+    compute intermediates. Larger buckets (mixed prefill steps) keep the
+    pipelined kernel, which streams rows from HBM.
+    """
     row_bytes = (
         jnp.dtype(cfg.dtypes.act_in).itemsize
         * (cfg.dim_size + 2 * cfg.aligned_num_v_heads)
@@ -181,7 +189,9 @@ def _kernel(
         base = jax.lax.rem(t, num_groups) * tile
         seqs = [t * tile + i for i in range(tile)]
         valid = [s < num_seqs for s in seqs]
-        rows = [meta(_ROW, s) for s in seqs]
+        # Positions past num_seqs read row 0: their values are masked and
+        # never stored.
+        rows = [jnp.where(v, meta(_ROW, s), 0) for v, s in zip(valid, seqs)]
         r_sizes = [jnp.where(v, meta(_R_SIZE, s), 0) for v, s in zip(valid, seqs)]
         has_init = [meta(_HAS_INIT, s) != 0 for s in seqs]
         reads(t, lambda c: c.wait())
@@ -270,6 +280,9 @@ def batched_decode(
 ):
     """Runs one decode token per sequence; returns (out, states)."""
     assert cfg.window_size == 1 and not cfg.is_kda
+    # The step unrolls one state update per (sequence, head) of a tile.
+    tile = max(1, min(cfg.seq_tile_size, cfg.DECODE_RING_UNROLL // cfg.num_v_heads))
+    cfg = dataclasses.replace(cfg, tile_size=tile)
     packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
     rec_slot = (cfg.num_v_heads, cfg.kq_head_dim // packing, cfg.v_head_dim)
     conv_slot = (cfg.prev_kernel_size, 1, cfg.dim_size)

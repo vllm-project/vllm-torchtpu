@@ -1738,8 +1738,10 @@ class GDNAttentionTest(parameterized.TestCase):
         )
 
         def run():
+            # A fresh jit of the unwrapped function per call, so the patched
+            # routing below retraces instead of reusing the first trace.
             return jax.jit(
-                wrapper.fused_conv1d_gdn,
+                wrapper.fused_conv1d_gdn.__wrapped__,
                 static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"]
                 + ["batched_only"],
             )(**kwargs)

@@ -261,6 +261,9 @@ class GDNConfig:
     # half the VMEM budget. On tpu7x the state stream stopped speeding up past
     # 6-8 tiles of 4 in flight; 2 serializes each refill behind a write.
     DECODE_RING_GROUPS: ClassVar[int] = 8
+    # Cap on (sequence, value head) state updates unrolled per ring tile; tiles
+    # of 4 sequences x 8 heads were measured, wider ones only grow the program.
+    DECODE_RING_UNROLL: ClassVar[int] = 32
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod
