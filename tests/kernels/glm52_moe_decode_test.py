@@ -22,8 +22,25 @@ from vllm_torchtpu.kernels.experimental.glm52_moe.decode import decode
 from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
     FusedMoEBlockConfig,
     fused_ep_moe_v2,
-    ref_moe,
 )
+
+
+def _reference(x, w13, w2, gate_scale, up_scale, down_scale, ids, weights):
+    """Per-channel FP32 reference with an independent loop over routed tokens."""
+    gate, up = jnp.split(w13.astype(jnp.float32), 2, axis=-1)
+    gate = gate * gate_scale.squeeze(1)
+    up = up * up_scale.squeeze(1)
+    down = w2.astype(jnp.float32) * down_scale.squeeze(1)
+    rows = x.astype(jnp.float32)
+    output = jnp.zeros_like(rows)
+    for i, experts in enumerate(ids):
+        row = rows[i : i + 1]
+        for j, expert in enumerate(experts):
+            if expert < 0:
+                continue
+            act = jax.nn.silu(row @ gate[expert]) * (row @ up[expert])
+            output = output.at[i].add((act @ down[expert])[0] * weights[i, j])
+    return output.astype(x.dtype)
 
 
 @pytest.mark.tpu_test
@@ -34,6 +51,7 @@ from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
         (8, 32, None, False),
         (16, 64, None, True),
         (24, 64, None, True),
+        (24, 40, None, False),
         (24, 40, 128, False),
     ],
 )
@@ -75,31 +93,26 @@ def test_hot_expert_prefetch_matches_independent_loads(
     gate_scale = scales(hidden, inter)
     up_scale = scales(hidden, inter)
     down_scale = scales(inter, hidden)
-    w1_scale = (
-        jnp.concatenate([gate_scale, up_scale], axis=-1)
-        if packed_w13_scale
-        else gate_scale
-    )
-    w3_scale = None if packed_w13_scale else up_scale
-    config = FusedMoEBlockConfig(bt=rows, bf=1024, bts=tile, btc=tile, bse=512)
+    config = FusedMoEBlockConfig(bt=rows, bf=1024, bts=tile, btc=tile)
 
-    def run(mode):
+    def run(mode, *, split_weights=False, packed_tokens=False):
+        packed_scale = packed_w13_scale and not packed_tokens
         return fused_ep_moe_v2(
             mesh,
-            x,
-            w13,
+            x.reshape(-1, 2, hidden // 2) if packed_tokens else x,
+            w13[:, :, :inter] if split_weights else w13,
             w2,
-            None,
+            w13[:, :, inter:] if split_weights else None,
             weights,
             jnp.asarray(ids),
             8,
             rank=jnp.arange(ep, dtype=jnp.int32)[:, None],
             quant_block_k=block_k,
-            w1_scale=w1_scale,
+            w1_scale=jnp.concatenate([gate_scale, up_scale], axis=-1)
+            if packed_scale
+            else gate_scale,
             w2_scale=down_scale,
-            w3_scale=w3_scale,
-            enable_act_quant=True,
-            direct_scaled_dot=True,
+            w3_scale=None if packed_scale else up_scale,
             dp_axis_name="ep",
             block_config=config,
             cross_expert_prefetch_mode=mode,
@@ -115,42 +128,16 @@ def test_hot_expert_prefetch_matches_independent_loads(
         if packed_w13_scale:
             # Packed w13_scale (w3_scale=None) and 2-D tokens must match split
             # gate/up scales and 3-D packed tokens bit-for-bit.
-            split_out = np.asarray(
-                fused_ep_moe_v2(
-                    mesh,
-                    x.reshape(-1, 2, hidden // 2),
-                    w13,
-                    w2,
-                    None,
-                    weights,
-                    jnp.asarray(ids),
-                    8,
-                    rank=jnp.arange(ep, dtype=jnp.int32)[:, None],
-                    quant_block_k=None,
-                    w1_scale=gate_scale,
-                    w2_scale=down_scale,
-                    w3_scale=up_scale,
-                    enable_act_quant=True,
-                    direct_scaled_dot=True,
-                    dp_axis_name="ep",
-                    block_config=config,
-                    cross_expert_prefetch_mode="full",
-                )
+            np.testing.assert_array_equal(
+                actual, np.asarray(run("full", packed_tokens=True))
             )
-            np.testing.assert_array_equal(actual, split_out)
+        elif rows == 24:
+            # Both gate/up DMA tiles must match separate checkpoint buffers.
+            np.testing.assert_array_equal(
+                actual, np.asarray(run("full", split_weights=True))
+            )
         ref_fp32 = np.asarray(
-            ref_moe(
-                x,
-                w13[:, :, :inter],
-                w2,
-                w13[:, :, inter:],
-                weights,
-                jnp.asarray(ids),
-                8,
-                w1_scale=gate_scale,
-                w2_scale=down_scale,
-                w3_scale=up_scale,
-            ),
+            _reference(x, w13, w2, gate_scale, up_scale, down_scale, ids, weights),
             dtype=np.float32,
         )
         act_f32 = actual.astype(np.float32)
@@ -158,9 +145,9 @@ def test_hot_expert_prefetch_matches_independent_loads(
             np.dot(act_f32.ravel(), ref_fp32.ravel())
             / (np.linalg.norm(act_f32) * np.linalg.norm(ref_fp32) + 1e-12)
         )
-        # At H=512, enable_act_quant=True embeds the per-token f32 scale into
+        # At H=512, prequantization embeds the per-token f32 scale into
         # the last 4 FP8 columns (~0.8% of H) plus FP8 rounding => cos ~ 0.991+.
-        assert cos > 0.985, f"cosine vs FP32 ref_moe too low: {cos}"
+        assert cos > 0.985, f"cosine vs FP32 reference too low: {cos}"
 
 
 @pytest.mark.tpu_test
