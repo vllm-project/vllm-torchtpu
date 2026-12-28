@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,17 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GLM-5.2 dense indexer adapter built on DSV4.1 packed FP8 v2 + SparseCore top-k.
+"""GLM-5.2/5.4 dense indexer adapter built on DSV4.1 packed FP8 v2 + SparseCore top-k.
 
-Reads GLM-5.2's existing SEQ_ALONG_LANE (SAL) FP8 index cache
+Reads GLM's existing SEQ_ALONG_LANE (SAL) FP8 index cache
 (`uint8[num_pages, 33, 4, page_size]`, UE8M0 scale in field 32 byte 0) with zero
-cache copy or relayout, scores with DSV4.1's `dense_logits_v2` (8-row unpacked
-MXU tiles for prefill, 6-row packed multi-fragment scoring + optional fused
-block maxima + length-aware tail split for decode), and selects top-k indices
-via:
-  - `block_topk` with fused `block_maxima=8` (DCP2 decode & prefill-in-decode up
-    to 512K/rank, and DCP1 widths that fit SparseCore VMEM), or
-  - `streaming_topk` with bounded TC/SC chunk pipelining (DCP1 1M prefill).
+cache copy or relayout.
+
+By default (`use_fused=False`, `selector="auto"`), scores with DSV4.1's
+`dense_logits_v2` (8-row unpacked MXU tiles for prefill, 6-row packed
+multi-fragment scoring + optional fused block maxima + length-aware tail split
+for decode), and selects top-k indices via `block_topk` or `streaming_topk`.
+
+When opt-in prefill fusion is requested (`use_fused=True` or `selector="fused"`)
+on TPU v7x for unsharded prefill shapes (`dcp_size == 1`, `return_scores=False`,
+`tokens > FUSED_PREFILL_MIN_TOKENS`, `chunk_rows is None`), dispatches to the
+persistent TC+SC `fused_score_and_block_topk` kernel with active-length dynamic
+width bounding (running the 64K-wide variant whenever `max(row_lengths) <= 65536`
+and the full-width variant above). Decode buckets (`tokens <= 128` or
+`dcp_size > 1`) never route to or trace `fused_score_topk`.
 """
 
 import functools
@@ -46,6 +53,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    config as streamidx_config,
+)
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     metadata as streamidx_metadata,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
@@ -54,10 +64,10 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import 
 )
 from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
-from . import block_topk
+from . import block_topk, fused_score_topk
 from .fp8.cache import PAGE_ROWS, PackedFP8Layout
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits as dense_logits_v2
-from .fp8.tuned import topk_reconstruction_threshold
+from .fp8.tuned import PACKED_FP8_MQA_CONFIG, topk_reconstruction_threshold
 
 # Cap live FP32 score buffer per chunk to 1 GiB (256M f32 elements).
 _MAX_SCORE_BUFFER_ELEMENTS = 1 << 28
@@ -69,6 +79,11 @@ _PREFILL_QUERY_SIZE = 8
 _DEFAULT_BLOCK_SIZE = 8
 # v7x dense_logits_v2 requires key_tile % (4 * mxu_column_size) == 0 -> 1024.
 _MIN_PAGE_SIZE = 1024
+# Decode buckets (<= 128 tokens, including MTP5 T<=64) stay on the default path;
+# only prefill buckets strictly above this threshold are eligible for TC+SC fusion.
+FUSED_PREFILL_MIN_TOKENS = 128
+# Single-tile resident fast-path width for active-length dynamic bounding.
+_SHORT_SCORE_WIDTH = PACKED_FP8_MQA_CONFIG.key_tile
 
 
 def _resolve_chunk_rows(
@@ -101,6 +116,58 @@ def _resolve_chunk_rows(
         if tokens % cand == 0:
             return cand
     return tokens
+
+
+def _resolve_query_size(tokens: int, query_size: int | None) -> int:
+    """Pick 8-row direct tiles for prefill (>128 tokens) and 6-row packed for decode."""
+    if query_size is not None:
+        return query_size
+    return (
+        _PREFILL_QUERY_SIZE
+        if tokens > FUSED_PREFILL_MIN_TOKENS
+        else _DEFAULT_QUERY_SIZE
+    )
+
+
+def _is_fused_prefill_eligible(
+    tokens: int,
+    *,
+    return_scores: bool,
+    chunk_rows: int | None,
+) -> bool:
+    """Return True when a call is an unchunked DCP1 prefill eligible for fusion."""
+    return (
+        not return_scores and tokens > FUSED_PREFILL_MIN_TOKENS and chunk_rows is None
+    )
+
+
+def _active_short_width(
+    score_width: int,
+    page_size: int,
+    k: int,
+    *,
+    tokens: int,
+    query_size: int,
+    block_size: int,
+    layout: PackedFP8Layout,
+    return_scores: bool,
+) -> int | None:
+    """Return the single-tile resident width (64K) when dynamic narrowing applies."""
+    short_w = _SHORT_SCORE_WIDTH
+    if score_width <= short_w or short_w <= k or short_w % page_size != 0:
+        return None
+    if not fused_score_topk.is_supported(
+        tokens,
+        short_w,
+        k,
+        block_size,
+        0,
+        query_size,
+        layout,
+        return_scores=return_scores,
+    ):
+        return None
+    return short_w
 
 
 def _choose_selector(
@@ -202,8 +269,15 @@ def supports_glm52_dense_indexer(
     dcp_size: int = 1,
     chunk_rows: int | None = None,
     block_size: int = _DEFAULT_BLOCK_SIZE,
+    use_fused: bool = False,
 ) -> bool:
-    """Return True when the TPU v7x SAL dense-v2 indexer path supports this shape."""
+    """Return True when the TPU v7x SAL dense-v2 indexer path supports this shape.
+
+    When ``use_fused=True``, checks strictly whether the prefill-only fused
+    TC+SC kernel supports the shape (returns False on decode buckets, DCP > 1,
+    or when ``chunk_rows`` is set). When ``use_fused=False`` (default), checks
+    only the default chunked ``dense_logits_v2`` + SparseCore selector path.
+    """
     if jax.default_backend() != "tpu":
         return False
     info = pltpu.get_tpu_info()
@@ -220,14 +294,33 @@ def supports_glm52_dense_indexer(
     )
     if not ok:
         return False
-    tile_rows = _resolve_chunk_rows(int(q.shape[0]), score_width, chunk_rows)
+    tokens = int(q.shape[0])
+    if use_fused:
+        if not _is_fused_prefill_eligible(
+            tokens, return_scores=dcp_size > 1, chunk_rows=chunk_rows
+        ):
+            return False
+        num_pages, _, _, page_size = cache_kv.shape
+        layout = PackedFP8Layout(int(num_pages), page_size=int(page_size))
+        q_size = _resolve_query_size(tokens, None)
+        return fused_score_topk.is_supported(
+            tokens,
+            score_width,
+            k,
+            block_size,
+            0,
+            q_size,
+            layout,
+            return_scores=False,
+        )
+    tile_rows = _resolve_chunk_rows(tokens, score_width, chunk_rows)
     return (
         _choose_selector(
             tile_rows,
             score_width,
             k,
             return_scores=dcp_size > 1,
-            pipelined=tile_rows < int(q.shape[0]),
+            pipelined=tile_rows < tokens,
             block_size=block_size,
         )
         is not None
@@ -261,6 +354,18 @@ def _decode_row_lengths(
     return jnp.minimum(local, num_positions)
 
 
+def _alloc_fused_group_ids(
+    scheduling_group_slot: int | None, count: int
+) -> tuple[int, ...]:
+    """Allocate `count` deterministic scheduling-group IDs for fused branches."""
+    base = (
+        streamidx_config.slot_scheduling_group_ids(scheduling_group_slot, count)
+        if scheduling_group_slot is not None
+        else streamidx_config.reserve_scheduling_group_ids(count)
+    )
+    return tuple(base + i for i in range(count))
+
+
 def glm52_dense_indexer_local(
     q: jax.Array,
     indexer_weights: jax.Array,
@@ -279,9 +384,10 @@ def glm52_dense_indexer_local(
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
     return_scores: bool = False,
+    use_fused: bool = False,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Rank-local dense scoring and top-k over GLM-5.2's SAL FP8 index cache."""
+    """Rank-local dense scoring and top-k over GLM's SAL FP8 index cache."""
     tokens = q.shape[0]
     if q.shape[1:] != (32, 128):
         raise ValueError(f"GLM-5.2 dense indexer requires [T, 32, 128], got {q.shape}")
@@ -327,8 +433,88 @@ def glm52_dense_indexer_local(
     query_offsets = offsets.at[-1].set(tokens)
 
     weights_f32 = indexer_weights.astype(jnp.float32)
-    q_scale = jnp.ones_like(weights_f32)
+    issue_depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
 
+    # Opt-in prefill-only fast path: persistent TC+SC fused score + block top-k
+    # with active-length dynamic bounding (runs the 64K-wide variant whenever
+    # max(row_lengths) <= 65536 and the full-width variant above). Decode
+    # buckets (tokens <= 128 or return_scores=True / DCP > 1) never enter here.
+    fused_requested = selector == "fused" or (selector == "auto" and use_fused)
+    resolved_q_size = _resolve_query_size(tokens, query_size)
+    fused_eligible = _is_fused_prefill_eligible(
+        tokens, return_scores=return_scores, chunk_rows=chunk_rows
+    )
+    if (
+        fused_requested
+        and fused_eligible
+        and fused_score_topk.is_supported(
+            tokens,
+            score_width,
+            k,
+            block_size,
+            0,
+            resolved_q_size,
+            layout,
+            return_scores=False,
+        )
+    ):
+        short_w = _active_short_width(
+            score_width,
+            page_size,
+            k,
+            tokens=tokens,
+            query_size=resolved_q_size,
+            block_size=block_size,
+            layout=layout,
+            return_scores=False,
+        )
+
+        def _run_fused(width: int, page_tbl: jax.Array, gid: int):
+            with jax.named_scope("glm52_dense_fused_score_topk"):
+                return fused_score_topk.fused_score_and_block_topk(
+                    q,
+                    cache_kv,
+                    page_tbl,
+                    weights_f32,
+                    row_lengths,
+                    query_offsets,
+                    layout=layout,
+                    topk=k,
+                    width=width,
+                    query_size=resolved_q_size,
+                    maxima_block=block_size,
+                    publish=0,
+                    skip_short_rows=True,
+                    ue8m0_scale=True,
+                    return_scores=False,
+                    issue_depth=issue_depth or None,
+                    scheduling_group_id=gid,
+                )
+
+        if short_w is not None:
+            short_pages = short_w // page_size
+            gid_short, gid_full = _alloc_fused_group_ids(scheduling_group_slot, 2)
+            max_len = jnp.max(row_lengths)
+            return lax.cond(
+                max_len <= short_w,
+                lambda: _run_fused(
+                    short_w, local_page_table[:, :short_pages], gid_short
+                ),
+                lambda: _run_fused(score_width, local_page_table, gid_full),
+            )
+        (gid,) = _alloc_fused_group_ids(scheduling_group_slot, 1)
+        return _run_fused(score_width, local_page_table, gid)
+
+    if selector == "fused":
+        raise ValueError(
+            "fused_score_and_block_topk is prefill-only (tokens > "
+            f"{FUSED_PREFILL_MIN_TOKENS}, return_scores=False, chunk_rows=None) "
+            f"and unsupported for tokens={tokens}, score_width={score_width}, "
+            f"k={k}, return_scores={return_scores}, chunk_rows={chunk_rows}"
+        )
+
+    # Default baseline path: untouched dense_logits_v2 + block_topk/streaming_topk.
+    q_scale = jnp.ones_like(weights_f32)
     tile_rows = _resolve_chunk_rows(tokens, score_width, chunk_rows)
     num_tiles = tokens // tile_rows
     if query_size is None:
@@ -354,7 +540,6 @@ def glm52_dense_indexer_local(
     use_block = resolved_selector == "block_topk"
     use_stream = resolved_selector == "streaming_topk"
     maxima_block = block_size if use_block else 0
-    issue_depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
     raw_scorer = inspect.unwrap(dense_logits_v2)
 
     def score(start, group=None):
@@ -464,6 +649,7 @@ def glm52_dense_indexer(
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
+    use_fused: bool = False,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array:
     """Unsharded (DCP1) GLM-5.2 dense indexer matching `streamindex_topk`'s contract."""
@@ -485,6 +671,7 @@ def glm52_dense_indexer(
         selector=selector,
         block_size=block_size,
         return_scores=False,
+        use_fused=use_fused,
         scheduling_group_slot=scheduling_group_slot,
     )
     assert isinstance(result, jax.Array)

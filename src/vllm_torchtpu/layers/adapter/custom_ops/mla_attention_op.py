@@ -64,6 +64,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import 
     select_with_glm52_prefill_window,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.glm52_dense import (
+    FUSED_PREFILL_MIN_TOKENS,
     glm52_dense_indexer,
     glm52_dense_indexer_dcp,
     supports_glm52_dense_indexer,
@@ -474,6 +475,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             "glm_loop_mtp",
         )
         glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
+        glm_dense_fused = glm_dense_v2 and envs.TPU_GLM_DENSE_INDEXER_FUSED
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -491,6 +493,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             self._build_streamidx_op(
                 glm52_prefill=is_glm,
                 glm_dense_v2=glm_dense_v2,
+                glm_dense_fused=glm_dense_fused,
             )
             if is_glm
             else self._build_streamidx_op()
@@ -515,7 +518,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
     def _build_streamidx_op(
-        self, *, glm52_prefill: bool = False, glm_dense_v2: bool = False
+        self,
+        *,
+        glm52_prefill: bool = False,
+        glm_dense_v2: bool = False,
+        glm_dense_fused: bool = False,
     ):
         pcp_enabled = self.pcp_size > 1
         topk = self.topk_tokens
@@ -567,6 +574,53 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            if (
+                glm_dense_fused
+                and not pcp_enabled
+                and q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+            ):
+                if chunk_tokens is not None:
+                    logger.warning_once(
+                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped because "
+                        "TPU_STREAMIDX_CHUNK_TOKENS=%s is set "
+                        "(tokens=%d, k=%d).",
+                        chunk_tokens,
+                        q.shape[0],
+                        topk,
+                    )
+                elif supports_glm52_dense_indexer(
+                    q,
+                    cache_kv,
+                    page_indices,
+                    seq_lens,
+                    k=topk,
+                    kv_layout=kv_layout,
+                    dcp_size=1,
+                    chunk_rows=None,
+                    use_fused=True,
+                ):
+                    topk_indices = glm52_dense_indexer(
+                        q,
+                        weights,
+                        cache_kv,
+                        seq_lens,
+                        page_indices,
+                        cu_q_lens,
+                        distribution,
+                        k=topk,
+                        chunk_rows=None,
+                        selector="fused",
+                        scheduling_group_slot=scheduling_group_slot,
+                    )
+                    return cache_kv, topk_indices
+                else:
+                    logger.warning_once(
+                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped: unsupported "
+                        "prefill shape (tokens=%d, k=%d, kv_layout=%s).",
+                        q.shape[0],
+                        topk,
+                        kv_layout,
+                    )
             if glm_dense_v2 and supports_glm52_dense_indexer(
                 q,
                 cache_kv,
