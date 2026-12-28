@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_BATCHED_RPA_COMPACT_LSE: bool = False
+    TPU_DCP_Q_AG_FP8: bool = False
+    TPU_DCP_Q_AG_FP8_DIRECT: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
@@ -498,6 +500,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
         "TPU_BATCHED_RPA_COMPACT_LSE", default=False
     ),
+    # Opt-in FP8 E4M3FN query all-gather across DCP for CACHE_ONLY GQA.
+    "TPU_DCP_Q_AG_FP8": env_bool("TPU_DCP_Q_AG_FP8", default=False),
+    # Opt-in direct uint8->E4M3FN query handoff into CACHE_ONLY without BF16 widen.
+    "TPU_DCP_Q_AG_FP8_DIRECT": env_bool("TPU_DCP_Q_AG_FP8_DIRECT", default=False),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

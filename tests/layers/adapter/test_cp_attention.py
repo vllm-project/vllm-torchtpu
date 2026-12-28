@@ -204,6 +204,7 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         impl.initialize_kernel(layer)
 
 
+<<<<<<< HEAD
 def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
     seen: list[object] = []
 
@@ -238,3 +239,81 @@ def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
             attention_scope=AttentionScope.CACHE_ONLY,
         )
     assert seen == [False, "auto"]
+
+
+def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
+    monkeypatch, cpu_vllm_config_context
+):
+    from vllm_torchtpu import envs
+
+    built = []
+    calls = []
+
+    def build_op(_name, fn, fake_fn=None):
+        built.append((_name, fn, fake_fn))
+
+        def kernel(_cache, query, *args):
+            scope = fn.keywords["attention_scope"]
+            calls.append((scope, fn.keywords.get("q_is_fp8_u8"), query.dtype))
+            out_dtype = torch.bfloat16 if query.dtype == torch.uint8 else query.dtype
+            return (
+                torch.ones(query.shape, dtype=out_dtype),
+                torch.zeros(query.shape[:2], dtype=out_dtype),
+            )
+
+        return kernel
+
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        all_gather=lambda tensor, dim: torch.cat([tensor, tensor], dim=dim),
+        reduce_scatter=lambda tensor, dim: tensor.chunk(2, dim)[0],
+    )
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", False)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", "all", raising=False)
+
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
+    impl_off = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_off.initialize_kernel(layer)
+    assert len(built) == 2
+    assert all(not fn.keywords.get("q_is_fp8_u8") for _, fn, _ in built)
+
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    built.clear()
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", True)
+    impl_on = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_on.initialize_kernel(layer)
+    assert len(built) == 3  # BF16 cache fallback + direct FP8 cache + shared new.
+    fp8_ops = [b for b in built if b[1].keywords.get("q_is_fp8_u8") is True]
+    assert len(fp8_ops) == 1
+    assert "_fp8q_" in fp8_ops[0][0]
+    assert fp8_ops[0][2] is cp_attention._fake_dcp_fp8q
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        query_start_loc=torch.arange(4, dtype=torch.int32),
+        request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+    )
+    query = torch.ones(3, 8, 256, dtype=torch.bfloat16)
+    key = torch.ones(3, 1, 256, dtype=torch.bfloat16)
+    kv_cache = torch.empty(1, dtype=torch.float8_e4m3fn)
+    compiled_fwd = torch.compile(
+        impl_on._run_dcp_forward, backend="eager", fullgraph=True
+    )
+    out = compiled_fwd(layer, query, key, key, kv_cache, metadata)
+    assert out.dtype == torch.bfloat16
+    assert len(built) == 3  # Must hit registry with zero new jax_op builds.
+    assert calls == [
+        (AttentionScope.CACHE_ONLY, True, torch.uint8),
+        (AttentionScope.NEW_TOKENS_ONLY, None, torch.bfloat16),
+    ]

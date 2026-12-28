@@ -249,6 +249,12 @@ def calculate_block_sizes(
         model_cfgs.num_q_heads_per_kv_head, serve_cfgs.packing_q
     )
     aligned_num_q_heads = aligned_num_q_heads_per_kv_head * model_cfgs.num_kv_heads
+    aligned_num_q_heads_per_kv_head_out = utils.align_to(
+        model_cfgs.num_q_heads_per_kv_head, serve_cfgs.packing_out
+    )
+    aligned_num_q_heads_out = (
+        aligned_num_q_heads_per_kv_head_out * model_cfgs.num_kv_heads
+    )
 
     if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         aligned_num_kv_heads_x2 = model_cfgs.num_kv_heads * 2
@@ -291,8 +297,8 @@ def calculate_block_sizes(
             vmem_bkv_sz += 2 * num_lanes
         bkv_array_size = vmem_bkv_sz * aligned_num_kv_heads_x2 * aligned_kv_head_dim_val
 
-        # Get output buffer size as well - which has same size as query size.
-        bo_array_size = bq_array_size
+        # Get output buffer size as well (padded to dtype_out packing).
+        bo_array_size = bq_sz * aligned_num_q_heads_out * aligned_head_dim
 
         # Convert to bytes.
         bq_bytes = bq_array_size * q_bytes
@@ -309,7 +315,7 @@ def calculate_block_sizes(
         buffer_bytes = bq_bytes + bkv_bytes + bo_bytes
 
         if serve_cfgs.return_lse and not serve_cfgs.compact_lse:
-            lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
+            lse_array_size = bq_sz * aligned_num_q_heads_out * num_lanes
             lse_bytes = lse_array_size * out_bytes * 2
             buffer_bytes += lse_bytes
 
@@ -364,7 +370,9 @@ def calculate_block_sizes(
         if serve_cfgs.return_lse and serve_cfgs.compact_lse:
             # Kernel-wide single compact LSE buffer (not scaled by batch_size).
             max_blks = pl.cdiv(serve_cfgs.total_q_tokens, num_lanes)
-            scratch_bytes += max_blks * aligned_num_q_heads * num_lanes * out_bytes
+            scratch_bytes += (
+                max_blks * aligned_num_q_heads_out * num_lanes * out_bytes
+            )
         total_bytes += scratch_bytes
 
         return total_bytes
@@ -751,15 +759,17 @@ def ragged_paged_attention(
     v_scale_tensor = dynamic_v_scale
 
     num_lanes = pltpu.get_tpu_info().num_lanes
-    q_packing = utils.get_dtype_packing(queries.dtype)
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
-    aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
+    out_packing = utils.get_dtype_packing(out_dtype)
+    aligned_num_q_heads_per_kv_head_out = utils.align_to(
+        num_q_heads_per_kv_head, out_packing
+    )
     resolved_compact_lse = False
     if return_lse:
         tokens_pad = utils.align_to(total_q_tokens, num_lanes)
         compact_lse_bytes = (
             num_kv_heads
-            * aligned_num_q_heads_per_kv_head
+            * aligned_num_q_heads_per_kv_head_out
             * tokens_pad
             * jnp.dtype(out_dtype).itemsize
         )
@@ -865,6 +875,29 @@ def ragged_paged_attention(
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
     )
+    # Separate read-only q_hbm from output o_hbm when their dtypes differ
+    # (e.g. direct FP8 E4M3FN queries with BF16 output).
+    separate_o_hbm = jnp.dtype(q_hbm.dtype) != jnp.dtype(out_dtype)
+    if separate_o_hbm:
+        aligned_q_head_dim = utils.align_to(head_dim, num_lanes)
+        o_hbm_shape = (
+            num_kv_heads,
+            queries.shape[0],
+            aligned_num_q_heads_per_kv_head_out // out_packing,
+            out_packing,
+            aligned_q_head_dim,
+        )
+        # When return_lse=True, unvisited padding rows carry lse=-inf and are
+        # masked out by nan_to_num + exp(-inf)=0 in LSE merge, avoiding an HBM
+        # zero-fill write.
+        o_hbm_init = (
+            jax.lax.empty(o_hbm_shape, out_dtype)
+            if return_lse
+            else jnp.zeros(o_hbm_shape, dtype=out_dtype)
+        )
+    else:
+        o_hbm_init = q_hbm
+
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
@@ -874,7 +907,7 @@ def ragged_paged_attention(
             lse_hbm_init = jnp.full(
                 [
                     max_tokens_pad // num_lanes,
-                    num_kv_heads * aligned_num_q_heads_per_kv_head,
+                    num_kv_heads * aligned_num_q_heads_per_kv_head_out,
                     num_lanes,
                 ],
                 -jnp.inf,
@@ -885,8 +918,8 @@ def ragged_paged_attention(
                 [
                     num_kv_heads,
                     max_tokens,
-                    aligned_num_q_heads_per_kv_head // q_packing,
-                    q_packing,
+                    aligned_num_q_heads_per_kv_head_out // out_packing,
+                    out_packing,
                     num_lanes,
                 ],
                 -jnp.inf,
@@ -918,9 +951,12 @@ def ragged_paged_attention(
 
     def run_rpa_kernel(
         mode: configs.RpaCase,
-        o_hbm_alias_q_hbm: jax.Array,
+        o_hbm_in: jax.Array,
         kv_cache: jax.Array,
         lse_hbm_in: jax.Array | None,
+        *,
+        q_hbm_in: jax.Array | None = None,
+        alias_q_hbm: bool = False,
     ):
         if mode == configs.RpaCase.DECODE:
             effective_blocks = decode_block_sizes or default_decode
@@ -963,37 +999,60 @@ def ragged_paged_attention(
             computer_cls=computer_cls,
             extra_scalars=extra_scalars,
         )
+        use_alias_q = alias_q_hbm and separate_o_hbm
+        q_cur_in = (
+            (q_hbm if q_hbm_in is None else q_hbm_in) if separate_o_hbm else o_hbm_in
+        )
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
             kv_cache_lens,
             kv_new_lens,
             schedule_hbm,
-            o_hbm_alias_q_hbm,
+            q_cur_in,
             new_kv_hbm,
             kv_cache,
             lse_hbm_in,
             cfgs=cfgs,
             computer_cls=computer_cls,
+            o_hbm=o_hbm_in if separate_o_hbm else None,
+            alias_q_hbm=use_alias_q,
         )
-        if return_lse:
-            o_out, kv_out, lse_out = result
-        else:
-            o_out, kv_out, _ = result
-            lse_out = None
-        return o_out, kv_out, lse_out
+        if use_alias_q:
+            o_out, kv_out, lse_raw, q_out = cast(
+                tuple[jax.Array, jax.Array, jax.Array | None, jax.Array], result
+            )
+            return o_out, kv_out, (lse_raw if return_lse else None), q_out
+        o_out, kv_out, lse_out = cast(
+            tuple[jax.Array, jax.Array, jax.Array | None], result
+        )
+        return o_out, kv_out, (lse_out if return_lse else None), q_cur_in
 
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
-    )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+    if separate_o_hbm:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
+            configs.RpaCase.DECODE,
+            o_hbm_init,
+            kv_cache,
+            lse_hbm_init,
+            q_hbm_in=q_hbm,
+            alias_q_hbm=True,
+        )
+    else:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
+            configs.RpaCase.DECODE, o_hbm_init, kv_cache, lse_hbm_init
+        )
+    o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
+        configs.RpaCase.MIXED,
+        o_hbm_alias_q_hbm,
+        kv_cache,
+        lse_hbm,
+        q_hbm_in=q_hbm_cur,
     )
 
     if return_raw_output:
         o_hbm = o_hbm_alias_q_hbm
     else:
-        # before: [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d]
+        # before: [kv_heads, max_tokens, q_per_kv // out_packing, out_packing, d]
         o_hbm = prepare_outputs(o_hbm_alias_q_hbm)
         # after: [kv_heads, max_tokens, q_per_kv, d]
 
@@ -1004,9 +1063,9 @@ def ragged_paged_attention(
     if not return_lse:
         return o_hbm, kv_cache
 
-    # Reshape LSE from 3D compact `[max_blks, kv_h * aq, num_lanes]` or 5D
-    # padded `[num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing,
-    # num_lanes]` to `[max_tokens, num_q_heads]`.
+    # Reshape LSE from 3D compact `[max_blks, kv_h * aq_out, num_lanes]` or 5D
+    # padded `[num_kv_heads, max_tokens, q_per_kv_out // out_packing,
+    # out_packing, num_lanes]` to `[max_tokens, num_q_heads]`.
     max_tokens = queries.shape[0]
     if resolved_compact_lse:
         max_tokens_pad = utils.align_to(max_tokens, num_lanes)
@@ -1017,7 +1076,7 @@ def ragged_paged_attention(
             .reshape(
                 max_blks,
                 num_kv_heads,
-                aligned_num_q_heads_per_kv_head,
+                aligned_num_q_heads_per_kv_head_out,
                 num_lanes,
             )
             .transpose(1, 2, 0, 3)[:, :num_q_heads_per_kv_head, :, :]
@@ -1027,7 +1086,7 @@ def ragged_paged_attention(
     else:
         # Extract first lane (scalar LSE value per token-head pair).
         lse = cast(jax.Array, lse_hbm).reshape(
-            num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
+            num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head_out, num_lanes
         )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
         lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
 

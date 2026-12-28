@@ -104,6 +104,20 @@ def calculate_and_store_out(
         else:
             result = batch_acc * pl.reciprocal(batch_l, approx=True)
         out = result.astype(cfgs.serve.dtype_out)
+        if (
+            cfgs.aligned_num_q_heads_per_kv_head
+            != cfgs.aligned_num_q_heads_per_kv_head_out
+        ):
+            out = out.reshape(
+                out.shape[0],
+                cfgs.bq_sz,
+                cfgs.aligned_num_q_heads_per_kv_head,
+                out.shape[-1],
+            )[:, :, : cfgs.aligned_num_q_heads_per_kv_head_out, :].reshape(
+                out.shape[0],
+                cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head_out,
+                out.shape[-1],
+            )
 
         o_u32_vref = o_vref.at[b_idx].bitcast(jnp.uint32)
         out_ref = o_u32_vref.reshape(-1, cfgs.aligned_q_head_dim)
@@ -116,11 +130,25 @@ def calculate_and_store_out(
     def _stage_lse(b_idx: int, batch_m: jax.Array, batch_l: jax.Array):
         assert lse_o_vref is not None
         lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+        if (
+            cfgs.aligned_num_q_heads_per_kv_head
+            != cfgs.aligned_num_q_heads_per_kv_head_out
+        ):
+            lse_val = lse_val.reshape(
+                lse_val.shape[0],
+                cfgs.bq_sz,
+                cfgs.aligned_num_q_heads_per_kv_head,
+                lse_val.shape[-1],
+            )[:, :, : cfgs.aligned_num_q_heads_per_kv_head_out, :].reshape(
+                lse_val.shape[0],
+                cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head_out,
+                lse_val.shape[-1],
+            )
         if cfgs.serve.compact_lse:
             num_lanes = pltpu.get_tpu_info().num_lanes
             max_blks = lse_o_vref.shape[0]
             kv_h = cfgs.model.num_kv_heads
-            aq = cfgs.aligned_num_q_heads_per_kv_head
+            aq = cfgs.aligned_num_q_heads_per_kv_head_out
             q_src, q_sz = schedule_ref.get_dma_q(step_idx, b_idx)
             blk0 = q_src // num_lanes
             off0 = q_src % num_lanes
@@ -804,6 +832,7 @@ def rpa_body(
 
 def create_allocs(
     kv_cache_hbm_ref: jax.Ref,
+    q_hbm_ref: jax.Ref,
     o_hbm_ref: jax.Ref,
     lse_hbm_ref: jax.Ref | None,
     cfgs: configs.RpaConfigs,
@@ -831,7 +860,7 @@ def create_allocs(
         pipeline_mode=pl.Buffered(buffer_count=in_slots, use_lookahead=False),
     )
     o_spec = pl.BlockSpec(
-        block_shape=cfgs.q_vmem_shape,
+        block_shape=cfgs.o_vmem_shape,
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i,),
         pipeline_mode=pl.Buffered(buffer_count=out_slots, use_lookahead=False),
@@ -851,7 +880,7 @@ def create_allocs(
     )
     q_alloc = bref_override.BatchingQRef.input(
         spec=q_spec,
-        dtype_or_type=o_hbm_ref,
+        dtype_or_type=q_hbm_ref,
         buffer_count=in_slots,
         use_lookahead=False,
         cfgs=cfgs,
@@ -920,7 +949,12 @@ def rpa_kernel(
     *,
     cfgs: configs.RpaConfigs,
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    o_hbm: jax.Array | None = None,
+    alias_q_hbm: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array | None]
+    | tuple[jax.Array, jax.Array, jax.Array | None, jax.Array]
+):
     """Perform batched ragged paged attention with scheduler data.
 
     Args:
@@ -965,17 +999,22 @@ def rpa_kernel(
         new_kv_hbm_ref: jax.Ref,
         kv_cache_hbm_ref: jax.Ref,
         lse_hbm_ref: jax.Ref | None,
+        o_hbm_in_ref: jax.Ref | None,
         # Outputs.
         o_hbm_ref: jax.Ref,
         o_kv_cache_hbm_ref: jax.Ref,
         o_lse_hbm_ref: jax.Ref | None = None,
+        o_q_hbm_ref: jax.Ref | None = None,
     ):
         del o_kv_cache_hbm_ref
         if o_lse_hbm_ref is not None:
             del o_lse_hbm_ref
+        if o_q_hbm_ref is not None:
+            del o_q_hbm_ref
+        del o_hbm_in_ref
 
         q_alloc, kv_cache_alloc, o_alloc, lse_alloc = create_allocs(
-            kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
+            kv_cache_hbm_ref, q_hbm_ref, o_hbm_ref, lse_hbm_ref, cfgs
         )
 
         actual_steps = schedule_hbm_ref.actual_steps[0]
@@ -1174,19 +1213,40 @@ def rpa_kernel(
     num_scalar_prefetch = len(scalar_prefetches)
     num_active_scalers = len(scalar_prefetches)
 
-    out_shape = [q_hbm, kv_cache_hbm, lse_hbm if return_lse else None]
+    use_alias_q = alias_q_hbm and o_hbm is not None
+    out_shape = [
+        o_hbm if o_hbm is not None else q_hbm,
+        kv_cache_hbm,
+        lse_hbm if return_lse else None,
+        q_hbm if use_alias_q else None,
+    ]
 
     schedule_leaves = len(jax.tree_util.tree_leaves(schedule_hbm))
-    input_output_aliases = {
-        num_active_scalers + schedule_leaves: 0,
-        num_active_scalers + schedule_leaves + 2: 1,
-    }
+    if o_hbm is not None:
+        # Separate read-only q_hbm (e.g. FP8 E4M3FN) from aliased BF16 o_hbm.
+        # `None` drops out of pallas_call's pytree leaves, so shift when
+        # return_lse=False omits lse_hbm.
+        input_output_aliases = {
+            num_active_scalers + schedule_leaves + 2: 1,
+            num_active_scalers + schedule_leaves + (4 if return_lse else 3): 0,
+        }
+        if use_alias_q:
+            # Alias read-only q_hbm through DECODE so XLA converts its HBM
+            # layout once before DECODE and reuses it directly in MIXED.
+            input_output_aliases[num_active_scalers + schedule_leaves] = (
+                3 if return_lse else 2
+            )
+    else:
+        input_output_aliases = {
+            num_active_scalers + schedule_leaves: 0,
+            num_active_scalers + schedule_leaves + 2: 1,
+        }
     if return_lse:
         input_output_aliases[num_active_scalers + schedule_leaves + 3] = (
             2  # lse_hbm -> out[2]
         )
 
-    return pl.pallas_call(
+    result = pl.pallas_call(
         ragged_paged_attention_pipeline,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1197,11 +1257,13 @@ def rpa_kernel(
                 pl.BlockSpec(memory_space=pltpu.HBM),  # new_kv_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # kv_cache_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
+                pl.BlockSpec(memory_space=pltpu.HBM) if o_hbm is not None else None,
             ],
             out_specs=[
                 pl.BlockSpec(memory_space=pltpu.HBM),  # aliased_o_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # aliased_kv_cache_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
+                pl.BlockSpec(memory_space=pltpu.HBM) if use_alias_q else None,
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1224,4 +1286,6 @@ def rpa_kernel(
         new_kv_hbm,
         kv_cache_hbm,
         lse_hbm if return_lse else None,
+        o_hbm,
     )
+    return result if use_alias_q else result[:3]

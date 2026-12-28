@@ -1696,7 +1696,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
-                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                dcp_kernel_kwargs = dict(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
                     logits_soft_cap=self.logits_soft_cap,
@@ -1708,6 +1708,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )
+                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                    **dcp_kernel_kwargs
+                )
+                fp8_mode = getattr(envs, "TPU_BATCHED_RPA_FP8_MODE", None)
+                fp8_mode_ok = fp8_mode is None or str(fp8_mode).lower() == "all"
+                if (
+                    envs.TPU_DCP_Q_AG_FP8
+                    and envs.TPU_DCP_Q_AG_FP8_DIRECT
+                    and self.dcp_world_size > 1
+                    and fp8_mode_ok
+                    and self.kv_cache_quantized_dtype == torch.float8_e4m3fn
+                    and q_scale is None
+                    and not isinstance(k_scale, torch.Tensor)
+                    and not isinstance(v_scale, torch.Tensor)
+                ):
+                    # Pre-register the direct uint8-FP8 CACHE_ONLY op before
+                    # Dynamo tracing; calling pallas.jax_op inside fullgraph
+                    # compile fails. Keep the default BF16 op registered too
+                    # for runtime dtype fallbacks.
+                    _build_dcp_kernels(**dcp_kernel_kwargs, direct_fp8_q=True)
             return
 
         self.rpa_kernel = self._build_rpa_kernel(
