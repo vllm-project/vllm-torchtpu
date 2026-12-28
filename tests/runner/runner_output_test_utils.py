@@ -116,6 +116,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
+        _settle_deferred_async_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _stage_timing=MagicMock(),
     )

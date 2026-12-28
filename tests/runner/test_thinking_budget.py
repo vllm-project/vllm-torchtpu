@@ -1103,6 +1103,7 @@ class TestLifecyclePreemptionAndChunkedPrefill:
             request_seq_lens=[(0, req0, 2, "r0")],
             discard_sampled_tokens_req_indices=[],
             num_draft_per_req={},
+            deferred=None,
             wait_for_copy=lambda: (
                 events0.append("copy") or torch.tensor([[42]], dtype=torch.int64)
             ),
@@ -1137,6 +1138,7 @@ class TestLifecyclePreemptionAndChunkedPrefill:
             request_seq_lens=[(0, req_other, 2, "other")],
             discard_sampled_tokens_req_indices=[],
             num_draft_per_req={},
+            deferred=None,
             wait_for_copy=lambda: (
                 events1.append("copy") or torch.tensor([[11]], dtype=torch.int64)
             ),

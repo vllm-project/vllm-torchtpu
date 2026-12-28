@@ -130,6 +130,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
+        _settle_deferred_async_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _assemble_async_spec_substitution=lambda *_args: async_source,
         _assemble_async_prefill_bootstrap=lambda *_args: async_source,

@@ -110,6 +110,7 @@ from vllm_torchtpu.distributed.pp_buffered import (
     hbm_reserve_bytes,
     pp_rank_flags,
 )
+from vllm_torchtpu.distributed.pp_engine import async_extra_steps
 from vllm_torchtpu.gdn_pool_layout import (
     PrefillCheckpointUnits,
     prefill_checkpoint_enabled,
@@ -814,6 +815,17 @@ def _group_uses_rpa_smem_page_table(
 #      compiled before the first real request.
 
 
+def _placeholder_counts(results: AsyncPreResults) -> dict[str, int]:
+    """Placeholder tokens each request of a step appended to its output."""
+    discarded = set(results.discard_sampled_tokens_req_indices)
+    drafts = results.num_draft_per_req or {}
+    return {
+        req_id: 1 + drafts.get(req_idx, 0)
+        for req_idx, _state, _seq_len, req_id in results.request_seq_lens
+        if req_idx not in discarded
+    }
+
+
 class TPUModelRunner(GPUModelRunner):
     drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
     rejection_sampler: RejectionSampler | None
@@ -1313,6 +1325,10 @@ class TPUModelRunner(GPUModelRunner):
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
+        # Greedy steps leave the previous step's tokens unsettled for one more
+        # step when the engine keeps extra steps in flight (pp_engine refuses
+        # drafts then); see _settle_deferred_async_results.
+        self._defer_async_settling = async_extra_steps(self.vllm_config) > 0
         # The producer populates draft context KV without generating proposals.
         self._is_dspark_pd_producer = bool(
             transfer_config is not None
@@ -3214,14 +3230,18 @@ class TPUModelRunner(GPUModelRunner):
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
         if self._bounded_replay is not None:
             self._bounded_replay.discard(invalidated_req_ids)
-        if self._pre_async_results is not None and invalidated_req_ids:
+        pre = self._pre_async_results
+        # The previous step's results and the step they deferred, if any.
+        for results in (pre, pre.deferred if pre is not None else None):
+            if results is None or not invalidated_req_ids:
+                continue
             # These results belong to freed KV state, including a finished ID
             # resubmitted in this step. Other requests retain their source rows.
             for req_id in invalidated_req_ids:
-                self._pre_async_results.req_id_to_index_copy.pop(req_id, None)
-            self._pre_async_results.request_seq_lens = [
+                results.req_id_to_index_copy.pop(req_id, None)
+            results.request_seq_lens = [
                 record
-                for record in self._pre_async_results.request_seq_lens
+                for record in results.request_seq_lens
                 if record[3] not in invalidated_req_ids
             ]
         # Disable vLLM's native GPU async spec-decode num_computed_tokens
@@ -3269,6 +3289,52 @@ class TPUModelRunner(GPUModelRunner):
         elif use_dense_copy:
             self._apply_dense_kv_cache_block_copies(copies)
         return result
+
+    def _settle_deferred_async_results(self) -> None:
+        """Commit the sampled tokens of the step the previous step deferred.
+
+        Under TPU_ASYNC_EXTRA_STEPS a greedy step's sample_tokens leaves the
+        step before it unsettled (`AsyncPreResults.deferred`) instead of
+        waiting for the device to finish that step while it runs this one.
+        Such a step has no drafts, so each of its requests holds one
+        placeholder, followed only by the previous step's. Runs before any
+        caller of _modify_prev_results, which settles the previous step.
+        """
+        pre = self._pre_async_results
+        if pre is None or pre.deferred is None:
+            return
+        deferred, pre.deferred = pre.deferred, None
+        sampled = deferred.wait_for_copy()
+        assert sampled is not None and sampled.shape[-1] == 1, sampled
+        sampled = sampled[: len(deferred.req_ids), 0].tolist()
+        newer = _placeholder_counts(pre)
+        num_tokens = self.input_batch.num_tokens_no_spec
+        for req_id, n_placeholder in _placeholder_counts(deferred).items():
+            assert n_placeholder == 1, (req_id, n_placeholder)
+        # sample_tokens leaves discarded rows out of request_seq_lens.
+        for req_idx, req_state, _seq_len, req_id in deferred.request_seq_lens:
+            back = 1 + newer.get(req_id, 0)
+            req_state.output_token_ids[-back] = sampled[req_idx]
+            row = self.input_batch.req_id_to_index.get(req_id)
+            if row is not None:
+                self.input_batch.token_ids_cpu[row, num_tokens[row] - back] = sampled[
+                    req_idx
+                ]
+
+    def _settle_deferred_if_read(self, scheduler_output: "SchedulerOutput") -> None:
+        """Settle the deferred step before a request whose newest token it holds
+        is scheduled again: that token is then an input read from the host
+        (token_ids_cpu), not substituted on the device from the previous step."""
+        pre = self._pre_async_results
+        if pre is None or pre.deferred is None:
+            return
+        newer = _placeholder_counts(pre)
+        scheduled = scheduler_output.num_scheduled_tokens
+        if any(
+            req_id in scheduled and req_id not in newer
+            for req_id in _placeholder_counts(pre.deferred)
+        ):
+            self._settle_deferred_async_results()
 
     def _modify_prev_results(self):
         if self._pre_async_results is None:
@@ -4765,11 +4831,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         if self.scheduler_config.async_scheduling:
             self._unmap_disjoint_async_results()
+            self._settle_deferred_if_read(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens == 0:
             if (
                 self.scheduler_config.async_scheduling
                 and self._pre_async_results is not None
             ):
+                self._settle_deferred_async_results()
                 # No sample_tokens() follows a zero-token step, so settle the
                 # previous step's results now. A request this step left out can
                 # return later, after vLLM has rolled its rejected drafts out of
@@ -6147,6 +6215,9 @@ class TPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         scheduler_output = state.scheduler_output
         self.execute_model_state = None
+        if self.scheduler_config.async_scheduling:
+            # Before anything below reads output tokens on the host.
+            self._settle_deferred_async_results()
         rep_pen = self._repetition_penalty.begin_step(self.input_batch)
         min_toks = self._min_tokens_batch_state()
 
@@ -6488,8 +6559,26 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
+        deferred_results = None
         if self.scheduler_config.async_scheduling:
-            self._modify_prev_results()
+            if (
+                state.top_tokens
+                and self._defer_async_settling
+                and not self._thinking_budget
+            ):
+                # Until the next sample_tokens settles these
+                # (_settle_deferred_async_results), a continuing request's
+                # newest committed token is a 0 placeholder on the host. Safe
+                # because nothing reads output_token_ids or token_ids_cpu for it
+                # in between: top_tokens excludes grammar, logprobs, min_tokens
+                # and penalties, drafts are refused, and a request that skipped
+                # a step is settled before its input is read
+                # (_settle_deferred_if_read). A new host reader in execute_model
+                # must call _settle_deferred_async_results first.
+                deferred_results = self._pre_async_results
+                self._pre_async_results = None
+            else:
+                self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
         # (mirrors the tpu-inference reference, where a single
@@ -6674,8 +6763,11 @@ class TPUModelRunner(GPUModelRunner):
                     copy_state=copy_state,
                     spec_decode_num_rejected_tokens=spec_num_rejected,
                     num_draft_per_req=num_draft_per_req,
+                    deferred=deferred_results,
                 )
             else:
+                self._pre_async_results = deferred_results
+                self._modify_prev_results()
                 self._pre_async_results = None
 
         pooler_output: list[torch.Tensor | None] = []
@@ -10024,6 +10116,8 @@ class TPUModelRunner(GPUModelRunner):
         # No-op in sync (always None).
         if self._pre_async_results is not None:
             try:
+                if self._pre_async_results.deferred is not None:
+                    self._pre_async_results.deferred.wait_for_copy()
                 self._pre_async_results.wait_for_copy()
             except Exception:
                 cleanup_succeeded = False

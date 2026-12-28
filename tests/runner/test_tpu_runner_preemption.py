@@ -64,6 +64,7 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
         discard_sampled_tokens_req_indices=[],
         spec_decode_num_rejected_tokens=rejected if num_drafts else None,
         num_draft_per_req={0: num_drafts, 1: num_drafts},
+        deferred=None,
         wait_for_copy=lambda: copied,
     )
     runner._pre_async_results = previous
