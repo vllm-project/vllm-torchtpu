@@ -39,9 +39,11 @@ from __future__ import annotations
 import functools
 import itertools
 import threading
+from array import array
 from collections import OrderedDict
 from typing import Any
 
+from vllm_torchtpu.core import block_hash_bytes, packed_prompt
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -170,10 +172,17 @@ class HeldPrompts:
     Held as tuples: a tuple of ints leaves the cyclic collector after one
     pass, while a list stays tracked, so up to 128 held lists of 100k+ ids
     would lengthen every explicit engine-core collection (gc_policy.py) by
-    tens of milliseconds, a pause every DP rank waits for."""
+    tens of milliseconds, a pause every DP rank waits for.
+
+    Once a held prompt's Request is built, its packed ids and block hashes are
+    held beside it (``remember``), and a request that extends it hands them to
+    the block hasher (block_hash_bytes.seed_prefix), which then packs and
+    hashes only the ids past the shared full blocks: ~40 ns per prompt id
+    otherwise, every turn, before the request is queued."""
 
     def __init__(self):
         self._held: dict[int, dict[int, tuple[int, ...]]] = {}
+        self._built: dict[int, dict[int, tuple[array, tuple[Any, ...]]]] = {}
         self._rebuilt = 0
 
     def rebuild(self, request: Any) -> None:
@@ -185,14 +194,46 @@ class HeldPrompts:
         ):
             return
         held = self._held.setdefault(request.client_index, {})
+        built = self._built.setdefault(request.client_index, {})
         try:
             if request.extends is not None:
                 self._extend(held, request)
+                seed = built.get(request.extends)
+                if seed is not None:
+                    block_hash_bytes.seed_prefix(
+                        request.request_id, *seed, request.shared
+                    )
             if request.held_as is not None:
                 held[request.held_as] = tuple(request.prompt_token_ids)
+                built.pop(request.held_as, None)
         finally:
             for number in request.evict or ():
                 held.pop(number, None)
+                built.pop(number, None)
+
+    def remember(self, request: Any, built_request: Any) -> None:
+        """Hold the packed ids and block hashes of a held prompt's Request."""
+        number = getattr(request, "held_as", None)
+        held = self._held.get(request.client_index, {})
+        if (
+            number is None
+            or number not in held
+            or not block_hash_bytes.takes_seeds(built_request)
+            or not block_hash_bytes.seedable(built_request)
+            or built_request.num_output_tokens
+        ):
+            return
+        prompt = built_request.prompt_token_ids
+        packed = getattr(built_request, packed_prompt.PACKED_PROMPT, None)
+        if packed is None or len(packed) != len(prompt):
+            try:
+                packed = packed_prompt.pack(prompt)
+            except OverflowError:
+                return
+        self._built[request.client_index][number] = (
+            packed,
+            tuple(built_request.block_hashes),
+        )
 
     def _extend(self, held: dict[int, tuple[int, ...]], request: Any) -> None:
         base = held.get(request.extends)
@@ -269,7 +310,12 @@ def install() -> None:
 
     def preprocess_add_request(self, request):
         held.rebuild(request)
-        return preprocess(self, request)
+        try:
+            built, wave = preprocess(self, request)
+        finally:
+            block_hash_bytes.drop_seed(request.request_id)
+        held.remember(request, built)
+        return built, wave
 
     max_prompts = 2 * envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
     send = core_client.AsyncMPClient._send_input

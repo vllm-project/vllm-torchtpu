@@ -28,7 +28,7 @@ PACKED_PROMPT = "_tpu_packed_prompt"
 
 # Tokens converted per call, so the input thread yields the GIL to the engine
 # loop between slices.
-_PACK_SLICE = 16384
+PACK_SLICE = 16384
 
 _keeping = False
 
@@ -47,6 +47,6 @@ def keeping() -> bool:
 def pack(tokens: list[int]) -> array:
     """``tokens`` as ``array("i")``; raises OverflowError for an id outside int32."""
     packed = array("i")
-    for start in range(0, len(tokens), _PACK_SLICE):
-        packed.fromlist(tokens[start : start + _PACK_SLICE])
+    for start in range(0, len(tokens), PACK_SLICE):
+        packed.fromlist(tokens[start : start + PACK_SLICE])
     return packed

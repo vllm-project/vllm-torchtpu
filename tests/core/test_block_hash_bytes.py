@@ -141,6 +141,68 @@ def test_mixed_token_and_embeds_prompt_keeps_no_packed_prompt(keeping):
     assert not hasattr(request, packed_prompt.PACKED_PROMPT)
 
 
+@pytest.mark.parametrize(
+    "shared,tail",
+    [
+        (BLOCK * 5, BLOCK * 3 + 4),  # at a block boundary
+        (BLOCK * 5 + 7, BLOCK * 2),  # inside a block: that block is hashed again
+        (BLOCK - 3, BLOCK * 2),  # no whole block shared
+        (BLOCK * 6, 0),  # the same prompt
+        (BLOCK * 6, 5),  # all held blocks, then a partial block
+    ],
+)
+def test_seeded_prompt_packs_and_hashes_as_from_scratch(keeping, shared, tail):
+    rng = random.Random(shared + tail)
+    held = [rng.randrange(150_000) for _ in range(BLOCK * 6 + 3)]
+    prompt = held[:shared] + [rng.randrange(150_000) for _ in range(tail)]
+    first = make_request(held, byte_hasher(), request_id="held")
+    packed = getattr(first, packed_prompt.PACKED_PROMPT)
+
+    block_hash_bytes.seed_prefix("next", packed, first.block_hashes, shared)
+    seeded = make_request(prompt, byte_hasher(), request_id="next")
+    scratch = make_request(prompt, byte_hasher(), request_id="scratch")
+
+    assert "next" not in block_hash_bytes._seeds
+    assert seeded.block_hashes == scratch.block_hashes
+    assert list(getattr(seeded, packed_prompt.PACKED_PROMPT)) == prompt
+    assert list(packed) == held  # the held prompt's buffer is left as it was
+
+
+def test_seed_that_differs_from_the_prompt_fails_the_request(keeping):
+    held = list(range(1, BLOCK * 4 + 1))
+    first = make_request(held, byte_hasher(), request_id="held")
+    other = held[:]
+    other[BLOCK * 3 - 1] += 1  # inside the shared blocks, at a checked position
+    block_hash_bytes.seed_prefix(
+        "next",
+        getattr(first, packed_prompt.PACKED_PROMPT),
+        first.block_hashes,
+        BLOCK * 3,
+    )
+    with pytest.raises(ValueError, match="differs"):
+        make_request(other, byte_hasher(), request_id="next")
+
+
+def test_seed_is_not_used_for_a_salted_prompt(keeping):
+    held = list(range(1, BLOCK * 4 + 1))
+    first = make_request(held, byte_hasher(), request_id="held")
+    block_hash_bytes.seed_prefix(
+        "next",
+        getattr(first, packed_prompt.PACKED_PROMPT),
+        first.block_hashes,
+        BLOCK * 4,
+    )
+    salted = make_request(held, byte_hasher(), request_id="next", cache_salt="s")
+    assert "next" not in block_hash_bytes._seeds
+    assert salted.block_hashes[0] != first.block_hashes[0]
+    assert (
+        salted.block_hashes
+        == make_request(
+            held, byte_hasher(), request_id="scratch", cache_salt="s"
+        ).block_hashes
+    )
+
+
 def test_blocks_with_extra_keys_keep_vllm_hashes():
     prompt = prompts_with_shared_prefixes()[2] + list(range(BLOCK * 2))
     lora = LoRARequest("adapter", 1, "/adapters/a")

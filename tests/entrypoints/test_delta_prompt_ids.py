@@ -8,9 +8,11 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_torchtpu import delta_prompt_ids as dpi
+from vllm_torchtpu.core import block_hash_bytes, packed_prompt
 from vllm_torchtpu.segment_tokenize import SegmentTokenizer
 
 pytestmark = pytest.mark.cpu_test
@@ -77,6 +79,7 @@ class Traffic:
         ) < len(ids)
         got = self.decoder.decode(self.encoder.encode(out))
         self.held[engine].rebuild(got)
+        self.last = got
         return got.prompt_token_ids, ids
 
 
@@ -103,6 +106,41 @@ def test_every_prompt_rebuilt_exactly(engines, max_prompts, sticky):
         assert sum(len(h) for h in held._held.values()) <= max_prompts + t.count // 4
         # Untracked by the cyclic collector (see HeldPrompts).
         assert all(type(p) is tuple for h in held._held.values() for p in h.values())
+
+
+def test_extending_request_reuses_the_held_prompts_blocks(monkeypatch):
+    """The engine core builds each Request from the held prompt's packed ids
+    and block hashes, and gets what it would from the whole prompt."""
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core import kv_cache_utils
+
+    monkeypatch.setattr(packed_prompt, "_keeping", True)
+    kv_cache_utils.init_none_hash(sha256)
+    hasher = block_hash_bytes.get_request_block_hasher(16, sha256)
+    seeded = []
+    seed = block_hash_bytes.seed_prefix
+    monkeypatch.setattr(
+        block_hash_bytes,
+        "seed_prefix",
+        lambda rid, *a: (seeded.append(rid), seed(rid, *a)),
+    )
+    t = Traffic(2, 32)
+    for _, prompt, engine in _conversations(t, convs=6, turns=6, sticky=0.9):
+        rebuilt, ids = t.send(prompt, engine)
+        got = t.last
+        built = Request.from_engine_core_request(got, hasher)
+        t.held[engine].remember(got, built)
+        whole = Request(
+            got.request_id + "-whole",
+            ids,
+            got.sampling_params,
+            None,
+            block_hasher=hasher,
+        )
+        assert built.prompt_token_ids == ids
+        assert built.block_hashes == whole.block_hashes
+        assert list(getattr(built, packed_prompt.PACKED_PROMPT)) == ids
+    assert len(seeded) > t.count // 2 and not block_hash_bytes._seeds
 
 
 def test_unlinked_request_sent_as_is_and_decodes():
@@ -149,7 +187,12 @@ def test_install_wires_client_and_engine_core(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", "16")
     seen = []
     monkeypatch.setattr(
-        core.EngineCore, "preprocess_add_request", lambda self, r: seen.append(r)
+        core.EngineCore,
+        "preprocess_add_request",
+        lambda self, r: (
+            seen.append(r) or Request.from_engine_core_request(r, None),
+            0,
+        ),
     )
     monkeypatch.setattr(core, "EngineCoreRequest", core.EngineCoreRequest)
     monkeypatch.setattr(

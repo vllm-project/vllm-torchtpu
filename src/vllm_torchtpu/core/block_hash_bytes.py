@@ -31,7 +31,8 @@ connector or KV event publisher reads them, and only for vLLM's default
 """
 
 import hashlib
-from collections.abc import Callable
+from array import array
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu.core import packed_prompt
@@ -44,6 +45,41 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _TOKEN_ID_BYTES = 4
+
+# Prompt prefixes this engine core already packed and hashed, by the request id
+# whose prompt starts with them (see seed_prefix). Written by the input thread
+# right before it builds the Request and taken by the hasher's first call.
+_seeds: dict[str, tuple[array, Sequence["BlockHash"], int]] = {}
+# Ids compared between a seed and the prompt it is offered for.
+_SEED_CHECKS = 16
+
+
+def seed_prefix(
+    request_id: str, packed: array, block_hashes: Sequence["BlockHash"], shared: int
+) -> None:
+    """Offer the hasher the work already done for a prompt that request
+    ``request_id``'s prompt extends: ``packed`` is that prompt packed and
+    ``block_hashes`` its full blocks' hashes, as this hasher named them; the
+    two prompts share their first ``shared`` ids. The hasher's first call on
+    the request reuses the shared full blocks' bytes and hashes and packs and
+    hashes only the rest. Both prompts must be plain (``seedable``)."""
+    _seeds[request_id] = (packed, block_hashes, shared)
+
+
+def drop_seed(request_id: str) -> None:
+    """Forget a seed the hasher did not take (another hasher, a failed build)."""
+    _seeds.pop(request_id, None)
+
+
+def seedable(request: "Request") -> bool:
+    """Whether a request's prompt blocks are named by their bytes alone, so
+    another plain prompt with the same leading blocks has the same hashes."""
+    return _is_plain(request) and request.cache_salt is None
+
+
+def takes_seeds(request: "Request") -> bool:
+    """Whether the request's block hasher is this one, which takes seeds."""
+    return getattr(request._block_hasher, "takes_seeds", False)
 
 
 def _is_plain(request: "Request") -> bool:
@@ -124,10 +160,16 @@ def get_request_block_hasher(
             token_ids = all_token_ids
         else:
             token_ids = all_token_ids[start_token_idx:end_token_idx]
+        reused: Sequence[BlockHash] = ()
+        seed = _seeds.pop(request.request_id, None) if start_token_idx == 0 else None
         try:
-            ids = packed_prompt.pack(token_ids)
+            if seed is not None and seedable(request):
+                ids, reused = _reuse_seed(seed, token_ids, num_new_blocks)
+            else:
+                ids = packed_prompt.pack(token_ids)
         except OverflowError:
             packed = None
+            reused = ()
         else:
             if (
                 start_token_idx == 0
@@ -142,13 +184,14 @@ def get_request_block_hasher(
                 setattr(request, packed_prompt.PACKED_PROMPT, ids)
             packed = memoryview(ids).cast("B")
 
-        parent = (
-            request.block_hashes[-1]
-            if request.block_hashes
-            else kv_cache_utils.NONE_HASH
-        )
-        new_block_hashes: list[BlockHash] = []
-        for block in range(num_new_blocks):
+        new_block_hashes: list[BlockHash] = list(reused)
+        if new_block_hashes:
+            parent = new_block_hashes[-1]
+        elif request.block_hashes:
+            parent = request.block_hashes[-1]
+        else:
+            parent = kv_cache_utils.NONE_HASH
+        for block in range(len(new_block_hashes), num_new_blocks):
             block_start = start_token_idx + block * hash_block_size
             if plain and block_start > 0:
                 extra_keys = None
@@ -178,6 +221,33 @@ def get_request_block_hasher(
             new_block_hashes.append(parent)
         return new_block_hashes
 
+    def _reuse_seed(
+        seed: tuple[array, Sequence[BlockHash], int],
+        token_ids: list[int],
+        num_new_blocks: int,
+    ) -> tuple[array, Sequence[BlockHash]]:
+        """The prompt packed, and the hashes of its leading full blocks that
+        the seed already holds. Raises OverflowError for an id outside int32."""
+        packed, hashes, shared = seed
+        blocks = min(shared // hash_block_size, len(hashes), num_new_blocks)
+        if blocks == 0:
+            return packed_prompt.pack(token_ids), ()
+        reused_ids = blocks * hash_block_size
+        if len(packed) < reused_ids:
+            raise ValueError(
+                f"Prompt seed holds {len(packed)} ids, fewer than {reused_ids}."
+            )
+        checked = {reused_ids * i // _SEED_CHECKS for i in range(_SEED_CHECKS)}
+        checked.add(reused_ids - 1)
+        if any(packed[p] != token_ids[p] for p in checked):
+            raise ValueError("Prompt seed differs from the prompt it extends.")
+        ids = packed[:reused_ids]
+        tail = token_ids[reused_ids:]
+        for start in range(0, len(tail), packed_prompt.PACK_SLICE):
+            ids.fromlist(tail[start : start + packed_prompt.PACK_SLICE])
+        return ids, hashes[:blocks]
+
+    request_block_hasher.takes_seeds = True  # type: ignore[attr-defined]
     return request_block_hasher
 
 
