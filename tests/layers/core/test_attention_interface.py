@@ -421,7 +421,15 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
 class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
     """`mm_prefix_ranges` forwards only to batched RPA, never hd64 or RPA v3."""
 
-    def _call(self, mm_prefix_ranges, *, head_dim=128, rpa_func=None, shard=False):
+    def _call(
+        self,
+        mm_prefix_ranges,
+        *,
+        head_dim=128,
+        rpa_func=None,
+        shard=False,
+        page_indices_len=8,
+    ):
         q = jnp.zeros((16, 4, head_dim))
         k = jnp.zeros((16, 2, head_dim))
         kv_cache = jnp.zeros((8, 16, 2, 2, head_dim))
@@ -444,7 +452,7 @@ class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
             k,
             kv_cache,
             jnp.zeros((8,), jnp.int32),
-            jnp.zeros((8,), jnp.int32),
+            jnp.zeros((page_indices_len,), jnp.int32),
             jnp.zeros((9,), jnp.int32),
             jnp.zeros((3,), jnp.int32),
             None,
@@ -457,12 +465,14 @@ class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
 
     @parameterized.parameters(False, True)
     def test_forwards_mm_prefix_ranges_as_keyword_after_eight_operands(self, shard):
-        ranges = jnp.full((8, 4, 2), -1, jnp.int32)
+        ranges = jnp.arange(8 * 4 * 2, dtype=jnp.int32).reshape(8, 4, 2)
         seen = self._call(ranges, shard=shard)
         self.assertEqual(seen["num_args"], 8)
         forwarded = seen["kwargs"]["mm_prefix_ranges"]
         self.assertEqual(forwarded.shape, ranges.shape)
         self.assertEqual(forwarded.dtype, ranges.dtype)
+        if not shard:
+            np.testing.assert_array_equal(np.asarray(forwarded), np.asarray(ranges))
 
     def test_omits_mm_prefix_ranges_when_none(self):
         seen = self._call(None)
@@ -471,8 +481,9 @@ class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
 
     def test_hd64_rejects_mm_prefix_ranges(self):
         ranges = jnp.full((8, 4, 2), -1, jnp.int32)
+        # Non-divisible page_indices_len would trip `_live_rows` if reached.
         with self.assertRaisesRegex(NotImplementedError, "head_dim==64"):
-            self._call(ranges, head_dim=64)
+            self._call(ranges, head_dim=64, page_indices_len=5)
 
     @parameterized.parameters(False, True)
     def test_rpa_v3_rejects_mm_prefix_ranges(self, wrap_partial):
@@ -481,7 +492,7 @@ class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
         if wrap_partial:
             rpa_func = functools.partial(rpa_func, use_causal_mask=True)
         with self.assertRaisesRegex(NotImplementedError, "RPA v3"):
-            self._call(ranges, rpa_func=rpa_func)
+            self._call(ranges, rpa_func=rpa_func, page_indices_len=5)
 
 
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):

@@ -276,15 +276,13 @@ class RpaConfigs:
         """
         return self.model.max_mm_ranges if self.mode == RpaCase.MIXED else 0
 
-    @property
-    def max_steps_ub(self) -> int:
-        """Get maximum upper bound of kernel steps based on SMEM limit."""
-
+    def _raw_max_steps_ub(self, mm_ranges: int) -> int:
+        """Unclamped SMEM step upper bound for a given `mm_ranges` count."""
         fixed_bytes = 0
         fixed_bytes += self.serve.num_seqs  # kv_lens
         fixed_bytes += self.serve.num_seqs + 1  # cu_q_lens
         fixed_bytes += 2 * self.page_window_slot_len  # page_indices windows
-        fixed_bytes += 2 * self.mm_ranges * self.serve.num_seqs  # mm ranges
+        fixed_bytes += 2 * mm_ranges * self.serve.num_seqs  # mm ranges
         fixed_bytes += 3  # distribution
         fixed_bytes += self.block.batch_size  # lane_lengths
         fixed_bytes += 1  # actual_steps
@@ -311,11 +309,16 @@ class RpaConfigs:
         # which are 1D arrays (not multiplied by batch_size).
         bytes_per_step += 20
 
-        max_steps_ub = available_bytes // bytes_per_step
+        return int(available_bytes // bytes_per_step)
 
+    def _max_steps_ub_for(self, mm_ranges: int) -> int:
         num_lanes = pltpu.get_tpu_info().num_lanes
-        max_steps_ub = max(1, max_steps_ub // num_lanes) * num_lanes
-        return int(max_steps_ub)
+        return int(max(1, self._raw_max_steps_ub(mm_ranges) // num_lanes) * num_lanes)
+
+    @property
+    def max_steps_ub(self) -> int:
+        """Get maximum upper bound of kernel steps based on SMEM limit."""
+        return self._max_steps_ub_for(self.mm_ranges)
 
     @property
     def page_window_seqs(self) -> int:
@@ -562,9 +565,17 @@ class RpaConfigs:
         # Without the causal triangle, a prefill visits every KV tile for every
         # Q tile: about twice the steps. DECODE queries end the sequence, so the
         # causal bound already covers every KV tile and needs no extra room.
-        # mm ranges add a subset of those steps to a causal prefill.
-        if (not self.model.causal or self.mm_ranges) and self.mode == RpaCase.MIXED:
-            multiplier *= 2
+        # mm ranges add a subset of those steps to a causal prefill and also
+        # take SMEM out of `max_steps_ub`; scale against the no-mm `max_steps_ub`
+        # so `schedule_hbm` (`max_steps_ub * multiplier`) keeps at least 2x the
+        # causal HBM capacity.
+        if self.mode == RpaCase.MIXED:
+            if self.mm_ranges:
+                multiplier = pl.cdiv(
+                    2 * multiplier * self._max_steps_ub_for(0), self.max_steps_ub
+                )
+            elif not self.model.causal:
+                multiplier *= 2
         return multiplier
 
     def validate_inputs(
@@ -720,6 +731,16 @@ class RpaConfigs:
                 raise NotImplementedError(
                     "mm ranges support neither Context Parallel nor a partial"
                     " attention scope."
+                )
+        if self.mm_ranges:
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            if self._raw_max_steps_ub(self.mm_ranges) < num_lanes:
+                raise ValueError(
+                    f"mm_prefix_ranges table"
+                    f" ({8 * self.mm_ranges * self.serve.num_seqs} bytes for"
+                    f" num_seqs={self.serve.num_seqs} and"
+                    f" max_mm_ranges={self.mm_ranges}) leaves no SMEM room for"
+                    f" {num_lanes} schedule steps."
                 )
 
         # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz

@@ -24,12 +24,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.kernels.experimental.batched_rpa.mask_test_utils import (
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     BKV_SZ,
     BQ_SZ,
     NUM_KV_HEADS,
     NUM_Q_HEADS,
     make_cfgs,
+    patch_tpu_7x_info,
     validate_inputs,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
@@ -47,13 +48,16 @@ _EMPTY = (-1, -1)
 # - the same Q block against a later tile, which only the range reaches;
 # - two ranges that start inside one Q block, around an empty slot;
 # - no range at all;
-# - a range that runs past the sequence's last, partial tile.
+# - a range that runs past the sequence's last, partial tile;
+# - a Q block before a later tile (q_base < k_id) whose range starts mid-Q-block,
+#   so queries before the range must keep kv_iota == 0 masked (reach == -1).
 _SEQS = [
     (32, 32, 128, [(24, 100), _EMPTY, _EMPTY]),
     (32, 96, 128, [(24, 100), _EMPTY, _EMPTY]),
     (64, 64, 96, [(66, 70), _EMPTY, (74, 90)]),
     (48, 32, 64, [_EMPTY, _EMPTY, _EMPTY]),
     (96, 96, 112, [(100, 120), _EMPTY, _EMPTY]),
+    (32, 64, 128, [(42, 80), _EMPTY, _EMPTY]),
 ]
 
 
@@ -193,19 +197,44 @@ def test_end_k_idx_covers_exactly_the_keys_the_mask_allows(seed):
     ],
     ids=["noncausal", "cp", "cache_only", "new_tokens_only"],
 )
-def test_mm_ranges_reject_unsupported_features(kwargs, tpu7x_info):
+def test_mm_ranges_reject_unsupported_features(kwargs):
     with pytest.raises(NotImplementedError, match="mm ranges"):
         validate_inputs(_make_cfgs(**kwargs))
     validate_inputs(_make_cfgs(max_mm_ranges=0, **kwargs))
 
 
-def test_mm_ranges_reject_negative_count(tpu7x_info):
+def test_mm_ranges_reject_negative_count():
     with pytest.raises(ValueError, match="max_mm_ranges >= 0"):
         validate_inputs(_make_cfgs(max_mm_ranges=-1))
 
 
-def test_mm_ranges_pass_validation_with_a_sliding_window(tpu7x_info):
+def test_mm_ranges_pass_validation_with_a_sliding_window():
     validate_inputs(_make_cfgs(sliding_window=1024))
+
+
+def test_mm_ranges_reject_smem_overflow():
+    # At 1024 sequences, 41 ranges (328 KiB) exhaust the ~327 KiB schedule SMEM
+    # budget and leave no room for 128 steps; 16 ranges still fit.
+    validate_inputs(make_cfgs(1024, max_mm_ranges=16, batch_size=2))
+    with pytest.raises(ValueError, match="SMEM"):
+        validate_inputs(make_cfgs(1024, max_mm_ranges=41, batch_size=2))
+
+
+def test_mm_ranges_preserve_twice_causal_schedule_hbm_capacity():
+    kw = dict(
+        batch_size=2,
+        bkv_sz=256,
+        page_size=128,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    causal = make_cfgs(1024, max_mm_ranges=0, **kw)
+    mm = make_cfgs(1024, max_mm_ranges=32, **kw)
+    with patch_tpu_7x_info():
+        assert mm.max_steps_ub < causal.max_steps_ub
+        causal_cap = causal.max_steps_ub * causal.max_schedule_size_multiplier
+        mm_cap = mm.max_steps_ub * mm.max_schedule_size_multiplier
+        assert mm_cap >= 2 * causal_cap
+    validate_inputs(mm)
 
 
 @pytest.mark.parametrize(
@@ -218,12 +247,12 @@ def test_mm_ranges_pass_validation_with_a_sliding_window(tpu7x_info):
     ],
     ids=["2d", "wrong_seqs", "wrong_last_dim", "wrong_dtype"],
 )
-def test_wrapper_rejects_malformed_mm_prefix_ranges(bad_shape, bad_dtype, tpu7x_info):
+def test_wrapper_rejects_malformed_mm_prefix_ranges(bad_shape, bad_dtype):
     seqs = len(_SEQS)
     q = jnp.zeros((seqs * BQ_SZ, NUM_Q_HEADS, 128), jnp.bfloat16)
     k = jnp.zeros((seqs * BQ_SZ, NUM_KV_HEADS, 128), jnp.bfloat16)
     kv_cache = jnp.zeros((4, 16, 2, 2, 128), jnp.bfloat16)
-    with pytest.raises(ValueError, match="mm_prefix_ranges"):
+    with patch_tpu_7x_info(), pytest.raises(ValueError, match="mm_prefix_ranges"):
         wrapper.ragged_paged_attention(
             q,
             k,
@@ -242,8 +271,9 @@ def test_only_mixed_reads_mm_ranges():
     decode = _make_cfgs(mode=configs.RpaCase.DECODE)
     mixed = _make_cfgs()
     assert decode.mm_ranges == 0 and mixed.mm_ranges == MAX_RANGES
-    base = _make_cfgs(max_mm_ranges=0).max_schedule_size_multiplier
-    assert decode.max_schedule_size_multiplier == base
-    assert mixed.max_schedule_size_multiplier == 2 * base
+    with patch_tpu_7x_info():
+        base = _make_cfgs(max_mm_ranges=0).max_schedule_size_multiplier
+        assert decode.max_schedule_size_multiplier == base
+        assert mixed.max_schedule_size_multiplier == 2 * base
     assert "-mm" not in kernel.get_kernel_name(decode)
     assert kernel.get_kernel_name(mixed).endswith(f"-mm{MAX_RANGES}")

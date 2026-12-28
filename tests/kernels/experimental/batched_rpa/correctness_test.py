@@ -803,15 +803,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     def test_ragged_paged_attention_mm_prefix(
         self, dtype, block_sizes, kv_layout, sliding_window, distribution
     ):
-        # The tokens of each range attend to each other in both directions, so
-        # a Q tile inside a range visits KV tiles past its diagonal, up to the
-        # range's last token. Ranges cross Q block and KV tile boundaries, begin
-        # in already-cached KV (seq 2: kv_cache_len=136, range starts at 120),
-        # sit back to back, and end at the sequence's last token; a sliding
-        # window still bounds backward distance.
-        # Both q_len=1 sequences come first so distribution=(2, 2, 6) exercises
-        # the DECODE stage (cfgs.mm_ranges == 0) alongside MIXED sequences
-        # reading the flat range table at non-zero s_idx offsets.
+        # Spans cross Q/KV tiles, start in cached KV, sit back to back, and hit
+        # seq end. Putting q_len=1 decode rows first lets distribution=(2, 2, 6)
+        # exercise DECODE (mm_ranges=0) alongside MIXED at non-zero s_idx.
         seq_lens = [(1, 129), (1, 18), (192, 328), (64, 64), (7, 300), (130, 515)]
         mm_prefix_ranges = [
             [],

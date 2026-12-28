@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.kernels.experimental.batched_rpa.mask_test_utils import (
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     BKV_SZ,
     BQ_SZ,
     NUM_KV_HEADS,
@@ -199,22 +199,22 @@ def test_decode_end_k_idx_unchanged_by_noncausal():
     ],
     ids=["cp", "cache_only", "new_tokens_only"],
 )
-def test_noncausal_rejects_unsupported_features(kwargs, tpu7x_info):
+def test_noncausal_rejects_unsupported_features(kwargs):
     with pytest.raises(NotImplementedError, match="Non-causal"):
         validate_inputs(_make_cfgs(causal=False, **kwargs))
     validate_inputs(_make_cfgs(causal=True, **kwargs))
 
 
-def test_noncausal_full_scope_passes_validation(tpu7x_info):
+def test_noncausal_full_scope_passes_validation():
     validate_inputs(_make_cfgs(causal=False))
 
 
-def test_noncausal_accepts_sliding_window(tpu7x_info):
+def test_noncausal_accepts_sliding_window():
     validate_inputs(_make_cfgs(causal=False, sliding_window=128))
 
 
 @pytest.mark.parametrize("sliding_window", [0, -1])
-def test_rejects_non_positive_sliding_window(sliding_window, tpu7x_info):
+def test_rejects_non_positive_sliding_window(sliding_window):
     with pytest.raises(ValueError, match="sliding_window > 0"):
         validate_inputs(_make_cfgs(causal=True, sliding_window=sliding_window))
     with pytest.raises(ValueError, match="sliding_window > 0"):

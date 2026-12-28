@@ -503,18 +503,6 @@ def sharded_ragged_paged_attention(
             "kv_update_only is only implemented in the RPA v3 kernel with "
             "head_dim != 64; run a normal attention call to write the K/V."
         )
-
-    if use_hd64 or rpa_func is ragged_paged_attention:
-        # Both scalar-prefetch the whole page table; the batched kernel reads it
-        # from HBM in windows.
-        kv_lens, page_indices, cu_q_lens, distribution = _live_rows(
-            q.shape[0], kv_lens, page_indices, cu_q_lens, distribution
-        )
-
-    args = (q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution)
-    if attention_sink is not None:
-        in_specs += (P("model"),)
-        args += (attention_sink,)
     if mm_prefix_ranges is not None:
         if use_hd64:
             raise NotImplementedError(
@@ -528,6 +516,19 @@ def sharded_ragged_paged_attention(
                 "mm_prefix_ranges is only supported by the batched RPA kernel, "
                 "not RPA v3."
             )
+
+    if use_hd64 or rpa_func is ragged_paged_attention:
+        # Both scalar-prefetch the whole page table; the batched kernel reads it
+        # from HBM in windows.
+        kv_lens, page_indices, cu_q_lens, distribution = _live_rows(
+            q.shape[0], kv_lens, page_indices, cu_q_lens, distribution
+        )
+
+    args = (q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution)
+    if attention_sink is not None:
+        in_specs += (P("model"),)
+        args += (attention_sink,)
+    if mm_prefix_ranges is not None:
         in_specs += (P(None, None, None),)
         args += (mm_prefix_ranges,)
 

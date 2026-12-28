@@ -648,8 +648,14 @@ def ragged_paged_attention(
             inclusive (first, last) positions of each image or video soft-token
             span, sorted and disjoint; (-1, -1) in unused slots. A query inside
             a span also attends to the span's later keys up to the sequence's
-            valid KV length; a sliding window still bounds backward distance.
-            Spans may begin in already-cached KV.
+            valid KV length. Spans may begin in already-cached KV. Ranges apply
+            only to MIXED sequences (`[distribution[0], distribution[2])`);
+            `RpaCase.DECODE` (`[0, distribution[0])`) ignores them, so callers
+            must not place sequences with active prompt spans in DECODE. With a
+            `sliding_window`, the kernel implements only the clamped rule
+            (`(causal OR span) AND window`), trimming early keys past the
+            window; a caller expecting the unclamped rule (`(causal AND window)
+            OR span`) must not pass a span longer than `sliding_window`.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
