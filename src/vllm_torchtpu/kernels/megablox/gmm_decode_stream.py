@@ -52,6 +52,8 @@ from vllm_torchtpu.kernels.megablox import scale_pairs
 _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
+_SUBLANES = 8  # f32 rows per vreg
+_LANES = 128
 _ACT_COLS = 512  # columns per activation / output-merge step
 _COLD_ROWS = 32  # entry rows above which fold compact 3 rolls a bucket (rare at decode)
 _WARM_ROWS = 64  # compact 3 buckets up to this many rows unroll their column loop by 2
@@ -242,7 +244,8 @@ def _stream(
     o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries (None, fold)
     cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab (None, fold)
     w_ref,  # VMEM [slots, chunk, N] fp4
-    s_ref,  # VMEM [slots, chunk / 128, N or N / 2] as s1
+    s_ref,  # VMEM [slots, chunk / 128, N or N / 2] as s1, or lane-tiled
+    #         (_scale_scratch)
     ent_ref,  # SMEM [3, max entries] int32: group, first row, rows
     cnt_ref,  # SMEM [3] int32: entries, out DMA rows of entry slot 0 / 1
     wsem,  # DMA [slots, 2]
@@ -273,6 +276,7 @@ def _stream(
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
     level = 0 if fold is None else fold.compact
+    tiled = s_ref.ndim == 4
 
     def rolled(mb) -> bool:
         """Whether bucket mb runs its per-entry steps as loops."""
@@ -349,15 +353,25 @@ def _stream(
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
         else:
             w_hbm, s_hbm, r = w2_hbm, s2_hbm, jnp.where(c < c1, 0, c - c1)
+        s_rows = s_hbm.at[e, pl.ds(r * kbc, kbc), 0]
+        if tiled:  # one copy per 128-lane column tile
+            s_copies = [
+                pltpu.make_async_copy(
+                    s_rows.at[:, pl.ds(j * _LANES, _LANES)],
+                    s_ref.at[slot, j, pl.ds(0, kbc)],
+                    wsem.at[slot, 1],
+                )
+                for j in range(s_ref.shape[1])
+            ]
+        else:
+            s_copies = [pltpu.make_async_copy(s_rows, s_ref.at[slot], wsem.at[slot, 1])]
         return (
             pltpu.make_async_copy(
                 w_hbm.at[e, pl.ds(pl.multiple_of(r * chunk, chunk), chunk)],
                 w_ref.at[slot],
                 wsem.at[slot, 0],
             ),
-            pltpu.make_async_copy(
-                s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
-            ),
+            *s_copies,
         )
 
     def start_chunk(t):
@@ -429,10 +443,22 @@ def _stream(
 
         def scales(c0, blocks, high):
             """f32 scales of the chunk's quant blocks `blocks`, columns c0 to
-            c0+255 (c0 counted within its half when packed and `high`)."""
-            if not packed:
-                return s_slot[blocks, pl.ds(c0, _NCOL)]
-            return scale_pairs.unpack_half(s_slot[blocks, pl.ds(c0, _NCOL)], high)
+            c0+255 (c0 counted within its half when packed and `high`). With
+            lane-tiled scales an int `blocks` reads that block's row onto all
+            8 sublanes (a stride-0 load: no in-register sublane broadcast)."""
+            if tiled:
+                tile = c0 // _LANES
+                rows = (
+                    pl.ds(blocks, _SUBLANES, stride=0)
+                    if isinstance(blocks, int)
+                    else pl.ds(0, kbc)
+                )
+                words = jnp.concatenate(
+                    [s_slot[tile + i, rows, :] for i in (0, 1)], axis=1
+                )
+            else:
+                words = s_slot[blocks, pl.ds(c0, _NCOL)]
+            return scale_pairs.unpack_half(words, high) if packed else words
 
         def col_block(c0, high):
             s0 = c0 - n // 2 if high else c0  # c0 within its scale half
@@ -455,8 +481,20 @@ def _stream(
                         w.astype(jnp.float8_e4m3fn),
                         preferred_element_type=jnp.float32,
                     )
-                    # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
+                    if tiled:
+                        # [8, 256] rows of one scale row, one product per
+                        # 8-row group (same products).
+                        sc = scales(s0, kb, high)
+                        acc = jnp.concatenate(
+                            [
+                                acc[g : g + _SUBLANES] + blk[g : g + _SUBLANES] * sc
+                                for g in range(0, mb, _SUBLANES)
+                            ],
+                            axis=0,
+                        )
+                    else:
+                        # [1, 256] row, broadcast over the rows (same products).
+                        acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
             a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
 
         if level >= 3 and mb > _COLD_ROWS and w_all is None:
@@ -1180,6 +1218,19 @@ def gmm_decode_stream_mlp(
     )
 
 
+def _scale_scratch(slots, blocks, cols, dtype, tiled):
+    """VMEM for the ring's block scales: [slots, blocks, cols], or with
+    ``tiled`` (bf16-pair scales only) lane-tiled [slots, cols / 128,
+    blocks rounded to 8, 128], one 128-lane column tile per leading index,
+    so a scale row reads onto every sublane with a stride-0 load (those need
+    a 128-lane base memref)."""
+    if tiled and dtype == scale_pairs.PACKED_DTYPE and cols % _LANES == 0:
+        return pltpu.VMEM(
+            (slots, cols // _LANES, _gmm.align_to(blocks, 8), _LANES), dtype
+        )
+    return pltpu.VMEM((slots, blocks, cols), dtype)
+
+
 def _stream_scale(scale: jax.Array) -> jax.Array:
     """f32, or bf16 pairs as stored (the kernel widens them in VMEM)."""
     return scale if scale_pairs.is_packed(scale) else scale.astype(jnp.float32)
@@ -1367,7 +1418,11 @@ def gmm_decode_stream_fold(
                 pltpu.VMEM((tp, rcap), dtype),
                 pltpu.VMEM((ost_slots, num_tokens, cols), dtype),
                 pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // qb, s_cols), rhs1_scale.dtype),
+                # Interpret mode has no stride-0 reads.
+                _scale_scratch(
+                    slots, chunk_rows // qb, s_cols, rhs1_scale.dtype,
+                    tiled=not interpret,
+                ),
                 pltpu.SMEM((3, max_ent), jnp.int32),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((slots, 2)),
