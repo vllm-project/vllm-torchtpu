@@ -349,6 +349,9 @@ def test_ubench_eval_workflow_dispatch_validation(
         (f"```\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
         (f"    /ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
         (f"\t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
+        (f" \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
+        (f"  \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
+        (f"   \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
         (f"> quoted\u2028/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
         # Multiple command lines.
         (

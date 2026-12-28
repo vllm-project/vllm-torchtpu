@@ -215,8 +215,8 @@ jobs:
                           fence_len = 0
                       continue
 
-                  # CommonMark indented code blocks (4+ spaces or leading tab).
-                  if raw_line.startswith(("    ", "\t")):
+                  # CommonMark indented code blocks (4+ columns, including 1-3 spaces + tab).
+                  if raw_line.expandtabs(4).startswith("    "):
                       continue
 
                   stripped = raw_line.strip(" \t")
