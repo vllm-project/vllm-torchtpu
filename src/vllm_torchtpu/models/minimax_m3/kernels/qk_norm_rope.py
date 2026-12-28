@@ -35,6 +35,7 @@ same bits as an XLA convert of the kernel's output, without its own pass.
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -72,6 +73,75 @@ _STACK_ROWS = 1088
 _STACK_TILE = 16
 
 
+def _norm_rope_head(x, cos, sin, weight, partner, rotary_dim, eps):
+    """One head's rows ``x [rows, D]`` RMS-normed with its ``1 + w`` row
+    ``weight [1, D]`` (f32, rounded to x's dtype), then NeoX-rotated on its
+    first ``rotary_dim`` lanes by ``cos`` / ``sin [rows, D]`` (f32, from
+    ``factors``) with the partner lanes ``partner [D, D]`` moved on the MXU;
+    rounded once to x's dtype."""
+    dtype = x.dtype
+    x = x.astype(jnp.float32)
+    variance = jnp.mean(x * x, axis=1, keepdims=True)
+    x = x * jax.lax.rsqrt(variance + eps) * weight
+    n = x.astype(dtype)
+    swapped = jnp.dot(
+        n.astype(jnp.bfloat16), partner, preferred_element_type=jnp.float32
+    )
+    n = n.astype(jnp.float32)
+    lane = jax.lax.broadcasted_iota(jnp.int32, cos.shape, 1)
+    return jnp.where(lane < rotary_dim, n * cos + swapped * sin, n).astype(dtype)
+
+
+def _cos_sin(cos_sin, factors_ref):
+    """``cos_sin [rows, rotary_dim]`` -> the cos and signed-sin factors
+    ``[rows, D]`` f32 of every lane (exact 0 / +-1 MXU products)."""
+    cos_sin = cos_sin.astype(jnp.bfloat16)
+    dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
+    return dot(cos_sin, factors_ref[0]), dot(cos_sin, factors_ref[1])
+
+
+class RowNormRope(NamedTuple):
+    """`ag_matmul_e4m3.ag_matmul` epilogue: the norm + rope of `_kernel`
+    (the same code, so the same bits as this kernel on the matmul's bf16
+    output) of the output heads at columns ``cols`` (``head_dim`` wide),
+    head i normed with row ``rows[i]`` of the weight table; the other
+    columns pass through. Its row operand is the rows' ``cos_sin [T,
+    rotary_dim]``, its constants `epilogue_constants`."""
+
+    cols: tuple[int, ...]
+    rows: tuple[int, ...]
+    head_dim: int
+    eps: float
+
+    def __call__(self, out_ref, row_refs, const_refs):
+        (cs_ref,) = row_refs
+        weight_ref, partner_ref, factors_ref = const_refs
+        cos, sin = _cos_sin(cs_ref[...], factors_ref)
+        rotary_dim = cs_ref.shape[1]
+        d = self.head_dim
+        for col, row in zip(self.cols, self.rows):
+            out_ref[:, col : col + d] = _norm_rope_head(
+                out_ref[:, col : col + d],
+                cos,
+                sin,
+                weight_ref[pl.ds(row, 1), :],
+                partner_ref[...],
+                rotary_dim,
+                self.eps,
+            )
+
+
+def epilogue_constants(weight: jax.Array, head_dim: int, rotary_dim: int):
+    """`RowNormRope`'s constants: the f32 weight table, the partner and
+    factor matrices."""
+    partner, factors = _rope_matrices(head_dim, rotary_dim)
+    return (
+        weight.astype(jnp.float32),
+        jnp.asarray(partner, jnp.bfloat16),
+        jnp.asarray(factors, jnp.bfloat16),
+    )
+
+
 def _kernel(
     qkv_ref,
     cos_sin_ref,
@@ -96,9 +166,7 @@ def _kernel(
     dtype = qkv_ref.dtype
     rows = qkv_ref.shape[0]
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
-    cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
-    cos = dot(cos_sin, factors_ref[0])
-    sin = dot(cos_sin, factors_ref[1])
+    cos, sin = _cos_sin(cos_sin_ref[...], factors_ref)
     lane = jax.lax.broadcasted_iota(jnp.int32, cos.shape, 1)
     per_pass = max(1, _STACK_ROWS // rows) if rows % _STACK_TILE == 0 else 1
 
