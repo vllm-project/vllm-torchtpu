@@ -4160,6 +4160,11 @@ class TPURaidenConnectorWorker:
                         else dist_utils.get_stage3_load_wire_cap_pages()
                     ),
                     load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
+                    sync_unpack=(
+                        dist_utils.get_stage3_sync_unpack_enabled()
+                        and not self.is_producer
+                        and self._stage3_sharded_consumer()
+                    ),
                 )
             else:
                 raw_pools = [
@@ -4242,6 +4247,11 @@ class TPURaidenConnectorWorker:
                         else dist_utils.get_stage3_load_wire_cap_pages()
                     ),
                     load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
+                    sync_unpack=(
+                        dist_utils.get_stage3_sync_unpack_enabled()
+                        and not self.is_producer
+                        and self._stage3_sharded_consumer()
+                    ),
                 )
         else:
             manifest = raw_manifest
@@ -9221,6 +9231,7 @@ class TPURaidenConnectorWorker:
                     finished_req_ids=finished_req_ids
                 )
             self._stage3_load_drained_this_step = False
+            self._flush_stage3_synced_outcomes()
         done_sending = self._done_sending
         if self.is_producer and self._raiden_stage3_enabled():
             done_sending = done_sending - self._stage3_reported_sends
@@ -9333,6 +9344,122 @@ class TPURaidenConnectorWorker:
             failed_recving=failed_recving,
         )
 
+    def _flush_stage3_synced_outcomes(self) -> None:
+        if (
+            self.is_producer
+            or self._stage3_packed is None
+            or not self._stage3_packed.sync_unpack
+        ):
+            return
+        synced_done, synced_failed, synced_aborted = (
+            self._stage3_packed.flush_synced_outcomes(
+                finished_loads_pending_cleanup=(
+                    self._stage3_finished_loads_pending_cleanup
+                ),
+                load_block_ids=self._load_block_ids,
+            )
+        )
+        synced_ok = [*synced_done, *synced_aborted]
+        if not synced_ok and not synced_failed:
+            return
+        self._stage3_terminal_loads.update(synced_ok)
+        self._stage3_terminal_loads.update(synced_failed)
+        direct_done, direct_failed = self._stage3_apply_consumer_recv_terminals(
+            synced_ok, synced_failed
+        )
+        self._done_recving.update(direct_done)
+        newly_failed = set(direct_failed) - self._failed_recving
+        self._failed_recving.update(direct_failed)
+        for req_id in newly_failed:
+            blocks = self._load_block_ids.get(req_id)
+            if blocks:
+                self._failed_block_ids.update(blocks)
+        if direct_failed:
+            logger.error(
+                "TPURaidenConnectorWorker rank%d --> failed_recving=%s",
+                self.tp_rank,
+                direct_failed,
+            )
+
+    def _stage3_apply_consumer_recv_terminals(
+        self,
+        done_recving: Sequence[str],
+        failed_recving: Sequence[str],
+    ) -> tuple[list[str], list[str]]:
+        direct_done_recving: list[str] = []
+        for req_id in done_recving:
+            if req_id in self._stage3_recv_slice_to_base:
+                self._apply_stage3_recv_slice_outcome(req_id, failed=False)
+            else:
+                direct_done_recving.append(req_id)
+        direct_failed_recving: list[str] = []
+        for req_id in failed_recving:
+            if req_id in self._stage3_recv_slice_to_base:
+                source_req_id = self._stage3_source_request_id(req_id)
+                logger.error(
+                    "Stage-3 receiver slice native transfer failed req_id=%s "
+                    "destination_req_id=%s uuid=%s",
+                    source_req_id,
+                    req_id,
+                    self._stage3_submitted_loads.get(req_id, "unknown"),
+                )
+                self._apply_stage3_recv_slice_outcome(req_id, failed=True)
+            else:
+                direct_failed_recving.append(req_id)
+        return direct_done_recving, direct_failed_recving
+
+    def _log_stage3_consumer_wire_outcomes(
+        self,
+        done_recving: Sequence[str],
+        failed_recving: Sequence[str],
+    ) -> None:
+        for req_id in done_recving:
+            uuid = self._stage3_submitted_loads.get(req_id)
+            num_tokens = self._stage3_submitted_load_tokens.get(req_id)
+            source_req_id = self._stage3_source_request_id(req_id)
+            if (
+                req_id not in self._reported_recving
+                and uuid is not None
+                and num_tokens is not None
+            ):
+                start_time = self._stage3_load_start_times.get(req_id)
+                latency_ms = None
+                if start_time is not None:
+                    latency_ms = (time.perf_counter() - start_time) * 1000
+                with TraceAnnotation(
+                    "KV_Cache_Decode_Recv_Complete",
+                    uuid=uuid,
+                    request_id=str(req_id),
+                    source_req_id=str(source_req_id),
+                    num_tokens=num_tokens,
+                    reshard_e2e_latency_ms=(
+                        round(latency_ms, 3) if latency_ms is not None else 0.0
+                    ),
+                ):
+                    logger.info(
+                        "%s",
+                        json.dumps(
+                            {
+                                "event": "raiden_stage3_receiver_complete",
+                                "req_id": source_req_id,
+                                "destination_req_id": req_id,
+                                "uuid": uuid,
+                                "num_tokens": num_tokens,
+                                "reshard_e2e_latency_ms": latency_ms,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+        for req_id in failed_recving:
+            source_req_id = self._stage3_source_request_id(req_id)
+            logger.error(
+                "Stage-3 receiver native transfer failed req_id=%s "
+                "destination_req_id=%s uuid=%s",
+                source_req_id,
+                req_id,
+                self._stage3_submitted_loads.get(req_id, "unknown"),
+            )
+
     def _poll_finished(self, engine: "KVCacheManager") -> None:
         if (
             not self.is_producer
@@ -9444,9 +9571,27 @@ class TPURaidenConnectorWorker:
                 failed_recving = list(set(failed_recving) | expired_uncertain)
                 for req_id in expired_uncertain:
                     self._stage3_pending_controller_failures.pop(req_id, None)
+            if self._stage3_packed is not None and self._stage3_packed.sync_unpack:
+                buf_done, buf_failed, done_recving, failed_recving = (
+                    self._stage3_packed.record_wire_outcomes(
+                        tp_rank=self.tp_rank,
+                        done_recving=done_recving,
+                        failed_recving=failed_recving,
+                        expired_uncertain=expired_uncertain,
+                        finished_loads_pending_cleanup=(
+                            self._stage3_finished_loads_pending_cleanup
+                        ),
+                    )
+                )
+                self._log_stage3_consumer_wire_outcomes(
+                    [r for r in buf_done if r not in self._stage3_recv_slice_to_base],
+                    [r for r in buf_failed if r not in self._stage3_recv_slice_to_base],
+                )
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
-            if self._stage3_packed is not None:
+            if self._stage3_packed is not None and (
+                not self._stage3_packed.sync_unpack or done_recving or failed_recving
+            ):
                 self._stage3_packed.handle_transfer_outcomes(
                     done_recving=done_recving,
                     failed_recving=failed_recving,
@@ -9454,28 +9599,9 @@ class TPURaidenConnectorWorker:
                     finished_loads_pending_cleanup=self._stage3_finished_loads_pending_cleanup,
                     load_block_ids=self._load_block_ids,
                 )
-            direct_done_recving: list[str] = []
-            for req_id in done_recving:
-                if req_id in self._stage3_recv_slice_to_base:
-                    self._apply_stage3_recv_slice_outcome(req_id, failed=False)
-                else:
-                    direct_done_recving.append(req_id)
-            direct_failed_recving: list[str] = []
-            for req_id in failed_recving:
-                if req_id in self._stage3_recv_slice_to_base:
-                    source_req_id = self._stage3_source_request_id(req_id)
-                    logger.error(
-                        "Stage-3 receiver slice native transfer failed req_id=%s "
-                        "destination_req_id=%s uuid=%s",
-                        source_req_id,
-                        req_id,
-                        self._stage3_submitted_loads.get(req_id, "unknown"),
-                    )
-                    self._apply_stage3_recv_slice_outcome(req_id, failed=True)
-                else:
-                    direct_failed_recving.append(req_id)
-            done_recving = direct_done_recving
-            failed_recving = direct_failed_recving
+            done_recving, failed_recving = self._stage3_apply_consumer_recv_terminals(
+                done_recving, failed_recving
+            )
         wire_done_sending: set[str] = set()
         wire_sender_failures: set[str] = set()
         wire_cancelled_sends: set[str] = set()
@@ -9568,52 +9694,7 @@ class TPURaidenConnectorWorker:
                     transfer_rank,
                 )
         elif self._raiden_stage3_enabled():
-            for req_id in done_recving:
-                uuid = self._stage3_submitted_loads.get(req_id)
-                num_tokens = self._stage3_submitted_load_tokens.get(req_id)
-                source_req_id = self._stage3_source_request_id(req_id)
-                if (
-                    req_id not in self._reported_recving
-                    and uuid is not None
-                    and num_tokens is not None
-                ):
-                    start_time = self._stage3_load_start_times.get(req_id)
-                    latency_ms = None
-                    if start_time is not None:
-                        latency_ms = (time.perf_counter() - start_time) * 1000
-                    with TraceAnnotation(
-                        "KV_Cache_Decode_Recv_Complete",
-                        uuid=uuid,
-                        request_id=str(req_id),
-                        source_req_id=str(source_req_id),
-                        num_tokens=num_tokens,
-                        reshard_e2e_latency_ms=(
-                            round(latency_ms, 3) if latency_ms is not None else 0.0
-                        ),
-                    ):
-                        logger.info(
-                            "%s",
-                            json.dumps(
-                                {
-                                    "event": "raiden_stage3_receiver_complete",
-                                    "req_id": source_req_id,
-                                    "destination_req_id": req_id,
-                                    "uuid": uuid,
-                                    "num_tokens": num_tokens,
-                                    "reshard_e2e_latency_ms": latency_ms,
-                                },
-                                sort_keys=True,
-                            ),
-                        )
-            for req_id in failed_recving:
-                source_req_id = self._stage3_source_request_id(req_id)
-                logger.error(
-                    "Stage-3 receiver native transfer failed req_id=%s "
-                    "destination_req_id=%s uuid=%s",
-                    source_req_id,
-                    req_id,
-                    self._stage3_submitted_loads.get(req_id, "unknown"),
-                )
+            self._log_stage3_consumer_wire_outcomes(done_recving, failed_recving)
         if self.is_producer and self._raiden_stage3_enabled():
             for req_id in wire_done_sending | wire_sender_failures:
                 self._stage3_terminal_cleanup[req_id] = True

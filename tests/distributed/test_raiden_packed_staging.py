@@ -5756,12 +5756,13 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         )
 
     @pytest.mark.parametrize("supported", [True, False])
+    @pytest.mark.parametrize("draft_swa_cap", [True, False])
     def test_consumer_admit_wires_window_srpt_and_capability_gate(
-        self, monkeypatch, supported: bool
+        self, monkeypatch, supported: bool, draft_swa_cap: bool
     ):
         """Production ``_admit_raiden_minimax_kv_cache`` consumer path wires
-        SRPT + ``dst_window_blocks`` and clamps windowing to 0 when the
-        installed ``tpu-sync`` wheel lacks ``SUPPORTS_DST_WINDOW_BLOCKS``."""
+        SRPT, ``dst_window_blocks``, ``sync_unpack``, and clamps windowing to 0
+        when ``tpu-sync`` lacks ``SUPPORTS_DST_WINDOW_BLOCKS``."""
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
             KVCacheConfig,
@@ -5781,17 +5782,21 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
         monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_WIRE_DMA", "0")
-        monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "1")
+        monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "1" if draft_swa_cap else "0")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES", "256")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES", "512")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S", "0.75")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SYNC_UNPACK", "1" if supported else "0")
+        monkeypatch.delenv("TPU_RAIDEN_INLINE_LOAD", raising=False)
         monkeypatch.setattr(tc, "_dst_window_blocks_supported", lambda: supported)
 
         cfg = minimax_m3_vllm_config(
             is_producer=False, block_size=128, dcp_size=8, packed_staging_rows=128
         )
-        cfg.kv_transfer_config.kv_connector_extra_config["draft_kv_swa_cap"] = True
+        cfg.kv_transfer_config.kv_connector_extra_config["draft_kv_swa_cap"] = (
+            draft_swa_cap
+        )
         caches = minimax_m3_named_kv_caches(
             num_blocks=16, num_layers=1, num_draft_layers=2
         )
@@ -5839,6 +5844,8 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         worker.vllm_config = cfg
         worker.is_producer = False
         worker.dp_rank = 0
+        worker.tp_size = 8
+        worker._stage3_kimi = False
         worker._stage3_all_gather = tc.ShmObjectAllGather()
         worker._raiden_transfer_engine = None
         worker.named_kv_caches = caches
@@ -5889,9 +5896,13 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         assert admitted.load_wire_cap_pages == 512
         assert admitted.load_srpt_max_wait_s == 0.75
         assert admitted.dst_window_blocks == (64 if supported else 0)
-        assert admitted.draft_rows is not None
-        first_draft = admitted.draft_rows.take(1)
-        assert first_draft == ([127] if supported else [0])
+        assert admitted.sync_unpack is supported
+        if draft_swa_cap:
+            assert admitted.draft_rows is not None
+            first_draft = admitted.draft_rows.take(1)
+            assert first_draft == ([127] if supported else [0])
+        else:
+            assert admitted.draft_rows is None
 
     def test_producer_sender_failure_quarantines_send_rows_until_ttl(self, monkeypatch):
         now_box = [3000.0]
@@ -6033,5 +6044,555 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
             "TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES",
             "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES",
             "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S",
+            "TPU_RAIDEN_STAGE3_SYNC_UNPACK",
         ):
             assert var in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+class TestStage3SyncUnpack:
+    """TP-synchronized Stage-3 packed unpack (TPU_RAIDEN_STAGE3_SYNC_UNPACK)."""
+
+    @staticmethod
+    def _make_pair(
+        monkeypatch, *, rows: int = 16, dst_window_blocks: int = 0
+    ) -> tuple[
+        PackedStage3StagingController, PackedStage3StagingController, list[bool]
+    ]:
+        fence_retired = [False]
+        monkeypatch.setattr(ps, "synchronize_tensors", lambda pools, wait=True: None)
+        monkeypatch.setattr(ps, "record_fence_event", lambda: "evt")
+        monkeypatch.setattr(ps, "event_is_retired", lambda _e: fence_retired[0])
+        r0 = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(rows),
+            dst_window_blocks=dst_window_blocks,
+            sync_unpack=True,
+        )
+        r1 = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p1"]),
+            rows=StagingRows(rows),
+            dst_window_blocks=dst_window_blocks,
+            sync_unpack=True,
+        )
+        return r0, r1, fence_retired
+
+    @staticmethod
+    def _run_symmetric_exchange(
+        ctrls: list[PackedStage3StagingController],
+        call_rank: Any,
+    ) -> list[Any]:
+        """Run ``call_rank(rank)`` concurrently on all ranks with a real
+        barrier-backed ``_all_gather`` that exchanges each rank's actual
+        payload (never ignoring ``obj``)."""
+        import threading
+
+        world_size = len(ctrls)
+        barrier = threading.Barrier(world_size)
+        slot: list[Any] = [None] * world_size
+
+        def _make_gather(rank: int):
+            def _gather(_group: Any, obj: Any) -> list[Any]:
+                slot[rank] = obj
+                barrier.wait(timeout=5.0)
+                gathered = list(slot)
+                barrier.wait(timeout=5.0)
+                return gathered
+
+            return _gather
+
+        for rank, ctrl in enumerate(ctrls):
+            ctrl._all_gather = _make_gather(rank)  # type: ignore[assignment]
+
+        results: list[Any] = [None] * world_size
+        errors: list[BaseException] = []
+
+        def _runner(rank: int) -> None:
+            try:
+                results[rank] = call_rank(rank)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_runner, args=(r,)) for r in range(world_size)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "symmetric TP exchange deadlocked"
+        if errors:
+            raise errors[0]
+        return results
+
+    @classmethod
+    def _sync_pair(
+        cls,
+        r0: PackedStage3StagingController,
+        r1: PackedStage3StagingController,
+        *,
+        reclaim_delay_s: float = 60.0,
+    ) -> None:
+        """Runs one real barrier-backed 2-rank SHM all-gather step."""
+
+        class _Grp:
+            world_size = 2
+
+        ctrls = [r0, r1]
+        cls._run_symmetric_exchange(
+            ctrls,
+            lambda rank: ctrls[rank].sync_consumer_retirements(
+                tp_group=_Grp(), tp_rank=rank, reclaim_delay_s=reclaim_delay_s
+            ),
+        )
+
+    @staticmethod
+    def _make_worker_pair(
+        monkeypatch, *, rows: int = 8, overlap: bool = True
+    ) -> tuple[list[TPURaidenConnectorWorker], list[MagicMock], list[bool]]:
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "2")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "2")
+        monkeypatch.setenv(
+            "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN", "1" if overlap else "0"
+        )
+
+        fence_retired = [True]
+        monkeypatch.setattr(ps, "synchronize_tensors", lambda pools, wait=True: None)
+        monkeypatch.setattr(ps, "record_fence_event", lambda: "evt")
+        monkeypatch.setattr(ps, "event_is_retired", lambda _e: fence_retired[0])
+
+        class _Grp:
+            world_size = 2
+
+        workers: list[TPURaidenConnectorWorker] = []
+        engines: list[MagicMock] = []
+        for rank in (0, 1):
+            monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda r=rank: r)
+            monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 2)
+            w = TPURaidenConnectorWorker(
+                minimax_m3_vllm_config(
+                    is_producer=False, tp_size=2, packed_staging_rows=rows
+                )
+            )
+            w.tp_rank = rank
+            w.tp_size = 2
+            eng = MagicMock()
+            eng.poll_stats.return_value = ([], [], [])
+            w._raiden_transfer_engine = eng
+            w._stage3_tp_group = lambda: _Grp()  # type: ignore[method-assign]
+            w._stage3_packed = PackedStage3StagingController(
+                tag=TAG_MM3_PACKED,
+                staging=MagicMock(pools=[f"p{rank}"]),
+                rows=StagingRows(rows),
+                sync_unpack=True,
+            )
+            workers.append(w)
+            engines.append(eng)
+        return workers, engines, fence_retired
+
+    @staticmethod
+    def _arm_worker_req(
+        workers: list[TPURaidenConnectorWorker], req_id: str, blocks: list[int]
+    ) -> list[int]:
+        assert workers[0]._stage3_packed is not None
+        dst = workers[0]._stage3_packed.rows.take(len(blocks))
+        assert dst is not None
+        for w in workers:
+            assert w._stage3_packed is not None
+            w._stage3_packed.recv_rows[req_id] = list(dst)
+            w._load_block_ids[req_id] = list(blocks)
+            w._stage3_submitted_loads[req_id] = 777
+            w._stage3_submitted_load_tokens[req_id] = len(blocks) * 512
+            w._stage3_controller_accepted.add(req_id)
+            w._stage3_source_req_ids[req_id] = f"src-{req_id}"
+            w._stage3_destination_req_ids[f"src-{req_id}"] = req_id
+        return dst
+
+    def test_sync_unpack_waits_for_slowest_rank_and_unpacks_in_lockstep(
+        self, monkeypatch
+    ):
+        r0, r1, fence_retired = self._make_pair(monkeypatch, rows=16)
+        blocks = {"reqA": [10, 11, 12]}
+        dst_rows = r0.rows.take(3)
+        assert dst_rows is not None
+        r0.recv_rows["reqA"] = list(dst_rows)
+        r1.recv_rows["reqA"] = list(dst_rows)
+
+        # Step 1: only r1 completes wire receipt; neither rank may unpack yet.
+        b_done, b_fail, p_done, p_fail = r1.record_wire_outcomes(
+            tp_rank=1,
+            done_recving=["reqA"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        assert (b_done, b_fail, p_done, p_fail) == (["reqA"], [], [], [])
+        assert "reqA" not in r1.pending_local_active_loads(1)
+        assert "reqA" in r0.pending_local_active_loads(0)
+        assert r0.staging.unpack.call_count == 0
+        assert r1.staging.unpack.call_count == 0
+
+        self._sync_pair(r0, r1)
+        assert r0.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], [], [])
+        assert r1.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], [], [])
+        assert r0.staging.unpack.call_count == 0
+        assert r1.staging.unpack.call_count == 0
+        # After gather, r1 is still excluded from wire-active loads.
+        assert "reqA" not in r1.pending_local_active_loads(1)
+        assert "reqA" in r0.pending_local_active_loads(0)
+
+        # Step 2: r0 finishes wire receipt; both ranks unpack on the same step.
+        assert r0.record_wire_outcomes(
+            tp_rank=0,
+            done_recving=["reqA"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        ) == (["reqA"], [], [], [])
+        self._sync_pair(r0, r1)
+        assert r0.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == (["reqA"], [], [])
+        assert r1.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == (["reqA"], [], [])
+        assert r0.staging.unpack.call_count == 1
+        assert r1.staging.unpack.call_count == 1
+        assert r0.staging.unpack.call_args.args == (dst_rows, [10, 11, 12])
+        assert r1.staging.unpack.call_args.args == (dst_rows, [10, 11, 12])
+        assert r0.rows.num_free == 13
+
+        # Step 3: fence retires -> next sync returns rows cleanly.
+        fence_retired[0] = True
+        self._sync_pair(r0, r1)
+        assert r0.rows.num_free == 16
+        assert not r0.recv_rows and not r1.recv_rows
+
+    def test_sync_unpack_failure_precedence_and_uncertain_quarantine(self, monkeypatch):
+        """Failure beats done if both appear on the same poll, and
+        expired_uncertain quarantines rows even with dst_window_blocks=0."""
+        r0, r1, _ = self._make_pair(monkeypatch, rows=16, dst_window_blocks=0)
+        rows_b = r0.rows.take(2)
+        rows_u = r0.rows.take(3)
+        assert rows_b is not None and rows_u is not None
+        for ctrl in (r0, r1):
+            ctrl.recv_rows["reqBoth"] = list(rows_b)
+            ctrl.recv_rows["reqUnc"] = list(rows_u)
+
+        # reqBoth appears in BOTH done_recving and failed_recving on r1.
+        b_done, b_fail, _, _ = r1.record_wire_outcomes(
+            tp_rank=1,
+            done_recving=["reqBoth", "reqUnc"],
+            failed_recving=["reqBoth"],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        assert b_fail == ["reqBoth"]
+        assert b_done == ["reqUnc"]
+        # reqUnc expires uncertain on r0 while reqBoth completes normally.
+        r0.record_wire_outcomes(
+            tp_rank=0,
+            done_recving=["reqBoth"],
+            failed_recving=["reqUnc"],
+            expired_uncertain={"reqUnc"},
+            finished_loads_pending_cleanup=set(),
+        )
+        self._sync_pair(r0, r1, reclaim_delay_s=90.0)
+        blocks = {"reqBoth": [0, 1], "reqUnc": [2, 3, 4]}
+        assert r0.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], ["reqBoth", "reqUnc"], [])
+        assert r1.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], ["reqBoth", "reqUnc"], [])
+        assert r0.staging.unpack.call_count == 0
+        assert r1.staging.unpack.call_count == 0
+        assert "reqUnc" in r0.quarantined
+        assert "reqBoth" not in r0.quarantined
+        assert r0.rows.num_free == 13  # 16 - 3 quarantined
+        assert r0.recv_rows == r1.recv_rows == {}
+
+    def test_sync_unpack_mixed_failure_skips_unpack_and_quarantines_windowed(
+        self, monkeypatch
+    ):
+        r0, r1, _ = self._make_pair(monkeypatch, rows=16, dst_window_blocks=2)
+        rows_w = r0.rows.take(4)
+        rows_s = r0.rows.take(2)
+        assert rows_w is not None and rows_s is not None
+        for ctrl in (r0, r1):
+            ctrl.recv_rows["reqW"] = list(rows_w)
+            ctrl.recv_rows["reqS"] = list(rows_s)
+            ctrl.windowed_reqs.add("reqW")
+
+        # r1 sees wire success; r0 sees native failure on both.
+        r1.record_wire_outcomes(
+            tp_rank=1,
+            done_recving=["reqW", "reqS"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        r0.record_wire_outcomes(
+            tp_rank=0,
+            done_recving=[],
+            failed_recving=["reqW", "reqS"],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        self._sync_pair(r0, r1, reclaim_delay_s=90.0)
+        blocks = {"reqW": [0, 1, 2, 3], "reqS": [4, 5]}
+        assert r0.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], ["reqS", "reqW"], [])
+        assert r1.flush_synced_outcomes(
+            finished_loads_pending_cleanup=set(), load_block_ids=blocks
+        ) == ([], ["reqS", "reqW"], [])
+        assert r0.staging.unpack.call_count == 0
+        assert r1.staging.unpack.call_count == 0
+        assert "reqW" in r0.quarantined
+        assert "reqS" not in r0.quarantined
+        assert r0.rows.num_free == 12  # 16 - 4 quarantined
+
+    def test_sync_unpack_abort_mid_flight_and_post_sync_skips_unpack(self, monkeypatch):
+        r0, r1, _ = self._make_pair(monkeypatch, rows=16)
+        rows_a = r0.rows.take(2)
+        rows_b = r0.rows.take(2)
+        assert rows_a is not None and rows_b is not None
+        for ctrl in (r0, r1):
+            ctrl.recv_rows["reqA"] = list(rows_a)
+            ctrl.recv_rows["reqB"] = list(rows_b)
+
+        # Case A: r1 finished before abort ("done"); r0 finished after abort.
+        r1.record_wire_outcomes(
+            tp_rank=1,
+            done_recving=["reqA"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        r0.record_wire_outcomes(
+            tp_rank=0,
+            done_recving=["reqA"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup={"reqA"},
+        )
+        # Case B: both finished wire before abort, then abort arrives pre-flush.
+        for rank, ctrl in ((0, r0), (1, r1)):
+            ctrl.record_wire_outcomes(
+                tp_rank=rank,
+                done_recving=["reqB"],
+                failed_recving=[],
+                expired_uncertain=set(),
+                finished_loads_pending_cleanup=set(),
+            )
+        self._sync_pair(r0, r1)
+        assert "reqA" not in r0.recv_rows and "reqA" not in r1.recv_rows
+        assert r0.rows.num_free == 14  # reqA freed immediately on sync
+
+        blocks = {"reqA": [0, 1], "reqB": [2, 3]}
+        assert r0.flush_synced_outcomes(
+            finished_loads_pending_cleanup={"reqA", "reqB"}, load_block_ids=blocks
+        ) == (["reqB"], [], ["reqA"])
+        assert r1.flush_synced_outcomes(
+            finished_loads_pending_cleanup={"reqA", "reqB"}, load_block_ids=blocks
+        ) == (["reqB"], [], ["reqA"])
+        assert r0.staging.unpack.call_count == 0
+        assert r1.staging.unpack.call_count == 0
+        # Next sync retires reqB's rows via local_retired.
+        self._sync_pair(r0, r1)
+        assert r0.rows.num_free == 16
+        assert not r0.recv_rows and not r1.recv_rows
+
+    def test_sync_unpack_worker_overlap_noforward_and_inline_guard(self, monkeypatch):
+        """End-to-end 2-rank TPURaidenConnectorWorker test with real barrier
+        gather covering overlap mode, no-forward mode, full row retirement, and
+        the inline-load disable guard."""
+        from vllm_torchtpu.distributed import utils as dist_utils
+
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SYNC_UNPACK", "1")
+        monkeypatch.delenv("TPU_RAIDEN_INLINE_LOAD", raising=False)
+        assert dist_utils.get_stage3_sync_unpack_enabled() is True
+        monkeypatch.setenv("TPU_RAIDEN_INLINE_LOAD", "1")
+        assert dist_utils.get_stage3_sync_unpack_enabled() is False
+        monkeypatch.delenv("TPU_RAIDEN_INLINE_LOAD", raising=False)
+
+        workers, engines, _ = self._make_worker_pair(monkeypatch, rows=8, overlap=True)
+        ctrls = [w._stage3_packed for w in workers]
+        assert ctrls[0] is not None and ctrls[1] is not None
+
+        # Part 1: Overlap mode — rank 1 lands on step 1, rank 0 lands on step 2.
+        self._arm_worker_req(workers, "req1", [1, 2])
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        engines[0].poll_stats.return_value = ([], [], [])
+        engines[1].poll_stats.return_value = ([], ["src-req1"], [])
+        assert workers[0].get_finished(set()) == (set(), set())
+        assert workers[1].get_finished(set()) == (set(), set())
+        assert ctrls[1].staging.unpack.call_count == 0
+
+        # Step 2: rank 0 lands; still buffered until next sync.
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        engines[0].poll_stats.return_value = ([], ["src-req1"], [])
+        engines[1].poll_stats.return_value = ([], [], [])
+        assert workers[0].get_finished(set()) == (set(), set())
+        assert workers[1].get_finished(set()) == (set(), set())
+        assert ctrls[0].staging.unpack.call_count == 0
+
+        # Step 3: overlap gather delivers rank 0's outcome -> lockstep unpack!
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        engines[0].poll_stats.return_value = ([], [], [])
+        engines[1].poll_stats.return_value = ([], [], [])
+        assert workers[0].get_finished(set()) == (set(), {"req1"})
+        assert workers[1].get_finished(set()) == (set(), {"req1"})
+        assert ctrls[0].staging.unpack.call_count == 1
+        assert ctrls[1].staging.unpack.call_count == 1
+
+        # Part 2: No-forward mode (no overlap call) — both ranks exchange real
+        # payloads inside get_finished() (retiring req1 + unpacking req2).
+        self._arm_worker_req(workers, "req2", [3, 4])
+        engines[0].poll_stats.return_value = ([], ["src-req2"], [])
+        engines[1].poll_stats.return_value = ([], ["src-req2"], [])
+        res = self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].get_finished(set())
+        )
+        assert res == [(set(), {"req2"}), (set(), {"req2"})]
+        assert ctrls[0].staging.unpack.call_count == 2
+        assert ctrls[1].staging.unpack.call_count == 2
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows
+        assert "req1" not in ctrls[0].recv_rows
+
+        # Final no-forward sync retires req2 and returns all 8 staging rows.
+        engines[0].poll_stats.return_value = ([], [], [])
+        engines[1].poll_stats.return_value = ([], [], [])
+        res = self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].get_finished(set())
+        )
+        assert res == [(set(), set()), (set(), set())]
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
+        assert ctrls[0].rows.num_free == 8
+
+    def test_sync_unpack_worker_failure_abort_and_sliced_cleanup(self, monkeypatch):
+        """End-to-end 2-rank worker tests for mixed failure reporting, abort
+        completion reporting, and post-sync sliced sibling unpack suppression."""
+        workers, engines, _ = self._make_worker_pair(
+            monkeypatch, rows=12, overlap=False
+        )
+        ctrls = [w._stage3_packed for w in workers]
+        assert ctrls[0] is not None and ctrls[1] is not None
+
+        # 1. Mixed failure: rank 1 succeeds, rank 0 fails -> both report failure
+        # and surface failed block IDs; unpack is skipped and rows return.
+        self._arm_worker_req(workers, "reqFail", [1, 2])
+        engines[0].poll_stats.return_value = ([], [], ["src-reqFail"])
+        engines[1].poll_stats.return_value = ([], ["src-reqFail"], [])
+        out = self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].get_transfer_results(set())
+        )
+        for tr, w in zip(out, workers):
+            assert tr.failed_recving == {"reqFail"}
+            assert "reqFail" in tr.finished_recving
+            assert w.get_block_ids_with_load_errors() == set()
+        assert ctrls[0].staging.unpack.call_count == 0
+        assert ctrls[1].staging.unpack.call_count == 0
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
+        assert ctrls[0].rows.num_free == 12
+
+        # 2. Aborted load: pending cleanup -> reported done, not failed, unpack
+        # skipped, and rows return.
+        self._arm_worker_req(workers, "reqAbort", [3, 4])
+        for w in workers:
+            w._stage3_finished_loads_pending_cleanup.add("reqAbort")
+        engines[0].poll_stats.return_value = ([], ["src-reqAbort"], [])
+        engines[1].poll_stats.return_value = ([], ["src-reqAbort"], [])
+        out = self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].get_transfer_results(set())
+        )
+        for tr in out:
+            assert tr.finished_recving == {"reqAbort"}
+            assert tr.failed_recving == set()
+        assert ctrls[0].staging.unpack.call_count == 0
+        assert ctrls[1].staging.unpack.call_count == 0
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
+        assert ctrls[0].rows.num_free == 12
+
+        # 3. Sliced load post-sync cleanup race (overlap mode): slice 1 lands on
+        # both ranks and syncs into synced_unpack_ready, then slice 0 fails
+        # (marking sibling slice 1 in _stage3_finished_loads_pending_cleanup)
+        # before flush_synced_outcomes runs -> slice 1 MUST NOT unpack.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN", "1")
+        self._arm_worker_req(workers, "reqBase#s0", [5, 6])
+        self._arm_worker_req(workers, "reqBase#s1", [7, 8])
+        for w in workers:
+            w._load_block_ids["reqBase"] = [5, 6, 7, 8]
+            w._stage3_recv_slices["reqBase"] = {"reqBase#s0", "reqBase#s1"}
+            w._stage3_recv_slice_to_base["reqBase#s0"] = "reqBase"
+            w._stage3_recv_slice_to_base["reqBase#s1"] = "reqBase"
+            w._stage3_recv_slice_outcomes["reqBase"] = {}
+        # Step 1: slice 1 finishes on wire on both ranks; buffered in overlap.
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        engines[0].poll_stats.return_value = ([], ["src-reqBase#s1"], [])
+        engines[1].poll_stats.return_value = ([], ["src-reqBase#s1"], [])
+        for w in workers:
+            tr = w.get_transfer_results(set())
+            assert tr.finished_recving == set() and tr.failed_recving == set()
+        # Step 2: overlap gather promotes slice 1 into synced_unpack_ready, then
+        # slice 0 fails before get_transfer_results flushes synced outcomes.
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        assert ctrls[0].synced_unpack_ready == ["reqBase#s1"]
+        assert ctrls[1].synced_unpack_ready == ["reqBase#s1"]
+        for w in workers:
+            w._apply_stage3_recv_slice_outcome("reqBase#s0", failed=True)
+            assert "reqBase#s1" in w._stage3_finished_loads_pending_cleanup
+        engines[0].poll_stats.return_value = ([], [], [])
+        engines[1].poll_stats.return_value = ([], [], [])
+        for w in workers:
+            tr = w.get_transfer_results(set())
+            assert tr.finished_recving == tr.failed_recving == {"reqBase"}
+        assert ctrls[0].staging.unpack.call_count == 0
+        assert ctrls[1].staging.unpack.call_count == 0
+        # Final overlap sync retires slice 1's rows cleanly (s0 was failed via
+        # _apply_stage3_recv_slice_outcome directly, retire its staging rows).
+        for ctrl in ctrls:
+            ctrl.mark_local_retired("reqBase#s0")
+        self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].overlap_stage3_load_drain(set())
+        )
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
+        assert ctrls[0].rows.num_free == 12
+
+    def test_sync_unpack_worker_quarantines_uncertain_timeout(self, monkeypatch):
+        """A load whose uncertain deadline passed on one rank fails on both, and
+        its staging rows stay held because a late H2D may still land in them."""
+        workers, engines, _ = self._make_worker_pair(monkeypatch, rows=8, overlap=False)
+        ctrls = [w._stage3_packed for w in workers]
+        assert ctrls[0] is not None and ctrls[1] is not None
+        self._arm_worker_req(workers, "reqUnc", [1, 2])
+        workers[0]._stage3_pending_controller_failures["reqUnc"] = 0.0
+        engines[1].poll_stats.return_value = ([], ["src-reqUnc"], [])
+        out = self._run_symmetric_exchange(
+            ctrls, lambda r: workers[r].get_transfer_results(set())
+        )
+        for tr in out:
+            assert tr.finished_recving == tr.failed_recving == {"reqUnc"}
+        assert ctrls[1].staging.unpack.call_count == 0
+        assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
+        assert "reqUnc" in ctrls[0].quarantined
+        assert ctrls[0].rows.num_free == 6

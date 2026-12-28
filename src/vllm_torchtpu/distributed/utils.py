@@ -155,6 +155,15 @@ def get_stage3_overlap_load_drain_enabled() -> bool:
     return bool(envs.TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN)
 
 
+def get_stage3_sync_unpack_enabled() -> bool:
+    """Whether a sharded packed Stage-3 decode consumer synchronizes wire
+    completions across TP ranks before launching ``staging.unpack`` in
+    lockstep (default off). Disabled in inline-load mode."""
+    if get_raiden_inline_load():
+        return False
+    return bool(envs.TPU_RAIDEN_STAGE3_SYNC_UNPACK)
+
+
 def get_stage3_registration_wait_s() -> float:
     """Total budget for deferred Stage-3 submit re-attempts, bounded by the
     overall pull timeout. The producer's registration rides a later producer

@@ -561,6 +561,7 @@ class PackedStage3StagingController:
         load_srpt_credit_pages: int = 0,
         load_wire_cap_pages: int = 0,
         load_srpt_max_wait_s: float = 0.5,
+        sync_unpack: bool = False,
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
@@ -672,6 +673,12 @@ class PackedStage3StagingController:
         self.unpacked_reqs: set[str] = set()
         self.local_retired: dict[str, bool] = {}
         self.rank_retirements: dict[str, dict[int, bool]] = {}
+        self.sync_unpack = bool(sync_unpack)
+        self.local_wire_outcomes: dict[str, str] = {}
+        self.rank_wire_outcomes: dict[str, dict[int, str]] = {}
+        self.synced_unpack_ready: list[str] = []
+        self.synced_failed: list[str] = []
+        self.synced_aborted: list[str] = []
         # Rank-0 owned quarantine for uncertain Stage-3 timeouts without a
         # native terminal: req_id -> (dst_rows, reclaim_at_unix_s).
         self.quarantined: dict[str, tuple[list[int], float]] = {}
@@ -1454,6 +1461,10 @@ class PackedStage3StagingController:
             raise RuntimeError(
                 f"Cannot requeue already-unpacked Stage-3 load req_id={req_id}"
             )
+        if req_id in self.local_wire_outcomes or req_id in self.rank_wire_outcomes:
+            raise RuntimeError(
+                f"Cannot requeue wire-completed Stage-3 load req_id={req_id}"
+            )
         dst_rows = self.recv_rows.pop(req_id)
         draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
         self.draft_local_offsets.pop(req_id, None)
@@ -1489,7 +1500,9 @@ class PackedStage3StagingController:
             for req_id in self.recv_rows
             if req_id not in self.unpacked_reqs
             and req_id not in self.local_retired
+            and req_id not in self.local_wire_outcomes
             and tp_rank not in self.rank_retirements.get(req_id, {})
+            and tp_rank not in self.rank_wire_outcomes.get(req_id, {})
         }
 
     def poll_unpacking(self) -> None:
@@ -1543,6 +1556,47 @@ class PackedStage3StagingController:
                 self.rows.num_rows,
             )
 
+    def _retire_consumer_rows(
+        self,
+        req_id: str,
+        *,
+        safe_to_reuse: bool,
+        tp_group: Any,
+        tp_rank: int,
+        reclaim_delay_s: float,
+    ) -> None:
+        self.rank_retirements.pop(req_id, None)
+        self.rank_wire_outcomes.pop(req_id, None)
+        self.local_wire_outcomes.pop(req_id, None)
+        dst_rows = self.recv_rows.pop(req_id, None)
+        draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
+        self.draft_local_offsets.pop(req_id, None)
+        self.unpacked_reqs.discard(req_id)
+        self.windowed_reqs.discard(req_id)
+        self._load_dispatched_at.pop(req_id, None)
+        if dst_rows is None:
+            return
+        if safe_to_reuse:
+            if tp_group is None or tp_rank == 0:
+                self.rows.give(dst_rows)
+                if draft_dst_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(draft_dst_rows)
+            return
+        if tp_group is None or tp_rank == 0:
+            reclaim_at = time.time() + reclaim_delay_s
+            self.quarantined[req_id] = (dst_rows, reclaim_at)
+            if draft_dst_rows is not None and self.draft_rows is not None:
+                self.draft_quarantined[req_id] = (draft_dst_rows, reclaim_at)
+        logger.warning(
+            "Quarantining %d target (+%d draft) Stage-3 packed staging "
+            "rows for req_id=%s for %.0fs after uncertain Stage-3 "
+            "timeout or windowed transfer failure",
+            len(dst_rows),
+            len(draft_dst_rows) if draft_dst_rows is not None else 0,
+            req_id,
+            reclaim_delay_s,
+        )
+
     def sync_consumer_retirements(
         self,
         *,
@@ -1551,21 +1605,40 @@ class PackedStage3StagingController:
         reclaim_delay_s: float,
     ) -> None:
         """Return consumer staging rows only once every TP rank retires its
-        unpack/terminal; quarantine rows on uncertain timeouts."""
+        unpack/terminal; quarantine rows on uncertain timeouts.
+
+        When ``sync_unpack`` is enabled, piggybacks per-rank wire completion
+        deltas onto the same SHM all-gather so all TP ranks enqueue
+        ``staging.unpack`` on the exact same step.
+        """
         if tp_group is None or tp_rank == 0:
             self.reclaim_expired_quarantine()
         if not self.recv_rows:
             return
         self.poll_unpacking()
-        delta = dict(self.local_retired)
+        retired_delta = dict(self.local_retired)
         self.local_retired.clear()
+        wire_delta = dict(self.local_wire_outcomes) if self.sync_unpack else {}
+        if self.sync_unpack:
+            self.local_wire_outcomes.clear()
         if tp_group is not None:
             world_size = int(tp_group.world_size)
-            all_deltas = self.all_gather_objects(tp_group, delta)
-            rank_deltas = [d or {} for d in all_deltas]
+            if self.sync_unpack:
+                gathered = self.all_gather_objects(
+                    tp_group, (retired_delta, wire_delta)
+                )
+                rank_deltas = [(item[0] or {}) if item else {} for item in gathered]
+                rank_wire_deltas = [
+                    (item[1] or {}) if item else {} for item in gathered
+                ]
+            else:
+                all_deltas = self.all_gather_objects(tp_group, retired_delta)
+                rank_deltas = [d or {} for d in all_deltas]
+                rank_wire_deltas = []
         else:
             world_size = 1
-            rank_deltas = [delta]
+            rank_deltas = [retired_delta]
+            rank_wire_deltas = [wire_delta] if self.sync_unpack else []
 
         for rank_idx, rank_delta in enumerate(rank_deltas):
             for req_id, safe_to_reuse in rank_delta.items():
@@ -1578,46 +1651,126 @@ class PackedStage3StagingController:
             reports = self.rank_retirements[req_id]
             if len(reports) < world_size:
                 continue
-            del self.rank_retirements[req_id]
-            dst_rows = self.recv_rows.pop(req_id, None)
-            draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
-            self.draft_local_offsets.pop(req_id, None)
-            self.unpacked_reqs.discard(req_id)
-            self.windowed_reqs.discard(req_id)
-            self._load_dispatched_at.pop(req_id, None)
-            if dst_rows is None:
-                continue
-            if all(reports.values()):
-                if tp_group is None or tp_rank == 0:
-                    self.rows.give(dst_rows)
-                    if draft_dst_rows is not None and self.draft_rows is not None:
-                        self.draft_rows.give(draft_dst_rows)
-            else:
-                if tp_group is None or tp_rank == 0:
-                    reclaim_at = time.time() + reclaim_delay_s
-                    self.quarantined[req_id] = (dst_rows, reclaim_at)
-                    if draft_dst_rows is not None and self.draft_rows is not None:
-                        self.draft_quarantined[req_id] = (draft_dst_rows, reclaim_at)
-                logger.warning(
-                    "Quarantining %d target (+%d draft) Stage-3 packed staging "
-                    "rows for req_id=%s for %.0fs after uncertain Stage-3 "
-                    "timeout or windowed transfer failure",
-                    len(dst_rows),
-                    len(draft_dst_rows) if draft_dst_rows is not None else 0,
+            self._retire_consumer_rows(
+                req_id,
+                safe_to_reuse=all(reports.values()),
+                tp_group=tp_group,
+                tp_rank=tp_rank,
+                reclaim_delay_s=reclaim_delay_s,
+            )
+
+        if self.sync_unpack:
+            for rank_idx, w_delta in enumerate(rank_wire_deltas):
+                for req_id, status in w_delta.items():
+                    if req_id not in self.recv_rows or req_id in self.unpacked_reqs:
+                        continue
+                    outcomes = self.rank_wire_outcomes.setdefault(req_id, {})
+                    outcomes.setdefault(rank_idx, status)
+            for req_id in sorted(self.rank_wire_outcomes):
+                outcomes = self.rank_wire_outcomes[req_id]
+                if len(outcomes) < world_size:
+                    continue
+                del self.rank_wire_outcomes[req_id]
+                if all(v == "done" for v in outcomes.values()):
+                    self.synced_unpack_ready.append(req_id)
+                    continue
+                any_failed = any(v.startswith("fail") for v in outcomes.values())
+                safe_to_reuse = all(v != "fail_quarantine" for v in outcomes.values())
+                if any_failed:
+                    self.synced_failed.append(req_id)
+                else:
+                    self.synced_aborted.append(req_id)
+                self._retire_consumer_rows(
                     req_id,
-                    reclaim_delay_s,
+                    safe_to_reuse=safe_to_reuse,
+                    tp_group=tp_group,
+                    tp_rank=tp_rank,
+                    reclaim_delay_s=reclaim_delay_s,
                 )
 
-    def handle_transfer_outcomes(
+    def record_wire_outcomes(
         self,
         *,
+        tp_rank: int,
         done_recving: Sequence[str],
         failed_recving: Sequence[str],
         expired_uncertain: set[str],
         finished_loads_pending_cleanup: set[str],
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Buffer local wire completions for TP-synchronized unpack.
+
+        Returns ``(buffered_done, buffered_failed, passthrough_done,
+        passthrough_failed)``. Loads not tracked in ``recv_rows`` pass
+        straight through to the immediate path. Failures are processed before
+        completions so failure always wins if a request appears in both lists.
+        """
+        self.poll_unpacking()
+        buffered_done: list[str] = []
+        passthrough_done: list[str] = []
+        buffered_failed: list[str] = []
+        passthrough_failed: list[str] = []
+        for req_id in failed_recving:
+            if req_id not in self.recv_rows:
+                passthrough_failed.append(req_id)
+                continue
+            if (
+                req_id in self.unpacked_reqs
+                or req_id in self.local_retired
+                or req_id in self.local_wire_outcomes
+                or tp_rank in self.rank_wire_outcomes.get(req_id, {})
+            ):
+                continue
+            safe = req_id not in expired_uncertain and req_id not in self.windowed_reqs
+            self.local_wire_outcomes[req_id] = (
+                "fail_safe" if safe else "fail_quarantine"
+            )
+            buffered_failed.append(req_id)
+        for req_id in done_recving:
+            if req_id not in self.recv_rows:
+                passthrough_done.append(req_id)
+                continue
+            if (
+                req_id in self.unpacked_reqs
+                or req_id in self.local_retired
+                or req_id in self.local_wire_outcomes
+                or tp_rank in self.rank_wire_outcomes.get(req_id, {})
+            ):
+                continue
+            self.local_wire_outcomes[req_id] = (
+                "aborted" if req_id in finished_loads_pending_cleanup else "done"
+            )
+            buffered_done.append(req_id)
+        return buffered_done, buffered_failed, passthrough_done, passthrough_failed
+
+    def flush_synced_outcomes(
+        self,
+        *,
+        finished_loads_pending_cleanup: set[str],
+        load_block_ids: Mapping[str, list[int]],
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Execute lockstep unpacks for TP-ready loads and drain resolved
+        failures/aborts."""
+        ready = self.synced_unpack_ready
+        failed = self.synced_failed
+        aborted = self.synced_aborted
+        self.synced_unpack_ready = []
+        self.synced_failed = []
+        self.synced_aborted = []
+        if ready:
+            self._unpack_landed_reqs(
+                done_recving=ready,
+                finished_loads_pending_cleanup=finished_loads_pending_cleanup,
+                load_block_ids=load_block_ids,
+            )
+        return ready, failed, aborted
+
+    def _unpack_landed_reqs(
+        self,
+        *,
+        done_recving: Sequence[str],
+        finished_loads_pending_cleanup: set[str],
         load_block_ids: Mapping[str, list[int]],
     ) -> None:
-        """Unpack newly landed consumer transfers and record failure retirements."""
         self.poll_unpacking()
         landed_reqs: list[
             tuple[str, list[int], list[int], list[int] | None, list[int] | None]
@@ -1708,6 +1861,22 @@ class PackedStage3StagingController:
             self.unpacking.append(
                 ([req_id for req_id, _, _, _, _ in landed_reqs], event)
             )
+
+    def handle_transfer_outcomes(
+        self,
+        *,
+        done_recving: Sequence[str],
+        failed_recving: Sequence[str],
+        expired_uncertain: set[str],
+        finished_loads_pending_cleanup: set[str],
+        load_block_ids: Mapping[str, list[int]],
+    ) -> None:
+        """Unpack newly landed consumer transfers and record failure retirements."""
+        self._unpack_landed_reqs(
+            done_recving=done_recving,
+            finished_loads_pending_cleanup=finished_loads_pending_cleanup,
+            load_block_ids=load_block_ids,
+        )
 
         for req_id in failed_recving:
             if (

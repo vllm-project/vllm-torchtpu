@@ -342,6 +342,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN: bool = False
+    TPU_RAIDEN_STAGE3_SYNC_UNPACK: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_STAGE3_SLICE_PAGES: int = 0
@@ -2806,6 +2807,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in get_finished.
     "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN": env_bool(
         "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN", default=False
+    ),
+    # Off by default: wait for every TP rank to finish wire receipt of a packed
+    # Stage-3 consumer load before unpacking it in lockstep on the same step,
+    # avoiding multi-step barrier-cores stalls when ranks complete on different
+    # steps. Piggybacks wire completion onto the existing per-step SHM gather.
+    "TPU_RAIDEN_STAGE3_SYNC_UNPACK": env_bool(
+        "TPU_RAIDEN_STAGE3_SYNC_UNPACK", default=False
     ),
     # On by default: a PCP, TP or DP Stage-3 producer registers a request's
     # KV blocks in the step that completes its prompt rather than in the step
