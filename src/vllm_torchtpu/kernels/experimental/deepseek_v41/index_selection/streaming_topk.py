@@ -1,4 +1,3 @@
-# SPDX-FileCopyrightText: Copyright 2024-2025 SGLang Team
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
