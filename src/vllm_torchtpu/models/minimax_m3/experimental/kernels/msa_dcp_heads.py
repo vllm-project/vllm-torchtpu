@@ -900,7 +900,8 @@ def _exchange_merge_call(
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
     ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``).
     The words land in VMEM scratch, where the merge reads them
-    (`msa_dcp.merge_words_t`, with `in_pick_order`).
+    (`msa_dcp.merge_words_t`, with `in_pick_order`); the merged selections
+    cross as block ids two per word, as the words carry them.
 
     `share_rows` > 0: the call takes the packed lists ``[T, G * 2 * topk]``
     f32 instead, shares of `share_rows` tokens, and builds the words in VMEM
@@ -911,7 +912,11 @@ def _exchange_merge_call(
         # on a 1-D mesh; TPU takes the named axis.
         return d if interpret else {axis: d}
 
-    def kernel(rank_ref, in_ref, out_ref, landed, mine, sems, local, *words):
+    half = topk // 2
+
+    def kernel(
+        rank_ref, in_ref, out_ref, landed, mine, landed_ids, sems, local, *words
+    ):
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
@@ -962,9 +967,21 @@ def _exchange_merge_call(
         sent = stage(
             lambda d: words_ref.at[d], landed, sems.at[0], sems.at[1], local.at[0]
         )
-        mine[...] = msa_dcp.merge_words_t(landed, topk, in_pick_order)
+        picks = msa_dcp.merge_words_t(landed, topk, in_pick_order)
+        mine[...] = (picks[:half] & 0xFFFF) | (picks[half:] << 16)
         # Stage 2: the merged selection to every rank.
-        sent += stage(lambda d: mine, out_ref, sems.at[2], sems.at[3], local.at[1])
+        sent += stage(
+            lambda d: mine, landed_ids, sems.at[2], sems.at[3], local.at[1]
+        )
+        for d in range(dcp):
+            pairs = landed_ids[d]
+            out_ref[d] = jnp.concatenate(
+                [
+                    lax.shift_right_arithmetic(pairs << 16, 16),
+                    lax.shift_right_arithmetic(pairs, 16),
+                ],
+                axis=0,
+            )
         for copy in sent:
             copy.wait_send()
 
@@ -973,10 +990,11 @@ def _exchange_merge_call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM if share_rows else pl.ANY)],
-            out_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
             scratch_shapes=[
                 pltpu.VMEM((dcp, width, lanes), jnp.int32),
-                pltpu.VMEM((topk, lanes), jnp.int32),
+                pltpu.VMEM((half, lanes), jnp.int32),
+                pltpu.VMEM((dcp, half, lanes), jnp.int32),
                 pltpu.SemaphoreType.DMA((4, dcp)),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
