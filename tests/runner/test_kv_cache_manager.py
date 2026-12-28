@@ -17,6 +17,7 @@ Moved verbatim out of `tests/runner/test_tpu_runner.py` alongside the code
 they cover; see vllm-project/vllm-torchtpu#713.
 """
 
+import contextlib
 import dataclasses
 import math
 import re
@@ -74,7 +75,10 @@ from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    _bucketed_copy_kv_blocks,
+    _nixl_block_count_bucket,
     _nixl_kv_views,
+    _precompile_nixl_block_copies,
     check_kv_caches_cover_block_ids,
     copy_kv_blocks,
     sparse_mla_page_size_bytes,
@@ -4481,6 +4485,7 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
     # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
     cache = torch.randn(3, 4, 2, 2, 8)
     connector = MagicMock(spec=["register_kv_caches", "set_host_xfer_buffer_ops"])
+    precompiled = []
     module = "vllm_torchtpu.runner.kv_cache_manager"
     monkeypatch.setattr(f"{module}.has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(f"{module}.get_kv_transfer_group", lambda: connector)
@@ -4488,21 +4493,85 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
         f"{module}.get_layers_from_vllm_config",
         lambda vllm_config, layer_type: {"l0": _attention_layer(2, 8)},
     )
+    monkeypatch.setattr(
+        f"{module}._precompile_nixl_block_copies",
+        lambda *args: precompiled.append(args),
+    )
     manager = KVCacheManager.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_connector=kv_connector)
-        )
+            kv_transfer_config=SimpleNamespace(kv_connector=kv_connector),
+            model_config=SimpleNamespace(max_model_len=64),
+        ),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None]),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
     )
 
     assert manager._register_kv_connector({"l0": cache})
 
     (registered,) = connector.register_kv_caches.call_args.args
-    connector.set_host_xfer_buffer_ops.assert_called_once_with(copy_kv_blocks)
+    (copy_op,) = connector.set_host_xfer_buffer_ops.call_args.args
     if kv_connector == "NixlConnector":
         view = registered["l0"]
         assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
         view[1].fill_(5.0)
         assert (cache[1] == 5.0).all()
+        assert precompiled == [(registered, 64, 2)]
+        assert copy_op is _bucketed_copy_kv_blocks
     else:
         assert registered["l0"] is cache
+        assert precompiled == []
+        assert copy_op is copy_kv_blocks
+
+
+def test_nixl_block_count_buckets_pad_by_less_than_a_quarter():
+    buckets = {_nixl_block_count_bucket(n) for n in range(1, 1025)}
+    for n in range(1, 1025):
+        padded = _nixl_block_count_bucket(n)
+        assert n <= padded < 1.25 * n
+        assert _nixl_block_count_bucket(padded) == padded
+    # 1-7 as they are, then four per doubling from 8 up to 1024.
+    assert len(buckets) == 7 + 4 * 7 + 1
+
+
+def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.kv_cache_manager.copy_kv_blocks",
+        lambda src, dst, src_ids, dst_ids, direction: calls.append(
+            (src_ids, dst_ids, direction)
+        ),
+    )
+    _bucketed_copy_kv_blocks({}, {}, list(range(10, 19)), list(range(9)), "d2h")
+    _bucketed_copy_kv_blocks({}, {}, [4, 5], [6, 7], "h2d")
+    _bucketed_copy_kv_blocks({}, {}, [], [], "h2d")
+
+    assert calls == [
+        ([*range(10, 19), 18], [*range(9), 8], "d2h"),
+        ([4, 5], [6, 7], "h2d"),
+        ([], [], "h2d"),
+    ]
+
+
+def test_precompile_nixl_block_copies_runs_every_bucket_and_keeps_the_cache(
+    monkeypatch,
+):
+    cache = torch.randn(4, 4, 2, 2, 8)  # 4 tokens per block
+    original = cache.clone()
+    view = cache.view(4, 4, 2, 16).permute(0, 2, 1, 3)
+    counts = []
+    real_swap_out = TpuPlatform.swap_out_blocks_to_host
+
+    def swap_out(src, dst, src_ids, dst_ids):
+        counts.append(len(src_ids))
+        real_swap_out(src, dst, src_ids, dst_ids)
+
+    monkeypatch.setattr(TpuPlatform, "swap_out_blocks_to_host", swap_out)
+    # 20 tokens span 5 blocks, and a save of both groups 10; layers sharing a
+    # shape compile once.
+    _precompile_nixl_block_copies(
+        {"l0": view, "l1": view}, max_model_len=20, num_groups=2
+    )
+
+    assert counts == [1, 2, 3, 4, 5, 6, 7, 8, 10]
+    assert torch.equal(cache, original)

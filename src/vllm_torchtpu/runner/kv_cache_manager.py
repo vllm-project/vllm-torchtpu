@@ -23,7 +23,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -43,6 +43,7 @@ from vllm.models.deepseek_v4.attention import (
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v4.compressor import CompressorStateCache
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
@@ -149,6 +150,62 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def _nixl_block_count_bucket(num_blocks: int) -> int:
+    """num_blocks rounded up to its three highest bits.
+
+    That pads by less than 25% and leaves four counts per doubling to compile.
+    TPUModelRunner._bucket_len's x4 ladder would pad up to 4x, and every padded
+    block is copied through host memory.
+    """
+    shift = max(num_blocks.bit_length() - 3, 0)
+    return -(-num_blocks >> shift) << shift
+
+
+def _bucketed_copy_kv_blocks(
+    src_kv_caches: dict[str, torch.Tensor],
+    dst_kv_caches: dict[str, torch.Tensor],
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+    direction: Literal["h2d", "d2h"],
+) -> None:
+    """vLLM's copy_kv_blocks with both block lists padded to a bucket.
+
+    The staging hooks' device programs are shaped by the block count, and each
+    new count compiles for about 0.2 s on the engine loop. The pad repeats the
+    last pair, copying the same block to the same place again.
+    """
+    num_blocks = len(src_block_ids)
+    if num_blocks and num_blocks == len(dst_block_ids):
+        pad = _nixl_block_count_bucket(num_blocks) - num_blocks
+        src_block_ids = [*src_block_ids, *[src_block_ids[-1]] * pad]
+        dst_block_ids = [*dst_block_ids, *[dst_block_ids[-1]] * pad]
+    copy_kv_blocks(
+        src_kv_caches, dst_kv_caches, src_block_ids, dst_block_ids, direction
+    )
+
+
+def _precompile_nixl_block_copies(
+    views: Mapping[str, torch.Tensor], max_model_len: int, num_groups: int
+) -> None:
+    """Compile the staging hooks for every block-count bucket a transfer can hit.
+
+    A save copies every KV cache group's blocks in one call, so a transfer spans
+    up to num_groups full-length requests' blocks. Copies block 0 out and back
+    unchanged, so it must run before any request.
+    """
+    for view in {(v.shape, v.dtype): v for v in views.values()}.values():
+        host = torch.empty((1, *view.shape[1:]), dtype=view.dtype)
+        # view is (blocks, heads, tokens, 2 * head_dim).
+        last = _nixl_block_count_bucket(num_groups * cdiv(max_model_len, view.shape[2]))
+        num_blocks = 1
+        while num_blocks <= last:
+            device_ids = torch.zeros(num_blocks, dtype=torch.int64).to(view.device)
+            host_ids = torch.zeros(num_blocks, dtype=torch.int64)
+            TpuPlatform.swap_out_blocks_to_host(view, host, device_ids, host_ids)
+            TpuPlatform.insert_blocks_to_device(host, view, host_ids, device_ids)
+            num_blocks = _nixl_block_count_bucket(num_blocks + 1)
 
 
 def _nixl_kv_views(
@@ -2115,17 +2172,28 @@ class KVCacheManager:
         # NixlPushConnector, and importing either loads the native NIXL agent.
         vllm_config = self.runner.vllm_config
         kv_transfer_config = vllm_config.kv_transfer_config
+        copy_op = copy_kv_blocks
         if kv_transfer_config and kv_transfer_config.kv_connector == "NixlConnector":
             kv_caches = _nixl_kv_views(
                 kv_caches, get_layers_from_vllm_config(vllm_config, Attention)
             )
+            kv_cache_config = self.runner.kv_cache_config
+            assert kv_cache_config is not None
+            with self.runner._precompile_timed("NixlConnector block copies"):
+                _precompile_nixl_block_copies(
+                    # _nixl_kv_views returns only tensors.
+                    cast(dict[str, torch.Tensor], kv_caches),
+                    vllm_config.model_config.max_model_len,
+                    len(kv_cache_config.kv_cache_groups),
+                )
+            copy_op = _bucketed_copy_kv_blocks
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no
         # set_host_xfer_buffer_ops, so only call that on connectors that
         # expose it.
         if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-            kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+            kv_connector.set_host_xfer_buffer_ops(copy_op)
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
         return True

@@ -73,6 +73,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -2031,6 +2032,9 @@ class TpuPlatform(Platform):
         # layer (an HBM OOM once the KV cache fills memory), so write to the cache
         # tensor itself.
         cache.index_put_((dst_block_indices,), blocks)
+        # One program per layer write, shaped only by the block count: the one the
+        # runner precompiles, rather than a deferred fusion of every layer's write.
+        synchronize_tensors(cache, wait=False)
 
     @classmethod
     def swap_out_blocks_to_host(
