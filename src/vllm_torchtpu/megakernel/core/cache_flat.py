@@ -128,32 +128,35 @@ def run_local(
             min_k=ex_paged.T,
         )
 
+    if cx.check_ckpt_bounds:
+        # Validate the step's pool metadata (read offsets and `"all"`-mode
+        # active rows included) once per step across split, GPR, and fused I/O.
+        # Under "all" the kernel treats every sequence as active, so check
+        # every sequence (with no mask the check infers activity from
+        # checkpoint / page-table column 0, as "from_ckpt" does).
+        check_mask = (
+            jnp.ones((ex_paged.NS,), jnp.bool_) if act_mode == "all" else act_mask
+        )
+        check_step_pool_metadata(
+            pb.layout,
+            ex_paged,
+            page_table,
+            pos,
+            ckpt_indices=ckpt_indices if has_rec else None,
+            read_offsets=read_offsets if has_rec else None,
+            active_seqs=check_mask,
+            check_bounds=True,
+            force_under_jit=True,
+        )
+
     if b.use_fused or b.use_gpr:
-        if cx.check_ckpt_bounds:
-            # Fused I/O skips the scatter kernel and GPR the gather kernel, so
-            # validate the step's pool metadata (read offsets included) here.
-            # Under "all" the kernel treats every sequence as active, so check
-            # every sequence (with no mask the check infers activity from
-            # checkpoint / page-table column 0, as "from_ckpt" does).
-            check_mask = (
-                jnp.ones((ex_paged.NS,), jnp.bool_) if act_mode == "all" else act_mask
-            )
-            check_step_pool_metadata(
-                pb.layout,
-                ex_paged,
-                page_table,
-                pos,
-                ckpt_indices=ckpt_indices if has_rec else None,
-                read_offsets=read_offsets if has_rec else None,
-                active_seqs=check_mask,
-                check_bounds=True,
-                force_under_jit=True,
-            )
         call, info = b.get_compiled(
             act_mode,
-            bool(ckpt_indices is not None and ckpt_indices.ndim == 2),
-            int(ckpt_indices.shape[-1]) if ckpt_indices is not None else ex_paged.T,
-            bool(read_offsets is not None and read_offsets.ndim == 1),
+            bool(has_rec and ckpt_indices is not None and ckpt_indices.ndim == 2),
+            int(ckpt_indices.shape[-1])
+            if (has_rec and ckpt_indices is not None)
+            else ex_paged.T,
+            bool(has_rec and read_offsets is not None and read_offsets.ndim == 1),
         )
         s_names, o_names = info["plan"].s_names, info["plan"].o_names
         st_map: dict[str, Any] = {b.pool_key: raw_in, b.pt_key: page_table}
@@ -179,8 +182,8 @@ def run_local(
         raw_out = tuple(out_map.get(b.pool_key, raw_in))
     else:
         ex_scatter = (
-            with_cache(ex_paged, pool_gather=False, fused_pool_io=False)
-            if b.use_gpr and pb.layout.conv_itemsize == 4
+            with_cache(ex_paged, check_ckpt_bounds=False)
+            if cx.check_ckpt_bounds
             else ex_paged
         )
         raw_out = pb.scatter_states(

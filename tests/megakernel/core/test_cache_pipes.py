@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -266,16 +267,29 @@ def test_flat_pooled_step_admits_only_replicated_metadata():
             flat_fn(*c.flat_args(c.pools(), *c.meta(**kw)))
 
 
-def _recording_backend(spec: Any, seen: list[Any]) -> Any:
-    """`spec` whose scatter callback records the `active_seqs` it receives."""
+def _recording_backend(
+    spec: Any, seen: list[Any], gather_seen: list[Any] | None = None
+) -> Any:
+    """`spec` whose scatter (and optionally gather) callback records `active_seqs`."""
     pb = spec.cache_backend
 
     def scatter(ex: Any, raw: Any, pos: Any, pt: Any, out: Any, ck: Any, act: Any):
         seen.append(act)
         return pb.scatter_states(ex, raw, pos, pt, out, ck, act)
 
+    gather = pb.gather_states
+    if gather_seen is not None and pb.gather_states is not None:
+        orig_gather = pb.gather_states
+
+        def gather(ex: Any, raw: Any, ck: Any, ro: Any, act: Any):
+            gather_seen.append(act)
+            return orig_gather(ex, raw, ck, ro, act)
+
     return dataclasses.replace(
-        spec, cache_backend=dataclasses.replace(pb, scatter_states=scatter)
+        spec,
+        cache_backend=dataclasses.replace(
+            pb, gather_states=gather, scatter_states=scatter
+        ),
     )
 
 
@@ -285,7 +299,10 @@ def test_pooled_steps_use_cache_exec_act_mode(T: int, gpr: Any):
     pooled step called without `active_seqs`; `"ref"` without a mask fails
     closed."""
     seen: list[Any] = []
-    spec = _recording_backend(synth_hybrid_spec(L=2, att_every=2, R=R), seen)
+    gather_seen: list[Any] = []
+    spec = _recording_backend(
+        synth_hybrid_spec(L=2, att_every=2, R=R), seen, gather_seen
+    )
     ex = _make_paged_ex(B=4, T=T, gpr=gpr, act_mode="all")
     c = _Case(spec, ex, seed=5)
     flat_fn, *_ = cache.make_flat_pooled_step(c.mesh, spec, ex, donate_pools=False)
@@ -293,6 +310,7 @@ def test_pooled_steps_use_cache_exec_act_mode(T: int, gpr: Any):
     step = cache.make_pooled_step(c.mesh, spec, ex)
     step.lower(c.pos_mk, c.hid_mk, c.w_mk, c.pools(), *c.meta())
     assert seen == ["all", "all"]
+    assert gather_seen == ([] if gpr else ["all", "all"])
     ex_ref = _make_paged_ex(B=4, T=T, gpr=gpr, act_mode="ref")
     with pytest.raises(MegakernelConfigError, match="act_mode='ref'"):
         cache.make_flat_pooled_step(c.mesh, spec, ex_ref)
@@ -377,21 +395,45 @@ def _expect_step_error(c: _Case, step: Any, meta: list[Any], match: str) -> None
     jax.block_until_ready(step(*c.flat_args(c.pools(), *c.meta())))
 
 
-def test_flat_pooled_step_checks_ckpt_bounds_in_gpr_path():
-    """With `check_ckpt_bounds`, the GPR flat step (which skips the gather
-    kernel) validates its read offsets and admits only `ckpt_indices` with
-    `K >= T`."""
+@pytest.mark.parametrize("gpr", [False, "eligible"], ids=["split", "gpr"])
+def test_flat_pooled_step_checks_ckpt_bounds_in_split_and_gpr_paths(gpr: Any):
+    """With `check_ckpt_bounds`, both split and GPR flat steps validate
+    `read_offsets >= K`, read-slot / active-KV-page overlaps, and `K >= T`."""
     T = 4
     spec = synth_hybrid_spec(L=2, att_every=2, R=R, VH=4)
-    ex = _make_paged_ex(B=4, T=T, gpr="eligible", check_ckpt_bounds=True)
+    ex = _make_paged_ex(B=4, T=T, gpr=gpr, check_ckpt_bounds=True)
     c = _Case(spec, ex, seed=6)
-    flat_fn, *_ = cache.make_flat_pooled_step(
+    flat_fn, *_ = cache_flat.make_flat_pooled_step(
         c.mesh, spec, ex, fused_pool_io=False, donate_pools=True
     )
     jax.block_until_ready(flat_fn(*c.flat_args(c.pools(), *c.meta())))
     roff_k = np.full_like(np.asarray(c.roff), T)  # == K
     _expect_step_error(c, flat_fn, c.meta(roff=roff_k), "read_offset")
-    narrow = c.meta(ckpt=np.asarray(c.ckpt)[..., :1])  # trace-time shape check
+
+    # Read-slot / active-KV-page overlap (read column 0 is disjoint from write
+    # columns 1..T, so only a check that receives `read_offsets` catches it).
+    lay = spec.cache_backend.layout
+    ckpt_arr = np.asarray(c.ckpt)
+    r_slot = int(np.max(ckpt_arr)) + 1
+    r_pb = lay.page_base(r_slot, 0, ckpt_arr.ndim)
+    assert r_pb + lay.pages_per_slot <= cache_exec(ex).num_pages
+    ckpt_k5 = np.concatenate(
+        [np.full_like(ckpt_arr[..., :1], r_slot), ckpt_arr], axis=-1
+    )
+    roff_0 = np.zeros_like(np.asarray(c.roff))
+    jax.block_until_ready(
+        flat_fn(*c.flat_args(c.pools(), *c.meta(ckpt=ckpt_k5, roff=roff_0)))
+    )
+    pt_ov = np.asarray(c.pt).copy()
+    pt_ov[0, 0] = r_pb
+    _expect_step_error(
+        c,
+        flat_fn,
+        c.meta(pt=pt_ov, ckpt=ckpt_k5, roff=roff_0),
+        "overlap active KV pages",
+    )
+
+    narrow = c.meta(ckpt=ckpt_arr[..., :1])  # trace-time shape check
     with pytest.raises(ValueError, match="ckpt_indices last dim"):
         flat_fn(*c.flat_args(c.pools(), *narrow))
 
@@ -412,20 +454,89 @@ def test_flat_pooled_step_checks_ckpt_bounds_in_fused_path():
     _expect_step_error(c, flat_fn, c.meta(ckpt=ckpt_bad), "checkpoint write slot")
 
 
-def test_flat_pooled_step_all_mode_checks_every_sequence():
-    """Under `act_mode="all"` the metadata check covers a sequence whose
+@pytest.mark.parametrize("gpr", [False, "eligible"], ids=["split", "gpr"])
+def test_flat_pooled_step_all_mode_checks_every_sequence(gpr: Any):
+    """Under `act_mode="all"`, both split and GPR check a sequence whose
     checkpoint column 0 is 0 (inactive under `"from_ckpt"`, active here)."""
     T = 4
     spec = synth_hybrid_spec(L=2, att_every=2, R=R, VH=4)
-    ex = _make_paged_ex(
-        B=4, T=T, gpr="eligible", act_mode="all", check_ckpt_bounds=True
-    )
+    ex = _make_paged_ex(B=4, T=T, gpr=gpr, act_mode="all", check_ckpt_bounds=True)
     c = _Case(spec, ex, seed=6)
-    flat_fn, *_ = cache.make_flat_pooled_step(c.mesh, spec, ex, donate_pools=True)
+    flat_fn, *_ = cache_flat.make_flat_pooled_step(c.mesh, spec, ex, donate_pools=True)
     jax.block_until_ready(flat_fn(*c.flat_args(c.pools(), *c.meta())))
     ckpt_bad = np.asarray(c.ckpt).copy()
     ckpt_bad[:, 0, 0] = 0  # seq 0 writes checkpoint slot 0 (the reserved pages)
     _expect_step_error(c, flat_fn, c.meta(ckpt=ckpt_bad), "distinct positive")
+
+
+def test_flat_pooled_step_kv_only_default_act_mode():
+    """On a KV-only (`att_every=1`) spec with default `act_mode="from_ckpt"`,
+    `default_act_mode` maps activity to `"all"` so `make_flat_pooled_step`
+    runs cleanly and matches `spec_reference_step`."""
+    spec = synth_hybrid_spec(L=2, att_every=1, R=R)
+    assert not spec.cache_backend.has_recurrent_pool
+    ex = _make_paged_ex(B=4, T=1, check_ckpt_bounds=True)
+    assert cache_exec(ex).act_mode == "from_ckpt"
+    c = _Case(spec, ex, seed=11)
+    flat_fn, *_ = cache_flat.make_flat_pooled_step(c.mesh, spec, ex, donate_pools=False)
+    flat_outs = flat_fn(*c.flat_args(c.pools(), *c.meta()))
+    ref_hid, _ = spec_reference_step(
+        spec, spec.config, ex, c.pos, c.hid, c.w_log, c.st_log, paged_kv=True
+    )
+    out_hid_r = flat_outs[0].reshape(R, ex.M, spec.config.H)[:, : ex.B]
+    np.testing.assert_allclose(
+        out_hid_r[0].astype(F32), ref_hid.astype(F32), rtol=3e-2, atol=3e-2
+    )
+    # With `act_mode="all"` and `check_ckpt_bounds=True`, a zero KV page on
+    # column 0 of a sequence is still caught instead of treated as inactive.
+    pt_zero = np.asarray(c.pt).copy()
+    pt_zero[0, 0] = 0
+    _expect_step_error(
+        c, flat_fn, c.meta(pt=pt_zero), "KV write page 0 outside valid range"
+    )
+
+
+def test_validate_page_table_shape_rank_folded():
+    """`validate_page_table_shape` admits `(NS, K)`, `(R * NS, K)`, `(1, NS, K)`,
+    and `(R, NS, K)` with `K >= max_pt` under default `rank_folded=True`, and
+    rejects wrong ranks/leading dims or narrow `K`."""
+    ex = _make_paged_ex(B=8, T=1, R=2)  # NS=8, R=2, max_pt=2 (ctx=256, page_size=128)
+    for ok_shape in (
+        (8, 2),
+        (8, 4),
+        (16, 2),
+        (16, 3),
+        (1, 8, 2),
+        (2, 8, 2),
+        (2, 8, 5),
+    ):
+        cache_common.validate_page_table_shape(SimpleNamespace(shape=ok_shape), ex)
+    for bad_shape in (
+        (8, 1),
+        (16, 1),
+        (1, 8, 1),
+        (2, 8, 1),
+        (4, 2),
+        (24, 2),
+        (3, 8, 2),
+        (2, 4, 2),
+        (8,),
+        (1, 1, 8, 2),
+    ):
+        with pytest.raises(ValueError, match="page_table has shape"):
+            cache_common.validate_page_table_shape(SimpleNamespace(shape=bad_shape), ex)
+    # With `rank_folded=False`, `(R * NS, K)` and `(R, NS, K)` are rejected.
+    cache_common.validate_page_table_shape(
+        SimpleNamespace(shape=(8, 2)), ex, rank_folded=False
+    )
+    cache_common.validate_page_table_shape(
+        SimpleNamespace(shape=(1, 8, 2)), ex, rank_folded=False
+    )
+    for folded_shape in ((16, 2), (2, 8, 2)):
+        with pytest.raises(ValueError, match="page_table has shape"):
+            cache_common.validate_page_table_shape(
+                SimpleNamespace(shape=folded_shape), ex, rank_folded=False
+            )
 
 
 def test_pooled_step_checks_rank_folded_metadata_per_rank():
@@ -606,18 +717,18 @@ def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch
 
     # 1. `local_meta` trims `page_table` wider than `b.max_pt`.
     # 2. `run_local` handles `has_rec=False`, `use_fused=True`, `act_mode='ref'`,
-    #    and a non-tuple single-array kernel return (falling back to `raw_in`).
+    #    and a non-tuple single-array kernel return (the stub returns only
+    #    `hidden`, exercising the `raw_in` fallback; real fused pool outputs are
+    #    tested with the fused implementation).
     captured: dict[str, Any] = {}
 
     def _stub_fused_call(pos: Any, hidden: Any, *args: Any) -> Any:
         captured["args"] = args
         return hidden + 1.0
 
-    stub_plan = type(
-        "_P",
-        (),
-        {"s_names": ("raw", "page_table", "active_seqs"), "o_names": ("hidden",)},
-    )()
+    stub_plan = SimpleNamespace(
+        s_names=("raw", "page_table", "active_seqs"), o_names=("hidden",)
+    )
 
     def _get_compiled(act_mode: str, ckpt_2d: bool, ckpt_k: int, roff_1d: bool):
         captured["variant"] = (act_mode, ckpt_2d, ckpt_k, roff_1d)
@@ -674,9 +785,7 @@ def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch
         ex, debug=DebugOptions(modules={"moe": MoEDebug(forced_routing=True)})
     )
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
-    stub_info_plan = type(
-        "_P2", (), {"w_names": (), "s_names": (), "o_names": ("hidden",)}
-    )()
+    stub_info_plan = SimpleNamespace(w_names=(), s_names=(), o_names=("hidden",))
     monkeypatch.setattr(
         mk_kernel,
         "build",
