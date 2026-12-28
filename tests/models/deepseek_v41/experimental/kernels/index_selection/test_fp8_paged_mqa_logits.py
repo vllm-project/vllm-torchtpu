@@ -21,21 +21,21 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 import (
     cache,
     candidates,
     dense_logits_v2,
     sparse_logits,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
     PAGE_RECORDS,
     PAGE_ROWS,
     PackedFP8Layout,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.tuned import (  # noqa: E501
     indexer_query_rows,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.selection import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.selection import (  # noqa: E501
     even_untiled_rows,
 )
 
@@ -73,7 +73,9 @@ def test_non_v7_raises_not_implemented(monkeypatch, query_size):
 
 def test_supports_sorted_fp8_rejects_non_v7_tpu(monkeypatch):
     """Sorted FP8 preparation is admitted only on measured TPU v7 buckets."""
-    from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation
+    from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
+        decode_preparation,
+    )
 
     warnings: list[str] = []
 

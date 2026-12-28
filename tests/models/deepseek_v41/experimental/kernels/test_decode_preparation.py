@@ -20,8 +20,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2 import cache, paged_swa
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
+    decode_preparation as prep,
+)
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2 import (
+    cache,
+    paged_swa,
+)
 
 
 @pytest.fixture

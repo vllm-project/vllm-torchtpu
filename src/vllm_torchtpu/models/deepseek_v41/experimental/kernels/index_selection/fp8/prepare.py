@@ -25,7 +25,7 @@ def supports_sorted_fp8(
     keys: jax.Array,
     page_size: int,
 ) -> bool:
-    from vllm_torchtpu.kernels.experimental.deepseek_v41.decode_preparation import (
+    from ...decode_preparation import (
         INDEXER_TOKENS,
         admit,
         first_problem,

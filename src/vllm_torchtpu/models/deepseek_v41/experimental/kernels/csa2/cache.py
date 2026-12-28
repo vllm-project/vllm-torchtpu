@@ -20,7 +20,9 @@ from typing import Any, cast
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
+    decode_preparation as prep,
+)
 
 MIN_KV_AMAX = 1e-4
 

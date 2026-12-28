@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
     PAGE_ROWS,
     PackedFP8Layout,
     quantize_index_rows,

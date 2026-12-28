@@ -23,7 +23,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
+    decode_preparation as prep,
+)
 
 
 def _swa_word_pages_one(raw: jax.Array, page_size: int) -> jax.Array:

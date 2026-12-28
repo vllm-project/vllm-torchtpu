@@ -20,22 +20,22 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.cache import (
     encode_csa2_kv,
     prepare_swa_metadata,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.csa2 import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.csa2 import (
     build_query_tiles,
     csa2,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.paged_swa import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.paged_swa import (
     swa_word_pages,
     write_swa_word_pool,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.pipeline import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.pipeline import (
     csa2_pipeline,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.reference import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.reference import (
     prefill_reference,
 )
 

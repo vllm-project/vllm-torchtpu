@@ -19,14 +19,14 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
     publication,
     tuned_block_sizes,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
     streaming_topk as _streaming_topk_mod,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.tuned import (  # noqa: E501
     PACKED_FP8_MQA_CONFIG,
     paged_mqa_key_tile,
 )

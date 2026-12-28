@@ -19,11 +19,13 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import selection
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
+    selection,
+)
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
     PackedFP8Layout,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.pipeline import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.pipeline import (  # noqa: E501
     pipeline_score_topk,
 )
 

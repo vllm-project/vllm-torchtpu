@@ -61,11 +61,13 @@ records to BF16 via `fp8_wire.dequantize_to_bf16`.
 
 ## Coexistence & Legacy `indexer/` Removal
 
-Tracked in RFC #4825. This package coexists temporarily beside the legacy
-single-bank BF16 `experimental/deepseek_v41/indexer/` kernels (#2751, #3537)
-while the packed FP8 indexer stack lands (#4468 kernels, #4470 TorchTPU
-adapter). Once the model integration switch-over PR (#1459) replaces all
-`indexer/` callers with `index_selection/` and its adapter and TPU v7x
-verification confirms performance targets, green CPU/TPU CI, and end-to-end
-accuracy (BabyVision / DeepSWE-Bench), `experimental/deepseek_v41/indexer/`
+Tracked in RFC #4825. This package lives under
+`models/deepseek_v41/experimental/kernels/index_selection/` and coexists
+temporarily beside the legacy single-bank BF16
+`kernels/experimental/deepseek_v41/indexer/` kernels (#2751, #3537) while the
+packed FP8 indexer stack lands (#4468 kernels, #4470 TorchTPU adapter). Once
+the model integration switch-over PR (#1459) replaces all `indexer/` callers
+with `index_selection/` and its adapter and TPU v7x verification confirms
+performance targets, green CPU/TPU CI, and end-to-end accuracy
+(BabyVision / DeepSWE-Bench), `kernels/experimental/deepseek_v41/indexer/`
 will be removed in a dedicated follow-up cleanup PR.

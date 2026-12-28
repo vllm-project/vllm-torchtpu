@@ -22,13 +22,13 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
     fused_score_topk,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 import (
     dense_logits_v2,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
     PackedFP8Layout,
 )
 
