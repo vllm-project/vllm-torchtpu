@@ -25,7 +25,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
-from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwareScheduler,
     is_waiting_status,
@@ -264,58 +263,6 @@ def test_coordinator_failure_falls_back_to_fcfs():
     assert q is not None
     assert [r.request_id for r in q] == ["r1", "r2"]
     assert s._paw_scoring_broken is True
-
-
-def test_a_failing_memo_recheck_falls_back_to_fcfs(monkeypatch):
-    """A cross-step memo reuse recomputes the lookup to verify it; if that
-    lookup fails, warmth scoring falls back to FCFS as a fresh lookup does."""
-    now = time.time()
-    r1 = _make_request("r1", num_tokens=1000, arrival_time=now - 10)
-    r2 = _make_request("r2", num_tokens=1000, arrival_time=now - 5)
-    s = _make_scheduler([r1, r2], {"r1": 0, "r2": 500}, raise_on_lookup=True)
-    monkeypatch.setattr(s, "_get_prefix_cache_epoch", lambda: 2)
-    monkeypatch.setattr(s, "_memo_still_exact", lambda cached, epoch: True)
-    s._memo_xstep = True
-    s._memo_verify_left = 64
-    for r in (r1, r2):
-        # A still-exact memo from epoch 1 for this request's lookup length.
-        r._paw_hit_cache = (1, 999, ({}, 500, 0), 500, frozenset(), 1)
-
-    q = s._select_waiting_queue_for_scheduling()
-    assert [r.request_id for r in q] == ["r1", "r2"]
-    assert s._paw_scoring_broken is True
-
-
-def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
-    monkeypatch,
-):
-    now = time.time()
-    r1 = _make_request("r1", num_tokens=1000, arrival_time=now - 10)
-    r2 = _make_request("r2", num_tokens=1000, arrival_time=now - 5)
-    s = _make_scheduler([r1, r2], {"r1": 128, "r2": 640})
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-
-    class DummyBlockPool:
-        def __init__(self):
-            self.cached_block_hash_to_block = {}
-            self._tpu_prefix_cache_epoch = 1
-
-    pool = DummyBlockPool()
-    s.kv_cache_manager.block_pool = pool
-
-    q = s._select_waiting_queue_for_scheduling()
-    assert q is not None
-    assert [r.request_id for r in q] == ["r2", "r1"]
-    assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
-
-    # Repeated scheduling step with unchanged epoch does not re-invoke coordinator
-    s._select_waiting_queue_for_scheduling()
-    assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
-
-    # Advancing _tpu_prefix_cache_epoch invalidates _paw_hit_cache
-    pool._tpu_prefix_cache_epoch += 1
-    s._select_waiting_queue_for_scheduling()
-    assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 4
 
 
 def test_waiting_statuses_are_vllms_waiting_and_preempted():
@@ -619,17 +566,13 @@ def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
     assert s._step_wait_event is None
 
 
-def _init_with(monkeypatch, kv_transfer_config, calls=None):
+def _init_with(monkeypatch, kv_transfer_config):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
         self.connector = None if kv_transfer_config is None else object()
         self.kv_cache_manager = MagicMock()
 
-    calls = [] if calls is None else calls
     monkeypatch.setattr(AsyncScheduler, "__init__", fake_init)
-    monkeypatch.setattr(
-        PrefixAwareScheduler, "_enable_memo_xstep", lambda self: calls.append("memo")
-    )
     return PrefixAwareScheduler()
 
 
@@ -644,15 +587,8 @@ def _kv_transfer_config(role):
     [(None, False), ("kv_producer", False), ("kv_both", False), ("kv_consumer", True)],
 )
 def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
-    def fail():
-        raise AssertionError("the scheduler must not install patches")
-
-    monkeypatch.setattr(prefix_change_log, "install_epoch", fail)
-    monkeypatch.setattr(prefix_change_log, "install", fail)
-    calls = []
-    s = _init_with(monkeypatch, _kv_transfer_config(role), calls)
+    s = _init_with(monkeypatch, _kv_transfer_config(role))
     assert s._is_kv_consumer is consumer
-    assert calls == (["memo"] if consumer else [])
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])

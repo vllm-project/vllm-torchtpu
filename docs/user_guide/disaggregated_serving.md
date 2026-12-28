@@ -176,7 +176,6 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 * **Runs decoding requests before partial prefills.** Each step moves the decoding requests (those vLLM does not mark `is_prefill_chunk`) ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
 * **Promotes in both waiting queues.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting` and of `waiting` moves to the head of its queue. `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) is not reordered.
-* **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's two `prefix_change_log` entries keep the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own.
 * **Logs telemetry** once a minute (below).
 
 Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
@@ -200,7 +199,7 @@ prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<r
 | `min_small_steps_waiting` | Steps that started with requests waiting, scheduled at most two KV cache blocks of tokens, and left a request that vLLM has not deferred waiting. |
 | `min_stops` | The `stop` of each step that started with requests waiting, counted by reason. |
 
-A second line, `paw-memo telemetry: xstep=<on> xstep_hits=<n> computes=<n> verified=<n>`, reports the memo's counters. Running and waiting request counts and KV cache usage are in vLLM's own stats log.
+Running and waiting request counts and KV cache usage are in vLLM's own stats log.
 
 ---
 
