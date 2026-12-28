@@ -752,6 +752,222 @@ class SparseMlaAttentionTest(parameterized.TestCase):
         )
         self.assertTrue(np.all(np.isneginf(np.asarray(got_lse1)[active_tokens - 1])))
 
+    @parameterized.named_parameters(
+        dict(
+            testcase_name="small_t16_emit_pipeline",
+            num_tokens=16,
+            max_tokens=128,
+            num_slot_chunks=1,
+            chunk_cap=128,
+            num_heads=16,
+            topk=128,
+        ),
+        dict(
+            testcase_name="glm_prefill_t1024_sring",
+            num_tokens=1024,
+            max_tokens=1024,
+            num_slot_chunks=8,
+            chunk_cap=128,
+            num_heads=64,
+            topk=2048,
+        ),
+    )
+    def test_unified_gathered_kv_persistent_slot_matches_prefix_read_dcp1(
+        self, num_tokens, max_tokens, num_slot_chunks, chunk_cap, num_heads, topk
+    ):
+        """Multi-layer in-place persistent slot gather + read matches reference
+        for both T=16 (emit_pipeline) and T=1024 (sring) without layer clobber."""
+        self._require_tpu()
+        page_size = 1024
+        num_pages = 8
+        total_tokens = num_pages * page_size
+        unified_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.UNIFIED,
+            KVCacheLayout.SPARSECORE,
+            num_pages,
+            page_size,
+            LKV_DIM + ROPE_DIM,
+            KV_PACKING,
+            rope_dim=ROPE_DIM,
+        )
+        mesh = self._make_mesh()
+        num_layers = 2
+        rng = np.random.default_rng(20261228 + num_tokens)
+
+        # Allocate one persistent slot holding 2 layers.
+        rows = num_layers * chunk_cap
+        slot_nope = tuple(
+            jnp.zeros((rows, topk, 128), dtype=jnp.uint32)
+            for _ in range(num_slot_chunks)
+        )
+        slot_rope = tuple(
+            jnp.zeros((rows, topk // 4, 128), dtype=jnp.uint32)
+            for _ in range(num_slot_chunks)
+        )
+        slot_lens = jnp.zeros((num_layers, max_tokens), dtype=jnp.int32)
+
+        active_tokens = num_tokens - 2
+        seq_lens = jnp.array([total_tokens - page_size], dtype=jnp.int32)
+        block_tables = jnp.arange(num_pages, dtype=jnp.int32)
+        query_start_loc = jnp.array([0, active_tokens], dtype=jnp.int32)
+        distribution = jnp.array([0, 1, 1], dtype=jnp.int32)
+
+        refs = []
+        layer_q1 = []
+        for layer_idx in range(num_layers):
+            kv_cache = jnp.asarray(
+                rng.integers(0, 100, size=unified_spec.shape, dtype=np.uint32)
+            )
+            ql_nope_0 = jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            )
+            q_pe_0 = jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            )
+            ql_nope_1 = jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            )
+            q_pe_1 = jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            )
+            kv_c_fp8 = _quantize_fp8(
+                rng.standard_normal((num_tokens, LKV_DIM)).astype(np.float32),
+                self.k_scale,
+            )
+            k_pe_fp8 = _quantize_fp8(
+                rng.standard_normal((num_tokens, ROPE_DIM)).astype(np.float32),
+                self.k_scale,
+            )
+            topk_np = np.full((num_tokens, topk), -1, dtype=np.int32)
+            for t in range(active_tokens):
+                count = max(1, topk - ((t + layer_idx) % 5) * 7)
+                topk_np[t, :count] = rng.choice(
+                    int(seq_lens[0]), size=count, replace=False
+                )
+            topk_np[active_tokens - 1, :] = -1
+            topk_idx = jnp.asarray(topk_np, dtype=jnp.int32)
+
+            ref_cache, ref_out0 = attention_interface.sparse_mla_attention_unified(
+                ql_nope_0,
+                q_pe_0,
+                kv_c_fp8,
+                k_pe_fp8,
+                kv_cache,
+                topk_idx,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                mesh,
+                unified_spec,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                tune_glm52=True,
+            )
+            ref_out1, ref_lse1 = attention_interface.sparse_mla_attention_unified(
+                ql_nope_1,
+                q_pe_1,
+                None,
+                None,
+                ref_cache,
+                topk_idx,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                mesh,
+                unified_spec,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                tune_glm52=True,
+                skip_kv_update=True,
+                return_lse=True,
+            )
+            (
+                got_cache,
+                got_out0,
+                slot_nope,
+                slot_rope,
+                slot_lens,
+            ) = attention_interface.sparse_mla_attention_unified_into_slot(
+                ql_nope_0,
+                q_pe_0,
+                kv_c_fp8,
+                k_pe_fp8,
+                kv_cache,
+                topk_idx,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                slot_nope,
+                slot_rope,
+                slot_lens,
+                layer_idx,
+                chunk_cap,
+                mesh,
+                unified_spec,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                tune_glm52=True,
+            )
+            np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(ref_cache))
+            np.testing.assert_allclose(
+                np.asarray(got_out0, np.float32)[: active_tokens - 1],
+                np.asarray(ref_out0, np.float32)[: active_tokens - 1],
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            refs.append((ref_out1, ref_lse1))
+            layer_q1.append((ql_nope_1, q_pe_1))
+
+        # Read both layers back after all layers have written to the shared slot.
+        for layer_idx in range(num_layers):
+            ql_nope_1, q_pe_1 = layer_q1[layer_idx]
+            ref_out1, ref_lse1 = refs[layer_idx]
+            got_out1, got_lse1 = attention_interface.sparse_mla_from_gathered_kv_slot(
+                ql_nope_1,
+                q_pe_1,
+                slot_nope,
+                slot_rope,
+                slot_lens,
+                query_start_loc,
+                distribution,
+                layer_idx,
+                chunk_cap,
+                mesh,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                tune_glm52=True,
+            )
+            np.testing.assert_allclose(
+                np.asarray(got_out1, np.float32)[: active_tokens - 1],
+                np.asarray(ref_out1, np.float32)[: active_tokens - 1],
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            np.testing.assert_allclose(
+                np.asarray(got_lse1, np.float32)[: active_tokens - 1],
+                np.asarray(ref_lse1, np.float32)[: active_tokens - 1],
+                rtol=1e-5,
+                atol=1e-5,
+            )
+            self.assertTrue(
+                np.all(np.isneginf(np.asarray(got_lse1)[active_tokens - 1]))
+            )
+
     @pytest.mark.multichip
     @parameterized.named_parameters(
         dict(testcase_name="dcp2_t16", num_tokens=16),

@@ -299,6 +299,7 @@ class _GlmLoopPendingPhase1:
     trace_kwargs: dict[str, Any]
     dp_lockstep: bool
     saved_gathered_kv: dict[str, torch.Tensor] = field(default_factory=dict)
+    gkv_slot_idx: int | None = None
 
 
 def _is_glm_loop_pingpong_active(runner: Any) -> bool:
@@ -1345,7 +1346,7 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_handoff = None
         self._glm_loop_pending = None
         self._glm_loop_next_step_probe = None
-        self._glm_loop_phase1_fence: Any = None
+        self._glm_loop_gkv_slot_seq: int = 0
         # A sparse model's shared top-k index table, when this stage's layers
         # cannot all recompute it; set at load time under a pipeline.
         self._pp_topk_buffer: torch.Tensor | None = None
@@ -2241,7 +2242,11 @@ class TPUModelRunner(GPUModelRunner):
 
     def close_glm_loop_handoff(self) -> None:
         self._glm_loop_pending = None
-        self._glm_loop_phase1_fence = None
+        self._glm_loop_gkv_slot_seq = 0
+        model_inner = getattr(getattr(self, "model", None), "model", None)
+        release = getattr(model_inner, "release_pp4_gathered_kv_slots", None)
+        if callable(release):
+            release()
         if isinstance(self._pp_handoff, GlmLoopHandoff):
             self._pp_handoff.close()
 
@@ -4806,23 +4811,18 @@ class TPUModelRunner(GPUModelRunner):
         if isinstance(handoff, GlmLoopHandoff):
             handoff.post_next()
 
-    def _wait_glm_loop_phase1_fence(self) -> None:
-        """Wait for the previous Phase 1 to finish before Phase 0 allocates
-        fresh gathered-KV outputs, bounding live gathered-KV sets to <= 2."""
-        fence = getattr(self, "_glm_loop_phase1_fence", None)
-        if fence is not None:
-            fence.synchronize()
-            self._glm_loop_phase1_fence = None
-
-    def _record_glm_loop_phase1_fence(self) -> None:
-        if self.device.type != "tpu" or not envs.TPU_GLM_LOOP_SHARE_GATHER_KV:
-            return
-        model_inner = getattr(getattr(self, "model", None), "model", None)
-        if not getattr(model_inner, "_local_loop_source_mlas", ()):
-            return
-        fence = torch.tpu.Event()
-        fence.record()
-        self._glm_loop_phase1_fence = fence
+    def _next_glm_loop_gkv_slot(
+        self, glm_model: "GlmLoopForCausalLM"
+    ) -> tuple[int | None, tuple[torch.Tensor, ...] | None]:
+        """Select the next ping-pong gathered-KV slot, strictly alternating
+        across consecutive Phase 0 invocations (real or dummy) so a new Phase 0
+        never clobbers a deferred microbatch's slot."""
+        slots = getattr(glm_model.model, "_pp4_gkv_slots", ())
+        if not slots:
+            return None, None
+        slot_idx = self._glm_loop_gkv_slot_seq % len(slots)
+        self._glm_loop_gkv_slot_seq += 1
+        return slot_idx, glm_model.model.get_pp4_gathered_kv_slot(slot_idx)
 
     def _glm_loop_run_real_phase0(
         self,
@@ -4857,7 +4857,7 @@ class TPUModelRunner(GPUModelRunner):
                 f"avg={trace_kwargs['avg_kv_len']} "
                 f"max={trace_kwargs['max_kv_len']}"
             )
-        self._wait_glm_loop_phase1_fence()
+        gkv_slot_idx, gkv_slot = self._next_glm_loop_gkv_slot(glm_model)
         with (
             TraceAnnotation(
                 name=trace_name,
@@ -4882,6 +4882,7 @@ class TPUModelRunner(GPUModelRunner):
                 positions,
                 phase0_inputs,
                 inputs_embeds,
+                gathered_kv_slot=gkv_slot,
             )
         saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
         cycle_input = first.tensors.get("cycle_input")
@@ -4906,6 +4907,7 @@ class TPUModelRunner(GPUModelRunner):
             trace_kwargs=trace_kwargs,
             dp_lockstep=False,
             saved_gathered_kv=saved_gathered_kv,
+            gkv_slot_idx=gkv_slot_idx,
         )
 
     def _glm_loop_run_real_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
@@ -4932,6 +4934,7 @@ class TPUModelRunner(GPUModelRunner):
             f"ModelForwardPhase1: {pending.num_reqs} reqs, "
             f"{pending.num_tokens_padded} toks"
         )
+        gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(pending.gkv_slot_idx)
         with (
             TraceAnnotation(
                 name=trace_name,
@@ -4953,13 +4956,16 @@ class TPUModelRunner(GPUModelRunner):
             ),
             self._stage_timing.stage("main_forward"),
         ):
-            phase1_out = glm_model.forward_pp4_phase1(pending.positions, second_inputs)
+            phase1_out = glm_model.forward_pp4_phase1(
+                pending.positions,
+                second_inputs,
+                gathered_kv_slot=gkv_slot,
+            )
         handoff.finish_phase1(
             pending.generation,
             pending.num_tokens_padded,
             self._pp_outgoing_tensors(phase1_out.tensors, pending.num_tokens_padded),
         )
-        self._record_glm_loop_phase1_fence()
 
     def _glm_loop_run_dummy_phase0(
         self, bucket: int, *, dp_lockstep: bool
@@ -4986,7 +4992,10 @@ class TPUModelRunner(GPUModelRunner):
             dtype=self._hidden_states_dtype,
             device=self.device,
         )
-        second_inputs = glm_model.make_dummy_pp4_phase1_inputs(hidden)
+        gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(pending.gkv_slot_idx)
+        second_inputs = glm_model.make_dummy_pp4_phase1_inputs(
+            hidden, use_gkv_slot=gkv_slot is not None
+        )
         with (
             self.maybe_select_dummy_loras(
                 self.lora_config,
@@ -5007,11 +5016,14 @@ class TPUModelRunner(GPUModelRunner):
             ),
             megakernel_adapter.suppressed(self),
         ):
-            out = glm_model.forward_pp4_phase1(pending.positions, second_inputs)
+            out = glm_model.forward_pp4_phase1(
+                pending.positions,
+                second_inputs,
+                gathered_kv_slot=gkv_slot,
+            )
             synchronize_tensors(
                 list(out.tensors.values()), wait=not pending.dp_lockstep
             )
-            self._record_glm_loop_phase1_fence()
 
     def _glm_loop_run_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
         if pending.is_dummy:
@@ -8137,6 +8149,7 @@ class TPUModelRunner(GPUModelRunner):
                 if received_topk is not None:
                     boundary_topk = fresh_buffer(received_topk)
             self._pp_take_topk_indices(phase0_inputs, num_tokens)
+            gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(0)
             with (
                 self.maybe_select_dummy_loras(
                     self.lora_config, np.array([num_tokens], dtype=np.int32)
@@ -8159,6 +8172,7 @@ class TPUModelRunner(GPUModelRunner):
                     position_ids,
                     phase0_inputs,
                     inputs_embeds,
+                    gathered_kv_slot=gkv_slot,
                 )
             saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
             cycle_input = first.tensors.get("cycle_input")
@@ -8195,7 +8209,11 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 megakernel_adapter.suppressed(self),
             ):
-                phase1_out = glm_model.forward_pp4_phase1(position_ids, second_inputs)
+                phase1_out = glm_model.forward_pp4_phase1(
+                    position_ids,
+                    second_inputs,
+                    gathered_kv_slot=gkv_slot,
+                )
             handoff.finish_phase1(
                 gen,
                 num_tokens,
@@ -8249,14 +8267,15 @@ class TPUModelRunner(GPUModelRunner):
             started = time.perf_counter()
             if _glm_loop_phase0_capture is not None:
                 assert intermediate_tensors is not None
-                self._wait_glm_loop_phase1_fence()
                 glm_model = cast("GlmLoopForCausalLM", self.model)
+                gkv_slot_idx, gkv_slot = self._next_glm_loop_gkv_slot(glm_model)
                 glm_model.forward_pp4_phase0(
                     input_ids,
                     position_ids,
                     intermediate_tensors,
                     inputs_embeds,
                     snapshot_topk=False,
+                    gathered_kv_slot=gkv_slot,
                 )
                 _glm_loop_phase0_capture.append(
                     _GlmLoopPendingPhase1(
@@ -8273,6 +8292,7 @@ class TPUModelRunner(GPUModelRunner):
                         valid_tokens=0,
                         trace_kwargs={},
                         dp_lockstep=dp_lockstep,
+                        gkv_slot_idx=gkv_slot_idx,
                     )
                 )
                 synchronize_tensors(None, wait=not dp_lockstep)
@@ -9746,6 +9766,26 @@ class TPUModelRunner(GPUModelRunner):
                     cast(torch.dtype, self.model_config.dtype),
                     depth=envs.TPU_PP_HANDOFF_DEPTH,
                 )
+                model_inner = getattr(getattr(self, "model", None), "model", None)
+                alloc_slots = getattr(
+                    model_inner, "allocate_pp4_gathered_kv_slots", None
+                )
+                if callable(alloc_slots):
+                    with set_vllm_model_wrapper_context(
+                        mesh=self.mesh, vllm_config=self.vllm_config
+                    ):
+                        gkv_bytes = alloc_slots(
+                            self.max_num_tokens,
+                            envs.TPU_PP_HANDOFF_DEPTH,
+                            self.device,
+                        )
+                    if gkv_bytes > 0:
+                        logger.info(
+                            "Allocated %d persistent PP4 gathered-KV ping-pong "
+                            "slots (%.2f GiB total)",
+                            envs.TPU_PP_HANDOFF_DEPTH,
+                            gkv_bytes / utils.GBYTES,
+                        )
             else:
                 self._pp_handoff = PPBuffered(
                     self.device,

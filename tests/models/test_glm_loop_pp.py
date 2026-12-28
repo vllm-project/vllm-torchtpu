@@ -519,3 +519,154 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatc
     consumed_log.clear()
     pp1(None, torch.arange(128), inputs_embeds=torch.ones((128, 4)))
     assert len(consumed_log) == 6 and all(t is None for _, t in consumed_log)
+
+
+@torch.no_grad()
+def test_pp4_persistent_gkv_slots_allocate_and_cycle_without_interm_keys(
+    stage, monkeypatch
+):
+    """Persistent PP4 gathered-KV slots match reserve math, alternate cleanly
+    between slot 0 and slot 1, and emit zero `_loop_gkv_*` IntermediateTensors."""
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
+
+    built_ops: list[tuple[str, int, int, int, int]] = []
+
+    class _MockImpl:
+        def _build_sparse_mla_export_gathered_into_slot_op(
+            self, layer, *, num_slot_chunks, layer_idx, chunk_cap
+        ):
+            built_ops.append(
+                ("export", layer.slot, num_slot_chunks, layer_idx, chunk_cap)
+            )
+            return ("export", layer.slot, num_slot_chunks, layer_idx, chunk_cap)
+
+        def _build_sparse_mla_gathered_slot_prefix_lse_op(
+            self, layer, *, num_slot_chunks, layer_idx, chunk_cap
+        ):
+            built_ops.append(
+                ("prefix", layer.slot, num_slot_chunks, layer_idx, chunk_cap)
+            )
+            return ("prefix", layer.slot, num_slot_chunks, layer_idx, chunk_cap)
+
+    mock_impl = _MockImpl()
+
+    class _MockMlaLeaf:
+        def __init__(self, slot: int, source_leaf: "_MockMlaLeaf | None" = None):
+            self.slot = slot
+            self.is_loop_source_mla_attn = False
+            self.source_leaf = source_leaf
+            self.impl = mock_impl
+            if source_leaf is not None:
+                self.__dict__["loop_source_mla_attn"] = source_leaf
+            self.mla_kv_spec = (
+                SimpleNamespace(
+                    cache_type=KVCacheType.UNIFIED, torch_dtype=torch.int32
+                ),
+            )
+
+    seen_reads: list[tuple[int, int]] = []
+
+    class _MockSlotAttn(nn.Module):
+        def __init__(
+            self,
+            slot: int,
+            table: torch.Tensor,
+            *,
+            anchor: int = 0,
+            source_attn: "_MockSlotAttn | None" = None,
+        ):
+            super().__init__()
+            self.table = table
+            self.anchor = anchor
+            src_leaf = None if source_attn is None else source_attn.mla_attn.mla_attn
+            leaf = _MockMlaLeaf(slot, src_leaf)
+            if src_leaf is not None:
+                src_leaf.is_loop_source_mla_attn = True
+            self.mla_attn = SimpleNamespace(mla_attn=leaf)
+
+        def forward(self, positions: torch.Tensor, hidden: torch.Tensor, *_args):
+            rows = self.table[: hidden.shape[0]]
+            if self.anchor:
+                rows.copy_(positions[:, None] + self.anchor)
+            leaf = self.mla_attn.mla_attn
+            if leaf.source_leaf is None:
+                ctx = leaf.__dict__.get("_loop_gkv_slot_ctx")
+                if ctx is not None:
+                    slot_nope, _slot_rope, slot_lens, layer_idx, chunk_cap = ctx
+                    base = layer_idx * chunk_cap
+                    slot_nope[0][base : base + positions.shape[0]].fill_(
+                        int(positions[0].item()) * 10 + leaf.slot
+                    )
+                    slot_lens[layer_idx, : positions.shape[0]].fill_(positions.shape[0])
+                return rows[:, :1].float() / 100
+            ctx = leaf.source_leaf.__dict__.get("_loop_gkv_slot_ctx")
+            assert ctx is not None
+            slot_nope, _slot_rope, slot_lens, layer_idx, chunk_cap = ctx
+            base = layer_idx * chunk_cap
+            marker = int(slot_nope[0][base, 0, 0].item())
+            seen_reads.append((leaf.slot, marker))
+            assert int(slot_lens[layer_idx, 0].item()) == positions.shape[0]
+            return rows[:, :1].float() / 100
+
+    class _MockSlotSourceLayer(_Source):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.self_attn = _MockSlotAttn(
+                self.layer_idx, self.self_attn.table, anchor=self.self_attn.anchor
+            )
+
+        def forward(self, positions, hidden_states, residual):
+            if residual is None:
+                residual = hidden_states
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states = self.self_attn(positions, hidden_states)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+            hidden_states = self.mlp(hidden_states)
+            return hidden_states, residual
+
+    class _MockSlotLaterAttn(_MockSlotAttn):
+        def __init__(self, *, source, prefix, topk_indices_buffer, **_kwargs):
+            slot = int(prefix.split(".")[2])
+            super().__init__(slot, topk_indices_buffer, source_attn=source)
+
+    monkeypatch.setattr(model, "DeepseekV2DecoderLayer", _MockSlotSourceLayer)
+    monkeypatch.setattr(model, "DeepseekV2MLAAttention", _MockSlotAttn)
+    monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", _MockSlotLaterAttn)
+
+    s1 = stage(1, max_tokens=16)
+    s1.model.config.index_topk = 32
+    alloc_bytes = s1.model.allocate_pp4_gathered_kv_slots(16, 2, torch.device("cpu"))
+    # 2 slots x 2 layers x 16 tokens x (32 * 640B + 4B)
+    expected_bytes = 2 * 2 * 16 * (32 * 640 + 4)
+    assert alloc_bytes == expected_bytes
+    assert built_ops == [
+        ("export", 4, 1, 0, 16),
+        ("export", 5, 1, 1, 16),
+        ("prefix", 10, 1, 0, 16),
+        ("prefix", 11, 1, 1, 16),
+    ]
+    slot0 = s1.model.get_pp4_gathered_kv_slot(0)
+    slot1 = s1.model.get_pp4_gathered_kv_slot(1)
+    assert slot0 is not None and slot1 is not None and slot0 is not slot1
+
+    pos_a = torch.arange(1, 17)
+    pos_b = torch.arange(20, 28)
+    out_0a, topk_a = s1.forward_pp4_phase0(
+        None, pos_a, _pack(torch.ones((16, 4))), gathered_kv_slot=slot0
+    )
+    out_0b, topk_b = s1.forward_pp4_phase0(
+        None, pos_b, _pack(torch.ones((8, 4))), gathered_kv_slot=slot1
+    )
+    assert s1.model.pop_pp4_gathered_kv(out_0a) == {}
+    assert s1.model.pop_pp4_gathered_kv(out_0b) == {}
+
+    s1.model.restore_pp4_topk(topk_a, 16)
+    s1.forward_pp4_phase1(pos_a, _pack(_sum(out_0a), out_0a), gathered_kv_slot=slot0)
+    s1.model.restore_pp4_topk(topk_b, 8)
+    s1.forward_pp4_phase1(pos_b, _pack(_sum(out_0b), out_0b), gathered_kv_slot=slot1)
+    assert seen_reads == [(10, 14), (11, 15), (10, 204), (11, 205)]
+    s1.model.release_pp4_gathered_kv_slots()
+    assert s1.model.get_pp4_gathered_kv_slot(0) is None

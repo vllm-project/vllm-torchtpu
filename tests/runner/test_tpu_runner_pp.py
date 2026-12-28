@@ -757,17 +757,27 @@ class TestGlmLoopPingPongLockstep:
         assert other is not None and other is not first
         assert is_persistent_h2d_source(other) is True
 
-    def test_glm_loop_phase1_fence_synchronizes_and_clears_before_phase0(self):
-        events: list[str] = []
+    def test_glm_loop_gkv_slot_alternates_across_real_and_dummy_phase0(self):
+        slot0, slot1 = ("slot0",), ("slot1",)
+        glm_model = SimpleNamespace(
+            model=SimpleNamespace(
+                _pp4_gkv_slots=(slot0, slot1),
+                get_pp4_gathered_kv_slot=lambda i: (slot0, slot1)[i % 2],
+            )
+        )
+        r = _runner(_glm_loop_gkv_slot_seq=0)
+        seq = [
+            TPUModelRunner._next_glm_loop_gkv_slot(r, glm_model)  # type: ignore[arg-type]
+            for _ in range(4)
+        ]
+        assert seq == [(0, slot0), (1, slot1), (0, slot0), (1, slot1)]
 
-        class _FakeFence:
-            def synchronize(self):
-                events.append("sync")
-
-        r = _runner(_glm_loop_phase1_fence=_FakeFence())
-        TPUModelRunner._wait_glm_loop_phase1_fence(r)
-        assert events == ["sync"]
-        assert r._glm_loop_phase1_fence is None
-        # Second call is a no-op.
-        TPUModelRunner._wait_glm_loop_phase1_fence(r)
-        assert events == ["sync"]
+        no_slots_model = SimpleNamespace(
+            model=SimpleNamespace(
+                _pp4_gkv_slots=(), get_pp4_gathered_kv_slot=lambda _: None
+            )
+        )
+        assert TPUModelRunner._next_glm_loop_gkv_slot(r, no_slots_model) == (  # type: ignore[arg-type]
+            None,
+            None,
+        )
