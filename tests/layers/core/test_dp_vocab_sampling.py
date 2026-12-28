@@ -64,6 +64,51 @@ def _pack_all_meta(
     return jnp.asarray(np.stack([t_bits, k_i32, p_bits, d_i32, s0, s1], axis=-1))
 
 
+def _ep_sampler(
+    mesh: Mesh,
+    dp: int,
+    tp: int,
+    logits: np.ndarray,
+    dtype=jnp.bfloat16,
+    ep_order: tuple[int, ...] | None = None,
+):
+    """Prepare local shards once so repeated draws can JIT just the metadata step."""
+    ep = dp * tp
+    _, rows, vocab = logits.shape
+    padded_vocab = 1024
+    width = padded_vocab // ep
+    padded = np.full((dp, rows, padded_vocab), -1e9, dtype=np.float32)
+    padded[:, :, :vocab] = logits
+    padded_j = jnp.asarray(padded, dtype=dtype)
+    order = ep_order if ep_order is not None else tuple(range(ep))
+    local = jnp.stack(
+        [
+            padded_j[:, :, rank * width : (rank + 1) * width].reshape(dp * rows, width)
+            for rank in order
+        ]
+    )
+    # Mirror VocabParallelEmbedding: empty trailing shards clamp both endpoints.
+    ranks = jnp.asarray(order, dtype=jnp.int32)
+    starts = jnp.minimum(ranks * width, vocab)
+    ends = jnp.minimum((ranks + 1) * width, vocab)
+
+    def sample(meta):
+        return core.ep_vocab_sample(
+            local,
+            jnp.broadcast_to(meta, (ep, *meta.shape)),
+            starts,
+            ends,
+            ranks,
+            mesh=mesh,
+            axis_name="d",
+            dp_size=dp,
+            tp_size=tp,
+            ep_order=ep_order,
+        )
+
+    return sample, np.asarray(padded_j[:, :, :vocab], dtype=np.float32)
+
+
 def _run_ep(
     mesh: Mesh,
     dp: int,
@@ -75,53 +120,17 @@ def _run_ep(
     drafts_by_dp: np.ndarray,
     seeds_by_dp: np.ndarray,
     *,
-    vocab_size: int = 1000,
-    padded_vocab: int = 1024,
     dtype=jnp.bfloat16,
     ep_order: tuple[int, ...] | None = None,
 ):
-    ep = dp * tp
-    rows = full_logits_by_dp.shape[1]
-    v_shard = padded_vocab // ep
-    padded = np.full((dp, rows, padded_vocab), -1e9, dtype=np.float32)
-    padded[:, :, :vocab_size] = full_logits_by_dp
-    padded_j = jnp.asarray(padded, dtype=dtype)
-    all_meta = _pack_all_meta(
+    sample, quantized_logits = _ep_sampler(
+        mesh, dp, tp, full_logits_by_dp, dtype, ep_order
+    )
+    meta = _pack_all_meta(
         temps_by_dp, topk_by_dp, topp_by_dp, drafts_by_dp, seeds_by_dp
     )
-
-    order = ep_order if ep_order is not None else tuple(range(ep))
-    local_list, meta_list, vs_list, ve_list, er_list = [], [], [], [], []
-    for mesh_idx in range(ep):
-        ep_rank = order[mesh_idx]
-        # Mirror VocabParallelEmbedding: empty trailing shards clamp start.
-        v_start = min(ep_rank * v_shard, vocab_size)
-        v_end = min((ep_rank + 1) * v_shard, vocab_size)
-        raw_start = ep_rank * v_shard
-        local_list.append(
-            padded_j[:, :, raw_start : raw_start + v_shard].reshape(dp * rows, v_shard)
-        )
-        meta_list.append(all_meta)
-        vs_list.append(jnp.int32(v_start))
-        ve_list.append(jnp.int32(v_end))
-        er_list.append(jnp.int32(ep_rank))
-
-    outs = core.ep_vocab_sample(
-        jnp.stack(local_list),
-        jnp.stack(meta_list),
-        jnp.stack(vs_list),
-        jnp.stack(ve_list),
-        jnp.stack(er_list),
-        mesh=mesh,
-        axis_name="d",
-        dp_size=dp,
-        tp_size=tp,
-        ep_order=ep_order,
-    )
-    inv = [order.index(r) for r in range(ep)]
-    return [np.asarray(o)[inv] for o in outs], np.asarray(
-        padded_j[:, :, :vocab_size], dtype=np.float32
-    )
+    inv = np.argsort(ep_order) if ep_order is not None else slice(None)
+    return [np.asarray(o)[inv] for o in sample(meta)], quantized_logits
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
@@ -251,8 +260,6 @@ def test_ep_vocab_sample_uniform_ties_pure_temp_and_empty_trailing_shards():
         topp_95,
         drafts_small,
         seeds,
-        vocab_size=700,
-        padded_vocab=1024,
     )
     assert np.all((s_s >= 0) & (s_s < 700))
     assert np.all((r_s >= 0) & (r_s < 700))
@@ -271,52 +278,25 @@ def test_ep_vocab_sample_bf16_low_temp_no_ftz_underflow(vocab_size):
     """Low-temperature BF16 FTZ regression: peaked logits at T=0.2 where the
     sole valid recovery token has p ~ 1.86e-38 must always recover token 20
     and never return -1 (padding) or masked token 0."""
-    mesh, dp, tp, ep = _ep_layout()
-    rows, padded_vocab = 4, 1024
-    v_shard = padded_vocab // ep
+    mesh, dp, tp, _ = _ep_layout()
+    rows = 4
     logits = np.full((dp, rows, vocab_size), -10.0, dtype=np.float32)
     logits[:, :, 10] = 20.0
     logits[:, :, 20] = 2.625  # scaled diff -86.875 -> p ~ 1.86e-38
 
-    padded = np.full((dp, rows, padded_vocab), -1e9, dtype=np.float32)
-    padded[:, :, :vocab_size] = logits
-    padded_j = jnp.asarray(padded, dtype=jnp.bfloat16)
-    local = jnp.stack(
-        [
-            padded_j[:, :, r * v_shard : (r + 1) * v_shard].reshape(dp * rows, v_shard)
-            for r in range(ep)
-        ]
-    )
-    vs = jnp.asarray([min(r * v_shard, vocab_size) for r in range(ep)], dtype=jnp.int32)
-    ve = jnp.asarray(
-        [min((r + 1) * v_shard, vocab_size) for r in range(ep)], dtype=jnp.int32
-    )
-    er = jnp.asarray(list(range(ep)), dtype=jnp.int32)
+    sample, _ = _ep_sampler(mesh, dp, tp, logits)
     temps_dp = np.full((dp, rows), 0.2, dtype=np.float32)
     topk_dp = np.full((dp, rows), 2, dtype=np.int32)
     topp_dp = np.ones((dp, rows), dtype=np.float32)
     drafts_dp = np.full((dp, rows), 10, dtype=np.int32)
 
-    jit_fn = jax.jit(
-        lambda meta_ep: core.ep_vocab_sample(
-            local,
-            meta_ep,
-            vs,
-            ve,
-            er,
-            mesh=mesh,
-            axis_name="d",
-            dp_size=dp,
-            tp_size=tp,
-        )
-    )
+    jit_fn = jax.jit(sample)
 
     rng = np.random.default_rng(2026 + vocab_size)
     for _ in range(30):
         seeds_dp = rng.integers(0, 2**30, size=(dp, 2), dtype=np.int32)
         meta = _pack_all_meta(temps_dp, topk_dp, topp_dp, drafts_dp, seeds_dp)
-        meta_ep = jnp.broadcast_to(meta[None], (ep, dp * rows, 6))
-        sampled, _, rec, greedy, fast = [np.asarray(o) for o in jit_fn(meta_ep)]
+        sampled, _, rec, greedy, fast = [np.asarray(o) for o in jit_fn(meta)]
         assert np.all(fast == 1)
         assert np.all(greedy == 10)
         assert np.all((sampled == 10) | (sampled == 20))
@@ -342,7 +322,6 @@ def test_ep_vocab_sample_all_neginf_posinf_and_nan():
         np.ones((dp, 2), dtype=np.float32),
         np.full((dp, 2), 5, dtype=np.int32),
         seeds,
-        vocab_size=900,
     )
     assert np.all(gn == 0)
     assert np.all(sn == 0)
@@ -389,9 +368,8 @@ def test_ep_vocab_sample_all_neginf_posinf_and_nan():
 
 
 def test_ep_vocab_sample_monte_carlo_tvd():
-    mesh, dp, tp, ep = _ep_layout()
-    rows, vocab, padded = 16, 1000, 1024
-    v_shard = padded // ep
+    mesh, dp, tp, _ = _ep_layout()
+    rows, vocab = 16, 1000
     rng = np.random.default_rng(303)
 
     logits_mc = np.full((dp, rows, vocab), -20.0, dtype=np.float32)
@@ -399,38 +377,13 @@ def test_ep_vocab_sample_monte_carlo_tvd():
     active_vals = np.array([3.0, 2.5, 2.0, 1.5, 1.0, -3.0], dtype=np.float32)
     logits_mc[:, :, active_ids] = active_vals
 
-    padded_mc = np.full((dp, rows, padded), -1e9, dtype=np.float32)
-    padded_mc[:, :, :vocab] = logits_mc
-    padded_j = jnp.asarray(padded_mc, dtype=jnp.bfloat16)
-    local_mc = jnp.stack(
-        [
-            padded_j[:, :, r * v_shard : (r + 1) * v_shard].reshape(dp * rows, v_shard)
-            for r in range(ep)
-        ]
-    )
-    vs = jnp.asarray([r * v_shard for r in range(ep)], dtype=jnp.int32)
-    ve = jnp.asarray(
-        [min((r + 1) * v_shard, vocab) for r in range(ep)], dtype=jnp.int32
-    )
-    er = jnp.asarray(list(range(ep)), dtype=jnp.int32)
+    sample, logits_q = _ep_sampler(mesh, dp, tp, logits_mc)
     temps_dp = np.ones((dp, rows), dtype=np.float32)
     topk_dp = np.zeros((dp, rows), dtype=np.int32)
     topp_dp = np.full((dp, rows), 0.95, dtype=np.float32)
     drafts_dp = np.full((dp, rows), 10, dtype=np.int32)
 
-    jit_fn = jax.jit(
-        lambda meta_ep: core.ep_vocab_sample(
-            local_mc,
-            meta_ep,
-            vs,
-            ve,
-            er,
-            mesh=mesh,
-            axis_name="d",
-            dp_size=dp,
-            tp_size=tp,
-        )
-    )
+    jit_fn = jax.jit(sample)
 
     sample_counts = np.zeros(vocab, dtype=np.int64)
     rec_counts = np.zeros(vocab, dtype=np.int64)
@@ -438,15 +391,14 @@ def test_ep_vocab_sample_monte_carlo_tvd():
     for _ in range(iters):
         s_dp = rng.integers(0, 2**30, size=(dp, 2), dtype=np.int32)
         meta = _pack_all_meta(temps_dp, topk_dp, topp_dp, drafts_dp, s_dp)
-        meta_ep = jnp.broadcast_to(meta[None], (ep, dp * rows, 6))
-        s_out, _, r_out, _, f_out = jit_fn(meta_ep)
+        s_out, _, r_out, _, f_out = jit_fn(meta)
         assert int(f_out[0]) == 1
         for d in range(dp):
             np.add.at(sample_counts, np.asarray(s_out[d * tp]), 1)
             np.add.at(rec_counts, np.asarray(r_out[d * tp]), 1)
 
     exact_p = _ref_probs(
-        np.asarray(padded_j[0, :, :vocab], dtype=np.float32),
+        logits_q[0],
         np.ones(rows, dtype=np.float32),
         np.zeros(rows, dtype=np.int32),
         np.full(rows, 0.95, dtype=np.float32),
@@ -529,45 +481,19 @@ def test_ep_vocab_sample_bf16_non_pow2_temps_and_zero_top_p():
 def test_ep_vocab_sample_shift_invariance_and_low_temp_precision(temp_val, logit_val):
     """Subtracting global max M from scaled logits preserves shift invariance
     and full Gumbel precision under extreme offsets or near-epsilon temps."""
-    mesh, dp, tp, ep = _ep_layout()
-    rows, vocab, padded = 8, 1000, 1024
-    v_shard = padded // ep
+    mesh, dp, tp, _ = _ep_layout()
+    rows, vocab = 8, 1000
     tied_ids = np.array([5, 130, 260, 390, 520, 650, 780, 910], dtype=np.int32)
 
     logits = np.full((dp, rows, vocab), -1e9, dtype=np.float32)
     logits[:, :, tied_ids] = logit_val
-    padded_arr = np.full((dp, rows, padded), -1e9, dtype=np.float32)
-    padded_arr[:, :, :vocab] = logits
-    padded_j = jnp.asarray(padded_arr, dtype=jnp.float32)
-    local = jnp.stack(
-        [
-            padded_j[:, :, r * v_shard : (r + 1) * v_shard].reshape(dp * rows, v_shard)
-            for r in range(ep)
-        ]
-    )
-    vs = jnp.asarray([r * v_shard for r in range(ep)], dtype=jnp.int32)
-    ve = jnp.asarray(
-        [min((r + 1) * v_shard, vocab) for r in range(ep)], dtype=jnp.int32
-    )
-    er = jnp.asarray(list(range(ep)), dtype=jnp.int32)
+    sample, _ = _ep_sampler(mesh, dp, tp, logits, dtype=jnp.float32)
     temps_dp = np.full((dp, rows), temp_val, dtype=np.float32)
     topk_dp = np.zeros((dp, rows), dtype=np.int32)
     topp_dp = np.ones((dp, rows), dtype=np.float32)
     drafts_dp = np.full((dp, rows), -1, dtype=np.int32)
 
-    jit_fn = jax.jit(
-        lambda meta_ep: core.ep_vocab_sample(
-            local,
-            meta_ep,
-            vs,
-            ve,
-            er,
-            mesh=mesh,
-            axis_name="d",
-            dp_size=dp,
-            tp_size=tp,
-        )
-    )
+    jit_fn = jax.jit(sample)
 
     rng = np.random.default_rng(707)
     counts = np.zeros(len(tied_ids), dtype=np.int64)
@@ -576,8 +502,7 @@ def test_ep_vocab_sample_shift_invariance_and_low_temp_precision(temp_val, logit
     for _ in range(iters):
         s_dp = rng.integers(0, 2**30, size=(dp, 2), dtype=np.int32)
         meta = _pack_all_meta(temps_dp, topk_dp, topp_dp, drafts_dp, s_dp)
-        meta_ep = jnp.broadcast_to(meta[None], (ep, dp * rows, 6))
-        s_out = np.asarray(jit_fn(meta_ep)[0])
+        s_out = np.asarray(jit_fn(meta)[0])
         for d in range(dp):
             for tok in s_out[d * tp]:
                 counts[id_to_idx[int(tok)]] += 1

@@ -36,11 +36,11 @@ def bench():
     return bench
 
 
-@pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
+@pytest.fixture
+def run_client(bench, tmp_path, monkeypatch):
+    """Run the actual phase planner without contacting the server."""
     events = []
     calls = []
-    prefill = mode == "prefill"
 
     async def wave(session, rows, dp, phase, trial, output_len, hit):
         events.append(phase)
@@ -58,15 +58,27 @@ def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "wait_server_idle", drain)
     monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
     monkeypatch.setattr(bench.asyncio, "sleep", AsyncMock())
-    args = SimpleNamespace(
-        dataset=Path("synthetic"),
-        dummy=False,
-        mode=mode,
-        output=tmp_path / "client.json",
-        phase="all",
-        url="http://127.0.0.1:8000",
-    )
-    asyncio.run(bench.run(args))
+
+    def run(mode, *, dummy=False, phase=None, output_len=None):
+        args = SimpleNamespace(
+            dataset=Path("synthetic"),
+            dummy=dummy,
+            mode=mode,
+            output=tmp_path / f"{mode}-{phase}.json",
+            phase=phase,
+            output_len=output_len,
+            url="http://127.0.0.1:8000",
+        )
+        asyncio.run(bench.run(args))
+        return json.loads(args.output.read_text()), calls, events
+
+    return run
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_phase_order_and_counts(run_client, mode):
+    report, calls, events = run_client(mode, phase="all")
+    prefill = mode == "prefill"
     count = 2 if prefill else 1
     assert (
         events
@@ -81,7 +93,6 @@ def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
         assert hot[1] == (4 if prefill else 16)
         assert hot[4] == (1 if prefill else 512 if hot[2] == "profile" else 1024)
         assert hot[5] == (49152 if prefill else 88064)
-    report = json.loads(args.output.read_text())
     assert report["complete"]
     assert report["medians"] == (
         {"prefill-c16": 12288, "prefill-c32": 24576}
@@ -91,27 +102,9 @@ def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
     assert "client_tok_s_chip" not in report["trials"][-1]["hot"]
 
 
-def test_prefill_output_len_override(bench, tmp_path, monkeypatch):
-    seen_output_lens = []
-
-    async def wave(session, rows, dp, phase, trial, output_len, hit):
-        if phase != "prime":
-            seen_output_lens.append(output_len)
-        return dict(wall_s=1.0)
-
-    monkeypatch.setattr(bench, "wave", wave)
-    monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
-    args = SimpleNamespace(
-        dataset=Path("synthetic"),
-        dummy=False,
-        mode="prefill",
-        output=tmp_path / "override.json",
-        phase="replay",
-        output_len=16,
-        url="http://127.0.0.1:8000",
-    )
-    asyncio.run(bench.run(args))
-    assert seen_output_lens == [16, 16]
+def test_prefill_output_len_override(run_client):
+    _, calls, _ = run_client("prefill", phase="replay", output_len=16)
+    assert [c[4] for c in calls if c[2] != "prime"] == [16, 16]
 
 
 @pytest.mark.parametrize(
@@ -121,28 +114,13 @@ def test_prefill_output_len_override(bench, tmp_path, monkeypatch):
         ("decode", 4, {"decode-90k-c32": 4096}),
     ],
 )
-def test_dummy_benchmark(bench, mode, dp, cases, tmp_path, monkeypatch):
-    async def wave(session, rows, ranks, phase, trial, output_len, hit):
-        assert ranks == dp and phase in ("prime", "benchmark")
-        assert len(rows) <= 8 * ranks
-        return dict(wall_s=2.0)
-
-    monkeypatch.setattr(bench, "wave", wave)
-    monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
-    args = SimpleNamespace(
-        dataset=Path("synthetic"),
-        dummy=True,
-        mode=mode,
-        output=tmp_path / "client.json",
-        phase=None,
-        url="http://127.0.0.1:8000",
-    )
-    asyncio.run(bench.run(args))
-    report = json.loads(args.output.read_text())
+def test_dummy_benchmark(run_client, mode, dp, cases):
+    report, calls, events = run_client(mode, dummy=True)
     assert report["chips"] == 4 and report["medians"] == cases
-    args.phase = "profile"
+    assert events == ["prime", "benchmark"] * (3 * len(cases))
+    assert all(ranks == dp and rows <= 8 * ranks for rows, ranks, *_ in calls)
     with pytest.raises(ValueError, match="multihost"):
-        asyncio.run(bench.run(args))
+        run_client(mode, dummy=True, phase="profile")
 
 
 def test_wait_for_all_engines(bench):
@@ -241,6 +219,20 @@ def _make_step_io(keys, *, tokens=3, finish_reason=None, full=True):
         for k in keys
     ]
     return sched, {0: SimpleNamespace(outputs=outputs)}
+
+
+def test_full_verify_report(monkeypatch, capsys):
+    scheduler = _load_verify_scheduler(monkeypatch)["VerifyScheduler"]()
+    batch, outputs = _make_step_io([str(i) for i in range(8)], tokens=1)
+    # Only one request has a shorter draft. Scheduled rows still sum to 48.
+    batch.scheduled_spec_decode_tokens["0"] = [-1] * 4
+    scheduler.update_from_output(batch, outputs)
+    assert not capsys.readouterr().out
+    batch.scheduled_spec_decode_tokens["0"].append(-1)
+    assert scheduler.update_from_output(batch, outputs) is outputs
+    log = capsys.readouterr().out
+    assert "verify rows=48" in log
+    assert "full_steps=1 returned=[1, 1, 1, 1, 1, 1, 1, 1]" in log
 
 
 def test_scheduler_to_common_window(tmp_path, monkeypatch):

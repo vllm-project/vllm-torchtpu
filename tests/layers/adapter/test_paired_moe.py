@@ -82,11 +82,12 @@ def test_select_reduction_in_ep_rank_order(layer, monkeypatch, order, ids, paire
     assert bridge.prebuild_paired_moe(layer, "silu") == (ids, 511, paired)
 
 
-@pytest.mark.parametrize("order", ["", "0,2,4,6,1,3,5,7"])
+# Check all four ranks on both sides of the 256-expert boundary. The
+# device order only matters after the global shape check has passed.
 @pytest.mark.parametrize("ep_rank", range(4))
-@pytest.mark.parametrize("global_num_experts", [253, 255, 256, 257, 259])
+@pytest.mark.parametrize("global_num_experts", [255, 256, 257])
 def test_all_ranks_agree_before_device_gather(
-    layer, monkeypatch, order, ep_rank, global_num_experts
+    layer, monkeypatch, ep_rank, global_num_experts
 ):
     layer.global_num_experts = global_num_experts
     layer.moe_config.ep_rank = ep_rank
@@ -101,13 +102,12 @@ def test_all_ranks_agree_before_device_gather(
     ):
         tensor.shape = (local, *tensor.shape[1:])
 
-    monkeypatch.setattr(bridge.envs, "VLLM_TPU_DEVICE_ORDER", order)
     device_ids = Mock(return_value=(4, 5, 2, 3))
     monkeypatch.setattr(bridge, "ep_device_ids", device_ids)
     op = bridge.prebuild_paired_moe(layer, "silu")
     if global_num_experts == 256:
         device_ids.assert_called_once_with()
-        assert op == (device_ids.return_value, 511, bool(order))
+        assert op == (device_ids.return_value, 511, True)
     else:
         device_ids.assert_not_called()
         assert op is None

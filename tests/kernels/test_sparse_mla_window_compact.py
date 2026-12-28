@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit and TPU numerical tests for compact SWA-128 unified KV dispatch."""
+"""Sparse MLA prefill scheduling and compact SWA-128 unified KV dispatch."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import ml_dtypes as md
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.mla.sparse import tuned_block_sizes as tuning
 from vllm_torchtpu.kernels.mla.sparse import window_compact
 
 PAGE = 1024
@@ -32,6 +33,41 @@ S = 8
 SCALE = (192 + R) ** -0.5
 FP8 = md.float8_e4m3fn
 BF16 = md.bfloat16
+
+
+@pytest.mark.parametrize("tokens,heads", [(1024, 64), (1024, 256), (16, 64)])
+def test_unified_prefill_blocks(tokens, heads):
+    q = jax.ShapeDtypeStruct((tokens, heads, D), jnp.bfloat16)
+    pe = jax.ShapeDtypeStruct((tokens, heads, R), jnp.bfloat16)
+    expected = (
+        {"gather_and_attention_chunk_size": 128, "attention_kernel_batch_size": 8}
+        if (tokens, heads) == (1024, 64)
+        else {}
+    )
+    assert tuning.unified_prefill_blocks(q, pe, (tokens, 2048)) == expected
+    assert not tuning.unified_prefill_blocks(q, pe, (tokens, 1024))
+
+
+@pytest.mark.parametrize(
+    "batch,topk,heads,width,q_bytes,expected",
+    [
+        (8, 2048, 64, 640, 2, True),
+        (8, 2048, 256, 640, 2, False),
+        (8, 2048, 64, 640, 4, False),
+        (16, 2048, 64, 640, 2, False),
+        (8, 4096, 64, 640, 2, False),
+        (8, 2048, 64, 768, 2, False),
+    ],
+)
+def test_independent_qk_envelope(batch, topk, heads, width, q_bytes, expected):
+    independent = tuning.supports_independent_qk(
+        batch_size=batch,
+        topk=topk,
+        num_q_heads=heads,
+        head_dim=width,
+        q_bytes=q_bytes,
+    )
+    assert independent is expected
 
 
 def _pack_unified(x: np.ndarray) -> np.ndarray:
@@ -167,6 +203,22 @@ def _make_single_req_case(seq_len: int, *, seed: int = 5126, pages: int = 16):
     )
 
 
+def _sentinel_fallback(cache, q, *_):
+    return jnp.zeros_like(q), jnp.full(q.shape[:2], -jnp.inf, jnp.float32), cache
+
+
+def _compact(*args):
+    return window_compact.compact_swa128_with_fallback(
+        *args,
+        write_fn=_cpu_write_unified,
+        fallback_fn=_sentinel_fallback,
+        sm_scale=SCALE,
+    )
+
+
+_run = jax.jit(_compact)
+
+
 @pytest.mark.parametrize(
     "seq_len",
     [1024, 1025, 1031, 1151, 1152, 2047, 2048, 2049, 49199, 61440, 91423, 1048576],
@@ -178,30 +230,6 @@ def test_compact_swa128_matches_dense_fp32_across_alignments(seq_len: int) -> No
     exp_cache, exp_out, exp_lse = _dense_fp32_reference(
         old, q, qr, x, xr, seq_len, table_row, SCALE
     )
-
-    def _sentinel_fallback(c, q_, _qr, _x, _xr, _s, _bt, _cu, _d):
-        return (
-            jnp.zeros_like(q_),
-            jnp.full(q_.shape[:2], -jnp.inf, dtype=jnp.float32),
-            c,
-        )
-
-    @jax.jit
-    def _run(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_):
-        return window_compact.compact_swa128_with_fallback(
-            c,
-            q_,
-            qr_,
-            x_,
-            xr_,
-            s_,
-            bt_,
-            cu_,
-            d_,
-            write_fn=_cpu_write_unified,
-            fallback_fn=_sentinel_fallback,
-            sm_scale=SCALE,
-        )
 
     out, lse, new_cache = _run(cache, q, qr, x, xr, seq, table, cu, dist)
     out_f32 = np.asarray(out, dtype=np.float32)
@@ -233,45 +261,30 @@ def test_static_guard_rejects_d48_and_non_matching_configs() -> None:
     assert not window_compact.can_use_compact_swa128(
         q[:48], qr[:48], x[:48], xr[:48], cache, seq, table, cu, dist, **base_kw
     )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "window_size": 64}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "skip_kv_update": True}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "return_lse": False}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "dequant_scale": 0.5}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "page_size": 512}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q,
-        qr,
-        x,
-        xr,
-        cache,
-        seq,
-        table,
-        cu,
-        dist,
-        **{**base_kw, "sm_scale": float("nan")},
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "sm_scale": 0.125}
-    )
-    assert not window_compact.can_use_compact_swa128(
-        q, qr, x, xr, cache, seq, table, cu, dist, **{**base_kw, "dcp_size": 2}
-    )
+    for override in (
+        {"window_size": 64},
+        {"skip_kv_update": True},
+        {"return_lse": False},
+        {"dequant_scale": 0.5},
+        {"page_size": 512},
+        {"sm_scale": float("nan")},
+        {"sm_scale": 0.125},
+        {"dcp_size": 2},
+    ):
+        assert not window_compact.can_use_compact_swa128(
+            q, qr, x, xr, cache, seq, table, cu, dist, **(base_kw | override)
+        ), override
 
 
-@pytest.mark.parametrize(
-    "mode", ["mixed", "short_tail", "empty", "seq_lt_1024", "seq_oob"]
-)
+_FALLBACK_MODES = ("mixed", "short_tail", "empty", "seq_lt_1024", "seq_oob")
+
+
+@pytest.mark.parametrize("mode", _FALLBACK_MODES)
 def test_dynamic_guard_falls_back_cleanly(mode: str) -> None:
+    _check_fallback(mode)
+
+
+def _check_fallback(mode: str) -> None:
     cache, q, qr, x, xr, seq, table, cu, dist, _, _ = _make_single_req_case(61440)
     if mode == "mixed":
         cu = np.array([0, 128, 768, 896, 1024, 1024, 1024, 1024, 1024], np.int32)
@@ -289,30 +302,6 @@ def test_dynamic_guard_falls_back_cleanly(mode: str) -> None:
         seq = seq.copy()
         seq[0] = 1024 * 1024 + 1
 
-    def _sentinel_fallback(c, q_, _qr, _x, _xr, _s, _bt, _cu, _d):
-        return (
-            jnp.zeros_like(q_),
-            jnp.full(q_.shape[:2], -jnp.inf, dtype=jnp.float32),
-            c,
-        )
-
-    @jax.jit
-    def _run(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_):
-        return window_compact.compact_swa128_with_fallback(
-            c,
-            q_,
-            qr_,
-            x_,
-            xr_,
-            s_,
-            bt_,
-            cu_,
-            d_,
-            write_fn=_cpu_write_unified,
-            fallback_fn=_sentinel_fallback,
-            sm_scale=SCALE,
-        )
-
     out, lse, new_cache = _run(cache, q, qr, x, xr, seq, table, cu, dist)
 
     assert np.all(np.asarray(out, dtype=np.float32) == 0.0)
@@ -321,36 +310,15 @@ def test_dynamic_guard_falls_back_cleanly(mode: str) -> None:
 
 
 def test_donate_argnums_preserves_cache_aliasing() -> None:
+    _check_cache_aliasing()
+
+
+def _check_cache_aliasing() -> None:
     cache, q, qr, x, xr, seq, table, cu, dist, _, _ = _make_single_req_case(
         61440, pages=8
     )
 
-    def _sentinel_fallback(c, q_, _qr, _x, _xr, _s, _bt, _cu, _d):
-        return (
-            jnp.zeros_like(q_),
-            jnp.full(q_.shape[:2], -jnp.inf, dtype=jnp.float32),
-            c,
-        )
-
-    run_donated = jax.jit(
-        lambda c, q_, qr_, x_, xr_, s_, bt_, cu_, d_: (
-            window_compact.compact_swa128_with_fallback(
-                c,
-                q_,
-                qr_,
-                x_,
-                xr_,
-                s_,
-                bt_,
-                cu_,
-                d_,
-                write_fn=_cpu_write_unified,
-                fallback_fn=_sentinel_fallback,
-                sm_scale=SCALE,
-            )
-        ),
-        donate_argnums=(0,),
-    )
+    run_donated = jax.jit(_compact, donate_argnums=(0,))
     compiled = run_donated.lower(cache, q, qr, x, xr, seq, table, cu, dist).compile()
     hlo = compiled.as_text()
     assert "input_output_alias" in hlo
@@ -445,30 +413,6 @@ def test_fused_swa128_pallas_tpu_parity(seq_len: int) -> None:
         old, q, qr, x, xr, seq_len, table_row, SCALE
     )
 
-    def _sentinel_fallback(c, q_, _qr, _x, _xr, _s, _bt, _cu, _d):
-        return (
-            jnp.zeros_like(q_),
-            jnp.full(q_.shape[:2], -jnp.inf, dtype=jnp.float32),
-            c,
-        )
-
-    @jax.jit
-    def _run_fused(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_):
-        return window_compact.compact_swa128_with_fallback(
-            c,
-            q_,
-            qr_,
-            x_,
-            xr_,
-            s_,
-            bt_,
-            cu_,
-            d_,
-            write_fn=_cpu_write_unified,
-            fallback_fn=_sentinel_fallback,
-            sm_scale=SCALE,
-        )
-
     @jax.jit
     def _run_jax_ref(c, q_, qr_, x_, xr_, s_, bt_, cu_):
         updated = _cpu_write_unified(c, x_, xr_, s_, bt_, cu_)
@@ -479,7 +423,7 @@ def test_fused_swa128_pallas_tpu_parity(seq_len: int) -> None:
             q_, qr_, hn, hr, x_, xr_, prefix_lens, sm_scale=SCALE
         )
 
-    out, lse, new_cache = _run_fused(cache, q, qr, x, xr, seq, table, cu, dist)
+    out, lse, new_cache = _run(cache, q, qr, x, xr, seq, table, cu, dist)
     jax_out, jax_lse = _run_jax_ref(cache, q, qr, x, xr, seq, table, cu)
 
     out_f32 = np.asarray(out, dtype=np.float32)
@@ -510,9 +454,9 @@ def test_fused_swa128_pallas_tpu_fallback_and_donation() -> None:
     """Verify lax.cond fallback modes and donate_argnums cache aliasing on TPU."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU backend")
-    for mode in ("mixed", "short_tail", "empty", "seq_lt_1024", "seq_oob"):
-        test_dynamic_guard_falls_back_cleanly(mode)
-    test_donate_argnums_preserves_cache_aliasing()
+    for mode in _FALLBACK_MODES:
+        _check_fallback(mode)
+    _check_cache_aliasing()
 
 
 @pytest.mark.tpu_test
