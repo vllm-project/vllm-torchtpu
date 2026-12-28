@@ -257,7 +257,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
 
     from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
 
-    captured: dict[str, object] = {}
+    captured = {}
 
     class _FakeJaxOp:
         def __init__(self, name, fn, **_kw):
@@ -284,40 +284,24 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     )
 
     calls: list[str] = []
-    monkeypatch.setattr(
-        mla_attention_op,
+
+    def record(name):
+        def select(*_args, **_kwargs):
+            calls.append(name)
+            return jnp.zeros((4, 8), jnp.int32)
+
+        return select
+
+    for name in (
         "glm52_dense_indexer",
-        lambda *_a, **_kw: (
-            calls.append("dense_v2_dcp1"),
-            jnp.zeros((4, 8), jnp.int32),
-        )[1],
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
         "glm52_dense_indexer_dcp",
-        lambda *_a, **_kw: (
-            calls.append("dense_v2_dcp2"),
-            jnp.zeros((4, 8), jnp.int32),
-        )[1],
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
         "streamindex_topk",
-        lambda *_a, **_kw: (
-            calls.append("fallback_dcp1"),
-            jnp.zeros((4, 8), jnp.int32),
-        )[1],
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
         "streamindex_topk_dcp",
-        lambda *_a, **_kw: (
-            calls.append("fallback_dcp2"),
-            jnp.zeros((4, 8), jnp.int32),
-        )[1],
-    )
+    ):
+        monkeypatch.setattr(mla_attention_op, name, record(name))
 
     dummy = SimpleNamespace(
+        pcp_size=1,
         topk_tokens=8,
         kv_cache_mode="sal",
         k_cache=SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache"),
@@ -333,51 +317,35 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
         jnp.zeros((3,), dtype=jnp.int32),
     )
 
-    # 1. glm_dense_v2=True + supported -> hits dense_v2 for both DCP1 and DCP2.
-    monkeypatch.setattr(
-        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
-    )
-    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
-        dummy, glm52_prefill=True, glm_dense_v2=True
-    )
-    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
-        dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
-    )
-    fn_dcp1 = captured[
-        "pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"
-    ]
-    fn_dcp2 = captured[
-        "pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"
-    ]
-    fn_dcp1(*args)
-    fn_dcp2(*args)
-    assert calls == ["dense_v2_dcp1", "dense_v2_dcp2"]
+    def build(enabled):
+        indexer = mla_attention_op.VllmTPUSparseAttnIndexer
+        indexer._build_streamidx_op(dummy, glm52_prefill=enabled, glm_dense_v2=enabled)
+        indexer._build_streamidx_dcp_op(
+            dummy, dcp_size=2, interleave_size=4, glm_dense_v2=enabled
+        )
 
-    # 2. Unsupported shape -> falls back cleanly to streamindex_topk*.
-    calls.clear()
-    monkeypatch.setattr(
-        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: False
-    )
-    fn_dcp1(*args)
-    fn_dcp2(*args)
-    assert calls == ["fallback_dcp1", "fallback_dcp2"]
+    def check(supported, expected):
+        calls.clear()
+        monkeypatch.setattr(
+            mla_attention_op,
+            "supports_glm52_dense_indexer",
+            lambda *_a, **_kw: supported,
+        )
+        captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](
+            *args
+        )
+        captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
+            *args
+        )
+        assert calls == [expected, expected + "_dcp"]
 
-    # 3. glm_dense_v2=False (non-GLM or env=0) -> bypasses dense_v2 even if supported.
-    calls.clear()
-    monkeypatch.setattr(
-        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
-    )
-    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
-        dummy, glm52_prefill=False, glm_dense_v2=False
-    )
-    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
-        dummy, dcp_size=2, interleave_size=4, glm_dense_v2=False
-    )
-    captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](*args)
-    captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
-        *args
-    )
-    assert calls == ["fallback_dcp1", "fallback_dcp2"]
+    # Check shape fallback on the same compiled-op registration, then the
+    # disabled path on supported shapes.
+    build(True)
+    check(True, "glm52_dense_indexer")
+    check(False, "streamindex_topk")
+    build(False)
+    check(True, "streamindex_topk")
 
 
 # ---------------------------------------------------------------------------
@@ -614,8 +582,6 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
                 num_kv_pages_per_block=16,
                 num_queries_per_block=32,
                 kv_layout=KVLayout.SEQ_ALONG_LANE,
-                local_window=49152,
-                glm_dcp_block_selector=True,
                 a2a_merge=a2a_merge,
             )
         )

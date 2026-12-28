@@ -89,10 +89,6 @@ def _overlap(groups: dict[int, list[_Run]]) -> tuple[list[_Run], int, int]:
     return best
 
 
-def common_window(groups: dict[int, list[_Run]]) -> list[_Run]:
-    return _overlap(groups)[0]
-
-
 def summarize(groups: dict[int, list[_Run]]) -> dict:
     window, start, end = _overlap(groups)
     ranks = []

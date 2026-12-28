@@ -30,19 +30,19 @@ def _decode_block_config(local_rows: int) -> FusedMoEBlockConfig:
         # MTP loop steps (T=16 across TP2 -> 8 distinct rows/EP rank, avg 8
         # tokens/expert across EP32): btc=bts=32 fits skewed experts in a single
         # pass while keeping bt=8 and num_bf=2 full cross-expert weight prefetch.
-        return FusedMoEBlockConfig(bt=8, bf=1024, btc=32, bse=512, bts=32)
+        return FusedMoEBlockConfig(bt=8, bf=1024, btc=32, bts=32)
     if local_rows == 16:
         # Verify bucket T=32 across TP2 -> 16 distinct rows/EP rank (avg 16
         # tokens/expert across EP32): power-of-two btc=bts=64 covers skewed
         # experts in one tile while staying within the 64 MiB VMEM budget
         # (0 spills).
-        return FusedMoEBlockConfig(bt=16, bf=1024, btc=64, bse=512, bts=64)
+        return FusedMoEBlockConfig(bt=16, bf=1024, btc=64, bts=64)
     if local_rows == 24:
         # Verify bucket T=48 across TP2 -> 24 distinct rows/EP rank (avg 24
         # tokens/expert across EP32): power-of-two btc=bts=64 avoids second
         # bts-tile stalls and cross-expert prefetch breaks on skewed experts
         # while staying within the 64 MiB VMEM budget (0 spills).
-        return FusedMoEBlockConfig(bt=24, bf=1024, btc=64, bse=512, bts=64)
+        return FusedMoEBlockConfig(bt=24, bf=1024, btc=64, bts=64)
     raise ValueError(
         f"Unsupported glm52_moe.decode local_rows={local_rows}; expected 8, 16, or 24."
     )
@@ -107,8 +107,6 @@ def decode(
         w1_scale=s13.astype(jnp.float32)[:, None, None, :],
         w2_scale=s2.astype(jnp.float32)[:, None, None, :],
         w3_scale=None,
-        enable_act_quant=True,
-        direct_scaled_dot=True,
         dp_axis_name=axis,
         block_config=block_config,
     )
