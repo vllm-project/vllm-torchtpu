@@ -15,12 +15,18 @@ Keys (all optional; without the key nothing is installed):
         frozen. Frozen objects are still freed by refcount; only cyclic
         garbage among them is kept.
     gen2_threshold: ``gc.set_threshold(t0, t1, gen2_threshold)`` (0 = keep).
+    untrack_tokens: once ``EngineCore.preprocess_add_request`` has prepared a
+        request, take its prompt and all-token int lists out of the cyclic
+        GC (``PyObject_GC_UnTrack``), so no collection ever traverses them.
+        A list of ints cannot be part of a reference cycle, and CPython does
+        not re-track a list; reference counting still frees them.
     log_s: one summary line every this many seconds (0 = off): collections
         and pause time per generation, frozen count, process RSS.
 """
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
 import os
@@ -41,6 +47,7 @@ class EngineGCConfig:
     freeze_every_s: float = 0.0
     gen2_threshold: int = 0
     log_s: float = 60.0
+    untrack_tokens: bool = False
 
     @property
     def freezes(self) -> bool:
@@ -65,7 +72,10 @@ def parse_config(additional_config: Mapping | None) -> EngineGCConfig | None:
         freeze_every_s=float(raw.get("freeze_every_s", 0.0)),
         gen2_threshold=int(raw.get("gen2_threshold", 0)),
         log_s=float(raw.get("log_s", 60.0)),
+        untrack_tokens=raw.get("untrack_tokens", False),
     )
+    if not isinstance(cfg.untrack_tokens, bool):
+        raise ValueError(f"{ENGINE_GC_KEY}.untrack_tokens must be a bool")
     if min(cfg.freeze_after_s, cfg.freeze_every_s, cfg.log_s) < 0 or cfg.gen2_threshold < 0:
         raise ValueError(f"{ENGINE_GC_KEY} values must be >= 0")
     return cfg
@@ -125,6 +135,34 @@ def freeze_now() -> None:
     gc.freeze()
 
 
+_gc_untrack = ctypes.pythonapi.PyObject_GC_UnTrack  # holds the GIL (PyDLL)
+_gc_untrack.argtypes = [ctypes.py_object]
+_gc_untrack.restype = None
+
+
+def untrack_token_lists(req) -> None:
+    """Hides ``req``'s prompt and all-token lists (ints only) from the cyclic GC."""
+    for tokens in (req.prompt_token_ids, req._all_token_ids):
+        if type(tokens) is list and gc.is_tracked(tokens):
+            _gc_untrack(tokens)
+
+
+def _install_untrack_tokens() -> None:
+    from vllm.v1.engine.core import EngineCore
+
+    if getattr(EngineCore, "_tpu_untrack_tokens", False):
+        return
+    preprocess_add_request = EngineCore.preprocess_add_request
+
+    def wrapped(engine_core, request):
+        req, wave = preprocess_add_request(engine_core, request)
+        untrack_token_lists(req)
+        return req, wave
+
+    EngineCore.preprocess_add_request = wrapped
+    EngineCore._tpu_untrack_tokens = True
+
+
 class _Runner:
     def __init__(self, cfg: EngineGCConfig, stats: GCStats) -> None:
         self.cfg = cfg
@@ -166,6 +204,8 @@ def install(vllm_config: Any) -> EngineGCConfig | None:
         gc.set_threshold(t0, t1, cfg.gen2_threshold)
     stats = GCStats()
     gc.callbacks.append(stats.callback)
+    if cfg.untrack_tokens:
+        _install_untrack_tokens()
     if cfg.freezes or cfg.log_s > 0:
         threading.Thread(target=_Runner(cfg, stats).run, name="engine-gc", daemon=True).start()
     logger.info("EngineCore gc control installed: %s, thresholds %s", cfg, gc.get_threshold())

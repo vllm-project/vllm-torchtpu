@@ -21,7 +21,10 @@ def test_parse_absent_and_defaults():
     assert cfg.freezes and cfg.gen2_threshold == 100 and cfg.log_s == 30.0
 
 
-@pytest.mark.parametrize("bad", [{"nope": 1}, {"log_s": -1}, {"gen2_threshold": -5}, 3])
+@pytest.mark.parametrize(
+    "bad",
+    [{"nope": 1}, {"log_s": -1}, {"gen2_threshold": -5}, {"untrack_tokens": 1}, 3],
+)
 def test_parse_rejects(bad):
     with pytest.raises(ValueError):
         engine_gc.parse_config({"engine_gc": bad})
@@ -54,6 +57,55 @@ def test_freeze_now_moves_to_permanent():
     finally:
         gc.unfreeze()
     del keep
+
+
+def test_parse_untrack_tokens():
+    cfg = engine_gc.parse_config({"engine_gc": {"untrack_tokens": True}})
+    assert cfg.untrack_tokens
+    assert not engine_gc.parse_config({"engine_gc": {}}).untrack_tokens
+
+
+def test_untrack_token_lists():
+    req = type("R", (), {})()
+    req.prompt_token_ids = list(range(1000, 2000))
+    req._all_token_ids = req.prompt_token_ids.copy()
+    engine_gc.untrack_token_lists(req)
+    assert not gc.is_tracked(req.prompt_token_ids)
+    assert not gc.is_tracked(req._all_token_ids)
+    req._all_token_ids.extend([1, 2, 3])
+    assert not gc.is_tracked(req._all_token_ids) and req._all_token_ids[-1] == 3
+    req.prompt_token_ids = None
+    engine_gc.untrack_token_lists(req)
+
+
+def test_untracked_lists_are_not_traversed():
+    req = type("R", (), {})()
+    req.prompt_token_ids = [10**6 + i for i in range(1000)]
+    req._all_token_ids = req.prompt_token_ids.copy()
+    engine_gc.untrack_token_lists(req)
+    gc.collect()
+    tracked = {id(o) for o in gc.get_objects()}
+    assert id(req.prompt_token_ids) not in tracked
+    assert id(req._all_token_ids) not in tracked
+    assert sum(req._all_token_ids) == sum(range(10**6, 10**6 + 1000))
+
+
+def test_install_untrack_tokens_wraps_preprocess_once(monkeypatch):
+    from vllm.v1.engine.core import EngineCore
+
+    def prepare(self, request):
+        req = type("R", (), {"prompt_token_ids": [5, 6], "_all_token_ids": [5, 6]})()
+        return req, 3
+
+    monkeypatch.setattr(EngineCore, "preprocess_add_request", prepare)
+    monkeypatch.setattr(EngineCore, "_tpu_untrack_tokens", False, raising=False)
+    engine_gc._install_untrack_tokens()
+    wrapped = EngineCore.preprocess_add_request
+    engine_gc._install_untrack_tokens()
+    assert EngineCore.preprocess_add_request is wrapped
+    req, wave = EngineCore.preprocess_add_request(None, None)
+    assert wave == 3 and not gc.is_tracked(req.prompt_token_ids)
+    assert not gc.is_tracked(req._all_token_ids)
 
 
 def test_install_threshold_and_callback(monkeypatch):
