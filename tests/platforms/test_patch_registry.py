@@ -267,6 +267,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_dense_sequence_parallel",
         "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
+        "maybe_patch_gemma4_vision_attention",
     ]
     gemma4_patch_entry = next(
         p
