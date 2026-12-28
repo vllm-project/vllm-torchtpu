@@ -372,6 +372,48 @@ def test_tpv_wave_unroll_and_epilogue_selection():
     )
 
 
+def test_staggered_and_deferred_schedule_invariants():
+    """Verifies peak live deferred pv0 <= 1, last-KV-use, and odd-H_kv waves."""
+    for pair_kv_heads, h_kv in ((True, 4), (False, 1)):
+        s0, s1 = K._build_staggered_streams(
+            [0, 1, 2, 3], [0, 32, 64, 96], h_kv, pair_kv_heads=pair_kv_heads
+        )
+        assert len(s0) == len(s1) > 0
+        assert [it.is_merge for it in s0] == [i % 2 == 1 for i in range(len(s0))]
+        last_use = K._compute_last_kv_uses(s0, s1)
+        seen_last = {}
+        pending_sm = [None, None]
+        pending_pv = [None, None]
+        live_pv0: set[tuple[int, int]] = set()
+        peak_live = 0
+        for step in range(len(s0) + 3):
+            wave = K._staggered_wave_items(s0, s1, step)
+            next_sm = [None, None]
+            next_pv = [None, None]
+            for sid in K._staggered_stream_order(step):
+                pv_it = pending_pv[sid]
+                if pv_it is not None:
+                    key = (pv_it.kv_head_idx, pv_it.bq_start)
+                    if pv_it.is_merge:
+                        live_pv0.remove(key)
+                    else:
+                        live_pv0.add(key)
+                    peak_live = max(peak_live, len(live_pv0))
+                next_pv[sid] = pending_sm[sid]
+                qk_it = wave[sid]
+                if qk_it is not None:
+                    ck = (qk_it.group_idx, qk_it.is_merge, qk_it.kv_head_idx)
+                    seen_last[ck] = (step, sid)
+                    next_sm[sid] = qk_it
+            pending_pv, pending_sm = next_pv, next_sm
+        assert not live_pv0 and peak_live == 1
+        assert seen_last == last_use
+
+    waves = K._build_deferred_tpv_waves([0, 1], [0, 32], 3, 2)
+    assert [w[0].is_merge for w in waves] == [i % 2 == 1 for i in range(len(waves))]
+    assert [len(w) for w in waves] == [2, 2, 2, 2, 1, 1, 1, 1]
+
+
 # ---------------------------------------------------------------------------
 # TPU numerical parity tests
 # ---------------------------------------------------------------------------
@@ -653,6 +695,53 @@ def test_tpu_tpv_dispatch_traces_runner_and_default_off():
     # bitcasts out_dtype into the q.dtype-sized bo_x2_ref buffer.
     assert _trace_count(use_transposed_pv=True, kv_update_only=True)[0] == 0
     assert _trace_count(use_transposed_pv=True, out_dtype=jnp.float16)[0] == 0
+
+
+@pytest.mark.tpu_test
+def test_tpu_deferred_and_staggered_dispatch():
+    """Proves even H_kv traces staggered deferred and odd H_kv uses fallback."""
+    _require_tpu()
+    if K.get_tpu_version() < 6:
+        pytest.skip("TPV requires TPU v6e+.")
+    for h_kv, want_staggered in ((2, True), (3, False)):
+        batch = _make_batch(
+            [256],
+            [2560],
+            num_kv_heads=h_kv,
+            num_q_heads=h_kv * 8,
+            min_tokens=256,
+            seed=5,
+        )
+        K.ragged_paged_attention.clear_cache()
+        try:
+            with (
+                mock.patch.object(
+                    K._TpvKernelRunner,
+                    "_run_staggered_deferred",
+                    autospec=True,
+                    side_effect=K._TpvKernelRunner._run_staggered_deferred,
+                ) as stag_spy,
+                mock.patch.object(
+                    K, "_build_deferred_tpv_waves", wraps=K._build_deferred_tpv_waves
+                ) as fb_spy,
+            ):
+                K.ragged_paged_attention.lower(
+                    batch["q"],
+                    batch["k"],
+                    batch["v"],
+                    batch["kv_cache"],
+                    batch["kv_lens"],
+                    batch["page_indices"],
+                    batch["cu_q_lens"],
+                    batch["distribution"],
+                    sm_scale=batch["q"].shape[-1] ** -0.5,
+                    m_block_sizes=(128, 2048, 64, 512),
+                    use_transposed_pv=True,
+                )
+                assert (stag_spy.call_count > 0) is want_staggered
+                assert (fb_spy.call_count > 0) is (not want_staggered)
+        finally:
+            K.ragged_paged_attention.clear_cache()
 
 
 @pytest.mark.tpu_test
@@ -1305,6 +1394,147 @@ def test_tpu_parity_bkv4096_unroll_groups(block_sizes, q_len, kv_len, num_kv_hea
         batch, case=K.RpaCase.MIXED, expected=True, block_sizes=block_sizes
     )
     _assert_parity(batch, m_block_sizes=block_sizes)
+
+
+@pytest.mark.tpu_test
+def test_tpu_parity_deferred_rescale_scales_and_float32():
+    """Covers deferred rescale with q/k/v scales and float32 accumulator."""
+    _require_tpu()
+    batch_bf16 = _make_batch(
+        [256],
+        [2560],
+        num_kv_heads=2,
+        num_q_heads=16,
+        min_tokens=256,
+        seed=31,
+    )
+    _assert_tpv_gate(batch_bf16, case=K.RpaCase.MIXED, expected=True)
+    _assert_parity(batch_bf16, q_scale=0.5, k_scale=0.75, v_scale=1.25)
+
+    batch_f32 = _make_batch(
+        [256],
+        [2560],
+        num_kv_heads=2,
+        num_q_heads=16,
+        q_dtype=jnp.float32,
+        kv_dtype=jnp.float32,
+        min_tokens=256,
+        seed=37,
+    )
+    _assert_tpv_gate(
+        batch_f32, case=K.RpaCase.MIXED, expected=True, out_dtype=jnp.float32
+    )
+    _assert_parity(batch_f32, tol=1e-3, rel_l2_tol=5e-3, out_dtype=jnp.float32)
+
+
+@pytest.mark.tpu_test
+def test_tpu_parity_staggered_deferred_multi_head_and_single_q_wave():
+    """Covers phase-staggered deferred rescale across head pairs, odd H_kv, Q=1."""
+    _require_tpu()
+    # H_kv=4 crosses both head-pair and chunk-pair boundaries in _group_loop
+    # (n_bq = 256 * 4 = 1024 satisfies the TPU v7+ small-block gate).
+    block_sizes_h4 = (256, 2048, 128, 512)
+    batch_h4 = _make_batch(
+        [256],
+        [2560],
+        num_kv_heads=4,
+        num_q_heads=16,
+        min_tokens=256,
+        seed=41,
+    )
+    _assert_tpv_gate(
+        batch_h4,
+        case=K.RpaCase.MIXED,
+        expected=True,
+        block_sizes=block_sizes_h4,
+    )
+    _assert_parity(batch_h4, m_block_sizes=block_sizes_h4)
+
+    # Single query wave per chunk (actual_bq_sz == sub_bq_csz == 16 via
+    # chunk_prefill_size=16) with n_bq = 64 * 16 = 1024 in deferred _group_loop.
+    block_sizes_q1 = (64, 2048, 32, 512)
+    batch_q1 = _make_batch(
+        [16],
+        [2560],
+        num_kv_heads=2,
+        num_q_heads=32,
+        distribution=(0, 1, 1),
+        min_tokens=256,
+        seed=43,
+    )
+    _assert_tpv_gate(
+        batch_q1,
+        case=K.RpaCase.PREFILL,
+        expected=True,
+        block_sizes=block_sizes_q1,
+        static_q_len=16,
+    )
+    _assert_parity(batch_q1, chunk_prefill_size=16, p_block_sizes=block_sizes_q1)
+
+    # Odd H_kv=3 exercises clean non-staggered fallback inside deferred rescale.
+    block_sizes_h3 = (128, 2048, 64, 512)
+    batch_h3 = _make_batch(
+        [256],
+        [2560],
+        num_kv_heads=3,
+        num_q_heads=24,
+        min_tokens=256,
+        seed=47,
+    )
+    _assert_tpv_gate(
+        batch_h3,
+        case=K.RpaCase.MIXED,
+        expected=True,
+        block_sizes=block_sizes_h3,
+    )
+    _assert_parity(batch_h3, m_block_sizes=block_sizes_h3)
+
+
+@pytest.mark.tpu_test
+def test_tpu_parity_hkv1_staggered_edges():
+    """Covers H_kv=1 staggered deferred even Q-tile pair and odd Q-tile fallback."""
+    _require_tpu()
+    # Minimal even Q-tile pair (num_q_tiles=2 via chunk_prefill_size=64,
+    # n_bq = 128 * 8 = 1024, q_tiles_per_wave=2 on v7+) in deferred _group_loop.
+    block_sizes_q2 = (128, 2048, 64, 512)
+    batch_q2 = _make_batch(
+        [64],
+        [2560],
+        num_kv_heads=1,
+        num_q_heads=8,
+        distribution=(0, 1, 1),
+        min_tokens=256,
+        seed=59,
+    )
+    _assert_tpv_gate(
+        batch_q2,
+        case=K.RpaCase.PREFILL,
+        expected=True,
+        block_sizes=block_sizes_q2,
+        static_q_len=64,
+    )
+    _assert_parity(batch_q2, chunk_prefill_size=64, p_block_sizes=block_sizes_q2)
+
+    # Odd Q-tile count (num_q_tiles=3 via chunk_prefill_size=96,
+    # n_bq = 128 * 8 = 1024) exercises clean non-staggered fallback.
+    block_sizes_q3 = (128, 2048, 32, 512)
+    batch_q3 = _make_batch(
+        [96],
+        [2560],
+        num_kv_heads=1,
+        num_q_heads=8,
+        distribution=(0, 1, 1),
+        min_tokens=256,
+        seed=61,
+    )
+    _assert_tpv_gate(
+        batch_q3,
+        case=K.RpaCase.PREFILL,
+        expected=True,
+        block_sizes=block_sizes_q3,
+        static_q_len=96,
+    )
+    _assert_parity(batch_q3, chunk_prefill_size=96, p_block_sizes=block_sizes_q3)
 
 
 @pytest.mark.tpu_test
