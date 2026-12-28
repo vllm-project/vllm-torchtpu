@@ -256,3 +256,35 @@ def test_dsv4_fp8_linear_rejects_tp_gt_1():
     )
     with pytest.raises(NotImplementedError, match="requires tp=1"):
         generate_manifest_dict(model, model_config=mc, tp_size=2, dp_size=8, ep_size=16)
+
+
+def test_raiden_bound_variables_canonical_sort_order():
+    """Untied lm_head.weight must sort after model.layers.* (not before model.embed_tokens.*)."""
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        collect_variables_from_manifest,
+    )
+
+    model = _build_mini_dsv4()
+    mc = types.SimpleNamespace(
+        quantization="deepseek_v4_fp8",
+        hf_config=types.SimpleNamespace(
+            quantization_config={"quant_method": "deepseek_v4_fp8"}
+        ),
+    )
+    pc = types.SimpleNamespace(
+        tensor_parallel_size=1,
+        data_parallel_size=16,
+        enable_expert_parallel=True,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_eplb=False,
+    )
+    bound = collect_variables_from_manifest(
+        model, parallel_config=pc, model_config=mc, tp_size=1, dp_size=16, ep_size=16
+    )
+    names = [v.name for v in bound]
+    assert names == sorted(names, key=lambda n: n.removeprefix("model."))
+    assert names.index("model.embed_tokens.weight") == 0
+    assert names.index("model.layers.1.attn_norm.weight") < names.index("lm_head.weight")
+    assert names.index("lm_head.weight") < names.index("model.norm.weight")

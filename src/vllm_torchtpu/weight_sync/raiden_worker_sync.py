@@ -372,7 +372,10 @@ def collect_variables_from_manifest(
             seen_ptrs[ptr] = var.name
         out.append(var)
 
-    out.sort(key=lambda v: v.name)
+    # Canonicalise leading "model." before sorting so untied top-level weights
+    # (e.g. "lm_head.weight") align with the trainer's canonical layer_idx order
+    # rather than sorting before "model.embed_tokens.weight".
+    out.sort(key=lambda v: v.name.removeprefix("model."))
     return out
 
 
