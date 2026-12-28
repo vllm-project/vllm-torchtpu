@@ -449,23 +449,25 @@ def test_tier_flag_without_capable_connector_falls_back_to_local_cache():
 
 
 def test_lookup_ttl_uses_monotonic_clock_independently_of_wall_clock():
-    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 0.5)]
+    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 20.0)]
     scheduler, cache = _scheduler(requests, {"warm": 99_000}, aging=10_000.0)
-    scheduler._order_waiting(now=1.0, now_mono=10.0)
+    scheduler._order_waiting(now=1.0, now_mono=5.0)
     assert _ids(scheduler.waiting) == ["warm", "cold"]
     assert cache.lookups == 2
 
-    # Wall clock jumps forward past TTL (and past cold's aging bound), while
-    # monotonic clock stays within TTL: cached lookup is reused (no re-probe)
-    # even though aging uses wall-clock ``now``.
+    # Wall clock jumps to 200.0 (past warm's arrival and cold's aging bound:
+    # cold=-1_900_000 < warm=-1_799_000), while monotonic clock stays within
+    # TTL (7.0 - 5.0 < TTL): cached lookup is reused (no re-probe) even though
+    # aging uses wall-clock ``now`` (aging with now_mono=7.0 would keep warm
+    # ahead: 1_000 < 30_000).
     cache.warmth = {"warm": 0, "cold": 99_000}
-    scheduler._order_waiting(now=200.0, now_mono=12.0)
+    scheduler._order_waiting(now=200.0, now_mono=7.0)
     assert cache.lookups == 2
     assert _ids(scheduler.waiting) == ["cold", "warm"]
 
     # Once monotonic clock passes TTL, lookups refresh from the cache.
     ttl = pp_chunk_scheduler._WARM_FIRST_LOOKUP_TTL_S
-    scheduler._order_waiting(now=200.0, now_mono=10.0 + ttl)
+    scheduler._order_waiting(now=200.0, now_mono=5.0 + ttl)
     assert cache.lookups == 4
     assert scheduler._uncached["cold"][0] == 1_000
     assert scheduler._uncached["warm"][0] == 100_000
@@ -494,16 +496,24 @@ def test_tier_probe_is_skipped_when_prefix_caching_is_disabled():
 
 
 def test_prefix_warmth_lookup_failure_treats_requests_as_cold():
+    probed: list[str] = []
+
     class _BrokenCache:
         def find_longest_cache_hit(self, block_hashes, max_len):
             raise RuntimeError("cache lookup failed")
 
+    class _TierConnector:
+        def peek_external_prefix_tokens(self, request, local_tokens):
+            probed.append(request.request_id)
+            return 90_000
+
     reqs = [_request("first", 100_000, 0.0), _request("second", 100_000, 0.1)]
-    scheduler, _ = _scheduler(reqs)
+    scheduler, _ = _scheduler(reqs, connector=_TierConnector(), connector_warmth=True)
     scheduler.kv_cache_manager.coordinator = _BrokenCache()
     assert scheduler._paw_scoring_broken is False
     scheduler._order_waiting(now=1.0)
     assert scheduler._paw_scoring_broken is True
+    assert probed == []
     assert _ids(scheduler.waiting) == ["first", "second"]
     assert {rid: scheduler._uncached[rid][0] for rid in scheduler._uncached} == {
         "first": 100_000,

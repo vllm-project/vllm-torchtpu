@@ -214,7 +214,7 @@ class TpuPipelineChunkScheduler(Scheduler):
             warmth = 0
         else:
             warmth = self._prefix_warmth(request)
-            if self._tier is not None:
+            if self._tier is not None and not self._paw_scoring_broken:
                 tier, ok = probe_external_prefix_warmth(
                     self._tier,
                     request,
