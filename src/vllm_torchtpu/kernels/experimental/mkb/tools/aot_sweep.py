@@ -153,6 +153,7 @@ def compile_one(spec, t, overrides, copy_min_mib, dump, env="c16"):
         wcop, scop, big = hlo_copies(hlo, case, copy_min_mib)
         mib = lambda x: round(x / 2**20, 2)  # noqa: E731
         temp, alias = m.temp_size_in_bytes, m.alias_size_in_bytes
+        res["code_mib"] = round(getattr(m, "generated_code_size_in_bytes", 0) / 2**20, 2)
         arg, out = m.argument_size_in_bytes, m.output_size_in_bytes
         peak = getattr(m, "peak_memory_in_bytes", 0) or (arg + out - alias + temp)
         kernels = sorted(set(re.findall(r'custom_call_target="tpu_custom_call"[^\n]*?kernel_name="?([\w\-.]+)', hlo))
@@ -198,7 +199,7 @@ def main(argv=None):
             results[(r["case"], r["t"])] = r
             tag = "REF " if r["case"] == a.ref and a.ref != a.case else ""
             if r["ok"]:
-                print(f"AOT {tag}{r['name']} T{r['t']} COMPILE_OK {r['secs']}s temp {r['temp_mib']} alias "
+                print(f"AOT {tag}{r['name']} T{r['t']} COMPILE_OK {r['secs']}s code {r.get('code_mib')} MiB temp {r['temp_mib']} alias "
                       f"{r['alias_mib']} peak {r['peak_mib']} MiB ops {r['n_operands']} weight_copies "
                       f"{r['weight_copies']} stacked_copies {r['stacked_copies']} big_copies {r['big_copies']} "
                       f"{r['copies'][:4]} pallas_calls {r.get('n_pallas_calls')} kernels {r['kernels']} body {r.get('body')}",

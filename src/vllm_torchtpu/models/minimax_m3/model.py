@@ -914,7 +914,11 @@ class MiniMaxM3Model(nn.Module):
                 unpadded, aux_from = inputs_embeds, len(aux_hidden_states)
                 inputs_embeds, positions = mkb_backbone.ws_pad_rows(mkb, pad_to, inputs_embeds, positions)
                 hidden_states = inputs_embeds
-            if mkb_on and mkb.mode in ("attn", "ws"):
+            if mkb_on and mkb.mode == "ws" and mkb.attn_kind == "dcp4":
+                # MODE=ws ATTN_KIND=dcp4 (mkb_wsd): layers < mkb.first served, the WS calls from there; T outside
+                # the WS buckets served throughout (no step prologue: each call computes its own tables)
+                mkb_on = mkb_backbone.ws_step(mkb, inputs_embeds.shape[0])
+            elif mkb_on and mkb.mode in ("attn", "ws"):
                 # Tier A: the layers stay served; their attention reads the step's MKB plan.
                 # MODE=ws: a step of a WS bucket serves layers < mkb.first this way, then the
                 # whole-step program runs the rest; other T stay Tier A throughout.

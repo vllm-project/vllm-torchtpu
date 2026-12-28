@@ -38,6 +38,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_lib
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention,
@@ -144,14 +145,38 @@ def _block(ref, block_shape, index):
     return ref.at[tuple(idx)]
 
 
+# Scratch entries (merge) a peer writes or signals: q_all, cand_all, the q / cand send / recv semaphores, the partials'
+# and LSEs' landing buffers and their semaphores. A parent that runs the stage's entry round itself (pre "bar") holds
+# them across that round (stage.Given), so they are live before any peer's copy.
+REMOTE_SCRATCH = (0, 1, 9, 10, 12, 13, 14, 15)
+PRE_KNOBS = frozenset({"bar", "q"})
+
+
+def start_q(me, q_ref, q_all, send_sem, recv_sem, *, axis, dcp, interpret, local=False):
+    """Step 1's query-head copies: this rank's rotated heads q_ref [Hl, T, D] into every peer's slot ``[me]`` of
+    q_all and its own slot (the body with pre "q" skips them; a parent issues them earlier, after the rotation, so
+    they land under the indexer). The same copies, semaphores and bytes as the body's."""
+    num_heads = q_ref.shape[0]
+    mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
+    for k in range(1, dcp):
+        peer = me if local else jax.lax.rem(me + k, dcp)
+        msa_dcp_fused._remote(q_ref, q_all.at[mine], send_sem.at[_Q, k], recv_sem.at[_Q, k], axis, peer,
+                              interpret).start()
+    q_all[mine] = q_ref[...]
+
+
 def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
-          barrier_sem=None, q_gathered=False):
+          barrier_sem=None, q_gathered=False, pre=frozenset()):
     """The stage body (refs as `_call` hands them). `barrier_sem`: a parent
     kernel's own REGULAR semaphore for the entry barrier (MKB: barrier counts
     are fungible, so a stage must not share the call's barrier semaphore
     with another collective), None = the call's barrier semaphore. `axis`:
     a mesh axis name, or a callable DCP index -> device id
-    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh)."""
+    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh).
+    `pre` (MKB parents, same bits): "bar" the parent ran this stage's entry
+    round (one lane round that also covers its KV gather, with the
+    REMOTE_SCRATCH entries held across it); "q" the parent already issued
+    the query-head copies (start_q) — the body keeps their waits."""
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -216,7 +241,9 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         )
 
     # 1. Every rank is in the call; its candidates go out first.
-    if not interpret and not local:
+    assert not pre - PRE_KNOBS and ("q" not in pre or "bar" in pre), pre
+    assert not (q_gathered and "q" in pre), "pre q: the parent sends the query heads; q_gathered: none are sent"
+    if not interpret and not local and "bar" not in pre:
         barrier = barrier_sem if barrier_sem is not None else pltpu.get_barrier_semaphore()
         for k in peers:
             pl.semaphore_signal(
@@ -241,11 +268,12 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     for k in peers:
         remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
-    if not q_gathered:
+    send_q = not q_gathered and "q" not in pre  # pre "q": the parent issued them (start_q)
+    if send_q:
         for k in peers:
             remote(q_ref, q_all.at[mine], _Q, k).start()
     # Under the gathers: this rank's own slot and the call's scalars.
-    if not q_gathered:
+    if send_q:
         q_all[mine] = q_ref[...]
     merge_rows, merge_padded = _merge_body(num_tokens)
     heads_s[0] = jnp.int32(0)
@@ -485,7 +513,7 @@ def attend_partials(
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
-    q_gathered=False,
+    q_gathered=False, layer=None, scale_share=1,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
@@ -498,12 +526,17 @@ def attend_merged(
     `q_gathered`: ``q`` is the group's rotated query heads ``[T, dcp * Hl,
     D]`` (with `q_head_major`, ``[dcp * Hl, T, D]``), gathered by the caller
     ahead of the call (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the
-    call sends no query heads; it reads them from HBM."""
+    call sends no query heads; it reads them from HBM.
+    `layer` (int or traced int32; TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK):
+    `kv_cache` is the ``[L, ...]`` layer stack and `scale_cache` (or its
+    `msa_fp4.SharedScales` view) the ``[L / scale_share, ...]`` scale stack,
+    read in place at row `layer` (scales ``layer // scale_share``; the layer
+    is the call's last scalar prefetch, `stacked.layer_kernel`)."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
-        q_gathered=q_gathered,
+        q_gathered=q_gathered, layer=layer, scale_share=scale_share,
     )
 
 
@@ -611,10 +644,10 @@ class StageParts(NamedTuple):
 def stage_parts(
     num_tokens, num_heads, head_dim, dtype, kv_cache, scale_cache, table, width,
     *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None,
-    q_gathered=False,
+    q_gathered=False, pre=frozenset(),
 ):
     """The stage's body, operand kinds, outputs and scratch for a step of
-    `num_tokens` rows. `kv_cache` / `scale_cache` (its row0 view) / `table`:
+    `num_tokens` rows. `pre`: _body's (MKB parents; same bits). `kv_cache` / `scale_cache` (its row0 view) / `table`:
     the arrays (or tracers) the call reads; only their shapes reach the
     body. `width`: the candidates' columns."""
     if dcp != DCP:
@@ -682,7 +715,7 @@ def stage_parts(
     kern = functools.partial(
         _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
         merge=merge, interpret=interpret, local=local, barrier_sem=barrier_sem,
-        q_gathered=q_gathered,
+        q_gathered=q_gathered, pre=frozenset(pre),
     )
 
     def nbytes(shapes):
@@ -712,7 +745,7 @@ def stage_parts(
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False, q_gathered=False,
+    local=False, q_gathered=False, layer=None, scale_share=1,
 ):
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
@@ -721,6 +754,17 @@ def _call(
     if q_gathered:
         num_heads //= dcp
     rank = msa_dcp.rank_array(rank)
+    kv_in, sc_in = kv_cache, msa_fp4.pages_of(scale_cache)
+    if layer is not None:
+        # Layer stacks: every shape below is a layer's; the call reads the
+        # stacks' rows in place (no XLA slice: it would copy the stack).
+        if kv_cache.ndim != 5 or sc_in is None or sc_in.ndim != 4:
+            raise ValueError(
+                "layer=: kv [L, pages, rows, 4, W] / scales [L / share, pages, R, S] "
+                f"stacks, got {kv_cache.shape} / {None if sc_in is None else sc_in.shape}"
+            )
+        kv_cache = stacked_lib.layer_view(kv_cache)
+        scale_cache = msa_fp4.like(scale_cache, stacked_lib.layer_view(sc_in))
     local_page, local_limit, base, table = step_operands(
         rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
         kv_cache=kv_cache, dcp=dcp,
@@ -732,10 +776,15 @@ def _call(
     )
     parts = sp.parts
     attn = parts.attn
+    kern, layer_sp = sp.kern, ()
+    if layer is not None:
+        # Inputs 6 / 7 (after the rank): the kv and scale stacks.
+        kern = stacked_lib.layer_kernel(kern, 1, (6, 7), {7: scale_share})
+        layer_sp = (stacked_lib.layer_index(layer),)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+        num_scalar_prefetch=1 + len(layer_sp),
         grid=(1,),
         in_specs=[vmem if v else hbm for v in sp.in_vmem],
         out_specs=[vmem] * len(sp.out_shape),
@@ -748,7 +797,7 @@ def _call(
         *hadamard, *sp.out_shape,
     ]
     result = pl.pallas_call(
-        sp.kern,
+        kern,
         grid_spec=grid_spec,
         out_shape=list(sp.out_shape),
         compiler_params=pltpu.CompilerParams(
@@ -761,6 +810,7 @@ def _call(
         name="minimax_m3_mkb_dcp4_attend",
     )(
         rank,
+        *layer_sp,
         # In HBM: left to XLA, the gathered heads were copied into VMEM before
         # the call (exposed, ~1.4 us at 192 rows) instead of the call's DMA.
         pltpu.with_memory_space_constraint(q_hm_in, pltpu.HBM)
@@ -772,9 +822,9 @@ def _call(
         base[:, None],
         # The attention's own table operand (padded to whole rows).
         stage_table(table) if attn.table_rows else table,
-        kv_cache,
+        kv_in,
         # The attention's own scale cache operand (the split scales' pages).
-        msa_fp4.pages_of(scale_cache),
+        sc_in,
         *hadamard,
     )
     if merge:

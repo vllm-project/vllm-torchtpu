@@ -265,7 +265,8 @@ def _token_scoped(fn, spec: PlanSpec):
 
 
 MODES = ("full", "attn", "layout", "ws")  # ws: c32 whole-step program (mkb/ws_period), layers WS_FIRST..59 in one call
-ATTN_KINDS = ("c16", "c32split", "c32ns", "dcp4")  # dcp4: MODE=full c48 / c56 (mkb_c48)
+# dcp4: MODE=full c48 / c56 (mkb_c48); MODE=ws c48 / c56 whole-step program calls (mkb_wsd, mkb/ws_dcp4)
+ATTN_KINDS = ("c16", "c32split", "c32ns", "dcp4")
 C32_KINDS = ("c32split", "c32ns")
 PLAN_ATTR = "_mkb_plan"
 SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
@@ -1011,8 +1012,9 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
             out.append("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES is not an integer")
         if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")
-        if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
-            out.append("ATTN_KIND=dcp4 reads per-layer caches: TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK off")
+        if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK") and (env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "") or
+                                                                  "").strip() != "ws":
+            out.append("ATTN_KIND=dcp4 MODE=full reads per-layer caches: TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK off")
         if env.get("TPU_MINIMAX_M3_MK_BACKBONE_PLANS", ""):
             out.append("ATTN_KIND=dcp4: no extra plans (TPU_MINIMAX_M3_MK_BACKBONE_PLANS)")
         return out
@@ -1479,6 +1481,13 @@ def _arm_main(inner: Any, layers: list, armed: Any, world: int, t0: float) -> in
     """The main plan (MODE, MIN..MAX_TOKENS, SKIP_TOKENS) on inner.__dict__[PLAN_ATTR]. Returns its layer count."""
     if mode() == "attn":
         return _arm_attn(inner, layers, armed, world, t0)
+    if mode() == "ws" and attn_kind() == "dcp4":  # c48 / c56: layers < FIRST and other T served, WS calls per bucket
+        from vllm_torchtpu.models.minimax_m3 import mkb_wsd
+
+        plan = mkb_wsd.arm(inner, layers, armed, world, t0)
+        inner.__dict__[PLAN_ATTR] = plan
+        prime_anchor_skip(plan.sites)
+        return len(plan.sites)
     if mode() == "ws":  # the c32split attn plan (layers < WS_FIRST, other T) + the whole-step program per WS bucket
         from vllm_torchtpu.models.minimax_m3 import mkb_ws
 
@@ -1875,6 +1884,12 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
         add(attn.scale_cache.kv_cache)
+    if plan.attn_kind == "dcp4" and envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        # KV_STACK layer rows of every decoder layer (the served layers before the plan's too): the head-parallel
+        # prefill path reads a layer's row ahead of the step metadata the decode path reads first, so left to their
+        # first use the decode and prefill traces' input lists differ (shape_variants refuses the hand-over)
+        for ly in inner.layers:
+            add(getattr(getattr(ly, "self_attn", None), "kv_stack_layer_t", None))
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
     # MODE=ws TPU_MINIMAX_M3_MK_WS_R3_STACKS: the WS op's [R, 1, N] f32 small-stack copies (a trace without the WS op
@@ -1980,11 +1995,12 @@ def prebuild_anchor(inner: Any) -> None:
         if miss := mkb_c32_ep.unanchored(inner, plan, _anchor_operands(inner, plan)):
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: operands not in the anchor: {miss}")
     if plan.attn_kind == "dcp4":  # every module-state operand of the group ops is first read in the anchor
-        from vllm_torchtpu.models.minimax_m3 import mkb_c48
+        from vllm_torchtpu.models.minimax_m3 import mkb_c48, mkb_wsd
 
         ids = {id(t) for t in _anchor_operands(inner, plan)}
         stack_ids = {id(t) for t in norm_hoist_stacks()}
-        miss = [i for i, t in enumerate(mkb_c48.operands_of(plan))
+        opnds = mkb_wsd.operands_of(inner, plan) if plan.mode == "ws" else mkb_c48.operands_of(plan)
+        miss = [i for i, t in enumerate(opnds)
                 if id(t) not in ids and not (t._base is not None and id(t._base) in stack_ids)]
         if miss:
             raise RuntimeError(f"ATTN_KIND=dcp4: {len(miss)} group-op operands not in the anchor (first {miss[:5]})")
@@ -2663,6 +2679,10 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm_torchtpu.models.minimax_m3 import mega_moe
 
     plan = plan_of(inner) if plan is None else plan
+    if plan.mode == "ws" and plan.attn_kind == "dcp4":
+        from vllm_torchtpu.models.minimax_m3 import mkb_wsd
+
+        return mkb_wsd.forward(inner, plan, positions, hidden_states, residual, aux_hidden_states)
     if plan.mode == "ws":
         from vllm_torchtpu.models.minimax_m3 import mkb_ws
 

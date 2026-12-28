@@ -520,6 +520,8 @@ def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = 
     if tpu_aot:
         # the served LIBTPU_INIT_ARGS (recipe default + the dry file's LIBTPU_EXTRA_ARGS), before libtpu loads
         os.environ["LIBTPU_INIT_ARGS"] = served_libtpu_args(text, env, a)
+        if os.environ.get("ARM_FIXTURE_LIBTPU_EXTRA"):  # e.g. LLO dumps (--xla_jf_dump_to=... --xla_jf_dump_llo_text)
+            os.environ["LIBTPU_INIT_ARGS"] += " " + os.environ["ARM_FIXTURE_LIBTPU_EXTRA"]
         os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
         print(f"[arm_fixture] aot: LIBTPU_INIT_ARGS={os.environ['LIBTPU_INIT_ARGS']}", flush=True)
         install_op_recorders()
@@ -840,6 +842,10 @@ def _trace_setup(model, vllm_config, blocks: int):
         return _SETUP["fake"], _SETUP["caches"], _SETUP["pads"]
     tpu_load_prebuilds(vllm_config)
     caches = bind_kv_stacks(vllm_config, blocks)
+    if os.environ.get("ARM_FIXTURE_ANCHOR") == "1" and mb.plan_of(model.model) is not None:
+        # the served runner builds the MKB anchor ops after the KV caches are bound (kv_cache_manager): every trace
+        # then reads the anchored tensors first (placeholder order as served)
+        mb.prebuild_anchor(model.model)
     pads = token_paddings(vllm_config)
     if tuple(mb.PADDINGS["p"]) != tuple(pads):
         raise RuntimeError(f"mkb_backbone.PADDINGS {mb.PADDINGS['p']} != the runner paddings {pads} "
@@ -878,7 +884,13 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
 
     inner = model.model
     fake, caches, pads = _trace_setup(model, vllm_config, blocks)
+    if buckets is None and os.environ.get("ARM_FIXTURE_TRACE_BUCKETS"):  # e.g. "16,96,192,4096,8192" (prefill too)
+        buckets = [int(x) for x in os.environ["ARM_FIXTURE_TRACE_BUCKETS"].split(",") if x.strip()]
     buckets = trace_buckets(pads) if buckets is None else list(buckets)
+    # ARM_FIXTURE_PLACEHOLDERS=1: every trace's piecewise subgraph 0 (split at vLLM's splitting ops) must take the
+    # same inputs in the same order (shape_variants hands a compile range's executable between traces)
+    ph_check = os.environ.get("ARM_FIXTURE_PLACEHOLDERS") == "1"
+    sub0 = {}
     shapes = {k.split("attn")[-1] or "kv": list(v.shape) for k, v in caches.items() if ".layers.0." in k}
     print(f"[arm_fixture] trace: paddings {pads}; buckets {buckets}; KV {len(caches)} caches bound, layer 0 "
           f"{shapes}; block table {served_blocks_per_req(vllm_config)} pages / request", flush=True)
@@ -889,6 +901,15 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
 
     def backend(gm, example_inputs):
         graphs["gm"] = gm
+        if ph_check:
+            from vllm.compilation.backends import split_graph
+
+            from vllm_torchtpu.compilation import shape_variants
+            ops = list(vllm_config.compilation_config.splitting_ops or [])
+            _, items = split_graph(gm, ops)
+            subs = [it.graph for it in items if not it.is_splitting_graph]
+            sub0[graphs["t"]] = [(tuple(shape_variants.placeholder_entries(m)),
+                                  tuple(n.name for n in m.graph.nodes if n.op == "placeholder")) for m in subs]
         if capture is not None:
             capture_pallas_calls(gm, graphs["t"], capture)
         if aot:
@@ -941,6 +962,23 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
               f"{mkb_ops}, {time.perf_counter() - t0:.1f} s; {len(ph)} graph inputs, scalar inputs {sym}",
               flush=True)
         TRACED.append(t)
+    if ph_check and sub0:
+        from vllm_torchtpu.compilation import shape_variants
+        ts = sorted(sub0)
+        for t in ts:
+            print(f"[arm_fixture] placeholders T{t}: {len(sub0[t])} subgraphs, subgraph 0 {len(sub0[t][0][0])} inputs",
+                  flush=True)
+        bad = 0
+        for i, t1 in enumerate(ts):
+            for t2 in ts[i + 1:]:
+                (e1, n1), (e2, n2) = sub0[t1][0], sub0[t2][0]
+                if e1 != e2:
+                    bad += 1
+                    k = next((j for j, (x, y) in enumerate(zip(e1, e2)) if x != y), min(len(e1), len(e2)))
+                    print(f"[arm_fixture] PLACEHOLDER MISMATCH subgraph 0 T{t1} vs T{t2}: "
+                          f"{shape_variants.first_difference(e1, e2)} [{n1[k] if k < len(n1) else '-'} vs "
+                          f"{n2[k] if k < len(n2) else '-'}]", flush=True)
+        print(f"[arm_fixture] PLACEHOLDERS {'OK' if not bad else 'MISMATCH'} over T {ts}", flush=True)
     if FAILED and raise_on_fail:
         raise RuntimeError(f"trace failed at buckets {[f[0] for f in FAILED]}: " +
                            "; ".join(f"T{t}: {m} at {w}" for t, m, w in FAILED))
@@ -1075,7 +1113,11 @@ def _tpu_topology(n: int):
 
 
 def aot_select(name: str) -> bool:
-    """The decode-serving MKB / Kernel A ops: the MKB prologue / layer / WS / C32_EP ops and mega_moe."""
+    """The decode-serving MKB / Kernel A ops: the MKB prologue / layer / WS / C32_EP ops and mega_moe; with
+    ARM_FIXTURE_AOT_MSA=1 also the served MSA DCP jax_ops (score / write per rank, head-parallel / attend+merge
+    SPMD ops): the KV_STACK shape proof of the non-MK attention path."""
+    if os.environ.get("ARM_FIXTURE_AOT_MSA", "") == "1" and "minimax_m3_msa_dcp" in name:
+        return True
     return "minimax_m3_mkb" in name or "minimax_m3_mega_moe" in name
 
 
@@ -1112,6 +1154,37 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
         short = name.split("::")[-1]
         t0 = time.perf_counter()
         rec = _shard_record(JAX_OP_FNS.get(name))
+        if rec is None and JAX_OP_FNS.get(name) is not None and "minimax_m3_msa_dcp" in name:
+            # A per-rank MSA op (no shard_map: torch_tpu runs it on each rank): its fn on one topology device.
+            try:
+                if any(k != "T" for k, *_ in args):
+                    raise NotImplementedError(f"non-tensor operands {[k for k, *_ in args]}")
+                # A one-device TPU mesh around it (the kernels read the device kind from the context mesh).
+                one_mesh = Mesh(devices[:1], ("x",))
+                rep_ = jax.sharding.PartitionSpec()
+                sds = [jax.ShapeDtypeStruct(*_jax_dtype_shape(x[1], x[2]), sharding=NamedSharding(one_mesh, rep_))
+                       for x in args]
+                f = jax.jit(jax.shard_map(JAX_OP_FNS[name], mesh=one_mesh, in_specs=(rep_,) * len(sds),
+                                          out_specs=rep_, check_vma=False))
+                comp = f.lower(*sds).compile()
+                if os.environ.get("ARM_FIXTURE_HLO_DUMP"):
+                    d_ = os.environ["ARM_FIXTURE_HLO_DUMP"]
+                    os.makedirs(d_, exist_ok=True)
+                    with open(os.path.join(d_, f"{short}_T{t}.hlo.txt"), "w") as fh:
+                        fh.write(comp.as_text())
+                mem = comp.memory_analysis()
+                info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
+                AOT_RESULTS.append((short, t, "COMPILE_OK", info))
+                print(f"[arm_fixture] aot {short} T{t} COMPILE_OK {info} (per rank, "
+                      f"{time.perf_counter() - t0:.0f} s)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                line = next((ln.strip() for ln in msg.splitlines() if "vmem" in ln.lower() or "memory" in ln.lower()),
+                            msg.splitlines()[0] if msg else type(e).__name__)
+                AOT_RESULTS.append((short, t, "FAIL", f"{type(e).__name__}: {line[:300]}"))
+                bad += 1
+                print(f"[arm_fixture] aot {short} T{t} FAIL {type(e).__name__}: {line[:400]} (per rank)", flush=True)
+            continue
         if rec is None:
             AOT_RESULTS.append((short, t, "FAIL", "no recorded shard_map body for this op (fixture gap)"))
             bad += 1
@@ -1121,7 +1194,12 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
         try:
             if any(k not in ("T", "L") for k, *_ in args):
                 raise NotImplementedError(f"non-tensor operands {[k for k, *_ in args]}")
-            mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
+            if "minimax_m3_msa_dcp" in name and cpu_mesh.devices.size == 1 and len(cpu_mesh.axis_names) == 2:
+                # The fixture's DCP mesh is the single-device fallback (no torch.distributed): the served
+                # (lane, DCP) mesh of dcp_mod.get_or_create_dcp_mesh.
+                mesh = Mesh(devices.reshape(a["tp"] // a["dcp"], a["dcp"]), cpu_mesh.axis_names)
+            else:
+                mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
 
             def leaf(spec_, sp):
                 shape, jdt = _jax_dtype_shape(spec_[1], spec_[2])
@@ -1144,8 +1222,15 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
             f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs,
                                       check_vma=False))
             comp = f.lower(*sds).compile()
+            if os.environ.get("ARM_FIXTURE_HLO_DUMP"):  # the compiled op's HLO (copy / temp hunting)
+                d_ = os.environ["ARM_FIXTURE_HLO_DUMP"]
+                os.makedirs(d_, exist_ok=True)
+                with open(os.path.join(d_, f"{short}_T{t}.hlo.txt"), "w") as fh:
+                    fh.write(comp.as_text())
             mem = comp.memory_analysis()
-            info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
+            info = (f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB code "
+                    f"{getattr(mem, 'generated_code_size_in_bytes', 0) / 2**20:.1f} MiB") if mem is not None else \
+                "no memory analysis"
             AOT_RESULTS.append((short, t, "COMPILE_OK", info))
             print(f"[arm_fixture] aot {short} T{t} COMPILE_OK {info} ({time.perf_counter() - t0:.0f} s)", flush=True)
         except Exception as e:  # noqa: BLE001

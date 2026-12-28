@@ -16,6 +16,7 @@ rows, bf16 products of a one-hot weight; checked on TPU).
 routed(...) is called inside a parent kernel; routed_call(...) wraps it in its own pallas_call (tests, microbench).
 """
 
+import contextlib
 import dataclasses
 import functools
 import os
@@ -36,6 +37,13 @@ BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
 # buffers carry this many extra rows (lhs zeroed).
 # MKB_EP_COMBINE=seq: the combine as a fixed-order f32 sum (localization of the T16 context diff).
 COMBINE = os.environ.get("MKB_EP_COMBINE", "dot")
+# MKB_KA_SCOPES=1 (profiling only): the routed region's steps in nested named scopes mk_s26{a..e}_* inside Kernel A's
+# mk_s26_routed (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true); a no-op otherwise.
+_SCOPES = os.environ.get("MKB_KA_SCOPES", "") == "1"
+
+
+def _scope(name):
+    return jax.named_scope(name) if _SCOPES else contextlib.nullcontext()
 PAD_ROWS = 0  # 128 did not change the T16 seed-0 one-token diff (WS5 ledger); kept as a knob
 _LANE = 128
 # knob c: output-column passes of the stream's down projections (each pass's all-reduce hides under the next)
@@ -303,10 +311,11 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
                     o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
                 zero_d = False
     else:
-        issued, pre, zero_d = _moves(
-            ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g,
-            ovl=ovl, start_s=start_s, w1=w1, s1=s1, sscr=sscr, o_v=o_v, pre=pre, zero_d=zero_d, alias=alias,
-        )
+        with _scope("mk_s26a_moves"):
+            issued, pre, zero_d = _moves(
+                ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g,
+                ovl=ovl, start_s=start_s, w1=w1, s1=s1, sscr=sscr, o_v=o_v, pre=pre, zero_d=zero_d, alias=alias,
+            )
     _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
                  x_v, o_v, mask_v, sem, sscr, g=g, skern=skern, ovl=ovl, pre=pre, under=under, add_to=add_to,
                  sshapes=sshapes, spec=spec, issued=issued, zero_d=zero_d, on_pass=on_pass, first_block=first_block)
@@ -355,7 +364,8 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
                  issued=None, zero_d=False, on_pass=None, first_block=None):
     rows = g.rows
     # 3. route prep (served body).
-    mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
+    with _scope("mk_s26b_prep"):
+        mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
     c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
     c2.start()
     go_s[0] = 0
@@ -371,11 +381,12 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
 
     def gather():
         # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
-        for c0 in range(0, g.h, cn):
-            hv = h_v[:, c0:c0 + cn]
-            hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
-            x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
-            x_v[pl.ds(0, rows), c0:c0 + cn] = x
+        with _scope("mk_s26c_gather"):
+            for c0 in range(0, g.h, cn):
+                hv = h_v[:, c0:c0 + cn]
+                hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
+                x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
+                x_v[pl.ds(0, rows), c0:c0 + cn] = x
 
     def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
         if not alias:  # scope x: o_v holds the gathered rows; the combine masks instead
@@ -453,48 +464,51 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
             hooks["x_in_place"] = True
         def stream(*ss):
             skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *ss, **hooks)
-        if sscr is None:  # scope p: the stream's buffers in their own scope (not next to route prep's temporaries)
-            pl.run_scoped(stream, *sshapes)
-        else:
-            stream(*sscr)
-    if cols:
-        combine_pass(COL_PASSES - 1)
-        return
-    # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
-    masked = "d" not in ovl or probe_ns or alias
-    if add_to is not None or cn < g.h:
-        assert COMBINE != "seq", "add_to / scope g: dot combine only"
-        for c0 in range(0, g.h, cn):
-            o = o_v[pl.ds(0, rows), c0:c0 + cn]
-            if masked:
-                o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
-            r = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
-            if add_to is not None:
-                add_to[:, c0:c0 + cn] = (add_to[:, c0:c0 + cn].astype(F32) + r.astype(F32)).astype(BF16)
+        with _scope("mk_s26d_stream"):
+            if sscr is None:  # scope p: the stream's buffers in their own scope (not next to route prep's temporaries)
+                pl.run_scoped(stream, *sshapes)
             else:
-                out_v[:, c0:c0 + cn] = r
+                stream(*sscr)
+    if cols:
+        with _scope("mk_s26e_combine"):
+            combine_pass(COL_PASSES - 1)
         return
-    o = o_v[pl.ds(0, rows), :]
-    if masked:
-        o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
-    if COMBINE == "seq":
-        # Fixed-order combine: acc += comb[:, m] * out[m] for m ascending, f32 (bf16 x bf16 products are exact),
-        # so the sum order does not depend on how the MXU dot is lowered in a given parent kernel.
-        comb = comb_v[...].astype(F32)
-        lane_m = lax.broadcasted_iota(I32, comb.shape, 1)
+    with _scope("mk_s26e_combine"):
+        # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
+        masked = "d" not in ovl or probe_ns or alias
+        if add_to is not None or cn < g.h:
+            assert COMBINE != "seq", "add_to / scope g: dot combine only"
+            for c0 in range(0, g.h, cn):
+                o = o_v[pl.ds(0, rows), c0:c0 + cn]
+                if masked:
+                    o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+                r = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+                if add_to is not None:
+                    add_to[:, c0:c0 + cn] = (add_to[:, c0:c0 + cn].astype(F32) + r.astype(F32)).astype(BF16)
+                else:
+                    out_v[:, c0:c0 + cn] = r
+            return
+        o = o_v[pl.ds(0, rows), :]
+        if masked:
+            o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+        if COMBINE == "seq":
+            # Fixed-order combine: acc += comb[:, m] * out[m] for m ascending, f32 (bf16 x bf16 products are exact),
+            # so the sum order does not depend on how the MXU dot is lowered in a given parent kernel.
+            comb = comb_v[...].astype(F32)
+            lane_m = lax.broadcasted_iota(I32, comb.shape, 1)
 
-        def body(b, acc):  # 16-row aligned slabs, rows in ascending order inside each slab
-            r0 = pl.multiple_of(b * 16, 16)
-            blk = o_v[pl.ds(r0, 16), :].astype(F32)
-            blk = jnp.where(mask_v[pl.ds(r0, 16), :] != 0, blk, 0.0)  # rows past the prefix may hold NaN
-            for r in range(16):
-                cm = jnp.sum(jnp.where(lane_m == r0 + r, comb, 0.0), axis=1, keepdims=True)  # [T, 1], exact
-                acc = acc + cm * blk[r:r + 1, :]
-            return acc
-        acc = lax.fori_loop(0, rows // 16, body, jnp.zeros((g.t, g.h), F32))
-        out_v[...] = acc.astype(BF16)
-    else:
-        out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+            def body(b, acc):  # 16-row aligned slabs, rows in ascending order inside each slab
+                r0 = pl.multiple_of(b * 16, 16)
+                blk = o_v[pl.ds(r0, 16), :].astype(F32)
+                blk = jnp.where(mask_v[pl.ds(r0, 16), :] != 0, blk, 0.0)  # rows past the prefix may hold NaN
+                for r in range(16):
+                    cm = jnp.sum(jnp.where(lane_m == r0 + r, comb, 0.0), axis=1, keepdims=True)  # [T, 1], exact
+                    acc = acc + cm * blk[r:r + 1, :]
+                return acc
+            acc = lax.fori_loop(0, rows // 16, body, jnp.zeros((g.t, g.h), F32))
+            out_v[...] = acc.astype(BF16)
+        else:
+            out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
 
 
 def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
