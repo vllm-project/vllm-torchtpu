@@ -83,7 +83,7 @@ def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
     if quant_dtype is not None:
         out_shape += [
             jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
-            jax.ShapeDtypeStruct((rows, row_quant.SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((1, rows), jnp.float32),
         ]
     outs = pl.pallas_call(
         functools.partial(_kernel, eps=float(eps), block=row_quant.row_block(rows)),
@@ -103,7 +103,7 @@ def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
     if quant_dtype is None:
         return tuple(outs)
     y, s, q, scale = outs
-    return y, s, q, scale[:, :1]
+    return y, s, q, scale.reshape(rows, 1)
 
 
 def _check_operands(x, residual, weight):

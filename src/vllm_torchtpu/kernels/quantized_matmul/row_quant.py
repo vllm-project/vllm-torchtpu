@@ -32,9 +32,9 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 
-# Scales leave the kernel as lane-broadcast [M, 128] rows (a lane-dense store);
-# callers slice column 0.
-SCALE_LANES = 128
+# Scales leave the kernel as one lane-major [1, M] row, the layout the
+# matmul's per-row scale multiply reads: a [M, 1] (or [M, 128]) column costs a
+# separate XLA relayout fusion per call.
 _LANES = 128
 # Rows are processed in blocks of one packed FP8 tile (8 sublanes x 4 rows per
 # 32-bit word); a 16-row step is one block of its whole extent.
@@ -78,7 +78,8 @@ def supports(rows: int, cols: int) -> bool:
 
 
 def quantize_rows_in_kernel(src_ref, rows, chunks, q_ref, s_ref) -> None:
-    """Quantizes `src_ref[rows]` per row into `q_ref[rows]` and `s_ref[rows]`.
+    """Quantizes `src_ref[rows]` per row into `q_ref[rows]` and the scales
+    into lanes `rows` of the `[1, M]` row `s_ref`.
 
     Shared with kernels that produce the rows themselves (fused norms). Matches
     `quantize_block(x, axis=1, target_dtype=q_ref.dtype)` on TPU.
@@ -97,7 +98,11 @@ def quantize_rows_in_kernel(src_ref, rows, chunks, q_ref, s_ref) -> None:
     for cs in chunks:
         x = src_ref[rows, cs].astype(jnp.float32)
         q_ref[rows, cs] = jnp.clip(x / scale, q_min, q_max).astype(q_ref.dtype)
-    s_ref[rows, :] = jnp.broadcast_to(scale, (scale.shape[0], SCALE_LANES))
+    # Column -> row: only the diagonal is non-zero, so the sum is exact.
+    n = scale.shape[0]
+    sub = jax.lax.broadcasted_iota(jnp.int32, (n, n), 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    s_ref[:, rows] = jnp.sum(jnp.where(sub == lane, scale, 0.0), axis=0, keepdims=True)
 
 
 def _kernel(x_ref, q_ref, s_ref, *, block):
@@ -118,11 +123,11 @@ def quantize_rows(
     if not supports(rows, cols):
         raise ValueError(f"quantize_rows does not take a [{rows}, {cols}] activation")
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    q, s_wide = pl.pallas_call(
+    q, s = pl.pallas_call(
         functools.partial(_kernel, block=row_block(rows)),
         out_shape=[
             jax.ShapeDtypeStruct((rows, cols), quant_dtype),
-            jax.ShapeDtypeStruct((rows, SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((1, rows), jnp.float32),
         ],
         in_specs=[vmem],
         out_specs=[vmem, vmem],
@@ -136,4 +141,4 @@ def quantize_rows(
         ),
         interpret=interpret,
     )(x)
-    return q, s_wide[:, :1]
+    return q, s.reshape(rows, 1)
