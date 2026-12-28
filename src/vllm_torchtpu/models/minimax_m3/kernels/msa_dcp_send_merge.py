@@ -58,6 +58,7 @@ TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
 DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
 SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
 EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
+LATE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE"
 STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
 CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
 ORDER_SELECT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT"
@@ -151,6 +152,39 @@ def pair_early_applies(num_tokens: int) -> bool:
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
+def pair_late_applies(num_tokens: int) -> bool:
+    """Whether an early pairs step leaves its last non-own step's merged o
+    block to `finish` (`msa_attention_lse.DcpSend.late`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(LATE_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_LATE)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def late_applies(num_tokens: int) -> bool:
+    """Whether a pairs send at `num_tokens` runs `DcpSend.late`: it needs the
+    deferred early pairs send and the in-place finish too."""
+    return (
+        pair_late_applies(num_tokens)
+        and pair_defer_applies(num_tokens)
+        and pair_early_applies(num_tokens)
+        and finish_in_place_applies(num_tokens)
+    )
+
+
+def late_part(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> int:
+    """`finish`'s partial (own 0, sibling 1, then the same-index cores of
+    the chips ``rank + 2k``) that every rank's last non-own step sends in the
+    `order_table` ``late`` order (the same one on every rank)."""
+    order = order_table(table, num_q_heads, num_kv_heads, dcp, late=True)
+    blocks = dcp // num_kv_heads
+    # Rank r's late block comes from the head offset d before its own.
+    (d,) = {(int(order[r, -2]) - r // blocks) % num_kv_heads for r in range(dcp)}
+    return (num_kv_heads - d) % num_kv_heads + 1
+
+
 def stage_applies(num_tokens: int) -> bool:
     """Whether a raw-send step sends each grid step's blocks from a copy of
     their own and retires them all at the call's end
@@ -180,14 +214,19 @@ def pair_chunks(num_tokens: int) -> int:
     return msa_attention_lse.DCP_PAIR_CHUNKS
 
 
-def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndarray:
+def order_table(
+    table, num_q_heads: int, num_kv_heads: int, dcp: int, late: bool = False
+) -> np.ndarray:
     """int32 ``[dcp, G]``: the order in which each rank attends the KV heads,
     ending with its own (rank ``r``'s head blocks are KV head ``r // blocks``'s).
     With `msa_dcp_merge_rh.layout_table` ``table`` of a 2x2x1 (each KV head's
     ranks the two cores of a chip), the head of the diagonal chip (two hops
     away) comes first, then the chips across the first and second dimension
     (both cores of a chip in the same order: `DcpSend.pairs` merges their
-    blocks step by step); else the heads after its own, cyclically."""
+    blocks step by step); else the heads after its own, cyclically.
+    `late` (`DcpSend.late`): of the two chips across, the last is the one the
+    same KV-head offset away on every rank (`late_part`); raises ValueError
+    when the layout has none."""
     blocks = (num_q_heads // num_kv_heads) // (num_q_heads // dcp)
     out = []
     for me in range(dcp):
@@ -202,6 +241,8 @@ def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndar
                 order = diagonal + across + [own]
         out.append(order)
     out = np.asarray(out, np.int32)
+    if late:
+        out = _late_order(out, blocks, num_kv_heads)
     assert (
         out
         == out.reshape(-1, blocks, num_kv_heads)[:, :1]
@@ -209,6 +250,23 @@ def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndar
         .reshape(dcp, num_kv_heads)
     ).all(), out
     return out
+
+
+def _late_order(order: np.ndarray, blocks: int, num_kv_heads: int) -> np.ndarray:
+    """`order_table` ``late``: each rank's last two non-own heads swapped where
+    needed so that the last one is the same offset from its own on every
+    rank (offset 2, the diagonal chip's, when every rank can take it; else
+    the first offset that fits)."""
+    own = np.arange(order.shape[0]) // blocks
+    for d in sorted(range(1, num_kv_heads), key=lambda d: d != 2):
+        target = (own + d) % num_kv_heads
+        if all(t in row[-3:-1] for t, row in zip(target, order)):
+            out = order.copy()
+            for row, t in zip(out, target):
+                if row[-2] != t:
+                    row[-3], row[-2] = row[-2], row[-3]
+            return out
+    raise ValueError(f"DcpSend.late: no head offset across on every rank: {order}")
 
 
 def pairs_ok(table, blocks: int = 2, num_kv_heads: int = 4, dcp: int = DCP) -> bool:
@@ -224,10 +282,11 @@ def pairs_ok(table, blocks: int = 2, num_kv_heads: int = 4, dcp: int = DCP) -> b
 
 
 def head_order(
-    rank: jax.Array, table, num_q_heads: int, num_kv_heads: int, dcp: int
+    rank: jax.Array, table, num_q_heads: int, num_kv_heads: int, dcp: int,
+    late: bool = False,
 ) -> jax.Array:
     """`order_table`'s row of `rank` (int32 ``[G]``)."""
-    order = jnp.asarray(order_table(table, num_q_heads, num_kv_heads, dcp))
+    order = jnp.asarray(order_table(table, num_q_heads, num_kv_heads, dcp, late))
     return order[jnp.asarray(rank, jnp.int32)]
 
 
@@ -277,13 +336,14 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 def spec(
     axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
     defer: bool = False, send_first: bool = False, early: bool = False,
-    stage: bool = False, chunks: int | None = None,
+    stage: bool = False, chunks: int | None = None, late: bool = False,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
         dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
         defer=pairs and defer, send_first=pairs and defer and send_first,
         early=pairs and defer and early, stage=not pairs and stage,
         chunks=msa_attention_lse.DCP_PAIR_CHUNKS if chunks is None else chunks,
+        late=pairs and defer and early and late,
     )
 
 
@@ -298,7 +358,12 @@ def _call(
     pairs: bool,
     interpret: bool,
     in_place: bool = False,
+    late_part: int | None = None,
 ):
+    """`late_part`: the partial (as `num_parts` counts them) that the
+    attention's `DcpSend.late` left in flight (its arrival and this rank's
+    own such sends on the late semaphores): the partials before it are summed
+    first."""
     local = num_q_heads // dcp
     q_per_head = num_q_heads // num_kv_heads
     blocks = q_per_head // local
@@ -312,10 +377,14 @@ def _call(
     rows = num_parts * local  # weight rows: partial p's head h at p * local + h
 
     def kernel(
-        rank_ref, o_hbm, lse_hbm, recv_hbm, recv_lse_hbm, had_ref, y_ref, *scratch
+        rank_ref, o_hbm, lse_hbm, recv_hbm, recv_lse_hbm, had_ref, *refs
     ):
+        if late_part is not None:
+            late_sem, y_ref, *scratch = refs
+        else:
+            y_ref, *scratch = refs
         if in_place:
-            (fac_ref,) = scratch
+            fac_ref, *acc = scratch
         else:
             parts_o, parts_l, fac_ref, sems = scratch
         me = rank_ref[0]
@@ -388,22 +457,44 @@ def _call(
         fac_ref[:, :T] = weight.reshape(rows, T)
         fac = fac_ref[...].T  # [tp, rows]: a weight column per (rank, head)
         hadamard = had_ref[...]
-        for h in range(local):
-            merged = None
-            for r in range(num_parts):
+
+        def terms(h, parts, merged=None):
+            for r in parts:
                 col = r * local + h
                 term = part_o(r, h).astype(F32) * fac[:T, col : col + 1]
                 merged = term if merged is None else merged + term
+            return merged
+
+        def store(h, merged):
             o = jnp.dot(merged.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D : (h + 1) * D] = (o * (1.0 / D)).astype(BF16)
+
+        if late_part is None:
+            for h in range(local):
+                store(h, terms(h, range(num_parts)))
+            return
+        # The sums up to the late partial (f32, the same order), then its
+        # arrival, then the rest.
+        for h in range(local):
+            acc[0][h] = terms(h, range(late_part))
+        late = recv_hbm.at[srcs[late_part - 1]]
+        pltpu.make_async_copy(late, late, late_sem.at[1]).wait()
+        for h in range(local):
+            store(h, terms(h, range(late_part, num_parts), acc[0][h]))
+        # This rank's late sends (a receive slot's bytes).
+        pltpu.make_async_copy(late, late, late_sem.at[0]).wait()
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     in_specs = [vmem] * 5 if in_place else [any_spec, any_spec, hbm, hbm, vmem]
+    assert late_part is None or (pairs and in_place and 2 <= late_part < num_parts)
+    if late_part is not None:
+        in_specs += [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)]
     fac = pltpu.VMEM((rows, tp), F32)  # fac_ref: weight rows
     if in_place:
-        scratch_shapes = [fac]
+        scratch_shapes = [fac] + (
+            [pltpu.VMEM((local, T, D), F32)] if late_part is not None else [])
     else:
         scratch_shapes = [
             pltpu.VMEM((num_parts, local, T, D), BF16),  # the partials of my heads
@@ -447,6 +538,7 @@ def finish(
     num_kv_heads: int,
     pairs: bool = False,
     interpret: bool = False,
+    late: tuple | None = None,
 ) -> jax.Array:
     """This rank's heads ``[T, H / dcp, D]`` bf16, unrotated, of the LSE
     merge of the partials an attention call with `dcp_send` sent: its own
@@ -455,7 +547,10 @@ def finish(
     D]``, ``recv_lse [dcp, H / dcp, >= T]``; `pairs` as the call's
     (`msa_attention_lse.DcpSend`). At `finish_in_place_applies` token counts
     the partials are read where they are (VMEM) instead of copied into the
-    call's scratch first (same bits)."""
+    call's scratch first (same bits). `late` ``(late semaphores, late
+    partial)`` (the call's `DcpSend.late` output and `late_part`): the last
+    non-own step's block is waited for here, after the partials before it in
+    the sum (same bits)."""
     num_q_heads, num_tokens, head_dim = out.shape
     dcp = recv.shape[0]
     lse_cols = recv_lse.shape[2]
@@ -463,6 +558,11 @@ def finish(
         lse = jnp.pad(lse, ((0, 0), (0, lse_cols - lse.shape[1])))
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    late_args, late_kw = (), {}
+    if late is not None:
+        late_sem, part = late
+        late_args = (late_sem,)
+        late_kw = dict(late_part=part)
     y = _call(
         num_q_heads,
         num_kv_heads,
@@ -473,5 +573,6 @@ def finish(
         pairs,
         interpret,
         finish_in_place_applies(num_tokens),
-    )(rank, out, lse, recv, recv_lse, hadamard)
+        **late_kw,
+    )(rank, out, lse, recv, recv_lse, hadamard, *late_args)
     return y.reshape(num_tokens, num_q_heads // dcp, head_dim)
