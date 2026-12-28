@@ -13,7 +13,7 @@
 # limitations under the License.
 import dataclasses
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch.distributed.distributed_c10d as c10d
@@ -400,19 +400,11 @@ def _resolve_group_metadata(group_name: str) -> _GroupMetadata:
 
 
 def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
-    """Map a rank-local process-group handle to a canonical token.
+    """Map a rank-local process-group handle to a layout-only canonical token.
 
-    In a multi-group graph, TorchTPU tiles each symmetric subgroup collective's
-    `replica_groups` across all `world_size` partitions via
-    `GatherAllSubgroups`, so ranks in different subgroups compile identical
-    all-device SPMD executables. This token is layout-only; a graph whose
-    collectives all use one device set gets its member ranks added separately
-    in `_graph_fingerprint`. When a
-    vLLM `GroupCoordinator` is registered for `group_name` (either by
-    `unique_name` or `device_group.group_name`), its full `group_ranks`
-    partition is encoded directly so wrap-around subgroup layouts (such as
-    `tpu7x` topology-aware PCP/TP meshes) match across all subgroups. Raw
-    `c10d` groups fall back to subgroup size and rank-stride geometry.
+    `_graph_fingerprint` adds `closed_process_group_ranks` separately so
+    artifacts share only within the compiled device set. Full `group_ranks`
+    encoding keeps wrap-around subgroup meshes matching across subgroups.
     """
     meta = _resolve_group_metadata(group_name)
     strides = (
@@ -432,13 +424,28 @@ def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
     raise ValueError(f"Cannot resolve process group {group_name!r}")
 
 
-def process_group_ranks(group_name: str) -> tuple[int, ...]:
-    """World ranks of the process group behind a rank-local handle.
+def closed_process_group_ranks(group_names: Iterable[str]) -> tuple[int, ...]:
+    """Sorted world ranks of the smallest closed union of group tiles.
 
-    Raises:
-        ValueError: If `group_name` does not resolve to a process group.
+    Handles without `GroupCoordinator.group_ranks` (such as raw `c10d` groups)
+    contribute only their own `ranks`, keeping sharing conservative.
     """
-    ranks = _resolve_group_metadata(group_name).ranks
-    if not ranks:
-        raise ValueError(f"Cannot resolve process group {group_name!r}")
-    return tuple(ranks)
+    metas: list[_GroupMetadata] = []
+    closed: set[int] = set()
+    for group_name in group_names:
+        meta = _resolve_group_metadata(group_name)
+        if not meta.ranks:
+            raise ValueError(f"Cannot resolve process group {group_name!r}")
+        metas.append(meta)
+        closed.update(meta.ranks)
+    changed = True
+    while changed:
+        changed = False
+        for meta in metas:
+            if not meta.group_ranks:
+                continue
+            for tile in meta.group_ranks:
+                if not closed.isdisjoint(tile) and not closed.issuperset(tile):
+                    closed.update(tile)
+                    changed = True
+    return tuple(sorted(closed))

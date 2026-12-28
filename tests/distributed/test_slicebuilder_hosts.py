@@ -330,3 +330,48 @@ def test_node_identity_probe_pickles_by_value_without_heavy_imports():
         "assert not heavy, heavy\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize(
+    ("addr", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("127.0.1.1", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("localhost", True),
+        ("LOCALHOST.", True),
+        ("ip6-localhost", True),
+        ("ip6-loopback", True),
+        ("10.0.0.9", False),
+        ("fd00::1", False),
+        ("host0.internal", False),
+    ],
+)
+def test_is_loopback_address(addr, expected):
+    assert sb.is_loopback_address(addr) is expected
+
+
+def test_node_identity_probe_resolve_sb_host_false_skips_dns(monkeypatch):
+    monkeypatch.setenv("LWS_WORKER_INDEX", "2")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("DNS must not run when resolve_sb_host=False")
+        ),
+    )
+    monkeypatch.setattr(
+        socket,
+        "getnameinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Reverse DNS must not run when resolve_sb_host=False")
+        ),
+    )
+    probe = sb.make_node_identity_probe()
+    assert probe(
+        "fd00::2",
+        "vllm-lws.default.svc.cluster.local",
+        verify_host=None,
+        resolve_sb_host=False,
+    ) == (2, None)

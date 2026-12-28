@@ -589,11 +589,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 (2, None),
             ),
             (
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
-                "other",
-                (2, None),
-            ),
-            (
                 {
                     "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm",
                     "BUILDKITE_BRANCH": "main",
@@ -791,6 +786,17 @@ class TestBootstrapUnits(unittest.TestCase):
             r"\(suites: default full perf functional performance vllm-canary\)",
         ):
             ctx({"CI_LANES": "perf"})
+        with self.assertRaisesRegex(
+            bp.BootstrapError,
+            r"ERROR: CI_SUITE=integration was removed; set CI_SUITE=vllm-canary",
+        ):
+            ctx({"CI_SUITE": "integration"})
+        with self.assertRaisesRegex(
+            bp.BootstrapError,
+            r"ERROR: the vllm-torchtpu-integration pipeline was renamed; run "
+            r"vllm-torchtpu-canary-vllm instead",
+        ):
+            ctx({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"})
         for shape_var in ("KUBE_SHAPE_SINGLE", "KUBE_SHAPE_MULTI"):
             with self.assertRaisesRegex(
                 bp.BootstrapError,
@@ -1240,7 +1246,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
 
         # 3. CI_SUITE override beats vllm-canary, skip-tpu-ci, release, and PR labels;
-        # legacy CI_SUITE=integration aliases vllm-canary; unknown CI_SUITE raises.
+        # unknown CI_SUITE raises.
         self.assertEqual(
             bp.choose_suite(
                 ctx(
@@ -1253,10 +1259,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
             ),
             bp.SUITES["perf"],
-        )
-        self.assertEqual(
-            bp.choose_suite(ctx({"CI_SUITE": "integration"})),
-            bp.SUITES["vllm-canary"],
         )
         for bad_suite in ("bogus", "cpu-only"):
             with self.assertRaisesRegex(
@@ -1387,7 +1389,6 @@ class TestBootstrapUnits(unittest.TestCase):
 
         for slug_env, expected_suite in (
             ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"}, "vllm-canary"),
-            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"}, "vllm-canary"),
             (
                 {
                     "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu",
@@ -1904,7 +1905,6 @@ class TestBootstrapUnits(unittest.TestCase):
             {
                 "BUILDKITE_PULL_REQUEST": "42",
                 "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
-                "CI_FLEET": "kube",
             }
         )
         self.assertEqual(
@@ -1944,9 +1944,6 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(
             ":pipeline: Upload tests, integration, verify",
             pr.uploads[0][1],
-        )
-        self.assertEqual(
-            json.loads(pr.uploads[0][1])["steps"][1]["env"]["CI_FLEET"], "kube"
         )
         self.assertNotIn("tpu-pr/alice@example.com", pr.uploads[2][1])
         self.assertEqual(pr.stderr, "")
@@ -2587,8 +2584,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
                 )
 
-        # vLLM HEAD canary (canonical slug, legacy slug, and CI_SUITE=vllm-canary
-        # / integration across schedule, UI, and API on main) runs at priority 2
+        # vLLM HEAD canary (its slug, and CI_SUITE=vllm-canary, across
+        # schedule, UI, and API on main) runs at priority 2
         # (unclassed), resolves upstream vLLM HEAD, never skips on a docs-only
         # main commit, and uploads the promote lane.
         for vllm_env in (
@@ -2608,21 +2605,10 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_SOURCE": "api",
             },
             {
-                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration",
-                "BUILDKITE_BRANCH": "main",
-                "BUILDKITE_SOURCE": "ui",
-            },
-            {
                 "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
                 "CI_SUITE": "vllm-canary",
                 "BUILDKITE_BRANCH": "main",
                 "BUILDKITE_SOURCE": "ui",
-            },
-            {
-                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
-                "CI_SUITE": "integration",
-                "BUILDKITE_BRANCH": "main",
-                "BUILDKITE_SOURCE": "api",
             },
         ):
             with self.subTest(vllm_env=vllm_env):
@@ -3065,8 +3051,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_BRANCH": "main",
             }
         )
+        self.assertIn("perf:v7x", [u[0] for u in nightly.uploads])
+        self.assertNotIn("perf:v7x", [u[0] for u in functional.uploads])
         for fx in (nightly, functional):
-            self.assertIn("perf:v7x", [u[0] for u in fx.uploads])
             self.assertIn(
                 "Diff-aware recording on for lanes: integration, tests", fx.stdout
             )
@@ -3245,7 +3232,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("unit_tests_general_pr", skipped["tests"])
         self.assertNotIn("integration_qwen35_apc_correctness", skipped["integration"])
         self.assertIn(
-            "integration_k3_pruned75_apc_offload_correctness", skipped["integration"]
+            "integration_qwen35_pcp4_2tp2dp_disagg_correctness",
+            skipped["integration"],
         )
         # Concurrency capping still applies, including to the steps that run
         # (the integration lane, where the script's step is not skipped).
@@ -3740,17 +3728,22 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertTrue(
             functional.annotations[0][2].startswith(
-                "CI suite: functional [NIGHTLY=1] [no heavy perf]: "
+                "CI suite: functional [NIGHTLY=1]: "
             )
         )
         self.assertEqual(
             {tag.split(":")[0] for tag, _, _ in functional.uploads},
-            {"build", "cpu", "build_wheels", "tests", "integration", "perf", "verify"},
+            {"build", "cpu", "build_wheels", "tests", "integration", "verify"},
         )
         for _, content, _ in functional.uploads:
             self.assertNotIn('build.env("NIGHTLY")', content)
-        self.assertFalse(heavy(functional))
-        self.assertEqual(functional.uploads[-1][2]["HEAVY_PERF"], "0")
+        # Even with HEAVY_PERF=1 in the env, functional never uploads perf.
+        functional_env_heavy = self._run_bootstrap(
+            {"CI_SUITE": "functional", "HEAVY_PERF": "1"}
+        )
+        self.assertNotIn(
+            "perf", {tag.split(":")[0] for tag, _, _ in functional_env_heavy.uploads}
+        )
 
         performance = self._run_bootstrap({"CI_SUITE": "performance"})
         self.assertTrue(
@@ -3770,7 +3763,6 @@ class TestBootstrapUnits(unittest.TestCase):
             # decides.
             ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, False),
             ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, True),
-            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
         ):
             with self.subTest(env=env):
                 self.assertEqual(heavy(self._run_bootstrap(env)), expected)
@@ -3825,13 +3817,13 @@ class TestBootstrapUnits(unittest.TestCase):
         for selector, lanes in (
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"},
-                {"build", "tests", "perf", "verify"},
+                {"build", "tests", "integration", "verify"},
             ),
             (
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
                 {"build", "perf"},
             ),
-            ({"CI_SUITE": "functional"}, {"build", "tests", "perf", "verify"}),
+            ({"CI_SUITE": "functional"}, {"build", "tests", "integration", "verify"}),
             ({"CI_SUITE": "performance"}, {"build", "perf"}),
         ):
             for message in ("docs: tweak", "docs: tweak [skip ci]"):
@@ -3847,6 +3839,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     )
                     uploaded = {tag.split(":")[0] for tag, _, _ in run.uploads}
                     self.assertLessEqual(lanes, uploaded)
+                    if "perf" not in lanes:
+                        self.assertNotIn("perf", uploaded)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp
@@ -4126,7 +4120,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 {"BUILDKITE_BRANCH": "releases/v0.32.0"},
                 {"BUILDKITE_TAG": "v0.32.0"},
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
                 {"CI_SUITE": "vllm-canary"},
             ):
                 with self.subTest(extra=extra, env=env):
@@ -4422,6 +4415,38 @@ class TestBootstrapUnits(unittest.TestCase):
                                 (tag, step.get("key")),
                             )
                             checked_split_steps.add(step["key"])
+        cpu_prefixes = [
+            config.get("location-prefix")
+            for step in uploaded["cpu"]
+            for plugin in step.get("plugins", [])
+            if isinstance(plugin, dict)
+            for name, config in plugin.items()
+            if name.partition("#")[0] in tests_plugin_names
+        ]
+        self.assertTrue(cpu_prefixes)
+        for prefix in cpu_prefixes:
+            self.assertIsInstance(prefix, str)
+            self.assertTrue(prefix.endswith("/"), prefix)
+        self.assertEqual(len(cpu_prefixes), len(set(cpu_prefixes)), cpu_prefixes)
+        cpu_by_key = {s["key"]: s for s in uploaded["cpu"] if "key" in s}
+        self.assertEqual(cpu_by_key["unit_tests_cpu_pr"].get("parallelism"), 12)
+        # PR and nightly CPU steps must collect the exact same file set so an
+        # edit to one pattern cannot silently drop tests from PR builds.
+        cpu_patterns: dict[str, tuple[str | None, str | None]] = {}
+        for key in ("unit_tests_cpu_pr", "unit_tests_cpu_nightly"):
+            for plugin in cpu_by_key[key].get("plugins", []):
+                if not isinstance(plugin, dict):
+                    continue
+                for name, config in plugin.items():
+                    if name.partition("#")[0] in tests_plugin_names:
+                        cpu_patterns[key] = (
+                            config.get("test-file-pattern"),
+                            config.get("test-file-exclude-pattern"),
+                        )
+        self.assertEqual(
+            cpu_patterns["unit_tests_cpu_pr"],
+            cpu_patterns["unit_tests_cpu_nightly"],
+        )
         self.assertTrue(
             {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
                 checked_split_steps
@@ -4429,10 +4454,15 @@ class TestBootstrapUnits(unittest.TestCase):
             checked_split_steps,
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
-            self.assertIn(
-                f"{gen.key_prefix}unit_tests_multichip_pr",
-                checked_split_steps,
-            )
+            for key in (
+                "unit_tests_multichip_pr",
+                "unit_tests_multichip_nightly",
+                "unit_tests_spec_decode_multichip_nightly",
+            ):
+                self.assertIn(
+                    f"{gen.key_prefix}{key}",
+                    checked_split_steps,
+                )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
         bp = self.bp
@@ -4481,14 +4511,9 @@ class TestBootstrapUnits(unittest.TestCase):
             ("ci_image_override", {"CI_IMAGE": "example.com/repo:prebuilt"}),
             ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
             ("vllm_canary_suite", {"CI_SUITE": "vllm-canary"}),
-            ("legacy_integration_suite", {"CI_SUITE": "integration"}),
             (
                 "vllm_canary_slug",
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
-            ),
-            (
-                "legacy_integration_slug",
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
             ),
             ("torchtpu_nightly_env", {"TORCHTPU_NIGHTLY": "1"}),
             ("torchtpu_canary_leg", {"TORCHTPU_NIGHTLY_LEG": "tpu-sync"}),
@@ -4557,6 +4582,357 @@ class TestBootstrapUnits(unittest.TestCase):
                     "CI_IMAGE_MARKER_PREFIX",
                     {key for key, _ in rec.meta},
                 )
+
+    def test_test_engine_upload_allowlist(self) -> None:
+        bp = self.bp
+        full_sha = "0123456789abcdef0123456789abcdef01234567"
+        main_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "false",
+        }
+        functional_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "false",
+            "NIGHTLY": "1",
+            "CI_SUITE": "functional",
+            "CI_IMAGE": "us-central1-docker.pkg.dev/proj/repo/dev@sha256:deadbeef",
+        }
+
+        # Allowlisted builds: canonical main/MQ on vllm-torchtpu-ci, and
+        # main on vllm-torchtpu-functional (including candidate CI_IMAGE).
+        for name, env in (
+            ("ci_post_merge_main", {**main_env, "BUILDKITE_SOURCE": "webhook"}),
+            ("ci_nightly_main", {**main_env, "NIGHTLY": "1"}),
+            ("ci_manual_main", {**main_env, "BUILDKITE_SOURCE": "ui"}),
+            (
+                "ci_merge_queue_main",
+                {
+                    **main_env,
+                    "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-4316-abc123",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
+                },
+            ),
+            (
+                "ci_merge_queue_main_with_pr_num",
+                {
+                    **main_env,
+                    "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-4316-abc123",
+                    "BUILDKITE_PULL_REQUEST": "4316",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
+                },
+            ),
+            ("functional_main_nightly", functional_env),
+            (
+                "functional_main_standalone",
+                {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional",
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_COMMIT": full_sha,
+                    "BUILDKITE_PULL_REQUEST": "false",
+                },
+            ),
+        ):
+            with self.subTest(allow=name):
+                ctx = bp.BuildContext.from_env(env)
+                self.assertTrue(bp.should_upload_test_results(ctx))
+
+        # Non-allowlisted builds: PRs, /ci commands, canaries, overrides,
+        # non-main branches/tags, and other pipelines.
+        deny_cases: tuple[tuple[str, dict[str, str | None]], ...] = (
+            ("pr_build", {**main_env, "BUILDKITE_PULL_REQUEST": "4321"}),
+            (
+                "pr_branch_named_main",
+                {
+                    **main_env,
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_PULL_REQUEST": "4321",
+                },
+            ),
+            ("ci_run_tpu_on_main", {**main_env, "CI_RUN_TPU": "1"}),
+            ("ci_precheck_on_main", {**main_env, "CI_PRECHECK": "1"}),
+            (
+                "mq_non_main_base",
+                {
+                    **main_env,
+                    "BUILDKITE_BRANCH": "gh-readonly-queue/releases/v0.35.0/pr-1-a",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.35.0",
+                },
+            ),
+            ("tag_build", {**main_env, "BUILDKITE_TAG": "v0.35.0"}),
+            ("feature_branch", {**main_env, "BUILDKITE_BRANCH": "feat/topic"}),
+            ("release_branch", {**main_env, "BUILDKITE_BRANCH": "releases/v0.35.0"}),
+            (
+                "ci_image_override",
+                {**main_env, "CI_IMAGE": "example.com/repo:prebuilt"},
+            ),
+            (
+                "base_image_override",
+                {**main_env, "BASE_IMAGE_OVERRIDE": "example.com/repo@sha256:abc"},
+            ),
+            (
+                "vllm_commit_override",
+                {**main_env, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            ),
+            ("vllm_canary_suite", {**main_env, "CI_SUITE": "vllm-canary"}),
+            ("torchtpu_nightly_env", {**main_env, "TORCHTPU_NIGHTLY": "1"}),
+            ("torchtpu_canary_leg", {**main_env, "TORCHTPU_NIGHTLY_LEG": "tpu-sync"}),
+            (
+                "torch_tpu_version_override",
+                {**main_env, "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1"},
+            ),
+            (
+                "tpu_sync_version_override",
+                {**main_env, "TPU_SYNC_TORCH_VERSION_OVERRIDE": "0.0.1.dev1"},
+            ),
+            (
+                "canary_vllm_slug",
+                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+            ),
+            (
+                "canary_torchtpu_slug",
+                {
+                    **main_env,
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu",
+                },
+            ),
+            (
+                "canary_tpu_sync_slug",
+                {
+                    **main_env,
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-tpu-sync",
+                },
+            ),
+            (
+                "dev_slug",
+                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"},
+            ),
+            (
+                "mq_canary_slug",
+                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci-mq-canary"},
+            ),
+            (
+                "performance_slug",
+                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"},
+            ),
+            ("unset_slug", {**main_env, "BUILDKITE_PIPELINE_SLUG": None}),
+            (
+                "functional_vllm_override",
+                {**functional_env, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            ),
+            (
+                "functional_torchtpu_canary",
+                {**functional_env, "TORCHTPU_NIGHTLY": "1"},
+            ),
+            (
+                "functional_base_image_override",
+                {
+                    **functional_env,
+                    "BASE_IMAGE_OVERRIDE": "example.com/repo@sha256:abc",
+                },
+            ),
+            (
+                "functional_non_main_branch",
+                {**functional_env, "BUILDKITE_BRANCH": "feat/topic"},
+            ),
+            (
+                "functional_pr",
+                {**functional_env, "BUILDKITE_PULL_REQUEST": "4321"},
+            ),
+            (
+                "functional_tag",
+                {**functional_env, "BUILDKITE_TAG": "v0.35.0"},
+            ),
+        )
+        for name, raw_env in deny_cases:
+            with self.subTest(deny=name):
+                env = {k: v for k, v in raw_env.items() if v is not None}
+                ctx = bp.BuildContext.from_env(env)
+                self.assertFalse(bp.should_upload_test_results(ctx))
+
+        # Unit test _disable_test_engine_uploads directly.
+        tests_plugin = f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"
+        kube_plugin = "github.com/buildkite-plugins/kubernetes-buildkite-plugin"
+        steps: list[Any] = [
+            {
+                "group": "Unit Tests",
+                "steps": [
+                    {
+                        "key": "unit",
+                        "command": "bktec run",
+                        "plugins": [
+                            {kube_plugin: {"podTemplate": "tpu-launcher"}},
+                            {tests_plugin: {"suite-slug": "tpu-ci"}},
+                        ],
+                    },
+                    {"key": "lint", "command": "lint"},
+                ],
+            },
+            "wait",
+            {"block": "Release"},
+        ]
+        self.assertEqual(bp._disable_test_engine_uploads(steps), 1)
+        self.assertEqual(
+            steps[0]["steps"][0]["plugins"][1][tests_plugin],
+            {"suite-slug": "tpu-ci", "upload-results": False},
+        )
+        self.assertEqual(
+            steps[0]["steps"][0]["plugins"][0][kube_plugin],
+            {"podTemplate": "tpu-launcher"},
+        )
+
+        def tests_plugin_configs(
+            rec: _RunRecorder, lane_prefix: str
+        ) -> list[dict[str, Any]]:
+            configs: list[dict[str, Any]] = []
+            for tag, rendered, _ in rec.uploads:
+                if tag != lane_prefix and not tag.startswith(f"{lane_prefix}:"):
+                    continue
+                doc = yaml.safe_load(rendered) or {}
+                for step in bp.tpu_generations.own_steps(doc.get("steps") or []):
+                    for plugin in step.get("plugins") or []:
+                        if not isinstance(plugin, dict):
+                            continue
+                        for pname, cfg in plugin.items():
+                            # --dry-run JSON uses the full source; fast-path raw YAML
+                            # keeps the shorthand "tests" name.
+                            if pname.partition("#")[0] in (
+                                bp._TESTS_PLUGIN_SOURCE,
+                                "tests",
+                            ) and isinstance(cfg, dict):
+                                configs.append(cfg)
+            return configs
+
+        # End-to-end: canary builds disable upload-results on CPU and TPU tests.
+        for name, env in (
+            (
+                "canary_vllm",
+                {**main_env, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+            ),
+            (
+                "canary_torchtpu",
+                {
+                    **main_env,
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu",
+                },
+            ),
+            (
+                "vllm_override",
+                {**main_env, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            ),
+        ):
+            with self.subTest(e2e_disabled=name):
+                rec = self._run_bootstrap(env)
+                cpu_cfgs = tests_plugin_configs(rec, "cpu")
+                tpu_cfgs = tests_plugin_configs(rec, "tests")
+                self.assertTrue(cpu_cfgs)
+                self.assertTrue(tpu_cfgs)
+                self.assertTrue(
+                    all(
+                        cfg.get("upload-results") is False
+                        for cfg in cpu_cfgs + tpu_cfgs
+                    )
+                )
+
+        # End-to-end: multi-stage PR build forwards CI_TEST_ENGINE_UPLOAD_RESULTS=0
+        # to the next-stage uploader and disables upload-results in stage 0.
+        rec_pr = self._run_bootstrap(
+            {
+                **main_env,
+                "BUILDKITE_BRANCH": "feat/topic",
+                "BUILDKITE_PULL_REQUEST": "4321",
+                "BUILDKITE_PULL_REQUEST_LABELS": "ready",
+            },
+            files=["src/vllm_torchtpu/foo.py"],
+        )
+        pr_cpu_cfgs = tests_plugin_configs(rec_pr, "cpu")
+        self.assertTrue(pr_cpu_cfgs)
+        self.assertTrue(all(cfg.get("upload-results") is False for cfg in pr_cpu_cfgs))
+        stage_uploaders = [
+            json.loads(rendered)
+            for tag, rendered, _ in rec_pr.uploads
+            if tag == "upload_stages"
+        ]
+        self.assertTrue(stage_uploaders)
+        uploader_step = stage_uploaders[0]["steps"][1]
+        self.assertEqual(uploader_step["env"][bp.TEST_ENGINE_UPLOAD_RESULTS_ENV], "0")
+
+        # Stage 1 (TPU tests lane) inherits CI_TEST_ENGINE_UPLOAD_RESULTS=0 and
+        # also gets upload-results: False on every tests plugin step.
+        pr_stage1 = self._run_next_stage(rec_pr)
+        pr_tpu_cfgs = tests_plugin_configs(pr_stage1, "tests")
+        self.assertTrue(pr_tpu_cfgs)
+        self.assertTrue(all(cfg.get("upload-results") is False for cfg in pr_tpu_cfgs))
+
+        # Direct hand-run upload_stages without CI_TEST_ENGINE_UPLOAD_RESULTS
+        # fails closed (upload-results: False).
+        hand_rec = _RunRecorder(bp)
+        with (
+            mock.patch.object(bp, "_agent", side_effect=hand_rec.agent),
+            mock.patch.object(
+                bp, "upload_with_priority", side_effect=hand_rec.upload_with_priority
+            ),
+            contextlib.redirect_stdout(hand_rec.stdout_buf),
+            contextlib.redirect_stderr(hand_rec.stderr_buf),
+        ):
+            self.assertEqual(
+                bp.upload_stages((("cpu",),), {}, repo_root=_REPO_ROOT),
+                0,
+            )
+        hand_cpu_cfgs = tests_plugin_configs(hand_rec, "cpu")
+        self.assertTrue(hand_cpu_cfgs)
+        self.assertTrue(
+            all(cfg.get("upload-results") is False for cfg in hand_cpu_cfgs)
+        )
+
+        # End-to-end: allowlisted main, merge queue, and functional builds leave
+        # upload-results enabled (not forced to False).
+        for name, env in (
+            ("main_webhook", {**main_env, "BUILDKITE_SOURCE": "webhook"}),
+            (
+                "merge_queue_main",
+                {
+                    **main_env,
+                    "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-4316-abc123",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
+                },
+            ),
+            ("functional_main", functional_env),
+        ):
+            with self.subTest(e2e_enabled=name):
+                rec = self._run_bootstrap(env, files=["src/vllm_torchtpu/foo.py"])
+                cfgs = tests_plugin_configs(rec, "cpu") + tests_plugin_configs(
+                    rec, "tests"
+                )
+                self.assertTrue(cfgs)
+                self.assertTrue(all("upload-results" not in cfg for cfg in cfgs))
+
+        # End-to-end: run_bootstrap_dev always passes upload_test_results=False.
+        dev_calls: list[dict[str, Any]] = []
+        with (
+            mock.patch.object(
+                bp, "_agent", return_value=subprocess.CompletedProcess([], 0, "")
+            ),
+            mock.patch.object(
+                bp,
+                "upload_with_priority",
+                side_effect=lambda *a, **kw: dev_calls.append(kw),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = bp.run_bootstrap_dev(
+                {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev",
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_COMMIT": full_sha,
+                }
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(dev_calls), 1)
+        self.assertFalse(dev_calls[0]["upload_test_results"])
 
 
 if __name__ == "__main__":

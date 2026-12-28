@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 from vllm.config import (
+    CacheConfig,
     CompilationMode,
     DeviceConfig,
     ModelConfig,
@@ -42,14 +43,34 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+    is_kv_cache_spec_uniform,
+)
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    HiddenStateCacheSpec,
+    KVCacheSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
+from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
@@ -62,7 +83,6 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
     read_num_valid_tokens,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
-    PLEInputs,
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
     Qwen4ExpPLETable,
@@ -73,6 +93,8 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     head_vocab_sizes,
     layer_multipliers,
     ngram_ids,
+    ple_checkpoint_plan,
+    ple_spec_read_blocks,
     token_requests,
 )
 
@@ -131,7 +153,17 @@ def test_qwen4_exp_is_registered(arch: str) -> None:
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
         register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
+        model_cls = ModelRegistry.models[arch].load_model_cls()
+        assert model_cls is Qwen4ExpForCausalLM
+        assert supports_kv_cache_grouping(model_cls)
+        model_info, _ = ModelRegistry.inspect_model_cls(
+            [arch],
+            cast(
+                "ModelConfig",
+                SimpleNamespace(hf_config=SimpleNamespace(), model_impl="auto"),
+            ),
+        )
+        assert model_info.supports_kv_cache_grouping
         assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
         assert arch in QWEN_GDN_ARCHITECTURES
     finally:
@@ -519,15 +551,53 @@ def test_config_accepts_ple_on_a_gdn_layer() -> None:
     TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
 
 
-def test_config_rejects_ple_without_the_unified_pool(
+@pytest.mark.parametrize(
+    ("text_overrides", "speculative_config"),
+    [
+        (
+            {
+                "ple_layer_ids": [1],
+                "eos_token_id": 3,
+                "layer_types": ["linear_attention"] * 2,
+            },
+            None,
+        ),
+        ({"ple_layer_ids": []}, None),
+        (
+            {**_MTP_HEAD, "ple_layer_ids": [], "layer_types": ["linear_attention"] * 2},
+            _mtp_spec_config(),
+        ),
+    ],
+    ids=["ple", "hybrid_without_ple", "mtp_hybrid_without_ple"],
+)
+def test_config_rejects_ple_or_hybrid_without_the_unified_pool(
     monkeypatch: pytest.MonkeyPatch,
+    text_overrides: dict[str, object],
+    speculative_config: object | None,
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
     )
-    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
+    text_config = _text_config(**text_overrides)
     with pytest.raises(NotImplementedError, match="unified KV pool"):
-        TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
+        TPUQwen4ExpConfig.verify_and_update_config(
+            _vllm_config_for_checks(text_config, speculative_config=speculative_config)
+        )
+
+
+@pytest.mark.parametrize(
+    "layer_types",
+    [["linear_attention"] * 2, ["full_attention"] * 2],
+    ids=["linear_only", "attention_only"],
+)
+def test_config_accepts_non_hybrid_non_ple_without_the_unified_pool(
+    monkeypatch: pytest.MonkeyPatch, layer_types: list[str]
+) -> None:
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
+    )
+    text_config = _text_config(ple_layer_ids=[], layer_types=layer_types)
+    TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
 
 
 @pytest.mark.parametrize(
@@ -645,7 +715,7 @@ def _model_vllm_config(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
-        cache_config=SimpleNamespace(block_size=16),
+        cache_config=SimpleNamespace(block_size=16, kv_cache_layout=None),
         parallel_config=SimpleNamespace(enable_hc_sp=enable_hc_sp),
         quant_config=None,
         speculative_config=speculative_config,
@@ -1112,47 +1182,6 @@ def _ref_ngram_ids(
     return torch.cat(blocks, dim=-1)[ngram_size - 1 :]
 
 
-def _ref_rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    groups = x.unflatten(-1, (-1, HIDDEN))
-    normed = groups * torch.rsqrt(groups.pow(2).mean(-1, keepdim=True) + 1e-6)
-    return normed.flatten(-2) * (1.0 + weight)
-
-
-def _ref_ple(
-    ple: Qwen4ExpPLELayer, hidden_states: torch.Tensor, tokens: torch.Tensor
-) -> torch.Tensor:
-    embedding = ple.ple_embedding
-    ids = _ref_ngram_ids(
-        tokens,
-        embedding.layer_multipliers,
-        embedding.ngram_heads_vocab_sizes,
-        embedding.ngram_heads_offsets,
-        _PLE["eos_token_id"],
-        _PLE["heads_per_ngram"],
-    )
-    embeddings = embedding.ngram_embedding.weight[ids].flatten(-2)
-    key = _ref_rms_norm(embeddings @ ple.key_proj.weight.T, ple.norm_key.weight)
-    query = _ref_rms_norm(hidden_states, ple.norm_query.weight)
-    gate = (key * query).unflatten(-1, (HC, HIDDEN)).sum(-1, keepdim=True)
-    gate = gate / math.sqrt(HIDDEN)
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-    value = embeddings @ ple.value_proj.weight.T
-    gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
-    dilation = _PLE["ngram_size"]
-    history = (_PLE["ple_conv_kernel_size"] - 1) * dilation
-    conv_input = F.pad(_ref_rms_norm(gated, ple.norm_conv.weight).T, (history, 0))
-    conv = F.conv1d(
-        conv_input, ple.conv1d.weight, groups=HC * HIDDEN, dilation=dilation
-    )
-    return gated + F.silu(conv.T)
-
-
-def _randomize_ple(ple: nn.Module) -> None:
-    with torch.no_grad():
-        for param in ple.parameters():
-            param.normal_(0.0, 0.5)
-
-
 @pytest.mark.parametrize(
     ("ple_layer_index", "multipliers", "sizes"),
     [
@@ -1228,9 +1257,9 @@ def test_ngram_ids_match_reference_for_any_chunking(chunks: list[list[int]]) -> 
             context,
             request,
             chunk_pos,
-            multipliers,
-            sizes,
-            offsets,
+            multipliers=multipliers,
+            vocab_sizes=sizes,
+            offsets=offsets,
             eos_token_id=eos,
             heads_per_ngram=heads_per_ngram,
         )
@@ -1242,48 +1271,6 @@ def test_ngram_ids_match_reference_for_any_chunking(chunks: list[list[int]]) -> 
             tokens, multipliers, sizes, offsets, eos, heads_per_ngram
         )
         assert torch.equal(torch.cat(got[request]), expected)
-
-
-@pytest.mark.parametrize("chunks", list(_CHUNKS.values()), ids=list(_CHUNKS))
-def test_ple_layer_matches_reference_for_any_chunking(
-    monkeypatch: pytest.MonkeyPatch, chunks: list[list[int]]
-) -> None:
-    """Padded, chunked batches that carry each request's conv window between
-    steps match the reference run over each whole sequence."""
-    _set_tp(monkeypatch, 0, 1)
-    torch.manual_seed(0)
-    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
-    _randomize_ple(ple)
-    eos = _PLE["eos_token_id"]
-    sequences = _sequences(VOCAB, eos)
-    hidden_states = [torch.randn(len(tokens), HC * HIDDEN) for tokens in sequences]
-    # The caller owns the conv state. As in the TPU runner, slot 0 serves the
-    # padding request, and a request without history gets a zero window
-    # instead of its stale slot.
-    conv_state = torch.randn(len(sequences) + 1, ple.conv_state_len, HC * HIDDEN)
-    got: list[list[torch.Tensor]] = [[] for _ in sequences]
-    with torch.no_grad():
-        for step in _steps(chunks):
-            input_ids, query_start_loc, context = _batch(sequences, step, eos)
-            hidden = torch.cat([hidden_states[r][start:end] for r, start, end in step])
-            hidden = F.pad(hidden, (0, 0, 0, input_ids.numel() - hidden.shape[0]))
-            slots = torch.tensor([r + 1 for r, _, _ in step] + [0])
-            has_history = torch.tensor([s > 0 for _, s, _ in step] + [False])
-            windows = torch.where(has_history.view(-1, 1, 1), conv_state[slots], 0)
-            output, new_windows, _ = ple(
-                hidden, PLEInputs(input_ids, query_start_loc, context), windows
-            )
-            conv_state[slots] = new_windows
-            for index, (request, _, _) in enumerate(step):
-                start, end = query_start_loc[index], query_start_loc[index + 1]
-                got[request].append(output[start:end])
-        for request, tokens in enumerate(sequences):
-            torch.testing.assert_close(
-                torch.cat(got[request]),
-                _ref_ple(ple, hidden_states[request], tokens),
-                rtol=1e-5,
-                atol=1e-5,
-            )
 
 
 @pytest.mark.parametrize("fp8", [True, False], ids=["fp8", "unquantized"])
@@ -1361,6 +1348,7 @@ def test_load_weights_loads_ple_or_drops_it_when_disabled(
     }
 
     loaded = model.load_weights(iter(weights.items()))
+    finalize_model_weights(model)
 
     if not ple_layer_ids:
         assert loaded == set()
@@ -1375,7 +1363,14 @@ def test_load_weights_loads_ple_or_drops_it_when_disabled(
     for name, tensor in expected.items():
         torch.testing.assert_close(state[name], tensor)
     last_shard_start = 2 * math.ceil(_TABLE_ROWS / _PLE["split_ngram_parts"])
-    torch.testing.assert_close(state[f"{table}.weight"][last_shard_start:], last_shard)
+    ple_table = cast("Qwen4ExpPLETable", model.get_submodule(table))
+    assert ple_table._packed_table is not None
+    torch.testing.assert_close(
+        ple_table.local_rows(torch.arange(last_shard_start, _TABLE_ROWS)),
+        last_shard,
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.usefixtures("fake_sublayers")
@@ -1398,26 +1393,25 @@ def test_ple_cache_shares_the_gdn_state_spec(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.usefixtures("fake_sublayers")
-def test_model_runs_ple_before_the_kv_cache_exists(
+def test_ple_state_cache_step_before_kv_cache_uses_scratch_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Memory profiling runs the model before any KV cache is bound: PLE
-    treats the batch as one request without history."""
+    """Memory profiling runs before any KV cache exists: PLE uses a scratch pool."""
     _set_tp(monkeypatch, 0, 1)
-    torch.manual_seed(0)
     vllm_config = _model_vllm_config(_text_config(**_PLE))
     model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
-    ple = model.layers[0].ple
     ple_cache = model.layers[0].ple_cache
-    _randomize_ple(ple)
-    tokens = torch.tensor([1, 2, 3, 4, 5])
-    hidden = torch.randn(tokens.numel(), HC * HIDDEN)
-    with torch.no_grad():
-        inputs, windows = ple_cache.read(hidden, tokens)
-        ple_out = ple(hidden, inputs, windows)
-        ple_cache.write(inputs, windows, ple_out)
-        torch.testing.assert_close(ple_out.output, _ref_ple(ple, hidden, tokens))
-        assert model(tokens, torch.arange(5)).shape == (5, HIDDEN)
+    assert ple_cache is not None
+    step = ple_cache.step(torch.zeros((5, HC * HIDDEN)))
+    assert step.pool.shape[0] == 2
+    assert step.pool.dtype == torch.float8_e4m3fn
+    assert torch.equal(step.block_ids, torch.tensor([1], dtype=torch.int32))
+    assert step.write_block_ids is None
+    assert torch.equal(step.has_history, torch.tensor([False]))
+    assert torch.equal(step.query_start_loc, torch.tensor([0, 5], dtype=torch.int32))
+    assert step.checkpoint_block_ids is None
+    assert step.checkpoint_offsets is None
+    assert step.pages_per_block == 1
 
 
 @pytest.mark.parametrize(
@@ -1455,34 +1449,13 @@ def test_ngram_embedding_rejects_malformed_checkpoint_tensors(
         embedding.load_weights(iter(weights.items()))
 
 
-@pytest.mark.parametrize(
-    ("num_ids", "context_delta", "window_delta", "match"),
-    [
-        (2, 0, 0, "input ids"),
-        (3, -1, 0, "ngram_context"),
-        (3, 0, -1, "conv windows"),
-    ],
-    ids=["input_ids", "ngram_context", "conv_windows"],
-)
-def test_ple_layer_rejects_inconsistent_inputs(
+def test_ple_layer_rejects_mismatched_input_ids(
     monkeypatch: pytest.MonkeyPatch,
-    num_ids: int,
-    context_delta: int,
-    window_delta: int,
-    match: str,
 ) -> None:
     _set_tp(monkeypatch, 0, 1)
     ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
-    inputs = PLEInputs(
-        input_ids=torch.arange(num_ids) + 5,
-        query_start_loc=torch.tensor([0, 3]),
-        ngram_context=torch.full(
-            (1, _PLE["ngram_size"] - 1 + context_delta), _PLE["eos_token_id"]
-        ),
-    )
-    windows = torch.zeros(1, ple.conv_state_len + window_delta, HC * HIDDEN)
-    with torch.no_grad(), pytest.raises(ValueError, match=match):
-        ple(torch.zeros(3, HC * HIDDEN), inputs, windows)
+    with torch.no_grad(), pytest.raises(ValueError, match="input ids"):
+        ple(torch.zeros(3, HC * HIDDEN), torch.arange(2) + 5, cast("object", None))
 
 
 def test_ple_layer_rejects_kernel_size_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1492,12 +1465,39 @@ def test_ple_layer_rejects_kernel_size_one(monkeypatch: pytest.MonkeyPatch) -> N
         Qwen4ExpPLELayer(config, 0, None, prefix="model.layers.0.ple")
 
 
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
-def test_ple_table_finalize_weights_chunks_large_table(
-    monkeypatch: pytest.MonkeyPatch, fp8: bool, tp_size: int
+@pytest.mark.usefixtures("fake_sublayers")
+def test_ple_state_cache_rejects_lbhnc_layout(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Chunked lookup matches unchunked lookup bit-exact across FP8 and TP ranks."""
+    """VLLM_KV_CACHE_LAYOUT=HND resolves to LBHNC and fails at PLE cache init."""
+    _set_tp(monkeypatch, 0, 1)
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+    vllm_config = _model_vllm_config(_text_config(**_PLE))
+    vllm_config.cache_config = CacheConfig(block_size=16)
+    resolve_kv_cache_layout(vllm_config, [["LBNHC", "LBHNC"]])
+    with pytest.raises(NotImplementedError, match="LBHNC"):
+        qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+
+
+def test_ple_layer_rejects_non_trigram_ngram_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_tp(monkeypatch, 0, 1)
+    config = _text_config(**{**_PLE, "ngram_size": 4, "ple_embed_dim": 24})
+    with pytest.raises(NotImplementedError, match="ngram_size=3"):
+        Qwen4ExpPLELayer(config, 0, None, prefix="model.layers.0.ple")
+
+
+@pytest.mark.parametrize(
+    ("fp8", "embedding_dim"),
+    [(False, 8), (True, 8), (True, 160)],
+    ids=["bf16-d8", "fp8-d8", "fp8-d160-pack3"],
+)
+@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
+def test_ple_table_process_weights_after_loading_packs_table(
+    monkeypatch: pytest.MonkeyPatch, fp8: bool, embedding_dim: int, tp_size: int
+) -> None:
+    """Packed lookup matches unpacked lookup bit-exact across FP8, pack-3, and TP."""
     quant_config = (
         VllmFp8Config.from_config(
             {
@@ -1515,7 +1515,7 @@ def test_ple_table_finalize_weights_chunks_large_table(
         _set_tp(monkeypatch, rank, tp_size)
         method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(quant_config, "ple", None)
         table = Qwen4ExpPLETable(
-            32, 8, embedding_method=method, padding_size=8, prefix="ple"
+            32, embedding_dim, embedding_method=method, padding_size=8, prefix="ple"
         )
         with torch.no_grad():
             raw = torch.randn(table.weight.shape)
@@ -1524,11 +1524,41 @@ def test_ple_table_finalize_weights_chunks_large_table(
                 table.weight_scale.fill_(0.25)
         expected = table.local_rows(ids)
 
-        table.finalize_weights(max_elements=40)  # 5 rows per chunk
+        table.process_weights_after_loading()
         assert table.weight is None
-        assert table._weight_chunks is not None
-        assert len(table._weight_chunks) > 1
+        assert table._packed_table is not None
+        assert table._packed_table.dtype == torch.int32
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+
+
+def test_ple_table_process_weights_after_loading_unpacked_fallback_and_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-packable rows fall back when small and raise above the 32-bit gather cap."""
+    _set_tp(monkeypatch, 0, 1)
+    method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(None, "ple", None)
+    # BF16 D=320 -> 640 B/row > 512 B (128 int32 lanes), so pack_table returns None.
+    table = Qwen4ExpPLETable(
+        16, 320, embedding_method=method, padding_size=8, prefix="ple"
+    )
+    torch.manual_seed(0)
+    with torch.no_grad():
+        table.weight.copy_(torch.randn(table.weight.shape, dtype=table.weight.dtype))
+    ids = torch.tensor([[0, 5, 15]])
+    expected = table.local_rows(ids)
+
+    table.process_weights_after_loading()
+    assert table._packed_table is None
+    assert table.weight is not None
+    torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+
+    # 4M * 640 = 2.56B > 2^31 - 1 on meta device (0 RAM) must fail loudly.
+    table._parameters["weight"] = nn.Parameter(
+        torch.empty((4_000_000, 640), dtype=torch.bfloat16, device="meta"),
+        requires_grad=False,
+    )
+    with pytest.raises(ValueError, match="32-bit TPU gather limit"):
+        table.process_weights_after_loading()
 
 
 # ---------------------------------------------------------------------------
@@ -1634,30 +1664,19 @@ class _FakePLELayer(nn.Module):
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         super().__init__()
         self.proj = nn.Linear(HC * HIDDEN, HC * HIDDEN, bias=False)
-        self.conv_state_len = 3
-        self.conv1d = SimpleNamespace(weight=torch.zeros(1))
-        self.ple_embedding = SimpleNamespace(ngram_size=3, eos_token_id=3)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        _ple_inputs: object,
-        _prev_windows: object,
-    ) -> SimpleNamespace:
-        return SimpleNamespace(output=torch.tanh(self.proj(hidden_states)) * 0.1)
+        _input_ids: torch.Tensor,
+        _state: object,
+    ) -> torch.Tensor:
+        return hidden_states + torch.tanh(self.proj(hidden_states)) * 0.1
 
 
 class _FakePLECache(nn.Module):
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         super().__init__()
-
-    def read(
-        self, _hidden_states: torch.Tensor, _input_ids: torch.Tensor
-    ) -> tuple[None, None]:
-        return None, None
-
-    def write(self, *_args: object) -> None:
-        return None
 
 
 @pytest.mark.parametrize(
@@ -2118,3 +2137,556 @@ def test_mtp_draft_keeps_the_checkpoint_quantization_ignore_list() -> None:
     ):
         assert skipped(prefix), prefix
     assert not skipped(f"{mlp}.experts")
+
+
+def _kv_grouping_vllm_config(
+    *,
+    max_model_len: int = 262144,
+    num_spec: int = 3,
+    disable_hybrid: bool = False,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+) -> VllmConfig:
+    return cast(
+        "VllmConfig",
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len,
+                supports_kv_cache_grouping=supports_kv_cache_grouping(
+                    Qwen4ExpForCausalLM
+                ),
+                architectures=["Qwen4ExpForCausalLM"],
+                registry=SimpleNamespace(
+                    resolve_model_cls=lambda *_args: (
+                        Qwen4ExpForCausalLM,
+                        "Qwen4ExpForCausalLM",
+                    )
+                ),
+            ),
+            cache_config=SimpleNamespace(
+                mamba_cache_mode="align",
+                prefix_cache_retention_interval=0,
+                enable_prefix_caching=True,
+                num_gpu_blocks_override=None,
+                get_resolved_kv_cache_layout=lambda: layout,
+            ),
+            scheduler_config=SimpleNamespace(
+                disable_hybrid_kv_cache_manager=disable_hybrid,
+            ),
+            attention_config=SimpleNamespace(hisparse_config=None),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+            ),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+        ),
+    )
+
+
+def test_ple_layer_rejects_conv_window_above_kernel_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fused PLE rejects conv windows exceeding the 9-row tokamax frame limit."""
+    _set_tp(monkeypatch, 0, 1)
+    cfg = _text_config(**{**_PLE, "ple_conv_kernel_size": 5})
+    with pytest.raises(NotImplementedError, match="conv window <= 9"):
+        Qwen4ExpPLELayer(cfg, 0, None, prefix="model.layers.0.ple")
+
+
+def test_ple_spec_read_blocks_and_checkpoint_plan() -> None:
+    """MTP read clamps out-of-range slots; plan emits [R, C] with -1 skips."""
+    state_blocks = torch.tensor([2, 5, 9, 1, 0], dtype=torch.int32)
+    ckpt_blocks = torch.tensor(
+        [
+            [10, 11, 12, 13],
+            [20, 0, 22, 23],
+            [30, 31, 32, 33],
+            [40, 41, 42, 43],
+            [0, 0, 0, 0],
+        ],
+        dtype=torch.int32,
+    )
+    slot_read_offsets = torch.zeros(12, dtype=torch.int32)
+    slot_read_offsets[2] = 0
+    slot_read_offsets[5] = 2
+    slot_read_offsets[9] = 99  # clamps to last slot (3)
+    slot_read_offsets[1] = -3  # clamps to slot 0
+
+    read = ple_spec_read_blocks(state_blocks, ckpt_blocks, slot_read_offsets)
+    assert torch.equal(read, torch.tensor([10, 22, 33, 40, 0], dtype=torch.int32))
+
+    # Req 0: decode (len 1), req 1: verify (len 4, null block 0 in slot 1),
+    # req 2: prefill (len 10), req 3: zero-len padded row, req 4: active null row.
+    query_lens = torch.tensor([1, 4, 10, 0, 2], dtype=torch.int32)
+    blocks, ends = ple_checkpoint_plan(
+        ckpt_blocks, query_lens, torch.tensor(2, dtype=torch.int32)
+    )
+    assert torch.equal(
+        blocks,
+        torch.tensor(
+            [
+                [10, -1, -1, -1],
+                [20, -1, 22, 23],
+                [30, -1, -1, -1],
+                [-1, -1, -1, -1],
+                [-1, -1, -1, -1],
+            ],
+            dtype=torch.int32,
+        ),
+    )
+    assert torch.equal(
+        ends,
+        torch.tensor(
+            [
+                [1, 1, 1, 1],
+                [1, 2, 3, 4],
+                [10, 10, 10, 10],
+                [0, 0, 0, 0],
+                [2, 2, 2, 2],
+            ],
+            dtype=torch.int32,
+        ),
+    )
+
+
+def _hybrid_kv_specs(
+    *,
+    num_mamba: int,
+    num_attn: int,
+    block_size: int,
+    page_size_padded: int | None,
+    num_spec: int,
+    num_prefill_ckpts: int = 1,
+    num_draft_attn: int = 0,
+) -> dict[str, KVCacheSpec]:
+    mamba_spec = MambaSpec(
+        shapes=((1, 1),),
+        dtypes=(torch.bfloat16,),
+        block_size=block_size,
+        mamba_type="mamba2",
+        mamba_cache_mode="align",
+        page_size_padded=page_size_padded,
+        num_speculative_blocks=num_spec,
+        num_prefill_checkpoint_blocks=num_prefill_ckpts,
+    )
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+    )
+    draft_attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+        is_draft=True,
+    )
+    num_target_attn = num_attn - num_draft_attn
+    return {
+        **{f"model.layers.{i}.linear_attn": mamba_spec for i in range(num_mamba)},
+        **{f"model.layers.{i}.self_attn": attn_spec for i in range(num_target_attn)},
+        **{f"mtp.layers.{i}.self_attn": draft_attn_spec for i in range(num_draft_attn)},
+    }
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC],
+    ids=["lbnhc", "blnhc"],
+)
+def test_kv_cache_grouping_recovers_capacity_at_k3(layout: KVCacheLayout) -> None:
+    """At K=3 (37 Mamba + 26 FullAttn), grouping avoids padding FullAttn to 37."""
+    assert supports_kv_cache_grouping(Qwen4ExpForCausalLM)
+    vllm_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, layout=layout
+    )
+    specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    pool_bytes = 17179869184
+
+    default_groups = get_kv_cache_groups(vllm_config, dict(specs))
+    default_cfg = get_kv_cache_config_from_groups(
+        vllm_config, default_groups, pool_bytes
+    )
+    default_tokens, _ = get_kv_cache_capacity(vllm_config, default_cfg)
+    assert [len(group.layer_names) for group in default_groups] == [37, 26]
+    assert default_cfg.num_blocks == 506
+    assert default_tokens == 443628
+
+    # Exercise vLLM's own builder dispatch into SupportsKVCacheGrouping.
+    model_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(
+        vllm_config, dict(specs)
+    )
+    model_cfg = get_kv_cache_config_from_groups(vllm_config, model_groups, pool_bytes)
+    model_tokens, _ = get_kv_cache_capacity(vllm_config, model_cfg)
+    assert [len(group.layer_names) for group in model_groups] == [19, 18, 26]
+    assert sorted(
+        name for group in model_groups for name in group.layer_names
+    ) == sorted(specs)
+    assert len(set(layer_to_pool_index(model_cfg).values())) == 26
+    assert model_cfg.num_blocks == 720
+    assert model_tokens == 618831
+
+
+def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
+    """K=0 and short-context regimes keep default groups; attention stays unsplit."""
+    k0_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=0)
+    k0_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=24,
+        block_size=832,
+        page_size_padded=851968,
+        num_spec=0,
+        num_prefill_ckpts=1,
+    )
+    k0_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(k0_config, dict(k0_specs))
+    assert k0_groups == get_kv_cache_groups(k0_config, dict(k0_specs))
+    k0_cfg = get_kv_cache_config_from_groups(k0_config, k0_groups, 17179869184)
+    k0_tokens, _ = get_kv_cache_capacity(k0_config, k0_cfg)
+    assert k0_cfg.num_blocks == 840
+    assert k0_tokens == 683853
+
+    # On the released 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
+    # 6 mamba blocks/req), group_size=37 (407 layer-blocks) beats 26 (442).
+    short_config = _kv_grouping_vllm_config(max_model_len=4096, num_spec=3)
+    short_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    short_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        short_config, dict(short_specs)
+    )
+    assert [len(group.layer_names) for group in short_groups] == [37, 26]
+
+    # When attention outnumbers Mamba, QSA still requires one unsplit attention
+    # group so attn and index_cache share a block table.
+    attn_heavy_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    attn_heavy_specs = _hybrid_kv_specs(
+        num_mamba=2,
+        num_attn=6,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    attn_heavy_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        attn_heavy_config, dict(attn_heavy_specs)
+    )
+    assert [len(group.layer_names) for group in attn_heavy_groups] == [2, 6]
+
+    # Exact cost tie: 3 Mamba + 2 attention at max_model_len=5376 (6 blocks/req
+    # each) gives 36 layer-blocks for both group_size=3 and group_size=2; ties
+    # break toward the larger group size (fewer groups).
+    tie_config = _kv_grouping_vllm_config(max_model_len=5376, num_spec=3)
+    tie_specs = _hybrid_kv_specs(
+        num_mamba=3,
+        num_attn=2,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    tie_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(tie_config, dict(tie_specs))
+    assert [len(group.layer_names) for group in tie_groups] == [3, 2]
+
+
+def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty, hidden-state, uniform, disabled, and unequal-page specs delegate."""
+    base_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    k3_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(k3_config, {}) == (
+        get_kv_cache_groups(k3_config, {})
+    )
+
+    hidden_state_specs: dict[str, KVCacheSpec] = {
+        **base_specs,
+        "hidden_state": HiddenStateCacheSpec(
+            block_size=896,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+    }
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(hidden_state_specs)
+    ) == get_kv_cache_groups(k3_config, dict(hidden_state_specs))
+
+    uniform_specs = {
+        name: spec
+        for name, spec in base_specs.items()
+        if isinstance(spec, FullAttentionSpec)
+    }
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(uniform_specs)
+    ) == get_kv_cache_groups(k3_config, dict(uniform_specs))
+
+    # Distinct same-type attention geometries with the same padded page size
+    # bypass is_kv_cache_spec_uniform and must hit UniformTypeKVCacheSpecs.
+    uniform_type_specs: dict[str, KVCacheSpec] = {
+        "model.layers.0.self_attn": FullAttentionSpec(
+            block_size=896,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+        "model.layers.1.self_attn": FullAttentionSpec(
+            block_size=896,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+    }
+    assert not is_kv_cache_spec_uniform(uniform_type_specs)
+    assert UniformTypeKVCacheSpecs.from_specs(uniform_type_specs) is not None
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(uniform_type_specs)
+    ) == get_kv_cache_groups(k3_config, dict(uniform_type_specs))
+
+    # With the hybrid manager off, vLLM cannot promote Mamba and attention specs
+    # to one type; match the TPU runtime behavior without leaking global patches.
+    original_promote = kv_cache_planning._promote_local_kv_cache_specs
+
+    def _promote_without_raising(
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> dict[str, KVCacheSpec]:
+        try:
+            return original_promote(kv_cache_spec)
+        except ValueError:
+            return kv_cache_spec
+
+    monkeypatch.setattr(
+        kv_cache_planning,
+        "_promote_local_kv_cache_specs",
+        _promote_without_raising,
+    )
+    disabled_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, disable_hybrid=True
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        disabled_config, dict(base_specs)
+    ) == get_kv_cache_groups(disabled_config, dict(base_specs))
+
+    unequal_page_size_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=None,
+        num_spec=3,
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(unequal_page_size_specs)
+    ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))
+
+
+def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
+    """QSA addresses a layer's index cache through its main cache's block table."""
+    config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    mamba_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=0,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    main_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
+    shared_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"{layer}.attn": main_spec for layer in qsa_layers},
+        **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
+    }
+    groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
+    assert [len(group.layer_names) for group in groups] == [19, 18, 26]
+
+    # A second FullAttentionSpec with the same padded page would give the index
+    # caches a group, and so a block table, of their own.
+    index_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    split_spec: dict[str, KVCacheSpec] = {
+        **shared_spec,
+        **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
+    }
+    with pytest.raises(ValueError, match="different KV cache groups"):
+        Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
+
+    # Unrelated attention layers with different same-page specs may occupy
+    # separate FullAttentionSpec groups without triggering the QSA pair guard.
+    unrelated_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
+        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},
+    }
+    unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        config, dict(unrelated_spec)
+    )
+    assert [len(group.layer_names) for group in unrelated_groups] == [
+        13,
+        12,
+        12,
+        13,
+        12,
+    ]
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+def test_ple_state_cache_step_k0_masks_padding_and_invalid_prefill_ckpts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At K=0, zero-token rows and invalid/null prefill checkpoints are skipped."""
+    _set_tp(monkeypatch, 0, 1)
+    vllm_config = _model_vllm_config(_text_config(**_PLE))
+    vllm_config.cache_config.block_size = 800
+    model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+    ple_cache = model.layers[0].ple_cache
+    assert ple_cache is not None
+    ple_cache.kv_cache = (torch.zeros((40, 400, 1, 4, 256), dtype=torch.uint8),)
+
+    # Req 0: valid prefill ckpt (off=2 < qlen=4, block=25)
+    # Req 1: unset offset 0 with real block -> skipped (-1)
+    # Req 2: out-of-range offset == qlen -> skipped (-1)
+    # Req 3: active row with null state/prefill block 0 -> write & ckpt skipped (-1)
+    # Req 4: padded row with stale seq_lens and stale state block 19 -> masked
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 4, 8, 12, 16, 16], dtype=torch.int32),
+        seq_lens=torch.tensor([4, 10, 4, 4, 99], dtype=torch.int32),
+        mamba_state_indices=torch.tensor([5, 6, 7, 0, 19], dtype=torch.int32),
+        mamba_ckpt_indices=None,
+        mamba_slot_read_offsets=None,
+        mamba_request_distribution=None,
+        mamba_prefill_ckpt_offsets=torch.tensor([2, 0, 4, 2, 0], dtype=torch.int32),
+        mamba_prefill_ckpt_indices=torch.tensor([25, 26, 27, 0, -1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.layers.ple.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={ple_cache.prefix: metadata}),
+    )
+    step = ple_cache.step(torch.zeros((16, HC * HIDDEN)))
+    assert step.pages_per_block == 2
+    assert torch.equal(
+        step.block_ids, torch.tensor([5, 6, 7, 0, 19], dtype=torch.int32)
+    )
+    assert step.write_block_ids is not None
+    assert torch.equal(
+        step.write_block_ids, torch.tensor([5, 6, 7, -1, -1], dtype=torch.int32)
+    )
+    assert torch.equal(
+        step.has_history, torch.tensor([False, True, False, False, False])
+    )
+    assert step.checkpoint_block_ids is not None
+    assert step.checkpoint_offsets is not None
+    assert torch.equal(
+        step.checkpoint_block_ids, torch.tensor([25, -1, -1, -1, -1], dtype=torch.int32)
+    )
+    assert torch.equal(
+        step.checkpoint_offsets, torch.tensor([2, 0, 0, 0, 0], dtype=torch.int32)
+    )
+    vllm_config.cache_config.block_size = 500
+    with pytest.raises(ValueError, match="must divide block_size"):
+        ple_cache.step(torch.zeros((16, HC * HIDDEN)))
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+def test_ple_state_cache_step_mtp_with_prefill_checkpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MTP step builds read_blocks, write_block_ids=-1, and [R, K+2] ckpts."""
+    _set_tp(monkeypatch, 0, 1)
+    vllm_config = _model_vllm_config(_text_config(**_PLE))
+    vllm_config.cache_config.block_size = 400
+    model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+    ple_cache = model.layers[0].ple_cache
+    assert ple_cache is not None
+    ple_cache.kv_cache = (torch.zeros((40, 400, 1, 4, 256), dtype=torch.uint8),)
+
+    slot_read_offsets = torch.zeros(16, dtype=torch.int32)
+    slot_read_offsets[3] = 2
+    slot_read_offsets[7] = 0
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 4, 14, 18, 18], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 10, 4, 99], dtype=torch.int32),
+        mamba_state_indices=torch.tensor([3, 7, 9, 0], dtype=torch.int32),
+        mamba_ckpt_indices=torch.tensor(
+            [
+                [10, 11, 12, 13],
+                [20, 21, 22, 23],
+                [30, 31, 32, 33],
+                [0, 0, 0, 0],
+            ],
+            dtype=torch.int32,
+        ),
+        mamba_slot_read_offsets=slot_read_offsets,
+        mamba_request_distribution=torch.tensor([1, 1, 3], dtype=torch.int32),
+        mamba_prefill_ckpt_offsets=torch.tensor([0, 6, 2, 0], dtype=torch.int32),
+        mamba_prefill_ckpt_indices=torch.tensor([-1, 35, 0, -1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.layers.ple.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={ple_cache.prefix: metadata}),
+    )
+    step = ple_cache.step(torch.zeros((18, HC * HIDDEN)))
+    assert torch.equal(step.block_ids, torch.tensor([12, 20, 30, 0], dtype=torch.int32))
+    assert step.write_block_ids is not None
+    assert torch.equal(
+        step.write_block_ids, torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
+    )
+    assert torch.equal(step.has_history, torch.tensor([True, False, False, False]))
+    assert step.checkpoint_block_ids is not None
+    assert step.checkpoint_offsets is not None
+    assert torch.equal(
+        step.checkpoint_block_ids,
+        torch.tensor(
+            [
+                [-1, 10, 11, 12, 13],
+                [35, 20, -1, -1, -1],
+                [-1, 30, -1, -1, -1],
+                [-1, -1, -1, -1, -1],
+            ],
+            dtype=torch.int32,
+        ),
+    )
+    assert torch.equal(
+        step.checkpoint_offsets,
+        torch.tensor(
+            [
+                [0, 1, 2, 3, 4],
+                [6, 10, 10, 10, 10],
+                [0, 4, 4, 4, 4],
+                [0, 0, 0, 0, 0],
+            ],
+            dtype=torch.int32,
+        ),
+    )

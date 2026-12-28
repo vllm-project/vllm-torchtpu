@@ -358,9 +358,7 @@ def _build_group(self, common_prefix_len, common_attn_metadata, fast_build=False
         pcp_metadata=pcp_metadata,
         mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
         mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
-        sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-        sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
-        sequence_layout_version=ctx.sequence_layout_descriptor.version,
+        use_pcp_streaming=ctx.use_pcp_streaming,
     )
 
 
@@ -888,15 +886,12 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
             is_mamba and unified and (products is None or gid not in products)
         ):
             return None
-    descriptor = ctx.sequence_layout_descriptor
     shared = dict(
         input_positions=self.position_ids,
         seq_lens=ctx.seq_lens,
         query_start_loc=ctx.query_start_loc,
         request_distribution=ctx.request_distribution,
-        sequence_layout_kind=descriptor.kind.value,
-        sequence_layout_protocol=descriptor.protocol,
-        sequence_layout_version=descriptor.version,
+        use_pcp_streaming=ctx.use_pcp_streaming,
     )
     per_layer: dict[str, AttentionMetadata] = {}
     for gid, is_mamba, layer_names, has_prefill_ckpt in fast_plan[1]:

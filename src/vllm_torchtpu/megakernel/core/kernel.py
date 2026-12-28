@@ -70,6 +70,7 @@ class KernelContext:
     sc: Any
     norm_x: Any = None
     raw_refs: Any = None
+    xlayer_prefetch: Any = None
 
     def module_params(self, name: str) -> Any:
         """Return the build-time parameters computed by `Module.plan_params`."""
@@ -188,6 +189,42 @@ def build(
 
         stream = TwoRing(sp, W, scr, interpret=bool(ex.interpret), skip=skip, sc=sc)
         comm = AllReduceRing(cp, scr, me, skip=skip, sc=sc)
+        xlayer_on = (
+            bool(tiles.xlayer_prefetch)
+            and g.L > 1
+            and not skip
+            and any(
+                m.emits_xlayer_prefetch
+                for sl in model_spec.layer_type.slots
+                for m in (sl.active_branches if isinstance(sl, SwitchSlot) else (sl,))
+            )
+        )
+
+        def _xlayer_prefetch(_caller_ctx: Any, l: Any) -> None:  # noqa: E741
+            slot0 = model_spec.layer_type.slots[0]
+
+            @pl.when(l + 1 < g.L)
+            def _():
+                nl = l + 1
+                with sc("xlayer_prefetch", 2):
+                    if isinstance(slot0, SwitchSlot):
+                        active = slot0.active_branches
+                        if len(active) == 1:
+                            active[0].prefetch_next_for(ctx, nl)
+                        elif len(active) == 2:
+                            c0 = slot0.active_counts[0]
+                            is_b1 = (nl % slot0.period) >= c0
+                            b0, b1 = active[0], active[1]
+
+                            @pl.when(is_b1)
+                            def _():
+                                b1.prefetch_next_for(ctx, nl)
+
+                            @pl.when(jnp.logical_not(is_b1))
+                            def _():
+                                b0.prefetch_next_for(ctx, nl)
+                    else:
+                        slot0.prefetch_next_for(ctx, nl)
 
         ctx = KernelContext(
             g=g,
@@ -208,6 +245,7 @@ def build(
             skip=skip,
             sc=sc,
             raw_refs=raw_refs,
+            xlayer_prefetch=_xlayer_prefetch if xlayer_on else None,
         )
 
         def _emit_mod(mod: Any, lyr: Any, slot: Any) -> Any:

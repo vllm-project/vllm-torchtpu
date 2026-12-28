@@ -33,17 +33,17 @@ _NIC_PCI_IDS = ("0x15b3", "0xa2dc")
 
 
 @contextlib.contextmanager
-def _captured_tpu_vfio_warnings():
-    """Collect the WARNING and above messages that `tpu_vfio` logs.
+def _captured_warnings(module_name: str = tpu_vfio.__name__):
+    """Collect the WARNING and above messages that ``module_name`` logs.
 
     Not pytest's `caplog`, which can miss them: vLLM's dictConfig sets
     `propagate=False` on the `vllm` logger, so its records do not reach the
     root logger. Other modules' records are left out, so a test can assert
-    that `tpu_vfio` logged nothing.
+    that the target module logged nothing.
     """
     messages: list[str] = []
     handler = logging.Handler(logging.WARNING)
-    handler.addFilter(logging.Filter(f"vllm.{tpu_vfio.__name__}"))
+    handler.addFilter(logging.Filter(f"vllm.{module_name}"))
     handler.emit = lambda record: messages.append(record.getMessage())
     logger = logging.getLogger("vllm")
     old_level = logger.level
@@ -245,7 +245,7 @@ def test_get_num_chips_excludes_sriov_pf_and_mgmt_vf(monkeypatch):
             "../0000:10:00.1" if s.endswith("/virtfn0") else "../0000:10:00.2"
         ),
     )
-    with _captured_tpu_vfio_warnings() as messages:
+    with _captured_warnings() as messages:
         assert tpu_info.get_num_chips() == 2
     assert messages == []
     monkeypatch.delenv("TPU_ACCELERATOR_TYPE", raising=False)
@@ -262,7 +262,7 @@ def test_get_num_chips_excludes_sriov_pf_and_mgmt_vf(monkeypatch):
             "0x1ae0\n" if s.endswith("/vendor") else "0x006f\n"
         ),
     )
-    with _captured_tpu_vfio_warnings() as messages:
+    with _captured_warnings() as messages:
         assert tpu_info.get_num_chips() == 4
     assert messages == []
     assert tpu_info.get_tpu_type() == "v6e"
@@ -399,7 +399,7 @@ def test_get_num_chips_warns_for_unverified_sriov_vf_layout(monkeypatch):
         open_sysfs_fn=_open_pci_ids_by_group(dict.fromkeys(range(4), _V6E_PCI_IDS)),
         exists_fn=lambda s: s.endswith("/physfn"),
     )
-    with _captured_tpu_vfio_warnings() as messages:
+    with _captured_warnings() as messages:
         assert tpu_info.get_num_chips() == 4
     assert len(messages) == 1
     assert "0x006f have no verified SR-IOV application VF count" in messages[0]
@@ -457,7 +457,7 @@ def test_get_num_chips_excluded_tpu_group_disables_unknown_id_fallback(monkeypat
             "../0000:10:00.1" if s.endswith("/virtfn0") else "../0000:10:00.2"
         ),
     )
-    with _captured_tpu_vfio_warnings() as messages:
+    with _captured_warnings() as messages:
         assert tpu_info.get_num_chips() == 0
     assert messages == []
 
@@ -511,7 +511,7 @@ def test_get_num_chips_unknown_google_pci_id_warns_and_falls_back(monkeypatch):
             ),
         )
         assert tpu_vfio.detect_vfio_tpu_type() is None
-        with _captured_tpu_vfio_warnings() as messages:
+        with _captured_warnings() as messages:
             assert tpu_info.get_num_chips() == 4
         assert len(messages) == 1
         assert device_id in messages[0]
@@ -526,6 +526,58 @@ def test_get_num_chips_unknown_google_pci_id_warns_and_falls_back(monkeypatch):
         ),
     )
     assert tpu_info.get_num_chips() == 0
+
+
+def test_get_num_chips_honors_tpu_num_chips_override(monkeypatch):
+    # get_num_chips() also runs while vLLM resolves its platform, before
+    # vllm.distributed.parallel_state can be imported.
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", None)
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: ["/dev/accel0"])
+    monkeypatch.setattr(tpu_info.os.path, "isdir", lambda path: False)
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 2)
+
+    cfg = types.SimpleNamespace(additional_config={tpu_info.TPU_NUM_CHIPS_KEY: 4})
+    assert tpu_info.configure_num_chips(cfg) == 4
+
+    with _captured_warnings(tpu_info.__name__) as messages:
+        assert tpu_info.get_num_chips() == 4
+        assert tpu_info.get_num_chips() == 4
+
+    assert len(messages) == 1
+    assert tpu_info.TPU_NUM_CHIPS_KEY in messages[0]
+    assert "4" in messages[0]
+    assert "/dev/accel*" in messages[0]
+    assert "/dev/vfio*" in messages[0]
+
+    # None is a no-op so callers without a VllmConfig keep the active setting.
+    assert tpu_info.configure_num_chips(None) == 4
+    assert tpu_info.get_num_chips() == 4
+
+    # An explicit None or omitted key restores auto-detection.
+    assert (
+        tpu_info.configure_num_chips(
+            types.SimpleNamespace(additional_config={tpu_info.TPU_NUM_CHIPS_KEY: None})
+        )
+        is None
+    )
+    assert tpu_info.get_num_chips() == 1
+
+    assert tpu_info.configure_num_chips(cfg) == 4
+    assert tpu_info.get_num_chips() == 4
+    assert (
+        tpu_info.configure_num_chips(types.SimpleNamespace(additional_config={}))
+        is None
+    )
+    assert tpu_info.get_num_chips() == 1
+
+    for bad_value in ("four", True, False, 0, -1, 2.5):
+        bad_cfg = types.SimpleNamespace(
+            additional_config={tpu_info.TPU_NUM_CHIPS_KEY: bad_value}
+        )
+        with pytest.raises(ValueError, match=tpu_info.TPU_NUM_CHIPS_KEY):
+            tpu_info.parse_num_chips_override(bad_cfg)
+        with pytest.raises(ValueError, match=tpu_info.TPU_NUM_CHIPS_KEY):
+            tpu_info.configure_num_chips(bad_cfg)
 
 
 def test_env_override_sc_offload_resolves_vfio_tpu_type(monkeypatch):

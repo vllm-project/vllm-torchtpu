@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 import os
 import subprocess
@@ -30,6 +31,7 @@ from vllm.config import (
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
+    PassConfig,
     VllmConfig,
 )
 from vllm.config.aux_output import AuxOutputConfig
@@ -42,7 +44,9 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
@@ -57,6 +61,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     _validate_peer_replay_config,
     _validate_phased_profiling_config,
     _validate_routed_experts_config,
+    _validate_routing_counts_config,
     get_tpu_multihost_topology,
 )
 
@@ -308,6 +313,8 @@ class TestTpuPlatform:
         vllm_config.model_config.dtype = torch.bfloat16
         vllm_config.model_config.is_hybrid = False
         vllm_config.model_config.is_attention_free = False
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.is_multimodal_model = False
         vllm_config.model_config.hf_config = None
         # Set in ModelConfig.__post_init__, so the spec has no such attribute.
         vllm_config.model_config.runner_type = "generate"
@@ -334,6 +341,7 @@ class TestTpuPlatform:
         vllm_config.aux_output_config = AuxOutputConfig()
         vllm_config.parallel_config = MagicMock()
         vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.parallel_config.is_moe_model = False
         vllm_config.parallel_config.nnodes = 1
         vllm_config.parallel_config.node_rank = 0
         vllm_config.parallel_config.world_size = 1
@@ -476,6 +484,27 @@ class TestTpuPlatform:
             vllm_config.kv_transfer_config = MagicMock()
             assert unified_kv_layout_enabled(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_disables_cuda_pass_config_attrs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        all_pass_attrs = tuple(
+            f.name for f in dataclasses.fields(PassConfig) if f.type is bool
+        )
+        assert all_pass_attrs
+
+        pass_config = PassConfig()
+        for attr in all_pass_attrs:
+            setattr(pass_config, attr, True)
+            assert getattr(pass_config, attr) is True
+        vllm_config.compilation_config.pass_config = pass_config
+        TpuPlatform.check_and_update_config(vllm_config)
+        for attr in all_pass_attrs:
+            assert getattr(vllm_config.compilation_config.pass_config, attr) is False
+
     @pytest.mark.parametrize("method", ["block", "fly"])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -487,6 +516,43 @@ class TestTpuPlatform:
         vllm_config.speculative_config = MagicMock(rejection_sample_method=method)
         with pytest.raises(NotImplementedError, match="rejection_sample_method"):
             TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_checks_routing_counts(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """Startup runs the routing counts check on the config."""
+
+        class _Checked(Exception):
+            pass
+
+        def check(config):
+            assert config is vllm_config
+            raise _Checked
+
+        monkeypatch.setattr(tpu_platform, "_validate_routing_counts_config", check)
+        with pytest.raises(_Checked):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "uri", ["gs://bucket/counts", "s3://bucket/counts", "file:///tmp/counts"]
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_a_uri_routing_counts_dir(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, uri
+    ):
+        """The counts files are written to a local directory only: a URI for
+        the routing counts directory fails startup, before any model loads."""
+        vllm_config.additional_config = {MOE_ROUTING_COUNTS_DIR_KEY: uri}
+        with pytest.raises(ValueError, match="must be a local directory path"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
 
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -571,6 +637,98 @@ class TestTpuPlatform:
         with pytest.raises(ValueError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize("bad_value", ["four", True, 0, -1])
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_num_chips_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, bad_value
+    ):
+        vllm_config.additional_config = {"tpu_num_chips": bad_value}
+        with pytest.raises(ValueError, match="tpu_num_chips"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_valid_tpu_num_chips_configures_device_count(
+        self, _mock_prepare_env, _mock_apply_patches, monkeypatch, vllm_config
+    ):
+        from vllm_torchtpu import tpu_info
+
+        monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+        monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
+        vllm_config.additional_config = {"tpu_num_chips": 4}
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert TpuPlatform.device_count() == 4
+
+    @pytest.mark.parametrize(
+        "backend,section,dp_size,match",
+        [
+            ("ray", "10.0.0.9", 1, "must be a JSON object"),
+            ("ray", {"unknown": 1}, 1, "unknown keys"),
+            ("ray", {"master_addr": 123}, 1, "must be a str"),
+            ("ray", {"master_addr": "   "}, 1, "must not be blank"),
+            ("ray", {"master_port": True}, 1, "must be a int"),
+            ("ray", {"master_port": "12345"}, 1, "must be a int"),
+            ("ray", {"master_port": -1}, 1, "1..65535"),
+            ("ray", {"master_port": 70000}, 1, "1..65535"),
+            ("", {"master_addr": "10.0.0.9"}, 1, "TPU_MULTIHOST_BACKEND=ray"),
+            ("mp", {"master_port": 12345}, 1, "TPU_MULTIHOST_BACKEND=ray"),
+            ("mp", {"master_addr": "10.0.0.9"}, 2, "TPU_MULTIHOST_BACKEND=ray"),
+            ("ray", {"master_addr": "10.0.0.9"}, 2, "data_parallel_size=2"),
+            ("ray", {"master_port": 12345}, 2, "data_parallel_size=2"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_ray_rendezvous_is_refused_at_startup(
+        self,
+        mock_apply_patches,
+        monkeypatch,
+        vllm_config,
+        backend,
+        section,
+        dp_size,
+        match,
+    ):
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        if backend:
+            monkeypatch.setenv("TPU_MULTIHOST_BACKEND", backend)
+        else:
+            monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.parallel_config.data_parallel_size = dp_size
+        vllm_config.additional_config = {ray_rendezvous.SECTION: section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_valid_tpu_ray_rendezvous_passes_startup(
+        self, _mock_prepare_env, _mock_apply_patches, monkeypatch, vllm_config
+    ):
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.parallel_config.data_parallel_size = 1
+        vllm_config.additional_config = {ray_rendezvous.SECTION: {}}
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
+        vllm_config.additional_config = {
+            ray_rendezvous.SECTION: {"master_addr": " 10.0.0.9 ", "master_port": 12345}
+        }
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert ray_rendezvous.get(vllm_config) == ray_rendezvous.RayRendezvousOptions(
+            master_addr="10.0.0.9", master_port=12345
+        )
+
+    def test_ray_noset_device_env_vars(self):
+        assert TpuPlatform.ray_noset_device_env_vars == [
+            "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+        ]
 
     @pytest.mark.parametrize(
         "section,match",
@@ -899,6 +1057,7 @@ class TestTpuPlatform:
         if connector_name in ("TPUConnector", "TPURaidenConnector"):
             raiden_pd_env(TPU_RAIDEN_QWEN35_ADMISSION="1")
             vllm_config.parallel_config.prefill_context_parallel_size = 4
+            vllm_config.compilation_config.compile_sizes = [512]
             kv_role = "kv_producer"
         else:
             raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
@@ -1059,6 +1218,27 @@ class TestTpuPlatform:
                 id="non_kimi_flag_on_kimi_model",
             ),
             pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_RAIDEN_DSV4_ADMISSION": "1",
+                    "TPU_RAIDEN_TRANSFER_PARALLELISM": "1",
+                },
+                None,
+                4,
+                r"Raiden DSv4 admission supports DP attention only",
+                id="dsv4_with_context_parallel_prefill",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {"TPU_RAIDEN_DSV4_ADMISSION": "1"},
+                None,
+                1,
+                r"TPU_RAIDEN_TRANSFER_PARALLELISM=1",
+                id="dsv4_with_default_transfer_parallelism",
+            ),
+            pytest.param(
                 "TPUMultiConnector",
                 {
                     "connectors": [
@@ -1101,6 +1281,8 @@ class TestTpuPlatform:
         config hook, before the executor spends minutes loading weights."""
         raiden_pd_env(**env)
         vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+        if pcp_size > 1:
+            vllm_config.compilation_config.compile_sizes = [512]
         if architecture is not None:
             vllm_config.model_config.architecture = architecture
         vllm_config.kv_transfer_config = KVTransferConfig(
@@ -1399,7 +1581,6 @@ class TestTpuPlatform:
 
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
 
-    @pytest.mark.parametrize("use_pcp_manager", [False, True])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
@@ -1410,10 +1591,8 @@ class TestTpuPlatform:
         mock_apply_patches,
         vllm_config,
         monkeypatch,
-        use_pcp_manager,
     ):
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
-        monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", use_pcp_manager)
         vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
         vllm_config.model_config.use_mla = False
         vllm_config.model_config.is_multimodal_model = True
@@ -1449,9 +1628,7 @@ class TestTpuPlatform:
         mock_prepare_env,
         mock_apply_patches,
         vllm_config,
-        monkeypatch,
     ):
-        monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", True)
         vllm_config.model_config.architecture = "LlamaForCausalLM"
         vllm_config.model_config.use_mla = False
         vllm_config.model_config.is_multimodal_model = False
@@ -1474,6 +1651,26 @@ class TestTpuPlatform:
 
         TpuPlatform.check_and_update_config(vllm_config)
         assert 512 in vllm_config.compilation_config.compile_sizes
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_default_compile_sizes_mla_pcp_large_seqs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.model_config.use_mla = True
+        vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.compilation_config.compile_sizes = None
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.scheduler_config.max_num_seqs = 1024
+        vllm_config.parallel_config.prefill_context_parallel_size = 4
+        vllm_config.parallel_config.decode_context_parallel_size = 4
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 4
+
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert 2048 in vllm_config.compilation_config.compile_sizes
 
     @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
@@ -1907,6 +2104,78 @@ class TestRoutedExpertsConfigValidation:
         _validate_routed_experts_config(self._config())
 
 
+class TestRoutingCountsConfigValidation:
+    """Startup rejects each setting under which routing counts would not see
+    exactly each engine's tokens, and names it in the error."""
+
+    # Each rejected setting's name in the error.
+    SETTINGS = (
+        "PCP",
+        "MoE sequence parallelism",
+        "TPU_K3_SP_PREFILL",
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+        "Qwen4Exp",
+    )
+
+    @staticmethod
+    def _config(
+        *,
+        data_parallel_size=1,
+        pcp_size=1,
+        use_sequence_parallel_moe=False,
+        model_type="qwen3_5_moe_text",
+        counts_dir="/tmp/counts",
+    ):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=data_parallel_size,
+                prefill_context_parallel_size=pcp_size,
+                use_sequence_parallel_moe=use_sequence_parallel_moe,
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+            additional_config={MOE_ROUTING_COUNTS_DIR_KEY: counts_dir},
+        )
+
+    def test_data_parallel_passes(self):
+        """Each DP engine counts its own block of the gathered rows."""
+        _validate_routing_counts_config(self._config(data_parallel_size=8))
+
+    def test_without_counting_nothing_is_checked(self):
+        _validate_routing_counts_config(self._config(pcp_size=2, counts_dir=None))
+
+    @pytest.mark.parametrize(
+        "kwargs,env,setting",
+        [
+            ({"pcp_size": 2}, {}, "PCP"),
+            (
+                {"use_sequence_parallel_moe": True},
+                {},
+                "MoE sequence parallelism",
+            ),
+            ({}, {"TPU_K3_SP_PREFILL": "1"}, "TPU_K3_SP_PREFILL"),
+            (
+                {},
+                {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+            ),
+            # Its MoE block picks the experts without `route()`.
+            ({"model_type": "qwen4_exp_text"}, {}, "Qwen4Exp"),
+            ({"model_type": "qwen4_moe_text"}, {}, "Qwen4Exp"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, monkeypatch, kwargs, env, setting):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        with pytest.raises(NotImplementedError, match=setting) as error:
+            _validate_routing_counts_config(self._config(**kwargs))
+        # The settings that are off are not named.
+        named = [s for s in self.SETTINGS if s != setting and s in str(error.value)]
+        assert not named
+
+
 def test_config_hook_registers_tpu_kv_connectors_by_name():
     """Verify TPU KV connectors are registered in the factory by name idempotently.
 
@@ -2036,6 +2305,7 @@ def test_check_and_update_config_keeps_declared_splitting_ops(
         )
 
     assert vllm_config.compilation_config.splitting_ops == expected
+    assert vllm_config.compilation_config.pass_config.fuse_rope_kvcache_cat_mla is False
     # Running the hook again neither drops nor duplicates a boundary.
     TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.compilation_config.splitting_ops == expected
@@ -2128,13 +2398,25 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
 
 def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     events = []
-    monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
-    plugin._run_engine_core_with_tpu_patches("engine", rank=2)
-    assert events == ["engine_core", (("engine",), {"rank": 2})]
+    cfg = SimpleNamespace(
+        model_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, data_parallel_external_lb=False
+        ),
+        additional_config={},
+    )
+    plugin._run_engine_core_with_tpu_patches("engine", rank=2, vllm_config=cfg)
+    assert events == [
+        ("engine_core", {"vllm_config": cfg}),
+        (("engine",), {"rank": 2, "vllm_config": cfg}),
+    ]
 
 
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):

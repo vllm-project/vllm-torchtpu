@@ -2572,6 +2572,45 @@ def test_qwen35_mtp_dp_correctness_greedy(
     )
 
 
+SP_MOE_NO_FUSED_EP_LOG = "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1"
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_dp_sequence_parallel_moe_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """MTP with TPU_MOE_SEQUENCE_PARALLEL=1 at DP=2, TP=4 matches greedy output."""
+    _require_chips_for_dp(2, 4)
+    speculative_config = _qwen35_mtp_speculative_config()
+    test_prompts = get_test_prompts(speculative_config)
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "async_scheduling": False,
+        **QWEN35_KWARGS,
+        "data_parallel_size": 2,
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": True,
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+        mp.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+        mp.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+        with _serve(QWEN35_MTP_DP_MODEL, None, kwargs) as ref_engine:
+            ref_texts = ref_engine.generate(test_prompts, sampling_config)
+            ref_log = _read_log(ref_engine.log_path)
+        with _serve(QWEN35_MTP_DP_MODEL, speculative_config, kwargs) as spec_engine:
+            spec_texts = spec_engine.generate(test_prompts, sampling_config)
+            spec_log = _read_log(spec_engine.log_path)
+
+    assert SP_MOE_NO_FUSED_EP_LOG in ref_log
+    assert SP_MOE_NO_FUSED_EP_LOG in spec_log
+    _assert_no_spec_divergence(test_prompts, ref_texts, spec_texts)
+
+
 @pytest.mark.nightly
 @pytest.mark.multichip
 @pytest.mark.timeout(2400)

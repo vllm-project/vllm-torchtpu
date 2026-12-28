@@ -26,13 +26,16 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vll
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
+)
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -44,6 +47,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import distributed_sampling
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -54,9 +58,6 @@ from vllm_torchtpu.spec_decode.utils import (
     maybe_share_lm_head,
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
-
-if TYPE_CHECKING:
-    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutDescriptor
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
@@ -295,6 +296,11 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        # The module holding the draft's LM head when _draft_propose_token and
+        # the fused MTP loop take the greedy tokens from per-vocab-shard
+        # (max, id) pairs; None takes the argmax of the gathered logits.
+        # Resolved in load_model.
+        self._draft_greedy_owner: torch.nn.Module | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -343,6 +349,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._draft_greedy_owner = self._resolve_draft_greedy_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -612,6 +619,7 @@ class Eagle3Proposer:
                     prefix=f"mtp_fused_loop_k{K}",
                     mtp=draft_model,
                     num_steps=K - 1,
+                    greedy_owner=self._draft_greedy_owner,
                     dynamic_arg_dims=draft_dims,
                 )
         except Exception:
@@ -691,7 +699,13 @@ class Eagle3Proposer:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        return _get_padded_token_len(runner.num_tokens_paddings, runner.max_num_reqs)
+        paddings = runner.num_tokens_paddings
+        if not paddings:
+            return _get_padded_token_len(paddings, runner.max_num_reqs)
+        # Interleaved PCP narrows num_tokens_paddings to the rank-local bound
+        # without clamping max_num_reqs; per-chunk request caps are already
+        # clamped to max_num_tokens (paddings[-1]).
+        return _get_padded_token_len(paddings, min(runner.max_num_reqs, paddings[-1]))
 
     def _chunk_loop_inputs(
         self,
@@ -1043,7 +1057,7 @@ class Eagle3Proposer:
         kv_cache_specs = self.runner.get_kv_cache_spec()
         for layer_name in sorted(draft_attn_layer_names):
             spec = kv_cache_specs.get(layer_name)
-            if not isinstance(spec, FullAttentionSpec):
+            if spec is None or not is_full_attention_entry(spec):
                 raise NotImplementedError(
                     "A prefill-only MTP draft requires FullAttentionSpec for layer "
                     f"{layer_name}, got {type(spec).__name__}"
@@ -1166,6 +1180,26 @@ class Eagle3Proposer:
             indexer_names,
         )
 
+    def _resolve_draft_greedy_owner(self) -> torch.nn.Module | None:
+        """The module holding the draft's LM head when `_draft_propose_token`
+        and the fused MTP loop all-gather each rank's (max, id) pair over the
+        TP group instead of the [n, vocab] logits, or None."""
+        assert self.draft_model is not None
+        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+            owner, reason = None, "the draft maps its token ids to the target's"
+        else:
+            owner, reason = distributed_sampling.draft_greedy_head_owner(
+                self.draft_model
+            )
+        if owner is None:
+            logger.info("Draft tokens: argmax of the full logits (%s).", reason)
+        else:
+            logger.info(
+                "Draft tokens: from the per-vocab-shard (max, id) pairs gathered "
+                "over the TP group."
+            )
+        return owner
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1176,6 +1210,11 @@ class Eagle3Proposer:
         # the K-step propose loop -> a fresh fused program per context. Enclosing
         # them makes a fixed, bucketed program per [n, hidden] shape.
         assert self.draft_model is not None
+        if self._draft_greedy_owner is not None:
+            tokens = distributed_sampling_ops.greedy_tokens(
+                self._draft_greedy_owner, hidden
+            )
+            return tokens.view(-1).to(torch.int32)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
             # No draft->target mapping table. Upstream compute_logits then asserts
@@ -2026,7 +2065,7 @@ class Eagle3Proposer:
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
             position_ids_override=chunk.attn_ctx.position_ids_override,
-            sequence_layout_descriptor=(chunk.attn_ctx.sequence_layout_descriptor),
+            use_pcp_streaming=chunk.attn_ctx.use_pcp_streaming,
         )
         try:
             slot_mappings = runner.empty_slot_mappings
@@ -2395,19 +2434,6 @@ class Eagle3Proposer:
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
 
-    def _dp_dummy_sequence_layout_descriptor(
-        self, *, bucket: int, num_reqs: int
-    ) -> SequenceLayoutDescriptor:
-        runner = self.runner
-        if runner.pcp_manager is not None:
-            return runner.pcp_manager.sequence_layout_descriptor
-        assert runner.sequence_layout_planner is not None
-        return runner.sequence_layout_planner.prepare_dummy(
-            num_tokens=bucket,
-            num_reqs=num_reqs,
-            kv_cache_initialized=runner.kv_cache_config is not None,
-        ).descriptor
-
     def _build_dp_dummy_draft(self) -> _DpDummyDraft:
         """Inputs for EP-DP padding chunks at the step's coordinated shapes,
         shared by every padding chunk and draft step."""
@@ -2437,9 +2463,6 @@ class Eagle3Proposer:
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
-        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
-            bucket=bucket, num_reqs=num_reqs
-        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -2458,7 +2481,9 @@ class Eagle3Proposer:
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
-            sequence_layout_descriptor=sequence_layout_descriptor,
+            use_pcp_streaming=(
+                runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_streaming
+            ),
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

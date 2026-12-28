@@ -23,6 +23,7 @@ parallelism.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -43,7 +44,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
+from vllm.model_executor.models.interfaces import (
+    HasInnerState,
+    IsHybrid,
+    SupportsKVCacheGrouping,
+)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -55,11 +60,27 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_planning import (
+    create_kv_cache_group_specs,
+    is_kv_cache_spec_uniform,
+)
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_groups as default_get_kv_cache_groups,
+)
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    HiddenStateCacheSpec,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -71,7 +92,6 @@ from vllm_torchtpu.models.qwen4_exp.layers.moe import Qwen4ExpSparseMoeBlock
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     PLEStateCache,
     Qwen4ExpPLELayer,
-    Qwen4ExpPLETable,
 )
 
 if TYPE_CHECKING:
@@ -97,7 +117,12 @@ def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
 
 
 def drop_unused_indexer_mapper(module: nn.Module) -> WeightsMapper:
-    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer."""
+    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer.
+
+    Within ``dense_max_model_len`` QSA runs as dense attention (see
+    ``Qwen4ExpAttention``) and needs no indexer, so checkpoint indexer weights
+    have no target parameters.
+    """
     if any(
         isinstance(sub, Qwen4ExpAttention) and sub.indexer is not None
         for sub in module.modules()
@@ -177,13 +202,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.ple",
                 vllm_config=vllm_config,
                 state_spec_layer=self.linear_attn,
-                window_shape=(
-                    self.ple.conv_state_len,
-                    config.hidden_size * config.hc_count,
-                ),
-                window_dtype=self.ple.conv1d.weight.dtype,
-                context_len=self.ple.ple_embedding.ngram_size - 1,
-                eos_token_id=self.ple.ple_embedding.eos_token_id,
             )
         else:
             self.ple = None
@@ -229,10 +247,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if self.input_is_sharded:
                 hidden_states = sp_all_gather(hidden_states, num_tokens=num_tokens)
 
-            ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
-            ple_out = ple_layer(hidden_states, ple_inputs, prev_windows)
-            self.ple_cache.write(ple_inputs, prev_windows, ple_out)
-            hidden_states = hidden_states + ple_out.output
+            hidden_states = ple_layer(hidden_states, input_ids, self.ple_cache)
 
         # Step 2.1: HC for attention layer.
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
@@ -372,7 +387,95 @@ class Qwen4ExpModel(nn.Module):
         return mixed
 
 
-class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
+def _uses_default_kv_grouping(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> bool:
+    """Whether vLLM's default KV grouping should handle ``kv_cache_spec``."""
+    if not kv_cache_spec or (
+        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+    ):
+        return True
+    return (
+        any(isinstance(spec, HiddenStateCacheSpec) for spec in kv_cache_spec.values())
+        or len({spec.page_size_bytes for spec in kv_cache_spec.values()}) != 1
+        or is_kv_cache_spec_uniform(kv_cache_spec)
+        or UniformTypeKVCacheSpecs.from_specs(kv_cache_spec) is not None
+    )
+
+
+def _best_hybrid_group_size(
+    vllm_config: VllmConfig,
+    buckets: dict[KVCacheSpec, list[str]],
+) -> int:
+    """Returns the candidate group size minimizing per-request layer-blocks.
+
+    vLLM's default hybrid planner picks ``max_layers`` whenever
+    ``max_layers < 1.5 * min_layers``, ignoring which bucket grows with
+    sequence length. On Qwen4Exp at K=3 (37 Mamba + 26 FullAttention), that
+    pads the O(seq_len) FullAttention group to 37 layers instead of keeping it
+    unpadded at 26 layers and splitting O(1) Mamba into two groups.
+
+    Each FullAttention bucket stays unsplit (``group_size >= len(layers)``) so
+    layers sharing a spec (such as QSA's main and index caches) stay on one
+    block table. Distinct FullAttention specs with equal padded page size land
+    in separate groups, which ``_check_qsa_caches_share_a_group`` rejects for a
+    QSA layer's main and index caches. Watchpoint: if PLEStateCache ever stops
+    sharing GDN's MambaSpec (for example via ``tp_replicated=True``), PLE
+    becomes a 1-layer bucket.
+    """
+    bucket_costs = [
+        (
+            len(layers),
+            cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes),
+        )
+        for spec, layers in buckets.items()
+    ]
+    min_attn_group_size = max(
+        (
+            len(layers)
+            for spec, layers in buckets.items()
+            if isinstance(spec, FullAttentionSpec)
+        ),
+        default=1,
+    )
+    # Break ties toward larger group sizes (fewer groups).
+    candidates = sorted(
+        {count for count, _ in bucket_costs if count >= min_attn_group_size},
+        reverse=True,
+    )
+
+    def per_request_layer_blocks(group_size: int) -> int:
+        return group_size * sum(
+            cdiv(count, group_size) * blocks for count, blocks in bucket_costs
+        )
+
+    return min(candidates, key=per_request_layer_blocks)
+
+
+def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
+    """Rejects groups that separate a QSA layer's main and index caches.
+
+    ``Qwen4ExpQSA`` addresses its index cache through the main cache's block
+    table, so both caches of a layer must sit in one KV cache group.
+    """
+    group_of = {
+        name: idx for idx, group in enumerate(groups) for name in group.layer_names
+    }
+    for name, idx in group_of.items():
+        if not name.endswith(".index_cache"):
+            continue
+        main_name = name.removesuffix(".index_cache") + ".attn"
+        main_idx = group_of.get(main_name)
+        if main_idx is not None and main_idx != idx:
+            raise ValueError(
+                f"QSA index cache {name} and main cache {main_name} are in "
+                "different KV cache groups, but Qwen4ExpQSA addresses both "
+                "through the main cache's block table."
+            )
+
+
+class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGrouping):
     """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
 
     packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
@@ -458,14 +561,36 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
+    @classmethod
+    def get_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
+        """Cost-based hybrid KV grouping, also used for the vision-language arch."""
+        if _uses_default_kv_grouping(vllm_config, kv_cache_spec):
+            return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
+        buckets: dict[KVCacheSpec, list[str]] = defaultdict(list)
+        for layer_name, spec in kv_cache_spec.items():
+            buckets[spec].append(layer_name)
+        best_size = _best_hybrid_group_size(vllm_config, buckets)
+        grouped_layers: list[list[str]] = []
+        for layers in buckets.values():
+            num_groups = cdiv(len(layers), best_size)
+            grouped_layers.extend(layers[idx::num_groups] for idx in range(num_groups))
+        init_logger(__name__).info_once(
+            "Qwen4Exp hybrid KV grouping selected group_size=%d (group_sizes=%s).",
+            best_size,
+            tuple(len(layers) for layers in grouped_layers),
+        )
+        groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+        _check_qsa_caches_share_a_group(groups)
+        return groups
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper | drop_unused_indexer_mapper(self)
         if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
             # The checkpoint keeps its PLE weights when ple_layer_ids is
             # overridden to [].
             mapper = mapper | WeightsMapper(orig_to_new_substr={".ple.": None})
-        loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
-        for module in self.modules():
-            if isinstance(module, Qwen4ExpPLETable):
-                module.finalize_weights()
-        return loaded
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
