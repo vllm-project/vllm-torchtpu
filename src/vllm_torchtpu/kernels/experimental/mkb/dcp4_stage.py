@@ -14,7 +14,9 @@ reduce-scatter:
 1. barrier with the peers; remote DMAs of this rank's packed candidates and
    query heads into every peer's slot ``[rank]`` start at once (the
    candidates first: the selection waits for them, the query heads only the
-   attention);
+   attention). With ``lanes`` > 1 (the split index scoring, `_lanes_entry`)
+   the barrier and the candidates span every rank of every lane: each rank
+   sends its part of every lane's lists to that lane's ranks;
 2. the merge kernel's body over the gathered candidates, each KV head's page
    keys of the selection this rank holds (`msa_dcp._attend_selected`'s
    integer arithmetic) and the work list kernel's body (`_work_list_kernel`);
@@ -52,11 +54,14 @@ DCP = 4
 MAX_TOKENS = 512
 # Its own barrier semaphore. Id 0 is shared by the TP-wide kernels
 # (tp_all_reduce, pair_reduce_scatter, pair_lse_merge, markov_argmax) over all
-# 8 ranks, while this call's barrier spans one DCP group (one lane): a rank of
-# a lane that already left the stage and signals the next id-0 kernel's
-# barrier would count toward the other lane's stage barrier, letting a rank
-# start its remote DMAs before a peer entered the call. (3 qar, 5 tp group,
-# 7 axis_all_gather.)
+# 8 ranks, while this call's barrier spans one DCP group (one lane; with
+# lanes > 1 every rank): a rank of a lane that already left the stage and
+# signals the next id-0 kernel's barrier would count toward the other lane's
+# stage barrier, letting a rank start its remote DMAs before a peer entered
+# the call. The two widths can share this id: every rank passes a TP-wide
+# all-reduce (the o_proj's) between two stage calls, so no rank signals a
+# stage barrier a peer is still waiting in from an earlier call. (3 qar,
+# 5 tp group, 7 axis_all_gather.)
 _COLLECTIVE_ID = 11
 _Q, _CAND = range(2)
 
@@ -373,6 +378,10 @@ def _pack_lists(src, dst, cols=None):
 
 
 def _lane_device(axis, lane_axis, lane, d, interpret):
+    """Device id of DCP rank `d` of lane `lane`: `lane_axis` a callable (the
+    CPU interpreter's 1-D mesh takes a bare index), else the ``(lane_axis,
+    axis)`` mesh coordinates (TPU only: the interpreter's remote DMAs take no
+    2-D mesh)."""
     if callable(lane_axis):
         return lane_axis(lane, d, interpret)
     return {lane_axis: lane, axis: d}
@@ -685,8 +694,8 @@ class lane_axis:  # noqa: N801
 class StageParts(NamedTuple):
     """`stage_parts`: the stage body for a parent kernel (MKB `stage.run`)
     or its own pallas_call (`_call`). ``kern(rank_smem, *inputs, *outputs,
-    *scratch)``: inputs q ``[Hl, T, D]`` head-major, candidates ``[T, G * 2
-    * topk]`` f32, local_page / local_limit / base ``i32[T, 1]`` (VMEM), the
+    *scratch)``: inputs q ``[Hl, T, D]`` head-major, candidates ``[T, lanes *
+    G * 2 * topk]`` f32, local_page / local_limit / base ``i32[T, 1]`` (VMEM), the
     table, kv and scale pages (HBM), and with `merge` the hadamard ``bf16[D,
     D]`` (VMEM); outputs (VMEM) with `merge` the merged ``[T, Hl * D]``,
     then the attention's out / lse (`out_shape`)."""
