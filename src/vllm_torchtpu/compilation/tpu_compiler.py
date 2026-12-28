@@ -352,6 +352,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
+    "vllm_torchtpu/layers/adapter/rmsnorm_fp8.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
