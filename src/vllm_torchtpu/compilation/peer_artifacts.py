@@ -99,6 +99,82 @@ def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
     return os.path.dirname(rank_path), rank_dir, prefix
 
 
+def peer_fp_paths(
+    cache_dir: str | None,
+    key: str,
+    fingerprint: str,
+    allowed_dirs: set[str] | None = None,
+) -> list[str]:
+    """Per-rank fingerprint-disambiguated peer-replay hard links.
+
+    vLLM keys `save_path` by `(subgraph, bucket)` without a graph
+    fingerprint, so two `shape_variants` traces colliding on the same `key`
+    overwrite `<rank>/<prefix>/<key>` and its `.fp` sidecar. Hard-linking
+    saved/replayed artifacts into `<rank>/peer_fp/<prefix>/<key>.<fp>`
+    (sibling of `<prefix>` so `hash/` and `<rank>/<prefix>/` listings stay
+    unchanged) preserves each graph version per rank while honoring
+    `allowed_dirs`.
+    """
+    parsed = parse_cache_dir(cache_dir)
+    if parsed is None:
+        return []
+    cache_hash_dir, _, prefix = parsed
+    assert cache_dir is not None
+    mine_fp = peer_fp_path(cache_dir, key, fingerprint)
+    rel = os.path.join("peer_fp", prefix, f"{key}.{fingerprint}")
+    if allowed_dirs is not None:
+        raw = [
+            os.path.join(cache_hash_dir, rank_dir, rel)
+            for rank_dir in sorted(allowed_dirs)
+        ]
+        cands = [p for p in raw if p != mine_fp and os.path.exists(p)]
+    else:
+        pattern = os.path.join(
+            glob.escape(cache_hash_dir),
+            "rank_*_*",
+            "peer_fp",
+            glob.escape(prefix),
+            glob.escape(f"{key}.{fingerprint}"),
+        )
+        cands = sorted(p for p in glob.glob(pattern) if p != mine_fp)
+    # Keep missing-sidecar protection on `<rank>/<prefix>/<key>`: if the
+    # primary artifact exists without its `.fp`, treat the rank as corrupt.
+    out: list[str] = []
+    for p in cands:
+        rank_root = os.path.dirname(os.path.dirname(os.path.dirname(p)))
+        primary = os.path.join(rank_root, prefix, key)
+        if os.path.exists(primary) and not os.path.exists(primary + FP_SUFFIX):
+            continue
+        out.append(p)
+    return out
+
+
+def peer_fp_path(cache_dir: str | None, key: str, fingerprint: str) -> str | None:
+    """This rank's `<rank>/peer_fp/<prefix>/<key>.<fingerprint>` path."""
+    parsed = parse_cache_dir(cache_dir)
+    if parsed is None:
+        return None
+    cache_hash_dir, rank_dir, prefix = parsed
+    return os.path.join(
+        cache_hash_dir, rank_dir, "peer_fp", prefix, f"{key}.{fingerprint}"
+    )
+
+
+def link_peer_fp(src: str, dst: str) -> None:
+    """Hard-link (or copy across filesystems) an artifact and its `.fp` file."""
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        src_fp = src + FP_SUFFIX
+        if os.path.exists(src_fp):
+            with contextlib.suppress(FileExistsError):
+                os.link(src_fp, dst + FP_SUFFIX)
+        with contextlib.suppress(FileExistsError):
+            os.link(src, dst)
+    except OSError:
+        # Cross-filesystem fallback.
+        link_artifact(src, dst)
+
+
 def peer_paths(
     cache_dir: str | None,
     key: str,
@@ -302,8 +378,19 @@ def replay_from_peer(
     seen_inodes: set[tuple[int, int]] = set()
     peer_failed_other = False
 
-    paths = compiler._peer_paths(key, allowed_dirs=allowed)
-    while not paths and time.monotonic() < deadline:
+    def _matching_candidates() -> tuple[list[str], list[str]]:
+        cur_fp = peer_fp_paths(
+            compiler.cache_dir, key, fingerprint, allowed_dirs=allowed
+        )
+        cur_paths = compiler._peer_paths(key, allowed_dirs=allowed)
+        if allowed is not None:
+            cur_paths = [
+                p for p in cur_paths if peer_fingerprint_matches(p, fingerprint)
+            ]
+        return cur_fp, cur_paths
+
+    fp_paths, paths = _matching_candidates()
+    while not fp_paths and not paths and time.monotonic() < deadline:
         failed = peer_failed(compiler, key, fingerprint, allowed_dirs=allowed)
         if failed is not None:
             logger.info(
@@ -316,14 +403,15 @@ def replay_from_peer(
             peer_failed_other = True
             break
         time.sleep(poll_s)
-        paths = compiler._peer_paths(key, allowed_dirs=allowed)
+        fp_paths, paths = _matching_candidates()
+    candidates = [*fp_paths, *paths] if fp_paths else paths
     replayed = try_replay_paths(
-        compiler, paths, graph, was_wrapped, fingerprint, seen_inodes
+        compiler, candidates, graph, was_wrapped, fingerprint, seen_inodes
     )
     if (
         replayed is not None
         or allowed is not None
-        or (not paths and not peer_failed_other)
+        or (not candidates and not peer_failed_other)
         or timeout_s <= 0.0
     ):
         return replayed
@@ -334,7 +422,18 @@ def replay_from_peer(
     owner = compiler._claim(key, fingerprint, run_id)
     if owner == mine:
         return None
-    while not os.path.exists(owner):
+    owner_fp = peer_fp_path(os.path.dirname(owner), key, fingerprint)
+
+    def _owner_ready() -> bool:
+        if owner_fp is not None:
+            if os.path.exists(owner_fp):
+                return True
+            return os.path.exists(owner) and peer_fingerprint_matches(
+                owner, fingerprint
+            )
+        return os.path.exists(owner)
+
+    while not _owner_ready():
         if owner_failed(owner, fingerprint):
             logger.info(
                 "[TpuCompilerAdaptor] %s: its owner could not save it; "
@@ -345,8 +444,11 @@ def replay_from_peer(
         if time.monotonic() >= deadline:
             return None
         time.sleep(poll_s)
+    owner_candidates = [
+        p for p in (owner_fp, owner) if p is not None and os.path.exists(p)
+    ]
     return try_replay_paths(
-        compiler, [owner], graph, was_wrapped, fingerprint, seen_inodes
+        compiler, owner_candidates, graph, was_wrapped, fingerprint, seen_inodes
     )
 
 

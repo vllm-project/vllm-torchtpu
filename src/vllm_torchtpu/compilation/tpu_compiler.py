@@ -1346,6 +1346,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             if compiled_fn is None and save_path is not None and key is not None
             else None
         )
+        peer_fp_path = (
+            peer_artifacts.peer_fp_path(self.cache_dir, key, fingerprint)
+            if peer_replay
+            and not rank_dependent
+            and fingerprint is not None
+            and save_path is not None
+            and key is not None
+            else None
+        )
         if compiled_fn is None and save_path is not None:
             assert key is not None
             peer = None
@@ -1378,6 +1387,13 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 if store_path is not None and peer_path != store_path:
                     self._link_artifact(peer_path, store_path)
+                if (
+                    handle is not None
+                    and peer_fp_path is not None
+                    and peer_path != peer_fp_path
+                ):
+                    assert save_path is not None
+                    peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
         if compiled_fn is None:
             # Persist torch's bundled AOTAutograd entry -- the aot_autograd wrapper
@@ -1410,6 +1426,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             if saved and store_path is not None:
                 assert save_path is not None
                 self._link_artifact(save_path, store_path)
+            if saved and peer_fp_path is not None:
+                assert save_path is not None
+                peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
             # Under peer replay, other ranks of the host may be waiting for this
             # artifact: say so when it will not come, so they compile it now.
