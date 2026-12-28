@@ -39,37 +39,6 @@ if TYPE_CHECKING:
     from jax.sharding import Mesh
 
 
-_ACC_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
-
-
-def _resolve_weight_quant_dtype(name: str | None) -> jnp.dtype | None:
-    """Resolves an optional logical weight dtype name to a numeric JAX dtype."""
-    if name is None:
-        return None
-    if not name.strip():
-        raise ValueError(f"Unsupported weight_quant_dtype {name!r}.")
-    dtype = jnp.dtype(name)
-    if not (jnp.issubdtype(dtype, jnp.floating) or jnp.issubdtype(dtype, jnp.integer)):
-        raise ValueError(
-            f"Unsupported weight_quant_dtype {name!r}; expected a numeric dtype."
-        )
-    return dtype
-
-
-def _resolve_acc_dtype(name: str | None) -> jnp.dtype | None:
-    """Resolves an optional GMM accumulator dtype name (bfloat16 or float32)."""
-    if name is None:
-        return None
-    if not name.strip():
-        raise ValueError(f"Unsupported acc_dtype {name!r}.")
-    dtype = jnp.dtype(name)
-    if dtype not in _ACC_DTYPES:
-        raise ValueError(
-            f"Unsupported acc_dtype {name!r}; expected bfloat16 or float32."
-        )
-    return dtype
-
-
 def _merge_acc_dtype(
     moe_plan: plan.RoutingMoEPlan | None,
     acc_dtype: jnp.dtype | None,
@@ -228,9 +197,9 @@ def build_moe(
         if moe_plan is not None:
             raise ValueError("Pass moe_plan or remote_scatter, not both.")
         moe_plan = plan.RoutingMoEPlan(remote_scatter=True)
-    resolved_w_dtype = _resolve_weight_quant_dtype(weight_quant_dtype)
-    resolved_acc_dtype = _resolve_acc_dtype(acc_dtype)
-    effective_plan = _merge_acc_dtype(moe_plan, resolved_acc_dtype)
+    effective_plan = _merge_acc_dtype(
+        moe_plan, None if acc_dtype is None else jnp.dtype(acc_dtype)
+    )
     return _build_moe_cached(
         mesh=mesh,
         ep_axis=ep_axis,
@@ -239,7 +208,9 @@ def build_moe(
         sequence_parallel=sequence_parallel,
         scale_ndim=scale_ndim,
         moe_plan=effective_plan,
-        weight_quant_dtype=resolved_w_dtype,
+        weight_quant_dtype=(
+            None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
+        ),
     )
 
 

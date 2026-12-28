@@ -433,7 +433,7 @@ def test_prebuild_forwards_weight_quant_and_acc_dtypes():
     ]
 
 
-def test_bitcast_and_dtype_validation():
+def test_bitcast_weight():
     raw = jnp.array([0, 3, -5, -8, 7], dtype=jnp.int4)
     carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
     recovered = bridge._bitcast_weight(carrier, jnp.dtype(jnp.int4))
@@ -444,8 +444,6 @@ def test_bitcast_and_dtype_validation():
         bridge._bitcast_weight(
             jnp.zeros((2, 4), dtype=jnp.float8_e4m3fn), jnp.dtype(jnp.int4)
         )
-    with pytest.raises(ValueError, match="acc_dtype"):
-        bridge._resolve_acc_dtype("int32")
 
 
 @pytest.mark.parametrize(

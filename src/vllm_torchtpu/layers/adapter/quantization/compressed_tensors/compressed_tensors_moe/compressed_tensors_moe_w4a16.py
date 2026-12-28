@@ -145,7 +145,6 @@ class VllmCompressedTensorsW4A16MoEMethod(
         group_size = getattr(weight_quant, "group_size", None)
         self.group_size = -1 if group_size is None else int(group_size)
         self.is_transposed = True
-        self._use_routing_moe_layout = False
 
         # State the skipped upstream __init__ would have produced by selecting
         # a GPU/CPU WNA16 backend. The TPU path runs its own GMM kernel and has
@@ -343,7 +342,9 @@ class VllmCompressedTensorsW4A16MoEMethod(
     ) -> None:
         target_device = packed_param.device
         w_raw = self._loaded_data(packed_param).to(target_device)
-        s_raw = self._loaded_data(scale_param).to(target_device)
+        # The loader keeps the checkpoint dtype of the scales for the
+        # routing_moe layout; this layout stores them in the parameter's dtype.
+        s_raw = self._loaded_data(scale_param).to(scale_param.dtype).to(target_device)
 
         if hasattr(packed_param, "_cpu_scratch"):
             delattr(packed_param, "_cpu_scratch")
@@ -382,6 +383,23 @@ class VllmCompressedTensorsW4A16MoEMethod(
 
     def _process_routing_moe_weights(self, layer: "TpuRoutedExperts") -> str:
         """Repacks pre-quantized INT4 weights into Tokamax routing_moe layout."""
+        # A model can pick this layout without TPU_USE_ROUTING_MOE, so the
+        # messages name the knob only when it is set.
+        if fp4 := fp4_moe_requant.resolve_fp4_dtype(envs.MOE_REQUANTIZE_WEIGHT_DTYPE):
+            if envs.TPU_USE_ROUTING_MOE:
+                fp4_moe_requant.refuse_routing_moe(fp4[0])
+            raise ValueError(
+                f"routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE={fp4[0]} "
+                "on pre-quantized compressed-tensors INT4 experts; unset "
+                "MOE_REQUANTIZE_WEIGHT_DTYPE."
+            )
+        if envs.MOE_REQUANTIZE_BLOCK_SIZE is not None:
+            logger.warning_once(
+                "%s ignores MOE_REQUANTIZE_BLOCK_SIZE=%s for pre-quantized "
+                "compressed-tensors INT4 weights.",
+                "TPU_USE_ROUTING_MOE" if envs.TPU_USE_ROUTING_MOE else "routing_moe",
+                envs.MOE_REQUANTIZE_BLOCK_SIZE,
+            )
         if not self.moe.is_act_and_mul:
             raise NotImplementedError(
                 "routing_moe INT4 packing requires fused gate/up (is_act_and_mul=True)."
@@ -457,18 +475,8 @@ class VllmCompressedTensorsW4A16MoEMethod(
             return
 
         if envs.TPU_USE_ROUTING_MOE:
-            if fp4 := fp4_moe_requant.resolve_fp4_dtype(
-                envs.MOE_REQUANTIZE_WEIGHT_DTYPE
-            ):
-                fp4_moe_requant.refuse_routing_moe(fp4[0])
             check_routing_moe_supported(layer)
             moe_routing.validate_linear_ep_placement(layer)
-            if envs.MOE_REQUANTIZE_BLOCK_SIZE is not None:
-                logger.warning_once(
-                    "TPU_USE_ROUTING_MOE ignores MOE_REQUANTIZE_BLOCK_SIZE=%s "
-                    "for pre-quantized compressed-tensors INT4 weights.",
-                    envs.MOE_REQUANTIZE_BLOCK_SIZE,
-                )
             self.enable_routing_moe_weight_carrier()
             activation_str = self._process_routing_moe_weights(layer)
             setattr(

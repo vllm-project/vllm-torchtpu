@@ -76,35 +76,6 @@ ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
 
-_ACC_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
-
-
-def _resolve_weight_quant_dtype(name: str | None) -> jnp.dtype | None:
-    if name is None:
-        return None
-    if not name.strip():
-        raise ValueError(f"Unsupported weight_quant_dtype {name!r}.")
-    dtype = jnp.dtype(name)
-    if not (jnp.issubdtype(dtype, jnp.floating) or jnp.issubdtype(dtype, jnp.integer)):
-        raise ValueError(
-            f"Unsupported weight_quant_dtype {name!r}; expected a numeric dtype."
-        )
-    return dtype
-
-
-def _resolve_acc_dtype(name: str | None) -> jnp.dtype | None:
-    if name is None:
-        return None
-    if not name.strip():
-        raise ValueError(f"Unsupported acc_dtype {name!r}.")
-    dtype = jnp.dtype(name)
-    if dtype not in _ACC_DTYPES:
-        raise ValueError(
-            f"Unsupported acc_dtype {name!r}; expected bfloat16 or float32."
-        )
-    return dtype
-
-
 def _bitcast_weight(weight: jax.Array, quant_dtype: jnp.dtype | None) -> jax.Array:
     if quant_dtype is None or weight.dtype == quant_dtype:
         return weight
@@ -341,8 +312,6 @@ def prebuild_routing_moe(
     """
     if not envs.TPU_USE_ROUTING_MOE:
         return None
-    resolved_w_dtype = _resolve_weight_quant_dtype(weight_quant_dtype)
-    resolved_acc_dtype = _resolve_acc_dtype(acc_dtype)
     check_routing_moe_supported(layer)
     mesh = build_ep_mesh()
     order = ep_rank_order()
@@ -394,8 +363,10 @@ def prebuild_routing_moe(
         remote_scatter,
         use_sp,
         vmem_fraction,
-        weight_quant_dtype=resolved_w_dtype,
-        acc_dtype=resolved_acc_dtype,
+        weight_quant_dtype=(
+            None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
+        ),
+        acc_dtype=None if acc_dtype is None else jnp.dtype(acc_dtype),
     )
 
 

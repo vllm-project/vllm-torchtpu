@@ -39,10 +39,12 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
+    VllmCompressedTensorsW4A16MoEMethod,
+)
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
-from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -800,7 +802,7 @@ def test_moe_block_wires_routing_moe_quant_method(
     qm = _StubRoutingMoEQuantMethod(
         scale_ndim=4, weight_quant_dtype="int4", acc_dtype="float32"
     )
-    assert isinstance(qm, RoutingMoEQuantMethod)
+    assert isinstance(qm, moe_layer.RoutingMoEQuantMethod)
     _, build_calls = _make_stub_block(monkeypatch, quant_method=qm)
     assert qm.carrier_enabled is True
     assert len(build_calls) == 1
@@ -810,25 +812,15 @@ def test_moe_block_wires_routing_moe_quant_method(
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
-def test_resolve_weight_quant_and_acc_dtypes() -> None:
-    assert moe_adapter._resolve_weight_quant_dtype(None) is None
-    assert moe_adapter._resolve_weight_quant_dtype("int4") == jnp.dtype(jnp.int4)
-    assert moe_adapter._resolve_weight_quant_dtype("uint4") == jnp.dtype(jnp.uint4)
-    assert moe_adapter._resolve_weight_quant_dtype("float8_e4m3fn") == jnp.dtype(
-        jnp.float8_e4m3fn
+def test_compressed_tensors_w4_method_is_a_routing_moe_quant_method() -> None:
+    method = VllmCompressedTensorsW4A16MoEMethod(
+        SimpleNamespace(
+            num_bits=4, strategy="group", symmetric=True, actorder=None, group_size=128
+        ),
+        None,
+        SimpleNamespace(),
     )
-    assert moe_adapter._resolve_acc_dtype(None) is None
-    assert moe_adapter._resolve_acc_dtype("float32") == jnp.dtype(jnp.float32)
-    assert moe_adapter._resolve_acc_dtype("bfloat16") == jnp.dtype(jnp.bfloat16)
-
-    with pytest.raises(ValueError, match="weight_quant_dtype"):
-        moe_adapter._resolve_weight_quant_dtype("")
-    with pytest.raises(ValueError, match="numeric dtype"):
-        moe_adapter._resolve_weight_quant_dtype("bool")
-    with pytest.raises(ValueError, match="acc_dtype"):
-        moe_adapter._resolve_acc_dtype("int32")
-    with pytest.raises(ValueError, match="acc_dtype"):
-        moe_adapter._resolve_acc_dtype("float16")
+    assert isinstance(method, moe_layer.RoutingMoEQuantMethod)
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
@@ -855,6 +847,14 @@ def test_merge_acc_dtype_preserves_existing_plan_fields() -> None:
         gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128, acc_dtype=bf16)
     )
     assert moe_adapter._merge_acc_dtype(explicit, f32) == explicit
+
+    scatter_only = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    assert moe_adapter._merge_acc_dtype(
+        scatter_only, f32
+    ) == moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=f32),
+    )
 
 
 @pytest.mark.usefixtures("cpu_model_tests")

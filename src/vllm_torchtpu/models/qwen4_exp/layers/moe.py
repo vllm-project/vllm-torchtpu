@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import torch
 import vllm.envs as vllm_envs
@@ -41,13 +41,28 @@ from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     tp_rank_buffer,
 )
 from vllm_torchtpu.models.qwen4_exp.ops.token_padding import zero_padded_rows
-from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+
+@runtime_checkable
+class RoutingMoEQuantMethod(Protocol):
+    """Quant method that can pack weights for Tokamax routing_moe."""
+
+    def enable_routing_moe_weight_carrier(self) -> None: ...
+
+    @property
+    def routing_moe_scale_ndim(self) -> int | None: ...
+
+    @property
+    def routing_moe_weight_quant_dtype(self) -> str | None: ...
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None: ...
 
 
 def _resolve_scale_ndim(quant_method: object) -> int | None:

@@ -894,10 +894,23 @@ def _setup_routing_moe_w4_layer(
     return method, layer
 
 
+def _load_routing_moe_w4_weights(layer, *, num_experts: int, size: int) -> None:
+    """Stages square INT4 experts with float32 scales through the loader hook."""
+    loader = layer.w13_weight_packed.weight_loader
+    for e in range(num_experts):
+        p1, s1, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        p3, s3, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        p2, s2, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1.float(), "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3.float(), "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2.float(), "w2_weight_scale", "w2", e)
+
+
 def test_routing_moe_int4_zero_requant():
     """Verify zero-requant INT4 packing into Tokamax routing_moe carrier layout."""
-    from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
-
     torch.manual_seed(42)
     num_experts, hidden_size, group_size = 4, 256, 128
     inter_global, tp_size, tp_rank = 512, 2, 1
@@ -911,7 +924,6 @@ def test_routing_moe_int4_zero_requant():
         tp_size=tp_size,
         tp_rank=tp_rank,
     )
-    assert isinstance(method, RoutingMoEQuantMethod)
     assert method.routing_moe_scale_ndim == 4
     assert method.routing_moe_weight_quant_dtype is None
     assert method.routing_moe_acc_dtype is None
@@ -1118,6 +1130,7 @@ def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
         pytest.raises(NotImplementedError, match="linear EP placement"),
     ):
         method.process_weights_after_loading(layer)
+    assert hasattr(layer, "w13_weight_packed")
 
 
 def test_tpu_use_routing_moe_rejects_fp4_requant():
@@ -1133,9 +1146,90 @@ def test_tpu_use_routing_moe_rejects_fp4_requant():
         group_size=128,
         use_ep=True,
     )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
     with (
         patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
         patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
-        pytest.raises(ValueError, match="MOE_REQUANTIZE_WEIGHT_DTYPE"),
+        pytest.raises(
+            ValueError,
+            match="TPU_USE_ROUTING_MOE does not support MOE_REQUANTIZE_WEIGHT_DTYPE",
+        ),
     ):
         method.process_weights_after_loading(layer)
+    assert hasattr(layer, "w13_weight_packed")
+
+
+def test_model_selected_routing_moe_layout_rejects_fp4_requant():
+    """A layout a model selects refuses FP4 requant without naming the env knob."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a16 as w4a16_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+    )
+    method.enable_routing_moe_weight_carrier()
+    with (
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", False),
+        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        pytest.raises(
+            ValueError, match="routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE"
+        ) as excinfo,
+    ):
+        method.process_weights_after_loading(layer)
+    assert "TPU_USE_ROUTING_MOE" not in str(excinfo.value)
+    assert hasattr(layer, "w13_weight_packed")
+
+
+@pytest.mark.parametrize(
+    "env_on, subject", [(False, "routing_moe"), (True, "TPU_USE_ROUTING_MOE")]
+)
+def test_routing_moe_layout_warns_on_ignored_requant_block_size(env_on, subject):
+    """The routing_moe layout warns that MOE_REQUANTIZE_BLOCK_SIZE is ignored."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a16 as w4a16_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+    )
+    _load_routing_moe_w4_weights(layer, num_experts=2, size=256)
+    method.enable_routing_moe_weight_carrier()
+    with (
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
+        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64),
+        patch.object(w4a16_mod.logger, "warning_once") as warn,
+    ):
+        method.process_weights_after_loading(layer)
+    warn.assert_called_once()
+    msg, *args = warn.call_args.args
+    assert msg % tuple(args) == (
+        f"{subject} ignores MOE_REQUANTIZE_BLOCK_SIZE=64 for pre-quantized "
+        "compressed-tensors INT4 weights."
+    )
+    assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+
+
+def test_gmm_layout_stores_scales_in_the_parameter_dtype():
+    """The gmm_v2 layout casts checkpoint-dtype scales to the parameter dtype."""
+    import jax.numpy as jnp
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+    )
+    _load_routing_moe_w4_weights(layer, num_experts=2, size=256)
+    loaded = layer.w13_weight_scale._cpu_scratch.data.clone()
+    assert loaded.dtype == torch.float32
+
+    method._process_single_weight_pair(
+        layer.w13_weight_packed, layer.w13_weight_scale, None, 128, jnp.int4
+    )
+
+    assert layer.w13_weight_scale.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        layer.w13_weight_scale.data,
+        loaded.to(torch.bfloat16).transpose(-2, -1),
+        atol=0,
+        rtol=0,
+    )
