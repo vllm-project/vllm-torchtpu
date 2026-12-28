@@ -123,8 +123,9 @@ def _table():
     return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
 
 
-def _run(args, send):
-    """``send``: None (attention, then the one-hop merge), "raw" or "pairs"."""
+def _run(args, send, **pipeline):
+    """``send``: None (attention, then the one-hop merge), "raw" or "pairs";
+    `pipeline`: the pairs knobs of `msa_dcp_send_merge.spec` (defer, ...)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -141,7 +142,7 @@ def _run(args, send):
             )
             return y[None]
         order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
-        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs")
+        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs", **pipeline)
         sel_rot = jnp.take(ins[0], order, axis=1)
         out, lse, *sent = _attend(
             q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
@@ -196,6 +197,46 @@ def test_send_merge_pairs_close(served, reqs):
     assert ((ref == 0) == (got == 0)).mean() > 0.999
     err = np.abs(got - ref) / np.maximum(np.abs(ref).max(axis=-1, keepdims=True), 1e-30)
     assert err.max() < 2 * 2.0**-8, err.max()
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [4, 24, 36, 56, 64])
+def test_send_merge_pairs_pipeline_same_bits(served, reqs):
+    """32 / 192 / 288 / 448 / 512 tokens: pairs whose non-own steps merge at the next
+    step's end (`DcpSend.defer`), with the first step's merge at its own end
+    (`send_first`), the last non-own step's copies ahead of the kept merge
+    (`early`), or 2 / 8 head chunks: the bits of the pairs merged at each
+    step's end."""
+    args = _inputs(reqs, seed=reqs + 2)
+    jax.clear_caches()
+    ref = _run(args, send="pairs")
+    for pipeline in (
+        dict(defer=True),
+        dict(defer=True, send_first=True),
+        dict(defer=True, early=True),
+        dict(defer=True, send_first=True, early=True),
+        dict(chunks=2),
+        dict(defer=True, send_first=True, early=True, chunks=8),
+    ):
+        got = _run(args, send="pairs", **pipeline)
+        assert np.isfinite(got).all(), pipeline
+        np.testing.assert_array_equal(ref, got, err_msg=str(pipeline))
+
+
+def test_pairs_pipeline_apply(monkeypatch):
+    sm = msa_dcp_send_merge
+    model_plan.pin_value(sm.DEFER_SLOT, "192-512", monkeypatch)
+    model_plan.pin_value(sm.EARLY_SLOT, "288-448", monkeypatch)
+    model_plan.pin_value(sm.CHUNKS_SLOT, "192-256:2;448-448:8", monkeypatch)
+    assert sm.pair_defer_applies(256) and not sm.pair_defer_applies(160)
+    assert sm.pair_early_applies(320) and not sm.pair_early_applies(256)
+    assert not sm.pair_send_first_applies(448)
+    assert sm.pair_chunks(224) == 2 and sm.pair_chunks(448) == 8
+    assert sm.pair_chunks(320) == msa_attention_lse.DCP_PAIR_CHUNKS
+    # Each field only where its send applies.
+    assert sm.spec("x", N, pairs=True, defer=True, early=True).early
+    assert not sm.spec("x", N, pairs=True, early=True).early
+    assert not sm.spec("x", N, defer=True).defer
 
 
 def test_order_ends_with_own_head():

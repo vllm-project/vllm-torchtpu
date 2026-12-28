@@ -57,6 +57,10 @@ BF16, F32 = jnp.bfloat16, jnp.float32
 SLOT = "dcp_send_merge"
 PAIRS_SLOT = "dcp_send_merge_pairs"
 TIGHT_SLOT = "dcp_send_merge_tight_vmem"
+DEFER_SLOT = "dcp_send_merge_pair_defer"
+SEND_FIRST_SLOT = "dcp_send_merge_pair_send_first"
+EARLY_SLOT = "dcp_send_merge_pair_early"
+CHUNKS_SLOT = "dcp_send_merge_pair_chunks"
 DCP = 8
 _LANES = 128
 
@@ -104,6 +108,51 @@ def pairs_apply(num_tokens: int) -> bool:
     token intervals, read at trace time)."""
     spans = _intervals(PAIRS_SLOT, model_plan.value(PAIRS_SLOT))
     return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def _in(slot: str, num_tokens: int) -> bool:
+    """Whether `num_tokens` lies in model_plan slot `slot`'s token intervals
+    (read at trace time)."""
+    spans = _intervals(slot, model_plan.value(slot))
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_defer_applies(num_tokens: int) -> bool:
+    """Whether a pairs step merges a non-own step's blocks at the next
+    step's end (`msa_attention_lse.DcpSend.defer`; dcp_send_merge_pair_defer
+    token intervals)."""
+    return _in(DEFER_SLOT, num_tokens)
+
+
+def pair_send_first_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step still merges and sends its first
+    step's blocks at that step's end (`msa_attention_lse.DcpSend.send_first`;
+    dcp_send_merge_pair_send_first token intervals)."""
+    return _in(SEND_FIRST_SLOT, num_tokens)
+
+
+def pair_early_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step starts its last non-own step's copies
+    before merging the step before, with a merged-block buffer per step
+    (`msa_attention_lse.DcpSend.early`; dcp_send_merge_pair_early token
+    intervals)."""
+    return _in(EARLY_SLOT, num_tokens)
+
+
+def pair_chunks(num_tokens: int) -> int:
+    """Head chunks of a pairs step's exchange with the sibling core at
+    `num_tokens` (`msa_attention_lse.DcpSend.chunks`; dcp_send_merge_pair_chunks
+    ``<lo>-<hi>:<n>`` items separated by ``;``; else
+    `msa_attention_lse.DCP_PAIR_CHUNKS`)."""
+    text = model_plan.value(CHUNKS_SLOT).replace(";", ",")
+    for item in filter(None, (x.strip() for x in text.split(","))):
+        span, sep, n = item.partition(":")
+        lo, _, hi = span.partition("-")
+        if not (sep and n.isdigit() and int(n) > 0 and lo.isdigit() and hi.isdigit()):
+            raise ValueError(f"{CHUNKS_SLOT}={item!r}: want <lo>-<hi>:<n>")
+        if int(lo) <= num_tokens <= int(hi):
+            return int(n)
+    return msa_attention_lse.DCP_PAIR_CHUNKS
 
 
 def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndarray:
@@ -166,10 +215,15 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 
 
 def spec(
-    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True
+    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
+    defer: bool = False, send_first: bool = False, early: bool = False,
+    chunks: int | None = None,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
-        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem
+        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
+        defer=pairs and defer, send_first=pairs and defer and send_first,
+        early=pairs and defer and early,
+        chunks=msa_attention_lse.DCP_PAIR_CHUNKS if chunks is None else chunks,
     )
 
 

@@ -796,6 +796,10 @@ def _dcp_attend(
             msa_dcp_send_merge.spec(
                 axis, dcp, pairs,
                 tight_vmem=msa_dcp_send_merge.tight_vmem_applies(q_all.shape[0]),
+                defer=msa_dcp_send_merge.pair_defer_applies(q_all.shape[0]),
+                send_first=msa_dcp_send_merge.pair_send_first_applies(q_all.shape[0]),
+                early=msa_dcp_send_merge.pair_early_applies(q_all.shape[0]),
+                chunks=msa_dcp_send_merge.pair_chunks(q_all.shape[0]),
             ),
             msa_dcp_send_merge.head_order(
                 rank, rh_table, q_all.shape[1], num_kv_heads, dcp
