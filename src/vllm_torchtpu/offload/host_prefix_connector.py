@@ -180,7 +180,10 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         if self._lazy_mode:
             # Probe knob (Probe BC): store window in multiples of one max-length request.
             scale = int(os.environ.get("VLLM_TPU_HOST_KV_WINDOW_SCALE", "1"))
-            self._target_free = scale * lazy_window_blocks(self.vllm_config, self.kv_cache_config)
+            self._store_window = scale * lazy_window_blocks(self.vllm_config, self.kv_cache_config)
+            # Steps over which one walk of the window is spread (_prepare_lazy_store_specs).
+            self._walk_steps = max(1, int(os.environ.get("VLLM_TPU_HOST_KV_WALK_STEPS", "1")))
+            self._walk_steps_left = 0
 
     def _derive_cpu_config(self, gpu_config, cpu_capacity_bytes):
         """Upstream's host pool config, sized in host blocks.
@@ -197,7 +200,7 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         return super()._derive_cpu_config(gpu_config, device_bytes)
 
     def _prepare_lazy_store_specs(self):
-        """Store the cacheable blocks among the next `_target_free` to be evicted.
+        """Store the cacheable blocks among the next `_store_window` to be evicted.
 
         Upstream walks `_target_free` free-queue nodes per step on from a
         cursor, and sizes that window from the prefix-cacheable groups only.
@@ -205,11 +208,22 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         allocator evicts every group's blocks, and a step that admits a host
         hit allocates the whole prefix at once: on DeepSeek-V4.1 (one cacheable
         group of eight) most cacheable blocks left HBM unstored (Probe BC P at
-        800 users: host hits 0.6% of queried tokens). Walking from the head
-        each step covers exactly the blocks next in line for eviction, so the
-        tier stays exclusive.
+        800 users: host hits 0.6% of queried tokens). Restarting at the head, a
+        walk covers exactly the blocks next in line for eviction, so the tier
+        stays exclusive.
+
+        A block needs one visit between entering the window and reaching the
+        head. Prefill walks ~30K blocks and evicts a few hundred per step, so a
+        walk per step revisits each block ~100 times. `_walk_steps` spreads one
+        walk over that many steps; the window must be several times what they
+        evict.
         """
-        self._cursor = None
+        if self._gpu_block_pool is not None and self._walk_steps_left == 0:
+            free = self._gpu_block_pool.free_block_queue.num_free_blocks
+            self._target_free = cdiv(min(self._store_window, free), self._walk_steps)
+            self._walk_steps_left = self._walk_steps
+            self._cursor = None
+        self._walk_steps_left -= 1
         return super()._prepare_lazy_store_specs()
 
     def _process_store_completion(self, gpu_block_ids, cpu_block_ids, block_meta=None):

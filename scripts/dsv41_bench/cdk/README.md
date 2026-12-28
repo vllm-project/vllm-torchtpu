@@ -40,7 +40,8 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
 own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s, 1aba2b9301): 1,397 at x 184.2
 and 1,413 at x 180.3, errors 0.17% and 0.07%; 1,405 for the 28 chips together. On one D slice and
-12 P ranks (14 chips, 1500 s) expect 1,295 at x 179.7: a short run includes more of the cache fill.
+12 P ranks (14 chips, 1500 s) expect 1,328 at x 179.8 (1,295 before the prefill scheduler's array prompts
+and spread host-cache scan): a short run includes more of the cache fill.
 Before D held both Engram tables in HBM: 1,392 at x 165 on 28 chips. The users fill the prefill hosts'
 420 GiB caches: at 360 GiB the same load gives 1,200.
 

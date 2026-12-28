@@ -167,12 +167,20 @@ def _vllm_config(
 class _Harness:
     """A real scheduler and a worker that moves block content values."""
 
-    def __init__(self, lazy: bool = False, host_block_bytes: int = 0):
+    def __init__(
+        self,
+        lazy: bool = False,
+        host_block_bytes: int = 0,
+        num_blocks: int = NUM_GPU_BLOCKS,
+    ):
         # The engine core hands the scheduler the worker configuration with
         # every `UniformTypeKVCacheSpecs` replaced by one of its leaves.
-        kv_cache_config = generate_scheduler_kv_cache_config([_kv_cache_config()])
+        kv_cache_config = generate_scheduler_kv_cache_config(
+            [_kv_cache_config(num_blocks)]
+        )
         cpu_bytes = HOST_BLOCKS * PAGE_BYTES
         config = _vllm_config(cpu_bytes, lazy, host_block_bytes)
+        config.cache_config.num_gpu_blocks = num_blocks
         register_all_kvcache_specs(config)
         # The engine core of a served instance runs with these patches; one of
         # them wraps vLLM's coordinator factory, which the host pool also uses.
@@ -354,14 +362,22 @@ def test_host_hit_restores_every_covered_block(harness):
     harness.run_until_finished(req_b)
 
 
-def test_lazy_tier_keeps_a_prefix_the_device_evicted():
+@pytest.mark.parametrize("walk_steps, window_scale, num_blocks, churn", [(1, 1, NUM_GPU_BLOCKS, 6), (8, 4, 600, 12)])
+def test_lazy_tier_keeps_a_prefix_the_device_evicted(
+    monkeypatch, walk_steps, window_scale, num_blocks, churn
+):
     # Lazy (exclusive) mode stores a block only when it is next in line for
     # eviction. Every group draws from the one device pool, so the store
     # window must cover all groups' evictions, not only the cacheable ones.
-    harness = _Harness(lazy=True)
+    # A walk spread over 8 steps, as prefill runs it, needs a window several times
+    # the ~230 blocks those steps evict, and a host pool that keeps them all.
+    monkeypatch.setitem(globals(), "HOST_BLOCKS", 4000)
+    monkeypatch.setenv("VLLM_TPU_HOST_KV_WINDOW_SCALE", str(window_scale))
+    monkeypatch.setenv("VLLM_TPU_HOST_KV_WALK_STEPS", str(walk_steps))
+    harness = _Harness(lazy=True, num_blocks=num_blocks)
     prompt_a = list(range(1000, 1200))
     harness.run_until_finished(harness.request("a", prompt_a))
-    for i in range(6):  # 6 x 200 distinct tokens: well past the device pool
+    for i in range(churn):  # x 200 distinct tokens: well past the device pool
         harness.run_until_finished(
             harness.request(f"churn{i}", list(range(10_000 * (i + 1), 10_000 * (i + 1) + 200)))
         )
