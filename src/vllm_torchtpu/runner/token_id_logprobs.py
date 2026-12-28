@@ -232,12 +232,12 @@ def gather_chunk_logprobs(
     row_starts: np.ndarray | None = None,
     row_counts: np.ndarray | None = None,
 ) -> LogprobsTensors:
-    """Dispatch a chunk's logprobs to the top-k, token-id, or mixed graph.
+    """Dispatch a chunk's logprobs to the matching compiled graph.
 
-    Chooses `runner.gather_logprobs` (width `1 + max_logprobs`) when `plan.width == 0`,
-    `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k)
-    when `not plan.include_topk`, and `runner.gather_logprobs_with_token_ids`
-    (width `1 + plan.width`) for mixed batches.
+    With `plan.width == 0`, chooses `gather_sampled_token_logprobs`
+    (`max_num_logprobs == 0`) or `gather_logprobs`; else
+    `gather_logprobs_for_token_ids` (`not plan.include_topk`) or
+    `gather_logprobs_with_token_ids`.
     """
     if plan.width == 0:
         if runner.input_batch.max_num_logprobs == 0:

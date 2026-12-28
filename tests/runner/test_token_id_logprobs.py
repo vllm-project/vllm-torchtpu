@@ -662,3 +662,26 @@ def test_plan_step_caps_plain_topk_max_cols():
     assert token_id_logprobs.plan_step(
         stale_batch, 20, _get_padded_token_len
     ) == token_id_logprobs.StepPlan(max_cols=4)
+
+
+def test_sample_tokens_plain_topk_caps_host_columns():
+    """Plain top-k `sample_tokens` trims host rows to `1 + max_num_logprobs`."""
+    torch.manual_seed(23)
+    logits = torch.randn((4, 64), dtype=torch.bfloat16)
+    model_max_lp = 6
+    batch_max_lp = 4
+    runner = _sample_tokens_runner(
+        [logits],
+        [2],
+        model_config=SimpleNamespace(max_logprobs=model_max_lp),
+    )
+    runner.input_batch.max_num_logprobs = batch_max_lp
+    runner.input_batch.num_logprobs = {"r0": 2, "r1": batch_max_lp}
+    runner.input_batch.logprob_token_ids = {}
+
+    out = run_sample_tokens(runner)
+    assert out.logprobs is not None
+    assert out.logprobs.logprob_token_ids.shape == (2, 1 + batch_max_lp)
+    assert out.logprobs.logprobs.shape == (2, 1 + batch_max_lp)
+    topk_idx = torch.topk(logits[1], batch_max_lp).indices
+    assert out.logprobs.logprob_token_ids[1, 1:].tolist() == topk_idx.tolist()
