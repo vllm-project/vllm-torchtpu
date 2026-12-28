@@ -242,3 +242,152 @@ def test_takes_scale_view():
     # The served shards (3072-8192 tokens over 8 ranks): 64- or 128-row chunks.
     assert all(agm.takes_scale_view(r) for r in (384, 512, 768, 1024))
     assert not agm.takes_scale_view(640)  # 160-row chunks
+
+
+def _kv_norm_inputs(r, seed):
+    """MiniMax-M3's prefill KV columns (k | v | index_q | index_k, one head of
+    128 each) on a qkv of 128 query columns, cos_sin rows [8 r, 64] of
+    distinct positions and a ``1 + w`` table of the 3 normed heads."""
+    rng = np.random.default_rng(seed)
+    pos = rng.permutation(16 * r)[: 8 * r]
+    inv = 1.0 / (1e7 ** (np.arange(0, 64, 2) / 64))
+    ang = pos[:, None] * inv[None, :]
+    cos_sin = jnp.asarray(np.concatenate([np.cos(ang), np.sin(ang)], 1), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal((3, 128)), jnp.float32)
+    return cos_sin, weight
+
+
+@pytest.mark.parametrize("r", [64, 128, 384])
+def test_fused_interpret_norm_rope_epilogue(tpu7x, r):
+    """`qk_norm_rope.RowNormRope` as the epilogue gives the bits of the
+    unfused call followed by `qk_norm_rope.qk_norm_rope_kv` on its KV
+    columns; cos_sin rows of another chunk fail."""
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qknr
+
+    k, nq, d = 256, 128, 128
+    n = nq + 4 * d
+    q, s, w, ws = _inputs(r, k, n, seed=3 * r)
+    cos_sin, weight = _kv_norm_inputs(r, r)
+    tab = agm.layout_table(_devices())
+    interp = pltpu.InterpretParams()
+    if len(jax.devices()) < 8:
+        pytest.skip("needs 8 devices (XLA_FLAGS host device count)")
+    mesh = Mesh(np.array(jax.devices()[:8]), ("x",))
+    table = jnp.concatenate([jnp.ones((1, d), jnp.float32), weight])  # q row unused
+
+    def run(body, cs):
+        f = jax.jit(
+            jax.shard_map(
+                body,
+                mesh=mesh,
+                in_specs=(P("x"), P(), P("x"), P("x"), P("x"), P()),
+                out_specs=P("x"),
+                check_vma=False,
+            )
+        )
+        rank = jnp.arange(8, dtype=jnp.int32).reshape(8, 1)
+        return [np.asarray(o.astype(jnp.float32)) for o in f(q, s, w, ws, rank, cs)]
+
+    def unfused(q, s, w, ws, rank, cs):
+        _, kv = agm.ag_matmul(
+            q, s, w, ws, rank[0], tab, interpret=interp, widths=(nq, 4 * d)
+        )
+        return qknr.qk_norm_rope_kv(
+            kv,
+            cs,
+            table,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=d,
+            eps=1e-6,
+            interpret=True,
+        )
+
+    epi = qknr.RowNormRope(
+        cols=(nq, nq + 2 * d, nq + 3 * d), rows=(0, 1, 2), head_dim=d, eps=1e-6
+    )
+
+    def fused(q, s, w, ws, rank, cs):
+        return agm.ag_matmul(
+            q,
+            s,
+            w,
+            ws,
+            rank[0],
+            tab,
+            interpret=interp,
+            widths=(nq, d, d, d, d),
+            epilogue=epi,
+            row_operands=(cs,),
+            constants=qknr.epilogue_constants(weight, d, 64),
+        )[1:]
+
+    want = run(unfused, cos_sin)
+    got = run(fused, cos_sin)
+    for g, wnt in zip(got, want):
+        np.testing.assert_array_equal(g, wnt)
+    bad = run(fused, jnp.roll(cos_sin, agm.ROW_ALIGN // 2, axis=0))
+    assert not np.array_equal(bad[0], want[0])
+    np.testing.assert_array_equal(bad[1], want[1])  # v passes through
+
+
+@pytest.mark.parametrize("r", [1024, 768, 512])
+def test_norm_rope_epilogue_compiles_for_tpu7x(r):
+    """The served split qkv call (q 1024 | k, v, index_q, index_k) with
+    `qk_norm_rope.RowNormRope` lowers for 8 TensorCores (deviceless tpu7x
+    2x2x1, hidden 6144, scales as the gathered view)."""
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding
+
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qknr
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    devs = topo.devices
+    tab = agm.layout_table(devs)
+    mesh = Mesh(np.array(devs), ("x",))
+    d, nq, k = 128, 1024, 6144
+    epi = qknr.RowNormRope(
+        cols=(nq, nq + 2 * d, nq + 3 * d), rows=(0, 1, 2), head_dim=d, eps=1e-6
+    )
+
+    def body(q, s, w, ws, rk, cs, wt):
+        return agm.ag_matmul(
+            q,
+            s,
+            w,
+            ws,
+            rk[0],
+            tab,
+            widths=(nq, d, d, d, d),
+            epilogue=epi,
+            row_operands=(cs,),
+            constants=qknr.epilogue_constants(wt, d, 64),
+        )
+
+    f = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(P("x"), P(), P("x"), P("x"), P("x"), P("x"), P()),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+    sh = NamedSharding(mesh, P("x"))
+    rep = NamedSharding(mesh, P())
+    args = (
+        jax.ShapeDtypeStruct((8 * r, k), jnp.float8_e4m3fn, sharding=sh),
+        jax.ShapeDtypeStruct(
+            (8 * tp_all_reduce.gather_view(r, 4)[0], 128), jnp.float32, sharding=rep
+        ),
+        jax.ShapeDtypeStruct((8 * k, nq + 4 * d), jnp.float8_e4m3fn, sharding=sh),
+        jax.ShapeDtypeStruct((8 * (nq + 4 * d),), jnp.float32, sharding=sh),
+        jax.ShapeDtypeStruct((8, 1), jnp.int32, sharding=sh),
+        jax.ShapeDtypeStruct((64 * r, 64), jnp.bfloat16, sharding=sh),
+        jax.ShapeDtypeStruct((3, d), jnp.float32, sharding=rep),
+    )
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(*args).compile()

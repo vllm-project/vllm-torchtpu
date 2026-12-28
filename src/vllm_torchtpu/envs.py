@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 3072
+    TPU_MINIMAX_M3_SP_AG_QKV_KV_NORM: bool = True
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
@@ -1405,6 +1406,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # us, 4096 189 -> 123 us). 0 = off.
     "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 3072
+    ),
+    # On the steps whose fused gather + qkv_proj splits the query and KV
+    # columns (TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS), the KV heads' norm +
+    # rope runs inside that call, on each row chunk as it is multiplied
+    # (qk_norm_rope.RowNormRope, same bits), instead of a call of its own
+    # after it, in front of the group KV all-gather. 0 = the separate call.
+    "TPU_MINIMAX_M3_SP_AG_QKV_KV_NORM": env_bool(
+        "TPU_MINIMAX_M3_SP_AG_QKV_KV_NORM", True
     ),
     # Head-parallel steps of at least this many tokens (K29 "kvhm" group
     # gather) send their K/V rows across the DCP group KV all-gather as the

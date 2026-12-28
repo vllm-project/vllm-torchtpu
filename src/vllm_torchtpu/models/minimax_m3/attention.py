@@ -766,6 +766,29 @@ class MiniMaxM3SparseAttention(nn.Module):
         q = self.norm_rope_q_op(q_columns(), cos_sin, weight)
         return q, k, v, index_q, index_k
 
+    def _ag_kv_normed_heads(
+        self, positions: torch.Tensor, rows: "sp_ag_qkv.ShardRows"
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_kv_first_norm_rope` of the split fused gather + qkv_proj, its KV
+        heads normed and roped inside that call
+        (`sp_ag_qkv.ag_qkv_kv_normed`), then the query columns'."""
+        cos_sin, weight = norm_rope_inputs(
+            # The fused call's outputs are bf16: the rope cache's dtype.
+            torch.empty(0, dtype=torch.bfloat16, device=positions.device),
+            positions,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
+            self.rotary_emb,
+            getattr(self, norm_hoist.QK_TABLE, None),
+        )
+        q_cols, k, v, index_q, index_k = sp_ag_qkv.ag_qkv_kv_normed(
+            self, rows, cos_sin, weight
+        )
+        q = self.norm_rope_q_op(q_cols, cos_sin, weight)
+        return q, k, v, index_q, index_k
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -790,17 +813,22 @@ class MiniMaxM3SparseAttention(nn.Module):
         hidden_states None) is qkv_proj's output, already computed
         (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
         ag_split = False
+        heads = None
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
             # The rows' all-gather runs inside qkv_proj (`sp_ag_qkv`), with the
             # query and KV columns as two outputs where `_kv_first` would split.
             tp = get_tensor_model_parallel_world_size()
             num_tokens = hidden_states.q.shape[0] * tp
             ag_split = self.dcp_size > 1 and kv_first_step(num_tokens)
-            if ag_split:
+            if ag_split and sp_ag_qkv.kv_norm_applies(self, num_tokens):
+                heads = self._ag_kv_normed_heads(positions, hidden_states)
+            elif ag_split:
                 q_cols, kv_cols = sp_ag_qkv.ag_qkv(self, hidden_states, split=True)
             else:
                 (qkv,) = sp_ag_qkv.ag_qkv(self, hidden_states, split=False)
-        if ag_split:
+        if heads is not None:
+            q, k, v, index_q, index_k = heads
+        elif ag_split:
             q, k, v, index_q, index_k = self._kv_first_norm_rope(
                 positions, lambda: kv_cols, lambda: q_cols
             )
