@@ -103,6 +103,11 @@ def _runner_bucket(self: Any, so: Any, *args: Any, **kwargs: Any) -> str | None:
     return _sched_bucket(so)
 
 
+def _intake_bucket(self: Any, request: Any, *args: Any, **kwargs: Any) -> str | None:
+    ids = getattr(request, "prompt_token_ids", None)
+    return f"t{ht.pow2(len(ids))}" if ids else None
+
+
 # ---------------------------------------------------------------------------
 # EngineCore process
 # ---------------------------------------------------------------------------
@@ -402,6 +407,21 @@ def _patch_engine_core_class(tracer: ht.HostTracer, state, cfg_text) -> list[str
     ht.wrap_attr(EngineCore, "step_with_batch_queue", "stepbq", names, tid="loop")
     ht.wrap_attr(EngineCore, "post_step", "post", names, tid="loop")
     ht.wrap_attr(EngineCore, "_process_aborts_queue", "aborts", names, tid="loop")
+    # The input thread decodes each request (one msgpack call over the whole
+    # prompt) and prepares it (block hashes, prompt compaction), holding the
+    # GIL the busy loop needs. `intake` is bucketed by prompt tokens; neither
+    # span covers engine_gc's admit freeze, which shows as its gc span.
+    from vllm.v1.serial_utils import MsgpackDecoder
+
+    ht.wrap_attr(MsgpackDecoder, "decode", "decode", names, tid="input")
+    ht.wrap_attr(
+        EngineCore,
+        "preprocess_add_request",
+        "intake",
+        names,
+        tid="input",
+        name_fn=_intake_bucket,
+    )
 
     orig_input = getattr(EngineCore, "_process_input_queue", None)
     if orig_input is not None and not tracer.cfg.excluded("idle"):
@@ -618,5 +638,8 @@ def install_worker(vllm_config: Any, rank: int) -> bool:
         w(OC, "wait_for_save", "off.savewait")
         w(OC, "get_finished", "off.getfin")
         w(OC, "get_transfer_results", "off.xfer")
+    if cfg.gc:
+        install_gc_spans(tracer)
+        names.append("gc")
     _log_installed(tracer, "worker", names)
     return True

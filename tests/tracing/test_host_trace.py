@@ -316,6 +316,44 @@ def test_engine_instance_hooks(tracer_factory):
     assert [p[0] for p in sink.parsed()].count(f"D.req.tok1.{tag}") == 1
 
 
+def test_intake_span_bucketed_by_prompt_tokens(tracer_factory, monkeypatch):
+    from vllm.v1.engine.core import EngineCore
+
+    t, clock, sink = tracer_factory(
+        cfg(period_s=0, min_dur_us=0), pid="D-sched", main_tid="loop"
+    )
+
+    def preprocess_add_request(self, request):
+        clock.advance(40)
+        return request, 0
+
+    # Every attribute the class patch replaces is restored after the test.
+    for attr in (
+        "__init__",
+        "step",
+        "step_with_batch_queue",
+        "post_step",
+        "_process_aborts_queue",
+        "_process_input_queue",
+    ):
+        monkeypatch.setattr(
+            EngineCore, attr, getattr(EngineCore, attr, None), raising=False
+        )
+    monkeypatch.setattr(EngineCore, "preprocess_add_request", preprocess_add_request)
+    monkeypatch.setattr(EngineCore, "_host_trace_patched", False, raising=False)
+    from vllm.v1.serial_utils import MsgpackDecoder
+
+    monkeypatch.setattr(MsgpackDecoder, "decode", MsgpackDecoder.decode)
+    names = hooks._patch_engine_core_class(t, hooks._EngineState(t), "")
+    assert "intake" in names and "decode" in names
+    req = SimpleNamespace(prompt_token_ids=list(range(5000)))
+    assert EngineCore.preprocess_add_request(None, req) == (req, 0)
+    ((name, _, dur, _, tid),) = [p for p in sink.parsed() if ".intake" in p[0]]
+    assert (name, dur, tid) == ("D.intake.t8192", "40", "input")
+    assert MsgpackDecoder(list).decode(b"\x91\x07") == [7]
+    assert ("D.decode", "input") in [(p[0], p[4]) for p in sink.parsed()]
+
+
 def test_future_wait_span(tracer_factory):
     t, clock, sink = tracer_factory(cfg(period_s=0, min_dur_us=0), pid="D-sched")
     fut = Future()

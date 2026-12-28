@@ -70,8 +70,8 @@ class HostTraceConfig:
     exclude: span-name prefixes (without the label) not to wrap at all.
     max_lines_per_s: hard per-process cap; lines past it are dropped.
     fd: file descriptor the lines go to (2 = stderr).
-    gc: EngineCore only: one ``gc.g<gen>`` span per garbage collection
-        (``gc.callbacks``), tid ``gc``.
+    gc: one ``gc.g<gen>`` span per garbage collection (``gc.callbacks``),
+        tid ``gc``, in the EngineCore and in every emitting worker rank.
     """
 
     enabled: bool = False
