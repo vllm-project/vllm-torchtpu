@@ -129,25 +129,73 @@ def test_group_bitwise(monkeypatch, group, opt, raw, ragged, reqs):
         np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
-def test_page_valid_rows_matches_positions():
-    """The scalar per-page bound equals the count of rows whose
-    `key_positions` is below the cached length, for every half."""
+CACHE_LENS = (0, 1, 383, 384, 385, 1290, 1408, 4000, 9000, 20000)
+
+
+def test_valid_rows_matches_positions():
+    """The scalar count equals the count of rows whose `key_positions` is
+    below the cached length, for every half, over a page's blocks and over
+    a window's (consecutive pages' blocks)."""
     for page_blocks, halves in ((1, 1), (2, 2), (4, 2)):
         words = page_blocks // halves
-        page_rows = PAGE * words
-        for head_ranks in (1, 2):
-            for block in (0, 3, 10):
-                for cache_len in (0, 1, 383, 384, 385, 1290, 1408, 4000):
-                    for half in range(halves):
-                        rows = np.arange(page_rows)
-                        th = rows * halves + half
-                        pos = (block + th // PAGE * head_ranks) * PAGE + th % PAGE
-                        want = int(np.sum(pos < cache_len))
-                        assert np.all((pos < cache_len) == (rows < want))
-                        got = int(cda._page_valid_rows(
-                            jnp.int32(block), jnp.int32(cache_len), half, page_size=PAGE,
-                            page_blocks=page_blocks, halves=halves, head_ranks=head_ranks))
-                        assert got == want, (page_blocks, head_ranks, block, cache_len, half)
+        for num_pages in (1, 6):
+            num_blocks = num_pages * page_blocks
+            rows = np.arange(num_pages * PAGE * words)
+            for head_ranks in (1, 2):
+                for block in (0, 3, 10):
+                    for cache_len in CACHE_LENS:
+                        for half in range(halves):
+                            th = rows * halves + half
+                            pos = (block + th // PAGE * head_ranks) * PAGE + th % PAGE
+                            want = int(np.sum(pos < cache_len))
+                            assert np.all((pos < cache_len) == (rows < want))
+                            got = cda._valid_rows(
+                                jnp.int32(block),
+                                jnp.int32(cache_len),
+                                half,
+                                page_size=PAGE,
+                                num_blocks=num_blocks,
+                                halves=halves,
+                                head_ranks=head_ranks,
+                            )
+                            case = (page_blocks, num_pages, head_ranks, block)
+                            assert int(got) == want, (case, cache_len, half)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_many_requests_bitwise(raw):
+    """From `_ATTEND_GROUP3_MIN_REQS` requests on, pagemask's 3 requests per
+    step give the outputs of today's kernel, with contexts both past and
+    within a window."""
+    dcp, window = 4, 1024
+    ctx = [3000, 0, 5, 1500, 4100, 2049, 700, 1025, 9000] * 2
+    ctx = ctx[: cda._ATTEND_GROUP3_MIN_REQS + 2]
+    q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
+    rank = 2
+    cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)
+    kw = dict(
+        head_ranks=head_ranks,
+        max_query_len=Q_BLOCK,
+        sliding_window=window,
+        sm_scale=0.0883883,
+        dcp=dcp,
+        rank=jnp.int32(rank),
+        interpret=True,
+        uniform_blocks=True,
+        raw=raw,
+        k_scale=0.75,
+        v_scale=1.25,
+    )
+    opt = frozenset({"pagemask", "pf3"})
+    ref = cda.attend_cached(q, cache, seq_lens, tables, cu_q, **kw)
+    got = cda.attend_cached(q, cache, seq_lens, tables, cu_q, opt=opt, **kw)
+    live = len(ctx) * Q_BLOCK
+    for a, b in zip(ref, got):
+        a, b = np.asarray(a.astype(jnp.float32)), np.asarray(b.astype(jnp.float32))
+        if a.shape[0] == q.shape[0]:
+            a, b = a[:live], b[:live]
+        assert not np.isnan(a).any()
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
 def test_attend_opt_env(monkeypatch):
