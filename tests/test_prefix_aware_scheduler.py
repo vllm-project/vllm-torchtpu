@@ -26,7 +26,6 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
-from vllm_torchtpu.core.packed_ids import PackedPromptIds
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwareScheduler,
     is_waiting_status,
@@ -429,37 +428,6 @@ def test_no_step_token_cap_with_many_decoders(monkeypatch):
     assert s.max_num_scheduled_tokens == 8192
 
 
-def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
-    """On a kv_consumer, schedule() packs the prompt ids of the step's new
-    requests from 1024 tokens on (and their prefill ids, the same list in
-    vLLM 0.34), and leaves shorter prompts as lists."""
-
-    def text_request(num_tokens):
-        prompt = list(range(num_tokens))
-        return SimpleNamespace(
-            prompt_token_ids=prompt,
-            prefill_token_ids=prompt,
-            mm_features=None,
-            prompt_embeds=None,
-            prompt_is_token_ids=None,
-            sampling_params=SimpleNamespace(
-                thinking_token_budget=None, prompt_logprobs=None, extra_args=None
-            ),
-        )
-
-    s, _ = _make_step_scheduler([], monkeypatch)
-    long_req, short_req = text_request(4096), text_request(100)
-    out = _step_output(scheduled_new_reqs=[long_req, short_req])
-    monkeypatch.setattr(
-        AsyncScheduler, "schedule", lambda self, *a, **k: out, raising=False
-    )
-    assert s.schedule() is out
-    assert isinstance(long_req.prompt_token_ids, PackedPromptIds)
-    assert long_req.prefill_token_ids is long_req.prompt_token_ids
-    assert long_req.prompt_token_ids.tolist() == list(range(4096))
-    assert type(short_req.prompt_token_ids) is list
-
-
 def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     """A decode-leg step that admits the only waiting request, from
     ``kv_holding_waiting``, counts as a step with requests waiting, and the
@@ -517,14 +485,11 @@ def test_a_step_with_requests_only_in_async_kv_waiting_is_waiting(monkeypatch):
     assert s._tm["small_steps_waiting"] == 1
 
 
-@pytest.mark.parametrize(
-    "field", ["scheduled_new_reqs", "preempted_req_ids", "total_num_scheduled_tokens"]
-)
+@pytest.mark.parametrize("field", ["preempted_req_ids", "total_num_scheduled_tokens"])
 def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, field):
-    """schedule() reads the step's new requests, preempted ids and scheduled
-    tokens from vLLM's SchedulerOutput directly, so a renamed field raises
-    instead of silently turning off packing or the ``preempted`` and
-    ``budget`` stops."""
+    """schedule() reads the step's preempted ids and scheduled tokens from
+    vLLM's SchedulerOutput directly, so a renamed field raises instead of
+    silently turning off the ``preempted`` and ``budget`` stops."""
     assert field in {f.name for f in dataclasses.fields(SchedulerOutput)}
     s, seen = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
     s.max_num_active_reqs = 32
@@ -794,8 +759,7 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
 def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, role):
-    """No decoders first, only the first non-empty waiting queue promoted and
-    no packed prompt ids."""
+    """No decoders first, and only the first non-empty waiting queue promoted."""
     s = _init_with(monkeypatch, _kv_transfer_config(role))
     now = time.time()
     queued = [
@@ -820,17 +784,7 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
         _running_request("p1", prompt=10_000, computed=640),
         _running_request("d1", prompt=500, computed=501),
     ]
-    prompt = list(range(4096))
-    new_req = SimpleNamespace(
-        prompt_token_ids=prompt,
-        mm_features=None,
-        prompt_embeds=None,
-        prompt_is_token_ids=None,
-        sampling_params=SimpleNamespace(
-            thinking_token_budget=None, prompt_logprobs=None, extra_args=None
-        ),
-    )
-    out = SimpleNamespace(scheduled_new_reqs=[new_req])
+    out = SimpleNamespace()
     seen = {}
 
     def fake_schedule(self, *args, **kwargs):
@@ -842,4 +796,3 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
     assert seen["running"] == ["p1", "d1"]
     assert [r.request_id for r in s.kv_holding_waiting] == ["hold_warm", "hold_cold"]
     assert [r.request_id for r in s.waiting] == ["cold", "warm"]
-    assert new_req.prompt_token_ids is prompt

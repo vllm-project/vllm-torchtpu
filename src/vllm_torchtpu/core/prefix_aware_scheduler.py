@@ -16,8 +16,8 @@
 Promotes the waiting request with the fewest uncached prompt tokens within a
 lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
 decoders ahead of partial prefills, promotes in both waiting queues, memoises
-prefix-cache lookups across steps, packs long prompt ids and logs telemetry;
-see docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
+prefix-cache lookups across steps and logs telemetry; see
+docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
 vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
 pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
 """
@@ -36,7 +36,6 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
-from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -44,8 +43,6 @@ if TYPE_CHECKING:
 logger = init_logger("vllm." + __name__)
 
 _LOG_EVERY = 1000
-# New requests whose prompt has at least this many tokens ship it packed.
-_PACK_PROMPT_IDS_MIN_TOKENS = 1024
 # Telemetry counts a step of at most this many Mamba blocks of tokens, taken
 # while requests wait, as a small step.
 _SMALL_STEP_BLOCKS = 2
@@ -222,22 +219,6 @@ class PrefixAwareScheduler(AsyncScheduler):
         ):
             self._step_wait_event = reason
 
-    def _maybe_pack_prompt_ids(self, out) -> None:
-        """Ship new requests' prompt ids to the workers as packed int32 (see
-        core/packed_ids.py)."""
-        if getattr(self, "_pack_ids", None) is None:
-            self._pack_ids = True
-            self._pack_ids_min = _PACK_PROMPT_IDS_MIN_TOKENS
-        if not self._pack_ids:
-            return
-        try:
-            pack_new_request_prompt_ids(out, self._pack_ids_min)
-        except Exception:
-            logger.exception(
-                "PrefixAwareScheduler: prompt-id packing failed; disabling it."
-            )
-            self._pack_ids = False
-
     def schedule(self, throttle_prefills: bool = False):
         if not self._is_kv_consumer:
             # Off a decode leg: the warmest-first admission alone.
@@ -259,8 +240,6 @@ class PrefixAwareScheduler(AsyncScheduler):
             # scan (vLLM's own reorder runs only with cache_aware_window set).
             self._select_waiting_queue_for_scheduling()
             out = super().schedule(throttle_prefills)
-            if out.scheduled_new_reqs:
-                self._maybe_pack_prompt_ids(out)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
             self._record_step_telemetry(out, waiting_at_start, stop)
             now = time.monotonic()
