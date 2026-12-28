@@ -19,20 +19,25 @@ from __future__ import annotations
 import gc
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 import torch
+from runner_input_test_utils import _make_runner, _scheduler_output
+from runner_output_test_utils import _host_copy_state, _sample_tokens_runner
+from vllm.sampling_params import SamplingParams
 
-from vllm_torchtpu.runner import gc_worker
+from vllm_torchtpu.runner import gc_worker, min_tokens
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _reqvec_batched_arange
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
+    AsyncPreResults,
     AsyncTPUCopyState,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 
@@ -143,6 +148,83 @@ class TestGcWorker:
             )
             assert getattr(dummy_runner, expected_branch).call_count == period
             assert getattr(dummy_runner, other_branch).call_count == 0
+        finally:
+            gc_worker._reset_for_tests()
+            gc.set_threshold(*saved_thresh)
+
+    @pytest.mark.parametrize("async_scheduling", [True, False])
+    def test_sample_tokens_advances_gc_worker_only_when_async(
+        self, monkeypatch, async_scheduling
+    ):
+        saved_thresh = gc.get_threshold()
+        gc_worker._reset_for_tests()
+        try:
+            monkeypatch.setattr(gc_worker, "DEFAULT_PERIOD_STEPS", 4)
+            assert gc_worker.start(self._worker(enabled=True)) is not None
+
+            runner = _sample_tokens_runner(
+                [torch.tensor([[0.1, 0.9]])],
+                [1],
+                scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+            )
+            monkeypatch.setattr(
+                "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+                lambda: False,
+            )
+            with patch.object(
+                AsyncTPUCopyState,
+                "from_device_chunks",
+                side_effect=_host_copy_state,
+            ):
+                TPUModelRunner.sample_tokens(runner, None)
+
+            assert gc_worker._W.steps == (1 if async_scheduling else 0)
+        finally:
+            gc_worker._reset_for_tests()
+            gc.set_threshold(*saved_thresh)
+
+    def test_update_states_untracks_new_request_token_lists(self):
+        saved_thresh = gc.get_threshold()
+        gc_worker._reset_for_tests()
+        try:
+            assert gc_worker.start(self._worker(enabled=True)) is not None
+
+            req_state = SimpleNamespace(
+                output_token_ids=[10, 11],
+                prompt_token_ids=[1, 2, 3],
+            )
+            assert gc.is_tracked(req_state.output_token_ids)
+            assert gc.is_tracked(req_state.prompt_token_ids)
+
+            runner = object.__new__(TPUModelRunner)
+            runner._min_tokens = min_tokens.MinTokensTracker()
+            runner._mamba_state_pos = {}
+            runner._mamba_slot_by_req_id = {}
+            runner._free_mamba_slots = []
+            runner._mamba_offset_seeded = set()
+            runner._pre_async_results = None
+            runner._bounded_replay = None
+            runner._thinking_budget = None
+            runner._trace_replay = None
+            runner._install_spec_token_room_guard = lambda: None
+            runner.requests = {"r_new": req_state}
+
+            new_req = SimpleNamespace(
+                req_id="r_new",
+                sampling_params=SamplingParams(max_tokens=4),
+            )
+            scheduler_output = SimpleNamespace(
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+                kv_cache_block_copies=None,
+                scheduled_new_reqs=[new_req],
+            )
+            with patch.object(GPUModelRunner, "_update_states", return_value=None):
+                TPUModelRunner._update_states(runner, scheduler_output)
+
+            assert not gc.is_tracked(req_state.output_token_ids)
+            assert not gc.is_tracked(req_state.prompt_token_ids)
+            assert gc_worker._W.untracked == 2
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)
@@ -278,6 +360,48 @@ class TestUnifiedReqvec:
         assert runner.input_batch.num_tokens_no_spec.tolist() == [3, 2]
         assert runner.input_batch.token_ids_cpu[0, 1:3].tolist() == [101, 102]
         assert runner.input_batch.token_ids_cpu[1, 1:2].tolist() == [201]
+
+    def test_prepare_inputs_subtracts_rejected_positions_and_seq_lens(self):
+        # 4 requests; chunk starting at start_index=1 has scheduled [4, 2, 4]
+        # (req1, req2, req3). req1->prev row 1 (rejected=1), req2 unmapped
+        # (new request, rejected=0), req3->prev row 0 (rejected=2).
+        runner = _make_runner(
+            num_computed_tokens=[10, 20, 30, 40],
+            prompt_tokens=[8, 16, 24, 32],
+            scheduled_tokens=[2, 4, 2, 4],
+            token_paddings=[16],
+            pcp_size=1,
+            max_num_reqs=4,
+        )
+        runner.num_reqs_max_model_len = 4
+        runner.scheduler_config.async_scheduling = True
+        runner.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+        runner._pre_async_results = AsyncPreResults(
+            req_ids=["req3", "req1"],
+            next_tokens_tpu=torch.zeros((2, 4), dtype=torch.int32),
+            request_seq_lens=[],
+            discard_sampled_tokens_req_indices=[],
+            req_id_to_index_copy={"req3": 0, "req1": 1},
+            spec_decode_num_rejected_tokens=torch.tensor([2, 1], dtype=torch.int32),
+        )
+
+        TPUModelRunner._prepare_inputs(runner, _scheduler_output([2, 4, 2, 4]), 1, 0, 0)
+
+        # seq_lens: req1=20+4-1=23, req2=30+2=32, req3=40+4-2=42.
+        assert runner._attn_metadata_builder_ctx.seq_lens[:3].tolist() == [23, 32, 42]
+        # position_ids: req1=[19,20,21,22], req2=[30,31], req3=[38,39,40,41].
+        assert runner.position_ids[:10].tolist() == [
+            19,
+            20,
+            21,
+            22,
+            30,
+            31,
+            38,
+            39,
+            40,
+            41,
+        ]
 
 
 class TestInputBatchRefreshMetadata:

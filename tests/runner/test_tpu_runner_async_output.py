@@ -438,6 +438,20 @@ def test_from_device_chunks_copies_logprobs_and_waits_for_them(monkeypatch):
         AsyncTPUCopyState.from_device_chunks(tokens, [5], logprobs=[short])
 
 
+def test_from_device_chunks_propagates_serialize_wait(monkeypatch):
+    event = MagicMock()
+    monkeypatch.setattr(
+        torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
+    )
+    tokens = [torch.zeros((4, 1), dtype=torch.int32)]
+
+    state_ser = AsyncTPUCopyState.from_device_chunks(tokens, [2], serialize_wait=True)
+    state_def = AsyncTPUCopyState.from_device_chunks(tokens, [2])
+
+    assert state_ser.serialize_wait is True
+    assert state_def.serialize_wait is False
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("num_logprobs", [0, 2])
 @pytest.mark.parametrize("real_rows", [[5], [8, 3]])
