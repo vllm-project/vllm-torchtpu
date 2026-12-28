@@ -101,7 +101,15 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 ### Worker CPU pinning
 
-`--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+`--additional-config '{"tpu_cpu_pinning": ...}'` (default `false`) pins each worker's threads after warmup. Accepts a `bool` (`true` = `{"mode": "numa"}`, `false` = `{"mode": "off"}`) or a JSON object with keys:
+
+- `mode`: `"off"` (default), `"numa"` (chip NUMA node CPUs), `"slice"` (disjoint per-worker physical core slices), or `"core"` (dedicated physical core per worker step thread, with EngineCore and API servers kept off step cores).
+- `reserve` (`int`, default `2`): physical cores per NUMA node left free by worker slices in `"slice"` mode.
+- `engine` (`str`, default `"off"`): `"off"`, `"reserved"`, or `"reserved:<node>"`; in `"slice"` mode with a multiprocess executor (unsupported with `uni`), pins EngineCore and API-server processes to the reserved cores.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages` + `numa_set_preferred`).
+- `skip_cpus` (`str`, default `""`): CPU list (e.g. `"0"` or `"0-23"`) whose physical cores are omitted from worker slices and the engine reserve while keeping each slice's size.
+
+A model directory can turn `tpu_cpu_pinning` on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` or `{"mode": "off"}` then turns it off. Unknown keys or invalid types/values fail at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
 ### Deferred KV connector initialization
 
@@ -154,6 +162,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 ### Dense sequence parallelism
 
 `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) enables sequence parallelism for dense tensor-parallel decoder layers (the dense counterpart of `TPU_MOE_SEQUENCE_PARALLEL`), wired for dense Gemma 4 with per-channel or per-tensor FP8 linears. On padded buckets with `>= 128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, norms and dynamic FP8 row quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next linear. A non-bool value fails at startup; startup also rejects `TP=1`, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, and any speculative decoding method other than `ngram`. Non-Gemma 4 models log a warning and ignore the setting. Off by default until KV-shared, MoE, PLE, and unquantized Gemma 4 variants are supported.
+
+### Pre-MLP fused RMSNorm + FP8 quantization
+
+`--additional-config '{"tpu_fused_rmsnorm_fp8": true}'` (default `false`), Gemma 4 on TPU v7x only, runs the pre-MLP `RMSNorm` and dynamic per-row FP8 quantization of `gate_up_proj`'s input in one Pallas kernel for padded token buckets of at least 512 rows. A non-bool value fails at startup. Buckets that `TPU_FP8_LINEAR_W8A16_MAX_ROWS` keeps in bf16, and buckets above 8192 rows on narrow output shards (`N < 6144`), stay unfused. Layers whose `rms_norm` IR priority does not start with `tpu` (for example `--kernel-config` putting `native` first), whose `RMSNorm` does not dispatch to `forward_oot` (for example `compilation_config.custom_ops` containing `none` or `-RMSNorm`), or whose weights are not per-channel/per-tensor `float8_e4m3fn` in `(k, n)` layout (including block-scaled FP8 weights whose scale is not 1-D, non-FP8 / `int8` weights, or unflipped weights), stay unfused with a warning. Non-Gemma 4 models, non-v7x chips, `VLLM_BATCH_INVARIANT=1`, LoRA, and custom decoder forwards (such as `tpu_dense_sequence_parallel`) log a warning and keep the unfused path; speculative drafters stay unfused. Output is close to, but not bit-identical with, the unfused path.
 
 ### MoE remote scatter
 

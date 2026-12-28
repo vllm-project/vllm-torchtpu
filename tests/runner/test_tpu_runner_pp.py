@@ -13,17 +13,22 @@
 # limitations under the License.
 """Pipeline-parallel paths of TPUModelRunner."""
 
+from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
+from vllm.distributed import parallel_state
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 
+from vllm_torchtpu import utils
 from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
 from vllm_torchtpu.core.pp_chunks import chunk_buckets, chunk_granularity
+from vllm_torchtpu.distributed import pp_slices
 from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserve_bytes
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
@@ -487,3 +492,246 @@ class TestBufferedStepPosting:
         handoff = MagicMock(spec=PPBuffered)
         assert self._run(handoff, tokens=0) is EMPTY_MODEL_RUNNER_OUTPUT
         handoff.begin_step.assert_not_called()
+
+
+class TestWarmupBarrier:
+    """Pipeline warmup barriers drain the device then synchronize all stages."""
+
+    @pytest.fixture
+    def barrier_events(self, monkeypatch):
+        events: list[tuple] = []
+        monkeypatch.setattr(
+            tpu_runner, "synchronize_device", lambda: events.append(("sync",))
+        )
+        monkeypatch.setattr(
+            tpu_runner.utils,
+            "world_barrier",
+            lambda what="world barrier": events.append(("barrier", what)),
+        )
+        monkeypatch.setattr(tpu_runner, "_suspend_kv_transfer_group", nullcontext)
+        return events
+
+    @staticmethod
+    def _make_mtp_runner(events, pp=4, fail_at=None):
+        def warmup_one(P, quiet=False):
+            events.append(("warmup", P, quiet))
+            return fail_at != P
+
+        runner = object.__new__(TPUModelRunner)
+        runner.enforce_eager = False
+        runner.speculative_config = object()
+        runner.parallel_config = SimpleNamespace(
+            pipeline_parallel_size=pp, prefill_context_parallel_size=1
+        )
+        runner.max_model_len = 1024
+        runner.scheduler_config = SimpleNamespace(max_num_batched_tokens=512)
+        runner.num_tokens_paddings = [64, 128]
+        runner.num_xla_graphs = 0
+        runner._precompile_timed = lambda _name: nullcontext()
+        runner._warmup_one_mtp_prefill = warmup_one
+        return runner
+
+    def test_handoff_warmup_runs_barrier_before_forwards(self, barrier_events):
+        runner = object.__new__(TPUModelRunner)
+        runner._pp_handoff = object()
+        runner.num_tokens_paddings = [16, 32]
+        runner.num_reqs_max_model_len = 1
+        runner.max_num_blocks_per_req = 1
+        runner.most_model_len = None
+        runner._dummy_run = lambda num_tokens, *_a, through_handoff=False, **_kw: (
+            barrier_events.append(("dummy", num_tokens, through_handoff))
+        )
+
+        runner._warmup_handoff_forwards()
+
+        assert barrier_events == [
+            ("sync",),
+            ("barrier", "pipeline hand-off warmup"),
+            ("dummy", 16, True),
+            ("dummy", 32, True),
+            ("sync",),
+        ]
+
+    def test_mtp_prefill_warmup_runs_barrier_per_prompt_length(
+        self, monkeypatch, barrier_events
+    ):
+        monkeypatch.setenv("SPEC_WARMUP", "1")
+        runner = self._make_mtp_runner(barrier_events)
+
+        runner._warmup_mtp_prefill()
+
+        assert barrier_events == [
+            ("sync",),
+            ("barrier", "pipeline MTP prefill warmup P=64"),
+            ("warmup", 64, False),
+            ("sync",),
+            ("barrier", "pipeline MTP prefill warmup P=128"),
+            ("warmup", 128, False),
+        ]
+
+    def test_mtp_prefill_warmup_skips_barrier_without_pipeline(
+        self, monkeypatch, barrier_events
+    ):
+        monkeypatch.setenv("SPEC_WARMUP", "1")
+        runner = self._make_mtp_runner(barrier_events, pp=1)
+
+        runner._warmup_mtp_prefill()
+
+        assert barrier_events == [("warmup", 64, True), ("warmup", 128, True)]
+
+    def test_mtp_prefill_warmup_refuses_on_failed_prompt(
+        self, monkeypatch, barrier_events
+    ):
+        monkeypatch.setenv("SPEC_WARMUP", "1")
+        runner = self._make_mtp_runner(barrier_events, fail_at=128)
+
+        with pytest.raises(RuntimeError, match="MTP prefill warmup failed at P=128"):
+            runner._warmup_mtp_prefill()
+
+        assert barrier_events == [
+            ("sync",),
+            ("barrier", "pipeline MTP prefill warmup P=64"),
+            ("warmup", 64, False),
+            ("sync",),
+            ("barrier", "pipeline MTP prefill warmup P=128"),
+            ("warmup", 128, False),
+        ]
+
+    def test_barrier_timer_starts_after_device_sync_and_logs(
+        self, monkeypatch, barrier_events
+    ):
+        lines: list[str] = []
+        ticks = iter([10.0, 12.5])
+        monkeypatch.setattr(
+            tpu_runner,
+            "synchronize_device",
+            lambda: barrier_events.append(("sync",)),
+        )
+        monkeypatch.setattr(
+            tpu_runner.time,
+            "perf_counter",
+            lambda: (barrier_events.append(("tick",)), next(ticks))[1],
+        )
+        monkeypatch.setattr(
+            tpu_runner,
+            "logger",
+            SimpleNamespace(info=lambda fmt, *args: lines.append(fmt % args)),
+        )
+
+        runner = object.__new__(TPUModelRunner)
+        runner._pp_warmup_barrier("hand-off warmup")
+
+        assert barrier_events == [
+            ("sync",),
+            ("tick",),
+            ("barrier", "pipeline hand-off warmup"),
+            ("tick",),
+        ]
+        assert lines == [
+            "Pipeline hand-off warmup barrier: waited 2.5 s for the other stages"
+        ]
+
+    def test_world_barrier_uses_world_group_and_wraps_timeout(self, monkeypatch):
+        monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+        monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(
+            parallel_state, "model_parallel_is_initialized", lambda: True
+        )
+
+        calls: list[str] = []
+        group = SimpleNamespace(
+            world_size=4,
+            cpu_timeout=timedelta(seconds=300),
+            barrier=lambda: calls.append("barrier"),
+        )
+        monkeypatch.setattr(parallel_state, "get_world_group", lambda: group)
+
+        utils.world_barrier("pipeline hand-off warmup")
+        assert calls == ["barrier"]
+
+        def _timeout():
+            raise RuntimeError("gloo timeout")
+
+        group.barrier = _timeout
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "pipeline hand-off warmup within 300 s"
+                ".*--cpu-distributed-timeout-seconds"
+            ),
+        ):
+            utils.world_barrier("pipeline hand-off warmup")
+
+    def test_world_barrier_uses_sliced_engine_queues(self, monkeypatch):
+        store = MagicMock()
+        queues = pp_slices.EngineQueues(
+            store,
+            rank=0,
+            world_size=4,
+            local_world_size=2,
+            timeout=timedelta(seconds=90),
+        )
+        calls: list[str] = []
+        monkeypatch.setattr(queues, "barrier", lambda: calls.append("sliced"))
+        monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", queues)
+        monkeypatch.setattr(
+            parallel_state,
+            "get_world_group",
+            lambda: pytest.fail("sliced pipeline must not use slice-local world group"),
+        )
+
+        utils.world_barrier("pipeline hand-off warmup")
+        assert calls == ["sliced"]
+
+        def _timeout():
+            raise TimeoutError("store timeout")
+
+        monkeypatch.setattr(queues, "barrier", _timeout)
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "pipeline hand-off warmup within 90 s"
+                ".*--cpu-distributed-timeout-seconds"
+            ),
+        ):
+            utils.world_barrier("pipeline hand-off warmup")
+
+    @pytest.mark.parametrize(
+        ("dist_available", "dist_initialized", "mp_initialized", "world_size"),
+        [
+            pytest.param(False, True, True, 4, id="dist-unavailable"),
+            pytest.param(True, False, True, 4, id="dist-uninitialized"),
+            pytest.param(True, True, False, 4, id="mp-uninitialized"),
+            pytest.param(True, True, True, 1, id="single-rank"),
+        ],
+    )
+    def test_world_barrier_returns_without_barrier_when_not_multi_rank(
+        self,
+        monkeypatch,
+        dist_available,
+        dist_initialized,
+        mp_initialized,
+        world_size,
+    ):
+        monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+        monkeypatch.setattr(torch.distributed, "is_available", lambda: dist_available)
+        monkeypatch.setattr(
+            torch.distributed, "is_initialized", lambda: dist_initialized
+        )
+        monkeypatch.setattr(
+            parallel_state, "model_parallel_is_initialized", lambda: mp_initialized
+        )
+        barrier_calls: list[str] = []
+        monkeypatch.setattr(
+            parallel_state,
+            "get_world_group",
+            lambda: SimpleNamespace(
+                world_size=world_size,
+                cpu_timeout=timedelta(seconds=300),
+                barrier=lambda: barrier_calls.append("barrier"),
+            ),
+        )
+
+        utils.world_barrier("pipeline hand-off warmup")
+        assert barrier_calls == []

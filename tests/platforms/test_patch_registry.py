@@ -240,6 +240,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_dcp_fine_prefix_hits",
         "patch_internal_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
+        "patch_prompt_end_cut",
         "_patch_vllm_offloading_config_build",
         "_patch_vllm_offload_all_ranks_kv_bytes",
         "_patch_vllm_offload_fine_prefix_alignment",
@@ -249,6 +250,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "patch_newreq_blkarr",
+        "patch_spin_until_readable",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
@@ -266,6 +268,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_dense_sequence_parallel",
         "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
+        "maybe_patch_gemma4_rmsnorm_fp8",
     ]
     gemma4_patch_entry = next(
         p
@@ -283,6 +286,11 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_dp_encoder_entry.target.startswith("vllm_torchtpu.models.gemma4.")
     assert gemma4_dp_encoder_entry.model_config is True
     assert gemma4_dp_encoder_entry.vllm_config is False
+    gemma4_rmsnorm_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_rmsnorm_fp8")
+    )
+    assert gemma4_rmsnorm_entry.model_config is True
+    assert gemma4_rmsnorm_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
