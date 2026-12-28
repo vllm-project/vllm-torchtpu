@@ -5300,6 +5300,47 @@ def test_precompile_timed_and_sample_tokens_share_dynamo_trace():
     assert counter.frame_count == 1
 
 
+def test_precompile_compute_selected_logits_includes_spec_verify_rows(monkeypatch):
+    """_precompile_compute_selected_logits widens row paddings for spec verify."""
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+
+    monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
+
+    def _run(num_spec_tokens: int) -> list[tuple[int, int]]:
+        seen: list[tuple[int, int]] = []
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_spec_tokens)
+                if num_spec_tokens > 0
+                else None
+            ),
+            max_num_reqs=128,
+            num_reqs_paddings=[8, 16, 32, 64, 128],
+            num_tokens_paddings=[128, 512],
+            _hidden_states_dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+            _precompile_timed=lambda _name: contextlib.nullcontext(),
+            compute_selected_logits=lambda h, idx: (
+                seen.append((h.shape[0], idx.shape[0])),
+                torch.zeros((idx.shape[0], 4), dtype=h.dtype),
+            )[1],
+        )
+        TPUModelRunner._precompile_compute_selected_logits(runner)
+        return seen
+
+    seen_nospec = _run(0)
+    assert max(r for _, r in seen_nospec) == 128
+    assert (512, 256) not in seen_nospec
+    assert (512, 512) not in seen_nospec
+
+    seen_spec = _run(3)
+    assert (128, 128) in seen_spec
+    assert max(r for t, r in seen_spec if t == 128) == 128
+    assert (512, 256) in seen_spec
+    assert (512, 512) in seen_spec
+
+
 def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monkeypatch):
     """_precompile_substitute_placeholder_token warms [num_reqs, 1] int64
     next_tokens matching selected_token_ids parked by non-spec sample_tokens,

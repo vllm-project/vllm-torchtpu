@@ -8236,20 +8236,29 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        spec_tokens = int(
+            getattr(self.speculative_config, "num_speculative_tokens", 0) or 0
+        )
+        max_rows = self.max_num_reqs * (1 + spec_tokens)
+        row_paddings = (
+            _get_req_paddings(min_req_size=MIN_NUM_SEQS, max_req_size=max_rows)
+            if spec_tokens > 0
+            else self.num_reqs_paddings
+        )
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
+                for num_reqs in row_paddings:
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                    if num_reqs >= min(num_tokens, max_rows):
                         break
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
