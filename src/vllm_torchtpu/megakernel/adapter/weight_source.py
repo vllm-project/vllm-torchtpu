@@ -18,15 +18,18 @@ Walks live vLLM `torch.nn.Module` decoder backbones using the `HFParamDecl` and
 `VLLMAlias` declarations on each megakernel `Module` and packs per-rank weights
 via `vllm_torchtpu.megakernel.core.weights.load_weights`:
 - When `ex.stack_e` is `False` (default for serving), dynamic routed-expert
-  weights (`e13`, `e2` — ~45.0 GiB / 48.3 GB per rank at `R=8` for 60 layers)
-  are passed through as their original 3D `torch.nn.Parameter` base buffers
-  (`e13[l].data_ptr() == w13.data_ptr()`), avoiding duplicate expert HBM
-  allocations; the 3D -> 4D reshape happens as a zero-copy XLA bitcast inside
-  `cache.make_flat_pooled_step`.
+  weights (`e13`, `e2`) are passed through as their original 3D
+  `torch.nn.Parameter` base buffers (`e13[l].data_ptr() == w13.data_ptr()`),
+  avoiding duplicate expert HBM allocations. Inside
+  `megakernel.core.kernel.unpack_local_weight` (called by
+  `cache_flat.run_local` / `cache_flat.make_flat_pooled_step`), the merged
+  3D -> 4D tile reshape (`[EW, nt * tk, N] -> [EW, nt, tk, N]`) keeps `tk`
+  aligned to a multiple of 128 (`planner.k_tile`, matching TPU HBM sublane
+  tile sizes) so XLA:TPU lowers it to a `bitcast` rather than a copy.
 - Non-expert layer weights are stacked across layers into contiguous base
-  buffers (`storage_offset() == 0`, `_is_view() is False`) required by the
-  single-call megakernel so `torch_tpu` never emits `tt_jit_execute_as_strided`
-  copies on compiled steps.
+  buffers (`storage_offset() == 0`, `_is_view() is False`, storage size equal
+  to logical size) so `torch_tpu` does not emit per-step
+  `tt_jit_execute_as_strided` copies on compiled forwards.
 
 No `megakernel` library imports at module level: the library's weight
 packing (`megakernel.core.weights`) and the MoE expert-copy helper
@@ -52,7 +55,22 @@ if TYPE_CHECKING:
     from vllm_torchtpu.megakernel.core.weights import ArrayOps
 
 
+# Copy of `vllm_torchtpu.layers.adapter.linear_common.WEIGHT_FLIPPED_ATTR`
+# (cannot be imported here without crossing the adapter import boundary;
+# parity is pinned by `test_weight_source.py`).
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
+
+# Float8 dtypes materialized through bfloat16 in `_fresh_buffer` (matching
+# `vllm_torchtpu.utils.fresh_buffer`; torch_tpu has no float8 `add` kernel).
+_FLOAT8_DTYPES = frozenset(
+    {
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e8m0fnu,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+    }
+)
 
 
 _TORCH_DTYPE_MAP: dict[Any, torch.dtype] = {
@@ -71,14 +89,38 @@ def _to_torch_dtype(dtype: Any) -> torch.dtype:
 
 def _need(cond: bool, msg: str) -> None:
     if not cond:
-        raise ValueError(f"megakernel.adapter.weight_collector: {msg}")
+        raise ValueError(f"megakernel.adapter.weight_source: {msg}")
+
+
+def _is_owned_buffer(x: torch.Tensor) -> bool:
+    """True if `x` is a contiguous, zero-offset base buffer of its storage."""
+    if x._is_view() or x.storage_offset() != 0 or not x.is_contiguous():
+        return False
+    return x.untyped_storage().nbytes() == x.numel() * x.element_size()
+
+
+def _fresh_buffer(x: torch.Tensor, *, force_tpu_op: bool = False) -> torch.Tensor:
+    """Inlined `vllm_torchtpu.utils.fresh_buffer` (keeps adapter import-portable).
+
+    On TPU, `torch.empty(...).copy_(x)` or a plain `clone()` of a view may
+    alias the view's base storage and trigger per-step `tt_jit_as_strided`
+    programs; a real op (bfloat16 round-trip for float8, `+ 0` otherwise)
+    forces a fresh device buffer of `x`'s logical shape.
+    """
+    out = torch.clone(x, memory_format=torch.contiguous_format)
+    if force_tpu_op or out.device.type == "tpu":
+        if out.dtype in _FLOAT8_DTYPES:
+            out = out.to(torch.bfloat16).to(out.dtype)
+        else:
+            out = out + 0
+    return out
 
 
 def _own(x: torch.Tensor) -> torch.Tensor:
-    """Return `x` as a contiguous base buffer (`storage_offset() == 0`, not a view)."""
-    if not x._is_view() and x.storage_offset() == 0 and x.is_contiguous():
+    """Return `x` as a contiguous base buffer owning its exact storage."""
+    if _is_owned_buffer(x):
         return x
-    return torch.empty(x.shape, dtype=x.dtype, device=x.device).copy_(x)
+    return _fresh_buffer(x)
 
 
 def _stack(xs: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -202,14 +244,12 @@ def _find_routed_experts(mlp: Any) -> Any | None:
 
 def get_routed_experts(mlp: Any) -> Any:
     """Locate both expert weights on a direct module or a wrapped vLLM MLP."""
-    from vllm_torchtpu.megakernel.core.errors import MegakernelLayoutError
-
     target = _find_routed_experts(mlp)
-    if target is not None:
-        return target
-    raise MegakernelLayoutError(
-        f"cannot locate routed experts (w13_weight/w2_weight) on {type(mlp).__name__}"
+    _need(
+        target is not None,
+        f"cannot locate routed experts (w13_weight/w2_weight) on {type(mlp).__name__}",
     )
+    return target
 
 
 def _get_attr_or_scale_variant(obj: Any, leaf: str) -> tuple[str, Any] | None:
@@ -381,6 +421,35 @@ class VLLMWeightSource:
                 )
                 assert s_raw is not None
                 s_buf = _expert_scale(s_raw, w, alias.source).float()
+            else:
+                # Bind live 3D bf16 fused expert Parameters directly (like fp8)
+                # when already sharded and target dtypes match, avoiding the
+                # slice + concat copy into a new HBM buffer.
+                f_grp = d0.transform.fuse_into
+                if (
+                    alias.already_sharded
+                    and not alias.scale_targets
+                    and f_grp is not None
+                    and fuse_groups is not None
+                    and tuple(d.name for d in target_decls) == fuse_groups.get(f_grp)
+                    and all(
+                        d.transform.pad is None and _to_torch_dtype(d.dtype) == w.dtype
+                        for d in target_decls
+                    )
+                ):
+                    split_axis = (
+                        alias.shard_axis if alias.shard_axis is not None else -1
+                    )
+                    norm_ax = split_axis % w.ndim
+                    exp_w = sum(
+                        target_axis_widths(d, R, split_axis)[1] for d in target_decls
+                    )
+                    _need(
+                        w.shape[norm_ax] == exp_w,
+                        f"Alias {alias.source!r} (already_sharded=True) axis "
+                        f"{split_axis} width {w.shape[norm_ax]} != expected {exp_w}",
+                    )
+                    return {f_grp: w}
             w_buf = w
         elif len(target_decls) == 1 and len(d0.shape) == 1:
             w_buf = w.reshape(-1)
@@ -439,7 +508,12 @@ class VLLMWeightSource:
 
         candidates = [al.source for al in decl.vllm_aliases] + [decl.hf_name]
         for cand in candidates:
-            for path in (cand, cand.removeprefix("model.")):
+            paths = (
+                (cand, cand.removeprefix("model."))
+                if cand.startswith("model.")
+                else (cand,)
+            )
+            for path in paths:
                 res = _walk_attr(self._backbone, path)
                 if res is not None:
                     val = res[2]
@@ -451,8 +525,9 @@ class VLLMWeightSource:
                     if not isinstance(raw_t, torch.Tensor):
                         continue
                     t = cast(torch.Tensor, raw_t).detach()
-                    self._dev = t.device
-                    self._ops._dev = t.device
+                    if self._dev is None:
+                        self._dev = t.device
+                        self._ops._dev = t.device
                     if decl.vllm_aliases and decl.transform.shard_axis is not None:
                         res_slice = slice_alias_targets(
                             self._ops,
