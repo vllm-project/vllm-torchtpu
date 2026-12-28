@@ -2837,9 +2837,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
     # Most host-tier load sub-blocks (HBM blocks) in flight at once; the rest
     # of a load job launches as they land. 0 launches each job whole. Pieces
-    # follow each other within a step in TPU_DEFER_STEP's wait, or under
-    # pipeline parallelism inside each wave; otherwise a job moves N
-    # sub-blocks per step.
+    # follow each other within a step in TPU_DEFER_STEP's wait; under pipeline
+    # parallelism inside each wave (lockstep hand-off) or back to back while
+    # the engine waits for a step's result (buffered hand-off with
+    # TPU_PP_EARLY_LOAD_COMPLETION); otherwise a job moves N sub-blocks per
+    # step.
     "TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS": env_int("TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS", 0),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.

@@ -154,7 +154,10 @@ _LOAD_INFLIGHT_BLOCKS = envs.TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS
 # jobs) never race schedule() or drain_jobs().
 _STREAM_TICK_S = 0.002
 
-# Under pipeline parallelism (no TPU_DEFER_STEP wait) the pieces stream while
+# Under pipeline parallelism with the buffered hand-off the pieces stream back
+# to back while the engine waits for a step's result (pp_early_load_completion's
+# wait hook, which runs until the result has arrived), so that wait bounds them
+# and no piece waits for a deadline. Under the lockstep wave they stream while
 # the engine waits for a step's result (pp_push's wait hook), inside a window of
 # the wave. On a served PP4 prefill run (lockstep hand-off, ~172 ms waves) stage
 # 0 had consumed its step inputs 9 ms after the wave start (p90), and the last
@@ -590,17 +593,45 @@ class RaidenOffloadingManager(OffloadingManager):
         self._piece_launch: tuple[float, int] | None = None
         self._piece_s_per_block = 0.0
         self._pipeline = pipeline_stages > 1
-        # pp_push.results_read() at the last scheduling poll.
-        self._results_seen = 0
-        if _LOAD_INFLIGHT_BLOCKS > 0:
-            if self._pipeline:
-                from vllm_torchtpu.distributed import pp_push
+        if self._pipeline:
+            from vllm_torchtpu.distributed.pp_engine import buffered_handoff
 
-                pp_push.add_wait_hook(self.stream_loads_in_wave)
-            else:
+            self._buffered = buffered_handoff()
+        else:
+            self._buffered = False
+        # Engine waits for step results, as _engine_waits() counts them, at the
+        # last scheduling poll.
+        self._waits_seen = 0
+        # Calls of stream_loads_while_engine_waits (buffered hand-off).
+        self._buffered_waits = 0
+        # Paced-load counts since the last log line (_note_paced_loads).
+        self._paced = dict.fromkeys(
+            ("pieces", "piece_blocks", "timed", "timed_blocks", "queued_max"), 0
+        )
+        self._paced_s = 0.0
+        self._paced_t = time.monotonic()
+        if _LOAD_INFLIGHT_BLOCKS > 0:
+            if not self._pipeline:
                 from vllm_torchtpu.core import deferred_step
 
                 deferred_step.add_wait_hook(self.stream_loads)
+            elif self._buffered:
+                from vllm_torchtpu.core import pp_early_load_completion
+
+                pp_early_load_completion.add_wait_hook(
+                    self.stream_loads_while_engine_waits
+                )
+                if not envs.TPU_PP_EARLY_LOAD_COMPLETION:
+                    logger.warning(
+                        "TPURaidenOffloadingConnector: TPU_OFFLOAD_LOAD_INFLIGHT_"
+                        "BLOCKS streams load pieces from the engine wait of "
+                        "TPU_PP_EARLY_LOAD_COMPLETION, which is off: loads move "
+                        "one piece per scheduling pass"
+                    )
+            else:
+                from vllm_torchtpu.distributed import pp_push
+
+                pp_push.add_wait_hook(self.stream_loads_in_wave)
 
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
@@ -1580,6 +1611,23 @@ class RaidenOffloadingManager(OffloadingManager):
         if not self._pipeline:
             self._launch_queued_loads()
 
+    def _engine_waits(self) -> int:
+        """How many times the pipeline engine has waited for a step's result
+        with this manager's wait hook installed, so far."""
+        if self._buffered:
+            return self._buffered_waits
+        from vllm_torchtpu.distributed import pp_push
+
+        return pp_push.results_read()
+
+    def stream_loads_while_engine_waits(self) -> float | None:
+        """Buffered-pipeline engine-wait hook
+        (pp_early_load_completion.add_wait_hook): streams load pieces back to
+        back (stream_loads) until the step's result arrives. Runs on the
+        engine thread, like stream_loads."""
+        self._buffered_waits += 1
+        return self.stream_loads(math.inf)
+
     def stream_loads_in_wave(self, wave_start: float, period: float) -> None:
         """Pipeline engine-wait hook (pp_push.add_wait_hook): streams load
         pieces (stream_loads) from _PP_PIECE_LEAD_S after the wave start until
@@ -1625,7 +1673,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 # Only a landing a wait poll saw times a piece: a scheduling
                 # poll sees it up to a step late.
                 launched, blocks = launch
-                self._piece_s_per_block = (time.monotonic() - launched) / blocks
+                elapsed = time.monotonic() - launched
+                self._piece_s_per_block = elapsed / blocks
+                self._paced["timed"] += 1
+                self._paced["timed_blocks"] += blocks
+                self._paced_s += elapsed
         now = time.monotonic()
         if not self._local_loads_in_flight and self._queued_loads:
             n = min(_LOAD_INFLIGHT_BLOCKS, len(self._queued_loads[0].sub_hashes))
@@ -1655,6 +1707,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 launched, blocks = self._piece_launch or (time.monotonic(), 0)
                 self._piece_launch = (launched, blocks + len(sub_hashes))
                 self._local_loads_in_flight += len(sub_hashes)
+                self._paced["pieces"] += 1
+                self._paced["piece_blocks"] += len(sub_hashes)
                 continue
             # Fail the launch and the rest of the job's local part; its
             # transfers already in flight resolve through the polls.
@@ -1674,6 +1728,33 @@ class RaidenOffloadingManager(OffloadingManager):
             admission.pending.difference_update(unlaunched)
             if not admission.pending:
                 self._finalize(admission)
+
+    def _note_paced_loads(self) -> None:
+        """Logs the paced-load counts once _LOAD_RUNS_LOG_INTERVAL_S has
+        passed: pieces launched, and the time from launch to landing of the
+        pieces a wait poll saw land (a scheduling poll sees one late)."""
+        counts = self._paced
+        queued = sum(len(q.sub_hashes) for q in self._queued_loads)
+        counts["queued_max"] = max(counts["queued_max"], queued)
+        now = time.monotonic()
+        if now - self._paced_t < _LOAD_RUNS_LOG_INTERVAL_S:
+            return
+        logger.info(
+            "TPURaidenOffloadingConnector: paced loads | wall=%.1fs | pieces=%d "
+            "sub_blocks=%d timed=%d timed_sub_blocks=%d ms_per_timed_piece=%.2f "
+            "ms_per_sub_block=%.4f queued_max=%d",
+            now - self._paced_t,
+            counts["pieces"],
+            counts["piece_blocks"],
+            counts["timed"],
+            counts["timed_blocks"],
+            1000 * self._paced_s / max(counts["timed"], 1),
+            1000 * self._paced_s / max(counts["timed_blocks"], 1),
+            counts["queued_max"],
+        )
+        self._paced = dict.fromkeys(counts, 0)
+        self._paced_s = 0.0
+        self._paced_t = now
 
     def _fail_queued_loads(self, job_ids: set[int]) -> None:
         """Fails the unlaunched part of the given load jobs."""
@@ -1868,19 +1949,19 @@ class RaidenOffloadingManager(OffloadingManager):
         # sampled-token copy back. Launch here only when no step started
         # since the last pass, so loads still move without step outputs.
         if self._pipeline:
-            # Pieces stream inside the waves; launch here only when no step
-            # result arrived since the last pass, so loads still move while
-            # the engine reads no results (it also fires when the engine
-            # schedules twice in a row while filling its batch queue).
-            from vllm_torchtpu.distributed import pp_push
-
-            results = pp_push.results_read()
-            if results == self._results_seen:
+            # Pieces stream while the engine waits for step results; launch
+            # here only when it has not waited since the last pass, so loads
+            # still move while it waits for none (it also fires when the
+            # engine schedules twice in a row while filling its batch queue).
+            waits = self._engine_waits()
+            if waits == self._waits_seen:
                 self._launch_queued_loads()
-            self._results_seen = results
+            self._waits_seen = waits
         elif not self._step_started_since_poll:
             self._launch_queued_loads()
         self._step_started_since_poll = False
+        if _LOAD_INFLIGHT_BLOCKS > 0:
+            self._note_paced_loads()
         finished = self._finished
         self._finished = []
         return finished

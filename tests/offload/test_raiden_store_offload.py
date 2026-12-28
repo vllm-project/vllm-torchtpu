@@ -1204,6 +1204,79 @@ class TestPacedLoadsInPipelineWaves(unittest.TestCase):
 
 
 @patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+class TestPacedLoadsUnderBufferedHandoff(unittest.TestCase):
+    """Under the buffered pipeline hand-off the pieces stream back to back from
+    the engine's wait for a step's result (pp_early_load_completion's hook); a
+    scheduling poll launches only when the engine has not waited since the
+    last one."""
+
+    def setUp(self):
+        from vllm_torchtpu.core import pp_early_load_completion
+
+        self.early = pp_early_load_completion
+        env = patch.dict(os.environ, {"TPU_PP_HANDOFF": "buffered"})
+        env.start()
+        self.addCleanup(env.stop)
+        hooks = patch.object(pp_early_load_completion, "_wait_hooks", [])
+        hooks.start()
+        self.addCleanup(hooks.stop)
+        # The class patch covers the test methods only; the hook registers in
+        # __init__.
+        paced = patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+        paced.start()
+        self.addCleanup(paced.stop)
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store, pipeline_stages=4)
+        for n in range(3):
+            seed_host_entries(self.store, _key(n))
+        # The engine has just waited for a step's result (nothing to load
+        # then) and schedules the next step.
+        self.assertIsNone(self.manager.stream_loads_while_engine_waits())
+
+    def _loads(self):
+        return [call.args for call in self.store.calls_named("load")]
+
+    def _submit(self, keys):
+        self.manager.prepare_load(keys, _ctx("r1"))
+        self.manager.submit_load_job(3, keys, list(range(10, 10 + len(keys))), "r1")
+
+    def test_registers_the_early_load_completion_wait_hook(self):
+        hooks = [ref() for ref in self.early._wait_hooks]
+        self.assertEqual(hooks, [self.manager.stream_loads_while_engine_waits])
+
+    def test_pieces_stream_back_to_back_while_the_engine_waits(self):
+        self._submit([_key(0), _key(1), _key(2)])
+        # Scheduled after a wait: the poll launches nothing, the wait does.
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [])
+        for n in range(3):
+            self.assertIsNotNone(self.manager.stream_loads_while_engine_waits())
+            self.assertEqual(len(self._loads()), n + 1)
+            # The piece in flight holds the next one back.
+            self.manager.stream_loads_while_engine_waits()
+            self.assertEqual(len(self._loads()), n + 1)
+            self.store.complete_load(self._loads()[n][0])
+        self.manager.stream_loads_while_engine_waits()
+        self.assertIsNone(self.manager.stream_loads_while_engine_waits())
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(finished_job.success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_a_poll_launches_when_the_engine_has_not_waited_since_the_last(self):
+        self._submit([_key(0), _key(1)])
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [])
+        self.manager.poll_finished_jobs()
+        self.assertEqual(len(self._loads()), 1)
+
+    def test_a_step_start_launches_nothing(self):
+        self._submit([_key(0)])
+        self.manager.on_step_started()
+        self.assertEqual(self._loads(), [])
+
+
+@patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
 class TestStreamedLoads(unittest.TestCase):
     """With an in-flight limit, the engine's wait for the step in flight
     (stream_loads) launches the next piece as soon as the last one lands, unless

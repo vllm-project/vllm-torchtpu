@@ -14,6 +14,7 @@
 import contextlib
 import dataclasses
 import itertools
+import time
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -835,3 +836,53 @@ def test_the_send_hold_log_runs_without_the_flag(monkeypatch, engine_core_cls):
     assert core.step_fn == "vllm"
     assert "_free_request" in vars(core.scheduler)
     assert "_free_request" not in vars(engine_core_cls().scheduler)
+
+
+class _WaitHook:
+    """An engine-wait hook that answers the workers on its ``answer_on``-th
+    call, and otherwise asks to run again at once (or never, with
+    ``done``)."""
+
+    def __init__(self, executor, answer_on, done=False):
+        self.executor = executor
+        self.answer_on = answer_on
+        self.done = done
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == self.answer_on:
+            self.executor.answer()
+        return None if self.done else time.monotonic()
+
+
+@pytest.fixture
+def wait_hooks(monkeypatch):
+    monkeypatch.setattr(early, "_wait_hooks", [])
+
+
+def test_wait_hooks_run_until_the_oldest_steps_result_has_arrived(wait_hooks):
+    core, executor, scheduler, step = _engine(
+        steps=[_output(64, "a"), _output(64, "b")], size=2
+    )
+    hook = _WaitHook(executor, answer_on=3)
+    early.add_wait_hook(hook.__call__)
+    assert step() == (None, True)
+    # The queue is full: the engine runs the hook while it waits, and reads
+    # the result once every worker has replied.
+    assert step() == ({0: scheduler.processed[0]}, True)
+    assert hook.calls == 3
+    assert executor.waited == 0
+
+
+def test_a_hook_with_nothing_to_do_leaves_the_wait_to_vllm(wait_hooks):
+    core, executor, scheduler, step = _engine(
+        steps=[_output(64, "a"), _output(64, "b")], size=2
+    )
+    hook = _WaitHook(executor, answer_on=0, done=True)
+    early.add_wait_hook(hook.__call__)
+    step()
+    with pytest.raises(TimeoutError):
+        step()
+    assert hook.calls == 1
+    assert executor.waited > 0

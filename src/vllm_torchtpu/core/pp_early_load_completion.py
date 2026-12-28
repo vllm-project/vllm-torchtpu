@@ -57,6 +57,11 @@ or ``pp_push``'s pushes carry it, and the pushes are sent when the engine
 waits for a result, which this loop does not do while it polls. Other
 setups keep vLLM's loop.
 
+While the engine waits for its oldest step's result it also runs the hooks
+registered with ``add_wait_hook``, until every reply that step needs has
+arrived. The Raiden offload connector streams paced host-tier loads from
+there (``TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS``).
+
 With ``TPU_STAGE_TIMING_LOG_INTERVAL`` set, a pipeline engine with a KV
 connector also logs, once per interval and whatever the flag, how many
 finished requests hold KV blocks waiting on the connector's
@@ -67,6 +72,8 @@ pull.
 
 import dataclasses
 import time
+import weakref
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
@@ -93,6 +100,34 @@ _PER_STEP_FIELDS = frozenset(
         "kv_connector_metadata",
     }
 )
+
+
+# Work for the engine thread while it waits for a step's result: each hook
+# returns when it wants to run again (a time.monotonic() value), or None when
+# it has nothing left to do. Held weakly so a hook never keeps its owner alive.
+_wait_hooks: list[weakref.WeakMethod] = []
+
+
+def add_wait_hook(hook: Callable[[], float | None]) -> None:
+    """Runs `hook()` while the engine waits for a step's result, until the
+    result has arrived. `hook` must be a bound method: it is held through
+    weakref.WeakMethod."""
+    _wait_hooks.append(weakref.WeakMethod(hook))
+
+
+def _run_wait_hooks() -> float | None:
+    """Runs the live hooks; returns the earliest time one wants to run again,
+    or None when none does."""
+    wake = None
+    for ref in list(_wait_hooks):
+        hook = ref()
+        if hook is None:
+            _wait_hooks.remove(ref)
+            continue
+        again = hook()
+        if again is not None:
+            wake = again if wake is None else min(wake, again)
+    return wake
 
 
 def _metadata_empty(meta: Any) -> bool:
@@ -205,6 +240,8 @@ class EarlyLoadCompletionStep:
             core.capture_iteration_details(scheduler_output) as iteration_details,
             core.log_error_detail(scheduler_output),
         ):
+            # Changed: run the wait hooks until the result has arrived.
+            self._wait_with_hooks(future)
             model_output = future.result()
             if model_output is None:
                 # None from sample_tokens() means execute_model() failed.
@@ -229,6 +266,15 @@ class EarlyLoadCompletionStep:
             batch_queue.appendleft((future, deferred_output, deferred_exec))
 
         return engine_core_outputs, model_executed
+
+    def _wait_with_hooks(self, future: Future) -> None:
+        """Runs the wait hooks until `future`'s replies have all arrived (or
+        it timed out, see `_arrived`) or no hook wants to run again."""
+        while _wait_hooks and not self._arrived(future):
+            wake = _run_wait_hooks()
+            if wake is None:
+                return
+            time.sleep(max(0.0, wake - time.monotonic()))
 
     def _arrived(self, future: Future) -> bool:
         """Whether the oldest step's result can be read without waiting.
