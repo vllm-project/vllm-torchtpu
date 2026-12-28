@@ -109,6 +109,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "tp_ar_rh_wire": ("bf16",),
         "tp_ar_small_path": ("off",),
         "staging_fused_unpack": ("off",),
+        "staging_fused_pack": ("off",),
         "dspark_one_kv_write": ("off",),
         "ffn_ag_pieces": ("1",),
         "ffn_ag_pieces_min_tokens": ("8192",),
@@ -381,6 +382,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "tp_ar_rh_wire": ("bf16",),
         "tp_ar_small_path": ("off",),
         "staging_fused_unpack": ("off",),
+        "staging_fused_pack": ("off",),
         "dspark_one_kv_write": ("on",),
         "ffn_ag_pieces": ("1",),
         "ffn_ag_pieces_min_tokens": ("8192",),
@@ -653,6 +655,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "tp_ar_rh_wire": ("bf16",),
         "tp_ar_small_path": ("off",),
         "staging_fused_unpack": ("off",),
+        "staging_fused_pack": ("off",),
         "dspark_one_kv_write": ("on",),
         "ffn_ag_pieces": ("1",),
         "ffn_ag_pieces_min_tokens": ("8192",),
@@ -925,6 +928,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "tp_ar_rh_wire": ("bf16",),
         "tp_ar_small_path": ("off",),
         "staging_fused_unpack": ("off",),
+        "staging_fused_pack": ("off",),
         "dspark_one_kv_write": ("on",),
         "ffn_ag_pieces": ("1",),
         "ffn_ag_pieces_min_tokens": ("8192",),
@@ -2481,9 +2485,12 @@ PROFILES["agentx-disagg-prefill-r24a-dw1024-rw8"] = {
     **PROFILES["agentx-disagg-prefill-r24a-dw1024"],
     "pp_stage3_register_workers": ("8",),
 }
+# staging_fused_pack: the Stage-3 packed rows by one Pallas kernel (the same
+# bytes), inherited by every r25 PP8 P profile.
 PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024-rw8"] = {
     **PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024"],
     "pp_stage3_register_workers": ("8",),
+    "staging_fused_pack": ("on",),
 }
 PROFILES["agentx-disagg-prefill-r25-pp8-roofline"] = {
     **PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024-rw8"],
