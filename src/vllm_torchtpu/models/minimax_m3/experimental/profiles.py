@@ -2508,13 +2508,13 @@ PROFILES["agentx-disagg-prefill-r25d-spquant"] = {
     "sp_quant_pallas": ("2k",),
 }
 # Wave 8 PP8 Prefill profile (built on GSM8K-certified 96.66%/0-garbles r25d-spquant):
-#   - msa_prefill_pairs_unpack_hoist=on: bit-exact hoisting of int4 K^T / V bf16
-#     unpack from per-block to per-page in #1 PP8 operator msa_prefill_pairs.
 #   - pp_stage3_pull_chunk_tokens=8192: halves Stage-3 chunk count and Decode
 #     submit-queue RPCs per request (4096 -> 8192 tokens/chunk).
+#   - msa_prefill_pairs_unpack_hoist stays off: on the TP1 PP8 call (4 KV heads
+#     x 8192 tokens, 81,920- and 163,840-entry page tables) the per-block unpack
+#     ran 7-27% faster than the hoisted one.
 PROFILES["agentx-disagg-prefill-r25e-pp8-opt"] = {
     **PROFILES["agentx-disagg-prefill-r25d-spquant"],
-    "msa_prefill_pairs_unpack_hoist": ("on",),
     "pp_stage3_pull_chunk_tokens": ("8192",),
 }
 PROFILES["agentx-disagg-decode-ddp3-opt-r23c-fast"] = {
