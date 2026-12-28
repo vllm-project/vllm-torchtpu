@@ -89,6 +89,16 @@ pushes of one chunk then share a basic block with the other chunk's vector work
 the output is bit-identical. Step `k` still reads chunk `k - 1`'s `w2` slot, so
 the prefetch runs `nb - 2` steps ahead (two at `nb = 4`).
 
+A local I of 1024 columns (GLM-5.2's `I = 2048` at TP2; two 512-column
+requant blocks of whole w2 scale blocks) takes
+`ONE_CORE_NVFP4_ONE_STEP` instead (`one_core_build` picks): the whole local I
+in one chunk step per tile (`i_chunk = I`, no skew, no F32 accumulator across
+chunks, the tile's LHS built in the step's basic block), with
+`requant_cols = 512` keeping the 512-column per-row intermediate requant blocks
+and their summation order, so the slab is bit-identical to `ONE_CORE_NVFP4`'s.
+It runs three ring slots (whole I-slices fit the VMEM budget at three) and six
+rungs `(64, 96, 128, 160, 192, 256)` at 256-row tiles.
+
 ## Activation Modes
 
 - **`act_mode="w4a16"` (Default / Primary)**: Gathers BF16 token rows into VMEM,

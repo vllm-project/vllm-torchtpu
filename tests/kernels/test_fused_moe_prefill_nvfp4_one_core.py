@@ -964,6 +964,37 @@ def test_skewed_chunk_steps_are_bitwise_the_unskewed_ones(
     )
 
 
+@pytest.mark.parametrize("act_mode", ["w4a8", "w4a16"])
+@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
+def test_one_step_build_is_bitwise_the_skewed_chunk_steps(
+    replay: _Replay, routing: str, act_mode: str
+):
+    """A local I of 1024 (shape B) runs ONE_CORE_NVFP4_ONE_STEP by default: one
+    chunk step per tile with 512-column requant blocks gives the slab of
+    ONE_CORE_NVFP4's two skewed 512-column chunk steps, bit for bit."""
+    cfg = SHAPE_B
+    w1, w2, s1, s2 = _weights(cfg, seed=11)
+    x, tw, ids = _routing(1000, cfg, routing, seed=12)
+    assert mod.one_core_build(cfg["i"], cfg["i"] // cfg["bk2"])["i_chunk"] == cfg["i"]
+    ops = (
+        jnp.asarray(x, BF16),
+        jnp.asarray(w1, FP4),
+        jnp.asarray(w2, FP4),
+        jnp.asarray(s1, F32),
+        jnp.asarray(s2, F32),
+        jnp.asarray(tw, F32),
+        jnp.asarray(ids, jnp.int32),
+    )
+    common = dict(act_mode=act_mode, tile_min=512, w2_n_chunk=512)
+    mod.fused_moe_prefill_nvfp4_one_core(*ops, **common)
+    assert replay.calls[-1]["name"].endswith(f"-ic{cfg['i']}-rq{cfg['ic']}")
+    one_step = replay.calls[-1]["slab"].reshape(-1, cfg["h"])
+    mod.fused_moe_prefill_nvfp4_one_core(*ops, **{**mod.ONE_CORE_NVFP4, **common})
+    assert replay.calls[-1]["name"].endswith(f"-ic{cfg['ic']}-skew")
+    skewed = replay.calls[-1]["slab"].reshape(-1, cfg["h"])
+    np.testing.assert_array_equal(one_step.view(np.uint16), skewed.view(np.uint16))
+
+
 @pytest.mark.parametrize("rungs", [(96, 160, 256), (128, 256), (32, 64, 256)])
 @pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
 @pytest.mark.parametrize("tokens", [512, 1000])
