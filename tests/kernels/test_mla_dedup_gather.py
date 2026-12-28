@@ -11,12 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""`native_sc_dedup`: the de-dup plan maps every live entry to a union row
-holding its physical row, and the de-dup gather writes every live stream's
-rows exactly as the skip-dead gather and XLA's gather do: groups that share
-most rows, big groups (union past the cap, held in both Spmem buffers),
-groups past twice the cap (gathered from HBM), each next to every other kind,
-and short and empty rows."""
+"""`native_sc_dedup`: the de-dup plan maps every live entry to the Spmem row of
+its union row, which holds its physical row, and the de-dup gather writes
+every live stream's rows exactly as the skip-dead gather and XLA's gather do:
+groups that share most rows, big groups (union past the cap, held in both
+Spmem buffers), groups past twice the cap (gathered from HBM), each next to
+every other kind, and short and empty rows."""
 
 import jax
 import jax.numpy as jnp

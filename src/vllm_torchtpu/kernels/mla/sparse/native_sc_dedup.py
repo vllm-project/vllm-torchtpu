@@ -30,11 +30,12 @@ Two kernels:
   other group, its Spmem holding two groups' unions of up to `cap` rows
   ("small") or one of up to `2 * cap` ("big"). Per group, its subcores copy
   each query's live streams out of Spmem (or HBM), fill a free buffer with
-  the next group's union (HBM -> VMEM -> Spmem; the first reads issued before
-  the copies, or all of them after the copies when a big union leaves no
-  buffer free), and meet. Once the copies are done the fill keeps 20 streams
-  in flight (the expansion ring is idle), and since each subcore's union rows
-  sit together in Spmem, 4 of its streams move with one copy.
+  the next group's union (HBM -> VMEM -> Spmem: the first reads issued before
+  the copies, the Spmem writes after them -- and after a meeting when a big
+  union leaves no buffer free), and meet. Once the copies are done the fill
+  keeps 20 streams in flight (the expansion ring is idle), and since each
+  subcore's union rows sit together in Spmem, 4 of its streams move with one
+  copy.
 """
 
 from __future__ import annotations
@@ -72,10 +73,11 @@ DEDUP_CAP = 3840
 # (measured: over half the bench's groups past the cap).
 SET_BITS = 13
 WAYS = 4
-# A table word packs (group stamp, row >> SET_BITS, union position) so one
-# store updates an entry whole: rows below 2^(SET_BITS + KEY_BITS), union
-# positions below 2^POS_BITS. Stamps run 1..STAMP_PERIOD (0: the cleared
-# table), the table cleared again after each STAMP_PERIOD groups.
+# A table word packs (group stamp, row >> SET_BITS, the row's Spmem offset,
+# `spmem_offset`) so one store updates an entry whole: rows below
+# 2^(SET_BITS + KEY_BITS), offsets below 2^POS_BITS. Stamps run
+# 1..STAMP_PERIOD (0: the cleared table), the table cleared again after each
+# STAMP_PERIOD groups.
 POS_BITS = 13
 KEY_BITS = 14
 STAMP_PERIOD = (1 << (31 - POS_BITS - KEY_BITS)) - 1
@@ -201,7 +203,7 @@ def _prep_kernel(
         slot = n % 2
         g = owner + n * num_owners
         q0 = group_q0(n)
-        # A table word: (stamp, row >> SET_BITS, union position); stamp 0
+        # A table word: (stamp, row >> SET_BITS, Spmem offset); stamp 0
         # (the cleared table) matches no group.
         pl.when(n % STAMP_PERIOD == 0)(clear)
         stamp = n % STAMP_PERIOD + 1
