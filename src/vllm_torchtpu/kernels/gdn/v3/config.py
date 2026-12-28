@@ -257,6 +257,10 @@ class GDNConfig:
     # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
+    # Tiles in the single-token decode ring (`decode.batched_decode`), capped by
+    # half the VMEM budget. On tpu7x the state stream stopped speeding up past
+    # 6-8 tiles of 4 in flight; 2 serializes each refill behind a write.
+    DECODE_RING_GROUPS: ClassVar[int] = 8
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod

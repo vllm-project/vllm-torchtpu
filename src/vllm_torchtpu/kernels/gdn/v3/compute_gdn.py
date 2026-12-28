@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -511,3 +513,75 @@ def recurrent_gdn(
             state_list.append(state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def recurrent_gdn_decode(
+    real_sizes: jax.Array,  # [seq]
+    q_compact: jax.Array,  # [seq, num_kq_heads, 1, 1, kq_head_dim]
+    k_compact: jax.Array,  # [seq, num_kq_heads, 1, 1, kq_head_dim]
+    v_compact: jax.Array,  # [seq, num_v_heads, 1, 1, v_head_dim]
+    b_compact: jax.Array,  # [seq, 1, 1, 1, aligned_num_v_heads]
+    a_compact: jax.Array,  # [seq, 1, 1, 1, aligned_num_v_heads]
+    load_state: Callable[[int, int], jax.Array],
+    store_state: Callable[[int, int, jax.Array], None],
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """`recurrent_gdn` for one token per sequence, one (seq, v head) state at a time.
+
+    A tile's states do not fit in vregs, so `recurrent_gdn` round-trips each
+    whole-tile intermediate through VMEM. Here each [kq_head_dim, v_head_dim]
+    state is loaded with `load_state(seq, head)`, updated with the same ops in
+    the same order, and stored with `store_state(seq, head, state)`.
+
+    Returns the output, [seq, 1, num_v_heads, v_head_dim].
+    """
+    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
+    iota = jax.lax.broadcasted_iota(mask_dtype, (cfg.seq_tile_size, 1, 1, 1), 1)
+    mask_c = iota < real_sizes.reshape(-1, 1, 1, 1).astype(mask_dtype)
+    a_log = a_log.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
+    dt_bias = dt_bias.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
+    q_scale = cfg.kq_head_dim**-0.5
+
+    q_c = jnp.where(mask_c, q_compact[:, :, 0].astype(cfg.dtypes.compute), 0)
+    k_c = jnp.where(mask_c, k_compact[:, :, 0].astype(cfg.dtypes.compute), 0)
+    v_c = jnp.where(mask_c, v_compact[:, :, 0].astype(cfg.dtypes.compute), 0)
+    q_c = l2_norm(q_c) * q_scale
+    k_c = l2_norm(k_c)
+
+    b_c = b_compact[:, :, 0].astype(cfg.dtypes.compute)
+    a_c = a_compact[:, :, 0].astype(cfg.dtypes.compute)
+    beta_c = jnp.where(mask_c, jax.nn.sigmoid(b_c), 0)
+    # Masked rows keep their state: decay exp(0) = 1, beta = 0.
+    gating_c = jnp.where(mask_c, -jnp.exp(a_log) * jax.nn.softplus(a_c + dt_bias), 0)
+    gating_c = jnp.exp(gating_c)
+    beta = fused_transpose_broadcast(beta_c, src_dim=3, dst_dim=1)[:, : cfg.num_v_heads]
+    gating = fused_transpose_broadcast(gating_c, src_dim=3, dst_dim=1)[
+        :, : cfg.num_v_heads
+    ]
+    qk_dot = jnp.sum(
+        q_c.astype(jnp.float32) * k_c.astype(jnp.float32), axis=-1, keepdims=True
+    )  # [seq, n_kq, 1, 1]
+    k_t = fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2)  # [seq, n_kq, d_k, 1]
+
+    outs = []
+    for seq in range(cfg.seq_tile_size):
+        heads = []
+        for h in range(cfg.num_v_heads):
+            g = h // cfg.v_per_kq_head
+            state = load_state(seq, h) * gating[seq, h]
+            kq = jnp.concat([k_c[seq, g], q_c[seq, g]], axis=0)  # [2, d_k]
+            kq_proj = jax.lax.dot_general(
+                kq,
+                state,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(cfg.dtypes.compute)
+            v_new = beta[seq, h] * (v_c[seq, h] - kq_proj[:1])
+            heads.append(
+                (kq_proj[1:] + qk_dot[seq, g] * v_new).astype(cfg.dtypes.compute)
+            )
+            store_state(seq, h, state + k_t[seq, g] * v_new)
+        outs.append(jnp.concat(heads, axis=0))  # [n_v, d_v]
+    return jnp.stack(outs, axis=0)[:, None]
