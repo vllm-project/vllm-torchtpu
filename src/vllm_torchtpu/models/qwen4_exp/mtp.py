@@ -26,6 +26,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -275,12 +276,18 @@ class Qwen4ExpMTP(nn.Module):
         if not loaded:
             # Uninitialized weights would still draft, only never get accepted.
             raise ValueError("The checkpoint has no mtp.* weights for Qwen4ExpMTP.")
-        # Block-quantized FP8 linears register weight_scale and weight_scale_inv
-        # over the same underlying storage; satisfy aliased names together.
+        # Skip optional KV-cache scale parameters (matching DefaultModelLoader)
+        # and deduplicate storage-aliased weight_scale / weight_scale_inv pairs.
+        kv_scale_ids = {
+            id(param)
+            for module in self.model.modules()
+            if isinstance(module.__dict__.get("quant_method"), BaseKVCacheMethod)
+            for param in module.parameters(recurse=False)
+        }
         owned_params = {
             f"model.{name}": param
             for name, param in self.model.named_parameters()
-            if not name.startswith("embed_tokens.")
+            if not name.startswith("embed_tokens.") and id(param) not in kv_scale_ids
         }
         loaded_storage = {
             _parameter_storage_key(owned_params[name])

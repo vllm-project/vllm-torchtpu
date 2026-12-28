@@ -212,7 +212,9 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
         # CompressedTensorsConfig: kv_cache_scheme is top-level, while ignore
         # targets weight/activation layers.
         if isinstance(layer, Attention):
-            return VllmCompressedTensorsKVCacheMethod(self)
+            if layer.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                return VllmCompressedTensorsKVCacheMethod(self)
+            return None
 
         if should_ignore_layer(
             prefix, ignore=self.ignore, fused_mapping=self.packed_modules_mapping

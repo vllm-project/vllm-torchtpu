@@ -24,7 +24,7 @@
 
 ## 2. FP8 Weight & KV Cache Quantization
 
-Combining FP8 model weights with an FP8 KV cache (`--kv-cache-dtype fp8`) halves both weight and KV cache HBM footprints while doubling MXU matrix throughput on TPU v6e and TPU v7x. For `fp8` and `compressed-tensors` checkpoints, `Attention` layers load calibrated `k_scale` / `v_scale` tensors (and legacy single `kv_scale` for `fp8`) when present, defaulting to `1.0` otherwise:
+Combining FP8 model weights with an FP8 KV cache (`--kv-cache-dtype fp8`) halves both weight and KV cache HBM footprints while doubling MXU matrix throughput on TPU v6e and TPU v7x. With `--kv-cache-dtype fp8` or `fp8_e4m3`, `Attention` layers in `fp8` and `compressed-tensors` checkpoints load calibrated per-tensor `k_scale` / `v_scale` tensors (and legacy single `kv_scale` for `fp8`) when present, defaulting to `1.0` otherwise. `compressed-tensors` rejects per-head `strategy: attn_head` on TPU, and each distinct `(k_scale, v_scale)` pair registers a separate RPA op during cold compile:
 
 ```bash
 vllm serve Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 \

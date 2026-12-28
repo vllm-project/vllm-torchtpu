@@ -838,7 +838,9 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
             return VllmFp8LinearMethodTPU(self, self.get_linear_config(layer))
 
         if isinstance(layer, Attention):
-            return VllmFp8KVCacheMethod(self)
+            if layer.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                return VllmFp8KVCacheMethod(self)
+            return None
 
         return None
 

@@ -193,6 +193,37 @@ class TestTpuCompilerCache:
             hashes = {layout_hash(v) for v in (None, "HND", "LBHNC")}
         assert len(hashes) == 3
 
+    def test_tpu_hash_covers_kv_cache_scales(self):
+        import torch
+        from vllm.model_executor.layers.attention import Attention
+        from vllm.model_executor.layers.attention.attention import (
+            set_default_quant_scales,
+        )
+
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_with_scale(k_scale: float) -> str:
+            attn = Attention.__new__(Attention)
+            torch.nn.Module.__init__(attn)
+            set_default_quant_scales(attn, register_buffer=True)
+            attn._k_scale_float = k_scale
+            cfg = self._config()
+            cfg.compilation_config = SimpleNamespace(
+                static_forward_context={"model.layers.0.self_attn.attn": attn}
+            )
+            return compute_tpu_compilation_hash(cfg)
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            base = compute_tpu_compilation_hash(self._config())
+            unit = hash_with_scale(1.0)
+            calibrated = hash_with_scale(0.05)
+
+        assert unit == base
+        assert calibrated != base
+
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash

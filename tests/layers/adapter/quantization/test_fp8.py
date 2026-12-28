@@ -37,7 +37,6 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 from vllm.model_executor.layers.quantization.fp8 import Fp8KVCacheMethod
 from vllm.model_executor.layers.quantization.kv_cache import KVCacheScaleParameter
-from vllm.model_executor.model_loader.weight_utils import maybe_remap_kv_scale_name
 
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
@@ -95,10 +94,10 @@ def test_fp8_linear_create_weights_sets_null_kernel_and_restores_factory(monkeyp
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "k_val", "v_val", "expected_k", "expected_v"),
     [
+        ("fp8", 2.0, 0.5, 2.0, 0.5),
         ("fp8_e4m3", 2.0, 0.5, 2.0, 0.5),
         ("fp8_e4m3", 0.25, None, 0.25, 0.25),
         ("fp8_e4m3", None, None, 1.0, 1.0),
-        ("auto", 2.0, 0.5, 1.0, 1.0),
     ],
 )
 def test_fp8_attention_kv_cache_scales(
@@ -119,10 +118,11 @@ def test_fp8_attention_kv_cache_scales(
     method.create_weights(attn)
     params = dict(attn.named_parameters())
     if k_val is not None and v_val is None:
-        # Exercise legacy single `.kv_scale` -> `.attn.k_scale` name remapping.
+        # Exercise legacy `.kv_scale` -> `.attn.k_scale` rename via AutoWeightsLoader's
+        # cache-scale mapper.
         prefix = "model.layers.0.self_attn"
         full_params = {f"{prefix}.attn.{k}": v for k, v in params.items()}
-        remapped = maybe_remap_kv_scale_name(f"{prefix}.kv_scale", full_params)
+        remapped = config.get_cache_scale_mapper().map_name(f"{prefix}.kv_scale")
         assert remapped == f"{prefix}.attn.k_scale"
         param = full_params[remapped]
         assert isinstance(param, KVCacheScaleParameter)
@@ -151,7 +151,19 @@ def test_fp8_attention_kv_cache_scales(
         assert v_q.float().item() * attn._v_scale_float == pytest.approx(1.0)
 
 
-def test_fp8_attention_dummy_load() -> None:
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "bfloat16", "fp8_e5m2"])
+def test_fp8_attention_unsupported_kv_dtype_returns_none(kv_cache_dtype: str) -> None:
+    config = VllmFp8Config(is_checkpoint_fp8_serialized=True)
+    attn = Attention.__new__(Attention)
+    torch.nn.Module.__init__(attn)
+    attn.kv_cache_dtype = kv_cache_dtype
+    assert config.get_quant_method(attn, "model.layers.0.self_attn.attn") is None
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8_e4m3", "auto"])
+def test_fp8_attention_dummy_load(kv_cache_dtype: str) -> None:
+    from types import SimpleNamespace
+
     from vllm.config.load import LoadConfig
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
@@ -161,19 +173,36 @@ def test_fp8_attention_dummy_load() -> None:
         config = VllmFp8Config(is_checkpoint_fp8_serialized=True)
         attn = Attention.__new__(Attention)
         torch.nn.Module.__init__(attn)
-        attn.kv_cache_dtype = "fp8_e4m3"
+        attn.kv_cache_dtype = kv_cache_dtype
+        attn.act_dtype = torch.bfloat16
+        attn.quant_config = config
+        attn.layer_name = "model.layers.0.self_attn.attn"
+        attn.impl = SimpleNamespace(process_weights_after_loading=lambda _dt: None)
         set_default_quant_scales(attn, register_buffer=True)
-        method = config.get_quant_method(attn, "model.layers.0.self_attn.attn")
-        assert isinstance(method, Fp8KVCacheMethod)
-        method.create_weights(attn)
+        method = config.get_quant_method(attn, attn.layer_name)
+        if kv_cache_dtype == "fp8_e4m3":
+            assert isinstance(method, Fp8KVCacheMethod)
+            method.create_weights(attn)
+        else:
+            assert method is None
         DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(attn, None)
-        params = dict(attn.named_parameters())
-        for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
-            assert params[name].item() == -1.0
-        method.process_weights_after_loading(attn)
-        assert attn._k_scale_float == 1.0
-        assert attn._v_scale_float == 1.0
-        assert attn._q_scale_float == 1.0
+        buffers = dict(attn.named_buffers())
+        if method is not None:
+            params = dict(attn.named_parameters())
+            for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
+                assert params[name].item() == -1.0
+            for name in ("_q_scale", "_k_scale", "_v_scale", "_prob_scale"):
+                assert buffers[name].item() == 1.0
+            method.process_weights_after_loading(attn)
+        else:
+            attn.process_weights_after_loading()
+        for name in ("_q_scale", "_k_scale", "_v_scale", "_prob_scale"):
+            assert buffers[name].item() == 1.0
+        assert (attn._k_scale_float, attn._v_scale_float, attn._q_scale_float) == (
+            1.0,
+            1.0,
+            1.0,
+        )
     finally:
         torch.set_default_dtype(prev_dtype)
 

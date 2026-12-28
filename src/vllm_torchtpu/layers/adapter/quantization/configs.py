@@ -84,24 +84,31 @@ def should_quantize_on_load(prefix: str) -> bool:
 
 
 def set_kv_cache_dummy_scales(layer: torch.nn.Module, value: float = 1.0) -> None:
-    """Pin dummy-loader KV-cache scale parameters on ``layer`` to ``value``.
+    """Pin dummy-loader KV-cache scale/zero-point tensors to default values.
 
-    Without ``dummy_weight_value``, vLLM's ``DummyModelLoader`` calls
-    ``uniform_(-1e-3, 1e-3)`` on TPU because ``TpuPlatform`` is OOT
-    (``is_tpu()`` is False); on ``torch_tpu`` that writes ``0.0`` for
-    ``bfloat16`` (tripping ``BaseKVCacheMethod``'s ``assert layer.k_scale > 0.0``)
-    and negative values for ``float32`` (propagated by
-    ``CompressedTensorsKVCacheMethod``).
-
-    TODO: Remove this helper and its thin KV-cache method subclasses once the
-    ``vllm`` pin includes https://github.com/vllm-project/vllm/pull/65562.
+    TODO(https://github.com/vllm-project/vllm/pull/65562): Remove this helper
+    and ``VllmFp8KVCacheMethod`` once the ``vllm`` pin includes it (keep
+    ``VllmCompressedTensorsKVCacheMethod`` for the ``attn_head`` check).
     """
-    for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
-        param = getattr(layer, name, None)
-        if isinstance(param, torch.nn.Parameter) and not hasattr(
-            param, "dummy_weight_value"
+    defaults = {
+        "q_scale": value,
+        "k_scale": value,
+        "v_scale": value,
+        "prob_scale": value,
+        "_q_scale": 1.0,
+        "_k_scale": 1.0,
+        "_v_scale": 1.0,
+        "_prob_scale": 1.0,
+        "q_zero_point": 0.0,
+        "k_zero_point": 0.0,
+        "v_zero_point": 0.0,
+    }
+    for name, default in defaults.items():
+        tensor = getattr(layer, name, None)
+        if isinstance(tensor, torch.Tensor) and not hasattr(
+            tensor, "dummy_weight_value"
         ):
-            set_weight_attrs(param, {"dummy_weight_value": value})
+            set_weight_attrs(tensor, {"dummy_weight_value": default})
 
 
 class VllmQuantLinearConfig:

@@ -654,6 +654,30 @@ def compute_tpu_compilation_hash(
             "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         }
+    # RPA kernels bind q/k/v scales as static args; hash non-unit scales (leaving
+    # uncalibrated 1.0 runs unchanged) so dummy/calibrated loads do not collide.
+    if getattr(
+        getattr(vllm_config, "compilation_config", None), "static_forward_context", None
+    ):
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+        kv_scales = [
+            (name, float(q), float(k), float(v))
+            for name, layer in sorted(
+                get_layers_from_vllm_config(vllm_config, AttentionLayerBase).items()
+            )
+            for q, k, v in (
+                (
+                    getattr(layer, "_q_scale_float", 1.0),
+                    getattr(layer, "_k_scale_float", 1.0),
+                    getattr(layer, "_v_scale_float", 1.0),
+                ),
+            )
+            if (q, k, v) != (1.0, 1.0, 1.0)
+        ]
+        if kv_scales:
+            factors["kv_cache_scales"] = kv_scales
 
     repo_root = _source_root()
     hash_obj = hashlib.sha256(

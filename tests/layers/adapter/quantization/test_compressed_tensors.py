@@ -550,8 +550,39 @@ class TestCompressedTensorsQuantMethod:
         )
         attn = Attention.__new__(Attention)
         torch.nn.Module.__init__(attn)
+        attn.kv_cache_dtype = "fp8_e4m3"
         with pytest.raises(NotImplementedError, match="attn_head"):
             cfg.get_quant_method(attn, "model.layers.0.self_attn.attn")
+        for dtype in ("auto", "bfloat16", "fp8_e5m2"):
+            attn.kv_cache_dtype = dtype
+            assert cfg.get_quant_method(attn, "model.layers.0.self_attn.attn") is None
+
+    def test_get_quant_method_attention_dummy_load(self):
+        from vllm.config.load import LoadConfig
+        from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+
+        cfg = VllmCompressedTensorsConfig(
+            target_scheme_map={}, ignore=[], quant_format="dense"
+        )
+        attn = Attention.__new__(Attention)
+        torch.nn.Module.__init__(attn)
+        attn.kv_cache_dtype = "fp8"
+        set_default_quant_scales(attn, register_buffer=True)
+        method = cfg.get_quant_method(attn, "model.layers.0.self_attn.attn")
+        assert isinstance(method, CompressedTensorsKVCacheMethod)
+        method.create_weights(attn)
+        DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(attn, None)
+        params = dict(attn.named_parameters())
+        buffers = dict(attn.named_buffers())
+        assert all(params[n].item() == 1.0 for n in ("q_scale", "k_scale", "v_scale"))
+        assert all(
+            params[n].item() == 0.0
+            for n in ("q_zero_point", "k_zero_point", "v_zero_point")
+        )
+        assert all(
+            buffers[n].item() == 1.0
+            for n in ("_q_scale", "_k_scale", "_v_scale", "_prob_scale")
+        )
 
     def test_get_quant_method_other_layer_returns_none(self):
         cfg = VllmCompressedTensorsConfig(
