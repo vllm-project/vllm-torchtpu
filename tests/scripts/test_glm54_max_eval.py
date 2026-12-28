@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize(
     ("name", "answer", "gold", "prediction", "correct"),
     [
-        ("anchor", "#### $1,200.00.\nQuestion: 1", "#### 1200", "1200", True),
+        ("gsm8k", "#### $1,200.00.\nQuestion: 1", "#### 1200", "1200", True),
         ("gsm8k", "12 apples", "#### 12", None, False),
         (
             "math500",
@@ -91,6 +91,7 @@ def test_verify_math(gold, pred, ok):
 def stats_for(name, rows, cap):
     stats = protocol.summarize(name, rows, 1)
     stats.update(before={}, after={}, mtp=protocol.mtp_delta({}, {}), max_tokens=cap)
+    stats.update(stop_token_ids=[5], stop_markers=["<|user|>"])
     return stats
 
 
@@ -103,7 +104,7 @@ def archived(name, q, answer, index=0):
         server_finish="stop",
         answer=answer,
         raw=f"reason</think>{answer}<|user|>",
-        client_stop=False,
+        dp=index % 16,
         unfinished_thinking=False,
         failures=[],
         prompt=3,
@@ -162,22 +163,6 @@ def test_audit_rejects_inconsistent_response(update):
         )
 
 
-def test_audit_client_stop():
-    q = dict(id="x", subject="", gold="#### 11")
-    row = archived("anchor", q, q["gold"])
-    row.update(raw="#### 11\n\nQuestion: If", client_stop=True, server_finish=None)
-    stats = stats_for("anchor", [row], 1024)
-    summary, _ = audit.check_dataset("anchor", {"test": [q]}, stats, [row], [])
-    assert summary["correct"] == summary["client_stop"] == 1
-    row.update(completion=1024, finish="length", server_finish="length")
-    stats = stats_for("anchor", [row], 1024)
-    summary, _ = audit.check_dataset("anchor", {"test": [q]}, stats, [row], [])
-    assert summary["correct_at_limit"] == 1
-    row["raw"] = row["answer"]
-    with pytest.raises(ValueError):
-        audit.check_dataset("anchor", {"test": [q]}, stats, [row], [])
-
-
 @pytest.mark.parametrize(
     ("name", "answer", "expected"),
     [
@@ -212,35 +197,35 @@ def test_rescore_rounds(monkeypatch, tmp_path):
         for k, items in examples.items()
     }
     blob = gzip.compress(json.dumps(data).encode())
-    inputs, verdicts, output = (tmp_path / p for p in ("data.gz", "verdicts", "out"))
+    inputs, output = tmp_path / "data.gz", tmp_path / "out"
     inputs.write_bytes(blob)
-    verdicts.write_text("")
-    (tmp_path / "aime24_max.audit.json").write_text("{}")
-    for key in (*examples, "aime24_max"):
-        name = key.removesuffix("_max")
+    digest = hashlib.sha256(blob).hexdigest()
+    (tmp_path / "run.json").write_text(
+        json.dumps(dict(datasets=list(examples), run_id="1", input_sha=digest))
+    )
+    for name in examples:
         rows = [
-            archived(name, q, examples[name][i][2], i) for i, q in enumerate(data[name])
+            dict(archived(name, data[name][i], examples[name][i][2], i), dp=dp)
+            for dp, lane in enumerate(protocol.assignments(name, len(data[name])))
+            for i in lane
         ]
-        first = key == name
-        stats = stats_for(
-            name, rows, protocol.PLAN[name].max_tokens if first else 65536
-        )
+        stats = stats_for(name, rows, 131072)
         stats.update(
-            run_id="1" if first else "2",
-            effort="low" if first else "max",
-            input_sha=hashlib.sha256(blob).hexdigest(),
+            run_id="1",
+            effort="max",
+            input_sha=digest,
+            seeds=protocol.SEEDS,
+            **protocol.SAMPLING,
         )
-        (tmp_path / f"{key}.json").write_text(json.dumps(stats))
-        (tmp_path / f"{key}.jsonl").write_text(
+        (tmp_path / f"{name}.json").write_text(json.dumps(stats))
+        (tmp_path / f"{name}.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in rows)
         )
-    monkeypatch.setattr(
-        sys, "argv", ["rescore", *map(str, [inputs, tmp_path, verdicts, output])]
-    )
+    monkeypatch.setattr(sys, "argv", ["rescore", *map(str, [inputs, tmp_path, output])])
     audit.main()
     report = json.loads(output.read_bytes())
-    assert report["aime24_max"]["summary"]["correct"] == 1
-    assert report["aime24_max"]["run_id"] != report["aime24"]["run_id"]
+    assert report["aime24"]["summary"]["correct"] == 4
+    assert [r["seed"] for r in report["aime24"]["scores"]] == [0, 1, 2, 3]
     for name, rule, n in [("gpqa", "simple-evals", 2), ("mmlu", "mmlu-pro", 0)]:
         stats = report[name]["summary"]
         scores = report[name]["scores"]
@@ -263,8 +248,12 @@ def test_rescore_rounds(monkeypatch, tmp_path):
             assert group["unparsed"] == 0
             assert strict["category"][subject]["unparsed"] == len(rows)
     output.unlink()
-    last = tmp_path / "aime24_max.json"
-    last.write_text(json.dumps(dict(json.loads(last.read_bytes()), run_id="1")))
+    last = tmp_path / "aime24.json"
+    original = json.loads(last.read_bytes())
+    last.write_text(json.dumps(dict(original, temperature=0)))
+    with pytest.raises(ValueError, match="sampling protocol"):
+        audit.main()
+    last.write_text(json.dumps(dict(original, run_id="2")))
     with pytest.raises(ValueError, match="run ID"):
         audit.main()
     last.unlink()
@@ -313,20 +302,22 @@ def test_template():
             add_generation_prompt=True,
             tokenize=True,
             return_dict=False,
-            reasoning_effort="low",
+            reasoning_effort="max",
             clear_thinking=False,
         )
         return [17, 22]
 
     chat = SimpleNamespace(
         apply_chat_template=render,
-        decode=lambda *a, **k: "[gMASK]<sop><|system|>Reasoning Effort: Low"
-        "<|user|>example<|assistant|><think>",
+        decode=lambda *a, **k: (
+            "[gMASK]<sop><|system|>Reasoning Effort: Max"
+            "<|user|>example<|assistant|><think>"
+        ),
     )
-    assert protocol.chat_ids(chat, "example", "low") == [17, 22]
+    assert protocol.chat_ids(chat, "example") == [17, 22]
     chat.decode = lambda *a, **k: "example"
     with pytest.raises(ValueError, match="template"):
-        protocol.chat_ids(chat, "example", "low")
+        protocol.chat_ids(chat, "example")
 
 
 class Fake:
@@ -348,7 +339,7 @@ class Fake:
                 5: "<|user|>",
                 6: "<think>Answer: B",
                 7: "</think>",
-                12: "[gMASK]<sop><|system|>Reasoning Effort: Low"
+                12: "[gMASK]<sop><|system|>Reasoning Effort: Max"
                 "<|user|>example<|assistant|><think>",
                 42: "" if skip_special_tokens else "<extra_eos>",
             }[t]
@@ -356,9 +347,23 @@ class Fake:
         )
 
     @asynccontextmanager
-    async def post(self, url, *, json, headers):
+    async def post(self, url, *, json, headers=None, timeout=None):
+        if url == "/collective_rpc":
+            assert json["method"] == "glm_sample_stream"
+            assert json["kwargs"]["seeds"] == [i // 4 for i in range(16)]
+            groups = [
+                [dict(dp=i, tp=j, seed=i // 4) for i in range(16)] for j in range(2)
+            ]
+            yield SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=AsyncMock(return_value={"results": groups}),
+            )
+            return
         assert url == "/v1/completions" and json["prompt"] == [12]
-        assert json["temperature"] == 0 and json["return_token_ids"]
+        assert json["temperature"] == 1.0 and json["return_token_ids"]
+        assert json["top_p"] == 0.95 and json["top_k"] == -1
+        assert "seed" not in json
+        self.max_tokens = json["max_tokens"]
         assert headers["X-data-parallel-rank"] == str(self.dp)
         yield SimpleNamespace(raise_for_status=lambda: None, content=self.events())
 
@@ -369,32 +374,6 @@ class Fake:
             yield b"data: " + json.dumps(event).encode()
         usage = dict(prompt_tokens=1, completion_tokens=sum(map(len, self.chunks)))
         yield b"data: " + json.dumps({"usage": usage}).encode()
-
-
-@pytest.mark.parametrize(
-    ("chunks", "reason", "expected"),
-    [
-        ([[1, 2, 3]], "length", "length"),
-        ([[1, 2], [3]], None, "stop"),
-        ([[1], [2, 3]], "stop", "stop"),
-    ],
-)
-def test_anchor_finish(chunks, reason, expected):
-    fake = Fake(chunks, reason)
-    row = asyncio.run(
-        protocol.complete(
-            cast("ClientSession", fake),
-            cast("Tokenizer", fake),
-            [12],
-            [5],
-            "x",
-            2,
-            3,
-            anchor=True,
-        )
-    )
-    assert row["finish"] == expected and row["server_finish"] == reason
-    assert row["client_stop"] and row["answer"] == "#### 11"
 
 
 @pytest.mark.parametrize(
@@ -419,7 +398,6 @@ def test_chat(chunks, reason, answer, unfinished):
             "x",
             2,
             sum(map(len, chunks)),
-            anchor=False,
         )
     )
     assert row["finish"] == reason and row["answer"] == answer
@@ -470,7 +448,6 @@ def test_invalid_sse(frames):
                 "x",
                 2,
                 3,
-                anchor=False,
             )
         )
 
@@ -483,7 +460,7 @@ def test_checkpoint_eos_round_trip(tmp_path):
     assert stops == [42]
     result = asyncio.run(
         protocol.complete(
-            cast("ClientSession", fake), tokenizer, [12], stops, "x", 2, 8, anchor=False
+            cast("ClientSession", fake), tokenizer, [12], stops, "x", 2, 8
         )
     )
     assert result["raw"] == "</think>Answer: B<extra_eos>"
@@ -501,12 +478,12 @@ def test_checkpoint_eos_round_trip(tmp_path):
 @pytest.fixture
 def suite():
     pytest.importorskip("aiohttp")
-    from scripts.glm54_bench import multi_eval
+    from scripts.glm54_bench import max_eval
 
-    return multi_eval
+    return max_eval
 
 
-def test_low_round_rescores_saved_eos(suite, monkeypatch, tmp_path):
+def test_max_round_rescores_saved_eos(suite, monkeypatch, tmp_path):
     (tmp_path / "config.json").write_text('{"eos_token_id": 42}')
     fake = Fake([[4, 42]], dp=0)
     chat = SimpleNamespace(
@@ -515,16 +492,16 @@ def test_low_round_rescores_saved_eos(suite, monkeypatch, tmp_path):
         apply_chat_template=lambda *a, **kw: [12],
     )
     args = Namespace(
-        model=tmp_path, output=tmp_path / "results", deadline=100, sha256="test"
+        model=tmp_path, output=tmp_path / "results", datasets=["gpqa"], sha256="test"
     )
     data = {"gpqa": [dict(id="a", question="example", subject="physics", gold="B")]}
-    monkeypatch.setattr(suite, "PLAN", {"gpqa": suite.PLAN["gpqa"]})
     monkeypatch.setattr(suite, "wait_server_idle", AsyncMock())
     monkeypatch.setattr(suite, "counters", AsyncMock(return_value={}))
     asyncio.run(suite.run(args, cast("ClientSession", fake), chat, data))
     stats = json.loads((args.output / "gpqa.json").read_text())
     rows = audit.read_rows(args.output / "gpqa.jsonl")
-    assert stats["effort"] == "low" and stats["stop_markers"] == ["<extra_eos>"]
+    assert stats["max_tokens"] == fake.max_tokens == 131072
+    assert stats["effort"] == "max" and stats["stop_markers"] == ["<extra_eos>"]
     summary, _ = audit.check_dataset("gpqa", data, stats, rows, [])
     assert summary["correct"] == summary["comparison"]["correct"] == 1
 
@@ -568,10 +545,10 @@ def test_batch_retry_and_dp_cap(suite, monkeypatch, tmp_path):
     active = Counter()
     salts = set()
 
-    async def mock(session, tokenizer, prompt, stops, salt, dp, max_tokens, *, anchor):
+    async def mock(session, tokenizer, prompt, stops, salt, dp):
         assert salt not in salts
         salts.add(salt)
-        if salt == "run-129-0":
+        if salt == "run-1-129-0":
             raise TimeoutError("temporary")
         active[dp] += 1
         await asyncio.sleep(0)
@@ -601,85 +578,16 @@ def test_batch_retry_and_dp_cap(suite, monkeypatch, tmp_path):
     assert suite.summarize("gpqa", rows, 1)["retried"] == 1
 
 
-@pytest.mark.parametrize(
-    ("seconds", "expected"),
-    [
-        (1499, ["aime24", "aime25"]),
-        (1500, ["aime24", "aime25", "gpqa"]),
-    ],
-)
-def test_max_rounds(suite, monkeypatch, tmp_path, seconds, expected):
-    from scripts.glm54_bench import max_eval
-
-    original = suite.PLAN.copy()
-    monkeypatch.setattr(max_eval.time, "time", lambda: 100)
-    marker = tmp_path / "aime24.jsonl"
-    marker.write_text("original")
-    args = Namespace(
-        model=tmp_path,
-        output=tmp_path,
-        hard_end=100 + seconds,
-        end=2000,
-        sha256="fixed",
-    )
-    data = {
-        k: [{"question": "example", "id": "x", "gold": "0", "subject": "test"}]
-        for k in ("aime24", "aime25", "gpqa")
-    }
-    recorded = []
-
-    def render(messages, **kw):
-        assert kw["reasoning_effort"] == "max"
-        assert messages[0]["content"].endswith("example")
-        return [12]
-
-    def decode(ids, skip_special_tokens):
-        assert ids == [12] and not skip_special_tokens
-        return (
-            "[gMASK]<sop><|system|>Reasoning Effort: Max"
-            "<|user|>example<|assistant|><think>"
+def test_seed_mismatch_stops_evaluation(suite, monkeypatch):
+    @asynccontextmanager
+    async def post(*args, **kwargs):
+        groups = [[dict(dp=i, tp=j, seed=i // 4) for i in range(16)] for j in range(2)]
+        groups[1][3]["seed"] = 42
+        yield SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=AsyncMock(return_value={"results": groups}),
         )
 
-    async def idle(session, dp):
-        assert dp == 16
-
-    async def collect(session):
-        return {}
-
-    async def send(session, tokenizer, prompt, stops, salt, dp, max_tokens, *, anchor):
-        assert max_tokens == (24576 if salt.startswith("low-") else 65536)
-        assert prompt == [12] and not anchor
-        recorded.append(salt)
-        return dict(answer=r"\boxed{0}", finish="stop", completion=2, prompt=1)
-
-    (tmp_path / "config.json").write_text('{"eos_token_id": 42}')
-    backend = SimpleNamespace(
-        decode=lambda ids, **kw: "<extra_eos>" if ids == [42] else decode(ids, **kw),
-        token_to_id=lambda token: None,
-    )
-    chat = SimpleNamespace(
-        backend_tokenizer=backend, decode=decode, apply_chat_template=render
-    )
-    monkeypatch.setattr(suite, "wait_server_idle", idle)
-    monkeypatch.setattr(suite, "counters", collect)
-    monkeypatch.setattr(suite, "complete", send)
-    session = cast("ClientSession", Fake([]))
-    asyncio.run(max_eval.evaluate(args, session, chat, data))
-    assert marker.read_text() == "original"
-    assert len(recorded) == len(expected)
-    for key, salt in zip(expected, recorded, strict=True):
-        assert f"-{key}_max-" in salt
-        stats = json.loads((tmp_path / f"{key}_max.json").read_text())
-        assert stats["stop_token_ids"] == [42] and stats["stop_markers"] == [
-            "<extra_eos>"
-        ]
-        assert stats["effort"] == "max" and stats["max_tokens"] == 65536
-        assert stats["temperature"] == 0 and stats["instruction"] == suite.PLAN[key][1]
-        assert (tmp_path / f"{key}_max.jsonl").is_file()
-    with pytest.raises(FileExistsError):
-        asyncio.run(max_eval.evaluate(args, session, chat, data))
-    assert original == suite.PLAN
-    asyncio.run(suite.request(session, None, [12], [], "aime24", "low", 0))
-    assert max_eval.remaining(args) == seconds
-    args.end = 150
-    assert max_eval.remaining(args) == 50
+    monkeypatch.setattr(suite, "wait_server_idle", AsyncMock())
+    with pytest.raises(ValueError, match="sampling seeds"):
+        asyncio.run(suite.reset_streams(SimpleNamespace(post=post)))

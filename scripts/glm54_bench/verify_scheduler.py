@@ -138,7 +138,7 @@ class _StepWriter:
 
 
 def _step_log_path(dp: int) -> Path:
-    base = os.environ.get("GLM54_STEP_LOG_DIR", "").strip() or os.environ["RESULT_DIR"]
+    base = os.environ["RESULT_DIR"]
     return Path(base) / f"host-{os.environ['HOST_RANK']}" / f"steps-{dp}.jsonl"
 
 

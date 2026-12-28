@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
-from scripts.glm54_bench import million, steady
+from scripts.glm54_bench import steady
 
 
 @pytest.fixture
@@ -60,6 +60,7 @@ def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
     monkeypatch.setattr(bench.asyncio, "sleep", AsyncMock())
     args = SimpleNamespace(
         dataset=Path("synthetic"),
+        dummy=False,
         mode=mode,
         output=tmp_path / "client.json",
         phase="all",
@@ -102,6 +103,7 @@ def test_prefill_output_len_override(bench, tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
     args = SimpleNamespace(
         dataset=Path("synthetic"),
+        dummy=False,
         mode="prefill",
         output=tmp_path / "override.json",
         phase="replay",
@@ -110,6 +112,37 @@ def test_prefill_output_len_override(bench, tmp_path, monkeypatch):
     )
     asyncio.run(bench.run(args))
     assert seen_output_lens == [16, 16]
+
+
+@pytest.mark.parametrize(
+    "mode,dp,cases",
+    [
+        ("prefill", 2, {"prefill-c8": 12288, "prefill-c16": 24576}),
+        ("decode", 4, {"decode-90k-c32": 4096}),
+    ],
+)
+def test_dummy_benchmark(bench, mode, dp, cases, tmp_path, monkeypatch):
+    async def wave(session, rows, ranks, phase, trial, output_len, hit):
+        assert ranks == dp and phase in ("prime", "benchmark")
+        assert len(rows) <= 8 * ranks
+        return dict(wall_s=2.0)
+
+    monkeypatch.setattr(bench, "wave", wave)
+    monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
+    args = SimpleNamespace(
+        dataset=Path("synthetic"),
+        dummy=True,
+        mode=mode,
+        output=tmp_path / "client.json",
+        phase=None,
+        url="http://127.0.0.1:8000",
+    )
+    asyncio.run(bench.run(args))
+    report = json.loads(args.output.read_text())
+    assert report["chips"] == 4 and report["medians"] == cases
+    args.phase = "profile"
+    with pytest.raises(ValueError, match="multihost"):
+        asyncio.run(bench.run(args))
 
 
 def test_wait_for_all_engines(bench):
@@ -124,7 +157,8 @@ def test_wait_for_all_engines(bench):
         bench.idle(metrics, 16)
 
 
-def test_token_stream_and_cache_guard(bench):
+@pytest.mark.parametrize("dp,length,hit", [(16, 90000, 88064), (4, 100000, 98304)])
+def test_token_stream_and_cache_guard(bench, dp, length, hit):
     import aiohttp
     from aiohttp import web
 
@@ -141,7 +175,7 @@ def test_token_stream_and_cache_guard(bench):
                 prompt_tokens=len(payload["prompt"]),
                 completion_tokens=2,
                 prompt_tokens_details=dict(
-                    cached_tokens=0 if len(payload["prompt"]) == 89986 else 88064
+                    cached_tokens=0 if len(payload["prompt"]) == length - 14 else hit
                 ),
             ),
         )
@@ -156,10 +190,10 @@ def test_token_stream_and_cache_guard(bench):
             await web.TCPSite(runner, "127.0.0.1", 0).start()
             url = f"http://127.0.0.1:{runner.addresses[0][1]}"
             async with aiohttp.ClientSession(url, read_bufsize=1024 * 1024) as client:
-                args = client, np.arange(90000), 19, 16
+                args = client, np.arange(length), 19, dp
                 for trial in ("round1", "round2", "round3"):
                     await bench.request(*args, "prime", trial, 2, 0)
-                    await bench.request(*args, "benchmark", trial, 2, 88064)
+                    await bench.request(*args, "benchmark", trial, 2, hit)
                 with pytest.raises(ValueError, match="expected"):
                     await bench.request(*args, "replay", "t", 2, 89984)
         finally:
@@ -170,9 +204,9 @@ def test_token_stream_and_cache_guard(bench):
         f"round{i}-19" for i in range(1, 4) for _ in range(2)
     ]
     prime, hot = sent[:2]
-    assert len(prime["prompt"]) == 89986
-    assert prime["prompt"][:89984] == hot["prompt"][:89984]
-    assert prime["prompt"][89984] != hot["prompt"][89984]
+    assert len(prime["prompt"]) == length - 14
+    assert prime["prompt"][: length - 16] == hot["prompt"][: length - 16]
+    assert prime["prompt"][length - 16] != hot["prompt"][length - 16]
     assert prime["cache_salt"] == hot["cache_salt"]
 
 
@@ -213,7 +247,6 @@ def test_scheduler_to_common_window(tmp_path, monkeypatch):
     # Exercise the real observer with a fake upstream scheduler and 16 ranks.
     classes = _load_verify_scheduler(monkeypatch)
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
-    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
     clock = Mock()
     monkeypatch.setattr(classes["time"], "time_ns", clock)
     trial = "b" * 32
@@ -267,7 +300,6 @@ def test_recording_scheduler_decouples_io_from_step_loop(tmp_path, monkeypatch):
 
     classes = _load_verify_scheduler(monkeypatch, parent_cls=Parent)
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
-    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
     monkeypatch.setenv("HOST_RANK", "0")
     (tmp_path / "host-0").mkdir()
 
@@ -329,13 +361,9 @@ def test_recording_scheduler_decouples_io_from_step_loop(tmp_path, monkeypatch):
     assert all(row[2] is True and row[3] == dict.fromkeys(keys, 2) for row in rows)
 
 
-def test_recording_scheduler_step_log_dir_and_atexit_flush(tmp_path, monkeypatch):
+def test_recording_scheduler_atexit_flush(tmp_path, monkeypatch):
     classes = _load_verify_scheduler(monkeypatch)
-    remote_dir = tmp_path / "remote"
-    local_dir = tmp_path / "local"
-    (remote_dir / "host-1").mkdir(parents=True)
-    monkeypatch.setenv("RESULT_DIR", str(remote_dir))
-    monkeypatch.setenv("GLM54_STEP_LOG_DIR", str(local_dir))
+    monkeypatch.setenv("RESULT_DIR", str(tmp_path))
     monkeypatch.setenv("HOST_RANK", "1")
 
     registered = []
@@ -356,8 +384,7 @@ def test_recording_scheduler_step_log_dir_and_atexit_flush(tmp_path, monkeypatch
         scheduler.update_from_output(sched, outputs)
 
     scheduler.flush_step_log()
-    local_file = local_dir / "host-1" / "steps-4.jsonl"
-    assert not (remote_dir / "host-1" / "steps-4.jsonl").exists()
+    local_file = tmp_path / "host-1" / "steps-4.jsonl"
     assert len(local_file.read_text().splitlines()) == 3
     assert len(registered) == 1
 
@@ -379,7 +406,6 @@ def test_recording_scheduler_step_log_dir_and_atexit_flush(tmp_path, monkeypatch
 def test_recording_scheduler_propagates_writer_error(tmp_path, monkeypatch):
     classes = _load_verify_scheduler(monkeypatch)
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
-    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
     monkeypatch.setenv("HOST_RANK", "0")
     (tmp_path / "host-0").mkdir()
 
@@ -409,104 +435,7 @@ def test_no_shared_steady_window():
     groups = {i: [[(1, 100, 3), (2, 110, 3)]] for i in range(16)}
     groups[15] = [[(1, 110, 3), (2, 120, 3)]]
     with pytest.raises(ValueError, match="No common"):
-        steady.common_window(groups)
-
-
-@pytest.mark.parametrize(
-    ("mode", "output_len", "expected"),
-    [
-        ("prefill", None, [1, 1]),
-        ("decode", None, [32, 32, 1024]),
-        ("decode", 1, [1, 1, 1024]),
-    ],
-)
-def test_million(tmp_path, monkeypatch, mode, output_len, expected):
-    prompts = []
-    lengths = []
-
-    def complete(port, rank, payload, timeout):
-        n = payload["max_tokens"]
-        lengths.append(n)
-        prompts.append(payload["prompt"])
-        return dict(
-            choices=[dict(token_ids=[0] * n)],
-            usage=dict(
-                prompt_tokens=len(prompts[-1]),
-                completion_tokens=n,
-                prompt_tokens_details=dict(
-                    cached_tokens=(1034240 if mode == "decode" else 1036288)
-                    if len(prompts) == 2
-                    else 0
-                ),
-            ),
-        )
-
-    monkeypatch.setattr(million, "_complete", complete)
-    path = tmp_path / "million.json"
-    million.run(mode, Path("synthetic"), path, 8000, output_len)
-    assert lengths == expected
-    cold, hot = prompts[:2]
-    assert len(cold) == len(hot) == 1048544
-    assert cold[:1036288] == hot[:1036288]
-    assert cold[1036288] != hot[1036288]
-    if mode == "decode":
-        assert len(prompts[2]) == 1047552
-    assert json.loads(path.read_text())["checks"]["extend"]["retrieval_ok"] is None
-
-
-@pytest.mark.parametrize("output_len", [0, 33])
-def test_million_rejects_invalid_length(tmp_path, output_len):
-    with pytest.raises(ValueError, match="--output-len"):
-        million.run(
-            "prefill", Path("synthetic"), tmp_path / "out.json", 8000, output_len
-        )
-
-
-@pytest.mark.parametrize(
-    ("output_len", "correct"), [(None, True), (8, False), (1, None), (7, None)]
-)
-def test_million_checks_retrieval(tmp_path, monkeypatch, output_len, correct):
-    from tokenizers import Tokenizer, models, pre_tokenizers
-
-    tokenizer = Tokenizer(
-        models.WordLevel(
-            {"<unk>": 0, "archive": 1, million._KEY: 2, "Log": 3}, unk_token="<unk>"
-        )
-    )
-    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-    tokenizer.save(str(tmp_path / "tokenizer.json"))
-    seen = []
-
-    def complete(port, rank, payload, timeout):
-        prompt = payload["prompt"]
-        assert prompt.count(2) == 1
-        assert 786432 <= prompt.index(2) < 786464
-        seen.append(payload["cache_salt"])
-        length = payload["max_tokens"]
-        assert length == (output_len or 32)
-        return dict(
-            choices=[dict(token_ids=[2 if correct else 0] + [1] * (length - 1))],
-            usage=dict(
-                prompt_tokens=len(prompt),
-                completion_tokens=length,
-                prompt_tokens_details=dict(
-                    cached_tokens=0 if len(seen) == 1 else 1036288
-                ),
-            ),
-        )
-
-    monkeypatch.setattr(million, "_complete", complete)
-    path = tmp_path / "probe.json"
-    if correct is not False:
-        million.run("prefill", tmp_path, path, 8000, output_len)
-    else:
-        with pytest.raises(ValueError, match="1M probe failed"):
-            million.run("prefill", tmp_path, path, 8000, output_len)
-    assert len(seen) == 2 and seen[0] == seen[1]
-    report = json.loads(path.read_text())
-    assert report["retrieval"] == (correct is not None)
-    checks = report["checks"]
-    assert {row["retrieval_ok"] for row in checks.values()} == {correct}
+        steady.summarize(groups)
 
 
 def test_memory_snapshot(tmp_path, monkeypatch):
@@ -525,9 +454,7 @@ def test_memory_snapshot(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setitem(
-        sys.modules,
-        "scripts.glm52_bench.profile_worker",
-        SimpleNamespace(ProfileWorker=object),
+        sys.modules, "vllm_torchtpu.utils", SimpleNamespace(synchronize_device=Mock())
     )
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (5, 12))
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 4)
@@ -543,6 +470,11 @@ def test_memory_snapshot(tmp_path, monkeypatch):
     worker.profile_rank = 3
     worker.devices = [torch.device("cpu")]
     worker.cache_config = SimpleNamespace(num_gpu_blocks=1000, block_size=1024)
+    generator = torch.Generator()
+    worker.model_runner = SimpleNamespace(_get_sampling_generator=lambda: generator)
+    assert worker.glm_sample_stream([17] * 4) == [
+        {"dp": i, "tp": 0, "seed": 17} for i in range(4)
+    ]
     snapshots = worker.glm_memory_snapshot()
     assert {row["dp"] for row in snapshots} == set(range(4))
     assert snapshots[0]["num_gpu_blocks"] == 1000
@@ -601,12 +533,6 @@ def test_decode_profile_runner_steps(
         ),
     )
     path = Path(steady.__file__).with_name("profile_worker.py")
-    base = runpy.run_path(str(path.parents[1] / "glm52_bench" / path.name))
-    monkeypatch.setitem(
-        sys.modules,
-        "scripts.glm52_bench.profile_worker",
-        SimpleNamespace(ProfileWorker=base["ProfileWorker"]),
-    )
     ext = runpy.run_path(str(path))["ProfileWorker"]
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
     monkeypatch.setenv("HOST_RANK", "0")
@@ -637,6 +563,8 @@ def test_decode_profile_runner_steps(
         ),
         _dp_vocab_logits=packed,
         _dp_step_all_top_tokens=False,
+        _dp_vocab_sample_owner=object() if packed else None,
+        _dp_step_all_dp_vocab_sample=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=None,
         _adaptive_verification=None,
@@ -678,6 +606,7 @@ def test_decode_profile_runner_steps(
     assert sample["fused_draft_active"] is active
     assert sample["fused_draft_warm"] is warm
     assert sample["resolved"]["greedy_head_owner"] is packed
+    assert sample["resolved"]["dp_vocab_sample_owner"] is packed
     assert not sample["resolved"]["adaptive_verification"]
     assert sample["packed_rows"] == {
         "target": 48 if packed else None,
@@ -730,6 +659,7 @@ def test_decode_profile_runner_steps(
         False,
         None,
     ]
+    assert observed[0]["dp_step_all_dp_vocab_sample"] is False
     assert observed[0]["indices"] == list(range(0, 128, 16))
     assert observed[0]["trial"] == trial
     assert observed[0]["query_lengths"] == [6] * 8
