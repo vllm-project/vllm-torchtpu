@@ -33,6 +33,7 @@ from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
+from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.experimental.export import (
     api,
     checkpoint,
@@ -1424,7 +1425,9 @@ def test_a_folded_gemma_rmsnorm_weight_is_laid_out_as_a_replicated_weight() -> N
     with set_current_vllm_config(
         VllmConfig(
             device_config=DeviceConfig("cpu"),
-            additional_config={"tpu_fold_gemma_rmsnorm_weight": True},
+            additional_config={
+                additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY: True
+            },
         )
     ):
         norm = GemmaRMSNorm(hidden_size).to(torch.bfloat16)

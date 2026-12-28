@@ -62,7 +62,8 @@ class TpuGemmaRMSNorm(GemmaRMSNorm):
         )
         if (
             self._fold_weight
-            and getattr(vllm_config, "weight_transfer_config", None) is not None
+            and vllm_config is not None
+            and vllm_config.weight_transfer_config is not None
         ):
             raise NotImplementedError(
                 f"additional_config[{key!r}] is incompatible with "

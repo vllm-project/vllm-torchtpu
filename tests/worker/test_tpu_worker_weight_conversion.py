@@ -25,8 +25,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
 from tests.weight_sync._fakes import Qwen2ForCausalLM
+from vllm_torchtpu.additional_config_flags import FOLD_GEMMA_RMSNORM_WEIGHT_KEY
+from vllm_torchtpu.layers.adapter.layernorm import TpuGemmaRMSNorm
 from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
@@ -511,3 +515,68 @@ def test_resolve_sharding_coords_bijective(
             seen.add((coords.ep_rank, coords.moe_tp_rank))
             assert coords.ep_size == ep_size and coords.moe_tp_size == moe_tp_size
     assert len(seen) == world_size
+
+
+def test_apply_converted_weights_rejects_folded_gemma_rmsnorm_with_external_manifest(
+    tmp_path: Path,
+) -> None:
+    """Caller-supplied manifests bypass manifest generation, so weight install
+    must still fail closed on pre-folded TpuGemmaRMSNorm layers."""
+    m = _manifest_json(
+        [
+            {
+                "source_keys": ["norm.weight"],
+                "target_keys": ["norm.weight"],
+                "ops": [],
+                "sharding": [None],
+            }
+        ]
+    )
+    new_weight = torch.full((16,), 0.75, dtype=torch.bfloat16)
+    weights_path = _write_safetensors(tmp_path, {"norm.weight": new_weight})
+
+    with set_current_vllm_config(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            additional_config={FOLD_GEMMA_RMSNORM_WEIGHT_KEY: True},
+        )
+    ):
+        norm = GemmaRMSNorm(16).to(torch.bfloat16)
+    assert isinstance(norm, TpuGemmaRMSNorm)
+    with torch.no_grad():
+        norm.weight.fill_(0.25)
+    norm.process_weights_after_loading()
+    assert norm._folded_weight is not None
+    orig_weight = norm.weight.detach().clone()
+    orig_folded = norm._folded_weight.detach().clone()
+
+    folded_model = nn.Module()
+    folded_model.norm = norm
+    with (
+        _mock_parallel_state(),
+        pytest.raises(NotImplementedError, match=FOLD_GEMMA_RMSNORM_WEIGHT_KEY),
+    ):
+        _make_worker(folded_model).apply_converted_weights(
+            weights_path, manifest_json=m
+        )
+    assert torch.equal(norm.weight, orig_weight)
+    assert torch.equal(norm._folded_weight, orig_folded)
+
+    # Negative control: unfolded TpuGemmaRMSNorm still installs in place.
+    with set_current_vllm_config(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            additional_config={FOLD_GEMMA_RMSNORM_WEIGHT_KEY: False},
+        )
+    ):
+        unfolded_norm = GemmaRMSNorm(16).to(torch.bfloat16)
+    assert isinstance(unfolded_norm, TpuGemmaRMSNorm)
+    unfolded_norm.process_weights_after_loading()
+    assert unfolded_norm._folded_weight is None
+    unfolded_model = nn.Module()
+    unfolded_model.norm = unfolded_norm
+    with _mock_parallel_state():
+        _make_worker(unfolded_model).apply_converted_weights(
+            weights_path, manifest_json=m
+        )
+    assert torch.equal(unfolded_norm.weight, new_weight)

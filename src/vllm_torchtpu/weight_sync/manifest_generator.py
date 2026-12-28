@@ -1137,7 +1137,7 @@ def generate_manifest_dict(
             rules.extend(exp_rules)
         elif cls_name in _NORM_CLASSES:
             _check_leaf(name, leaf, ("weight", "bias"))
-            if cls_name == "TpuGemmaRMSNorm" and getattr(mod, "_fold_weight", False):
+            if cls_name == "TpuGemmaRMSNorm" and mod._fold_weight:
                 raise NotImplementedError(
                     f"{name!r}: weight_sync cannot update pre-folded "
                     "TpuGemmaRMSNorm weights in place; unset "
