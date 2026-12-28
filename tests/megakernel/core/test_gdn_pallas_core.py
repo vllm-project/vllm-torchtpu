@@ -189,7 +189,8 @@ def _run_gdn_pallas_case(
     KH: int = 2,
     VH: int = 4,
     interpret: bool = True,
-) -> None:
+    seed: int | None = None,
+) -> tuple[Any, Any, Any]:
     tiles = dataclasses.replace(
         TINY_TILES, bank=512 << 10, wide_rows=4 if chunked else 64
     )
@@ -428,9 +429,9 @@ def _run_gdn_pallas_case(
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
-    keys = jax.random.split(
-        jax.random.PRNGKey(70 + T + B + int(head_major) + int(gpr)), 7
-    )
+    if seed is None:
+        seed = 70 + T + B + int(head_major) + int(gpr)
+    keys = jax.random.split(jax.random.PRNGKey(seed), 7)
     x_in = jax.random.normal(keys[0], (ex.MB, g.H), dtype=BF16) * 0.6
     w_in = jax.random.normal(keys[1], (1, g.H, gp.NLI), dtype=BF16) * 0.25
     w_out_eye = jnp.broadcast_to(jnp.eye(gp.Z, g.H, dtype=BF16), (1, gp.Z, g.H))
@@ -552,6 +553,46 @@ def _run_gdn_pallas_case(
             .astype(F32)
         )
     assert not jnp.allclose(rec_out[0].astype(F32), init_rec, rtol=bf16_2ulp, atol=1e-2)
+    return mix_out[:B], conv_out[0], rec_out[0]
+
+
+@pytest.mark.parametrize(
+    ("T", "B"), [(1, 8), (4, 8)], ids=["decode_t1_b8", "verify_t4_b8"]
+)
+def test_gdn_default_non_chunked_matches_chunked_bitwise(T: int, B: int) -> None:
+    """Default (`vec_rec=False`) non-chunked `gdn_rec` matches default chunked
+    `gdn_rec_chunked` (`head_major=False`) bit-for-bit on both `mix` and `rec`.
+
+    Guards against regressions like #4742, where keeping the non-chunked state
+    update in registers (`_head_update`) instead of staging it through F32
+    `sbuf` drifted by 1 BF16 ULP from the chunked path and pre-#4742 output.
+    """
+    seed = 70 + T + B
+    mix_rec, conv_rec, rec_rec = _run_gdn_pallas_case(
+        T=T,
+        B=B,
+        chunked=False,
+        head_major=False,
+        gdn_bufs=1,
+        vec_rec=False,
+        interpret=True,
+        seed=seed,
+    )
+    mix_ch, conv_ch, rec_ch = _run_gdn_pallas_case(
+        T=T,
+        B=B,
+        chunked=True,
+        head_major=False,
+        gdn_bufs=2,
+        vec_rec=False,
+        interpret=True,
+        seed=seed,
+    )
+    np.testing.assert_array_equal(np.asarray(mix_rec), np.asarray(mix_ch))
+    np.testing.assert_array_equal(np.asarray(conv_rec), np.asarray(conv_ch))
+    np.testing.assert_array_equal(
+        np.asarray(rec_rec).view(np.uint16), np.asarray(rec_ch).view(np.uint16)
+    )
 
 
 @pytest.mark.parametrize(

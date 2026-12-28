@@ -72,8 +72,9 @@ def _head_update(
 def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
     """Gated delta rule on key-major `recb [B * vh, KD, VD]` (`GCH=False`).
 
-    Rows run in `_row_order`, each head's update in vregs (`_head_update`); the raw
-    outputs are staged in `mix` and gated-normed for all rows after the loop.
+    Rows run in `_row_order` with the whole-state update staged through F32
+    `sbuf` (matching the default chunked path); raw outputs are staged in `mix`
+    and gated-normed for all rows after the loop.
     """
     if _kern_rec_skip_on(ctx, gp):
         gdn_rec_kskip(ctx, gp, u, ybuf, slot)
@@ -168,21 +169,15 @@ def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
         beta = round_bf16(jax.nn.sigmoid(ybuf[b, BA : BA + vh]))
         a = ybuf[b, A_OFF : A_OFF + vh]
         decay = -jnp.exp(alog) * jax.nn.softplus(a + dtb)
-        eg = jnp.exp(decay)[:, None, None]
-        outs = [
-            _head_update(
-                recb,
-                src * vh + h,
-                b * vh + h,
-                eg[h : h + 1],
-                kc_[h : h + 1],
-                qc[h : h + 1],
-                v[h : h + 1],
-                beta[h : h + 1, None],
-            )
-            for h in range(vh)
-        ]
-        mix[b, :Z] = round_bf16(jnp.concatenate(outs, axis=0)).reshape(Z)
+        sb[...] = (
+            recb[src * vh : (src + 1) * vh].astype(F32) * jnp.exp(decay)[:, None, None]
+        )
+        pred = jnp.sum(sb[...] * kc_, axis=1)
+        delta = (v - pred) * beta[:, None]
+        sb[...] = sb[...] + kc_ * delta[:, None, :]
+        out = round_bf16(jnp.sum(sb[...] * qc, axis=1))
+        recb[b * vh : (b + 1) * vh] = sb[...].astype(BF16)
+        mix[b, :Z] = out.reshape(Z)
     for h in range(vh):
         cs = slice(h * VD, (h + 1) * VD)
         mix[0:B, cs] = _gated_norm(
