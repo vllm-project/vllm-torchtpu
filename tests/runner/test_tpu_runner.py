@@ -256,7 +256,9 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
 
 
 def test_spec_warmup_block_ids_lay_groups_back_to_back():
-    assert tpu_runner._spec_warmup_block_ids([2, 3, 1], 7) == (
+    from vllm_torchtpu.runner import spec_warmup
+
+    assert spec_warmup.spec_warmup_block_ids([2, 3, 1], 7) == (
         [7, 8],
         [9, 10, 11],
         [12],

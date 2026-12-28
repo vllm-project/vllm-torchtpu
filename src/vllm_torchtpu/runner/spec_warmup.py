@@ -90,6 +90,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
     that failure is fatal: then it is re-raised after the synthetic
     requests are torn down.
     """
+    # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
 
     if not envs.SPEC_WARMUP:
@@ -138,7 +139,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                     runner._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
         # (2) Batched spec steps. A bucketed-draft proposer depends on no
         # exact request count, so one count per program-bucket combination
-        # (`_spec_warmup_bucket_grid`), each with a short decode run and a
+        # (`spec_warmup_bucket_grid`), each with a short decode run and a
         # mixed verify+prefill step, covers every count serving visits.
         # Other drafters keep the full count sweep below.
         if runner.scheduler_config.max_num_seqs > 1 and getattr(
@@ -189,6 +190,7 @@ def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
     draft-row bucket), for decode-only steps and, with `mixed`,
     verify+prefill steps. With bucketed drafts the programs are keyed on
     these buckets only, so one count per combination covers every count."""
+    # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
 
     assert runner.speculative_config is not None
@@ -259,6 +261,7 @@ def profile_adaptive_verification_costs(
     import vllm.envs as vllm_envs
     from vllm.distributed.parallel_state import get_tp_group
 
+    # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
 
     assert runner.speculative_config is not None
@@ -365,6 +368,7 @@ def adaptive_verification_warmup_plan(
     token bucket. A step with more requests, whose windows the token
     budget cut short, is trimmed only while every shape trimming can give
     it is already warmed."""
+    # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
 
     assert runner.speculative_config is not None
@@ -374,7 +378,7 @@ def adaptive_verification_warmup_plan(
     pads = list(runner.num_tokens_paddings)
     max_reqs = int(runner.max_num_reqs)
 
-    # The same program-bucket key as `_spec_warmup_bucket_grid`'s decode
+    # The same program-bucket key as `spec_warmup_bucket_grid`'s decode
     # steps, plus whether any draft is verified.
     def key(num_reqs: int, budget: int) -> tuple:
         return (
@@ -416,6 +420,7 @@ def warmup_adaptive_verification(
 ) -> None:
     """Run `_adaptive_verification_warmup_plan`'s pairs through the real
     spec-decode path, the manager forced to each pair's budget."""
+    # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
 
     manager = runner._adaptive_verification
@@ -663,9 +668,9 @@ def warmup_one_spec_request(
     # Count blocks per kv-cache group the way vLLM sizes that group's
     # block-table row: groups differ on hybrid models (mamba vs
     # attention), an attention block spans block_size x DCP tokens of
-    # context, and the runner-level self.block_size predates the
+    # context, and the runner-level runner.block_size predates the
     # executor's post-load block-size finalization.
-    # Groups get disjoint ranges (_spec_warmup_block_ids).
+    # Groups get disjoint ranges (spec_warmup_block_ids).
     max_pos = min(runner.max_model_len, max([P] + decode_ncts) + (1 + K))
     top = int(runner.kv_cache_config.num_blocks)
     group_nblks = [

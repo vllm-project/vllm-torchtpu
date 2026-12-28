@@ -233,6 +233,9 @@ from vllm_torchtpu.runner.model_adapters import (
     run_model_setup,
     select_model_adapter,
 )
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     pcp_streaming_hbm_reserve_bytes,
@@ -579,9 +582,6 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
         len(items),
     )
     return items[start:] + items[:start]
-
-
-_spec_warmup_block_ids = spec_warmup.spec_warmup_block_ids
 
 
 @contextmanager
@@ -9382,7 +9382,9 @@ class TPUModelRunner(GPUModelRunner):
                 f"synthetic request: num_blocks={top}, required>{max_nblk + 1}"
             )
         # The top of the pool, one disjoint range per group.
-        block_ids_per_group = _spec_warmup_block_ids(group_nblks, top - max_nblk)
+        block_ids_per_group = spec_warmup.spec_warmup_block_ids(
+            group_nblks, top - max_nblk
+        )
 
         attempt_succeeded = True
         try:
@@ -9714,7 +9716,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _profile_adaptive_verification_costs(
         self, max_num_reqs: int
-    ) -> "spec_warmup.StepCostTable":
+    ) -> "StepCostTable":
         return spec_warmup.profile_adaptive_verification_costs(self, max_num_reqs)
 
     def _adaptive_verification_profile_plan(
