@@ -16,7 +16,6 @@
 Run as a module. Requires math-verify[antlr4_13_2]==0.9.0 for MATH-500.
 The top-level summary and scores use the primary rule. Where present,
 summary.comparison and scores[].comparison describe the secondary rule.
-The input directory may also include a separate max-effort run.
 Only consume test verdicts from a separately isolated HumanEval runner.
 """
 
@@ -29,9 +28,11 @@ from collections import defaultdict
 from pathlib import Path
 
 from scripts.glm54_bench.eval_protocol import (
-    MAX_TASKS,
     MAX_TOKENS,
     PLAN,
+    SAMPLING,
+    SEEDS,
+    assignments,
     mtp_delta,
     parse_raw,
     score,
@@ -82,13 +83,6 @@ def math_equal(gold: str, candidate: str | None) -> bool:
     return bool(expected and actual and verify(expected, actual, strict=True))
 
 
-def by_id(rows: list[dict], references: list[dict]) -> dict:
-    lookup = {row["id"]: row for row in rows}
-    if len(rows) != len(lookup) or set(lookup) != {q["id"] for q in references}:
-        raise ValueError("Missing, duplicate or unexpected question IDs")
-    return lookup
-
-
 def _answer(name: str, row: dict, stats: dict) -> str:
     raw = row.get("raw")
     if not isinstance(raw, str):
@@ -100,21 +94,17 @@ def _answer(name: str, row: dict, stats: dict) -> str:
             or row["completion"] != 0
             or not row["failures"]
             or row.get("server_finish") is not None
-            or row.get("client_stop")
             or row.get("unfinished_thinking")
         ):
             raise ValueError("Unexpected response for failed request")
         return ""
-    parsed = parse_raw(
-        raw, anchor=name == "anchor", stop_markers=stats.get("stop_markers")
-    )
+    parsed = parse_raw(raw, stats["stop_markers"])
     if (raw and row.get("completion") == 0) or any(
         type(row.get(k)) is not type(v) or row[k] != v for k, v in parsed.items()
     ):
         raise ValueError(f"Stored response disagrees with raw for {name} {row['id']}")
     if "server_finish" not in row or row["finish"] != validate_finish(
         row["server_finish"],
-        parsed["client_stop"],
         row["completion"],
         stats["max_tokens"],
     ):
@@ -144,7 +134,7 @@ def _judge(name: str, q: dict, answer: str, fields: dict, code: dict) -> dict:
         else:
             prediction = reference_choice(name, answer)
             correct = prediction == q["gold"]
-    elif name in ("anchor", "gsm8k"):
+    elif name == "gsm8k":
         flexible = fields["flexible"]
         result["comparison"] = dict(
             prediction=flexible, correct=flexible == fields["gold"]
@@ -192,21 +182,34 @@ def check_dataset(
     rows: list[dict],
     verdicts: list[dict],
 ) -> tuple[dict, list[dict]]:
-    questions = data["test" if name in ("anchor", "gsm8k") else name]
-    lookup = by_id(rows, questions)
-    code = by_id(verdicts, questions) if name == "humaneval" else {}
-    if "stop_markers" in stats:
-        markers = stats["stop_markers"]
-        if (
-            not isinstance(markers, list)
-            or not markers
-            or len(markers) != len(stats.get("stop_token_ids", []))
-            or not all(isinstance(marker, str) and marker for marker in markers)
-        ):
-            raise ValueError("Invalid decoded stop markers")
+    questions = data["test" if name == "gsm8k" else name]
+    expected = {
+        (questions[i]["id"], dp): i
+        for dp, lane in enumerate(assignments(name, len(questions)))
+        for i in lane
+    }
+    lookup = {(row["id"], row["dp"]): row for row in rows}
+    if len(rows) != len(lookup) or lookup.keys() != expected.keys():
+        raise ValueError(
+            "Missing, duplicate or unexpected question IDs or DP assignments"
+        )
+    code = {r["id"]: r for r in verdicts} if name == "humaneval" else {}
+    if name == "humaneval" and (
+        len(code) != len(verdicts) or code.keys() != {q["id"] for q in questions}
+    ):
+        raise ValueError("Supply one isolated verdict per HumanEval question")
+    markers = stats.get("stop_markers")
+    if (
+        not isinstance(markers, list)
+        or not markers
+        or len(markers) != len(stats.get("stop_token_ids", []))
+        or not all(isinstance(marker, str) and marker for marker in markers)
+    ):
+        raise ValueError("Invalid decoded stop markers")
     scores = []
-    for i, q in enumerate(questions):
-        row = lookup[q["id"]]
+    for key, i in expected.items():
+        row = lookup[key]
+        q = questions[i]
         if i != row["index"] or row["subject"] != q["subject"]:
             raise ValueError(f"Input mismatch in {name} at {i}")
         answer = _answer(name, row, stats)
@@ -216,6 +219,7 @@ def check_dataset(
         scores.append(
             dict(
                 id=q["id"],
+                seed=SEEDS[row["dp"]],
                 finish=row["finish"],
                 subject=q["subject"],
                 **_judge(name, q, answer, fields, code),
@@ -247,55 +251,36 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path)
     parser.add_argument("results", type=Path)
-    parser.add_argument("verdicts", type=Path)
+    parser.add_argument("--verdicts", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     blob = args.inputs.read_bytes()
     data = json.loads(gzip.decompress(blob))
     digest = hashlib.sha256(blob).hexdigest()
-    verdicts = read_rows(args.verdicts)
+    run = json.loads((args.results / "run.json").read_text())
+    names = run["datasets"]
+    if not names or not set(names) <= PLAN.keys() or len(set(names)) != len(names):
+        raise ValueError("Invalid dataset selection")
+    if not run["run_id"] or run["input_sha"] != digest:
+        raise ValueError("Check run ID and input digest")
+    verdicts = read_rows(args.verdicts) if args.verdicts else []
     report = {}
-    runs: dict[str, str] = {}
-    extra = {
-        p.stem
-        for extension in ("json", "jsonl")
-        for p in args.results.glob(f"*_max.{extension}")
-    }
-    for key in [*PLAN, *sorted(extra)]:
-        name = key.removesuffix("_max")
-        high = key != name
-        if high and name not in MAX_TASKS:
-            raise ValueError(f"Unexpected max-effort task {key}")
-        summary = args.results / f"{key}.json"
-        responses = args.results / f"{key}.jsonl"
+    config = dict(effort="max", max_tokens=MAX_TOKENS, seeds=SEEDS, **SAMPLING)
+    for name in names:
+        summary = args.results / f"{name}.json"
+        responses = args.results / f"{name}.jsonl"
         if not summary.is_file() or not responses.is_file():
-            raise ValueError(f"Missing summary or JSONL for {key}")
+            raise ValueError(f"Missing summary or JSONL for {name}")
         stats = json.loads(summary.read_text())
-        if stats["input_sha"] != digest:
-            raise ValueError(f"Input digest mismatch for {key}")
-        run_id = stats["run_id"]
-        group = "max" if high else "initial"
-        if (
-            not isinstance(run_id, str)
-            or not run_id
-            or runs.setdefault(group, run_id) != run_id
-            or (high and runs["initial"] == run_id)
-        ):
-            raise ValueError(f"Mixed or reused run IDs for {key}")
-        effort = "max" if high else None if name == "anchor" else "low"
-        if stats["effort"] != effort or stats["max_tokens"] != (
-            MAX_TOKENS if high else PLAN[name].max_tokens
-        ):
-            raise ValueError(f"Incorrect effort or token budget for {key}")
+        if stats["input_sha"] != digest or stats["run_id"] != run["run_id"]:
+            raise ValueError(f"Input digest or run ID mismatch for {name}")
+        if not config.items() <= stats.items():
+            raise ValueError(f"Incorrect sampling protocol for {name}")
         measures, scores = check_dataset(
             name, data, stats, read_rows(responses), verdicts
         )
-        report[key] = dict(
-            run_id=run_id,
-            effort=effort,
-            max_tokens=stats["max_tokens"],
-            summary=measures,
-            scores=scores,
+        report[name] = dict(
+            run_id=run["run_id"], **config, summary=measures, scores=scores
         )
     with args.output.open("x") as f:
         json.dump(report, f, indent=2)

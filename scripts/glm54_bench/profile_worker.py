@@ -67,6 +67,8 @@ def _sampling_snapshot(worker, phase):
         runner = worker.model_runner
         report["resolved"] = {
             "dp_vocab_logits": bool(runner._dp_vocab_logits),
+            "dp_vocab_sample_owner": getattr(runner, "_dp_vocab_sample_owner", None)
+            is not None,
             "greedy_head_owner": runner._greedy_head_owner is not None,
             "distributed_sampling_owner": runner._distributed_sampling_owner
             is not None,
@@ -128,9 +130,11 @@ def _runner_step(runner, scheduled, start, inputs):
     # evidence must not be mistaken for a disabled path or synchronize a device.
     vocab = getattr(runner, "_dp_vocab_logits", None)
     greedy = getattr(runner, "_dp_step_all_top_tokens", None)
+    sample = getattr(runner, "_dp_step_all_dp_vocab_sample", None)
     return dict(
         timestamp_ns=time.time_ns(),
         dp_vocab_logits=vocab if type(vocab) is bool else None,
+        dp_step_all_dp_vocab_sample=sample if type(sample) is bool else None,
         dp_step_all_top_tokens=greedy if type(greedy) is bool else None,
         trial=next(iter(trials)) if len(trials) == 1 and all(matches) else None,
         indices=[int(m[2]) for m in matches if m],
@@ -141,6 +145,20 @@ def _runner_step(runner, scheduled, start, inputs):
 
 
 class ProfileWorker(BaseProfileWorker):
+    def glm_sample_stream(self, seeds: list[int]) -> list[dict]:
+        """Reset each TP pair to the same seed between evaluation datasets."""
+        dp = get_dp_group()
+        rank = dp.rank_in_group
+        generator = self.model_runner._get_sampling_generator()
+        generator.manual_seed(seeds[rank])
+        record = dict(
+            dp=rank, tp=get_tp_group().rank_in_group, seed=generator.initial_seed()
+        )
+        # The API exposes the leader DP's TP responses only.
+        records: list[dict] = [{} for _ in range(dist.get_world_size(dp.cpu_group))]
+        dist.all_gather_object(records, record, group=dp.cpu_group)
+        return records
+
     def init_worker_extension(self):
         _snapshot(self, "init")
 
