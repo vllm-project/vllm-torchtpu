@@ -362,6 +362,53 @@ def pr_name(key: str, keys: set[str]) -> str:
     return key
 
 
+def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """The map row of the recorded steps (key, build_step row) that stand for
+    one PR step.
+
+    Usually there is one. Several (a `*_nightly` step and its `*_pr` twin both
+    recorded) keep the union of their functions and are always thin. The
+    top-level health then sums or unions theirs, with `outcome` "mixed" when
+    they differ, and `by_step` keeps each step's own.
+    """
+    keys = [key for key, _ in recorded]
+    if len(recorded) == 1:
+        return {**recorded[0][1], "recorded_as": keys}
+    functions: dict[str, set[str]] = defaultdict(set)
+    tests: dict[str, int] = defaultdict(int)
+    for _, row in recorded:
+        for path, names in row["functions"].items():
+            functions[path].update(names)
+        for name, count in row["health"]["tests"].items():
+            tests[name] += count
+    healths = [row["health"] for _, row in recorded]
+    outcomes = {h["outcome"] for h in healths}
+    health: dict[str, Any] = {
+        "outcome": outcomes.pop() if len(outcomes) == 1 else "mixed",
+        "jobs_expected": max(h["jobs_expected"] for h in healths),
+        "jobs_seen": sorted({j for h in healths for j in h["jobs_seen"]}),
+        "tests": dict(tests),
+        "files": len(functions),
+        "functions": sum(len(v) for v in functions.values()),
+        "by_step": dict(zip(keys, healths, strict=True)),
+    }
+    for name in ("pods", "silent_pods", "retries"):
+        health[name] = sorted({v for h in healths for v in h[name]})
+    for name in ("processes", "clean_exits", "recorder_errors", "recorder_failures"):
+        health[name] = sum(h[name] for h in healths)
+    health["thin"] = [
+        f"{key}: {reason}"
+        for key, h in zip(keys, healths, strict=True)
+        for reason in h["thin"]
+    ] + [f"recorded as several steps: {keys}"]
+    return {
+        "functions": {p: sorted(names) for p, names in sorted(functions.items())},
+        "health": health,
+        "healthy": False,
+        "recorded_as": keys,
+    }
+
+
 def build_map(
     download: pathlib.Path,
     *,
@@ -373,42 +420,21 @@ def build_map(
     """The map: {version, commit, build, generations: {gen: {step: row}}}."""
     paths = RepoPaths(repo)
     keys = pr_keys(repo)
-    generations: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    # generation -> PR step -> the recorded steps standing for it.
+    recorded: dict[str, dict[str, list[tuple[str, dict[str, Any]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for step_key, jobs in sorted(collect(download).items()):
         gen, key = split_generation(step_key)
-        name = pr_name(key, keys)
         row = build_step(jobs, paths, outcomes.get(step_key))
-        row["recorded_as"] = [step_key]
-        if name in generations[gen]:
-            # Two recorded steps stand for one PR step. Keep the union, and
-            # never skip on it.
-            other = generations[gen][name]
-            for path, names in row["functions"].items():
-                other["functions"][path] = sorted(
-                    set(other["functions"].get(path, [])) | set(names)
-                )
-            other["recorded_as"] += row["recorded_as"]
-            health, added = other["health"], row["health"]
-            for count in (
-                "processes",
-                "clean_exits",
-                "recorder_errors",
-                "recorder_failures",
-            ):
-                health[count] += added[count]
-            health["files"] = len(other["functions"])
-            health["functions"] = sum(len(v) for v in other["functions"].values())
-            health["thin"] += added["thin"]
-            health["thin"].append(f"recorded as several steps: {other['recorded_as']}")
-            other["healthy"] = False
-            continue
-        generations[gen][name] = row
+        recorded[gen][pr_name(key, keys)].append((step_key, row))
     return {
         "version": MAP_VERSION,
         "commit": commit,
         "build": dict(build or {}),
         "generations": {
-            g: dict(sorted(s.items())) for g, s in sorted(generations.items())
+            gen: {name: merge_rows(rows) for name, rows in sorted(steps.items())}
+            for gen, steps in sorted(recorded.items())
         },
     }
 

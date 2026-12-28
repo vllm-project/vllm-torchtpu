@@ -444,6 +444,37 @@ class BuildMapTest(unittest.TestCase):
             (health["processes"], health["files"], health["functions"]), (2, 2, 2)
         )
 
+    def test_merged_rows_keep_each_steps_health(self) -> None:
+        nightly, pr = "v7x_unit_tests_general_nightly", "v7x_unit_tests_general_pr"
+        self._write(nightly, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+        self._write(
+            nightly,
+            0,
+            json.dumps({"event": "session", "selected": 2, "passed": 2}),
+            name="pytest.1.jsonl",
+        )
+        self._write(pr, 0, _process(functions=[(_POD_ROOT + "b.py", "g")]))
+        self._write(
+            pr,
+            0,
+            json.dumps({"event": "session", "selected": 1, "passed": 1}),
+            name="pytest.2.jsonl",
+        )
+        row = self._row({nightly: "passed", pr: "failed"}, "unit_tests_general_pr")
+        health = row["health"]
+        self.assertEqual(health["outcome"], "mixed")
+        self.assertEqual(health["tests"]["passed"], 3)
+        self.assertEqual(sorted(health["by_step"]), [nightly, pr])
+        self.assertEqual(health["by_step"][pr]["outcome"], "failed")
+        self.assertEqual(
+            health["thin"],
+            [
+                f"{pr}: step outcome failed",
+                f"recorded as several steps: {[nightly, pr]}",
+            ],
+        )
+        self.assertFalse(row["healthy"])
+
     def test_agent_outcomes_leaves_out_what_the_agent_cannot_answer(self) -> None:
         def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             key = cmd[-1]
