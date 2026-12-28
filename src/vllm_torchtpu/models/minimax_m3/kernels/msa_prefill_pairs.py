@@ -2243,8 +2243,15 @@ def msa_sparse_attention_lse_pairs(
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,
             # The turn loop is bound by its scalar slots; spreading the critical
-            # nodes over the schedule ran the call 0.6-1.4% faster (same outputs).
-            flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
+            # nodes over the schedule ran the call 0.6-1.4% faster (same outputs),
+            # and these hoisting / long-live-range settings (the best of a sweep,
+            # 24-40 x 4-16) another 1.3-1.7% at 1024-4096 tokens a core (the
+            # turn: 85.3 -> 84.0 bundles a block, same ops; outputs unchanged).
+            flags={
+                "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+                "XLA_TPU_EXTRA_HOISTING_RANGE_FOR_REGISTER_PRODUCERS": 28,
+                "XLA_TPU_THRESHOLD_FOR_LONG_LIVE_RANGE_IN_FLOWDOWN": 8,
+            },
             # Sent outputs: every copy is waited (sends and receives) in the
             # last grid step.
             **(
