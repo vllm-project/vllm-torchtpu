@@ -106,11 +106,9 @@ def package(folder: Path, hashes: dict) -> bytes:
         return [dict(zip(table.columns, r, strict=True)) for r in table.fetchall()]
 
     data = {}
-    for name in ("test", "shots"):
-        data[name] = [
-            item(i, r["question"], r["answer"])
-            for i, r in enumerate(rows(f"{name}.jsonl"))
-        ]
+    data["test"] = [
+        item(i, r["question"], r["answer"]) for i, r in enumerate(rows("test.jsonl"))
+    ]
     data["math500"] = [
         item(r["unique_id"], r["problem"], r["answer"], r["subject"])
         for r in rows("math500.jsonl")
@@ -133,7 +131,6 @@ def package(folder: Path, hashes: dict) -> bytes:
         ]
     for name, count in dict(
         test=1319,
-        shots=8,
         math500=500,
         aime24=30,
         aime25=30,
