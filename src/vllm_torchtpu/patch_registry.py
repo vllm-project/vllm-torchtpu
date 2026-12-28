@@ -139,6 +139,10 @@ PATCHES = (
         "vllm_torchtpu.structured_decoding.engine_core_patches:patch_xgrammar_prewarm",
         _ENGINE,
     ),
+    Patch(
+        "vllm_torchtpu.structured_decoding.shm_bitmask_ring:patch_shm_bitmask_ring",
+        _ENGINE,
+    ),
     # TODO(vllm-project/vllm#75084): Remove this patch once the pinned vLLM
     # includes NewRequestData.packed_block_ids.
     Patch(
