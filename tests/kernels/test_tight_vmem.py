@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """kernels/tight_vmem.py on CPU: the probe cache tells apart variants of one
-kernel function that take the same arguments, and the env lists split on
-',' or ';'."""
+kernel function that take the same arguments, the env lists split on ',' or
+';', and semaphore outputs are dropped from scoped-VMEM probes."""
 
 import functools
 
@@ -141,3 +141,12 @@ def test_merged_skip_variant_and_probe_mesh(monkeypatch):
         (40 << 20, "mesh:tp:2", True),
         (32 << 20, None, False),
     ]
+
+
+def test_probe_drops_semaphore_outputs():
+    # A call that hands its DMA semaphores to the next one returns them; a
+    # probe's program cannot output them.
+    for sem in (pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.REGULAR((2,))):
+        assert tight_vmem._is_semaphore(sem.get_array_aval())
+    for dtype in (jnp.float32, jnp.int32, jnp.bfloat16):
+        assert not tight_vmem._is_semaphore(jax.ShapeDtypeStruct((2,), dtype))
