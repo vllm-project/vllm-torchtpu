@@ -812,9 +812,24 @@ def ragged_paged_attention(
             "prepared_inputs already has the KV scales applied by prepare_inputs;"
             " dynamic_k_scale / dynamic_v_scale must be None."
         )
+    if subspace_k_rot_dim is None:
+        subspace_k_rot_dim = infer_subspace_k_rot_dim(keys, values)
+
     # The kernel writes the new K/V into the cache without a cast; Mosaic would
     # refuse a mismatch only when lowering for the TPU, with a DMA type error.
-    if not (keys.dtype == values.dtype == kv_cache.dtype):
+    # In HEAD_ALONG_SUBLANE Subspace-RPA, rotated K is stored as bitcast BF16
+    # alongside FP8 V, so keys are BF16 while values match kv_cache.dtype.
+    if (
+        subspace_k_rot_dim is not None
+        and kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+    ):
+        if keys.dtype != jnp.bfloat16 or values.dtype != kv_cache.dtype:
+            raise ValueError(
+                f"Batched RPA kernel (HEAD_ALONG_SUBLANE Subspace-RPA): keys"
+                f" ({keys.dtype}) must be bfloat16 and values ({values.dtype})"
+                f" must have the KV cache's dtype ({kv_cache.dtype})."
+            )
+    elif not (keys.dtype == values.dtype == kv_cache.dtype):
         raise ValueError(
             f"Batched RPA kernel: keys ({keys.dtype}) and values ({values.dtype})"
             f" must have the KV cache's dtype ({kv_cache.dtype}); the kernel"
@@ -870,8 +885,6 @@ def ragged_paged_attention(
     v_scale_config = v_scale
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
-    if subspace_k_rot_dim is None:
-        subspace_k_rot_dim = infer_subspace_k_rot_dim(keys, values)
 
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
