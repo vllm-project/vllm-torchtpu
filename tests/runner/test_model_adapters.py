@@ -385,6 +385,7 @@ def _fresh_runner(enforce_eager=False):
         device=torch.device("cpu"),
         enforce_eager=enforce_eager,
         precompiled=[],
+        vllm_config=NS(kv_transfer_config=NS(kv_connector="FakeConnector")),
     )
     runner._precompile_substitute_placeholder_token = lambda: runner.precompiled.append(
         "substitute"

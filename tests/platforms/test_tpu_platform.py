@@ -305,6 +305,14 @@ def set_mock_attn_to_vllm_config(vllm_config, page_size, min_page_size):
     return new_vllm_config, mock_impl
 
 
+_KV_SHARDING_SIZES = (
+    "tensor_parallel_size",
+    "pipeline_parallel_size",
+    "decode_context_parallel_size",
+    "prefill_context_parallel_size",
+)
+
+
 class TestTpuPlatform:
     @pytest.fixture
     def vllm_config(self):
@@ -1080,7 +1088,7 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
-        "kv_connector, extra_config, permute",
+        "kv_connector, extra_config, permute, layout",
         [
             pytest.param(
                 "TPUMultiConnector",
@@ -1090,9 +1098,13 @@ class TestTpuPlatform:
                     ]
                 },
                 False,
+                None,
                 id="nixl-as-child",
             ),
-            pytest.param("NixlConnector", {}, True, id="permute-local-kv"),
+            pytest.param("NixlConnector", {}, True, None, id="permute-local-kv"),
+            # TPU's LBHNC pages are SEQ_ALONG_LANE, which the runner cannot view
+            # head-major for NIXL.
+            pytest.param("NixlConnector", {}, False, "LBHNC", id="seq-along-lane"),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -1107,6 +1119,7 @@ class TestTpuPlatform:
         kv_connector,
         extra_config,
         permute,
+        layout,
         raiden_pd_env,
     ):
         raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
@@ -1117,9 +1130,23 @@ class TestTpuPlatform:
             enable_permute_local_kv=permute,
         )
         vllm_config.cache_config.block_size = 16
+        vllm_config.cache_config.kv_cache_layout = layout
 
         with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
             TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize("field", _KV_SHARDING_SIZES)
+    def test_nixl_rejects_kv_sharded_across_devices(self, field):
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(enable_permute_local_kv=False),
+            parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
+        )
+        TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+        setattr(config.parallel_config, field, 2)
+        with pytest.raises(NotImplementedError, match=f"'{field}': 2"):
+            TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
 
     @pytest.mark.parametrize(
         (
@@ -3321,17 +3348,20 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
 
 
-def _rpa_cache_and_connector_view(head_major: bool):
-    # RPA cache: (blocks, tokens, heads_x2 // packing, packing, head_dim), K/V adjacent.
-    cache = torch.randn(8, 4, 2, 2, 128)
+def _rpa_cache_and_connector_view(head_major: bool, kv_heads: int = 2):
+    # RPA cache: (blocks, tokens, heads_x2 // packing, packing, head_dim), K/V
+    # adjacent, with bf16's packing of 2.
+    cache = torch.randn(8, 4, kv_heads, 2, 128)
     if not head_major:
         return cache, cache
-    return cache, cache.view(8, 4, 2, 256).permute(0, 2, 1, 3)
+    return cache, cache.view(8, 4, kv_heads, 256).permute(0, 2, 1, 3)
 
 
+# One KV head gives the head and token dims of the view equal strides.
+@pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("head_major", [False, True])
-def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major):
-    cache, view = _rpa_cache_and_connector_view(head_major)
+def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major, kv_heads):
+    cache, view = _rpa_cache_and_connector_view(head_major, kv_heads)
     original = cache.clone()
     host = torch.zeros(view.shape)
     src, dst = torch.tensor([5, 0, 3]), torch.tensor([1, 6, 2])

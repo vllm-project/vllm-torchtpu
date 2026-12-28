@@ -50,7 +50,6 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.runner.runner_input_test_utils import (
@@ -4434,60 +4433,67 @@ def _attention_layer(num_kv_heads: int, head_size: int) -> Attention:
     return layer
 
 
-def test_nixl_gets_head_major_views_that_write_through_to_the_rpa_cache():
-    # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
-    cache = torch.randn(3, 4, 2, 2, 8)
-
-    view = _nixl_kv_views(
-        {"l0": cache}, VllmKVCacheLayout.LBNHC, {"l0": _attention_layer(2, 8)}
-    )["l0"]
-
-    assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
-    view[1].fill_(5.0)
-    assert (cache[1] == 5.0).all()
-
-
 @pytest.mark.parametrize(
-    "cache, layout, layers",
+    "cache, layers",
     [
+        pytest.param(torch.zeros(3, 4, 8), {"l0": _attention_layer(2, 8)}, id="not-5d"),
         pytest.param(
-            torch.zeros(3, 4, 2, 2, 8),
-            VllmKVCacheLayout.LBHNC,
+            (torch.zeros(3, 4), torch.zeros(3, 4)),
             {"l0": _attention_layer(2, 8)},
-            id="seq-along-lane-layout",
+            id="not-a-tensor",
         ),
+        pytest.param(torch.zeros(3, 4, 2, 2, 8), {}, id="not-attention"),
         pytest.param(
-            torch.zeros(3, 4, 8),
-            VllmKVCacheLayout.LBNHC,
+            torch.zeros(2, 3, 4, 2, 2, 8)[0],
             {"l0": _attention_layer(2, 8)},
-            id="not-5d",
-        ),
-        pytest.param(
-            [torch.zeros(3, 4), torch.zeros(3, 4)],
-            VllmKVCacheLayout.LBNHC,
-            {"l0": _attention_layer(2, 8)},
-            id="tensor-list",
+            id="carved-from-a-pool",
         ),
         pytest.param(
             torch.zeros(3, 4, 2, 2, 8),
-            VllmKVCacheLayout.LBNHC,
-            {},
-            id="not-attention",
-        ),
-        pytest.param(
-            torch.zeros(3, 4, 2, 2, 8),
-            VllmKVCacheLayout.LBNHC,
             {"l0": _attention_layer(1, 8)},
             id="heads-padded-to-packing",
         ),
         pytest.param(
             torch.zeros(3, 4, 2, 2, 8),
-            VllmKVCacheLayout.LBNHC,
             {"l0": _attention_layer(2, 4)},
             id="head-dim-padded",
         ),
     ],
 )
-def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layout, layers):
+def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers):
     with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
-        _nixl_kv_views({"l0": cache}, layout, layers)
+        _nixl_kv_views({"l0": cache}, layers)
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "TPURaidenConnector"])
+def test_register_kv_connector_gives_only_nixl_head_major_views(
+    monkeypatch, kv_connector
+):
+    # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
+    cache = torch.randn(3, 4, 2, 2, 8)
+    connector = MagicMock(spec=["register_kv_caches", "set_host_xfer_buffer_ops"])
+    module = "vllm_torchtpu.runner.kv_cache_manager"
+    monkeypatch.setattr(f"{module}.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(f"{module}.get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(
+        f"{module}.get_layers_from_vllm_config",
+        lambda vllm_config, layer_type: {"l0": _attention_layer(2, 8)},
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector=kv_connector)
+        )
+    )
+
+    assert manager._register_kv_connector({"l0": cache})
+
+    (registered,) = connector.register_kv_caches.call_args.args
+    connector.set_host_xfer_buffer_ops.assert_called_once_with(copy_kv_blocks)
+    if kv_connector == "NixlConnector":
+        view = registered["l0"]
+        assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
+        view[1].fill_(5.0)
+        assert (cache[1] == 5.0).all()
+    else:
+        assert registered["l0"] is cache

@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
@@ -1237,6 +1238,41 @@ class TpuPlatform(Platform):
             raise ValueError(message)
         logger.warning(message)
 
+    @staticmethod
+    def _check_nixl_config(vllm_config: VllmConfig, layout: "KVCacheLayout") -> None:
+        """Reject NixlConnector settings its host staging does not handle."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        if vllm_config.kv_transfer_config.enable_permute_local_kv:
+            raise NotImplementedError(
+                "NixlConnector on TPU already stages KV head-major, and "
+                "enable_permute_local_kv would permute it again on receive. "
+                "Leave it unset."
+            )
+        # NixlConnector asks for LBHNC, which a backend that supports it adopts.
+        # TPU's LBHNC pages are SEQ_ALONG_LANE, not the token-major pages the
+        # runner views head-major for NIXL.
+        if layout is not KVCacheLayout.LBNHC:
+            raise NotImplementedError(
+                "NixlConnector on TPU needs the LBNHC KV cache layout, but it "
+                f"resolved to {layout.name}. Set VLLM_KV_CACHE_LAYOUT=NHD and "
+                "leave VLLM_TPU_BLOCK_MAJOR_KV unset."
+            )
+        pc = vllm_config.parallel_config
+        sharding = {
+            "tensor_parallel_size": pc.tensor_parallel_size,
+            "pipeline_parallel_size": pc.pipeline_parallel_size,
+            "decode_context_parallel_size": pc.decode_context_parallel_size,
+            "prefill_context_parallel_size": pc.prefill_context_parallel_size,
+        }
+        if sharded := {k: v for k, v in sharding.items() if v > 1}:
+            # TODO: Lift once NIXL staging of KV sharded across devices is tested.
+            raise NotImplementedError(
+                "NixlConnector on TPU is supported only with the KV cache on one "
+                f"device, but {sharded} shards it. Use TPURaidenConnector for "
+                "multi-device instances."
+            )
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         assert "sharding" not in cast(dict, vllm_config.additional_config), (
@@ -1824,15 +1860,8 @@ class TpuPlatform(Platform):
                     "NixlConnector on TPU must be the top-level kv_connector; only "
                     "then does it get the head-major KV views it stages."
                 )
-            if (
-                kv_transfer_config.kv_connector == "NixlConnector"
-                and kv_transfer_config.enable_permute_local_kv
-            ):
-                raise NotImplementedError(
-                    "NixlConnector on TPU already stages KV head-major, and "
-                    "enable_permute_local_kv would permute it again on receive. "
-                    "Leave it unset."
-                )
+            if kv_transfer_config.kv_connector == "NixlConnector":
+                cls._check_nixl_config(vllm_config, layout)
             if any(
                 name in RAIDEN_PD_CONNECTOR_NAMES
                 for name in kv_connector_names(
