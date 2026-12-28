@@ -28,23 +28,23 @@ from jax.sharding import PartitionSpec as P
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch_tpu._internal import pallas
 
-import vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 as dsv41_ops
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.cache import (
+import vllm_torchtpu.models.deepseek_v41.experimental.adapter as dsv41_ops
+from vllm_torchtpu.models.deepseek_v41.experimental.adapter import csa2_adapter
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.cache import (
     encode_csa2_kv,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.csa2 import csa2
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.paged_swa import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.csa2 import csa2
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.paged_swa import (
     swa_word_pages,
     write_swa_word_pool,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.pipeline import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
 )
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import csa2_adapter
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -399,11 +399,11 @@ def test_initialize_csa2_ops_multi_device_mesh_specs_and_fake_tracing(
         assert len(csa2_adapter._ops) == 11
         assert len(recorded) == 11
         for reg in recorded:
-            assert reg["name"].startswith("pallas::dsv41_csa2_")
+            assert reg["name"].startswith("pallas::deepseek_v41_csa2_")
             assert reg["name"].endswith("_mesh_data2")
             base_name = (
                 reg["name"]
-                .removeprefix("pallas::dsv41_csa2_")
+                .removeprefix("pallas::deepseek_v41_csa2_")
                 .removesuffix("_mesh_data2")
             )
             assert reg["mesh"] is multi_mesh
@@ -461,7 +461,7 @@ def test_initialize_csa2_ops_multi_device_mesh_specs_and_fake_tracing(
         assert len(recorded) == 22
         for reg in recorded[11:]:
             assert "_mesh_" not in reg["name"]
-            base_name = reg["name"].removeprefix("pallas::dsv41_csa2_")
+            base_name = reg["name"].removeprefix("pallas::deepseek_v41_csa2_")
             assert reg["mesh"] is None
             assert reg["input_partition_specs"] is None
             assert reg["donate_argnums"] == expected_donated[base_name]

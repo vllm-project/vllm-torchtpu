@@ -26,20 +26,20 @@ import torch
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41 import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import (
     decode_preparation as prep,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.cache import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.cache import (
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.csa2 import csa2
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.paged_swa import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.csa2 import csa2
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.paged_swa import (
     swa_word_pages,
     write_swa_word_pool,
 )
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.pipeline import (
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
 )
@@ -924,7 +924,7 @@ def _mesh_suffix(op_mesh: Mesh | None) -> str:
 
 
 def initialize_csa2_ops() -> None:
-    """Build and cache the ``pallas::dsv41_csa2_*`` custom ops for the active mesh.
+    """Build and cache ``pallas::deepseek_v41_csa2_*`` custom ops for the active mesh.
 
     Must be called outside ``torch.compile`` tracing (for example at model or
     layer initialization) while ``VllmModelWrapperContext`` is active, before
@@ -950,7 +950,7 @@ def initialize_csa2_ops() -> None:
     for name, wrapper, donated, fake in _build_sharded_op_wrappers(mesh):
         in_specs, _ = _derive_op_specs(wrapper)
         op = pallas.jax_op(
-            f"pallas::dsv41_csa2_{name}{suffix}",
+            f"pallas::deepseek_v41_csa2_{name}{suffix}",
             wrapper,
             # Carry ownership through the Torch boundary as well as the inner
             # JAX kernel; otherwise publication can copy the entire KV pool.
