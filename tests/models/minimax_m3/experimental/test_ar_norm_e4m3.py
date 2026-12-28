@@ -180,9 +180,11 @@ def test_ar_norm_e4m3_bucket_qualification_w3(monkeypatch):
     # 64 takes hier small path; 96 takes bf16 norm epilogue; 128..512 take e4m3.
     assert norm_rows == list(range(96, 513, 32))
     assert stats_rows == list(range(128, 513, 32))
-    assert norm_o_rows == [128, 160, 192, 224]
-    assert qkv2688_rows == [128, 160, 192, 224, 256, 288]
-    assert qkv1536_rows == [128, 160, 192, 224, 256, 288, 320, 352, 384]
+    # The o_proj prologue and the qkv epilogue within the epilogue kernels'
+    # 48 MiB cap (q_vmem_bytes, res and r no longer VMEM windows).
+    assert norm_o_rows == list(range(128, 481, 32))
+    assert qkv2688_rows == list(range(128, 353, 32))
+    assert qkv1536_rows == list(range(128, 513, 32))
     for r in stats_rows:
         assert ar_norm.kernel_args(armed, r, H_MM31, lo, hi, "stats")["mode"] == "e4m3"
 

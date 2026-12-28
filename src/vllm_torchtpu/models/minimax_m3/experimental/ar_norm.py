@@ -71,7 +71,6 @@ from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import mega_moe, quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.experimental import plan as model_plan
-from vllm_torchtpu.models.minimax_m3.experimental.kernels import e4m3_dot
 from vllm_torchtpu.models.minimax_m3.experimental.residual_ar import (
     _ffn_reduces_itself,
     _ffn_reduction_owner,
@@ -83,10 +82,6 @@ SELFTEST_TIMEOUT_S = 300
 # normed: one bf16 rounding of the same f32 value, whose inverse RMS may
 # differ in its last bits (another f32 summation order).
 _SELFTEST_REL_TOL = 2**-7
-# The o_proj prologue's call stays within the VMEM limit the widening kernel
-# it replaces keeps to (a limit above it costs time per call,
-# kernels/tight_vmem.py).
-_PROJ_VMEM_LIMIT = e4m3_dot.MAX_VMEM_LIMIT
 # stats_qkv's projection: bf16(r * w) rounds before the inverse RMS where
 # qkv_proj's kernel rounds after it.
 _SELFTEST_QKV_REL_TOL = 2**-6
@@ -179,15 +174,15 @@ def proj_kernel_args(
     armed, rows: int, hidden: int, k_in: int, lo: int, hi: int
 ) -> dict | None:
     """`kernel_args` of the norm epilogue with the o_proj prologue: rows the
-    payload-mode kernel takes (`rh.proj_supported`), within the VMEM cap with
-    the heads and the e4m3 weight."""
+    payload-mode kernel takes (`rh.proj_supported`), within the epilogue
+    kernels' VMEM cap with the heads and the e4m3 weight."""
     args = kernel_args(armed, rows, hidden, lo, hi, "norm")
     if args is None or not rh.proj_supported(
         rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
     ):
         return None
     vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(args["mode"]), "norm", k_in)
-    if vmem + (4 << 20) > _PROJ_VMEM_LIMIT:
+    if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
 
