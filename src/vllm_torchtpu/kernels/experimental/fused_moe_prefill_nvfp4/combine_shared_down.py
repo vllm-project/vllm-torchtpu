@@ -16,11 +16,12 @@ the slots the gather's sums leave free; ``m`` never reaches HBM.
 
 Bit for bit the pair it replaces: ``m`` is the combine's f32 sum in slot order
 rounded to bf16; the down projection is one whole-K fp8 dot to f32 scaled by
-the row and then the column scale; and the two meet as XLA's fusion of
-``bf16(down) + bf16(m) * routed_scale`` computes it, in f32 with one rounding
-(measured equal on a v7x: tests/kernels/test_moe_combine_shared_down.py). The
-served program has that fusion: torch_tpu inlines down_proj's op, and XLA fuses
-its dot, the convert and the runner's multiply and add into one kernel.
+the row and then the column scale and rounded to bf16 (down_proj's output);
+``m * routed_scale`` is rounded to bf16 (the runner's bf16 multiply), and so is
+their sum. torch_tpu compiles the served graph with XLA's excess precision off,
+so the fusion XLA makes of down_proj's dot, its convert and the runner's
+multiply and add keeps all three roundings
+(tests/kernels/test_moe_combine_shared_down.py checks it on a v7x).
 """
 
 import functools
@@ -212,8 +213,9 @@ def build(
                 )
                 acc = acc * ms_vm[par]
                 acc = acc * ws_vm[c, :, cols]
-                routed = m_vm[par, c, :, cols].astype(f32) * routed_scale
-                out_vm[c % 2, :, cols] = (acc + routed).astype(bf16)
+                down = acc.astype(bf16).astype(f32)
+                routed = (m_vm[par, c, :, cols].astype(f32) * routed_scale).astype(bf16)
+                out_vm[c % 2, :, cols] = (down + routed.astype(f32)).astype(bf16)
 
         def reduce_chunk(parity, next_parity, pn, pb, r0):
             """Sum tokens [r0, r0 + _CHUNK) of the step in `parity`, issuing the

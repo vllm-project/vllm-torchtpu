@@ -7,7 +7,8 @@ step and column chunk lands where the pair it replaces puts it (the routed part 
 for bit against the flat combine, the whole output against a CPU reference). On a
 TPU, at GLM-5.2's shapes, the output is bit for bit what it replaces: the one-core
 build's routed sum, then the shared expert's ``xla_quantized_matmul`` plus
-``routed * 2.5``, which XLA fuses into one kernel and computes in f32.
+``routed * 2.5``, compiled as torch_tpu compiles the served graph (XLA's excess
+precision off, so each bf16 rounding the graph writes happens).
 """
 
 import functools
@@ -121,6 +122,17 @@ def _incumbent(slab, coef, pos, mid, w2, w2_scale):
     return xla_quantized_matmul(mid, w2, w2_scale) + routed * jnp.asarray(SCALE, BF16)
 
 
+def _served_jit(fn, *args, excess_precision=False):
+    """``fn`` compiled as torch_tpu compiles the served graph: XLA's excess
+    precision off (its default when XLA_FLAGS does not set it)."""
+    compiled = (
+        jax.jit(fn)
+        .lower(*args)
+        .compile(compiler_options={"xla_allow_excess_precision": excess_precision})
+    )
+    return compiled(*args)
+
+
 @pytest.mark.parametrize(
     "tokens, hidden, inter, reason",
     [
@@ -192,7 +204,9 @@ def test_interpret_output_matches_the_reference(interpret):
     mid_q, mid_scale = quantize_tensor(mid, w2.dtype)
     s = np.asarray(mid_q, np.float32) @ np.asarray(w2, np.float32)
     s = s * np.asarray(mid_scale) * np.asarray(w2_scale)[None]
-    want = np.asarray(jnp.asarray(s + m * SCALE).astype(BF16), np.float32)
+    s = np.asarray(jnp.asarray(s).astype(BF16), np.float32)
+    r = np.asarray(jnp.asarray(m * SCALE).astype(BF16), np.float32)
+    want = np.asarray(jnp.asarray(s + r).astype(BF16), np.float32)
     assert np.all(np.isfinite(got))
     # One bf16 step at the terms' magnitude (the sum may cancel them).
     assert np.all(np.abs(got - want) <= 2.0**-7 * (np.abs(s) + SCALE * np.abs(m)))
@@ -201,13 +215,24 @@ def test_interpret_output_matches_the_reference(interpret):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [2048, 2560, 3072, 3584, 4096])
-def test_tpu_bit_identical_to_combine_then_shared_down(tpu, tokens):
+@pytest.mark.parametrize("inter", [1024, 2048])  # GLM-5.2's shared I at TP2 / TP1
+def test_tpu_bit_identical_to_combine_then_shared_down(tpu, tokens, inter):
     """GLM-5.2's shapes: bit for bit the combine followed by the runner's
     shared down projection + routed * 2.5 (one XLA fusion)."""
-    ops = _operands(tokens, 8, 6144, 2048, seed=tokens)
+    ops = _operands(tokens, 8, 6144, inter, seed=tokens)
     got = jax.jit(_fused)(*ops)
-    want = jax.jit(_incumbent)(*ops)
+    want = _served_jit(_incumbent, *ops)
     assert np.array_equal(_bits(got), _bits(want))
+
+
+@pytest.mark.tpu_test
+def test_tpu_reference_keeps_the_bf16_roundings(tpu):
+    """Positive control for the reference: with excess precision allowed, XLA
+    keeps the down projection in f32 through the add and moves output bits."""
+    ops = _operands(4096, 8, 6144, 1024, seed=11)
+    served = _served_jit(_incumbent, *ops)
+    excess = _served_jit(_incumbent, *ops, excess_precision=True)
+    assert not np.array_equal(_bits(served), _bits(excess))
 
 
 @pytest.mark.tpu_test
@@ -272,6 +297,6 @@ def test_tpu_one_core_layer_bit_identical(tpu, tokens):
 
     ops = _layer_operands(tokens)
     got = jax.jit(fused)(*ops)
-    want = jax.jit(incumbent)(*ops)
+    want = _served_jit(incumbent, *ops)
     assert np.all(np.isfinite(np.asarray(got, np.float32)))
     assert np.array_equal(_bits(got), _bits(want))
