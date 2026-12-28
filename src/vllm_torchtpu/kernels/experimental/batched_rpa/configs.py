@@ -177,6 +177,7 @@ class ServingConfigs:
     cp_group_size: int | None = None
     attention_scope: AttentionScope = AttentionScope.FULL
     return_lse: bool = False
+    compact_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
 
@@ -518,6 +519,16 @@ class RpaConfigs:
         return (
             self.model.num_kv_heads,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
+            num_lanes,
+        )
+
+    @property
+    def lse_compact_shape(self):
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        max_blks = (self.serve.total_q_tokens + num_lanes - 1) // num_lanes
+        return (
+            max_blks,
+            self.model.num_kv_heads * self.aligned_num_q_heads_per_kv_head,
             num_lanes,
         )
 

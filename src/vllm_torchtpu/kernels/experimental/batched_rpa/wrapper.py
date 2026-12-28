@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -301,8 +302,14 @@ def calculate_block_sizes(
         buffer_bytes = bq_bytes + bkv_bytes + bo_bytes
 
         if serve_cfgs.return_lse:
-            lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
-            lse_bytes = lse_array_size * out_bytes * 2
+            if serve_cfgs.compact_lse:
+                max_blks = (
+                    utils.align_to(serve_cfgs.total_q_tokens, num_lanes) // num_lanes
+                )
+                lse_bytes = max_blks * aligned_num_q_heads * num_lanes * out_bytes
+            else:
+                lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
+                lse_bytes = lse_array_size * out_bytes * 2
             buffer_bytes += lse_bytes
 
         # Step 2: Calculate worst case memory usage during computation.
@@ -524,6 +531,7 @@ def calculate_block_sizes(
         "cp_group_size",
         "attention_scope",
         "return_lse",
+        "compact_lse",
         "mask_invalid_v",
         "return_raw_output",
     ),
@@ -568,6 +576,7 @@ def ragged_paged_attention(
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
     return_lse: bool = False,
+    compact_lse: bool | None = None,
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
@@ -696,6 +705,7 @@ def ragged_paged_attention(
     else:
         page_size = kv_cache.shape[1]
 
+    total_q_tokens = queries.shape[0]
     num_q_heads = queries.shape[1]
     head_dim = queries.shape[2]
     num_kv_heads = keys.shape[1]
@@ -728,10 +738,30 @@ def ragged_paged_attention(
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
 
+    resolved_compact_lse = False
+    if return_lse:
+        _compact_req = (
+            envs.TPU_BATCHED_RPA_COMPACT_LSE
+            if compact_lse is None
+            else bool(compact_lse)
+        )
+        # Skip compact LSE on decode/small buckets (<= 512 tokens) when driven
+        # by env so decode avoids scatter overhead while larger prefill
+        # buckets keep the reduced LSE HBM/VMEM footprint.
+        if _compact_req and (compact_lse is not None or total_q_tokens > 512):
+            _lse_num_lanes = pltpu.get_tpu_info().num_lanes
+            _lse_q_pack = utils.get_dtype_packing(out_dtype)
+            _lse_aq = utils.align_to(num_q_heads // num_kv_heads, _lse_q_pack)
+            _lse_tokens_pad = utils.align_to(total_q_tokens, _lse_num_lanes)
+            _lse_bytes = (
+                num_kv_heads * _lse_aq * _lse_tokens_pad * jnp.dtype(out_dtype).itemsize
+            )
+            resolved_compact_lse = _lse_bytes <= 2 * 1024 * 1024
+
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
-        total_q_tokens=queries.shape[0],
+        total_q_tokens=total_q_tokens,
         dtype_q=queries.dtype,
         dtype_kv=kv_cache.dtype,
         dtype_out=out_dtype,
@@ -746,6 +776,7 @@ def ragged_paged_attention(
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
         return_lse=return_lse,
+        compact_lse=resolved_compact_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
     )
@@ -814,17 +845,29 @@ def ragged_paged_attention(
             num_q_heads_per_kv_head, q_packing
         )
         max_tokens = queries.shape[0]
-        lse_hbm_init = jnp.full(
-            [
-                num_kv_heads,
-                max_tokens,
-                aligned_num_q_heads_per_kv_head // q_packing,
-                q_packing,
-                num_lanes,
-            ],
-            -jnp.inf,
-            dtype=out_dtype,
-        )
+        if resolved_compact_lse:
+            max_tokens_pad = utils.align_to(max_tokens, num_lanes)
+            lse_hbm_init = jnp.full(
+                [
+                    max_tokens_pad // num_lanes,
+                    num_kv_heads * aligned_num_q_heads_per_kv_head,
+                    num_lanes,
+                ],
+                -jnp.inf,
+                dtype=out_dtype,
+            )
+        else:
+            lse_hbm_init = jnp.full(
+                [
+                    num_kv_heads,
+                    max_tokens,
+                    aligned_num_q_heads_per_kv_head // q_packing,
+                    q_packing,
+                    num_lanes,
+                ],
+                -jnp.inf,
+                dtype=out_dtype,
+            )
 
     # Compute per-sequence length parameters for the kernel.
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -941,10 +984,30 @@ def ragged_paged_attention(
     # Reshape LSE from [num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing
     # , num_lanes] to [max_tokens, num_q_heads].
     max_tokens = queries.shape[0]
-    # Extract first lane (scalar LSE value per token-head pair).
-    lse = cast(jax.Array, lse_hbm).reshape(
-        num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
-    )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
-    lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+    if resolved_compact_lse:
+        _out_lanes = pltpu.get_tpu_info().num_lanes
+        _out_pack = utils.get_dtype_packing(out_dtype)
+        _out_aq = utils.align_to(num_q_heads_per_kv_head, _out_pack)
+        max_tokens_pad = utils.align_to(max_tokens, _out_lanes)
+        max_blks = max_tokens_pad // _out_lanes
+        # [max_blks, kv_h * aq, num_lanes] -> [max_tokens, num_q_heads]
+        lse = (
+            cast(jax.Array, lse_hbm)
+            .reshape(
+                max_blks,
+                num_kv_heads,
+                _out_aq,
+                _out_lanes,
+            )
+            .transpose(1, 2, 0, 3)[:, :num_q_heads_per_kv_head, :, :]
+            .reshape(num_q_heads, max_tokens_pad)[:, :max_tokens]
+            .swapaxes(0, 1)
+        )
+    else:
+        # Extract first lane (scalar LSE value per token-head pair).
+        lse = cast(jax.Array, lse_hbm).reshape(
+            num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
+        )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
+        lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
 
     return o_hbm, kv_cache, lse
