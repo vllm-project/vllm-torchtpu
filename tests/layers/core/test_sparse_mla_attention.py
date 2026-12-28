@@ -1632,6 +1632,7 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
                     sm_scale=self.SM_SCALE,
                     k_scale=self.K_SCALE,
                     cache_layout=NOPE_SPEC.layout.value,
+                    return_lse=False,
                     sparsecore_gather_ring_slots=(
                         sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS
                     ),

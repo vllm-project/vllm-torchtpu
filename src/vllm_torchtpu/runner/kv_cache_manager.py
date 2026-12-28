@@ -54,8 +54,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
@@ -1073,9 +1071,9 @@ class KVCacheManager:
         # block-outermost layouts (e.g. GLM-5.4 BLNHC), mixed MLA + Indexer
         # pages pack natively in one full-attention group without padding.
         non_dsv4_specs = {
-            name: spec
-            for name, spec in kv_cache_spec.items()
-            if name not in ds_v4_layers
+            name: unwrap_layer_spec(entry)
+            for name, entry in kv_cache_spec.items()
+            if name not in ds_v4_layers and name not in ds_v41_layers
         }
         if (
             any(
@@ -1089,13 +1087,20 @@ class KVCacheManager:
             )
             kv_cache_spec = {
                 name: (
-                    dataclasses.replace(spec, page_size_padded=max_page_bytes)
+                    replace_layer_spec(
+                        entry,
+                        dataclasses.replace(spec, page_size_padded=max_page_bytes),
+                    )
                     if name not in ds_v4_layers
-                    and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    and name not in ds_v41_layers
+                    and isinstance(
+                        spec := unwrap_layer_spec(entry),
+                        (MLAAttentionSpec, SlidingWindowMLASpec),
+                    )
                     and spec.page_size_bytes < max_page_bytes
-                    else spec
+                    else entry
                 )
-                for name, spec in kv_cache_spec.items()
+                for name, entry in kv_cache_spec.items()
             }
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
         if ds_v41_layers:

@@ -3877,6 +3877,9 @@ def test_draft_forward_and_fused_loop_mark_token_padding(monkeypatch):
         _dp_step_max_reqs=8,
         _dp_lockstep_enabled=lambda: True,
         _dp_num_tokens_across_dp=lambda _n: None,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        pcp_manager=None,
     )
     proposer._draft_has_moe_cache = True
     proposer._draft_moe_ctx = null

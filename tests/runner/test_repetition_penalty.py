@@ -561,6 +561,9 @@ class TestRunnerIntegration:
         assert "speculative_config" in log.warning_once.call_args.args[0]
         runner.input_batch.all_greedy = True
         runner._greedy_head_owner = object()
+        runner._local_greedy_top_tokens_eligible = (
+            TPUModelRunner._local_greedy_top_tokens_eligible.__get__(runner)
+        )
         with patch.object(greedy_top_tokens, "step_eligible", return_value=True):
             assert TPUModelRunner._greedy_top_tokens_this_step(runner)
 

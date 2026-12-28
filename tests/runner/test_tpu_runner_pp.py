@@ -456,6 +456,7 @@ class TestBufferedStepPosting:
             _reorder_batch_for_rpa=lambda _so: (0, 0),
             _count_input_chunks=lambda _so: (2, 1, 1),
             _local_greedy_top_tokens_eligible=lambda: False,
+            _local_dp_vocab_sample_eligible=lambda: False,
             _any_decode=lambda _so: False,
             _dp_local_prompt_logprob_rows=lambda _so: 0,
             _dp_lockstep_enabled=lambda: False,
@@ -883,7 +884,7 @@ class TestGlmLoopPingPongLockstep:
                 dummy_run=lambda *_a, **_kw: calls.append("adapter") or 1.25
             ),
         )
-        assert TPUModelRunner._dummy_run(dummy_stub, 16, 1) == 1.25
+        assert TPUModelRunner._dummy_run(dummy_stub, 16, 1, 1) == 1.25
         assert calls[-2:] == ["fence", "adapter"]
 
         # _glm_loop_pingpong_active checks GlmLoopForCausalLM type, not hasattr.

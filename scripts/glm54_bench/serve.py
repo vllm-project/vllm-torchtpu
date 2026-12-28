@@ -153,10 +153,10 @@ def _preflight(mode: str | None) -> None:
 
     import jax
     import vllm
+    from torch_tpu._internal.pallas import pallas
     from vllm.platforms import current_platform
 
     from vllm_torchtpu.platforms import TpuPlatform
-    from vllm_torchtpu.platforms.pp_validation import _torch_tpu_builds_stage_meshes
 
     if not isinstance(current_platform, TpuPlatform):
         raise SystemExit("Install the vllm-torchtpu platform plugin for this checkout.")
@@ -167,7 +167,7 @@ def _preflight(mode: str | None) -> None:
         "platform": type(current_platform).__name__,
         "devices": kinds,
         # This is the runtime's API check, not a PP collective smoke test.
-        "stage_mesh_api": _torch_tpu_builds_stage_meshes(),
+        "stage_mesh_api": not hasattr(pallas, "_validate_pallas_mesh_world_size"),
     }
     sys.stdout.write(json.dumps(report) + "\n")
     if mode == "pp4" and not report["stage_mesh_api"]:

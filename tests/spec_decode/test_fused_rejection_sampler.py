@@ -122,6 +122,22 @@ def _build_verify_layout(
     )
 
 
+def _exact_topp_threshold_ref(probs: torch.Tensor, p_sq: torch.Tensor) -> torch.Tensor:
+    """Exact reference: largest probability threshold per row with mass >= p."""
+    zero = torch.zeros((), dtype=probs.dtype, device=probs.device)
+    ref_th = torch.zeros(probs.shape[0], dtype=probs.dtype, device=probs.device)
+    for row_idx in range(probs.shape[0]):
+        row = probs[row_idx]
+        target = p_sq[row_idx]
+        # Evaluate in descending unique order: first value whose retained mass
+        # reaches target is the exact largest threshold.
+        for cand in torch.unique(row, sorted=True).flip(0):
+            if torch.where(row >= cand, row, zero).sum() >= target:
+                ref_th[row_idx] = cand
+                break
+    return ref_th
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("p_val", [0.01, 0.5, 0.95, 0.9999, 1.0])
 def test_radix_topp_mask_bit_exact_against_float32_bsearch(dtype, p_val):
@@ -139,13 +155,7 @@ def test_radix_topp_mask_bit_exact_against_float32_bsearch(dtype, p_val):
     p = torch.full((logits.shape[0], 1), p_val, dtype=torch.float32)
 
     probs = torch.softmax(logits, dim=-1)
-    zero = torch.zeros_like(probs)
-    p_sq = p.squeeze(-1)
-
-    def predicate(th):
-        return torch.sum(torch.where(probs >= th.unsqueeze(-1), probs, zero), -1) < p_sq
-
-    ref_th = tk._float32_bsearch(logits.shape[:-1], predicate, logits.device)
+    ref_th = _exact_topp_threshold_ref(probs, p.squeeze(-1))
     ref = torch.where(
         probs >= ref_th.unsqueeze(-1),
         logits,
