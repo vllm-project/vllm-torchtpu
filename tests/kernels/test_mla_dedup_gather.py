@@ -85,12 +85,18 @@ def test_plan_and_gather_match_skip_dead(pools):
         if size == dd.OVERFLOW:  # gathered from `rows`; its entries are unwritten
             assert np.unique(rows[q][live[q]]).size > rows_per_group
             continue
-        u = union[g * rows_per_group : (g + 1) * rows_per_group]
-        u = u.reshape(16, per_sub // 16, 16)
-        lin = u.transpose(1, 0, 2).reshape(-1)  # undo the subcore-major deal
+        # Subcore k's union piece, its streams in order, is exactly its rows of
+        # the group's Spmem layout: the pieces back to back index by entry.
+        spm = union[g * rows_per_group : (g + 1) * rows_per_group]
         assert size >= np.unique(rows[q][live[q]]).size
-        assert (entries[q][live[q]] < size).all()
-        np.testing.assert_array_equal(lin[entries[q][live[q]]], rows[q][live[q]])
+        ent = entries[q][live[q]]
+        k, rest = ent // per_sub, ent % per_sub
+        pos = (rest // 16 * 16 + k) * 16 + rest % 16  # undo `spmem_offset`
+        np.testing.assert_array_equal(
+            dd.spmem_offset(pos.astype(np.int32), per_sub), ent
+        )
+        assert (pos < size).all()
+        np.testing.assert_array_equal(spm[ent], rows[q][live[q]])
         dead = rows[q] == G.DEAD_STREAM
         np.testing.assert_array_equal(entries[q][dead], rows[q][dead])
 
