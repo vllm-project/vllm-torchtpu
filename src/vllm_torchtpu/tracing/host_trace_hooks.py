@@ -371,6 +371,11 @@ def _instrument_engine_instance(core: Any, tracer: ht.HostTracer, state, cfg_tex
                     return out
 
                 conn.request_finished = request_finished
+    # Block hashes of the whole prompt at intake (input thread); running
+    # requests' per-step calls (new full blocks, on the busy loop) are skipped.
+    ht.wrap_attr(
+        core, "request_block_hasher", "hash", names, tid="input", skip_fn=_is_running
+    )
     executor = getattr(core, "model_executor", None)
     if executor is not None:
         _wrap_dispatch(executor, "execute_model", "exec", tracer, names)
@@ -458,6 +463,13 @@ def _patch_engine_core_class(tracer: ht.HostTracer, state, cfg_text) -> list[str
         tid="input",
         name_fn=_intake_bucket,
     )
+    # Inside `intake`: the int32 conversion of TPU_COMPACT_NEW_REQ_TOKENS (the
+    # block hashes are `hash`, wrapped per engine instance).
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.core import compact_prompt_tokens
+
+    if envs.TPU_COMPACT_NEW_REQ_TOKENS:
+        ht.wrap_attr(compact_prompt_tokens, "to_compact", "compact", names, tid="input")
 
     orig_input = getattr(EngineCore, "_process_input_queue", None)
     if orig_input is not None and not tracer.cfg.excluded("idle"):
@@ -526,7 +538,9 @@ def install_gc_spans(tracer: ht.HostTracer) -> Any:
             start[1] = tracer.active()
             start[0] = tracer.now_us() if start[1] else 0
         elif start[1]:
-            tracer.span_end(tracer.name(f"gc.g{info.get('generation', 0)}"), start[0], "gc")
+            tracer.span_end(
+                tracer.name(f"gc.g{info.get('generation', 0)}"), start[0], "gc"
+            )
 
     gc.callbacks.append(callback)
     return callback

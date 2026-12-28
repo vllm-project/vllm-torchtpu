@@ -18,6 +18,7 @@ import re
 from concurrent.futures import Future
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vllm_torchtpu.tracing import host_trace as ht
@@ -344,8 +345,14 @@ def test_intake_span_bucketed_by_prompt_tokens(tracer_factory, monkeypatch):
     from vllm.v1.serial_utils import MsgpackDecoder
 
     monkeypatch.setattr(MsgpackDecoder, "decode", MsgpackDecoder.decode)
+    from vllm_torchtpu.core import compact_prompt_tokens as cpt
+
+    monkeypatch.setattr(cpt, "to_compact", cpt.to_compact)
+    monkeypatch.setenv("TPU_COMPACT_NEW_REQ_TOKENS", "1")
     names = hooks._patch_engine_core_class(t, hooks._EngineState(t), "")
-    assert "intake" in names and "decode" in names
+    assert "intake" in names and "decode" in names and "compact" in names
+    assert cpt.to_compact(list(range(5000)), 4096).dtype == np.int32
+    assert ("D.compact", "input") in [(p[0], p[4]) for p in sink.parsed()]
     req = SimpleNamespace(prompt_token_ids=list(range(5000)))
     assert EngineCore.preprocess_add_request(None, req) == (req, 0)
     ((name, _, dur, _, tid),) = [p for p in sink.parsed() if ".intake" in p[0]]
@@ -402,15 +409,25 @@ def test_admission_spans(tracer_factory):
 
     sched.kv_cache_manager = KVM()
     sched.connector = Conn()
-    core = SimpleNamespace(scheduler=sched, model_executor=None)
+
+    def hasher(request):
+        clock.advance(30)
+        return []
+
+    core = SimpleNamespace(
+        scheduler=sched, model_executor=None, request_block_hasher=hasher
+    )
     hooks._instrument_engine_instance(core, t, hooks._EngineState(t), "")
     req = SimpleNamespace(request_id="a-int")
     sched.kv_cache_manager.get_computed_blocks(req)
     sched.kv_cache_manager.allocate_slots(req, 8)
     sched.connector.get_num_new_matched_tokens(req, 0)
     sched.connector.update_state_after_alloc(req, [], 128)
+    core.request_block_hasher(req)
+    core.request_block_hasher(SimpleNamespace(status=SimpleNamespace(name="RUNNING")))
     names = [p[0] for p in sink.parsed()]
-    for n in ("D.kvm.hit", "D.kvm.alloc", "D.kv.match", "D.kv.alloc"):
+    assert names.count("D.hash") == 1
+    for n in ("D.kvm.hit", "D.kvm.alloc", "D.kv.match", "D.kv.alloc", "D.hash"):
         assert n in names
     running = SimpleNamespace(
         request_id="b-int", status=SimpleNamespace(name="RUNNING")
