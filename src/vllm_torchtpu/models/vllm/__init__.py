@@ -27,6 +27,9 @@ _DSV4_DSPARK_MODEL = (
 )
 _QWEN35_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MTP"
 _QWEN35_MOE_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MoeMTP"
+_QWEN35_MOE_MODEL = (
+    "vllm_torchtpu.models.vllm.qwen3_5_moe:Qwen3_5MoeForConditionalGeneration"
+)
 _QWEN4_EXP_MODEL = "vllm_torchtpu.models.qwen4_exp.model:Qwen4ExpForCausalLM"
 _OLMO35_MODEL = "vllm_torchtpu.models.olmo35.model:Olmo35ForCausalLM"
 
@@ -95,6 +98,9 @@ def register_models() -> None:
     # The Qwen3.5 MTP drafts, so a pipeline-parallel producer can load them.
     ModelRegistry.register_model("Qwen3_5MTP", _QWEN35_MTP_MODEL)
     ModelRegistry.register_model("Qwen3_5MoeMTP", _QWEN35_MOE_MTP_MODEL)
+    ModelRegistry.register_model(
+        "Qwen3_5MoeForConditionalGeneration", _QWEN35_MOE_MODEL
+    )
     ModelRegistry.register_model("Qwen4ExpForCausalLM", _QWEN4_EXP_MODEL)
     # The released checkpoint declares the vision-language arch; serve it with
     # the text-only model.
