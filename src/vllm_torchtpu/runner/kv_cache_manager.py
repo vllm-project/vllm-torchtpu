@@ -173,13 +173,12 @@ def _nixl_kv_views(
                 "Use TPURaidenConnector."
             )
         # The block-copy hooks write through the view's _base, which must be
-        # this cache rather than a pool it is carved from.
+        # this cache rather than a bundle it is a slice of.
         if cache._base is not None:
             raise NotImplementedError(
                 f"NixlConnector on TPU needs per-layer KV caches, but layer {name} "
-                "is carved from a shared block pool (the unified block pool, or a "
-                "KV cache group mixing layer types). Unset "
-                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL, or use TPURaidenConnector."
+                "is a slice of a shared KV bundle (VLLM_TPU_BLOCK_MAJOR_KV=1). "
+                "Unset VLLM_TPU_BLOCK_MAJOR_KV, or use TPURaidenConnector."
             )
         blocks, tokens, heads_x2_packed, packing, head_dim = cache.shape
         # Padding (heads to the dtype packing, head_dim to the lane width) or the

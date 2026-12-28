@@ -4433,35 +4433,44 @@ def _attention_layer(num_kv_heads: int, head_size: int) -> Attention:
     return layer
 
 
+_RPA_ONLY, _UNPADDED = "5-D ragged paged attention", "unpadded KV pages"
+
+
 @pytest.mark.parametrize(
-    "cache, layers",
+    "cache, layers, match",
     [
-        pytest.param(torch.zeros(3, 4, 8), {"l0": _attention_layer(2, 8)}, id="not-5d"),
+        pytest.param(
+            torch.zeros(3, 4, 8), {"l0": _attention_layer(2, 8)}, _RPA_ONLY, id="not-5d"
+        ),
         pytest.param(
             (torch.zeros(3, 4), torch.zeros(3, 4)),
             {"l0": _attention_layer(2, 8)},
+            _RPA_ONLY,
             id="not-a-tensor",
         ),
-        pytest.param(torch.zeros(3, 4, 2, 2, 8), {}, id="not-attention"),
+        pytest.param(torch.zeros(3, 4, 2, 2, 8), {}, _RPA_ONLY, id="not-attention"),
         pytest.param(
-            torch.zeros(2, 3, 4, 2, 2, 8)[0],
+            torch.zeros(3, 2, 4, 2, 2, 8)[:, 0],
             {"l0": _attention_layer(2, 8)},
-            id="carved-from-a-pool",
+            "shared KV bundle",
+            id="block-major-bundle-slice",
         ),
         pytest.param(
             torch.zeros(3, 4, 2, 2, 8),
             {"l0": _attention_layer(1, 8)},
+            _UNPADDED,
             id="heads-padded-to-packing",
         ),
         pytest.param(
             torch.zeros(3, 4, 2, 2, 8),
             {"l0": _attention_layer(2, 4)},
+            _UNPADDED,
             id="head-dim-padded",
         ),
     ],
 )
-def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers):
-    with pytest.raises(NotImplementedError, match="NixlConnector on TPU"):
+def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers, match):
+    with pytest.raises(NotImplementedError, match=match):
         _nixl_kv_views({"l0": cache}, layers)
 
 

@@ -40,6 +40,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
@@ -1137,8 +1138,6 @@ class TestTpuPlatform:
 
     @pytest.mark.parametrize("field", _KV_SHARDING_SIZES)
     def test_nixl_rejects_kv_sharded_across_devices(self, field):
-        from vllm.v1.kv_cache_layout import KVCacheLayout
-
         config = SimpleNamespace(
             kv_transfer_config=SimpleNamespace(enable_permute_local_kv=False),
             parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
