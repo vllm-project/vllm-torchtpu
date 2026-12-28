@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Replay GLM Loop LongBench workloads on a warm, isolated multihost server."""
+"""Replay GLM Loop LongBench workloads on a warm, isolated server."""
 
 import argparse
 import asyncio
@@ -36,7 +36,11 @@ from scripts.glm52_bench.bench import DATASETS, rpc  # noqa: E402
 def load_inputs(mode: str, path: Path) -> tuple[np.ndarray, str]:
     prefill = mode == "prefill"
     shape = (64, 61440) if prefill else (128, 90000)
-    if path == Path("synthetic"):
+    if path == Path("synthetic-100k"):
+        if prefill:
+            raise ValueError("The 100K capacity check requires decode")
+        shape = (128, 100000)
+    if path in (Path("synthetic"), Path("synthetic-100k")):
         data = np.random.default_rng(290).integers(32, 32000, shape, dtype=np.uint16)
         return data, hashlib.sha256(data).hexdigest()
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -115,9 +119,10 @@ async def request(
     prompt = row.tolist()
     if phase == "prime":
         # Diverge *after* the prefix. Decode needs one more token for warmup.
-        n = 49152 if dp == 4 else 89984
+        prefill = len(prompt) == 61440
+        n = 49152 if prefill else len(prompt) - 16
         prompt = prompt[:n] + [(prompt[n] + 1) % 10000]
-        if dp == 16:
+        if not prefill:
             prompt.append(17)
     headers = {
         "X-data-parallel-rank": str(index % dp),
@@ -204,13 +209,30 @@ async def wave(
 async def run(args: argparse.Namespace) -> None:
     data, digest = load_inputs(args.mode, args.dataset)
     prefill = args.mode == "prefill"
-    dp, chips, warm_len, hit = (4, 8, 1, 49152) if prefill else (16, 16, 64, 88064)
-    cases = (
-        {"prefill-c16": data[32:48], "prefill-c32": data[:32]}
-        if prefill
-        else {"decode-90k-c128": data}
-    )
-    phases = ["benchmark", "profile"] if args.phase == "all" else [args.phase]
+    # DCP2 stripes a pair of 1024-token pages. The last 16 tokens diverge.
+    length = data.shape[1]
+    warm_len, hit = (1, 49152) if prefill else (64, (length - 16) // 2048 * 2048)
+    capacity = length == 100000
+    decode_case = f"decode-{length // 1000}k-c"
+    if args.dummy:
+        chips = 4
+        dp = 2 if prefill else 4
+        cases = (
+            {"prefill-c8": data[:8], "prefill-c16": data[32:48]}
+            if prefill
+            else {decode_case + "32": data[:32]}
+        )
+    elif prefill:
+        dp, chips = 4, 8
+        cases = {"prefill-c16": data[32:48], "prefill-c32": data[:32]}
+    else:
+        dp, chips = 16, 16
+        cases = {decode_case + "128": data}
+    benchmark_only = args.dummy or capacity
+    phase = args.phase or ("benchmark" if benchmark_only else "all")
+    if benchmark_only and phase in ("profile", "all"):
+        raise ValueError("Profiling requires multihost prefill or 90K decode")
+    phases = ["benchmark", "profile"] if phase == "all" else [phase]
     report = dict(
         mode=args.mode,
         chips=chips,
@@ -280,16 +302,23 @@ async def run(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=DATASETS)
-    parser.add_argument("dataset", type=Path, help="Reference matrix or synthetic")
-    parser.add_argument("output", type=Path)
     parser.add_argument(
-        "--phase", choices=("all", "benchmark", "profile", "replay"), default="all"
+        "dataset",
+        type=Path,
+        help="Reference matrix, synthetic or synthetic-100k (decode capacity)",
     )
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--phase", choices=("all", "benchmark", "profile", "replay"))
     parser.add_argument(
         "--output-len",
         type=int,
         help="Generated tokens per hot request "
         "(default 1 for prefill, 512 for decode profile, 1024 for decode)",
+    )
+    parser.add_argument(
+        "--dummy",
+        action="store_true",
+        help="Benchmark the four-chip server from serve.py",
     )
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     args = parser.parse_args()
