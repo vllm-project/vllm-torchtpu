@@ -700,38 +700,42 @@ def _gather_kernel(
                         slot, out_row, pl.ds(first_word + band * rope_words, rope_words)
                     ] = data[band]
 
-        masks = [live_mask(a) for a in range(RING - 1)] + [jnp.int32(0)]
+        # Ring slot s's live-stream mask sits in bits [STREAMS * s, STREAMS * s +
+        # STREAMS) of one word, so slots can be traced: one fori step per atom
+        # keeps the program small, which shortens each call's start.
+        def mask_of(masks, slot):
+            return lax.shift_right_logical(masks, STREAMS * slot) & ((1 << STREAMS) - 1)
+
+        masks = jnp.int32(0)
         for a in range(RING - 1):
-            act_reads(a, a, masks[a], True)
+            mask = live_mask(a)
+            act_reads(a, a, mask, True)
+            masks = masks | (mask << (STREAMS * a))
 
-        # One fori step = one ring round: ring slots are Python ints.
-        unroll = RING
-        steps = atoms // unroll
+        def step(a, masks):
+            slot = a & (RING - 1)
+            ahead = a + RING - 1
+            ahead_slot = ahead & (RING - 1)
+            prev = mask_of(masks, ahead_slot)
 
-        def step(s, carry):
-            masks = list(carry)
-            for u in range(unroll):
-                a = s * unroll + u
-                slot = u % RING
-                ahead = a + RING - 1
-                ahead_slot = (slot + RING - 1) % RING
-                prev = masks[ahead_slot]
+            @pl.when((ahead < atoms) & (ahead >= RING))
+            def _reuse():
+                act_writes(ahead - RING, ahead_slot, prev, False)
 
-                @pl.when((ahead < atoms) & (ahead >= RING))
-                def _reuse(ahead=ahead, ahead_slot=ahead_slot, prev=prev):
-                    act_writes(ahead - RING, ahead_slot, prev, False)
+            new = live_mask(ahead)
+            act_reads(jnp.minimum(ahead, atoms - 1), ahead_slot, new, True)
+            shift = STREAMS * ahead_slot
+            kept = jnp.where(ahead < atoms, new, prev)
+            masks = (masks & ~(((1 << STREAMS) - 1) << shift)) | (kept << shift)
+            mask = mask_of(masks, slot)
+            act_reads(a, slot, mask, False)
+            pl.when(mask != 0)(functools.partial(pack_rope, slot))
+            act_writes(a, slot, mask, True)
+            return masks
 
-                new = live_mask(ahead)
-                act_reads(jnp.minimum(ahead, atoms - 1), ahead_slot, new, True)
-                masks[ahead_slot] = jnp.where(ahead < atoms, new, prev)
-                act_reads(a, slot, masks[slot], False)
-                pl.when(masks[slot] != 0)(functools.partial(pack_rope, slot))
-                act_writes(a, slot, masks[slot], True)
-            return tuple(masks)
-
-        masks = lax.fori_loop(0, steps, step, tuple(masks))
+        masks = lax.fori_loop(0, atoms, step, masks)
         for slot in range(RING):
-            act_writes(atoms - RING + slot, slot, masks[slot], False)
+            act_writes(atoms - RING + slot, slot, mask_of(masks, slot), False)
 
     def expand_group(j, ib, base):
         """Copy group j's live streams out of Spmem from row `base`, or out of
