@@ -426,11 +426,8 @@ def stage_h2d_upload(
     by `zeros_h2d_source` are recycled into `_free_h2d_sources`; one-off
     tensors use a no-op callback and are dropped after synchronization.
 
-    When `shape` is given, `host.view(shape)` is formed on the CPU and
-    uploaded so callers can transfer a multi-dimensional view of a 1D buffer
-    from `zeros_h2d_source` without an eager device-side view, while still
-    retaining and recycling the registered 1D `host` handle that owns the
-    backing storage.
+    `shape` uploads the CPU view `host.view(shape)` to avoid an eager device
+    view while retaining and recycling `host`.
     """
     assert host.is_contiguous()
     upload = host if shape is None else host.view(shape)

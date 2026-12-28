@@ -315,11 +315,10 @@ class TestPrepareStructuredDecodingInput:
         # Chunk 2 must not overwrite chunk 1's still-unfenced host buffers.
         assert req1.data_ptr() != req2.data_ptr()
         assert bm1.data_ptr() != bm2.data_ptr()
-        assert req1.data_ptr() != manager.require_structured_out_cpu.data_ptr()
-        assert bm1.data_ptr() != manager.grammar_bitmask_cpu.data_ptr()
         assert req1[:, 0].tolist() == [True, False, False, False]
         assert bm1[0].tolist() == row(10)
         assert bm1[1].tolist() == [0, 0]
+        assert req2[:, 0].tolist() == [True, True, False, False]
         assert bm2[0].tolist() == row(20)
         assert bm2[1].tolist() == row(21)
 
@@ -522,22 +521,36 @@ class TestPrepareSpecStructuredDecodingInput:
     """Each structured request owns a fixed block of 1 + num_spec_tokens
     bitmask rows (s_r draft rows + 1 bonus row + unused tail rows)."""
 
-    def test_spec_buffers_only_allocated_with_spec_config(self):
+    def test_max_target_rows_only_set_with_spec_config(self):
         manager = make_manager()
-        assert not hasattr(manager, "target_grammar_bitmask_cpu")
+        assert manager.num_words == 2
+        assert manager.max_target_rows is None
+        for attr in (
+            "grammar_bitmask_cpu",
+            "require_structured_out_cpu",
+            "target_grammar_bitmask_cpu",
+            "require_structured_out_target_cpu",
+        ):
+            assert not hasattr(manager, attr)
 
         spec_manager = make_manager(
             num_spec_tokens=3, max_num_reqs=8, num_tokens_paddings=[16, 32, 64]
         )
         # 8 reqs * (1 + 3) = 32 rows -> the 32 bucket covers it exactly.
-        assert spec_manager.target_grammar_bitmask_cpu.shape == (32, 2)
-        assert spec_manager.require_structured_out_target_cpu.shape == (32, 1)
+        assert spec_manager.num_words == 2
+        assert spec_manager.max_target_rows == 32
+        for attr in (
+            "grammar_bitmask_cpu",
+            "require_structured_out_cpu",
+            "target_grammar_bitmask_cpu",
+            "require_structured_out_target_cpu",
+        ):
+            assert not hasattr(spec_manager, attr)
 
-    def test_prefill_only_pcp_mtp_k1_skips_target_buffers(self):
+    def test_prefill_only_pcp_mtp_k1_skips_max_target_rows(self):
         # Prefill-only PCP MTP K1 never verifies drafts.
         manager = make_manager(num_spec_tokens=1, pcp_enabled=True, mtp_enabled=True)
-        assert not hasattr(manager, "target_grammar_bitmask_cpu")
-        assert not hasattr(manager, "require_structured_out_target_cpu")
+        assert manager.max_target_rows is None
 
     def test_variable_draft_counts_single_chunk(self):
         # req0 structured, 2 drafts; req1 unstructured, 1 draft;
@@ -789,13 +802,11 @@ class TestPrepareSpecStructuredDecodingInput:
         assert req_t2 is not None and bm_t2 is not None
         assert req_t3 is None and bm_t3 is None
 
-        # Earlier unfenced chunks remain intact and never alias shared `*_cpu`.
+        # Earlier unfenced chunks remain intact in distinct staging buffers.
         assert len({bm_t1.data_ptr(), bm_t2.data_ptr()}) == 2
         assert len({req_t1.data_ptr(), req_t2.data_ptr()}) == 2
         assert len({bm_b1.data_ptr(), bm_b2.data_ptr(), bm_b3.data_ptr()}) == 3
         assert len({req_b1.data_ptr(), req_b2.data_ptr(), req_b3.data_ptr()}) == 3
-        assert bm_t1.data_ptr() != manager.target_grammar_bitmask_cpu.data_ptr()
-        assert bm_b1.data_ptr() != manager.grammar_bitmask_cpu.data_ptr()
 
         assert req_t1[:, 0].tolist() == [True, False, False, False]
         assert bm_t1[0].tolist() == row(10)
@@ -803,8 +814,10 @@ class TestPrepareSpecStructuredDecodingInput:
         assert req_b1[:, 0].tolist() == [True, False]
         assert bm_b1[0].tolist() == row(11)
         assert bm_b1[1].tolist() == [0, 0]
+        assert req_t2[:, 0].tolist() == [True, True, False, False]
         assert bm_t2[0].tolist() == row(20)
         assert bm_t2[1].tolist() == row(30)
+        assert req_b2[:, 0].tolist() == [True, True]
         assert bm_b2[0].tolist() == row(21)
         assert bm_b2[1].tolist() == row(31)
         assert req_b3[:, 0].tolist() == [True, False]
@@ -824,6 +837,41 @@ class TestPrepareSpecStructuredDecodingInput:
         assert len(manager.runner._free_h2d_sources[(8, torch.int32)]) == 2
         assert len(manager.runner._free_h2d_sources[(2, torch.bool)]) == 3
         assert len(manager.runner._free_h2d_sources[(4, torch.int32)]) == 3
+
+        # Reusing released spec buffers must zero stale rows from prior calls.
+        fourth = make_grammar_output(["req1"], [row(50), row(51)])
+        req_t4, bm_t4, req_b4, bm_b4, _ = (
+            manager.prepare_spec_structured_decoding_input(
+                target_logits,
+                bonus_logits,
+                fourth,
+                {"req0": [4], "req1": [5]},
+                np.array([1, 1], dtype=np.int32),
+                0,
+                2,
+            )
+        )
+        assert req_t4 is not None and bm_t4 is not None
+        assert req_t4.data_ptr() in {req_t1.data_ptr(), req_t2.data_ptr()}
+        assert bm_t4.data_ptr() in {bm_t1.data_ptr(), bm_t2.data_ptr()}
+        assert req_b4.data_ptr() in {
+            req_b1.data_ptr(),
+            req_b2.data_ptr(),
+            req_b3.data_ptr(),
+        }
+        assert bm_b4.data_ptr() in {
+            bm_b1.data_ptr(),
+            bm_b2.data_ptr(),
+            bm_b3.data_ptr(),
+        }
+        assert req_t4[:, 0].tolist() == [False, True, False, False]
+        assert bm_t4[0].tolist() == [0, 0]
+        assert bm_t4[1].tolist() == row(50)
+        assert req_b4[:, 0].tolist() == [False, True]
+        assert bm_b4[0].tolist() == [0, 0]
+        assert bm_b4[1].tolist() == row(51)
+        assert copies.blocking == []
+        assert len(copies.staged) == 14
 
 
 @contextlib.contextmanager

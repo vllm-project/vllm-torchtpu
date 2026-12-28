@@ -8416,15 +8416,14 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_structured_decoding(self) -> None:
         with self._precompile_timed("structured_decoding"):
             arange = self.structured_decoding_manager.structured_decode_arange
+            num_words = self.structured_decoding_manager.num_words
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "structured_decoding"
             ):
                 out = self.structured_decoding_manager.structured_decode(
-                    self.structured_decoding_manager.require_structured_out_cpu[
-                        :num_reqs
-                    ].to(self.device),
-                    self.structured_decoding_manager.grammar_bitmask_cpu[:num_reqs].to(
-                        self.device
+                    torch.zeros((num_reqs, 1), dtype=torch.bool, device=self.device),
+                    torch.zeros(
+                        (num_reqs, num_words), dtype=torch.int32, device=self.device
                     ),
                     self._dummy_logits(num_reqs),
                     arange,
@@ -8433,12 +8432,10 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
             for num_tokens in self._verify_logits_paddings():
                 out = self.structured_decoding_manager.structured_decode(
-                    self.structured_decoding_manager.require_structured_out_target_cpu[
-                        :num_tokens
-                    ].to(self.device),
-                    self.structured_decoding_manager.target_grammar_bitmask_cpu[
-                        :num_tokens
-                    ].to(self.device),
+                    torch.zeros((num_tokens, 1), dtype=torch.bool, device=self.device),
+                    torch.zeros(
+                        (num_tokens, num_words), dtype=torch.int32, device=self.device
+                    ),
                     self._dummy_logits(num_tokens),
                     arange,
                 )
@@ -8451,9 +8448,8 @@ class TPUModelRunner(GPUModelRunner):
         _precompile_rejection_sampler(), so it has none either."""
         if self.speculative_config is None or self._mtp_prefill_only:
             return []
-        max_target_rows = (
-            self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0]
-        )
+        max_target_rows = self.structured_decoding_manager.max_target_rows
+        assert max_target_rows is not None
         return [n for n in self.num_tokens_paddings if n <= max_target_rows]
 
     def _precompile_thinking_budget(self) -> None:

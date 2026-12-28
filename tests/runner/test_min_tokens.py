@@ -568,11 +568,9 @@ def _precompile_runner(speculative_config, mtp_prefill_only):
     runner.device = torch.device("cpu")
     runner._dummy_logits = lambda n: torch.zeros(n, 4)
     runner._precompile_timed = MagicMock()
-    # Prefill-only MTP never allocates the target-row bitmask.
+    # Prefill-only MTP never verifies target rows.
     runner.structured_decoding_manager = (
-        SimpleNamespace()
-        if mtp_prefill_only
-        else SimpleNamespace(target_grammar_bitmask_cpu=torch.zeros(64, 1))
+        SimpleNamespace() if mtp_prefill_only else SimpleNamespace(max_target_rows=64)
     )
     return runner
 

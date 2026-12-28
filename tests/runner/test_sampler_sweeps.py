@@ -59,11 +59,8 @@ def _runner(seen, speculative=False):
 
     manager = SimpleNamespace(
         structured_decode_arange=torch.arange(32, dtype=torch.int32),
-        require_structured_out_cpu=torch.ones(PADDINGS[-1], 1, dtype=torch.bool),
-        grammar_bitmask_cpu=torch.zeros(PADDINGS[-1], 1, dtype=torch.int32),
-        target_grammar_bitmask_cpu=torch.zeros(
-            VERIFY_PADDINGS[-1], 1, dtype=torch.int32
-        ),
+        num_words=1,
+        max_target_rows=VERIFY_PADDINGS[-1],
         structured_decode=lambda *args: args[2],
     )
     runner = SimpleNamespace(

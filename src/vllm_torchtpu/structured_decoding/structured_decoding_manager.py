@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
@@ -39,19 +38,7 @@ class StructuredDecodingManager:
     def __init__(self, runner: TPUModelRunner):
         self.runner = runner
         self.vocab_size = runner.vocab_size
-        num_words = cdiv(self.vocab_size, 32)
-        self.grammar_bitmask_cpu = torch.zeros(
-            (runner.max_num_reqs, num_words),
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=PIN_MEMORY,
-        )
-        self.require_structured_out_cpu = torch.zeros(
-            (runner.max_num_reqs, 1),
-            dtype=torch.bool,
-            device="cpu",
-            pin_memory=PIN_MEMORY,
-        )
+        self.num_words = cdiv(self.vocab_size, 32)
         self.device = runner.device
         # Pre-allocate directly on device to avoid repeated host-to-device transfers
         # every step
@@ -65,7 +52,7 @@ class StructuredDecodingManager:
             (runner.max_num_reqs, 1), dtype=torch.bool, device=self.device
         )
         self.device_dummy_bitmask = torch.zeros(
-            (runner.max_num_reqs, num_words), dtype=torch.int32, device=self.device
+            (runner.max_num_reqs, self.num_words), dtype=torch.int32, device=self.device
         )
         self.max_num_spec_tokens = (
             runner.speculative_config.num_speculative_tokens
@@ -77,6 +64,7 @@ class StructuredDecodingManager:
         # padded to a num-tokens bucket (up to max_num_reqs * (1 + K) rows).
         # Prefill-only MTP skips _precompile_rejection_sampler(), so we
         # skip it here as well.
+        self.max_target_rows: int | None = None
         if runner.speculative_config is not None and not runner._mtp_prefill_only:
             from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
@@ -86,18 +74,8 @@ class StructuredDecodingManager:
             # Use min here is because needed can exceed max_num_batched_tokens
             # (which is the largest bucket), and target_logits rows never exceed
             # the largest bucket.
-            max_target_rows = _get_padded_token_len(paddings, min(needed, paddings[-1]))
-            self.target_grammar_bitmask_cpu = torch.zeros(
-                (max_target_rows, num_words),
-                dtype=torch.int32,
-                device="cpu",
-                pin_memory=PIN_MEMORY,
-            )
-            self.require_structured_out_target_cpu = torch.zeros(
-                (max_target_rows, 1),
-                dtype=torch.bool,
-                device="cpu",
-                pin_memory=PIN_MEMORY,
+            self.max_target_rows = _get_padded_token_len(
+                paddings, min(needed, paddings[-1])
             )
 
     def _mask_stride(self, bitmask: np.ndarray, req_ids: Sequence[str]) -> int:
@@ -115,29 +93,30 @@ class StructuredDecodingManager:
         """Return zeroed, recycled 1D staging buffers and their 2D CPU views.
 
         Sampling runs per chunk after the step's input-staging fence is
-        recorded, so each upload takes its own buffer instead of rewriting the
-        shared `*_cpu` tensors (kept for startup precompile and bucket sizing).
+        recorded, so each upload takes its own buffer from `zeros_h2d_source`.
         """
-        num_words = self.grammar_bitmask_cpu.shape[1]
         require_buf = zeros_h2d_source(self.runner, num_rows, dtype=torch.bool)
         bitmask_buf = zeros_h2d_source(
-            self.runner, num_rows * num_words, dtype=torch.int32
+            self.runner, num_rows * self.num_words, dtype=torch.int32
         )
         return (
             require_buf,
             require_buf.view(num_rows, 1),
             bitmask_buf,
-            bitmask_buf.view(num_rows, num_words),
+            bitmask_buf.view(num_rows, self.num_words),
         )
 
     def _upload_mask_buffers(
-        self, require_buf: torch.Tensor, bitmask_buf: torch.Tensor, num_rows: int
+        self,
+        require_buf: torch.Tensor,
+        require_shape: tuple[int, ...],
+        bitmask_buf: torch.Tensor,
+        bitmask_shape: tuple[int, ...],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Upload 1D staged mask buffers as 2D tensors to `self.runner.device`."""
-        num_words = self.grammar_bitmask_cpu.shape[1]
         return (
-            stage_h2d_upload(self.runner, require_buf, shape=(num_rows, 1)),
-            stage_h2d_upload(self.runner, bitmask_buf, shape=(num_rows, num_words)),
+            stage_h2d_upload(self.runner, require_buf, shape=require_shape),
+            stage_h2d_upload(self.runner, bitmask_buf, shape=bitmask_shape),
         )
 
     def prepare_structured_decoding_input(
@@ -196,7 +175,7 @@ class StructuredDecodingManager:
         require_cpu[local_indices] = True
 
         require_dev, bitmask_dev = self._upload_mask_buffers(
-            require_buf, bitmask_buf, padded_num_reqs
+            require_buf, require_cpu.shape, bitmask_buf, bitmask_cpu.shape
         )
         return (
             require_dev,
@@ -237,7 +216,6 @@ class StructuredDecodingManager:
         req_ids = grammar_output.structured_output_request_ids
         mask_stride = self._mask_stride(bitmask, req_ids)
 
-        padded_target_rows = 0
         target_row_starts = None
         require_target_buf = None
         require_target_cpu = None
@@ -245,24 +223,22 @@ class StructuredDecodingManager:
         target_bitmask_cpu = None
         if target_logits is not None:
             assert draft_lengths_cpu is not None
-            padded_target_rows = target_logits.shape[0]
             (
                 require_target_buf,
                 require_target_cpu,
                 target_bitmask_buf,
                 target_bitmask_cpu,
-            ) = self._alloc_mask_buffers(padded_target_rows)
+            ) = self._alloc_mask_buffers(target_logits.shape[0])
             # Chunk-local start row of each request's drafts in target_logits.
             target_row_starts = np.zeros(len(draft_lengths_cpu) + 1, dtype=np.int64)
             np.cumsum(draft_lengths_cpu, out=target_row_starts[1:])
 
-        padded_bonus_rows = bonus_logits.shape[0]
         (
             require_bonus_buf,
             require_bonus_cpu,
             bonus_bitmask_buf,
             bonus_bitmask_cpu,
-        ) = self._alloc_mask_buffers(padded_bonus_rows)
+        ) = self._alloc_mask_buffers(bonus_logits.shape[0])
 
         for grammar_idx, req_id in enumerate(req_ids):
             mask_row = grammar_idx * mask_stride
@@ -297,15 +273,23 @@ class StructuredDecodingManager:
 
         if target_logits is not None:
             assert require_target_buf is not None
+            assert require_target_cpu is not None
             assert target_bitmask_buf is not None
+            assert target_bitmask_cpu is not None
             require_target, target_bitmask = self._upload_mask_buffers(
-                require_target_buf, target_bitmask_buf, padded_target_rows
+                require_target_buf,
+                require_target_cpu.shape,
+                target_bitmask_buf,
+                target_bitmask_cpu.shape,
             )
         else:
             require_target = None
             target_bitmask = None
         require_bonus, bonus_bitmask = self._upload_mask_buffers(
-            require_bonus_buf, bonus_bitmask_buf, padded_bonus_rows
+            require_bonus_buf,
+            require_bonus_cpu.shape,
+            bonus_bitmask_buf,
+            bonus_bitmask_cpu.shape,
         )
         return (
             require_target,

@@ -1741,9 +1741,7 @@ class TestPrecompileAndTPU:
                 runner.vocab_size = 128
                 runner._hidden_states_dtype = torch.bfloat16
                 runner._precompile_timed = lambda _label: nullcontext()
-                runner.structured_decoding_manager = SimpleNamespace(
-                    target_grammar_bitmask_cpu=torch.zeros((64, 1), dtype=torch.int32)
-                )
+                runner.structured_decoding_manager = SimpleNamespace(max_target_rows=64)
                 runner._thinking_budget = ThinkingBudgetTracker(
                     cfg, max_num_reqs=64, device=runner.device
                 )

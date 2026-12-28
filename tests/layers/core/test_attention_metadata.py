@@ -679,16 +679,22 @@ class TestAttentionMetadataBuilderPlumbing:
             stage_h2d_upload(runner, non_contig)
         assert runner._unfenced_h2d_sources == []
 
-    def test_stage_h2d_upload_with_shape_recycles_1d_source(self):
+    def test_stage_h2d_upload_with_shape_recycles_1d_source(self, h2d_copies):
         runner = self._make_runner_mock(num_groups=1)
         buf = zeros_h2d_source(runner, 6, dtype=torch.int32)
         buf.view(2, 3).copy_(torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32))
+        copies = h2d_copies("tests/layers/core/test_attention_metadata.py")
 
         with pytest.raises(RuntimeError):
             stage_h2d_upload(runner, buf, shape=(2, 4))
         assert runner._unfenced_h2d_sources == []
+        assert copies.staged == []
+        assert copies.blocking == []
 
         out = stage_h2d_upload(runner, buf, shape=(2, 3))
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged == [(2, 3)]
         assert out.shape == (2, 3)
         assert out.is_contiguous()
         assert out.data_ptr() == buf.data_ptr()
