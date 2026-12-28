@@ -207,7 +207,7 @@ class TestGcWorker:
             runner._thinking_budget = None
             runner._trace_replay = None
             runner._install_spec_token_room_guard = lambda: None
-            runner.requests = {"r_new": req_state}
+            runner.requests = {}
 
             new_req = SimpleNamespace(
                 req_id="r_new",
@@ -219,7 +219,13 @@ class TestGcWorker:
                 kv_cache_block_copies=None,
                 scheduled_new_reqs=[new_req],
             )
-            with patch.object(GPUModelRunner, "_update_states", return_value=None):
+
+            def _populate_requests(_so):
+                runner.requests["r_new"] = req_state
+
+            with patch.object(
+                GPUModelRunner, "_update_states", side_effect=_populate_requests
+            ):
                 TPUModelRunner._update_states(runner, scheduler_output)
 
             assert not gc.is_tracked(req_state.output_token_ids)
@@ -289,6 +295,27 @@ class TestSerializeCopyWait:
 
         assert sync_calls == 1
         assert state.completed is True
+
+    def test_sample_tokens_passes_serialize_copy_wait_to_copy_state(self, monkeypatch):
+        runner = _sample_tokens_runner(
+            [torch.tensor([[0.1, 0.9]])],
+            [1],
+            scheduler_config=SimpleNamespace(async_scheduling=True),
+            _serialize_copy_wait=True,
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            lambda: False,
+        )
+        with patch.object(
+            AsyncTPUCopyState,
+            "from_device_chunks",
+            side_effect=_host_copy_state,
+        ):
+            TPUModelRunner.sample_tokens(runner, None)
+
+        assert runner._pre_async_results is not None
+        assert runner._pre_async_results.copy_state.serialize_wait is True
 
 
 class TestUnifiedReqvec:
