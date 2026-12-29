@@ -105,7 +105,12 @@ def _fresh_buffer(x: torch.Tensor, *, force_tpu_op: bool = False) -> torch.Tenso
     On TPU, `torch.empty(...).copy_(x)` or a plain `clone()` of a view may
     alias the view's base storage and trigger per-step `tt_jit_as_strided`
     programs; a real op (bfloat16 round-trip for float8, `+ 0` otherwise)
-    forces a fresh device buffer of `x`'s logical shape.
+    forces a fresh device buffer of `x`'s logical shape. `force_tpu_op` is
+    test-only to exercise the TPU materialization branch on CPU.
+
+    TODO: replace with a plain clone (and drop `_is_owned_buffer` /
+    `_FLOAT8_DTYPES`) once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(x, memory_format=torch.contiguous_format)
     if force_tpu_op or out.device.type == "tpu":
@@ -404,6 +409,11 @@ class VLLMWeightSource:
             )
             _need(
                 w.storage_offset() == 0, "expert weights must have zero storage offset"
+            )
+            _need(
+                _is_owned_buffer(w),
+                f"{alias.source} must be an owned base buffer (not a view or "
+                "oversized storage) for zero-copy passthrough",
             )
             _need(
                 w.dtype in (torch.float8_e4m3fn, torch.bfloat16),
