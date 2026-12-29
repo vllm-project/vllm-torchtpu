@@ -192,6 +192,32 @@ def test_fp8_paged_mqa_logits_multi_tile_interpret(monkeypatch):
         np.testing.assert_allclose(
             got[finite], case["ref"][finite], rtol=1e-4, atol=1e-5
         )
+    # Candidate blocks keep the padding path: every tile is published.
+    block = 64
+    got, blocks = fp8_paged_mqa_logits(
+        case["q8"],
+        case["bank"],
+        case["weights"],
+        case["lengths"],
+        case["block_table"],
+        query_start_loc=case["query_start_loc"],
+        max_model_len=case["width"],
+        q_scale=case["ones"],
+        query_size=1,
+        cache_layout=case["layout"],
+        candidate_block_size=block,
+        fp32_head_reduce=True,
+        interpret=True,
+    )
+    got, blocks = np.asarray(got), np.asarray(blocks)
+    np.testing.assert_array_equal(np.isneginf(got), ~finite)
+    np.testing.assert_allclose(got[finite], case["ref"][finite], rtol=1e-4, atol=1e-5)
+    want = got.reshape(got.shape[0], -1, block).max(-1)
+    newest = (np.asarray(case["lengths"]) - 1) // block
+    for t, j in enumerate(newest):
+        if j >= 0:
+            want[t, j] = np.inf
+    np.testing.assert_array_equal(blocks, want)
 
 
 def _numpy_topk_ids(scores: np.ndarray, lengths: np.ndarray, k: int) -> np.ndarray:
