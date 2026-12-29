@@ -30,13 +30,19 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives.util import chip_mate
+from vllm_torchtpu.kernels.quantized_matmul.row_quantized import (
+    FP8_MAX as _FP8_MAX,
+)
+from vllm_torchtpu.kernels.quantized_matmul.row_quantized import (
+    row_quantized_matmul,
+)
+from vllm_torchtpu.kernels.quantized_matmul.row_quantized import (
+    row_scale as _row_scale,
+)
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
     SHARED_EXPERT_TUNING,
     get_tpu_version,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
-
-_FP8_MAX = 448.0
 
 
 def is_supported(
@@ -63,11 +69,6 @@ def is_supported(
         and s2.dtype == jnp.float32
         and (get_tpu_version(), t, k, inter) in SHARED_EXPERT_TUNING
     )
-
-
-def _row_scale(maximum):
-    s = maximum * jnp.float32(1.0 / _FP8_MAX)
-    return jnp.where(s == 0, 1.0, s)
 
 
 def _quantize_rows(x, q, scale, *, rows):
@@ -790,5 +791,7 @@ def fp8_swiglu_mlp(
     """
     if is_supported(x, w13, s13, w2, s2):
         return fused_shared_expert(x, w13, s13, w2, s2, limit=limit)
-    gate, up = jnp.split(xla_quantized_matmul(x, w13, s13), 2, axis=-1)
-    return xla_quantized_matmul(silu_and_mul_with_clamp(gate, up, limit), w2, s2)
+    # The SwiGLU stays XLA's: a Pallas one computes other bits (its exp and
+    # reciprocal), though fusing it into the quantization pass was no faster.
+    gate, up = jnp.split(row_quantized_matmul(x, w13, s13), 2, axis=-1)
+    return row_quantized_matmul(silu_and_mul_with_clamp(gate, up, limit), w2, s2)
