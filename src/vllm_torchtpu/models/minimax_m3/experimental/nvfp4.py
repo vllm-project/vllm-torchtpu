@@ -97,7 +97,6 @@ from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
 from vllm_torchtpu.models.minimax_m3.experimental import (
     moe_permute,
     moe_redundant,
-    moe_route_trace,
     moe_routing,
     moe_tp_dense,
 )
@@ -539,7 +538,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         moe_redundant.install(layer)
         moe_permute.install(layer)
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
-        moe_route_trace.register(layer)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()
         if not self._use_adaptive_fused_moe:
@@ -666,8 +664,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
-        if moe_route_trace.ENABLED:
-            moe_route_trace.record(layer, topk_ids)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.

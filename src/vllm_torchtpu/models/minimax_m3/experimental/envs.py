@@ -527,11 +527,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
     ),
     "TPU_MOE_ROUTER_TOPK_VALUES": env_bool("TPU_MOE_ROUTER_TOPK_VALUES"),
-    "TPU_MOE_ROUTE_TRACE": env_nonnegative_int("TPU_MOE_ROUTE_TRACE", 0),
-    "TPU_MOE_ROUTE_TRACE_EVERY": env_nonnegative_int("TPU_MOE_ROUTE_TRACE_EVERY", 8192),
-    "TPU_MOE_ROUTE_TRACE_MIN_TOKENS": env_nonnegative_int(
-        "TPU_MOE_ROUTE_TRACE_MIN_TOKENS", 0
-    ),
     "TPU_MOE_SINGLE_SORT": env_bool("TPU_MOE_SINGLE_SORT", True),
     "TPU_MOE_SKIP_PADDED_MIN_ROUTES": env_nonnegative_int(
         "TPU_MOE_SKIP_PADDED_MIN_ROUTES", 0
