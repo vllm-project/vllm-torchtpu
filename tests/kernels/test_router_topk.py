@@ -149,6 +149,39 @@ def test_kernel_ties_and_nan_match_the_reference():
     np.testing.assert_array_equal(kw[keep], rw[keep])
 
 
+@pytest.mark.parametrize("rows", [8, 250, 1040])
+def test_values_are_read_at_the_selected_experts(rows):
+    """Bias-corrected routing: choose on biased scores, weight by unbiased."""
+    rng = np.random.default_rng(rows)
+    values = rng.random((rows, EXPERTS), dtype=np.float32)
+    values[0, :5] = -0.0  # bit-exact, not a sum
+    bias = rng.standard_normal(EXPERTS).astype(np.float32) / 4
+    scores = values + bias
+    kw, ki = select(jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=True)
+    rw, ri = rowmax_topk(
+        torch.from_numpy(scores), TOPK, values=torch.from_numpy(values)
+    )
+    _, ref_i = rowmax_topk(torch.from_numpy(scores), TOPK)
+    ki = np.asarray(ki)
+    np.testing.assert_array_equal(ki, ref_i.numpy())
+    np.testing.assert_array_equal(ri.numpy(), ref_i.numpy())
+    want = np.take_along_axis(values, ki, axis=1)
+    np.testing.assert_array_equal(np.asarray(kw), want)
+    np.testing.assert_array_equal(rw.numpy(), want)
+    assert np.signbit(np.asarray(kw)).tolist() == np.signbit(want).tolist()
+
+
+def test_values_keep_the_poisoned_rows_nan():
+    scores = np.random.default_rng(0).random((3, EXPERTS), dtype=np.float32)
+    values = scores.copy()
+    scores[1] = np.nan
+    kw, _ = select(jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=True)
+    rw, _ = rowmax_topk(torch.from_numpy(scores), TOPK, values=torch.from_numpy(values))
+    for w in (np.asarray(kw), rw.numpy()):
+        assert np.isnan(w[1]).all()
+        assert np.isfinite(w[[0, 2]]).all()
+
+
 @pytest.mark.parametrize(
     "rows,grid",
     [
