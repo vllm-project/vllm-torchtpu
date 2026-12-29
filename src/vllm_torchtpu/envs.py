@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     TPU_ONEHOT_TABLE_LOOKUP: bool = True
     TPU_INLINE_DEDUPLICATED_CALLS: bool = True
     TPU_ASYNC_ALL_TO_ALL: bool = True
+    TPU_SPARSECORE_RESIDENT_CODE: bool = True
     TPU_VERIFY_INCREMENTAL_BLOCK_TABLE: bool = False
     TPU_ROPE_PAIRED_ROWS: bool = True
     TPU_BLOCK_TABLE_DELTA_BUCKETS: bool = True
@@ -678,6 +679,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Measured on DeepSeek-V4.1 (tpu7x) only; buffers stay live across the
     # overlapped work, so set 0 if another model's peak memory or step regresses.
     "TPU_ASYNC_ALL_TO_ALL": env_bool("TPU_ASYNC_ALL_TO_ALL", default=True),
+    # Keep each SparseCore program's code resident instead of in instruction
+    # overlays (--xla_sc_enable_tile_overlays=false
+    # --xla_sc_enable_scs_overlays=false; env_override.py). Same results; a
+    # SparseCore call's program then starts ~0.1-0.2 us after its call
+    # instead of 1-4 us (the overlay load), which the DeepSeek-V4.1 decode
+    # step's per-layer SWA publishes, top-k and KV gathers each paid.
+    # Measured on DeepSeek-V4.1 (tpu7x) only; set 0 if a SparseCore program
+    # no longer fits its instruction memory.
+    "TPU_SPARSECORE_RESIDENT_CODE": env_bool(
+        "TPU_SPARSECORE_RESIDENT_CODE", default=True
+    ),
     # Debug: on every incremental step, rebuild the full packed table on the
     # host and check it against the device-resident copy (raises on mismatch).
     "TPU_VERIFY_INCREMENTAL_BLOCK_TABLE": env_bool(
