@@ -16,6 +16,7 @@ Multi-Head Latent Attention (MLA)."""
 
 import copy
 import functools
+import inspect
 import re
 from typing import Any, cast
 
@@ -147,6 +148,47 @@ def _fake_after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
 _after = pallas.jax_op("pallas::after", _after_jax)
 _after.register_fake(_fake_after)
+
+
+def _rows_signature(parts: int, annotation) -> inspect.Signature:
+    """(p0, ..., p{parts - 1}): a torch custom op takes no varargs."""
+    params = [
+        inspect.Parameter(
+            f"p{i}", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
+        )
+        for i in range(parts)
+    ]
+    return inspect.Signature(params, return_annotation=annotation)
+
+
+def _register_rows_in_place(parts: int):
+    """`concatenate(parts)` along rows as a chain of in-place row updates of
+    one buffer, so each part is stored as soon as it is ready instead of in
+    one pass after the last (XLA lowers a row concatenate of all-reduce
+    results as a pad + maximum loop fusion over the whole output)."""
+
+    def fn(*ps):
+        out = jnp.zeros((sum(p.shape[0] for p in ps), *ps[0].shape[1:]), ps[0].dtype)
+        row = 0
+        for p in ps:
+            out = jax.lax.dynamic_update_slice(out, p, (row, 0))
+            row += p.shape[0]
+        return out
+
+    def fake(*ps):
+        return ps[0].new_empty((sum(p.shape[0] for p in ps), *ps[0].shape[1:]))
+
+    # pyrefly: ignore[missing-attribute]
+    fn.__signature__ = _rows_signature(parts, jax.Array)
+    # pyrefly: ignore[missing-attribute]
+    fake.__signature__ = _rows_signature(parts, torch.Tensor)
+    op = pallas.jax_op(f"pallas::rows_in_place_{parts}", fn)
+    op.register_fake(fake)
+    return op
+
+
+# TPU_PREFILL_OPROJ_AR_CHUNKS's part count -> its row assembly.
+_ROWS_IN_PLACE = {parts: _register_rows_in_place(parts) for parts in (2, 4, 8)}
 
 
 def _standalone_fused_qb_absorb_jax(
@@ -5083,7 +5125,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     y = tensor_model_parallel_all_reduce(y)
                 outs.append(y)
             return _retain_buffers(
-                torch.cat(outs),
+                _ROWS_IN_PLACE[len(outs)](*outs),
                 getattr(self.o_proj, FP8_PALLAS_WEIGHT, None),
                 getattr(self.o_proj, FP8_PALLAS_SCALE, None),
             )
