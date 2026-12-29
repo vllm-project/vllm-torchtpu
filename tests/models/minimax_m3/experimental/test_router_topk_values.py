@@ -70,3 +70,49 @@ def test_rows_without_a_real_maximum_pick_distinct_experts():
     ref_w, ref_ids = _reference(choice[[0, 3]], scores[[0, 3]])
     np.testing.assert_array_equal(ids[[0, 3]], ref_ids)
     np.testing.assert_array_equal(w[[0, 3]], ref_w)
+
+
+def test_select_experts_dispatches_biased_values(monkeypatch):
+    """`moe_routing.select_experts` with TPU_MOE_ROUTER_TOPK_VALUES (served:
+    rowmax + values) picks by the biased scores, weights by the unbiased
+    sigmoid scores, through `rowmax_select_values`."""
+    pytest.importorskip("torch_tpu")
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.minimax_m3.experimental import moe_routing
+
+    calls = []
+    real = moe_routing.rowmax_select_values
+
+    def spy(scores, values, topk):
+        calls.append(topk)
+        return real(scores, values, topk)
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK_VALUES", True)
+    monkeypatch.setattr(moe_routing, "rowmax_select_values", spy)
+    rows = 6
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(rows, EXPERTS, generator=gen)
+    # A bias that moves the choice: the biased and unbiased top-k differ.
+    bias = torch.zeros(EXPERTS)
+    bias[-TOPK:] = 10.0
+    layer = SimpleNamespace(
+        use_grouped_topk=False,
+        e_score_correction_bias=bias,
+        routed_scaling_factor=1.0,
+    )
+    weights, ids = moe_routing.select_experts(
+        torch.zeros(rows, 4, dtype=torch.bfloat16),
+        logits,
+        topk=TOPK,
+        renormalize=False,
+        scoring_fn="sigmoid",
+        layer=layer,
+        topk_weights_float32=True,
+    )
+    assert calls == [TOPK]
+    scores = torch.sigmoid(logits.float())
+    _, want_ids = rowmax_topk(scores + bias, TOPK)
+    assert torch.equal(ids, want_ids.to(torch.int32))
+    assert set(ids[0].tolist()) == set(range(EXPERTS - TOPK, EXPERTS))
+    torch.testing.assert_close(weights, scores.gather(-1, want_ids.long()))
