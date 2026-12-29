@@ -577,6 +577,18 @@ def _select_fp8_indexer_jax(
         and chunk_rows is not None
         and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
     )
+    # Streamed top-k and the block-max publication read no score past a row's
+    # length, so tiles past each query tile's longest row need no -inf fill.
+    fill_unscored = not stream_select or (
+        block_select
+        and not block_topk.streams_scores(
+            chunk_rows,
+            capacity,
+            topk,
+            select_block,
+            candidates.shape[1] if publish_rows else 0,
+        )
+    )
     pool = banks[0] if len(banks) == 1 else banks
 
     def score(start, rows, inputs, *, pipelined, group=None):
@@ -606,6 +618,7 @@ def _select_fp8_indexer_jax(
             query_start=start if shared else 0,
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            fill_unscored=fill_unscored,
         )
         if group is None:
             return scores

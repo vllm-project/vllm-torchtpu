@@ -15,6 +15,10 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+    PACKED_FP8_MQA_CONFIG,
+    paged_mqa_key_tile,
+)
 
 
 def _pack(keys, layout):
@@ -158,3 +162,51 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     np.testing.assert_array_equal(np.isneginf(logits), ~visible)
     diff = _calc_diff(np.where(visible, logits, 0), np.where(visible, ref, 0))
     assert diff < 1e-3, f"{diff=}"
+
+
+def test_unfilled_tiles_keep_scored_scores():
+    """Without the -inf fill, every key tile up to each row's length is unchanged."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    page_size, max_model_len = 128, 262144
+    rng = np.random.default_rng(11)
+    counts = np.array([6, 6, 4])
+    bases = np.array([200000, 70, 0])  # Multi-tile, one partial tile, empty.
+    lengths = np.concatenate([b + np.arange(c) for b, c in zip(bases, counts)])
+    lengths[-counts[-1] :] = 0
+    per_request = -(-max_model_len // page_size)
+    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
+    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, _ = _pack(keys, layout)
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+
+    def score(fill_unscored):
+        return np.asarray(
+            fp8_paged_mqa_logits(
+                q,
+                jnp.asarray(pool),
+                weights,
+                jnp.asarray(lengths, jnp.int32),
+                jnp.asarray(table, jnp.int32),
+                query_start_loc=jnp.asarray(
+                    np.concatenate(([0], np.cumsum(counts))), jnp.int32
+                ),
+                max_model_len=max_model_len,
+                q_scale=jnp.ones_like(weights),
+                query_size=6,
+                cache_layout=layout,
+                fill_unscored=fill_unscored,
+            )
+        )
+
+    filled, unfilled = score(True), score(False)
+    tile = paged_mqa_key_tile(max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
+    assert tile < max_model_len
+    for row, length in enumerate(lengths):
+        scored = -(-int(length) // tile) * tile
+        np.testing.assert_array_equal(
+            unfilled[row, :scored].view(np.int32), filled[row, :scored].view(np.int32)
+        )

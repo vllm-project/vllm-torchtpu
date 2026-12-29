@@ -91,6 +91,29 @@ def is_supported(rows: int, width: int, k: int, block_size: int) -> bool:
     return blocks * block_size < width and plan is not None and (plan[0] or streamable)
 
 
+def _row_plan(rows, width, k, block_size, publish):
+    """block_topk's (resident, buffers) for a supported shape."""
+    lanes = plsc.get_sparse_core_info().num_lanes
+    alignment = pltpu.get_tpu_info().num_lanes
+    blocks = default_blocks(k, lanes, forced=bool(publish))
+    block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
+    return _plan(rows, width, block_width, k, blocks, block_size)
+
+
+def streams_scores(
+    rows: int, width: int, k: int, block_size: int, publish: int = 0
+) -> bool:
+    """Supported shapes whose rows are read only up to their visible chunks.
+
+    Resident rows are copied whole, so their scores past the length must be
+    finite or -inf; streamed rows read `ceil(length / chunk)` chunks.
+    """
+    if not is_supported(rows, width, k, block_size):
+        return False
+    plan = _row_plan(rows, width, k, block_size, publish)
+    return plan is not None and not plan[0]
+
+
 # Not jitted: an inner jit boundary would drop the scheduling-group metadata.
 def block_topk(
     scores: jax.Array,
@@ -129,7 +152,7 @@ def block_topk(
     lengths = jnp.clip(lengths.astype(jnp.int32), 0, width)
     # 1-D: a [rows, lanes] buffer pads each row to 128 lanes in VMEM.
     token_lengths = jnp.pad(lengths, (0, _length_words(rows) - rows))
-    plan = _plan(rows, width, block_width, k, blocks, block_size)
+    plan = _row_plan(rows, width, k, block_size, publish)
     assert plan is not None
     resident, buffers = plan
     chunk = _chunk(width)
