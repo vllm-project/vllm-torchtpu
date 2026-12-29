@@ -84,6 +84,7 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
         built.append(fn)
 
         def kernel(_cache, query, *args):
+            assert args[6] is layer.dcp_rank
             scope = fn.keywords["attention_scope"]
             calls.append((fn.keywords["kv_layout"], scope, query.shape))
             value = 1 if scope == AttentionScope.CACHE_ONLY else 3
@@ -207,6 +208,7 @@ def test_runtime_dcp_rank_buffer_shares_ops_and_slices_lse_per_rank(
     from vllm_torchtpu.distributed import dcp_comm
 
     built = []
+    monkeypatch.setattr(attention, "_SHARED_DCP_RANK_BUFFERS", {})
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
     monkeypatch.setattr(
         cp_attention,
@@ -240,24 +242,45 @@ def test_runtime_dcp_rank_buffer_shares_ops_and_slices_lse_per_rank(
     assert impls[0].rpa_dcp_new_kernel is impls[1].rpa_dcp_new_kernel
 
     # Rank-agnostic cp_lse_ag_out_rs slices each rank's LSE using rank_tensor.
-    out_full = torch.arange(2 * 4 * 2, dtype=torch.float32).reshape(2, 4, 2)
-    lse_full = torch.tensor(
-        [[0.1, 0.2, 1.1, 1.2], [2.1, 2.2, 3.1, 3.2]], dtype=torch.float32
+    world_size = 4
+    out_full = torch.arange(2 * world_size * 2 * 2, dtype=torch.float32).reshape(
+        2, world_size * 2, 2
     )
-    for rank in (0, 1):
-        grp = SimpleNamespace(
-            world_size=2,
-            rank_in_group=rank,
-            all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
-            reduce_scatter=lambda t, dim=1, r=rank: t.chunk(2, dim=dim)[r],
-        )
+    lse_full = (
+        torch.arange(2 * world_size * 2, dtype=torch.float32).reshape(2, world_size * 2)
+        * 0.3
+    )
+    for rank in range(world_size):
+
+        def _make_grp(group_rank: int):
+            return SimpleNamespace(
+                world_size=world_size,
+                rank_in_group=group_rank,
+                all_gather=lambda t, dim=0: torch.cat(
+                    [t + i * 0.5 for i in range(world_size)], dim=dim
+                ),
+                reduce_scatter=lambda t, dim=1, r=group_rank: t.chunk(
+                    world_size, dim=dim
+                )[r],
+            )
+
         out_ref, lse_ref = dcp_comm.cp_lse_ag_out_rs(
-            out_full, lse_full, grp, return_lse=True
+            out_full, lse_full, _make_grp(rank), return_lse=True
+        )
+        # Keep reduce_scatter on rank while setting rank_in_group=0 so the test
+        # fails if rank_tensor is ignored and group.rank_in_group is sliced instead.
+        mismatched_grp = SimpleNamespace(
+            world_size=world_size,
+            rank_in_group=0,
+            all_gather=lambda t, dim=0: torch.cat(
+                [t + i * 0.5 for i in range(world_size)], dim=dim
+            ),
+            reduce_scatter=lambda t, dim=1, r=rank: t.chunk(world_size, dim=dim)[r],
         )
         out_got, lse_got = dcp_comm.cp_lse_ag_out_rs(
             out_full,
             lse_full,
-            grp,
+            mismatched_grp,
             return_lse=True,
             rank_tensor=torch.tensor([rank], dtype=torch.int32),
         )

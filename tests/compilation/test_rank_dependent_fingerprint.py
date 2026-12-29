@@ -140,27 +140,49 @@ def test_mark_rank_dependent_needs_a_schema_prefix(monkeypatch, schema_prefix):
     assert not gf._RANK_DEPENDENT_SCHEMA_PREFIXES
 
 
-@pytest.mark.parametrize(
-    "op_name",
-    [
-        "rpa_dcp_cache_test0",
-        "rpa_dcp_new_test0",
-    ],
-)
-def test_rpa_dcp_ops_share_fingerprint_across_ranks(monkeypatch, op_name):
-    """`pallas::rpa_dcp_*` ops take `cp_rank_arr` as a runtime `int32 [1]`
+@pytest.mark.parametrize("which", ["cache", "new"])
+def test_rpa_dcp_ops_share_fingerprint_across_ranks(monkeypatch, which):
+    """Real `pallas::rpa_dcp_*` ops take `cp_rank_arr` as a runtime `int32 [1]`
     tensor, so all DCP ranks share one graph fingerprint."""
-    schema = f"pallas::{op_name}"
+    from vllm_torchtpu.layers.adapter import cp_attention
 
-    @torch.library.custom_op(schema, mutates_args=())
-    def _dummy(x: torch.Tensor) -> torch.Tensor:
-        return x.clone()
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    base_id = cp_attention._DCP_KERNEL_INSTANCE_COUNTER
+    cp_attention.build_dcp_kernels(
+        sliding_window=None,
+        sm_scale=1.0,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+    )
+    op_idx = base_id if which == "cache" else base_id + 1
+    op_pkt = getattr(torch.ops.pallas, f"rpa_dcp_{which}_{op_idx}")
 
     class DcpGraph(torch.nn.Module):
-        def forward(self, x):
-            return getattr(torch.ops.pallas, op_name)(x)
+        def forward(self, kv_cache, q, k, v, seq_lens, bt, qsl, dist_arr, cp_rank_arr):
+            return op_pkt(
+                kv_cache,
+                q,
+                k,
+                v,
+                seq_lens,
+                bt,
+                qsl,
+                dist_arr,
+                cp_rank_arr,
+                None,
+                None,
+                None,
+            )
 
-    monkeypatch.setattr(gf, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
     gm = fx.symbolic_trace(DcpGraph())
+    schemas = [
+        schema.name
+        for n in gm.graph.nodes
+        if n.op == "call_function" and (schema := gf._node_schema(n.target)) is not None
+    ]
+    assert f"pallas::rpa_dcp_{which}_{op_idx}" in schemas
     assert not gf.graph_is_rank_dependent(gm)
     assert _fp(DcpGraph(), monkeypatch, 0) == _fp(DcpGraph(), monkeypatch, 1)
