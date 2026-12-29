@@ -97,6 +97,19 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM` | `False` | Remote-DMA directly into peer `work_vmem` (eliminates `recv_vmem`) when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
 | `TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC` | `False` | Use 1-hop neighbor wave sync instead of global double barrier when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
 | `TPU_PALLAS_AG3D_WAVE_ACK_MB128` | `False` | Allow `mb=128` in `TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM=1` when color count is preserved. |
+| `TPU_PALLAS_RS3D_MB_ROWS` | `0` | Optional micro-batch row override (`0` = auto) for 3D open-line Pallas reduce-scatter (`pallas_reduce_scatter_3d`). |
+| `TPU_PALLAS_RS3D_COALESCE_G` | `0` | Optional coalesced rank group size (`0` = auto) for 3D open-line Pallas reduce-scatter. |
+| `TPU_PALLAS_RS3D_RING_DEPTH` | `0` | Optional per-axis ping-pong ring depth (`0` = auto) for 3D open-line Pallas reduce-scatter. |
+| `TPU_PALLAS_RS3D_DOUBLE_BUF` | `True` | Double-buffer `work_vmem` in 3D open-line Pallas reduce-scatter to overlap HBM load with RDMA. |
+| `TPU_PALLAS_RS3D_DISPATCH_MODE` | `"legacy"` | Static dispatch scheduler for 3D open-line Pallas reduce-scatter (`"legacy"` or `"eft"`). |
+| `TPU_PALLAS_RS3D_16CH_3C` | `False` | Opt-in 3-color link-balanced schedule on 16-chip `2x2x4` meshes for 3D open-line Pallas reduce-scatter. |
+| `TPU_PALLAS_RS3D_PER_COLOR_LOAD` | `False` | Opt-in per-color HBM load semaphore for single-buffered 3D open-line Pallas reduce-scatter. |
+| `TPU_PALLAS_RS3D_FP8_WIRE` | `"off"` | Opt-in quantized wire compression inside 3D open-line Pallas reduce-scatter (`"off"`, `"raw"`, `"row_bf16"`, `"int8_e8m0_b128"`, `"int8_b128_bf16"`, `"int8_col_bf16"`, or `"int8_16sl_bf16"`). |
+| `TPU_PALLAS_RS3D_FP8_WIRE_SCOPE` | `"all"` | Call-site scope for `TPU_PALLAS_RS3D_FP8_WIRE` (`"all"`, `"attn"`, or `"moe"`). |
+| `TPU_PALLAS_RS3D_SINGLE_DMA` | `False` | Opt-in single-DMA packing (`H + 128` byte tail) for scaled wire modes in 3D open-line Pallas reduce-scatter. |
+| `TPU_RS3D_SHDN_STREAM` | `False` | Stream fused `shared_experts.down_proj` via micro-batch activations and ping-pong weight tiles in VMEM to fit 16ch/32ch limits. |
+| `TPU_RS3D_SHDN_RES_TILED` | `False` | Keep fused `shared_experts.down_proj` activations/weights resident and tile `sh_tmp_vmem` along hidden dim to preserve DMA overlap. |
+| `TPU_RS3D_SHDN_WEIGHT_DMA_PRIO` | `0` | Optional DMA queue priority (`>= 0`) for fused `shared_experts.down_proj` weight refills in RS3D. |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
