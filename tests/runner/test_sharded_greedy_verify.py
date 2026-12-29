@@ -36,6 +36,7 @@ def _make_runner(
     pp: int = 1,
     pcp: int = 1,
     tp: int = 2,
+    enable_ep: bool = False,
     speculative: bool = True,
     all_greedy: bool = True,
     max_num_logprobs: int | None = None,
@@ -45,13 +46,18 @@ def _make_runner(
     has_structured: bool = False,
     hooks: ModelHooks | None = None,
 ) -> SimpleNamespace:
+    from vllm_torchtpu import utils
+
+    parallel = SimpleNamespace(
+        data_parallel_size=dp,
+        pipeline_parallel_size=pp,
+        prefill_context_parallel_size=pcp,
+        tensor_parallel_size=tp,
+        enable_expert_parallel=enable_ep,
+    )
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_size=dp,
-            pipeline_parallel_size=pp,
-            prefill_context_parallel_size=pcp,
-            tensor_parallel_size=tp,
-        ),
+        parallel_config=parallel,
+        _dp_lockstep_enabled=lambda: utils.dp_engines_in_lockstep(parallel),
         speculative_config=(
             SimpleNamespace(num_speculative_tokens=3) if speculative else None
         ),
@@ -74,12 +80,19 @@ def _make_runner(
     )
 
 
-def test_resolve_rejects_ineligible_configs_and_accepts_valid():
+def test_resolve_rejects_ineligible_configs_and_accepts_valid(
+    monkeypatch: pytest.MonkeyPatch,
+):
     assert sgv.resolve(_make_runner(speculative=False)) is None
     assert sgv.resolve(_make_runner(dp=2)) is None
     assert sgv.resolve(_make_runner(pp=2)) is None
     assert sgv.resolve(_make_runner(pcp=2)) is None
     assert sgv.resolve(_make_runner(tp=1)) is None
+
+    # EP-DP lockstep sets TORCH_TPU_DP_SIZE > 1 while data_parallel_size == 1.
+    monkeypatch.setenv("TORCH_TPU_DP_SIZE", "2")
+    assert sgv.resolve(_make_runner(dp=1, enable_ep=True, tp=2)) is None
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
 
     class _VerifyHook(ModelHooks):
         def verify_logits(self, *args, **kwargs):
@@ -100,9 +113,10 @@ def test_resolve_rejects_ineligible_configs_and_accepts_valid():
     owner = SimpleNamespace(lm_head=fake_head, logits_processor=fake_proc)
     with patch.object(
         sgv.distributed_sampling, "_ineligible_reason", return_value=(owner, None)
-    ):
+    ) as mock_ineligible:
         resolved = sgv.resolve(_make_runner(tp=2))
         assert resolved is not None
+        assert mock_ineligible.call_args.kwargs["dp_lockstep"] is False
         assert resolved.vocab_size == 200
         assert resolved.tp_size == 2
         assert resolved.shard_width == 128
@@ -561,3 +575,32 @@ def test_precompile_verify_warms_fused_decode_and_preselected(
     for tensors, wait in sync_calls:
         assert isinstance(tensors, torch.Tensor)
         assert wait is False
+
+
+def test_precompile_local_logits_warms_selection_and_fallback_dense_logits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sgv, "synchronize_tensors", lambda *_a, **_kw: None)
+    select_shapes: list[tuple[int, int]] = []
+    dense_rows: list[int] = []
+
+    runner = SimpleNamespace(
+        _sharded_greedy_verify_head=SimpleNamespace(),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 8),
+        device="cpu",
+        _hidden_states_dtype=torch.bfloat16,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        num_tokens_paddings=[8, 16, 32],
+        _spec_verify_warm_pairs=lambda: [(8, 2), (16, 4)],
+        select_sample_hidden_states=lambda hs, idx: (
+            select_shapes.append((hs.shape[0], idx.shape[0])),
+            torch.zeros((idx.shape[0], 8), dtype=hs.dtype),
+        )[1],
+        compute_logits_from_hidden_states=lambda hs: (
+            dense_rows.append(hs.shape[0]),
+            torch.zeros((hs.shape[0], 32), dtype=hs.dtype),
+        )[1],
+    )
+    sgv.precompile_local_logits(runner)  # type: ignore[arg-type]
+    assert select_shapes == [(16, 8), (32, 8), (32, 16)]
+    assert dense_rows == [8, 16]

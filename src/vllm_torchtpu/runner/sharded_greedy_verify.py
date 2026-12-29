@@ -38,6 +38,7 @@ import numpy as np
 import torch
 from vllm.distributed import tensor_model_parallel_all_gather
 
+from vllm_torchtpu import utils
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     _select_column,
 )
@@ -116,7 +117,7 @@ def resolve(runner: TPUModelRunner) -> ShardedGreedyVerifyHead | None:
     elif _hooks_own_verify(model_hooks(runner)):
         reason = "the model's hooks compute or sample its verify chunks"
     elif (
-        parallel.data_parallel_size != 1
+        utils.get_dp_size(parallel) != 1
         or parallel.pipeline_parallel_size != 1
         or getattr(parallel, "prefill_context_parallel_size", 1) != 1
         or parallel.tensor_parallel_size <= 1
@@ -124,7 +125,7 @@ def resolve(runner: TPUModelRunner) -> ShardedGreedyVerifyHead | None:
         reason = "requires DP=1, PP=1, PCP=1, and TP>1"
     else:
         owner, reason = distributed_sampling._ineligible_reason(
-            runner.model, dp_lockstep=False, speculative=False
+            runner.model, dp_lockstep=runner._dp_lockstep_enabled(), speculative=False
         )
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -393,8 +394,12 @@ def sample_chunk_or_fallback(
     return next_tokens, None, None
 
 
+def _verify_warm_lengths(runner: TPUModelRunner) -> list[int]:
+    return list(dict.fromkeys(length for length, _ in runner._spec_verify_warm_pairs()))
+
+
 def _local_logits_warm_shapes(runner: TPUModelRunner) -> list[tuple[int, int]]:
-    lengths = dict.fromkeys(length for length, _ in runner._spec_verify_warm_pairs())
+    lengths = _verify_warm_lengths(runner)
     return [
         (num_tokens, length)
         for num_tokens in runner.num_tokens_paddings
@@ -405,7 +410,8 @@ def _local_logits_warm_shapes(runner: TPUModelRunner) -> list[tuple[int, int]]:
 
 def precompile_local_logits(runner: TPUModelRunner) -> None:
     """Warm ``select_sample_hidden_states`` for mixed prefill+verify shapes
-    (pure decode skips selection and fuses ``index_select`` into verify)."""
+    and ``compute_logits_from_hidden_states`` at every verify length for late
+    full-logits fallback."""
     assert runner._sharded_greedy_verify_head is not None
     hsize = runner.model_config.get_hidden_size()
     with runner._precompile_timed("select_sgv_hidden_states"):
@@ -419,6 +425,12 @@ def precompile_local_logits(runner: TPUModelRunner) -> None:
                 ).to(runner.device)
             indices = torch.zeros(rows, dtype=torch.int32).to(runner.device)
             out = runner.select_sample_hidden_states(dummy_hidden, indices)
+            synchronize_tensors(out)
+        for rows in _verify_warm_lengths(runner):
+            fallback_hidden = torch.zeros(
+                (rows, hsize), dtype=runner._hidden_states_dtype
+            ).to(runner.device)
+            out = runner.compute_logits_from_hidden_states(fallback_hidden)
             synchronize_tensors(out)
 
 
