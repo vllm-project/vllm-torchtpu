@@ -22,6 +22,9 @@ _VMEM_SEAM_MAX_TOKENS = 128
 # tiles. Elsewhere no Pallas reader needs them, and a measured variant that
 # also re-tiled the 320-row draft seam slowed its router dot (twin j-ff6c5f5f).
 _PREFILL_ROW_BLOCK = 256
+# Decode steps (16 or 32 rows a rank) run the one-kernel shared expert, a
+# Pallas reader of the value: handed on in its row tiles too.
+_DECODE_ROW_TILED = (16, 32)
 
 
 def _post_pre_rms_jax(
@@ -116,7 +119,7 @@ def _post_pre_rms_jax(
         unpinned_seam_inputs=flat.shape[0] <= _VMEM_SEAM_MAX_TOKENS,
         **_gate_layout(),
     )
-    if tokens % _PREFILL_ROW_BLOCK:
+    if tokens % _PREFILL_ROW_BLOCK and tokens not in _DECODE_ROW_TILED:
         return outputs
     residual, next_post, next_comb, value, next_pre = outputs
     value = shifted_post_pre_rms.in_pallas_row_tiles(value)
