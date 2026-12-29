@@ -47,7 +47,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
     msa_attention_lse,
     msa_dcp,
-    msa_dcp_fused4,
     msa_fp4,
     msa_prefill_pairs,
 )
@@ -237,28 +236,6 @@ def _merge_a2a_max_tokens() -> int:
             "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS=%d: MSA DCP partials "
             "of steps up to that many rows merged by all-to-all + f32 kernel.",
             limit,
-        )
-    return limit
-
-
-_fused4_logged = False
-
-
-def _fused4_max_tokens() -> int:
-    """`TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS` (0 = off)."""
-    global _fused4_logged
-    from vllm_torchtpu.models.minimax_m3.experimental import envs
-
-    limit = envs.TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS
-    if limit and not _fused4_logged:
-        _fused4_logged = True
-        init_logger(__name__).warning(
-            "%s=%d: MSA DCP-4 decode-only steps of up to %d rows run the "
-            "attention as one fused Pallas call (`msa_dcp_fused4`; bitwise "
-            "equal to the all-to-all merge).",
-            msa_dcp_fused4.FUSED_ENV,
-            limit,
-            min(limit, msa_dcp_fused4.MAX_TOKENS),
         )
     return limit
 
@@ -1603,27 +1580,6 @@ def attend_and_merge(
         )
     if indexer is not None and small:
         candidates, indexer = indexer[0](*indexer[1]), None
-    if (
-        small
-        and dcp == msa_dcp_fused4.DCP
-        and msa_dcp_fused4.eligible(num_tokens, _fused4_max_tokens(), dcp=dcp)
-    ):
-        return msa_dcp_fused4.fused_attend_and_merge(
-            rank,
-            q,
-            kv_cache,
-            scale_cache,
-            candidates,
-            seq_lens,
-            block_tables,
-            cu_q_lens,
-            axis=axis,
-            dcp=dcp,
-            sm_scale=sm_scale,
-            topk=topk,
-            q_gathered=q_gathered,
-            interpret=interpret,
-        )
     if small:
         return _dcp_attend(
             q,

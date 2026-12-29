@@ -277,9 +277,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LM_HEAD": env_bool("TPU_FP8_LM_HEAD", default=False),
     "TPU_GMM_FP8_W8A8": env_bool("TPU_GMM_FP8_W8A8", default=False),
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
-    "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
-    ),
     "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC", default=False
     ),
