@@ -438,6 +438,25 @@ def test_buffer_helpers_match_utils_and_owned_args() -> None:
         _find_fp8_branch(utils_fresh_fn)
     )
 
+    # The branch must still run on TPU devices: `_fresh_buffer`'s outer `if`
+    # keeps `utils.fresh_buffer`'s device check (`force_tpu_op` is test-only).
+    def _outer_device_test(fn: ast.FunctionDef) -> ast.expr:
+        inner = _find_fp8_branch(fn)
+        for node in ast.walk(fn):
+            if isinstance(node, ast.If) and inner in node.body:
+                return node.test
+        raise AssertionError(f"Missing device check around the branch in {fn.name}")
+
+    ws_test = _outer_device_test(ws_fresh_fn)
+    ws_terms = (
+        ws_test.values
+        if isinstance(ws_test, ast.BoolOp) and isinstance(ws_test.op, ast.Or)
+        else [ws_test]
+    )
+    assert ast.dump(_outer_device_test(utils_fresh_fn)) in [
+        ast.dump(term) for term in ws_terms
+    ]
+
     # 4. `_is_owned_buffer` matches `owned_args.is_owned` behaviorally across
     # owned tensors, views, slices, and Parameters wrapping slices.
     owned_ns: dict[str, Any] = {"torch": torch}
