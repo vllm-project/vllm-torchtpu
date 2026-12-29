@@ -149,6 +149,17 @@ def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize("value", ["", "float16", True, None])
+def test_startup_rejects_invalid_act_quant_scale_dtype(monkeypatch, vllm_config, value):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {"tpu_act_quant_scale_dtype": value}
+
+    with pytest.raises(ValueError, match="tpu_act_quant_scale_dtype"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 @pytest.mark.parametrize(
     "fused_ep_env",
     [("USE_MOE_FUSED_EP_KERNEL", "1"), ("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")],

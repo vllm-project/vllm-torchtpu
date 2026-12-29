@@ -86,6 +86,7 @@ class _TestFp8Method(VllmFp8LinearMethodTPU):
 def _fp8_method(
     *,
     w8a16_max_rows: int = 0,
+    act_quant_scale_dtype: str = "float32",
     weight_block_size: tuple[int, int] | None = None,
     activation_scheme: str = "dynamic",
     requant_weight_dtype: tuple[str, torch.dtype] = (
@@ -97,6 +98,7 @@ def _fp8_method(
 ) -> VllmFp8LinearMethodTPU:
     method = _TestFp8Method.__new__(_TestFp8Method)
     method.w8a16_max_rows = w8a16_max_rows
+    method.act_quant_scale_dtype = act_quant_scale_dtype
     method.weight_block_size = weight_block_size
     method.block_quant = weight_block_size is not None
     method.act_q_static = activation_scheme == "static"
@@ -573,7 +575,10 @@ def _patch_collectives(monkeypatch: pytest.MonkeyPatch, **fakes: object) -> None
 
 
 def _patch_fp8_ops_with_float_stand_ins(monkeypatch: pytest.MonkeyPatch) -> None:
-    def quantize_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def quantize_activations(
+        x: torch.Tensor, scale_dtype: str | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del scale_dtype
         scale = x.abs().amax(-1, keepdim=True)
         return x / scale, scale
 

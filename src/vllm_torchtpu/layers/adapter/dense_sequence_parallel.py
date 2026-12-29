@@ -123,7 +123,10 @@ def quantize_all_gather_linear(
     linear: LinearBase, x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> torch.Tensor:
     """Quantizes `x_shard` to FP8, all-gathers across TP, and applies `linear`."""
-    x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(x_shard)
+    quant_method = cast("VllmFp8LinearMethodTPU", linear.quant_method)
+    x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(
+        x_shard, quant_method.act_quant_scale_dtype
+    )
     return all_gather_prequantized_fp8_linear(
         linear, x_q_shard, x_scale_shard, num_tokens
     )

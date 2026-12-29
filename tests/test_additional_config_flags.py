@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from vllm_torchtpu.additional_config_flags import (
+    ACT_QUANT_SCALE_DTYPE_KEY,
     ATTN_BATCHED_RPA_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     DENSE_SP_HIER_RS_KEY,
@@ -29,6 +30,7 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_REMOTE_SCATTER_KEY,
     NEWREQ_BLKARR_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
+    act_quant_scale_dtype,
     additional_config_bool,
     dense_sp_hier_rs_mode,
     routing_moe_gmm_vmem_fraction,
@@ -142,3 +144,50 @@ def test_dense_sp_hier_rs_mode_requires_dense_sp(mode: str) -> None:
         dense_sp_hier_rs_mode(_config(**{DENSE_SP_HIER_RS_KEY: mode}))
     cfg = _config(**{DENSE_SEQUENCE_PARALLEL_KEY: True, DENSE_SP_HIER_RS_KEY: mode})
     assert dense_sp_hier_rs_mode(cfg) == mode
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fp8"])
+def test_dense_sp_hier_rs_mode_rejects_bf16_act_quant_scale_dtype(mode: str) -> None:
+    cfg = _config(
+        **{
+            DENSE_SEQUENCE_PARALLEL_KEY: True,
+            DENSE_SP_HIER_RS_KEY: mode,
+            ACT_QUANT_SCALE_DTYPE_KEY: "bfloat16",
+        }
+    )
+    with pytest.raises(ValueError, match=ACT_QUANT_SCALE_DTYPE_KEY):
+        dense_sp_hier_rs_mode(cfg)
+    cfg_fp32 = _config(
+        **{
+            DENSE_SEQUENCE_PARALLEL_KEY: True,
+            DENSE_SP_HIER_RS_KEY: mode,
+            ACT_QUANT_SCALE_DTYPE_KEY: "float32",
+        }
+    )
+    assert dense_sp_hier_rs_mode(cfg_fp32) == mode
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        None,
+        cast("VllmConfig", SimpleNamespace(additional_config=None)),
+        _config(),
+    ],
+    ids=["no_vllm_config", "none_additional_config", "unset"],
+)
+def test_act_quant_scale_dtype_defaults_float32(
+    vllm_config: VllmConfig | None,
+) -> None:
+    assert act_quant_scale_dtype(vllm_config) == "float32"
+
+
+@pytest.mark.parametrize("value", ["float32", "bfloat16"])
+def test_act_quant_scale_dtype_accepts_valid(value: str) -> None:
+    assert act_quant_scale_dtype(_config(**{ACT_QUANT_SCALE_DTYPE_KEY: value})) == value
+
+
+@pytest.mark.parametrize("value", ["", "BFLOAT16", "float16", "fp8", 1, True, None])
+def test_act_quant_scale_dtype_rejects_invalid(value: object) -> None:
+    with pytest.raises(ValueError, match=ACT_QUANT_SCALE_DTYPE_KEY):
+        act_quant_scale_dtype(_config(**{ACT_QUANT_SCALE_DTYPE_KEY: value}))

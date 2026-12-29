@@ -37,12 +37,14 @@ from vllm_torchtpu.kernels.quantized_matmul.util import (
 )
 
 
-def _quantize_fp8_activations_jax(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+def _quantize_fp8_activations_jax(
+    x: jax.Array, scale_dtype: str | None = None
+) -> tuple[jax.Array, jax.Array]:
     """`[m, k]` bf16 -> (`[m, k]` FP8 bits as uint8, `[m, 1]` f32 row scales).
 
     Returned as uint8 because torch collectives support uint8 rather than FP8.
     """
-    x_q, x_scale = quantize_tensor(x, jnp.float8_e4m3fn)
+    x_q, x_scale = quantize_tensor(x, jnp.float8_e4m3fn, scale_dtype=scale_dtype)
     return jax.lax.bitcast_convert_type(x_q, jnp.uint8), x_scale
 
 
@@ -72,7 +74,10 @@ def register_fp8_linear_ops() -> None:
         "pallas::fp8_quantize_activations", _quantize_fp8_activations_jax
     )
 
-    def _fake_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _fake_quantize(
+        x: torch.Tensor, scale_dtype: str | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del scale_dtype
         return (
             x.new_empty(x.shape, dtype=torch.uint8),
             x.new_empty((x.shape[0], 1), dtype=torch.float32),
@@ -97,14 +102,16 @@ def register_fp8_linear_ops() -> None:
     _ops.update(quantize=quantize_op, matmul=matmul_op)
 
 
-def quantize_fp8_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_fp8_activations(
+    x: torch.Tensor, scale_dtype: str | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantizes `[m, k]` bf16 activations to (`[m, k]` uint8, `[m, 1]` f32 scales)."""
     if x.ndim != 2 or x.dtype != torch.bfloat16:
         raise ValueError(
             f"quantize_fp8_activations expects 2-D bfloat16 activations, got "
             f"{x.dtype} {tuple(x.shape)}"
         )
-    return _ops["quantize"](x)
+    return _ops["quantize"](x, scale_dtype)
 
 
 def prequantized_fp8_matmul(

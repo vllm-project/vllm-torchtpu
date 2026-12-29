@@ -106,6 +106,10 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Per-channel FP8 activation quantization scale dtype ("float32"|"bfloat16").
+ACT_QUANT_SCALE_DTYPE_KEY = "tpu_act_quant_scale_dtype"
+_ACT_QUANT_SCALE_DTYPE_VALUES = frozenset({"float32", "bfloat16"})
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
@@ -170,13 +174,19 @@ def dense_sp_hier_rs_mode(vllm_config: "VllmConfig | None") -> str:
             f"additional_config[{DENSE_SP_HIER_RS_KEY!r}] must be one of "
             f"{sorted(_DENSE_SP_HIER_RS_VALUES)}, got {value!r}"
         )
-    if value != "off" and not additional_config_bool(
-        vllm_config, DENSE_SEQUENCE_PARALLEL_KEY
-    ):
-        raise ValueError(
-            f"additional_config[{DENSE_SP_HIER_RS_KEY!r}]={value!r} requires "
-            f"additional_config[{DENSE_SEQUENCE_PARALLEL_KEY!r}] = True"
-        )
+    if value != "off":
+        if not additional_config_bool(vllm_config, DENSE_SEQUENCE_PARALLEL_KEY):
+            raise ValueError(
+                f"additional_config[{DENSE_SP_HIER_RS_KEY!r}]={value!r} requires "
+                f"additional_config[{DENSE_SEQUENCE_PARALLEL_KEY!r}] = True"
+            )
+        scale_dtype = act_quant_scale_dtype(vllm_config)
+        if scale_dtype != "float32":
+            raise ValueError(
+                f"additional_config[{DENSE_SP_HIER_RS_KEY!r}]={value!r} does not "
+                f"support additional_config[{ACT_QUANT_SCALE_DTYPE_KEY!r}]="
+                f"{scale_dtype!r} (its fused epilogue quantizes in float32)"
+            )
     return value
 
 
@@ -185,6 +195,20 @@ def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+def act_quant_scale_dtype(vllm_config: "VllmConfig | None") -> str:
+    """Returns the validated `tpu_act_quant_scale_dtype` (`float32` or `bfloat16`)."""
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
+        return "float32"
+    value = additional_config.get(ACT_QUANT_SCALE_DTYPE_KEY, "float32")
+    if not isinstance(value, str) or value not in _ACT_QUANT_SCALE_DTYPE_VALUES:
+        raise ValueError(
+            f"additional_config[{ACT_QUANT_SCALE_DTYPE_KEY!r}] must be one of "
+            f"{sorted(_ACT_QUANT_SCALE_DTYPE_VALUES)}, got {value!r}"
+        )
+    return value
 
 
 # The local directory MoE routing counts are written to (moe_routing_counts.py);
