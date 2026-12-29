@@ -934,3 +934,59 @@ def test_moe_fn_dispatches_replicated_dispatch_when_supported():
         moe(*make_args(64))
         moe(*make_args(2048))
     assert calls == [("rep", 64), ("tk", 2048, None)]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
+@pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+def test_op_body_replicated_dispatch_matches_a_reference(two_devices, order, padded):
+    """Run replicated remote-scatter routing_moe on 2 TPU devices (16 rows,
+    topk=8 -> 128 picks, 8 tokens per rank) and verify parity vs reference."""
+    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 8, 16
+    rng = np.random.default_rng(0)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_scale = _quantize_fp8(w1)
+    w2_q, w2_scale = _quantize_fp8(w2)
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    gating = rng.standard_normal((rows, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+    pad = np.arange(rows) < (rows // 2 if padded else 0)
+    weights[pad] = 0.0
+
+    held = np.concatenate([np.arange(r * local, (r + 1) * local) for r in order])
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", False)
+    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=True)
+
+    def put(a, pspec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pspec))
+
+    moe = bridge._moe_fn(mesh, spec, moe_plan, None if order == (0, 1) else order)
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_REPLICATED_DISPATCH", True),
+        patch.object(
+            bridge.routing_moe_replicated,
+            "routing_moe",
+            wraps=bridge.routing_moe_replicated.routing_moe,
+        ) as spy,
+    ):
+        out = jax.jit(moe)(
+            put(x, spec.act_pspec),
+            put(weights, spec.act_pspec),
+            put(ids.astype(np.int32), spec.act_pspec),
+            put(w1_q[held], spec.w1_pspec),
+            put(w2_q[held], spec.w2_pspec),
+            put(w1_scale[held], spec.w1_scale_pspec),
+            put(w2_scale[held], spec.w2_scale_pspec),
+            put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+        )
+    assert spy.called
+
+    w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
+    w2_deq = w2_q.astype(np.float32) * w2_scale[:, 0]
+    want = _reference_moe(x.astype(np.float32), weights, ids, w1_deq, w2_deq)
+    got = np.asarray(out, np.float32)
+    np.testing.assert_array_equal(got[pad], 0.0)
+    assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
+    np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)

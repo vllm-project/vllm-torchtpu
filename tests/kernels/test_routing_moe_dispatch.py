@@ -130,3 +130,35 @@ def test_refuses_shapes_without_whole_lane_tiles():
             num_experts=EXPERTS,
             tokens_per_rank=1,
         )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("case", ["uniform", "mtp", "same", "padded"])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_dispatch_metadata_tpu_matches_tokamax_glue(case, dtype):
+    """Run dispatch_metadata on TPU (interpret=False) against _tokamax_glue."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    tokens, ep = 64, 8
+    rng = np.random.default_rng(tokens)
+    ids, weights = _routing(tokens, case, rng)
+    ids, weights = jnp.asarray(ids), jnp.asarray(weights, dtype)
+    tokens_per_rank = tokens // ep
+    fn = jax.jit(
+        lambda i, w, s: dispatch_metadata(
+            i,
+            w,
+            s,
+            num_experts=EXPERTS,
+            tokens_per_rank=tokens_per_rank,
+            interpret=False,
+        )
+    )
+    for shard in (0, ep // 2, ep - 1):
+        got = fn(ids, weights, jnp.array([shard], jnp.int32))
+        want = jax.jit(_tokamax_glue, static_argnums=(3,))(
+            ids, weights, shard, tokens_per_rank
+        )
+        want = (*want[:3], want[3][:128])
+        for name, g, w in zip(("sizes", "scatter", "gather", "records"), got, want):
+            np.testing.assert_array_equal(np.asarray(g), np.asarray(w), err_msg=name)
