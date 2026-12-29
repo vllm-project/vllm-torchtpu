@@ -475,7 +475,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             "glm_loop_mtp",
         )
         glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
-        glm_dense_fused = glm_dense_v2 and envs.TPU_GLM_DENSE_INDEXER_FUSED
+        glm_dense_selector = envs.TPU_GLM_DENSE_INDEXER_SELECTOR
+        glm_dense_fused = glm_dense_v2 and (
+            envs.TPU_GLM_DENSE_INDEXER_FUSED or glm_dense_selector == "fused"
+        )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -494,6 +497,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 glm52_prefill=is_glm,
                 glm_dense_v2=glm_dense_v2,
                 glm_dense_fused=glm_dense_fused,
+                glm_dense_selector=glm_dense_selector,
             )
             if is_glm
             else self._build_streamidx_op()
@@ -523,6 +527,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         glm52_prefill: bool = False,
         glm_dense_v2: bool = False,
         glm_dense_fused: bool = False,
+        glm_dense_selector: str = "auto",
     ):
         pcp_enabled = self.pcp_size > 1
         topk = self.topk_tokens
@@ -631,6 +636,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size=1,
                 chunk_rows=chunk_tokens,
             ):
+                prefill_selector = (
+                    glm_dense_selector
+                    if (
+                        q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+                        and glm_dense_selector != "fused"
+                    )
+                    else "auto"
+                )
                 topk_indices = glm52_dense_indexer(
                     q,
                     weights,
@@ -641,6 +654,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     distribution,
                     k=topk,
                     chunk_rows=chunk_tokens,
+                    selector=prefill_selector,
                     scheduling_group_slot=scheduling_group_slot,
                 )
                 return cache_kv, topk_indices

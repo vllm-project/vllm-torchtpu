@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
     fused_score_topk,
     glm52_dense,
+    gvr_sparsecore_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import dense_logits_v2
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
@@ -97,6 +98,39 @@ def _decode_sal_pages(cache_np: np.ndarray, page_ids: np.ndarray):
 def test_default_env_flag_enabled():
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
     assert envs.TPU_GLM_DENSE_INDEXER_FUSED is False
+    assert envs.TPU_GLM_DENSE_INDEXER_SELECTOR == "auto"
+
+
+def test_choose_selector_prefers_gvr_for_pipelined_prefill(monkeypatch):
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
+    monkeypatch.setattr(streaming_topk, "is_supported", lambda *_a, **_kw: True)
+    monkeypatch.setattr(block_topk, "is_supported", lambda *_a, **_kw: True)
+
+    assert (
+        glm52_dense._choose_selector(
+            128, 1048576, 2048, return_scores=False, pipelined=True
+        )
+        == "gvr_sparsecore_topk"
+    )
+    # Unchunked decode (pipelined=False) and DCP stay on block_topk.
+    assert (
+        glm52_dense._choose_selector(
+            48, 524288, 2048, return_scores=False, pipelined=False
+        )
+        == "block_topk"
+    )
+    assert (
+        glm52_dense._choose_selector(
+            48, 524288, 2048, return_scores=True, pipelined=False
+        )
+        == "block_topk"
+    )
+    assert (
+        glm52_dense._choose_selector(
+            128, 524288, 2048, return_scores=True, pipelined=True
+        )
+        == "block_topk"
+    )
 
 
 def test_fused_prefill_only_gates_glm52_dense_indexer_local(monkeypatch):
@@ -160,7 +194,8 @@ def test_fused_prefill_only_gates_glm52_dense_indexer_local(monkeypatch):
     assert baseline_calls != []
     assert int(out_default[0, 0]) == 7
 
-    # 2. Prefill (T=1024) with use_fused=True activates 64K / 131K dynamic bounding.
+    # 2. Prefill (T=1024) with use_fused=True dispatches directly at full width
+    # with zero outer lax.cond width branching.
     baseline_calls.clear()
     out_fused_short = glm52_dense.glm52_dense_indexer_local(
         q_pf,
@@ -174,10 +209,10 @@ def test_fused_prefill_only_gates_glm52_dense_indexer_local(monkeypatch):
         use_fused=True,
     )
     assert baseline_calls == []
-    assert sorted(fused_widths) == [65536, 131072]
-    assert int(out_fused_short[0, 0]) == 65536
+    assert fused_widths == [131072]
+    assert int(out_fused_short[0, 0]) == 131072
 
-    # Long active length (> 65536) takes the full-width branch.
+    # Long active length (> 65536) takes the exact same direct full-width path.
     fused_widths.clear()
     sl_long = jnp.array([100000] + [0] * 7, dtype=jnp.int32)
     out_fused_full = glm52_dense.glm52_dense_indexer_local(
@@ -192,7 +227,7 @@ def test_fused_prefill_only_gates_glm52_dense_indexer_local(monkeypatch):
         use_fused=True,
     )
     assert baseline_calls == []
-    assert sorted(fused_widths) == [65536, 131072]
+    assert fused_widths == [131072]
     assert int(out_fused_full[0, 0]) == 131072
 
     # 3. Explicit selector="fused" works for prefill even when use_fused=False.
@@ -209,8 +244,8 @@ def test_fused_prefill_only_gates_glm52_dense_indexer_local(monkeypatch):
         selector="fused",
     )
     assert baseline_calls == []
-    assert sorted(fused_widths) == [65536, 131072]
-    assert int(out_explicit[0, 0]) == 65536
+    assert fused_widths == [131072]
+    assert int(out_explicit[0, 0]) == 131072
 
     # 4. Decode buckets (T <= 128) and return_scores=True (DCP2) NEVER enter fused.
     for decode_tokens in (48, 64, 128):
@@ -1310,28 +1345,12 @@ def test_glm52_fused_prefill_lossless_parity_61k_and_1m():
     w = jnp.asarray(w_np)
     layout = PackedFP8Layout(num_pages, page_size=PAGE_SIZE)
 
-    # Confirm active-length dynamic bounding contract without flaky wall-clock asserts.
-    for static_w in (131072, 1048576):
-        assert (
-            glm52_dense._active_short_width(
-                static_w,
-                PAGE_SIZE,
-                TOPK,
-                tokens=T,
-                query_size=8,
-                block_size=8,
-                layout=layout,
-                return_scores=False,
-            )
-            == 65536
-        )
-
     def make_pi(pages_per_seq: int, active_pages: int):
         pt = np.zeros((8, pages_per_seq), dtype=np.int32)
         pt[0, :active_pages] = (np.arange(active_pages) + 1) % num_pages
         return jnp.asarray(pt.reshape(-1))
 
-    # 1. 61K active ctx (resident 64K branch) on 131K and 1M static tables vs baseline.
+    # 1. 61K active ctx on 131K and 1M static tables vs baseline (zero lax.cond).
     ctx_61k = 61440
     sl_61k = jnp.asarray([ctx_61k] + [0] * 7, dtype=jnp.int32)
     cq = jnp.asarray([0, T] + [T] * 7, dtype=jnp.int32)
@@ -1695,3 +1714,183 @@ def test_fused_prefill_invalid_page_holes_and_nan_keys():
         assert not any((int(idx) // PAGE_SIZE) in hole_pages for idx in valid)
         np.testing.assert_array_equal(valid, expected)
         np.testing.assert_array_equal(got[len(valid) :], -1)
+
+
+@pytest.mark.tpu_test
+def test_prefill_and_decode_zero_lax_cond_hlo():
+    """Verify stablehlo.case == 0 on 1M prefill (Track A & Track B) and decode,
+    plus matching _scheduling_group_id annotations on Track A TC and SC ops."""
+    _require_v7_sparsecore()
+    num_pages = 16
+    cache = jnp.zeros((num_pages, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
+    sl = jnp.asarray([61440] + [0] * 7, dtype=jnp.int32)
+    dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+
+    # 1M prefill (T=1024, score_width=1M): Track A (GVR-V2 flat MPMD) & Track B (fused)
+    T = 1024
+    q_pf = jnp.zeros((T, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    w_pf = jnp.ones((T, HEADS), dtype=jnp.float32)
+    pi_1m = jnp.zeros((8 * 1024,), dtype=jnp.int32)
+    cq_pf = jnp.asarray([0, T] + [T] * 7, dtype=jnp.int32)
+
+    hlo_gvr = (
+        jax.jit(
+            lambda q_, w_, c_, s_, p_, cq_, d_: glm52_dense.glm52_dense_indexer(
+                q_,
+                w_,
+                c_,
+                s_,
+                p_,
+                cq_,
+                d_,
+                k=TOPK,
+                selector="gvr_sparsecore_topk",
+                scheduling_group_slot=11,
+            )
+        )
+        .lower(q_pf, w_pf, cache, sl, pi_1m, cq_pf, dist)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.case" not in hlo_gvr
+    assert "stablehlo.while" not in hlo_gvr
+    assert "_scheduling_group_id" in hlo_gvr
+    assert "fp8_paged_mqa_logits_dense_v2" in hlo_gvr
+    assert "sparsecore_topk" in hlo_gvr
+
+    hlo_fused = (
+        jax.jit(
+            lambda q_, w_, c_, s_, p_, cq_, d_: glm52_dense.glm52_dense_indexer(
+                q_,
+                w_,
+                c_,
+                s_,
+                p_,
+                cq_,
+                d_,
+                k=TOPK,
+                use_fused=True,
+                scheduling_group_slot=12,
+            )
+        )
+        .lower(q_pf, w_pf, cache, sl, pi_1m, cq_pf, dist)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.case" not in hlo_fused
+    assert "_scheduling_group_id" in hlo_fused
+
+    # Decode bucket (T=48, score_width=512K): zero lax.cond
+    Td = 48
+    q_dec = jnp.zeros((Td, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    w_dec = jnp.ones((Td, HEADS), dtype=jnp.float32)
+    pi_512k = jnp.zeros((8 * 512,), dtype=jnp.int32)
+    cq_dec = jnp.asarray([0, Td] + [Td] * 7, dtype=jnp.int32)
+    hlo_dec = (
+        jax.jit(
+            lambda q_, w_, c_, s_, p_, cq_, d_: glm52_dense.glm52_dense_indexer(
+                q_,
+                w_,
+                c_,
+                s_,
+                p_,
+                cq_,
+                d_,
+                k=TOPK,
+                use_fused=True,
+                scheduling_group_slot=13,
+            )
+        )
+        .lower(q_dec, w_dec, cache, sl, pi_512k, cq_dec, dist)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.case" not in hlo_dec
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("score_width", "ctx_len", "slot"),
+    [
+        (65536, 4096, 21),
+        (1048576, 61440, 22),
+        (1048576, 131072, 23),
+        (1048576, 262144, 24),
+        (1048576, 1048576, 25),
+    ],
+)
+def test_gvr_sparsecore_prefill_parity_4k_to_1m(score_width, ctx_len, slot):
+    """Verify bit-exact parity of GVR-V2 flat MPMD prefill vs dense_logits_v2
+    + FP32 stable reference across 4K..1M active lengths and non-unit weights."""
+    _require_v7_sparsecore()
+    T = 1024
+    num_pages = 32
+    cache = jnp.asarray(_build_sal_cache(num_pages, seed=700 + slot))
+    rng = np.random.default_rng(800 + slot)
+    q = jnp.asarray(
+        rng.standard_normal((T, HEADS, HEAD_DIM), dtype=np.float32) * 0.5,
+        dtype=jnp.float8_e4m3fn,
+    )
+    # Non-unit-peak weights with dynamic spread across heads.
+    w = jnp.asarray(rng.uniform(0.1, 4.0, size=(T, HEADS)).astype(np.float32))
+    pages_per_seq = score_width // PAGE_SIZE
+    pt_np = np.zeros((8, pages_per_seq), dtype=np.int32)
+    pt_np[0] = rng.integers(0, num_pages, size=(pages_per_seq,), dtype=np.int32)
+    pi = jnp.asarray(pt_np.ravel())
+    sl = jnp.asarray([ctx_len] + [0] * 7, dtype=jnp.int32)
+    cq = jnp.asarray([0, T] + [T] * 7, dtype=jnp.int32)
+    dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+
+    got = np.asarray(
+        jax.jit(
+            lambda: glm52_dense.glm52_dense_indexer(
+                q,
+                w,
+                cache,
+                sl,
+                pi,
+                cq,
+                dist,
+                k=TOPK,
+                selector="gvr_sparsecore_topk",
+                scheduling_group_slot=slot,
+            )
+        )()
+    )
+
+    # Compute exact reference scores on active prefix via dense_logits_v2.
+    layout = PackedFP8Layout(num_pages, page_size=PAGE_SIZE)
+    row_lengths = _effective_row_lengths(sl, cq, dist, T, score_width, 1)
+    offsets = cq.at[-1].set(T)
+    ref_width = ((ctx_len + 1023) // 1024) * 1024
+    ref_pt = jnp.asarray(pt_np[:, : ref_width // PAGE_SIZE])
+    # Score 128-row slices so 1M reference stays bounded in HBM.
+    rl_np = np.asarray(row_lengths)
+    for start in (0, 512, 896):
+        ref_scores = np.asarray(
+            jax.jit(
+                lambda st=start: dense_logits_v2.fp8_paged_mqa_logits(
+                    q,
+                    cache,
+                    w,
+                    row_lengths,
+                    ref_pt,
+                    query_start_loc=offsets,
+                    max_model_len=ref_width,
+                    q_scale=jnp.ones_like(w),
+                    query_size=8,
+                    cache_layout=layout,
+                    query_start=jnp.int32(st),
+                    query_count=128,
+                    visible_only=True,
+                    ue8m0_scale=True,
+                    mxu_heads=True,
+                )
+            )()
+        )
+        for local_r in (0, 15, 63, 127):
+            r = start + local_r
+            L = int(rl_np[r])
+            s = ref_scores[local_r, :L]
+            expected = np.sort(np.argsort(-s, kind="stable")[: min(TOPK, L)]).astype(
+                np.int32
+            )
+            np.testing.assert_array_equal(got[r, : len(expected)], expected)
+            np.testing.assert_array_equal(got[r, len(expected) :], -1)
