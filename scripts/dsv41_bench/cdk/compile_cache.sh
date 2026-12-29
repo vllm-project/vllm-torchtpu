@@ -27,13 +27,16 @@ cc_init() {  # cc_init <gs://prefix> <topology> <host rank>
   CC_SIG="$(cc_sig)"
 }
 
-cc_prune() {  # over CC_CAP_GB, start over: the next launch recompiles only what it uses
+cc_prune() {  # over CC_CAP_GB or on a disk with under 100 GB free, start over: the next launch recompiles only what it uses
+  local used free
   find "$CC_DIR" -type f -name '*.tmp*' -delete 2>/dev/null
-  [ "$(du -sk "$CC_DIR" | cut -f1)" -le $((CC_CAP_GB * 1048576)) ] && return
+  used=$(du -sk "$CC_DIR" | cut -f1); free=$(df -k --output=avail "$CC_DIR" | tail -1)
+  echo "[compile-cache] $((used >> 20)) GB used, $((free >> 20)) GB of disk free"
+  [ "$used" -le $((CC_CAP_GB * 1048576)) ] && [ "$free" -ge $((100 * 1048576)) ] && return
   # Age cannot rank entries: a tier-3 hit leaves the file untouched, while each DSv4.1 launch
   # writes ~550 never-reused load-time entries (~0.35 GB), so the oldest files are the live ones.
   rm -rf "$CC_DIR/tier2" "$CC_DIR/tier3"; mkdir -p "$CC_DIR/tier2" "$CC_DIR/tier3"
-  echo "[compile-cache] over ${CC_CAP_GB} GB: cleared"
+  echo "[compile-cache] cleared"
 }
 
 cc_upload() {  # after every task, if tier 3 changed: entries are written atomically, so a failed task leaves only whole ones

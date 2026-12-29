@@ -11,14 +11,14 @@
 // from GCS at start and mirrors it back after each task. The pod exits after
 // IDLE_MIN minutes without a task.
 //
-// Variables: IDLE_MIN (default 40), TASK_TIMEOUT_S (default 3600), IMAGE, CC_CAP_GB (default 32).
+// Variables: IDLE_MIN (default 40), TASK_TIMEOUT_S (default 3600), IMAGE, CC_CAP_GB (default 96: two trees passed 32, and a cleared cache costs a start 11 to 14 min).
 
 local cdk = import 'cdk.common';
 
 local image = cdk.var('IMAGE', 'us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torchtpu:12265418edc66d63704a0575fa17b45b6b7f4bfc-v0.31.1rc0');
 local idle = cdk.var('IDLE_MIN', '40');
 local taskTimeout = cdk.var('TASK_TIMEOUT_S', '3600');
-local ccCap = cdk.var('CC_CAP_GB', '32');
+local ccCap = cdk.var('CC_CAP_GB', '96');
 // Pod memory (limit = request): 900Gi fits every v7x node; shared-capacity nodes allow ~935Gi.
 local mem = cdk.var('MEM', '900Gi');
 local ccPrefix = 'gs://cloud-devkit/compile-cache/v2/users/%s/%s' % [cdk.user, cdk.recipeName];

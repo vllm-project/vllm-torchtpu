@@ -15,7 +15,7 @@
 // minutes without a task. Driver: cdk-tpu/scripts/wb16.
 //
 // Variables: IDLE_MIN (default 30), TASK_TIMEOUT_S (default 2700), IMAGE, WEIGHTS_URI,
-// CC_CAP_GB (default 32).
+// CC_CAP_GB (default 96: two trees passed 32, and a cleared cache costs a start 11 to 14 min).
 
 local cdk = import 'cdk.common';
 
@@ -23,7 +23,7 @@ local image = cdk.var('IMAGE', 'us-central1-docker.pkg.dev/cloud-ullm-inference-
 local idle = cdk.var('IDLE_MIN', '30');
 local taskTimeout = cdk.var('TASK_TIMEOUT_S', '2700');
 local weights = cdk.var('WEIGHTS_URI', 'gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash');
-local ccCap = cdk.var('CC_CAP_GB', '32');
+local ccCap = cdk.var('CC_CAP_GB', '96');
 // Pod memory (limit = request): 900Gi fits every v7x node; shared-capacity nodes allow ~935Gi.
 local mem = cdk.var('MEM', '900Gi');
 local ccPrefix = 'gs://cloud-devkit/compile-cache/v2/users/%s/%s' % [cdk.user, cdk.recipeName];
