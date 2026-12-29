@@ -950,6 +950,12 @@ def _weighted_reduce_scatter_vspace(
     return scattered.transpose(0, 1).to(output.dtype)
 
 
+# Two parts lost to one in an attention-tail microbenchmark (+5..+11 us per
+# layer at T=4096, j-e263bd5f): the first part's all-reduce has nothing to hide
+# under but the second part's o_proj, and the split costs its own passes.
+_MIN_OPROJ_PARTS = 4
+
+
 def _join_pieces(
     pieces: list[torch.Tensor],
     quant_dtype: torch.dtype | None,
@@ -959,13 +965,13 @@ def _join_pieces(
     with `quant_dtype` the head-major pieces quantized per token for o_proj
     in one pass (`quantize_head_major_pieces`). `oproj_chunks` > 1 quantizes
     each run of len(pieces) / k consecutive pieces on its own, k =
-    gcd(oproj_chunks, len(pieces)); the quant is per token, so every part is
-    bit for bit its rows of the one-pass quant."""
+    gcd(oproj_chunks, len(pieces)), when k >= _MIN_OPROJ_PARTS; the quant is
+    per token, so every part is bit for bit its rows of the one-pass quant."""
     if quant_dtype is None:
         return torch.cat(pieces, dim=0)
     dtype = str(quant_dtype).removeprefix("torch.")
     parts = math.gcd(oproj_chunks, len(pieces))
-    if parts > 1:
+    if parts >= _MIN_OPROJ_PARTS:
         per = len(pieces) // parts
         return QuantizedMergeChunks(
             tuple(

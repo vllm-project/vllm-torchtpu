@@ -162,7 +162,7 @@ def _rows_signature(parts: int, annotation) -> inspect.Signature:
 
 
 def _register_rows_in_place(parts: int):
-    """`concatenate(parts)` along rows as a chain of in-place row updates of
+    """2-D `concatenate(parts)` along rows as a chain of in-place row updates of
     one buffer, so each part is stored as soon as it is ready instead of in
     one pass after the last (XLA lowers a row concatenate of all-reduce
     results as a pad + maximum loop fusion over the whole output)."""
@@ -188,7 +188,7 @@ def _register_rows_in_place(parts: int):
 
 
 # TPU_PREFILL_OPROJ_AR_CHUNKS's part count -> its row assembly.
-_ROWS_IN_PLACE = {parts: _register_rows_in_place(parts) for parts in (2, 4, 8)}
+_ROWS_IN_PLACE = {parts: _register_rows_in_place(parts) for parts in (4, 8)}
 
 
 def _standalone_fused_qb_absorb_jax(

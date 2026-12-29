@@ -3464,8 +3464,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pick a divisor of it) and run o_proj and its TP all-reduce per part, each
     # all-reduce ordered after the one before, so a part's all-reduce runs
     # under the next part's o_proj instead of after the whole projection.
-    # Every row's arithmetic is unchanged; the parts are concatenated. 1 (the
-    # default): one quant, one o_proj, one all-reduce, as before.
+    # Fewer than 4 parts are not split (cp_mla_attention._MIN_OPROJ_PARTS).
+    # Every row's arithmetic is unchanged; the parts are written into one
+    # buffer row block by row block. 1 (the default): one quant, one o_proj,
+    # one all-reduce, as before.
     "TPU_PREFILL_OPROJ_AR_CHUNKS": env_positive_int_or_none(
         "TPU_PREFILL_OPROJ_AR_CHUNKS", 1
     ),
