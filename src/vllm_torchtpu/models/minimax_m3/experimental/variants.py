@@ -1456,25 +1456,33 @@ KNOBS: dict[str, Knob] = {
     # kernels/msa_dcp_send_merge.py: token intervals ("lo-hi" joined by ";" or
     # ",") of DCP-attention decode steps whose attention call sends each KV
     # head's partials to the merging rank itself (`DcpSend`); "" off.
-    "dcp_send_merge": Knob(STR, "", values=("16-16;32-32;192-512",)),
+    "dcp_send_merge": Knob(STR, "", values=("16-16;32-32;192-512", "16-16;32-512")),
     # Of those, the steps whose two cores of a chip merge their partials on
     # the chip before sending (`DcpSend.pairs`); "" none.
-    "dcp_send_merge_pairs": Knob(STR, "", values=("32-32;192-512",)),
+    "dcp_send_merge_pairs": Knob(
+        STR, "", values=("32-32;192-512", "32-32;48-48;64-512")
+    ),
     # Of those, the steps whose sending call takes TPU_TIGHT_VMEM's limit.
     "dcp_send_merge_tight_vmem": Knob(
-        STR, "1-512", values=("16-16;32-32;192-192;256-512", "16-16;32-32;192-512")
+        STR,
+        "1-512",
+        values=("16-16;32-32;192-192;256-512", "16-16;32-512"),
     ),
     # Of the pairs steps, those that merge a non-own grid step's blocks at
     # the next step's end, when the sibling core's block has landed under it
     # (`DcpSend.defer`; same bits); "" none.
-    "dcp_send_merge_pair_defer": Knob(STR, "", values=("32-32;192-512",)),
+    "dcp_send_merge_pair_defer": Knob(
+        STR, "", values=("32-32;192-512", "32-32;48-48;64-512")
+    ),
     # Of the deferring steps, those whose first grid step (the diagonal
     # chip's head) still merges and sends at its own end (`DcpSend.send_first`).
     "dcp_send_merge_pair_send_first": Knob(STR, "", values=("288-512",)),
     # Of the deferring steps, those whose last non-own grid step starts its
     # sibling copies before the kept merge, each merged block in a buffer of
     # its own (`DcpSend.early`; same bits).
-    "dcp_send_merge_pair_early": Knob(STR, "", values=("32-32;192-512",)),
+    "dcp_send_merge_pair_early": Knob(
+        STR, "", values=("32-32;192-512", "32-32;48-48;64-512")
+    ),
     # Token intervals of sending steps that put their selections in the call's
     # head order by a one-hot select instead of a gather (same values).
     "dcp_send_merge_order_select": Knob(

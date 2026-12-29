@@ -2290,15 +2290,21 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     selections put in the call's head order by a one-hot select (not at 256
 #     rows, where the twin's program exposed an all-gather with it);
 #   - TPU_TIGHT_VMEM's limit for the sending attention call at 224 rows too
-#     (bit-exact; outside it XLA copies the call's received blocks).
+#     (bit-exact; outside it XLA copies the call's received blocks);
+#   - the attention call sends its partials at 40-160 rows too, in place of
+#     the all-to-all (40 / 56 rows: raw blocks, the same bits) or the
+#     recursive-halving bf16 merge (48, 64-160 rows: pairs, the merge the
+#     192-512-row steps already take).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
-        "dcp_send_merge_tight_vmem": "16-16;32-32;192-512",
+        "dcp_send_merge": "16-16;32-512",
+        "dcp_send_merge_pairs": "32-32;48-48;64-512",
+        "dcp_send_merge_tight_vmem": "16-16;32-512",
         "staging_fused_unpack": "on",
         "indexer_decode_opt": D_DECODE_V12["indexer_decode_opt"] + "+flat16min512",
-        "dcp_send_merge_pair_defer": "32-32;192-512",
-        "dcp_send_merge_pair_early": "32-32;192-512",
+        "dcp_send_merge_pair_defer": "32-32;48-48;64-512",
+        "dcp_send_merge_pair_early": "32-32;48-48;64-512",
         "dcp_send_merge_pair_send_first": "288-512",
         "dcp_send_merge_order_select": "16-16;32-32;192-224;288-512",
     },
