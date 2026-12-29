@@ -1068,7 +1068,8 @@ class KdaAttentionV3Test(parameterized.TestCase):
 
     @parameterized.named_parameters(
         dict(testcase_name="one_tile", num_seqs=3, states="dense"),
-        # 8 ring tiles of 4 hold 32 sequences: these wrap the ring.
+        # The ring holds DECODE_RING_GROUPS (4) tiles of 4 sequences: these
+        # wrap it.
         dict(testcase_name="ragged_wrap", num_seqs=37, states="dense"),
         dict(testcase_name="wrap_bf16", num_seqs=70, states="dense_bf16"),
         dict(testcase_name="paged", num_seqs=32, states="paged"),
@@ -1144,6 +1145,96 @@ class KdaAttentionV3Test(parameterized.TestCase):
         np.testing.assert_array_equal(ring_out, pipe_out)
         for ring, pipe in zip(ring_states, pipe_states, strict=True):
             np.testing.assert_array_equal(ring, pipe)
+
+    @parameterized.named_parameters(
+        dict(testcase_name="fresh_prefill", prefill_len=8, resume=False, ckpt=False),
+        dict(testcase_name="chunked_prefill", prefill_len=20, resume=True, ckpt=False),
+        dict(
+            testcase_name="prefill_checkpoint", prefill_len=20, resume=True, ckpt=True
+        ),
+    )
+    def test_ring_runs_per_seq_phase_in_decode_shaped_steps(
+        self, prefill_len, resume, ckpt
+    ):
+        """A decode-shaped step (tokens <= request slots) that carries a
+        prefill sequence runs it in the ring kernel's PER_SEQ phase. It matches
+        the separate pipelined kernels: the decode rows bit for bit, the
+        prefill rows to tolerance (the phase uses a 16-row chunk)."""
+        n, d_k, d_v, kernel_size = 8, 128, 128, 4
+        num_slots, num_tokens = 32, 32
+        num_decode = num_tokens - prefill_len
+        num_seqs = num_decode + 1
+        num_blocks = num_slots + 2
+        dim = 3 * n * d_k
+        rngs = iter(jax.random.split(jax.random.key(3), 8))
+        q_loc = jnp.asarray(
+            list(range(num_decode + 1)) + [num_tokens] * (num_slots - num_decode),
+            dtype=jnp.int32,
+        )
+        seq_lens = [7] * num_decode + [prefill_len + (40 if resume else 0)]
+        seq_lens += [0] * (num_slots - num_seqs)
+        conv = jax.random.normal(next(rngs), (num_blocks, kernel_size - 1, dim))
+        rec = 0.1 * jax.random.normal(next(rngs), (num_blocks, n, d_k, d_v))
+        states = (
+            jax.lax.bitcast_convert_type(conv, jnp.uint32).reshape(num_blocks, -1, 128),
+            jax.lax.bitcast_convert_type(rec, jnp.uint32).reshape(num_blocks, -1, 128),
+        )
+        ckpt_kwargs = {}
+        if ckpt:
+            offsets = [0] * num_slots
+            indices = [-1] * num_slots
+            offsets[num_decode], indices[num_decode] = 12, num_blocks - 1
+            ckpt_kwargs = dict(
+                prefill_ckpt_offsets=jnp.asarray(offsets, jnp.int32),
+                prefill_ckpt_indices=jnp.asarray(indices, jnp.int32),
+            )
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_tokens, dim), dtype=jnp.bfloat16),
+            b=jax.random.normal(next(rngs), (num_tokens, n), dtype=jnp.bfloat16),
+            a=jax.random.normal(next(rngs), (num_tokens, n * d_k), dtype=jnp.bfloat16),
+            states=states,
+            conv_dtype=jnp.float32,
+            recurrent_dtype=jnp.float32,
+            conv_weight=jax.random.normal(next(rngs), (dim, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n,)),
+            dt_bias=jax.random.normal(next(rngs), (n, d_k)),
+            query_start_loc=q_loc,
+            state_indices=jnp.asarray(
+                np.random.default_rng(1).permutation(num_slots) + 1, dtype=jnp.int32
+            ),
+            distribution=jnp.asarray([num_decode, num_seqs, num_seqs], jnp.int32),
+            seq_lens=jnp.asarray(seq_lens, dtype=jnp.int32),
+            n_kq=n,
+            n_v=n,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+            gate_lower_bound=-5.0,
+            **ckpt_kwargs,
+        )
+
+        def run():
+            return _fresh_jit_fused_conv1d_gdn()(**kwargs)
+
+        (ring_conv, ring_rec), ring_out = run()
+        with mock.patch.object(decode, "fits_in_vmem", return_value=False):
+            (pipe_conv, pipe_rec), pipe_out = run()
+        ring_out, pipe_out = np.asarray(ring_out), np.asarray(pipe_out)
+        np.testing.assert_array_equal(ring_out[:num_decode], pipe_out[:num_decode])
+        np.testing.assert_allclose(
+            ring_out[num_decode:].astype(np.float32),
+            pipe_out[num_decode:].astype(np.float32),
+            rtol=2e-2,
+            atol=5e-3,
+        )
+
+        def f32(x):
+            return np.asarray(jax.lax.bitcast_convert_type(x, jnp.float32))
+
+        np.testing.assert_allclose(f32(ring_conv), f32(pipe_conv), rtol=1e-6)
+        np.testing.assert_allclose(f32(ring_rec), f32(pipe_rec), rtol=2e-2, atol=1e-2)
 
 
 class KdaTilingAndValidationTest(parameterized.TestCase):

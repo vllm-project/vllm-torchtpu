@@ -18,11 +18,17 @@ The ring holds `num_groups` tiles of `seq_tile_size` sequences. A tile's states
 are read into its slots, updated in place and written back from the same slots,
 so the reads of the next `num_groups - 1` tiles and the writes of finished ones
 stay in flight while one tile computes. Decode is bound by this state stream.
+
+When the step also carries prefill sequences, the same kernel runs the PER_SEQ
+pipeline after its decode rows (`PerSeqPhase`), so a decode-only step launches
+one kernel per layer and no empty PER_SEQ call.
 """
 
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -64,14 +70,31 @@ def pack_metadata(
     ).astype(jnp.int32)
 
 
+@dataclasses.dataclass(frozen=True)
+class PerSeqPhase:
+    """The PER_SEQ pipeline the ring kernel runs after its decode rows.
+
+    `kernel` is the pipelined kernel's body (`wrapper.outer_kernel` bound to
+    the PER_SEQ config) and `metadata` its SMEM metadata. It runs only when
+    the step has PER_SEQ tiles, so a decode-only step launches one kernel.
+    """
+
+    kernel: Callable[..., None]
+    metadata: memory_ref.MetadataRef
+    scratch: dict[str, Any]
+
+
 def fits_in_vmem(cfg: config.GDNConfig) -> bool:
     """Whether the batch's activations, kept whole in VMEM, fit beside the ring.
 
     VMEM budget of one call: the ring takes up to half the limit
-    (`batched_decode`), qkv/b/a and the output block up to an eighth (here),
-    which leaves 3/8 for the conv/KDA weights and one tile's compute
-    intermediates. Larger buckets (mixed prefill steps) keep the pipelined
-    kernel, which streams rows from HBM.
+    (`batched_decode`; at least 2 tiles, which only a state far larger than
+    GLM-5.3-Flash's 548 KiB per sequence could push past it), qkv/b/a and the
+    output block up to an eighth (here), which leaves 3/8 for the conv/KDA
+    weights, one tile's compute intermediates and, in a decode-shaped
+    program, the PER_SEQ phase's double-buffered windows. Larger buckets
+    (mixed prefill steps) keep the pipelined kernel, which streams rows from
+    HBM.
     """
     row_bytes = (
         jnp.dtype(cfg.dtypes.act_in).itemsize
@@ -273,6 +296,63 @@ def _kernel(
     )
 
 
+def _kernel_with_per_seq(
+    meta_ref,
+    qkv_ref,
+    b_ref,
+    a_ref,
+    states_ref,
+    weights_ref: memory_ref.WeightRefs,
+    per_seq_meta: memory_ref.MetadataRef,
+    out_hbm,  # [N, n_v, d_v]
+    states_out_ref,
+    rec_slots,
+    conv_slots,
+    sems,
+    out_vmem,  # [N, n_v, d_v]
+    carry_conv_scratch_ref,
+    carry_recurrent_scratch_ref,
+    *,
+    cfg: config.GDNConfig,
+    num_groups: int,
+    per_seq_kernel: Callable[..., None],
+):
+    _kernel(
+        meta_ref,
+        qkv_ref,
+        b_ref,
+        a_ref,
+        states_ref,
+        weights_ref,
+        out_vmem,
+        states_out_ref,
+        rec_slots,
+        conv_slots,
+        sems,
+        cfg=cfg,
+        num_groups=num_groups,
+    )
+    # The decode rows (zeros elsewhere) land first; PER_SEQ then writes the
+    # prefill rows over them.
+    pltpu.sync_copy(out_vmem, out_hbm)
+
+    @pl.when(per_seq_meta.num_tiles[...] > 0)
+    def _():
+        per_seq_kernel(
+            per_seq_meta,
+            qkv_ref,
+            b_ref,
+            a_ref,
+            states_ref,
+            None,
+            weights_ref,
+            out_hbm,
+            states_out_ref,
+            carry_conv_scratch_ref,
+            carry_recurrent_scratch_ref,
+        )
+
+
 def batched_decode(
     meta: jax.Array,
     qkv: jax.Array,
@@ -282,8 +362,9 @@ def batched_decode(
     weights: memory_ref.WeightRefs,
     *,
     cfg: config.GDNConfig,
+    per_seq: PerSeqPhase | None = None,
 ):
-    """Runs one decode token per sequence; returns (out, states)."""
+    """Runs one decode token per sequence, then `per_seq`; returns (out, states)."""
     assert cfg.window_size == 1 and cfg.is_kda
     # The step unrolls one state update per (sequence, head) of a tile.
     tile = max(1, min(cfg.seq_tile_size, cfg.DECODE_RING_UNROLL // cfg.num_v_heads))
@@ -300,30 +381,49 @@ def batched_decode(
         max(2, vmem_limit_bytes // 2 // (slot_bytes * cfg.seq_tile_size)),
     )
     num_slots = num_groups * cfg.seq_tile_size
-    rec_slots = pltpu.VMEM((num_slots, *rec_slot), jnp.uint32)
-    conv_slots = pltpu.VMEM((num_slots, *conv_slot), cfg.dtypes.conv_state)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     state_spec = jax.tree.map(lambda _: hbm, states)
     num_states = len(jax.tree.leaves(states))
+    in_specs = [
+        smem,
+        vmem,
+        vmem,
+        vmem,
+        state_spec,
+        jax.tree.map(lambda _: vmem, weights),
+    ]
+    args = [meta, qkv, b, a, states, weights]
+    scratch_shapes = [
+        pltpu.VMEM((num_slots, *rec_slot), jnp.uint32),
+        pltpu.VMEM((num_slots, *conv_slot), cfg.dtypes.conv_state),
+        pltpu.SemaphoreType.DMA((2, num_groups)),
+    ]
+    if per_seq is None:
+        kernel = functools.partial(_kernel, cfg=cfg, num_groups=num_groups)
+        out_spec = vmem
+    else:
+        kernel = functools.partial(
+            _kernel_with_per_seq,
+            cfg=cfg,
+            num_groups=num_groups,
+            per_seq_kernel=per_seq.kernel,
+        )
+        in_specs.append(jax.tree.map(lambda _: smem, per_seq.metadata))
+        args.append(per_seq.metadata)
+        out_spec = hbm
+        scratch_shapes += [
+            pltpu.VMEM(cfg.get_out_shape().shape, cfg.dtypes.act_out),
+            per_seq.scratch["carry_conv_scratch_ref"],
+            per_seq.scratch["carry_recurrent_scratch_ref"],
+        ]
     return pl.pallas_call(
-        functools.partial(_kernel, cfg=cfg, num_groups=num_groups),
+        kernel,
         out_shape=(cfg.get_out_shape(), states),
-        in_specs=(
-            smem,
-            vmem,
-            vmem,
-            vmem,
-            state_spec,
-            jax.tree.map(lambda _: vmem, weights),
-        ),
-        out_specs=(vmem, state_spec),
-        scratch_shapes=(
-            rec_slots,
-            conv_slots,
-            pltpu.SemaphoreType.DMA((2, num_groups)),
-        ),
+        in_specs=tuple(in_specs),
+        out_specs=(out_spec, state_spec),
+        scratch_shapes=tuple(scratch_shapes),
         input_output_aliases={4 + i: 1 + i for i in range(num_states)},
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
@@ -331,4 +431,4 @@ def batched_decode(
         ),
         name=cfg.get_kernel_name() + "_ring",
         metadata=cfg.get_metadata(),
-    )(meta, qkv, b, a, states, weights)
+    )(*args)

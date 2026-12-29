@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 
 import jax
@@ -716,11 +717,7 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
-    def call_kernel(
-        in_states: jax.Array | tuple[jax.Array, jax.Array],
-        in_act: jax.Array | None,
-        mode: config.GDNMode,
-    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    def make_cfg(mode: config.GDNMode) -> config.GDNConfig:
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
@@ -729,7 +726,7 @@ def fused_conv1d_gdn(
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
 
-        cfg = config.GDNConfig(
+        return config.GDNConfig(
             mode=mode,
             batch_size=padded_batch_size,
             kernel_size=kernel_size,
@@ -753,26 +750,10 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
         )
 
-        if (
-            mode == config.GDNMode.BATCHED
-            and window_size == 1
-            and is_kda
-            and in_act is None
-            and zero_initialize_out
-            and decode.fits_in_vmem(cfg)
-        ):
-            meta = decode.pack_metadata(
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                read_offsets=read_offsets,
-                ckpt_indices=ckpt_indices,
-                end_seq=distribution[0],
-            )
-            return decode.batched_decode(meta, qkv, b, a, in_states, weights, cfg=cfg)
-
+    def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.
-        if mode != config.GDNMode.PER_SEQ:
+        if cfg.mode != config.GDNMode.PER_SEQ:
             metadata_obj = metadata.compute_batched_seq_metadata(
                 cfg=cfg,
                 seq_lens=seq_lens,
@@ -795,6 +776,16 @@ def fused_conv1d_gdn(
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
             )
+        return metadata_obj
+
+    def call_kernel(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+        in_act: jax.Array | None,
+        mode: config.GDNMode,
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        cfg = make_cfg(mode)
+        window_size = cfg.window_size
+        metadata_obj = make_metadata(cfg)
 
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
@@ -857,9 +848,47 @@ def fused_conv1d_gdn(
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     out_act, out_states = None, states
-    if not prefill_only:
+    batched_cfg = make_cfg(config.GDNMode.BATCHED)
+    run_per_seq = not batched_only
+    if (
+        not prefill_only
+        and is_kda
+        and batched_cfg.window_size == 1
+        and zero_initialize_out
+        and decode.fits_in_vmem(batched_cfg)
+    ):
+        # One-token decode streams its states through the ring kernel. In a
+        # decode-shaped program (no more tokens than request slots) the same
+        # kernel also runs the PER_SEQ pipeline, so a decode-only step
+        # launches one kernel; larger buckets keep the separate PER_SEQ call.
+        per_seq = None
+        if run_per_seq and padded_batch_size <= num_seqs:
+            # One diagonal sub-block per chunk keeps the fused kernel's code
+            # small; 16-token programs already run PER_SEQ at this chunk.
+            per_seq_cfg = make_cfg(config.GDNMode.PER_SEQ)
+            per_seq_cfg = dataclasses.replace(
+                per_seq_cfg,
+                tile_size=min(per_seq_cfg.tile_size, per_seq_cfg.triangular_block_size),
+            )
+            per_seq = decode.PerSeqPhase(
+                kernel=functools.partial(outer_kernel, cfg=per_seq_cfg),
+                metadata=make_metadata(per_seq_cfg),
+                scratch=per_seq_cfg.get_scratch_shape_dict(),
+            )
+            run_per_seq = False
+        meta = decode.pack_metadata(
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            read_offsets=read_offsets,
+            ckpt_indices=ckpt_indices,
+            end_seq=distribution[0],
+        )
+        out_act, out_states = decode.batched_decode(
+            meta, qkv, b, a, states, weights, cfg=batched_cfg, per_seq=per_seq
+        )
+    elif not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
-    if not batched_only:
+    if run_per_seq:
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
