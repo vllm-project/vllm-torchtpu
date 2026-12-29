@@ -27,6 +27,10 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import reclaim_cpu_memory
+from tests.megakernel.core.megakernel_fakes import (
+    assert_kv_written_within_fp8_ulp,
+    assert_within_bf16_ulp,
+)
 from vllm_torchtpu.megakernel import core as mk
 from vllm_torchtpu.models.qwen3_5.megakernel import model as qwen35
 from vllm_torchtpu.models.qwen3_5.megakernel.profiles import PROFILES
@@ -1602,11 +1606,29 @@ def test_m3_bit_exact_vs_frozen_pool_io_and_eplb(T: int, B: int):
     )
     out_hid_f, raw_out_f = jax.jit(step_f)(pos, hid_mk, w_f, raw_pools, pt, ckpt, roff)
 
-    np.testing.assert_array_equal(np.asarray(out_hid_lib), np.asarray(out_hid_f))
-    for r_lib, r_f in zip(raw_out_lib, raw_out_f):
-        np.testing.assert_array_equal(
-            np.asarray(r_lib).view(np.uint8),
-            np.asarray(r_f).view(np.uint8),
+    # #4742 keeps the non-chunked GDN recurrence in registers; on CPU interpret
+    # that path differs from the pre-#4742 frozen kernel by ~1 bf16 ULP at
+    # layer 0 (propagating across L=4; TPU execution is bit-exact).
+    np.testing.assert_array_equal(
+        np.asarray(mk.unfold(out_hid_lib, 1)[:, B:]).view(np.uint8),
+        np.asarray(mk.unfold(out_hid_f, 1)[:, B:]).view(np.uint8),
+    )
+    assert_within_bf16_ulp(out_hid_lib, out_hid_f, max_ulp=2, err_msg="m3 pool hid")
+    st_lib_p = mk.pool_to_states(g_pool, ex_pool, raw_out_lib, pt, ckpt)
+    st_f_p = mk.pool_to_states(g_pool, ex_pool, raw_out_f, pt, ckpt)
+    np.testing.assert_array_equal(
+        np.asarray(st_lib_p["conv"][:, 0]).view(np.uint8),
+        np.asarray(st_f_p["conv"][:, 0]).view(np.uint8),
+    )
+    assert_within_bf16_ulp(
+        st_lib_p["conv"], st_f_p["conv"], max_ulp=1, err_msg="m3 pool conv"
+    )
+    assert_within_bf16_ulp(
+        st_lib_p["rec"], st_f_p["rec"], max_ulp=1, err_msg="m3 pool rec"
+    )
+    for k in ("kc", "vc"):
+        assert_kv_written_within_fp8_ulp(
+            st_lib_p[k], st_f_p[k], pos, T=T, max_ulp=1, err_msg=f"m3 pool {k}"
         )
 
     # 2. Multi-rank (R=2) EPLB bit-exact comparison with non-zero ecopy
@@ -1674,38 +1696,29 @@ def test_m3_bit_exact_vs_frozen_pool_io_and_eplb(T: int, B: int):
     step_fe, _ = frozen_mk.make_step(mesh2, c_fe, tiles_fe, interpret=True)
     out_hid_fe, out_st_fe = jax.jit(step_fe)(pos_e, hid_mke, w_fe, st_mke)
 
+    # #4742: non-chunked GDN on CPU interpret vs pre-#4742 frozen kernel
+    # (TPU execution is bit-exact). Layer-0 conv and padded rows stay bitwise.
     np.testing.assert_array_equal(
-        np.asarray(out_hid_lib_e).view(np.uint8),
-        np.asarray(out_hid_fe).view(np.uint8),
+        np.asarray(mk.unfold(out_hid_lib_e, 2)[:, B:]).view(np.uint8),
+        np.asarray(mk.unfold(out_hid_fe, 2)[:, B:]).view(np.uint8),
     )
+    assert_within_bf16_ulp(out_hid_lib_e, out_hid_fe, max_ulp=2, err_msg="m3 eplb hid")
     conv_key = "conv" if T == 1 else "conv_ckpt"
     rec_key = "rec" if T == 1 else "rec_ckpt"
     np.testing.assert_array_equal(
-        np.asarray(out_st_lib_e[conv_key]).view(np.uint8),
-        np.asarray(out_st_fe["conv"]).view(np.uint8),
+        np.asarray(mk.unfold(out_st_lib_e[conv_key], 2)[:, 0]).view(np.uint8),
+        np.asarray(mk.unfold(out_st_fe["conv"], 2)[:, 0]).view(np.uint8),
     )
-    np.testing.assert_array_equal(
-        np.asarray(out_st_lib_e[rec_key]).view(np.uint8),
-        np.asarray(out_st_fe["rec"]).view(np.uint8),
+    assert_within_bf16_ulp(
+        out_st_lib_e[conv_key], out_st_fe["conv"], max_ulp=1, err_msg=conv_key
+    )
+    assert_within_bf16_ulp(
+        out_st_lib_e[rec_key], out_st_fe["rec"], max_ulp=1, err_msg=rec_key
     )
     for k in ("kc", "vc"):
-        np.testing.assert_array_equal(
-            np.asarray(out_st_lib_e[k]).view(np.uint8),
-            np.asarray(out_st_fe[k]).view(np.uint8),
-        )
+        assert_within_bf16_ulp(out_st_lib_e[k], out_st_fe[k], max_ulp=2, err_msg=k)
 
 
-# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
-# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
-# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
-# in a few elements. Strict, so the test reports when the paths agree again.
-_GDN_REC_ULP = pytest.mark.xfail(
-    strict=True,
-    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
-)
-
-
-@_GDN_REC_ULP
 @pytest.mark.parametrize("T,B", [(1, 20), (2, 20)])
 def test_gdn_gch_non_multiple_of_8_tail_and_padded_mr(T: int, B: int):
     """Verify GCH chunked recurrence when `B < MR` and tail chunk `TR % 8 != 0`."""
@@ -1740,19 +1753,45 @@ def test_gdn_gch_non_multiple_of_8_tail_and_padded_mr(T: int, B: int):
     out_gch, st_out_gch = step_gch(pos_in, hid_gch, w_gch, st_gch)
     out_noch, st_out_noch = step_noch(pos_in, hid_noch, w_noch, st_noch)
 
+    # Padded hidden rows and layer-0 conv (before layer-0 GDN recurrence) stay
+    # bitwise. #4742's register-resident non-chunked GDN recurrence differs from
+    # the chunked path by ~1 bf16 ULP at layer 0 on CPU interpret (propagating
+    # to at most 2 bf16 ULPs across L=4 at T=1; TPU execution is bit-exact).
+    out_gch_u = mk.unfold(out_gch, 2)
+    out_noch_u = mk.unfold(out_noch, 2)
     np.testing.assert_array_equal(
-        np.asarray(mk.unfold(out_gch, 2)[:, :B]).view(np.uint8),
-        np.asarray(mk.unfold(out_noch, 2)[:, :B]).view(np.uint8),
+        np.asarray(out_gch_u[:, B:]).view(np.uint8),
+        np.asarray(out_noch_u[:, B:]).view(np.uint8),
+    )
+    assert_within_bf16_ulp(
+        out_gch_u[:, :B],
+        out_noch_u[:, :B],
+        max_ulp=2 if T == 1 else 1,
+        err_msg=f"T={T} B={B} out",
     )
     conv_key = "conv" if T == 1 else "conv_ckpt"
     rec_key = "rec" if T == 1 else "rec_ckpt"
-    np.testing.assert_array_equal(
-        np.asarray(st_out_gch[conv_key]).view(np.uint8),
-        np.asarray(st_out_noch[conv_key]).view(np.uint8),
-    )
-    np.testing.assert_array_equal(
-        np.asarray(st_out_gch[rec_key]).view(np.uint8),
-        np.asarray(st_out_noch[rec_key]).view(np.uint8),
+    if T == 2:
+        np.testing.assert_array_equal(
+            np.asarray(st_out_gch[conv_key]).view(np.uint8),
+            np.asarray(st_out_noch[conv_key]).view(np.uint8),
+        )
+    else:
+        np.testing.assert_array_equal(
+            np.asarray(mk.unfold(st_out_gch[conv_key], 2)[:, 0]).view(np.uint8),
+            np.asarray(mk.unfold(st_out_noch[conv_key], 2)[:, 0]).view(np.uint8),
+        )
+        assert_within_bf16_ulp(
+            st_out_gch[conv_key],
+            st_out_noch[conv_key],
+            max_ulp=1,
+            err_msg=f"T={T} B={B} {conv_key}",
+        )
+    assert_within_bf16_ulp(
+        st_out_gch[rec_key],
+        st_out_noch[rec_key],
+        max_ulp=1,
+        err_msg=f"T={T} B={B} {rec_key}",
     )
     out_r0 = mk.unfold(out_gch, 2)[0, :B]
     assert jnp.allclose(

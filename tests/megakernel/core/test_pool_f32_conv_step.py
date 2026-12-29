@@ -33,6 +33,11 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import reclaim_cpu_memory
+from tests.megakernel.core.megakernel_fakes import (
+    assert_kv_written_within_fp8_ulp,
+    assert_non_rec_pool_bytes_equal,
+    assert_within_bf16_ulp,
+)
 from tests.megakernel.core.megakernel_synth import TINY_TILES, synth_hybrid_spec
 from vllm_torchtpu.megakernel import core as mk
 from vllm_torchtpu.megakernel.core import pool
@@ -111,53 +116,7 @@ def _with_conv_dtype(
     return replace(spec, cache_backend=pb), lay
 
 
-def _non_rec_pool_bytes_equal(
-    raw_a: tuple[jax.Array, ...],
-    raw_b: tuple[jax.Array, ...],
-    lay: pool.PoolLayout,
-    R: int,
-    ckpt: jax.Array,
-    active_seqs: jax.Array | None = None,
-) -> None:
-    """Assert raw byte equality on all KV, conv, and unreferenced/inactive pages.
-
-    On AVX512 XLA:CPU, fused (`[1, KD, VD]`) vs chunked split (`[CB, KD, VD]`)
-    GDN recurrence can differ by 1 bf16 ULP inside active `rec` checkpoint
-    pages; `st['rec']` is checked separately at 1-ULP bf16 tolerance while all
-    KV pages, conv pages, and inactive/unreferenced pages must match bit-exact.
-    """
-    ck_np = np.asarray(ckpt)
-    if ck_np.ndim == 4:
-        ck_np = ck_np[0]
-    ndim = ck_np.ndim
-    n_s = ck_np.shape[1] if ndim == 3 else ck_np.shape[0]
-    act = (
-        np.ones((n_s,), dtype=bool)
-        if active_seqs is None
-        else (np.asarray(active_seqs) != 0)
-    )
-    rec_pages: set[int] = set()
-    for s_i in range(n_s):
-        if not act[s_i]:
-            continue
-        if ndim == 3:
-            for sub in range(ck_np.shape[0]):
-                for sl in np.unique(ck_np[sub, s_i]):
-                    if int(sl) >= 0:
-                        pb = int(lay.page_base(int(sl), sub, 3))
-                        rec_pages.update(range(pb, pb + lay.rec_pages_per_slot))
-        else:
-            for sl in np.unique(ck_np[s_i]):
-                if int(sl) >= 0:
-                    for sub in range(lay.slots_per_pool):
-                        pb = int(lay.page_base(int(sl), sub, 2))
-                        rec_pages.update(range(pb, pb + lay.rec_pages_per_slot))
-    for p_idx, (ra, rb) in enumerate(zip(raw_a, raw_b)):
-        n_pages = ra.shape[0] // R
-        keep = np.array([pg not in rec_pages for pg in range(n_pages)], dtype=bool)
-        ua = np.asarray(ra).view(np.uint8).reshape(R, n_pages, -1)[:, keep]
-        ub = np.asarray(rb).view(np.uint8).reshape(R, n_pages, -1)[:, keep]
-        np.testing.assert_array_equal(ua, ub, err_msg=f"pool {p_idx} non-rec mismatch")
+_non_rec_pool_bytes_equal = assert_non_rec_pool_bytes_equal
 
 
 def _wide_conv_geom() -> mk.ModelGeometry:
@@ -722,22 +681,18 @@ def test_fused_pool_io_boundary_paths_match_split_bitwise():
     )
 
 
-# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
-# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
-# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
-# in a few elements. Strict, so the test reports when the paths agree again.
-_GDN_REC_ULP = pytest.mark.xfail(
-    strict=True,
-    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
-)
-
-
-@_GDN_REC_ULP
 @pytest.mark.parametrize("wide_qkv", [False, True])
 def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
-    """In-kernel gather (`GPR`, `T=4`) with `conv_dtype=f32` matches split pool I/O
-    bit-for-bit on both `GCONV_ROWS=32 <= 64` (single-DMA K half) and
-    `GCONV_ROWS=96 > 64` (two-DMA K+V halves)."""
+    """In-kernel gather (`GPR`, `T=4`) with `conv_dtype=f32` matches split pool
+    I/O on both `GCONV_ROWS=32 <= 64` (single-DMA K half) and
+    `GCONV_ROWS=96 > 64` (two-DMA K+V halves).
+
+    On CPU interpret, GPR uses chunked GDN (`GCH=True`) while split at `B=8`
+    runs #4742's register-resident non-chunked recurrence, which can differ by
+    ~1 bf16 ULP at layer 0 (propagating to at most 2 bf16 ULPs across `L=4` in
+    `wide_qkv=True`; TPU is bit-exact). Layer-0 conv, padded rows, unwritten KV
+    slots, and (for `wide_qkv=False`) hidden/KV/conv stay bit-exact.
+    """
     mesh = _cpu_mesh(2)
     tp = NamedSharding(mesh, P("tp"))
     g = _wide_conv_geom() if wide_qkv else _tiny_geom()
@@ -797,11 +752,38 @@ def test_f32_conv_gpr_matches_split_bitwise(wide_qkv: bool):
     hid_gpr, raw_gpr = step_gpr(pos, hid_mk, w_mk, raw_init, pt, ckpt, roff)
     st_gpr = pool.pool_to_states(lay, ex_split, raw_gpr, pt, ckpt)
 
-    np.testing.assert_array_equal(np.asarray(hid_gpr), np.asarray(hid_split))
-    for k in ("kc", "vc", "conv", "rec"):
+    # Padded rows and layer-0 conv (before layer-0 GDN recurrence) stay bitwise.
+    np.testing.assert_array_equal(
+        np.asarray(mk.unfold(hid_gpr, 2)[:, B:]).view(np.uint8),
+        np.asarray(mk.unfold(hid_split, 2)[:, B:]).view(np.uint8),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(st_gpr["conv"][:, 0]).view(np.uint8),
+        np.asarray(st_split["conv"][:, 0]).view(np.uint8),
+    )
+    # #4742: CPU-interpret chunked (GPR) vs non-chunked (split) GDN recurrence
+    # differs by ~1 bf16 ULP at layer 0 (propagating up to 2 bf16 ULPs across
+    # L=4 in `wide_qkv=True`; TPU is bit-exact).
+    assert_within_bf16_ulp(st_gpr["rec"], st_split["rec"], max_ulp=1, err_msg="rec")
+    if not wide_qkv:
         np.testing.assert_array_equal(
-            np.asarray(st_gpr[k]), np.asarray(st_split[k]), err_msg=f"mismatch on {k}"
+            np.asarray(hid_gpr).view(np.uint8), np.asarray(hid_split).view(np.uint8)
         )
+        for k in ("kc", "vc", "conv"):
+            np.testing.assert_array_equal(
+                np.asarray(st_gpr[k]).view(np.uint8),
+                np.asarray(st_split[k]).view(np.uint8),
+                err_msg=f"mismatch on {k}",
+            )
+    else:
+        assert_within_bf16_ulp(hid_gpr, hid_split, max_ulp=2, err_msg="hid")
+        assert_within_bf16_ulp(
+            st_gpr["conv"], st_split["conv"], max_ulp=1, err_msg="conv"
+        )
+        for k in ("kc", "vc"):
+            assert_kv_written_within_fp8_ulp(
+                st_gpr[k], st_split[k], pos, T=T, max_ulp=1, err_msg=k
+            )
     conv_out = np.asarray(st_gpr["conv"], np.float32)
     assert not np.array_equal(
         conv_out, np.asarray(st_gpr["conv"].astype(jnp.bfloat16), np.float32)

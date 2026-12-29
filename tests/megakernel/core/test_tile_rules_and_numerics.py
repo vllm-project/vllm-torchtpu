@@ -29,9 +29,16 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import reclaim_cpu_memory
-from tests.megakernel.core.megakernel_fakes import tile_field, with_tile_fields
+from tests.megakernel.core.megakernel_fakes import (
+    assert_kv_written_within_fp8_ulp,
+    assert_non_rec_pool_bytes_equal,
+    assert_within_bf16_ulp,
+    tile_field,
+    with_tile_fields,
+)
 from tests.megakernel.core.megakernel_synth import EXACT_FLIPS
 from vllm_torchtpu.megakernel import core as mk
+from vllm_torchtpu.megakernel.core import planner
 from vllm_torchtpu.megakernel.core import profile as profile_mod
 from vllm_torchtpu.megakernel.core.cache import should_use_pool_gather
 from vllm_torchtpu.models.qwen3_5.megakernel import model as qwen35
@@ -278,7 +285,14 @@ def _flip_exec(
 
 
 def _pooled_outputs(prof: mk.Profile | str, *, T: int, B: int, **kw: Any) -> list:
-    """Bytes of hidden + pools of one tiny paged pooled step under `prof`."""
+    """Typed hidden + pool arrays of one tiny paged pooled step under `prof`."""
+    return _pooled_outputs_with_pos(prof, T=T, B=B, **kw)[1]
+
+
+def _pooled_outputs_with_pos(
+    prof: mk.Profile | str, *, T: int, B: int, **kw: Any
+) -> tuple[np.ndarray, list]:
+    """`(pos, [hidden, *pools])` of one tiny paged pooled step under `prof`."""
     if kw:
         return _pooled_outputs_uncached(prof, T=T, B=B, **kw)
     key = (
@@ -295,7 +309,7 @@ def _pooled_outputs(prof: mk.Profile | str, *, T: int, B: int, **kw: Any) -> lis
 
 def _pooled_outputs_uncached(
     prof: mk.Profile | str, *, T: int, B: int, **kw: Any
-) -> list:
+) -> tuple[np.ndarray, list]:
     mesh = _cpu_mesh(2)
     g, ex = _flip_exec(prof, T=T, B=B, **kw)
     spec = qwen35.qwen35_spec(g)
@@ -315,16 +329,19 @@ def _pooled_outputs_uncached(
         mesh, spec, ex, donate=False
     )
     out, raw = step(pos, hid_mk, w_mk, pools, pt, ckpt, roff)
-    res = [np.asarray(x).view(np.uint8).copy() for x in (out, *raw)]
+    pos_np = np.asarray(pos).copy()
+    res = [np.asarray(x).copy() for x in (out, *raw)]
     del step, out, raw, pools, hid_mk, w_mk, pos, pt, ckpt, roff
     reclaim_cpu_memory(clear_caches=True)
-    return res
+    return pos_np, res
 
 
 def _assert_same(a: list, b: list) -> None:
     assert len(a) == len(b)
     for x, y in zip(a, b):
-        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(
+            np.asarray(x).view(np.uint8), np.asarray(y).view(np.uint8)
+        )
 
 
 def _plan_effect(field: str, g: Any, ex: mk.ExecSpec) -> Any:
@@ -477,16 +494,6 @@ def test_every_exact_profile_reproduces_its_reference(
 # ---------------------------------------------------------------------------
 
 
-# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
-# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
-# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
-# in a few elements. Strict, so the test reports when the paths agree again.
-_GDN_REC_ULP = pytest.mark.xfail(
-    strict=True,
-    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
-)
-
-
 _GPR_ELIGIBLE = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=True)
 _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 
@@ -494,8 +501,8 @@ _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 @pytest.mark.parametrize(
     "prof,B",
     [
-        pytest.param(_GPR_ELIGIBLE, 8, marks=_GDN_REC_ULP),
-        pytest.param(_GPR_ELIGIBLE, 16, marks=_GDN_REC_ULP),
+        (_GPR_ELIGIBLE, 8),
+        (_GPR_ELIGIBLE, 16),
         # The golden harness also pins GPR at B=24, there with an explicit
         # `pool_gather=True` (def_t4_b24_gpr).
         pytest.param(_GPR_AUTO, 24, marks=pytest.mark.slow),
@@ -504,18 +511,64 @@ _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 def test_gpr_matches_split_bitwise_t4(prof: mk.Profile, B: int):
     """In-kernel GDN gather (GPR) vs split gather at T=4, Qwen3.5 baseline (CPU).
 
-    Bitwise with baseline tiles on non-WIDE (B=8, 16) and WIDE (B=24) buckets.
-    With qwen35-candidate30 tiles GPR is bitwise only on WIDE buckets (pools
-    differ at B=8, hidden and pools at B=16), which is why
-    `pool_gather=True` ("every eligible bucket") is classed approx and auto
-    GPR (WIDE only) exact in `pool.POOL_IO_NUMERICS`.
+    Bitwise on WIDE (B=24) where both paths run chunked GDN (`GCH=True`). On
+    non-WIDE buckets (B=8, 16), GPR activates `GCH=True` while split runs
+    non-chunked `gdn_rec`, whose #4742 register-resident recurrence differs on
+    CPU interpret by ~1 bf16 ULP at layer 0 (TPU is bit-exact); there `rec` and
+    `out` agree within 1 bf16 ULP while layer-0 conv, padded rows, unwritten KV
+    slots, and untouched pool bytes stay bit-exact.
     """
-    g, ex = _flip_exec(prof, T=4, B=B)
+    g, ex_g = _flip_exec(prof, T=4, B=B)
+    _, ex_s = _flip_exec(_QWEN35_DEFAULT, T=4, B=B)
     spec = qwen35.qwen35_spec(g)
-    assert should_use_pool_gather(spec, spec.cache_backend, ex, use_fused=False)
-    _assert_same(
-        _pooled_outputs(prof, T=4, B=B), _pooled_outputs(_QWEN35_DEFAULT, T=4, B=B)
+    assert should_use_pool_gather(spec, spec.cache_backend, ex_g, use_fused=False)
+    pos, got = _pooled_outputs_with_pos(prof, T=4, B=B)
+    _, ref = _pooled_outputs_with_pos(_QWEN35_DEFAULT, T=4, B=B)
+    gch_g = bool(
+        planner.plan(spec, mk.with_cache(ex_g, pool_gather=True))
+        .module_params["gdn"]
+        .GCH
     )
+    gch_s = bool(planner.plan(spec, ex_s).module_params["gdn"].GCH)
+    if gch_g == gch_s:
+        _assert_same(got, ref)
+        return
+    # #4742: CPU-interpret chunked (GPR) vs non-chunked (split) GDN recurrence
+    # can differ by 1 bf16 ULP at layer 0 (TPU is bit-exact).
+    out_g, raw_g = got[0], got[1:]
+    out_s, raw_s = ref[0], ref[1:]
+    np.testing.assert_array_equal(
+        np.asarray(mk.unfold(out_g, ex_s.R)[:, B:]).view(np.uint8),
+        np.asarray(mk.unfold(out_s, ex_s.R)[:, B:]).view(np.uint8),
+    )
+    assert_within_bf16_ulp(out_g, out_s, max_ulp=1, err_msg=f"B={B} out")
+    pt, ckpt, _, _ = mk.default_pool_layout(g, ex_s)
+    st_g = mk.pool_to_states(g, ex_s, raw_g, pt, ckpt)
+    st_s = mk.pool_to_states(g, ex_s, raw_s, pt, ckpt)
+    np.testing.assert_array_equal(
+        np.asarray(st_g["conv"][:, 0]).view(np.uint8),
+        np.asarray(st_s["conv"][:, 0]).view(np.uint8),
+    )
+    assert_within_bf16_ulp(st_g["conv"], st_s["conv"], max_ulp=1, err_msg=f"B={B} conv")
+    assert_within_bf16_ulp(st_g["rec"], st_s["rec"], max_ulp=1, err_msg=f"B={B} rec")
+    assert spec.cache_backend is not None
+    lay = spec.cache_backend.layout
+    if B == 8:
+        for k in ("kc", "vc", "conv"):
+            np.testing.assert_array_equal(
+                np.asarray(st_g[k]).view(np.uint8),
+                np.asarray(st_s[k]).view(np.uint8),
+                err_msg=f"B={B} {k}",
+            )
+        assert_non_rec_pool_bytes_equal(raw_g, raw_s, lay, ex_s.R, ckpt)
+    else:
+        for k in ("kc", "vc"):
+            assert_kv_written_within_fp8_ulp(
+                st_g[k], st_s[k], pos, T=4, max_ulp=1, err_msg=f"B={B} {k}"
+            )
+        assert_non_rec_pool_bytes_equal(
+            raw_g, raw_s, lay, ex_s.R, ckpt, kv_page_table=pt, pos=pos, T=4
+        )
 
 
 def test_profile_pool_gather_true_means_where_eligible():

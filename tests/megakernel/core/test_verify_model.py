@@ -28,6 +28,10 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import reclaim_cpu_memory
+from tests.megakernel.core.megakernel_fakes import (
+    assert_non_rec_pool_bytes_equal,
+    assert_within_bf16_ulp,
+)
 from vllm_torchtpu.megakernel import core as mk
 from vllm_torchtpu.megakernel.core import model_def, profile
 
@@ -803,21 +807,12 @@ def test_detect_races_multi_layer_split_and_fused(T: int, fused: bool):
     assert ipc.races is not None and not ipc.races.races_found
 
 
-# Main's #4742 keeps the non-chunked GDN recurrence's per-head state in
-# registers (`_head_update`) instead of the F32 `sbuf` scratch; on CPU interpret
-# that path now differs from the chunked one (and from mk-dev's) by 1 bf16 ULP
-# in a few elements. Strict, so the test reports when the paths agree again.
-_GDN_REC_ULP = pytest.mark.xfail(
-    strict=True,
-    reason="#4742 non-chunked GDN recurrence: 1 bf16 ULP vs the chunked path on CPU",
-)
-
-
 @pytest.mark.slow
-@_GDN_REC_ULP
 def test_fused_t1_in_place_read_equals_write_slot():
     """Fused `T=1` with `read_slot == write_slot` (`ckpt_indices = [[[s, s]]]`,
-    `roff = 0`) matches split `PallasWriter(fused_pool_io=False)` bitwise.
+    `roff = 0`) matches split `PallasWriter(fused_pool_io=False)` bitwise on
+    hidden, KV, conv, and all non-rec pool bytes, and within 1 bf16 ULP on
+    `rec` on CPU interpret (#4742; TPU execution is bit-exact).
     """
     R, B, T, ctx = 2, 4, 1, 128
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
@@ -885,23 +880,34 @@ def test_fused_t1_in_place_read_equals_write_slot():
     split_res = []
     for ck in (ckpt_same, ckpt_base):
         out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ck, roff_same)
+        st_s = mk.pool.pool_to_states(play, ex, raw_s, pt, ck)
         split_res.append(
             (
                 np.asarray(out_s).view(np.uint8).copy(),
-                [np.asarray(r_s).view(np.uint8).copy() for r_s in raw_s],
+                [np.asarray(r_s).copy() for r_s in raw_s],
+                {k: np.asarray(v).copy() for k, v in st_s.items()},
             )
         )
-    del step_s, out_s, raw_s
+    del step_s, out_s, raw_s, st_s
     reclaim_cpu_memory(clear_caches=True)
 
     step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-    for ck, (out_s_u8, raw_s_u8) in zip((ckpt_same, ckpt_base), split_res):
+    for ck, (out_s_u8, raw_s_arr, st_s_arr) in zip((ckpt_same, ckpt_base), split_res):
         out_f, raw_f = step_f(pos, hid_mk, w_mk, _fresh_pools(), pt, ck, roff_same)
         np.testing.assert_array_equal(np.asarray(out_f).view(np.uint8), out_s_u8)
-        for r_f, r_s in zip(raw_f, raw_s_u8):
-            np.testing.assert_array_equal(np.asarray(r_f).view(np.uint8), r_s)
+        st_f = mk.pool.pool_to_states(play, ex, raw_f, pt, ck)
+        for k in ("kc", "vc", "conv"):
+            np.testing.assert_array_equal(
+                np.asarray(st_f[k]).view(np.uint8),
+                st_s_arr[k].view(np.uint8),
+                err_msg=f"mismatch on {k}",
+            )
+        # #4742: CPU-interpret non-chunked split vs fused GDN recurrence can
+        # differ by 1 bf16 ULP in `rec` (TPU is bit-exact).
+        assert_within_bf16_ulp(st_f["rec"], st_s_arr["rec"], max_ulp=1, err_msg="rec")
+        assert_non_rec_pool_bytes_equal(raw_f, raw_s_arr, play, R, ck)
 
 
 def test_aliased_pool_metadata_negative_checks():

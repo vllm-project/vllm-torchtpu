@@ -22,6 +22,7 @@ import pathlib
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from jax import lax
 from jax.experimental import topologies
@@ -29,6 +30,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.megakernel.core as mk
+from tests.megakernel.core.megakernel_fakes import assert_within_bf16_ulp
 from vllm_torchtpu.megakernel.core import kernel, planner
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule
@@ -703,10 +705,36 @@ def test_m2_bit_exact_vs_frozen_qwen35_hybrid(B: int, T: int, gdn_rows: int):
     step_f, _ = frozen_mk.make_step(mesh, c_f, tiles_f, interpret=True)
     out_hid_f, out_st_f = jax.jit(step_f)(pos, hid_lib, w_f, st_f)
 
-    assert jnp.array_equal(out_hid_lib, out_hid_f)
     conv_key = "conv" if T == 1 else "conv_ckpt"
     rec_key = "rec" if T == 1 else "rec_ckpt"
-    assert jnp.array_equal(out_st_lib[conv_key], out_st_f["conv"]), conv_key
-    assert jnp.array_equal(out_st_lib[rec_key], out_st_f["rec"]), rec_key
-    assert jnp.array_equal(out_st_lib["kc"], out_st_f["kc"]), "kc"
-    assert jnp.array_equal(out_st_lib["vc"], out_st_f["vc"]), "vc"
+    if gdn_rows == 0:
+        # #4742 keeps the non-chunked GDN recurrence in registers; on CPU
+        # interpret that path differs from the pre-#4742 frozen kernel by ~1
+        # bf16 ULP at layer 0 (propagating across L=4; TPU is bit-exact).
+        np.testing.assert_array_equal(
+            np.asarray(mk.unfold(out_hid_lib, ex.R)[:, B:]).view(np.uint8),
+            np.asarray(mk.unfold(out_hid_f, ex.R)[:, B:]).view(np.uint8),
+        )
+        assert_within_bf16_ulp(out_hid_lib, out_hid_f, max_ulp=2, err_msg="hid")
+        np.testing.assert_array_equal(
+            np.asarray(mk.unfold(out_st_lib[conv_key], ex.R)[:, 0]).view(np.uint8),
+            np.asarray(mk.unfold(out_st_f["conv"], ex.R)[:, 0]).view(np.uint8),
+        )
+        assert_within_bf16_ulp(
+            out_st_lib[conv_key], out_st_f["conv"], max_ulp=1, err_msg=conv_key
+        )
+        assert_within_bf16_ulp(
+            out_st_lib[rec_key], out_st_f["rec"], max_ulp=1, err_msg=rec_key
+        )
+        assert_within_bf16_ulp(
+            out_st_lib["kc"], out_st_f["kc"], max_ulp=2, err_msg="kc"
+        )
+        assert_within_bf16_ulp(
+            out_st_lib["vc"], out_st_f["vc"], max_ulp=2, err_msg="vc"
+        )
+    else:
+        assert jnp.array_equal(out_hid_lib, out_hid_f)
+        assert jnp.array_equal(out_st_lib[conv_key], out_st_f["conv"]), conv_key
+        assert jnp.array_equal(out_st_lib[rec_key], out_st_f["rec"]), rec_key
+        assert jnp.array_equal(out_st_lib["kc"], out_st_f["kc"]), "kc"
+        assert jnp.array_equal(out_st_lib["vc"], out_st_f["vc"]), "vc"

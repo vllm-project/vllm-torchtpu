@@ -1,180 +1,180 @@
 {
  "_meta": {
-  "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz (x86_64)",
+  "cpu": "AMD EPYC 7B13 (x86_64)",
   "gpr_resolved": true,
-  "jax": "0.11.2",
-  "jaxlib": "0.11.2",
-  "numpy": "2.5.4",
-  "python": "3.12.3"
+  "jax": "0.12.0",
+  "jaxlib": "0.12.0",
+  "numpy": "2.5.5",
+  "python": "3.12.16"
  },
  "c30_fused_t1_b4": {
   "gpr": false,
   "hid": "17846c5f2f476bd4cb0b0565",
   "pools": [
-   "f0167371b098398af1c17b02"
+   "d2946befdbd1badd8e13610e"
   ]
  },
  "c30_fused_t4_b24": {
   "gpr": false,
   "hid": "3aa277923e6509927b71db09",
   "pools": [
-   "7ecc9b5e4b10b0acd9c55069"
+   "c7ec715266827a0acb7a450d"
   ]
  },
  "c30_fused_t4_b8": {
   "gpr": false,
-  "hid": "8505ee7c84b34e5bbcf4787a",
+  "hid": "b284ca3379bea3406247a5a6",
   "pools": [
-   "235272836e7df8ddc770629b"
+   "de5608716b5546007c3edb2e"
   ]
  },
  "c30_t1_b4": {
   "gpr": false,
   "hid": "17846c5f2f476bd4cb0b0565",
   "pools": [
-   "f0167371b098398af1c17b02"
+   "a3d6a88330dd8c9a4053a495"
   ]
  },
  "c30_t1_b4_prod": {
   "gpr": false,
   "hid": "17846c5f2f476bd4cb0b0565",
   "pools": [
-   "f0167371b098398af1c17b02"
+   "a3d6a88330dd8c9a4053a495"
   ]
  },
  "c30_t1_b8_eplb": {
   "gpr": false,
-  "hid": "18b951a7e7f599e16919f766",
+  "hid": "d6c9dc08bb129fb3f08bfc0c",
   "pools": [
-   "02b23feaae162aa0270a2055"
+   "a0b3565cf523b049424f0e0c"
   ]
  },
  "c30_t1_b8_moetp": {
   "gpr": false,
   "hid": "5664405042274ba90ebae2ec",
   "pools": [
-   "aa7b5f8f88fbccc5d923cbad"
+   "f742cfb2581fe907a01b2c6e"
   ]
  },
  "c30_t4_b16": {
   "gpr": false,
-  "hid": "5cfafddcf388e920ba9cb00b",
+  "hid": "54afef2552d92aed49fdf585",
   "pools": [
-   "38de4e9062a9c7cc44098256"
+   "5397d10feb811680f59a1939"
   ]
  },
  "c30_t4_b24": {
   "gpr": true,
   "hid": "dfdd515665e120501032d1f6",
   "pools": [
-   "f7a9c99dc99ca16c9f0d1eef"
+   "84a0bb47fb500461c1dd8620"
   ]
  },
  "c30_t4_b40": {
   "gpr": true,
   "hid": "893056e9824c4d70ecb84a87",
   "pools": [
-   "3bac669f1769f838316f7592"
+   "554f65a8fe1b1e1c38f1cf25"
   ]
  },
  "c30_t4_b48": {
   "gpr": true,
-  "hid": "0d2eace2aa47ac39559d624e",
+  "hid": "d3ba333e705eca548a222b1c",
   "pools": [
-   "334312405ea4b3e95b53585c"
+   "9cd0628bb5a7bf078e9abeb7"
   ]
  },
  "c30_t4_b8": {
   "gpr": false,
-  "hid": "b284ca3379bea3406247a5a6",
+  "hid": "8505ee7c84b34e5bbcf4787a",
   "pools": [
-   "73501d57f2b7ae0dafa49e72"
+   "91ca6c7cd31399f2c02d91c1"
   ]
  },
  "def_t1_b20_wide": {
   "gpr": false,
   "hid": "ce8837be40415bdc1c6074ca",
   "pools": [
-   "248cfb391fe458d2c6540102"
+   "5b885b431d7e10a82c0b1205"
   ]
  },
  "def_t1_b4_prod": {
   "gpr": false,
   "hid": "17846c5f2f476bd4cb0b0565",
   "pools": [
-   "f0167371b098398af1c17b02"
+   "a3d6a88330dd8c9a4053a495"
   ]
  },
  "def_t1_b8": {
   "gpr": false,
   "hid": "7adda4c93a955194e1a8522c",
   "pools": [
-   "de4284fb212b290f0217d68e"
+   "873d44968040ce32dab85378"
   ]
  },
  "def_t1_b8_eplb": {
   "gpr": false,
   "hid": "6b71a69aecde2e6c981cf4cd",
   "pools": [
-   "c5581b616692289702588b4a"
+   "b16d1554a737c030bbfc5272"
   ]
  },
  "def_t1_b8_moetp": {
   "gpr": false,
   "hid": "e87a835120d166cd76c8b278",
   "pools": [
-   "875ad638dd5886c9c70d0e79"
+   "954ab7f2637dae152a1f943a"
   ]
  },
  "def_t2_b4": {
   "gpr": false,
   "hid": "a27a391d8fde6ffc0db39d58",
   "pools": [
-   "ee371f12a4939cc7c180ac6c"
+   "556ecde039eb675a04b1affa"
   ]
  },
  "def_t2_b4_stacke": {
   "gpr": false,
   "hid": "a27a391d8fde6ffc0db39d58",
   "pools": [
-   "ee371f12a4939cc7c180ac6c"
+   "556ecde039eb675a04b1affa"
   ]
  },
  "def_t4_b16": {
   "gpr": false,
-  "hid": "693de657ec779d764ec0473b",
+  "hid": "319fd7436cc339288dad7825",
   "pools": [
-   "ff3839b5076b762abeeb1c97"
+   "fbce14b49e4cf90e35cfbdc7"
   ]
  },
  "def_t4_b24_gch": {
   "gpr": false,
   "hid": "165bf7e5c5da4355488a2208",
   "pools": [
-   "91f61be1afa3844ba4c7a695"
+   "11358a257fbad09b331a2783"
   ]
  },
  "def_t4_b24_gpr": {
   "gpr": true,
   "hid": "165bf7e5c5da4355488a2208",
   "pools": [
-   "91f61be1afa3844ba4c7a695"
+   "11358a257fbad09b331a2783"
   ]
  },
  "def_t4_b48": {
   "gpr": false,
-  "hid": "5460b18773ef852203e8633a",
+  "hid": "4d011f5d4cf0d03ff1342786",
   "pools": [
-   "7da0b88029b99b9feb4e1e92"
+   "216a288ba368f9bb6c38e95e"
   ]
  },
  "ref_tiny_t1_att_only": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[2, 1024]:284a497a842d6b2ca7d5403faafcb771f488027763ef45250f8592344e407d2c",
   "states": {
@@ -184,11 +184,11 @@
  },
  "ref_tiny_t1_ep_eplb72": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[2, 1024]:7950530f46ce1f72393b0df824f118ca1a00d8f8c34498b1153a593b0a6ce510",
   "states": {
@@ -200,11 +200,11 @@
  },
  "ref_tiny_t1_rope_fp32": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[2, 1024]:23e25cbb355d5418ad9a39469de6decceb5b4a9ac8d5dad8097fdf859b4329d4",
   "states": {
@@ -216,11 +216,11 @@
  },
  "ref_tiny_t1_tp": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[2, 1024]:299976605a579b3ecc232b21919d3a823ae5fc64f05c3c81bdd1d1d9a6d64002",
   "states": {
@@ -232,11 +232,11 @@
  },
  "ref_tiny_t2_paged_pool": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[4, 1024]:61cfe090d26da3febe1e30009748181a4a8010ec724b80d838f4398d73982e68",
   "states": {
@@ -250,11 +250,11 @@
  },
  "ref_tiny_t2_tp": {
   "_meta": {
-   "cpu": "AMD EPYC 7B12 (x86_64)",
-   "jax": "0.11.2",
-   "jaxlib": "0.11.2",
-   "numpy": "2.5.4",
-   "python": "3.12.15"
+   "cpu": "AMD EPYC 7B13 (x86_64)",
+   "jax": "0.12.0",
+   "jaxlib": "0.12.0",
+   "numpy": "2.5.5",
+   "python": "3.12.16"
   },
   "out": "bfloat16:[4, 1024]:696469354400b46b5c5d56f3ee854fe249d109e0ad8891482594dd907d15c9e0",
   "states": {

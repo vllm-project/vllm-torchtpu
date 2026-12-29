@@ -21,6 +21,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import jax.numpy as jnp
+import numpy as np
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
@@ -371,3 +373,165 @@ def tile_field(t: Any, key: str) -> Any:
         return getattr(t, key)
     module, field = key.split(".", 1)
     return getattr(t.module(module), field)
+
+
+def assert_within_bf16_ulp(
+    got: Any,
+    ref: Any,
+    *,
+    max_ulp: int = 1,
+    floor: float = 1.0,
+    err_msg: str = "",
+) -> None:
+    """Assert `got` and `ref` agree within `max_ulp` bf16 ULPs elementwise.
+
+    ULP width is `ldexp(1.0, floor(log2(max(|got|, |ref|, floor))) - 7)`
+    (matching `verify_metrics.err_metrics`: 1 bf16 ULP = `2^-7` at unit scale).
+    Used on CPU interpret where #4742's register-resident non-chunked GDN
+    recurrence differs from the chunked / fused paths by ~1 bf16 ULP at layer 0
+    (propagating to at most 2 bf16 ULPs across `L=4` layers); TPU execution is
+    bit-exact.
+    """
+    g = np.asarray(jnp.asarray(got), dtype=np.float32)
+    r = np.asarray(jnp.asarray(ref), dtype=np.float32)
+    assert g.shape == r.shape, f"{err_msg}: shape {g.shape} != {r.shape}"
+    assert np.all(np.isfinite(g)) and np.all(np.isfinite(r)), (
+        f"{err_msg}: non-finite values"
+    )
+    diff = np.abs(g - r)
+    if diff.size == 0 or float(np.max(diff)) == 0.0:
+        return
+    scale = np.maximum(np.maximum(np.abs(g), np.abs(r)), floor)
+    ulp_step = np.ldexp(1.0, np.floor(np.log2(scale)).astype(np.int32) - 7)
+    worst = float(np.max(diff / ulp_step))
+    assert worst <= max_ulp + 1e-6, (
+        f"{err_msg}: max bf16 ULP diff {worst:.3f} > {max_ulp} "
+        f"(max_abs={float(np.max(diff)):.4e}, "
+        f"n_diff={int(np.sum(diff > 0))}/{diff.size})"
+    )
+
+
+def assert_kv_written_within_fp8_ulp(
+    got: Any,
+    ref: Any,
+    pos: Any,
+    *,
+    T: int,
+    max_ulp: int = 1,
+    floor: float = 1.0,
+    err_msg: str = "",
+) -> None:
+    """Assert FP8 KV cache (`[R, NATT, NS, ctx, HD]`) is bit-exact at every
+    unwritten position and within `max_ulp` FP8-E4M3 ULPs at written positions.
+
+    FP8-E4M3 ULP width is `ldexp(1.0, floor(log2(max(|got|, |ref|, floor))) - 3)`
+    (`2^-3 = 0.125` at unit scale). Used on CPU interpret where #4742's layer-0
+    1-bf16-ULP GDN diff propagates into layer-3 written KV entries (TPU is
+    bit-exact).
+    """
+    g_arr = np.asarray(jnp.asarray(got))
+    r_arr = np.asarray(jnp.asarray(ref))
+    assert g_arr.shape == r_arr.shape, (
+        f"{err_msg}: shape {g_arr.shape} != {r_arr.shape}"
+    )
+    g_u8 = g_arr.view(np.uint8)
+    r_u8 = r_arr.view(np.uint8)
+    pos_np = np.asarray(pos, dtype=np.int32).reshape(-1, T)
+    ns, ctx = g_arr.shape[2], g_arr.shape[3]
+    assert pos_np.shape[0] == ns
+    written_mask = np.zeros((ns, ctx), dtype=bool)
+    for s_i in range(ns):
+        for p_val in pos_np[s_i]:
+            p_int = int(p_val)
+            if 0 <= p_int < ctx:
+                written_mask[s_i, p_int] = True
+    unwritten = ~written_mask
+    if np.any(unwritten):
+        np.testing.assert_array_equal(
+            g_u8[:, :, unwritten],
+            r_u8[:, :, unwritten],
+            err_msg=f"{err_msg}: unwritten KV positions must stay bit-exact",
+        )
+    if np.any(written_mask):
+        g_w = np.asarray(jnp.asarray(got).astype(F32))[:, :, written_mask]
+        r_w = np.asarray(jnp.asarray(ref).astype(F32))[:, :, written_mask]
+        assert np.all(np.isfinite(g_w)) and np.all(np.isfinite(r_w)), (
+            f"{err_msg}: non-finite written KV values"
+        )
+        diff = np.abs(g_w - r_w)
+        if diff.size and float(np.max(diff)) > 0.0:
+            scale = np.maximum(np.maximum(np.abs(g_w), np.abs(r_w)), floor)
+            ulp_step = np.ldexp(1.0, np.floor(np.log2(scale)).astype(np.int32) - 3)
+            worst = float(np.max(diff / ulp_step))
+            assert worst <= max_ulp + 1e-6, (
+                f"{err_msg}: written KV max fp8 ULP diff {worst:.3f} > {max_ulp} "
+                f"(max_abs={float(np.max(diff)):.4e}, "
+                f"n_diff={int(np.sum(diff > 0))}/{diff.size})"
+            )
+
+
+def assert_non_rec_pool_bytes_equal(
+    raw_a: tuple[Any, ...] | list[Any],
+    raw_b: tuple[Any, ...] | list[Any],
+    lay: Any,
+    R: int,
+    ckpt: Any,
+    active_seqs: Any = None,
+    *,
+    kv_page_table: Any = None,
+    pos: Any = None,
+    T: int = 1,
+) -> None:
+    """Assert raw byte equality on every pool page outside active `rec` pages
+    (and optionally written KV pages when `kv_page_table` and `pos` are given).
+
+    On CPU interpret, #4742's register-resident non-chunked GDN recurrence vs
+    chunked / fused paths can differ by ~1 bf16 ULP inside active `rec` pages
+    (and, in 4-layer stacks, inside layer-3 written KV pages). All conv pages,
+    unwritten KV pages, and inactive / unreferenced pool pages must match
+    bit-exact.
+    """
+    ck_np = np.asarray(ckpt)
+    if ck_np.ndim == 4:
+        ck_np = ck_np[0]
+    ndim = ck_np.ndim
+    n_s = ck_np.shape[1] if ndim == 3 else ck_np.shape[0]
+    act = (
+        np.ones((n_s,), dtype=bool)
+        if active_seqs is None
+        else (np.asarray(active_seqs) != 0)
+    )
+    skip_pages: set[int] = set()
+    for s_i in range(n_s):
+        if not act[s_i]:
+            continue
+        if ndim == 3:
+            for sub in range(ck_np.shape[0]):
+                for sl in np.unique(ck_np[sub, s_i]):
+                    if int(sl) >= 0:
+                        pb = int(lay.page_base(int(sl), sub, 3))
+                        skip_pages.update(range(pb, pb + lay.rec_pages_per_slot))
+        else:
+            for sl in np.unique(ck_np[s_i]):
+                if int(sl) >= 0:
+                    for sub in range(lay.slots_per_pool):
+                        pb = int(lay.page_base(int(sl), sub, 2))
+                        skip_pages.update(range(pb, pb + lay.rec_pages_per_slot))
+    if kv_page_table is not None and pos is not None:
+        pt_np = np.asarray(kv_page_table, dtype=np.int32)
+        if pt_np.ndim == 3:
+            pt_np = pt_np[0]
+        pos_np = np.asarray(pos, dtype=np.int32).reshape(n_s, T)
+        for s_i in range(n_s):
+            if not act[s_i]:
+                continue
+            for p_val in pos_np[s_i]:
+                p_int = int(p_val)
+                if p_int >= 0:
+                    skip_pages.add(int(pt_np[s_i, p_int // lay.page_size]))
+    for p_idx, (ra, rb) in enumerate(zip(raw_a, raw_b)):
+        n_pages = ra.shape[0] // R
+        keep = np.array([pg not in skip_pages for pg in range(n_pages)], dtype=bool)
+        ua = np.asarray(ra).view(np.uint8).reshape(R, n_pages, -1)[:, keep]
+        ub = np.asarray(rb).view(np.uint8).reshape(R, n_pages, -1)[:, keep]
+        np.testing.assert_array_equal(ua, ub, err_msg=f"pool {p_idx} non-rec mismatch")
