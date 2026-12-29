@@ -1462,7 +1462,7 @@ KNOBS: dict[str, Knob] = {
     "dcp_send_merge_pairs": Knob(STR, "", values=("32-32;192-512",)),
     # Of those, the steps whose sending call takes TPU_TIGHT_VMEM's limit.
     "dcp_send_merge_tight_vmem": Knob(
-        STR, "1-512", values=("16-16;32-32;192-192;256-512",)
+        STR, "1-512", values=("16-16;32-32;192-192;256-512", "16-16;32-32;192-512")
     ),
     # Of the pairs steps, those that merge a non-own grid step's blocks at
     # the next step's end, when the sibling core's block has landed under it

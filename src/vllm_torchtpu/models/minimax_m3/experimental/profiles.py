@@ -2288,10 +2288,13 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     calls (bit-exact; send_first only from 288 rows, where the diagonal
 #     chip's two-hop block is large enough to pay), and the sending steps'
 #     selections put in the call's head order by a one-hot select (not at 256
-#     rows, where the twin's program exposed an all-gather with it).
+#     rows, where the twin's program exposed an all-gather with it);
+#   - TPU_TIGHT_VMEM's limit for the sending attention call at 224 rows too
+#     (bit-exact; outside it XLA copies the call's received blocks).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
+        "dcp_send_merge_tight_vmem": "16-16;32-32;192-512",
         "staging_fused_unpack": "on",
         "indexer_decode_opt": D_DECODE_V12["indexer_decode_opt"] + "+flat16min512",
         "dcp_send_merge_pair_defer": "32-32;192-512",
