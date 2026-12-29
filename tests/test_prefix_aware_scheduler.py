@@ -127,13 +127,54 @@ def test_promotes_waiting_while_kv_holding_waiting_is_not_empty():
     now = time.time()
     r_cold = _make_request("cold", num_tokens=1000, arrival_time=now - 10)
     r_warm = _make_request("warm", num_tokens=1000, arrival_time=now - 5)
-    s = _make_scheduler([r_cold, r_warm], {"cold": 0, "warm": 800})
-    loading = _make_request("loading", num_computed_tokens=900)
-    s.kv_holding_waiting.add_request(loading)
+    hold_cold = _make_request("hold_cold", arrival_time=now - 10)
+    hold_warm = _make_request("hold_warm", arrival_time=now - 5)
+    s = _make_scheduler(
+        [r_cold, r_warm, hold_cold, hold_warm],
+        {"cold": 0, "warm": 800, "hold_warm": 800},
+    )
+    for r in (hold_cold, hold_warm):
+        s.waiting.remove(r)
+        s.kv_holding_waiting.add_request(r)
 
     q = s._select_waiting_queue_for_scheduling()
     assert q is s.kv_holding_waiting
+    # Both queues come back warm-first.
+    assert [r.request_id for r in s.kv_holding_waiting] == ["hold_warm", "hold_cold"]
     assert [r.request_id for r in s.waiting] == ["warm", "cold"]
+
+
+def test_a_decode_leg_step_promotes_both_queues_before_vllm_schedules():
+    """On a KV consumer, schedule() promotes the warmest request of both
+    waiting queues before vLLM's schedule() scans them."""
+    now = time.time()
+    queued = [
+        _make_request("cold", arrival_time=now - 10),
+        _make_request("warm", arrival_time=now - 5),
+    ]
+    holding = [
+        _make_request("hold_cold", arrival_time=now - 10),
+        _make_request("hold_warm", arrival_time=now - 5),
+    ]
+    s = _make_scheduler(queued + holding, {"warm": 800, "hold_warm": 800})
+    for r in holding:
+        s.waiting.remove(r)
+        s.kv_holding_waiting.add_request(r)
+    s._is_kv_consumer = True
+    expected = object()
+    seen = {}
+
+    def schedule(throttle_prefills):
+        seen["holding"] = [r.request_id for r in s.kv_holding_waiting]
+        seen["waiting"] = [r.request_id for r in s.waiting]
+        return expected
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=schedule):
+        assert s.schedule() is expected
+    assert seen == {
+        "holding": ["hold_warm", "hold_cold"],
+        "waiting": ["warm", "cold"],
+    }
 
 
 def test_ranks_by_uncached_tokens_not_hit_ratio():
