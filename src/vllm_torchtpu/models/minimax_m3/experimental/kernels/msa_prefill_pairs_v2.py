@@ -434,11 +434,12 @@ def _kernel(
 
         return jax.lax.fori_loop(0, (hi - lo + 1) // 2, two, count)
 
-    # One list: the blocks that see whole pages, padded (no pairs) to a whole
-    # number of turns, then the local ones (their pairs sort last), padded to
-    # a whole number of turns and those whose pages the last turn copies.
-    # Padding blocks (no pairs) name the page before them, so they copy nothing
-    # (none before: segment -1, a slot they read junk from and store nothing).
+    # One list: the blocks that see whole pages, then the local ones (their
+    # pairs sort last), padded (no pairs) to a whole number of turns and those
+    # whose pages the last turn copies. Turns from the one holding the first
+    # local block on mask their local blocks (`values`' whole). Padding blocks
+    # name the page before them, so they copy nothing (none before: segment
+    # -1, a slot they read junk from and store nothing).
     def pad(lo, hi, pair, page):
         def one(j, carry):
             blocks_smem[j] = pair | page << _PAIR_BITS
@@ -447,9 +448,8 @@ def _kernel(
         jax.lax.fori_loop(lo, hi, one, 0)
 
     full_count = list_pages(0, full_pages, 0)
-    full_turns = (full_count + _TURN - 1) // _TURN
-    pad(full_count, full_turns * _TURN, starts_smem[full_pages], full_pages - 1)
-    local_count = list_pages(full_pages, num_pages, full_turns * _TURN)
+    full_turns = full_count // _TURN
+    local_count = list_pages(full_pages, num_pages, full_count)
     turns = (local_count + _TURN - 1) // _TURN
     pad(local_count, (turns + _AHEAD) * _TURN + 1, num_pairs, num_pages - 1)
 
@@ -598,13 +598,15 @@ def _kernel(
         kt_vmem[r] = jnp.transpose(half(slot, 0))
         return _dot(q, kt_vmem[r], 0, interpret), tokens, size, slot
 
-    def values(raw, tokens, size, slot, masked, unpacked=False):
+    def values(raw, tokens, size, slot, masked, unpacked=False, whole=False):
         """A block's softmax numerators p (local blocks: masked to the slots
         each token sees) and p @ v. msa_pairs_mask picks how the mask is
-        applied; every mode gives the same bits (exp2(-inf) == 0)."""
+        applied; every mode gives the same bits (exp2(-inf) == 0). `whole`: a
+        masked turn's block that sees whole pages (no slot past a limit)."""
         sk, sv = scales(slot)
         s = raw * (sk * scale)  # K scales per slot: a lane
         if masked:
+            lanes = slot_lane - jnp.where(whole, page_size, 0)
             limits = [
                 limit_smem[jax.lax.shift_right_logical(tokens[b], _ROW_SHIFT)]
                 for b in range(PAIR_BLOCK)
@@ -615,7 +617,7 @@ def _kernel(
         if masked and mask_mode == "off":
             s = jnp.concatenate(
                 [
-                    jnp.where(slot_lane < limits[b], s[rows[b]], -jnp.inf)
+                    jnp.where(lanes < limits[b], s[rows[b]], -jnp.inf)
                     for b in range(PAIR_BLOCK)
                 ],
                 axis=0,
@@ -627,13 +629,13 @@ def _kernel(
                 [jnp.full((num_heads, page_size), lim, jnp.int32) for lim in limits],
                 axis=0,
             )
-            slots = jax.lax.broadcasted_iota(jnp.int32, s.shape, 1)
+            slots = jnp.concatenate([lanes] * PAIR_BLOCK, axis=0)
             s = jnp.where(slots < bound, s, -jnp.inf)
         elif masked and mask_mode == "min":
             # No vector masks: a token's [1, S] bound is +inf on the slots it
             # sees and -inf past them (sign bit from integer clamps), and s
             # takes the min with it.
-            slot_row = slot_lane[:1]
+            slot_row = lanes[:1]
             bounds = [
                 jax.lax.bitcast_convert_type(
                     jax.lax.shift_left(jnp.clip(lim - slot_row, 0, 1), 31)
@@ -652,7 +654,7 @@ def _kernel(
             # is selected right before its sum and p @ v use it.
             p = jnp.concatenate(
                 [
-                    jnp.where(slot_lane < limits[b], p[rows[b]], 0.0)
+                    jnp.where(lanes < limits[b], p[rows[b]], 0.0)
                     for b in range(PAIR_BLOCK)
                 ],
                 axis=0,
@@ -691,7 +693,8 @@ def _kernel(
         start_pages(last[-1], ahead)
         for r in range(_TURN):
             raw, tokens, size, slot = scores(first + r, r, unpacked=unpack_hoist)
-            p_v = values(raw, tokens, size, slot, masked, unpacked=unpack_hoist)
+            whole = masked and first + r < full_count
+            p_v = values(raw, tokens, size, slot, masked, unpack_hoist, whole)
             add(out_ref, p_v, tokens, size)
         return last[1:] + (ahead,)
 
@@ -708,7 +711,9 @@ def _kernel(
             start_copy(first + _AHEAD * _TURN + r, ahead + r)
         for r in range(_TURN):
             raw, tokens, size, slot = scores(first + r, r, base + r)
-            add(out_ref, values(raw, tokens, size, slot, masked), tokens, size)
+            whole = masked and first + r < full_count
+            p_v = values(raw, tokens, size, slot, masked, whole=whole)
+            add(out_ref, p_v, tokens, size)
         return carry
 
     def by_pages():
@@ -1047,7 +1052,7 @@ def _pairs_call(
                 jnp.int32,
             ),
             # Blocks: at most one per PAIR_BLOCK pairs plus one per segment,
-            # the two lists' padding and the words a page writes past its own.
+            # the tail padding and the words a page writes past its own.
             pltpu.SMEM(
                 (
                     chunk * topk

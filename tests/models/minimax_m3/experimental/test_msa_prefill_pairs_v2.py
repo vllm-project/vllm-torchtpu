@@ -158,9 +158,9 @@ def _lever_inputs(seed=11):
 
 
 def _copy_modes(args, heads):
-    """Each chunk's copy mode (`_kernel`: by page when its padded blocks
-    number at least twice its page segments), segments whose last block
-    holds at most 8 pairs, and local segments, from the plan."""
+    """Each chunk's copy mode (`_kernel`: by page when its blocks, padded to
+    whole turns, number at least twice its page segments), segments whose
+    last block holds at most 8 pairs, and local segments, from the plan."""
     v2 = msa_prefill_pairs_v2
     q, _, sel, local_page, local_limit, table = args
     n, c = sel.shape[0] // 128, 128
@@ -174,10 +174,7 @@ def _copy_modes(args, heads):
     modes = []
     for row, (_, pages, local) in zip(np.asarray(starts), np.asarray(meta)):
         sizes = np.diff(row[: pages + 1])
-        full = -(-sizes[: pages - local] // v2.PAIR_BLOCK).sum()
-        total = -(-full // v2._TURN) * v2._TURN
-        total += -(-sizes[pages - local :] // v2.PAIR_BLOCK).sum()
-        turns = -(-total // v2._TURN)
+        turns = -(-(-(-sizes // v2.PAIR_BLOCK)).sum() // v2._TURN)
         by_page = turns * v2._TURN >= v2._PAGE_COPY_MIN_BLOCKS * pages
         tails = (sizes - 1) % v2.PAIR_BLOCK < 8
         modes.append((bool(by_page), int(tails.sum()), int(local)))
@@ -208,6 +205,32 @@ def test_unpack_hoist_same_bits(prefill_config):
     seen = np.isfinite(lse)
     assert seen.any() and not seen.all()
     assert np.abs(out[:, seen.all(axis=0)]).max() > 0
+
+
+@pytest.mark.parametrize("turn,unroll", [(8, 2), (8, 4), (16, 1)])
+def test_turn_and_copy_loops_same_bits(prefill_config, turn, unroll):
+    """Smaller turns (several of them hold whole-page and local blocks
+    together) and other copy loop steps give the same bits: out and lse
+    array_equal, on chunks copied by page and by block."""
+    import jax
+    import jax.numpy as jnp
+
+    args, kw = _lever_inputs()
+    jax.clear_caches()
+    attend = msa_prefill_pairs_v2.msa_sparse_attention_lse_pairs
+    want = attend(*args, **kw, interpret=True, unpack_hoist=False)
+    v2 = msa_prefill_pairs_v2
+    prefill_config.setattr(v2, "_TURN", turn)
+    prefill_config.setattr(v2, "_RING", 1 << ((v2._AHEAD + 1) * turn).bit_length())
+    prefill_config.setattr(v2, "_UNPACKED", 1 << turn.bit_length())
+    prefill_config.setattr(v2, "_PAGE_UNROLL", unroll)
+    modes = _copy_modes(args, base.HG)
+    assert {m[0] for m in modes} == {True, False}, modes
+    jax.clear_caches()
+    got = attend(*args, **kw, interpret=True, unpack_hoist=False)
+    for a, b in zip(want, got):
+        a, b = (np.asarray(x.astype(jnp.float32)) for x in (a, b))
+        assert np.array_equal(a, b, equal_nan=True)
 
 
 @pytest.mark.parametrize("mode", ["p", "vsel", "min"])
