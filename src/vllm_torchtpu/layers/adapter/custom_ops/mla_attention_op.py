@@ -1218,6 +1218,7 @@ class VllmTPUMLAAttention(MLAAttention):
             )
         # Upstream would gather W_UK_T across DCP too; _gather_dcp_qrep_weights
         # does it once, on device.
+        prev_w_uk = getattr(self, "W_UK_T", None)
         dcp_q_replicate, self.dcp_q_replicate = self.dcp_q_replicate, False
         try:
             super().process_weights_after_loading()
@@ -1227,12 +1228,17 @@ class VllmTPUMLAAttention(MLAAttention):
                 assert kv_b_weight is not None
                 self.kv_b_proj.weight = kv_b_weight
 
-        self._tq_weights_rotated = False
+        if getattr(self, "W_UK_T", None) is not prev_w_uk:
+            self._tq_weights_rotated = False
         if (
-            self.use_sparse
-            or self.indexer is not None
-            or self.topk_indices_buffer is not None
-        ) and PallasMLAttentionBackendImpl._is_turboquant(self):
+            not getattr(self, "_tq_weights_rotated", False)
+            and (
+                self.use_sparse
+                or self.indexer is not None
+                or self.topk_indices_buffer is not None
+            )
+            and PallasMLAttentionBackendImpl._is_turboquant(self)
+        ):
             self._fold_tq_hadamard()
 
         device = torch.device("tpu")

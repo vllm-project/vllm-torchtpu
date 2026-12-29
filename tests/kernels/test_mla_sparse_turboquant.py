@@ -470,3 +470,86 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
             dcp_size=2,
             interleave_size=1,
         )
+
+
+def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch):
+    """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import torch
+    from vllm.config import ModelConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.layers.quantization.turboquant.config import (
+        TurboQuantConfig,
+    )
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    def _fake_model_config(self):
+        mc = MagicMock(spec=ModelConfig)
+        mc.use_mla = True
+        mc.is_hybrid = False
+        mc.is_deepseek_mla = True
+        mc.is_encoder_decoder = False
+        mc.is_multimodal_model = False
+        mc.is_attention_free = False
+        mc.enable_sleep_mode = False
+        mc.disable_sliding_window = False
+        mc.enforce_eager = False
+        mc.max_model_len = 8192
+        mc.dtype = torch.bfloat16
+        mc.quantization = None
+        mc.model = "dummy-sparse-mla"
+        mc.served_model_name = "dummy-sparse-mla"
+        mc.architectures = ["DeepseekV3ForCausalLM"]
+        mc.hf_text_config = SimpleNamespace(
+            index_topk=2048,
+            kv_lora_rank=512,
+            num_hidden_layers=8,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+        )
+        mc.hf_config = mc.hf_text_config
+        mc.get_num_layers = lambda _pc=None: 8
+        mc.get_head_size = lambda: 576
+        mc.get_total_num_kv_heads = lambda: 1
+        mc.get_num_kv_heads = lambda _pc=None: 1
+        mc.get_sliding_window = lambda: None
+        mc.get_vocab_size = lambda: 32000
+        mc.model_arch_config = SimpleNamespace(
+            total_num_hidden_layers=8,
+            num_hidden_layers=8,
+        )
+        return mc
+
+    monkeypatch.setattr(EngineArgs, "create_model_config", _fake_model_config)
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform",
+        TpuPlatform(),
+    )
+    monkeypatch.setattr(
+        TpuPlatform,
+        "get_device_name",
+        classmethod(lambda cls, device_id=0: "TPU v7x"),
+    )
+
+    # Sanity-check that upstream returns bare string indices ("0", "1", ...).
+    boundary = TurboQuantConfig.get_boundary_skip_layers(_fake_model_config(None))
+    assert boundary and all(idx.isdigit() for idx in boundary)
+
+    args = EngineArgs(
+        model="dummy-sparse-mla",
+        kv_cache_dtype="turboquant_4bit_nc",
+    )
+    vllm_cfg = args.create_engine_config()
+    assert vllm_cfg.cache_config.kv_cache_dtype_skip_layers == []
+
+    bad_args = EngineArgs(
+        model="dummy-sparse-mla",
+        kv_cache_dtype="turboquant_4bit_nc",
+        kv_cache_dtype_skip_layers=["3"],
+    )
+    with pytest.raises(NotImplementedError, match="skip_layers"):
+        bad_args.create_engine_config()

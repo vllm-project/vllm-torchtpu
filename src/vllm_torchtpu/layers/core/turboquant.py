@@ -849,11 +849,12 @@ def tq_ragged_paged_attention(
 # norm-corrected bf16 L2 norm rides in the RoPE tail (MLA_TQ_NORM_BYTE_OFFSET).
 
 # Exact float8_e4m3fn levels for SWAR unpack `(sign << 7) | (3 * mag + 2)`;
-# `MLA_TQ_FP8_SCALE` scales only quantizer thresholds (fit documented in docs).
+# `MLA_TQ_FP8_SCALE` minimizes E[(x - s * q(x / s))^2] for x ~ N(0, 1/512)
+# (exact scalar quadrature fit documented in docs/user_guide/quantization.md).
 _MLA_FP8_POS_LEVELS = np.array(
     [2, 5, 8, 11, 14, 18, 24, 30], dtype=np.float32
 ) / np.float32(512.0)
-MLA_TQ_FP8_SCALE = 2.009064
+MLA_TQ_FP8_SCALE = 2.008599
 
 
 @functools.cache
