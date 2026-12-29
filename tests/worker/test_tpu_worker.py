@@ -37,7 +37,7 @@ import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
-from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_adapters import ModelAdapter, ModelHooks
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning, tpu_worker
@@ -1120,6 +1120,31 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
     worker.model_runner.model_adapter = Adapter()
 
     assert worker.determine_available_memory() == expected * utils.GBYTES
+
+
+def test_determine_available_memory_leaves_the_model_hooks_share(monkeypatch):
+    """A model that keeps per-block state outside its KV cache spec takes its
+    share out of the budget before the KV blocks are sized from it."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+    )
+    seen = []
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            seen.append((runner, available))
+            return available // 3
+
+    worker.model_runner.model_hooks = Hooks()
+
+    assert worker.determine_available_memory() == 2 * utils.GBYTES
+    assert seen == [(worker.model_runner, 6 * utils.GBYTES)]
 
 
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):

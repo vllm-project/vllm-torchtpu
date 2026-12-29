@@ -119,7 +119,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs, rope_in_graph_flag
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheLayerEntry,
@@ -430,13 +430,19 @@ def has_multi_shapes_kv_caches() -> bool:
     path takes full-attention leaves only next to MLA-family layers of two
     or more geometries (MiniMax M3 with its DSpark drafter).
 
+    A model directory whose runner splits each sparse-MLA layer's cache into
+    (nope, rope) arrays of different shapes declares its cache multi-shape
+    with one geometry too (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
+
     Raises RuntimeError when nothing was recorded.
     """
     leaves = _require_all_ranks_leaf_kv_cache_specs()
     geometries = {
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
-    return len(geometries) > 1
+    if len(geometries) != 1:
+        return len(geometries) > 1
+    return model_features.current().sparse_mla_kv_arrays_multi_shape
 
 
 def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
