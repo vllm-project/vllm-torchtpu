@@ -25,7 +25,11 @@ from types import SimpleNamespace
 import pytest
 from vllm.config import VllmConfig
 
-from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
+from vllm_torchtpu import (
+    _patch_vllm_config_hash_ignore_diagnostics,
+    rope_in_graph_flag,
+    tpu_info,
+)
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
@@ -245,6 +249,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        rope_in_graph_flag.KEY,
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
@@ -335,3 +340,13 @@ def test_min_tokens_shared_stop_where_reuses_compile_cache(patched_compile_facto
         )
         == baseline
     )
+
+
+def test_rope_in_graph_key_reuses_compile_cache(patched_compile_factors):
+    """The raw key never enters the factors; the TPU hash covers the outcome."""
+    baseline = patched_compile_factors(_StubVllmConfig({}))
+    for val in (True, False):
+        assert (
+            patched_compile_factors(_StubVllmConfig({rope_in_graph_flag.KEY: val}))
+            == baseline
+        )

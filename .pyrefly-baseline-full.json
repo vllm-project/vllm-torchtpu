@@ -716,11 +716,6 @@
       "concise_description": "Argument `Self@VllmFp8MoEMethodTPU` is not assignable to parameter `self` with type `VllmUnquantizedFusedMoEMethod` in function `vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method.UnquantizedFusedMoEMethod.create_weights`"
     },
     {
-      "path": "src/vllm_torchtpu/layers/adapter/quantization/fp8.py",
-      "name": "bad-assignment",
-      "concise_description": "`(*args: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None, **kwargs: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None) -> None` is not assignable to attribute `init_fp8_linear_kernel` with type `(activation_quant_key: QuantKey, weight_quant_key: QuantKey, input_dtype: dtype, out_dtype: dtype, weight_shape: tuple[int, int], force_kernel: type[FP8ScaledMMLinearKernel] | None = None, module_name: str | None = None) -> FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel`"
-    },
-    {
       "path": "src/vllm_torchtpu/layers/adapter/quantization/nvfp4.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Self@VllmNvfp4MoEMethod` is not assignable to parameter `self` with type `ModelOptNvFp4FusedMoE` in function `vllm.model_executor.layers.quantization.modelopt.ModelOptNvFp4FusedMoE.create_weights`"
