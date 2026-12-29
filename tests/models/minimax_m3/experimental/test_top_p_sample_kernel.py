@@ -68,6 +68,43 @@ def test_kernel_matches_xla_recovery(rows):
     assert torch.equal(got, want.view(-1)), (got, want)
 
 
+def _xla_tokens(logits, drafts, temps, top_p, u):
+    rows = logits.shape[0]
+    return rs._recover_tokens(
+        logits.float(),
+        drafts,
+        temps.view(-1, 1),
+        torch.zeros(rows, 1, dtype=torch.int32),
+        top_p.view(-1, 1),
+        u,
+        0,
+        True,
+        None,
+        apply_top_k=False,
+    ).to(torch.int32).view(-1)
+
+
+def test_draft_exclusion_and_no_mass_fallback():
+    """Row 0: the draft is the top logit at a low temperature, so it holds
+    most of the mass and must be excluded (no top-p, other tokens keep mass). Row 1: top_p is so small that only
+    the draft survives, so no mass is left and the row falls back to the
+    target argmax (the draft itself)."""
+    torch.manual_seed(7)
+    rows, vocab = 2, 4 * 128 + 128
+    logits = (torch.randn(rows, vocab) * 3).bfloat16()
+    logits[:, 37] = logits.float().max() + 1.0
+    argmax = logits.float().argmax(-1)
+    drafts = argmax.clone()
+    temps = torch.tensor([0.3, 0.7])
+    top_p = torch.tensor([1.0, 0.01])
+    u = torch.rand(rows, vocab)
+    want = _xla_tokens(logits, drafts, temps, top_p, u)
+    got = _kernel_tokens(logits, drafts, temps, top_p, u)
+    assert torch.equal(got, want), (got, want)
+    assert got[0] != argmax[0]
+    assert got[1] == argmax[1]
+
+
 def test_dispatch_off_by_default(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
     from vllm_torchtpu.models.minimax_m3.experimental.sample import top_p_sample
