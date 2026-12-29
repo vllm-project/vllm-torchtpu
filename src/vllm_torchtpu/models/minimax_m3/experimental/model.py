@@ -282,11 +282,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self, shard: torch.Tensor, update: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(shard + update, reduce-scattered FFN(all-gathered norm of it)).
-        With row pieces (`_ffn_pieces`, TPU_MINIMAX_M3_SP_FFN_PIECES) each
-        piece of the shard is normed and all-gathered on its own and the FFN
-        gets the gathered pieces as a list (its row-local entry work can
-        start on a piece while the next lands); it runs once over the rows in
-        piece-major order and its output is reduce-scattered per piece."""
+        Row pieces (`_ffn_pieces` > 1 with TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES)
+        raise: the FFN takes one row block."""
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         tp = self.tp_size
         n = (
@@ -469,12 +466,10 @@ class MiniMaxM3Model(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_PIECES > 1:
                 logger.info(
                     "MiniMax-M3 SP row pieces: %d on steps of >= %d tokens "
-                    "(FFN gather pieces %s, dense FFN per piece %s, attention "
-                    "pieces %s)",
+                    "(FFN gather pieces %s, attention pieces %s)",
                     envs.TPU_MINIMAX_M3_SP_FFN_PIECES,
                     envs.TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS,
                     envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES,
-                    envs.TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE,
                     envs.TPU_MINIMAX_M3_SP_ATTN_PIECES,
                 )
         # Residual-stream entries of these layers (k = output of layer k-1,

@@ -444,9 +444,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_ATTN_PIECES": env_bool(
         "TPU_MINIMAX_M3_SP_ATTN_PIECES", default=False
     ),
-    "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE": env_bool(
-        "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE", default=False
-    ),
     "TPU_MINIMAX_M3_SP_E4M3_QKV": env_bool("TPU_MINIMAX_M3_SP_E4M3_QKV", default=False),
     "TPU_MINIMAX_M3_SP_E4M3_SHARED": env_bool(
         "TPU_MINIMAX_M3_SP_E4M3_SHARED", default=False

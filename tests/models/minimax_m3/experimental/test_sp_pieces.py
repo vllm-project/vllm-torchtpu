@@ -47,7 +47,6 @@ _PIECES_ENV = {
     "TPU_MINIMAX_M3_SP_FFN_PIECES": 1,
     "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS": 4096,
     "TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES": True,
-    "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE": False,
     "TPU_MINIMAX_M3_SP_E4M3_SHARED": False,
     "TPU_MINIMAX_M3_SP_ATTN_PIECES": False,
 }
@@ -170,44 +169,6 @@ def _jax_e4m3_matmul(monkeypatch):
     monkeypatch.setattr(
         quant, "_e4m3_matmul", lambda *a: base._jax_call(quant._e4m3_rows_matmul, *a)
     )
-
-
-def test_moe_list_input_matches_block(monkeypatch):
-    """MiniMaxM3MoE given gathered pieces equals it given their rows in one
-    block, with the e4m3 shared expert and with the shared expert in the
-    combine."""
-    _jax_e4m3_matmul(monkeypatch)
-    x = base._input()
-    q8, scale = mm._quantize_rows(x)
-    pieces = [(q8[:128], scale[:128]), (q8[128:], scale[128:])]
-    for e4m3_shared in (False, True):
-        monkeypatch.setattr(
-            envs, "TPU_MINIMAX_M3_SP_E4M3_SHARED", e4m3_shared, raising=False
-        )
-        moe, mlp = base._shared_moe()
-        want = moe((q8, scale))
-        got = moe(list(pieces))
-        torch.testing.assert_close(got, want, rtol=0, atol=0)
-        assert "_e4m3_rows" not in mlp.__dict__
-    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_E4M3_SHARED", True, raising=False)
-    moe, runner = base._moe_with_shared(monkeypatch, True)
-    want = moe((q8, scale))
-    got = moe(list(pieces))
-    assert moe.experts.routed_experts.quant_method.calls == 2
-    torch.testing.assert_close(got, want, rtol=0, atol=0)
-
-
-def test_mlp_list_input_matches_block(monkeypatch):
-    _jax_e4m3_matmul(monkeypatch)
-    t = base._TP(1)
-    t.local.rank = 0
-    mlp = base._mlp(("l",), 0, t)
-    mlp.down_proj.reduce_results = False
-    x = base._input()
-    q8, scale = mm._quantize_rows(x)
-    pieces = [(q8[:64], scale[:64]), (q8[64:], scale[64:])]
-    torch.testing.assert_close(mlp(pieces), mlp((q8, scale)), rtol=0, atol=0)
-    torch.testing.assert_close(mlp([x[:64], x[64:]]), mlp(x), rtol=0, atol=0)
 
 
 # ------------------------------------------------------ attention pieces
