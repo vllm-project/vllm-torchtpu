@@ -1406,6 +1406,8 @@ class DFlashProposer:
         pins every rank's draft tokens to rank 0's, so the ranks would verify
         with different q and diverge.
         """
+        # TODO: lift this by pinning the verified next_tokens to rank 0
+        # (_tpu_pin_drafts_to_rank0), or by syncing draft_probs from rank 0.
         if self._draft_replicated and not self._draft_tp_matches_target:
             logger.warning(
                 "%s: probabilistic drafting needs a sharded drafter "
@@ -1479,8 +1481,9 @@ class DFlashProposer:
         warmup: bool = False,
     ) -> tuple[torch.Tensor, Any]:
         """One chunk's draft forward and sampling; returns the `[rows, K]`
-        draft tokens and the draft forward's second output (hidden states, or
-        confidence when `use_confidence_head`). The forward runs
+        draft tokens and the draft forward's second output (hidden states,
+        confidence when `use_confidence_head`, or a subclass's proposal
+        tuple). The forward runs
         inside `forward_context()`, which an override may enter late or leave
         early to work outside it. `chunk` is None for a padding forward, where
         `warmup` marks the precompile pass."""

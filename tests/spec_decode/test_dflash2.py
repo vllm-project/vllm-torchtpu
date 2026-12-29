@@ -60,7 +60,6 @@ def _make_proposer(
     target_tp: int = 1,
     target_dtype: torch.dtype = torch.bfloat16,
     head_dtype: torch.dtype = torch.bfloat16,
-    architectures: list[str] | None = None,
     **spec_fields,
 ) -> DFlash2Proposer:
     fields = dict(
@@ -69,9 +68,6 @@ def _make_proposer(
     )
     fields.update(spec_fields)
     hf_dict = {
-        "architectures": (
-            ["_ToyDFlash2DraftModel"] if architectures is None else architectures
-        ),
         "intermediate_size": INTERMEDIATE,
         "dflash_config": {
             "mask_token_id": 0,
@@ -369,7 +365,7 @@ def test_load_model_accepts_valid_drafter(monkeypatch):
 )
 def test_init_rejects_unsupported_sampling_and_av(spec_override, match):
     with pytest.raises(NotImplementedError, match=match):
-        _make_proposer(architectures=["DFlash2BeamDraftModel"], **spec_override)
+        _make_proposer(**spec_override)
 
 
 @pytest.mark.usefixtures("tensor_parallel_group")

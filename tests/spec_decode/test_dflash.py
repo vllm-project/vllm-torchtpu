@@ -42,6 +42,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.layers.adapter import attention as attention_adapter
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.platforms.tpu_platform import _get_token_paddings
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
@@ -1676,3 +1677,41 @@ def test_default_draft_forward_hook_calls_compiled_program():
         assert out is outputs
         assert events == ["enter", "call", "exit"]
         proposer._dflash_forward_and_sample.assert_called_with(ids, positions, 4)
+
+
+def test_make_draft_sampling_inputs_uses_zeros_on_warmup():
+    gen = torch.Generator().manual_seed(11)
+    proposer = object.__new__(DFlashProposer)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        _get_sampling_generator=lambda: gen,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor(
+                [0.9, 0.0, SAMPLING_EPS / 2, 0.7], dtype=torch.float32
+            )
+        ),
+    )
+
+    state_before = gen.get_state()
+    warmup_temps, warmup_u = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=None, noise_shape=(3, 4, 5)
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    assert torch.equal(warmup_temps, torch.zeros(4, dtype=torch.float32))
+    assert torch.equal(warmup_u, torch.zeros(3, 4, 5, dtype=torch.float32))
+
+    chunk = SimpleNamespace(start_index=1, num_reqs=2)
+    live_temps, live_u = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=chunk, noise_shape=(3, 4, 5)
+    )
+    assert not torch.equal(gen.get_state(), state_before)
+    assert live_u.shape == (3, 4, 5)
+    assert torch.equal(live_temps, torch.tensor([0.0, 0.0, 0.0, 0.0]))
+
+    chunk2 = SimpleNamespace(start_index=2, num_reqs=2)
+    live_temps2, _ = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=chunk2, noise_shape=(3, 4, 5)
+    )
+    assert torch.equal(live_temps2, torch.tensor([0.0, 0.7, 0.0, 0.0]))

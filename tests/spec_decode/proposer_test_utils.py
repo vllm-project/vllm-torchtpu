@@ -49,10 +49,7 @@ def make_dflash_proposer[T](
     speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens,
         draft_tensor_parallel_size=draft_tp,
-        draft_model_config=SimpleNamespace(
-            hf_config=FakeHFConfig(hf_dict),
-            architectures=hf_dict.get("architectures"),
-        ),
+        draft_model_config=SimpleNamespace(hf_config=FakeHFConfig(hf_dict)),
         **spec_fields,
     )
     vllm_config = SimpleNamespace(
