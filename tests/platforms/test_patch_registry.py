@@ -264,6 +264,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen3_vl_budget_inputs",
         "maybe_patch_qwen3_vl_sequence_parallel_prefill",
         "maybe_patch_qwen3_vl_sequence_parallel_vision",
+        "maybe_patch_qwen3_asr_audio_buckets",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
