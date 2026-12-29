@@ -423,6 +423,24 @@ def _rollback_offsets_migrate(
     fn(read_offsets, src_t, dst_t)
 
 
+def _pad_plain_chunk_selected_tokens(
+    selected: torch.Tensor,
+    num_speculative_tokens: int,
+    *,
+    force_int32: bool,
+) -> torch.Tensor:
+    """Pad a plain chunk's ``[B]``/``[B, 1]`` selections to ``[B, K+1]``."""
+    padded_dtype = torch.int32 if force_int32 else selected.dtype
+    padded = torch.full(
+        (selected.shape[0], num_speculative_tokens + 1),
+        INVALID_TOKEN_ID,
+        dtype=padded_dtype,
+        device=selected.device,
+    )
+    padded[:, 0] = selected.view(-1).to(padded_dtype)
+    return padded
+
+
 def _spec_logprob_row_tokens(
     next_tokens: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -6564,16 +6582,18 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                     )
                     assert self.speculative_config is not None
-                    padded = torch.full(
-                        (
-                            selected.shape[0],
-                            self.speculative_config.num_speculative_tokens + 1,
+                    # Match spec-verify rejection-sampler output (int32) for
+                    # Eagle3/MTP so plain (prefill) chunks in spec steps hit
+                    # the precompiled int32 `_async_seed_and_input_ids` and
+                    # async substitution graphs instead of recompiling for
+                    # int64.
+                    padded = _pad_plain_chunk_selected_tokens(
+                        selected,
+                        self.speculative_config.num_speculative_tokens,
+                        force_int32=isinstance(
+                            getattr(self, "drafter", None), Eagle3Proposer
                         ),
-                        INVALID_TOKEN_ID,
-                        dtype=selected.dtype,
-                        device=selected.device,
                     )
-                    padded[:, 0] = selected.view(-1)
                     combined_selected_tokens.append(padded)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(padded)
