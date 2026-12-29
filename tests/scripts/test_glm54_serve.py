@@ -185,6 +185,7 @@ def test_dry_run(
             f"--data-parallel-size-local={local}",
         }.issubset(argv)
         assert env["TPU_MULTIHOST_BACKEND"] == "mp"
+        assert env["TPU_PALLAS_LOWERING_CACHE"] == "0"
         assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
         for key in ("TPU_NAME", "TPU_WORKER_ID", "TPU_ACCELERATOR_TYPE"):
             assert (key in env) == (not full)
@@ -270,6 +271,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
     monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
+    monkeypatch.setenv("TPU_PALLAS_LOWERING_CACHE", "1")
     monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "120")
     monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "9000")
@@ -287,6 +289,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert env["USE_MOE_FUSED_EP_KERNEL"] == "0"
     assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "1024"
     assert env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
+    assert env["TPU_PALLAS_LOWERING_CACHE"] == "1"
     assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "0"
     assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "120"
     assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"

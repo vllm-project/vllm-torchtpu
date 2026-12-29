@@ -644,6 +644,8 @@ class TestTpuCompilerCache:
         stale = _TPU_COMPILE_ENV_IGNORED - registry
         assert not stale, f"ignored but no longer in envs.py: {sorted(stale)}"
         assert set(_tpu_compile_env_factors()) | _TPU_COMPILE_ENV_IGNORED == registry
+        assert "TPU_PALLAS_LOWERING_CACHE" not in _TPU_COMPILE_ENV_IGNORED
+        assert "TPU_PALLAS_LOWERING_CACHE" in _tpu_compile_env_factors()
 
     def test_aot_hash_includes_tpu_compiler_hash(self):
         from vllm.compilation import caching

@@ -38,7 +38,7 @@ def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
         "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
         "TPU_GLM_DENSE_INDEXER_V2": "1",
         "TPU_GLM_LOOP_SHARE_GATHER_KV": "1",
-        "TPU_PALLAS_LOWERING_CACHE": "1",
+        "TPU_PALLAS_LOWERING_CACHE": "0",
         "VLLM_DISABLE_COMPILE_CACHE": "0",
         "VLLM_USE_MEGA_AOT_ARTIFACT": "0",
     }

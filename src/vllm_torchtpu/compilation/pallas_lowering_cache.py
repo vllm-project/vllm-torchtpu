@@ -22,7 +22,7 @@ of times:
      repeatedly with identical lowered `Jaxpr` IR and static parameters (only
      outer XLA `_scheduling_group_id` metadata differs).
 
-This module installs a fail-closed, thread-safe in-process LRU cache strictly
+Set `TPU_PALLAS_LOWERING_CACHE=1` to install a thread-safe in-process LRU cache
 at the pure-IR Mosaic TPU lowering boundary (`pallas_call_tpu_lowering_rule`
 and `mpmd_map_tpu_lowering_rule`):
   - Reuses the serialized, context-independent Mosaic bytecode
@@ -1239,9 +1239,7 @@ def _validate_jax_private_apis(
 def patch_pallas_lowering_cache() -> None:
     """Install in-process Mosaic TPU lowering cache for Pallas kernels."""
     if not envs.TPU_PALLAS_LOWERING_CACHE:
-        logger.info(
-            "Skipping TPU Pallas lowering cache patch (TPU_PALLAS_LOWERING_CACHE=0)."
-        )
+        logger.debug("Pallas lowering cache disabled (TPU_PALLAS_LOWERING_CACHE=0).")
         return
 
     with _CACHE_LOCK:

@@ -91,7 +91,8 @@ unpadded row lengths and `sampling-*-rank*.json` for loaded sampling owners.
 - Both paths use token IDs, BF16 activations, FP8 KV, up to eight requests
   per DP, 1024 batched tokens and 1,048,576 maximum context. Retaining SWA
   prefix blocks every 2048 tokens aligns both PP4 and DCP2 extensions.
-  Dense indexer V2, gathered KV reuse and the Pallas lowering cache default on.
+  Dense indexer V2 and gathered KV reuse default on. Set
+  `TPU_PALLAS_LOWERING_CACHE=1` to enable the Pallas lowering cache.
 - Prefill uses chunked PP4, handoff depth two and serial compilation. Full
   prefill uses the device order `0,2,4,6,1,3,5,7` for paired EP4 reduction
   when the runtime IDs form chip pairs. This changes BF16 reduction order.

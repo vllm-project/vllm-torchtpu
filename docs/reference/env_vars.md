@@ -80,7 +80,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DP_VOCAB_PARALLEL` | `False` | Shard the input embedding and LM head over the DP × TP expert group. Requires lockstep DP with EP. Disabled for PP, prefill context parallelism, LoRA, pooling and multimodal models. GLM Loop MTP5 supports DCP2 and greedy top tokens with a sharded head. |
 | `TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY` | `False` | With DP vocabulary sharding, keep the untied input embedding on the TP group and shard the LM head over EP. |
 | `TPU_GLM_LOOP_SHARE_GATHER_KV` | `True` | Reuse gathered KV across GLM Loop visits for eligible PP4 microbatches and small decode buckets. |
-| `TPU_PALLAS_LOWERING_CACHE` | `True` | Reuse eligible Mosaic TPU lowerings for Pallas kernels within the current process. |
+| `TPU_PALLAS_LOWERING_CACHE` | `False` | Reuse eligible Mosaic TPU lowerings for Pallas kernels within the current process. |
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |

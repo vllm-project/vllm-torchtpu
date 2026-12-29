@@ -401,10 +401,8 @@ def test_eqn_ctx_ambient_jax_config_layout_and_top_level_tracer_consts():
     assert len(h_nested.digest()) == 32
 
 
-def test_private_api_drift_graceful_noop_and_kill_switch(
-    monkeypatch, isolated_jax_hooks
-):
-    """Kill-switch, idempotency, missing private API, drifted signature, and
+def test_private_api_drift_graceful_noop_and_opt_in(monkeypatch, isolated_jax_hooks):
+    """Opt-in, idempotency, missing private API, drifted signature, and
     independent registration in `patch_registry`."""
     target = (
         "vllm_torchtpu.compilation.pallas_lowering_cache:patch_pallas_lowering_cache"
@@ -412,13 +410,15 @@ def test_private_api_drift_graceful_noop_and_kill_switch(
     entry = next(p for p in patch_registry.PATCHES if p.target == target)
     assert entry.stages == ("platform_activation", "worker_init")
 
-    # 1. Kill-switch TPU_PALLAS_LOWERING_CACHE=False skips installation cleanly.
-    monkeypatch.setattr(envs, "TPU_PALLAS_LOWERING_CACHE", False)
+    # 1. Leave native JAX hooks untouched by default.
+    monkeypatch.delenv("TPU_PALLAS_LOWERING_CACHE", raising=False)
+    assert envs.TPU_PALLAS_LOWERING_CACHE is False
     pallas_lowering_cache.patch_pallas_lowering_cache()
     assert tpu_custom_call._lower_to_custom_call_config is isolated_jax_hooks.cfg
     assert pcr.pallas_call_tpu_lowering_rule is isolated_jax_hooks.pallas
     assert pcr.mpmd_map_tpu_lowering_rule is isolated_jax_hooks.mpmd
-    monkeypatch.setattr(envs, "TPU_PALLAS_LOWERING_CACHE", True)
+    monkeypatch.setenv("TPU_PALLAS_LOWERING_CACHE", "1")
+    assert envs.TPU_PALLAS_LOWERING_CACHE is True
 
     # 2. Missing private JAX attribute fails open / no-op without partial hooks.
     monkeypatch.delattr(pcr, "mpmd_map_tpu_lowering_rule")
@@ -447,6 +447,8 @@ def test_private_api_drift_graceful_noop_and_kill_switch(
     pallas_lowering_cache.patch_pallas_lowering_cache()
     first_pallas = pcr.pallas_call_tpu_lowering_rule
     first_mpmd = pcr.mpmd_map_tpu_lowering_rule
+    assert first_pallas is not isolated_jax_hooks.pallas
+    assert first_mpmd is not isolated_jax_hooks.mpmd
     pallas_lowering_cache.patch_pallas_lowering_cache()
     assert pcr.pallas_call_tpu_lowering_rule is first_pallas
     assert pcr.mpmd_map_tpu_lowering_rule is first_mpmd
@@ -601,6 +603,7 @@ def test_mosaic_lowering_cache_pallas_call_and_mpmd_map(
         ),
     )
 
+    monkeypatch.setenv("TPU_PALLAS_LOWERING_CACHE", "1")
     pallas_lowering_cache.patch_pallas_lowering_cache()
 
     aval = jax_core.ShapedArray((8, 128), jnp.float32)
