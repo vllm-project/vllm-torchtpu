@@ -278,12 +278,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LM_HEAD": env_bool("TPU_FP8_LM_HEAD", default=False),
     "TPU_GMM_FP8_W8A8": env_bool("TPU_GMM_FP8_W8A8", default=False),
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
-    "TPU_HOST_SAMPLING_PARAMS_REUSE": env_bool(
-        "TPU_HOST_SAMPLING_PARAMS_REUSE", default=False
-    ),
-    "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
-        "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
-    ),
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
@@ -537,17 +531,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS", 0
     ),
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
-    # Raiden host-store tuning (the served reference's env flags): the config
-    # hook copies them into the Raiden connector's extra config
-    # (`hooks._raiden_host_store_defaults`); explicit keys win.
-    "TPU_RAIDEN_FLUSH_REAL_REUSE": env_bool(
-        "TPU_RAIDEN_FLUSH_REAL_REUSE", default=False
-    ),
-    "TPU_RAIDEN_LRU_REFRESH": env_int("TPU_RAIDEN_LRU_REFRESH", 0),
-    "TPU_RAIDEN_STAGED_RESCUE": env_bool("TPU_RAIDEN_STAGED_RESCUE", default=False),
-    "TPU_RAIDEN_STAGED_RESCUE_SPLIT": env_bool(
-        "TPU_RAIDEN_STAGED_RESCUE_SPLIT", default=False
-    ),
     "TPU_REUSE_UNCHANGED_BLOCK_TABLES": env_bool(
         "TPU_REUSE_UNCHANGED_BLOCK_TABLES", default=False
     ),
@@ -571,18 +554,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_SPEC_SUBST_EXTRACT_FUSION": env_bool(
         "TPU_SPEC_SUBST_EXTRACT_FUSION", default=False
-    ),
-    # Shared features (vllm_torchtpu.model_features) the served reference
-    # turns on through these flags; minimax_m3.shared_features maps them.
-    "TPU_COMPACT_NEW_REQ_TOKENS": env_bool("TPU_COMPACT_NEW_REQ_TOKENS", default=False),
-    "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
-        "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
-    ),
-    "TPU_RELEASE_JAX_CACHES": env_bool("TPU_RELEASE_JAX_CACHES", default=False),
-    "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
-    "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
-    "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
-        "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
     "TPU_SPEC_SYNTHETIC_HEAD_FUSION": env_bool(
         "TPU_SPEC_SYNTHETIC_HEAD_FUSION", default=False
@@ -637,16 +608,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
     "USE_MOE_SPARSE_CORE": lambda: bool(int(_setting("USE_MOE_SPARSE_CORE") or "1")),
-    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB": env_int(
-        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB", 128
-    ),
-    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": env_int(
-        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS", 0
-    ),
-    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB": env_int(
-        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB", 64
-    ),
-    "VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH": env_bool("VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH"),
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),
     "VLLM_TPU_MOE_REDUNDANT_EXPERTS": env_nonnegative_int(
         "VLLM_TPU_MOE_REDUNDANT_EXPERTS", 0

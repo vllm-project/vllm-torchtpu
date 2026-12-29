@@ -32,13 +32,19 @@ from typing import overload
 # static expert permutation and the redundant experts
 # (TPU_MOE_EXPERT_PERMUTATION, VLLM_TPU_MOE_REDUNDANT_EXPERTS /
 # _PLACEMENT, TPU_MOE_REPLICA_ASSIGN_MOVES / _REFINE), which load through
-# a weight-loader hook main does not have yet (`expert_load`).
+# a weight-loader hook main does not have yet (`expert_load`). Nor the
+# served config's host-side flags that this tier has no reader for: the
+# shared features TPU_COMPACT_NEW_REQ_TOKENS, TPU_RELEASE_JAX_CACHES,
+# TPU_HOST_TOKEN_PADDING_REUSE, TPU_HOST_SAMPLING_PARAMS_REUSE,
+# TPU_HOST_STAGE_TIMING_HOST_ONLY, VLLM_TPU_DETOK_PRIME_SUFFIX,
+# VLLM_TPU_SEGMENT_TOKENIZE, the Raiden host-store tuning (TPU_RAIDEN_*) and
+# the KV offload limits (VLLM_TPU_OFFLOAD_*). They come back with their
+# readers (the Raiden keys in draft #4349, the shared features in #4350).
 SERVED: dict[str, str] = {
     "MOE_FUSED_EP_KERNEL_IMPL": "v2",
     "MOE_REQUANTIZE_BLOCK_SIZE": "128",
     "ONEHOT_MOE_PERMUTE_THRESHOLD": "2048",
     "RAGGED_GATHER_REDUCE_VERSION": "v2",
-    "TPU_COMPACT_NEW_REQ_TOKENS": "1",
     "TPU_DRAFT_DCP_PAIR_MERGE": "1",
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": "1",
     "TPU_FP8_LM_HEAD": "1",
@@ -102,11 +108,6 @@ SERVED: dict[str, str] = {
     "TPU_MOE_TC_COMBINE": "1",
     "TPU_MOE_TC_COMBINE_V2": "1",
     "TPU_MOE_VALID_COUNT_FROM_SORT": "1",
-    "TPU_RAIDEN_FLUSH_REAL_REUSE": "1",
-    "TPU_RAIDEN_LRU_REFRESH": "2",
-    "TPU_RAIDEN_STAGED_RESCUE": "1",
-    "TPU_RAIDEN_STAGED_RESCUE_SPLIT": "1",
-    "TPU_RELEASE_JAX_CACHES": "1",
     "TPU_REUSE_UNCHANGED_BLOCK_TABLES": "1",
     "TPU_SAMPLER_TOP_P_KERNEL": "1",
     "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": "1",
@@ -128,15 +129,10 @@ SERVED: dict[str, str] = {
     "TPU_TP_QAR_MIN_TOKENS": "1024",
     "USE_MOE_FUSED_EP_KERNEL": "1",
     "USE_MOE_SPARSE_CORE": "1",
-    "VLLM_TPU_DETOK_PRIME_SUFFIX": "1",
-    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": "12",
-    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB": "16",
-    "VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH": "1",
     "VLLM_TPU_PREFILL_DECODE_CADENCE": "24",
     "VLLM_TPU_PREFILL_SPACING_FRAC": "0.7",
     "VLLM_TPU_PREFILL_SPACING_MIN_TOKENS": "8192",
     "VLLM_TPU_PREFILL_TPOT_TARGET_MS": "22",
-    "VLLM_TPU_SEGMENT_TOKENIZE": "1",
 }
 
 # Profile name -> the settings it changes (None: back to the parser default).
@@ -147,9 +143,6 @@ PROFILE_SETTINGS: dict[str, dict[str, str | None]] = {
         "TPU_GMM_V2_K1_BODY": None,
         "TPU_GMM_V2_K1_PIPE_BUCKETS": None,
         "TPU_GMM_V2_PREFILL_TILES": "256:128/256@12288",
-        "TPU_HOST_SAMPLING_PARAMS_REUSE": "1",
-        "TPU_HOST_STAGE_TIMING_HOST_ONLY": "1",
-        "TPU_HOST_TOKEN_PADDING_REUSE": "1",
         "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS": "32",
         "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": "1",
         "TPU_MINIMAX_M3_FP8_CAST_IN_TORCH": "1",
@@ -178,8 +171,6 @@ PROFILE_SETTINGS: dict[str, dict[str, str | None]] = {
         "TPU_MOE_TP_DENSE_FP4_BD2": "1",
         "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS": "24",
         "TPU_MOE_VALID_COUNT_FROM_SORT": None,
-        "TPU_RAIDEN_LRU_REFRESH": None,
-        "TPU_RELEASE_JAX_CACHES": None,
         "TPU_SC_RAGGED_GATHER_EVEN_SPLIT": None,
         "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS": None,
         "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS": None,
