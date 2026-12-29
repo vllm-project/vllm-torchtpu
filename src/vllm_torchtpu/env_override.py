@@ -222,6 +222,15 @@ if envs.TPU_ASYNC_ALL_TO_ALL and not _user_has_flag(
 ):
     _libtpu_extra_args.append("--xla_tpu_enable_async_all_to_all=true")
 
+# --xla_sc_enable_{tile,scs}_overlays=false: SparseCore programs keep their
+# code resident. With overlays each SparseCore call of the DeepSeek-V4.1 decode
+# step waited 1-4 us for its program's code between its call and its start
+# (~40-50 us per decode step on the 40-layer twin).
+if envs.TPU_SPARSECORE_RESIDENT_CODE:
+    for _flag_name in ("--xla_sc_enable_tile_overlays", "--xla_sc_enable_scs_overlays"):
+        if not _user_has_flag(_flag_name):
+            _libtpu_extra_args.append(f"{_flag_name}=false")
+
 if _libtpu_extra_args:
     _assembled = " ".join(_libtpu_extra_args)
     if _existing_libtpu_args:
