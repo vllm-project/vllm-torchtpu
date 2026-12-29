@@ -130,8 +130,15 @@ def make_runner(
     r.block_size = BLOCK
     r.uses_mrope = False
     r.supports_mm_inputs = False
+    # As vLLM's runner sets them up without multimodal inputs: no encoder
+    # budget, so no encoder HBM reserve.
+    r.is_multimodal_pruning_enabled = False
+    r.requires_sequential_video_encoding = False
+    r.mm_budget = None
     r.lora_config = None
     r.speculative_config = None
+    # No drafter, as without a speculative config: no draft HBM reserves.
+    r.drafter = None
     r.reorder_batch_threshold = 1
     r._pcp_enabled = False
     r._mtp_enabled = False
