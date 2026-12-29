@@ -1102,6 +1102,15 @@ def sparse_mla_write_unified_kv_shard(
     )
 
 
+def _isolate_read_only_gather(
+    ql_nope: jax.Array, topk_idx: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    # Tie the prefix indices to this cycle's query. Otherwise CSE can reuse
+    # the writer's gather and keep every layer's output live across cycles.
+    # Leave the KV pool out of the barrier to preserve in-place updates.
+    return jax.lax.optimization_barrier((ql_nope, topk_idx))
+
+
 def sparse_mla_attention_unified(
     ql_nope: jax.Array,
     q_pe: jax.Array,
@@ -1270,6 +1279,8 @@ def sparse_mla_attention_unified(
                 local_topk_idx = kv_cache_utils.build_causal_window_indices(
                     q_n.shape[0], s_len, q_loc, window_size
                 )
+            elif skip_kv_update:
+                q_n, local_topk_idx = _isolate_read_only_gather(q_n, local_topk_idx)
             raw_kv_lens = (
                 jnp.sum(local_topk_idx >= 0, axis=-1).astype(jnp.int32)
                 if return_gathered_kv
@@ -1568,6 +1579,8 @@ def sparse_mla_attention_dcp_unified(
                 interleave_size=interleave_size,
                 dcp_axis_name=dcp_axis_name,
             )
+        else:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
         raw_kv_lens = (
             jnp.sum(topk_idx >= 0, axis=-1).astype(jnp.int32)
             if return_gathered_kv
@@ -2814,6 +2827,8 @@ def sparse_mla_attention(
             topk_idx = kv_cache_utils.build_causal_window_indices(
                 ql_nope.shape[0], seq_lens_, query_start_loc_, window_size
             )
+        elif skip_kv_update:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
 
         # Opt-in masked-dense routing builds Q inside each device branch.
         if (
@@ -3088,6 +3103,8 @@ def sparse_mla_attention_dcp(
                 dcp_axis_name=dcp_axis_name,
                 num_seqs=request_distribution_[2],
             )
+        else:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
 
         # A rank owning none of a token's top-k still has to be handed one
         # valid entry: the kernel derives `kv_len` from the `-1` tail and

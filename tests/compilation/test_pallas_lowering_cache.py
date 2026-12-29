@@ -907,3 +907,145 @@ def test_kernel_reload_clears_pallas_lowering_cache():
     assert len(pallas_lowering_cache._MOSAIC_CACHE) == 0
     assert len(pallas_lowering_cache._JAXPR_DIGEST_CACHE) == 0
     assert pallas_lowering_cache.get_pallas_lowering_cache_stats()["mosaic_hits"] == 0
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2], ids=["local", "dcp"])
+@pytest.mark.parametrize("unified", [True, False], ids=["unified", "split"])
+def test_read_only_prefix_gathers_survive_cse(
+    monkeypatch, isolated_jax_hooks, dcp_size, unified
+):
+    """A re-gather must stay local to its cycle even with identical Mosaic code."""
+    from jaxlib.mlir import ir, passmanager
+    from jaxlib.mlir.dialects import func
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import DCP_AXIS_NAME
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+        KVCacheLayout,
+        KVCacheType,
+        SparseMLAKVCacheSpec,
+    )
+    from vllm_torchtpu.layers.core import attention_interface as mla
+
+    monkeypatch.setattr(envs, "TPU_PALLAS_LOWERING_CACHE", True)
+    monkeypatch.setattr(envs, "TPU_DCP_MLA_TOPK_CAP", 0)
+    tokens, chunk = 192, 64
+    monkeypatch.setattr(envs, "TPU_SPARSE_MLA_CHUNK_TOKENS", chunk)
+    pallas_lowering_cache.patch_pallas_lowering_cache()
+    mesh = AbstractMesh(
+        (dcp_size,),
+        (DCP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", 1, "tpu"),
+    )
+
+    def cache_spec(kind, dim, rope_dim=0):
+        return SparseMLAKVCacheSpec.create(
+            kind, KVCacheLayout.SPARSECORE, 16, 1024, dim, rope_dim=rope_dim
+        )
+
+    specs = (
+        (cache_spec(KVCacheType.UNIFIED, 576, 64),)
+        if unified
+        else (cache_spec(KVCacheType.NOPE, 512), cache_spec(KVCacheType.ROPE, 64))
+    )
+    if dcp_size > 1:
+        fn = (
+            mla.sparse_mla_attention_dcp_unified
+            if unified
+            else mla.sparse_mla_attention_dcp
+        )
+        options = {"dcp_size": dcp_size, "interleave_size": 4}
+    else:
+        fn = mla.sparse_mla_attention_unified if unified else mla.sparse_mla_attention
+        # Match Top-K masking on both calls so it cannot prevent CSE by itself.
+        options = {"return_lse": True}
+
+    def lower(read_only):
+        def attention(*args):
+            # Inline nested jits so each shard body is one block of StableHLO.
+            with jax.disable_jit():
+                return fn(
+                    *args,
+                    mesh,
+                    *specs,
+                    tune_glm52=True,
+                    skip_kv_update=read_only,
+                    **options,
+                )
+
+        shape = jax.ShapeDtypeStruct
+        traced = jax.jit(attention).trace(
+            shape((tokens, 64, 512), jnp.bfloat16),
+            shape((tokens, 64, 64), jnp.bfloat16),
+            None if read_only else shape((tokens, 512), jnp.float8_e4m3fn),
+            None if read_only else shape((tokens, 64), jnp.float8_e4m3fn),
+            *(
+                shape((dcp_size * spec.num_pages, *spec.shape[1:]), spec.jax_dtype)
+                for spec in specs
+            ),
+            shape((dcp_size * tokens, 2048), jnp.int32),
+            None if read_only and dcp_size > 1 else shape((8,), jnp.int32),
+            shape((32,), jnp.int32),
+            shape((9,), jnp.int32),
+            shape((3,), jnp.int32),
+        )
+        module = traced.lower(
+            lowering_platforms=("tpu",),
+            _private_parameters=mlir.LoweringParameters(
+                for_export=True, export_ignore_forward_compatibility=True
+            ),
+        ).compiler_ir()
+        return ir.Module.parse(str(module))
+
+    def shard(module):
+        main = next(
+            op for op in module.body.operations if op.operation.name == "func.func"
+        )
+        for op in main.entry_block.operations:
+            if op.operation.name == "sdy.manual_computation":
+                return op.regions[0].blocks[0]
+        return main.entry_block  # Single-device mesh.
+
+    def inline(block, inputs):
+        values = dict(zip(block.arguments, inputs, strict=True))
+        for op in block.operations:
+            operands = [values[v] for v in op.operands]
+            if op.operation.name in ("sdy.return", "func.return"):
+                return operands
+            cloned = op.operation.clone()
+            for i, value in enumerate(operands):
+                cloned.operands[i] = value
+            values.update(zip(op.results, cloned.results, strict=True))
+        raise AssertionError("missing shard return")
+
+    with use_abstract_mesh(mesh), mlir.make_ir_context(), ir.Location.unknown():
+        source, prefix = lower(False), lower(True)
+        assert pallas_lowering_cache.get_pallas_lowering_cache_stats()["mosaic_hits"]
+        write, read = shard(source), shard(prefix)
+        # Inline one layer across two cycles. The second Q depends on the
+        # first MLA, while both gathers share the updated Bank A and Top-K.
+        with ir.InsertionPoint(source.body):
+
+            @func.FuncOp.from_py_func(*(v.type for v in write.arguments))
+            def loop(q, pe, *inputs):
+                *kv, q, _ = inline(write, (q, pe, *inputs))
+                ids, _, blocks, starts, dist = inputs[-5:]
+                return inline(read, (q, pe, *kv, ids, blocks, starts, dist))
+
+        def gather_configs():
+            return [
+                op.attributes["backend_config"]
+                for op in loop.func_op.entry_block.operations
+                if "kernel_name" in op.attributes
+                and op.attributes["kernel_name"].value.startswith("sc_native_sc_gather")
+            ]
+
+        source.operation.verify()
+        configs = gather_configs()
+        before = len(configs)
+        assert before == 2 * (tokens // chunk)
+        assert len(set(configs)) == 1  # No incidental debug differences prevent CSE.
+        passmanager.PassManager.parse("builtin.module(cse)").run(source.operation)
+        source.operation.verify()
+        after = len(gather_configs())
+        assert after == before

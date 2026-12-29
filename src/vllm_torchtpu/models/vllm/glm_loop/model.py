@@ -83,12 +83,12 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
 )
 from vllm_torchtpu.utils import fresh_buffer
 
-# On PP=1 (shared prefill + decode/verify engine), limit cross-cycle HBM
-# gathered-KV caching to decode/verify buckets (matching the 64-token backbone
-# trace partition of TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS) so T=1024 prefill does
-# not retain 28 layers x 1.125 GiB in HBM. Folded PP=4 middle stages cache up
-# to max_num_batched_tokens using their otherwise-idle HBM headroom.
-_PP1_SHARE_GATHER_KV_MAX_TOKENS = 64
+# At 100K average KV, 16-chip DP16/DCP2 fits about 23 sequences per DP rank.
+# With MTP=5, 23 * 6 = 138 tokens round up to T=160. Across 28 loop layers,
+# 160 * 2048 * 640 B (including RoPE padding) * 28 is 5.47 GiB/core, within
+# the 9.47 GiB headroom at 90% utilization. Re-gather at larger PP=1 buckets
+# (e.g. 512/1024). Folded PP=4 stages have a separate HBM budget.
+_PP1_SHARE_GATHER_KV_MAX_TOKENS = 160
 _LOOP_GKV_PREFIX = "_loop_gkv_"
 _LOOP_GKV_SLOTS = 8
 

@@ -380,10 +380,9 @@ def test_pp4_pingpong_interleaved_matches_pp1(stage):
     torch.testing.assert_close(s3(None, pos_b, out_2b_b), expected_b)
 
 
-@torch.no_grad()
-def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatch):
-    """Interleaved PP4 Phase 0 visits must not clobber mb0's gathered KV, and
-    PP=1 gates cross-cycle caching to <= 64-token buckets."""
+@pytest.fixture
+def gathered_kv_log(stage, monkeypatch):
+    """Record the Cycle-0 buffers visible to each Cycle-1 attention layer."""
     consumed_log: list[tuple[int, torch.Tensor | None]] = []
 
     class _MockMlaLeaf:
@@ -468,13 +467,19 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatc
     monkeypatch.setattr(model, "DeepseekV2DecoderLayer", _MockSourceLayer)
     monkeypatch.setattr(model, "DeepseekV2MLAAttention", _MockAttn)
     monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", _MockLaterAttn)
+    return consumed_log
 
-    # 1. PP=4 ping-pong isolation: Phase0(A) -> Phase0(B) -> Phase1(A) -> Phase1(B)
-    s1 = stage(1, max_tokens=128)
+
+@torch.no_grad()
+def test_pp4_pingpong_gathered_kv_isolated(stage, gathered_kv_log):
+    """Interleaved PP4 Phase 0 visits must not clobber mb0's gathered KV."""
+    consumed_log = gathered_kv_log
+
+    s1 = stage(1, max_tokens=1024)
     assert len(s1.model._local_loop_source_mlas) == 2
-    pos_a = torch.arange(1, 17)  # 16 rows (8-aligned)
+    pos_a = torch.arange(1, 1025)  # PP4 also shares above the PP=1 limit.
     pos_b = torch.arange(20, 28)  # 8 rows (8-aligned)
-    in_a = _pack(torch.ones((16, 4)))
+    in_a = _pack(torch.ones((len(pos_a), 4)))
     in_b = _pack(torch.ones((8, 4)) * 2)
 
     out_0a, saved_topk_a = s1.forward_pp4_phase0(None, pos_a, in_a)
@@ -494,7 +499,7 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatc
         assert "_captured_loop_gathered_kv" not in mla.__dict__
 
     consumed_log.clear()
-    s1.model.restore_pp4_topk(saved_topk_a, 16)
+    s1.model.restore_pp4_topk(saved_topk_a, len(pos_a))
     p1_in_a = _pack(_sum(out_0a), out_0a)
     p1_in_a.tensors.update(saved_gkv_a)
     s1.forward_pp4_phase1(pos_a, p1_in_a)
@@ -505,20 +510,27 @@ def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(stage, monkeypatc
     s1.forward_pp4_phase1(pos_b, p1_in_b)
 
     assert [slot for slot, _ in consumed_log] == [10, 11, 10, 11]
-    assert consumed_log[0][1] is not None and consumed_log[0][1].shape[0] == 16
+    assert consumed_log[0][1] is not None and consumed_log[0][1].shape[0] == len(pos_a)
     assert int(consumed_log[0][1][0, 0, 0]) == 1 * 100 + 4
     assert consumed_log[2][1] is not None and consumed_log[2][1].shape[0] == 8
     assert int(consumed_log[2][1][0, 0, 0]) == 20 * 100 + 4
 
-    # 2. PP=1 token bucket gate: T=48 caches gathered KV, T=128 (>64) skips caching.
-    pp1 = stage(0, 1, max_tokens=128)
-    consumed_log.clear()
-    pp1(None, torch.arange(48), inputs_embeds=torch.ones((48, 4)))
-    assert len(consumed_log) == 6 and all(t is not None for _, t in consumed_log)
 
-    consumed_log.clear()
-    pp1(None, torch.arange(128), inputs_embeds=torch.ones((128, 4)))
-    assert len(consumed_log) == 6 and all(t is None for _, t in consumed_log)
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("tokens", [48, 160, 161, 168, 1024])
+@torch.no_grad()
+def test_pp1_gathered_kv_token_gate(
+    stage, gathered_kv_log, monkeypatch, tokens, enabled
+):
+    monkeypatch.setattr(model.envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", enabled)
+    pp1 = stage(0, 1, max_tokens=tokens)
+    pp1(None, torch.arange(tokens), inputs_embeds=torch.ones((tokens, 4)))
+    assert len(gathered_kv_log) == 6
+    expected = enabled and tokens <= 160
+    assert all((kv is not None) == expected for _, kv in gathered_kv_log)
+    for mla in pp1.model._local_loop_source_mlas:
+        assert "_capture_loop_gathered_kv" not in mla.__dict__
+        assert "_captured_loop_gathered_kv" not in mla.__dict__
 
 
 @torch.no_grad()
