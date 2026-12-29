@@ -610,6 +610,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._fused_wo_b = False
         # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
         self._oproj_pairs_op = None
+        # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
+        self._qb_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -1567,7 +1569,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 if swa_row_slots is not None
                 else None
             )
-        if self._fused_preprocess:
+        if self._qb_pairs_op is not None:
+            q = self._qb_pairs_op(
+                qr,
+                self.wq_b.weight,
+                self.wq_b.weight_scale.reshape(1, -1),
+                self._wq_b_head,
+                self._rope_rows(positions),
+                self._qb_pair_rank,
+            )
+        elif self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
             q = preprocess_ops.qb_rope()(
                 qr, self.wq_b.weight, self.wq_b.weight_scale, self._rope_rows(positions)
@@ -2001,6 +2012,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._q_projection_rope_op = None
         if self._oproj_pairs_op is not None:
             self._stage_oproj_head()
+        if self._qb_pairs_op is not None:
+            self._stage_qb_head()
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
@@ -2092,6 +2105,30 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if head.device.type == "tpu":
             synchronize_tensors([head])
         self.register_buffer("_wo_a_head", head, persistent=False)
+
+    def pair_q_projection(self) -> None:
+        """Split decode steps' fused Q-B projection with the chip-mate
+        (``preprocess_ops.build_qb_rope_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_preprocess:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_QB_CHIP_SPLIT=1 needs the "
+                "fused TP1 Q-B projection (CSA2 FP8 KV)"
+            )
+        self.register_buffer(
+            "_qb_pair_rank", self._chip_pair_rank(self.wq_b.weight), persistent=False
+        )
+        self._qb_pairs_op = preprocess_ops.build_qb_rope_pairs()
+        self._stage_qb_head()
+
+    def _stage_qb_head(self) -> None:
+        """The paired Q-B kernel's ``head``: a copy of this core's half's
+        first head pairs, rebuilt whenever wq_b is (re)loaded or paired."""
+        half = csa2_adapter.chip_pair_ids()[1]
+        head = preprocess_ops.qb_rope_pair_head(self.wq_b.weight, half)
+        if head.device.type == "tpu":
+            synchronize_tensors([head])
+        self.register_buffer("_wq_b_head", head, persistent=False)
 
     def _flip_compressor_weight(self):
         """Store the compressor projection as (k, n) for the fused kernel.

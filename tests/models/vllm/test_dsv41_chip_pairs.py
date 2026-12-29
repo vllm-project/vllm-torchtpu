@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The static chip-pair table the paired output projection selects from."""
+"""The static chip-pair table and staged heads of the chip-pair kernels."""
 
 from types import SimpleNamespace
 
@@ -8,6 +8,10 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from vllm_torchtpu.kernels.attention_preprocessing import qb_rope
+from vllm_torchtpu.kernels.attention_preprocessing.tuned_block_sizes import (
+    QB_RESIDENT_HEAD_PAIRS,
+)
 from vllm_torchtpu.kernels.collectives.util import chip_mate
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.models.vllm.deepseek_v41.common.chip_groups import (
@@ -67,3 +71,22 @@ def test_pair_head_columns_are_each_halfs_first_groups():
         (0, output_projection.PAIR_HEAD_GROUPS * width),
         (4 * width, (4 + output_projection.PAIR_HEAD_GROUPS) * width),
     ]
+
+
+def test_qb_pair_head_columns_are_each_halfs_first_pairs():
+    pair = 2 * 512
+    heads = [qb_rope.pair_head_columns(1280, 64, half) for half in (0, 1)]
+    assert heads == [
+        (0, QB_RESIDENT_HEAD_PAIRS * pair),
+        (32 * 512, 32 * 512 + QB_RESIDENT_HEAD_PAIRS * pair),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "paired"),
+    [(1, True), (10, True), (40, True), (64, True), (65, False), (128, False)],
+)
+def test_qb_pairs_up_to_64_rows(rows, paired):
+    qr = jax.ShapeDtypeStruct((rows, 1280), jnp.bfloat16)
+    weight = jax.ShapeDtypeStruct((1280, 64 * 512), jnp.float8_e4m3fn)
+    assert qb_rope.is_pair_supported(qr, weight) == paired

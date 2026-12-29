@@ -692,8 +692,9 @@ def project_out(
 
 def chip_pair_table() -> tuple[tuple[int, int], ...]:
     """(the chip-mate's EP mesh index, the rank's half) of every EP mesh
-    index: the static table ``build_project_out_pairs`` selects a rank's
-    entry from."""
+    index: the static table the ops that split work over a chip's two cores
+    (``build_project_out_pairs``, ``preprocess_ops.build_qb_rope_pairs``)
+    select a rank's entry from."""
     from ..common.chip_groups import ep_mesh_and_chip_groups, pair_table
 
     _, groups = ep_mesh_and_chip_groups()

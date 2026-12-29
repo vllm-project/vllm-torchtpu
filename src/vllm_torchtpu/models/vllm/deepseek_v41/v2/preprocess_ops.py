@@ -186,6 +186,96 @@ def qb_rope() -> Any:
     return _get("qb_rope", lambda: (_qb, _qb_fake))
 
 
+def _qb_pairs(
+    qr: jax.Array,
+    weight: jax.Array,
+    weight_scale: jax.Array,
+    weight_head: jax.Array,
+    rope_rows: jax.Array,
+    rank: jax.Array,
+    *,
+    pairs: tuple[tuple[int, int], ...],
+) -> jax.Array:
+    # One EP rank's ``_qb``; in decode-sized steps the work is split with the
+    # chip-mate ``pairs`` names for ``rank``. Every rank runs the same token
+    # bucket under DP+EP lockstep, so both cores of a pair take the same
+    # branch. ``weight_head`` is this core's half's head
+    # (``qb_rope_pair_head``), which the single-core kernel does not read.
+    weight_scale = weight_scale.reshape(-1)
+    if qb_kernel.is_pair_supported(qr, weight, _HEAD_DIM):
+        return qb_kernel.fused_qb_rope_pair(
+            qr,
+            weight,
+            weight_scale,
+            rope_rows,
+            rank.reshape(-1),
+            head_dim=_HEAD_DIM,
+            head=weight_head,
+            chip_pairs=pairs,
+        )
+    return _qb(qr, weight, weight_scale, rope_rows)
+
+
+# One op for every layer and token bucket; never evicted, or a rebuilt op
+# would re-register the same op name while serving.
+@functools.cache
+def build_qb_rope_pairs() -> Any:
+    """Torch op ``(qr, w, scale [1, n], w_head, rope_rows, rank [1, 1]) -> q``
+    (``w_head`` is ``qb_rope_pair_head(w, half)``):
+    ``qb_rope``, with each chip's two ranks splitting the work in decode steps
+    (TPU_DEEPSEEK_V41_QB_CHIP_SPLIT). ``rank`` is the rank's EP mesh index.
+    Every EP rank calls it in the same order. Build it outside a trace: it
+    builds the EP mesh."""
+    from ..common.chip_groups import ep_mesh_and_chip_groups
+    from .csa2_adapter import chip_pair_table
+
+    mesh, _ = ep_mesh_and_chip_groups()
+    pairs = chip_pair_table()
+    axis = mesh.axis_names[0]
+    rows = P(axis, None)
+    specs = (rows,) * 6
+    out_spec = P(axis, None, None)
+
+    # jax_op reads the annotations.
+    def qb_rope_pairs(
+        qr: jax.Array,
+        weight: jax.Array,
+        weight_scale: jax.Array,
+        weight_head: jax.Array,
+        rope_rows: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(_qb_pairs, pairs=pairs),
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=out_spec,
+            check_vma=False,
+        )(qr, weight, weight_scale, weight_head, rope_rows, rank)
+
+    op = pallas.jax_op(
+        "pallas::dsv41_qb_rope_pairs",
+        qb_rope_pairs,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_spec,
+    )
+    op.register_fake(
+        lambda qr, weight, weight_scale, weight_head, rope_rows, rank: _qb_fake(
+            qr, weight, weight_scale, rope_rows
+        )
+    )
+    return op
+
+
+def qb_rope_pair_head(weight: torch.Tensor, half: int) -> torch.Tensor:
+    """``build_qb_rope_pairs``'s ``w_head`` for the core of ``half``: a copy,
+    made at load."""
+    rank, width = weight.shape
+    first, last = qb_kernel.pair_head_columns(rank, width // _HEAD_DIM, half, _HEAD_DIM)
+    return weight[:, first:last].contiguous()
+
+
 def _compress(ratio, eps, x, weight, gamma, rows, has_prev, valid, *state_and_ring):
     if not x.shape[0]:
         state = state_and_ring[0] if state_and_ring else None
