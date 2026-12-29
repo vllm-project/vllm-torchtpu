@@ -28,10 +28,14 @@ WINDOW = 128
 def test_dp_decoder_bucket_preserves_empty_local_plan(
     monkeypatch, local_rows, peer_rows
 ):
+    from vllm_torchtpu.distributed import host_allreduce
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
 
     group = SimpleNamespace(world_size=8, cpu_group=object())
     monkeypatch.setattr(ced, "get_dp_group", lambda: group)
+    # Ranks on several hosts: the gloo all-reduce.
+    monkeypatch.setattr(host_allreduce, "_SITE_REDUCERS", {})
+    monkeypatch.setattr(host_allreduce, "usable", lambda group: False)
 
     def reduce(count, op, group):
         count.fill_(max(local_rows, peer_rows))

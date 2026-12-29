@@ -984,7 +984,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         # pyrefly: ignore[unbound-name]
         if context.dp_metadata is not None and hidden.device.type == "tpu":
             # Host bucket coordination depends only on scheduling metadata.
-            # Enqueue the encoder before Gloo waits for other DP replicas.
+            # Enqueue the encoder before waiting for the other DP replicas.
             synchronize_tensors((hidden, pre_mix, *encoder_aux), wait=False)
         plan = (
             plan_decoder_replay(

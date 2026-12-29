@@ -13,8 +13,9 @@
 # limitations under the License.
 """Element-wise max of a short int64 vector across the ranks of one host.
 
-The EP-DP lockstep runs one all-reduce of a handful of integers per engine step
-(`TPUModelRunner._dp_coordinated_step`). Over vLLM's gloo CPU group that is a
+The EP-DP lockstep runs all-reduces of a handful of integers every engine step
+(`TPUModelRunner._dp_coordinated_step`, the DSv4.1 CED decoder bucket in
+`ced.coordinate_decoder_replay`). Over vLLM's gloo CPU group each is a
 ring of loopback TCP exchanges on the serving thread of every rank. When all
 ranks share a host, each rank instead writes its vector into its own row of a
 shared memory block and reads every other row.
