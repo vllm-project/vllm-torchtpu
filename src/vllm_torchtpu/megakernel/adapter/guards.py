@@ -21,6 +21,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu import _OFFLOADING_CONNECTORS
+from vllm_torchtpu.additional_config_flags import (
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     kv_connector_names as _connector_names,
 )
@@ -310,6 +314,14 @@ def check_runner_features(
             v_cfg.aux_output_config.enabled and "routed_experts" not in features,
             "routed_experts_unsupported",
             "plugin does not declare routed-expert output",
+        ),
+        # Routing counts: the stock MoE layers count the routes, and a
+        # megakernel step doesn't run them.
+        (
+            bool(moe_routing_counts_dir(v_cfg)),
+            "routing_counts_unsupported",
+            "steps skip the stock MoE layers, where "
+            f"{MOE_ROUTING_COUNTS_DIR_KEY!r} counts the routes",
         ),
     ]
     for bad, code, detail in rules:

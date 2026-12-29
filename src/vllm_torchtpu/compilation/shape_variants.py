@@ -99,8 +99,12 @@ def _placeholder_value(node: fx.Node) -> Any:
 
 
 def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
-    values = (_placeholder_value(node) for node in _placeholder_nodes(graph))
-    return [value for value in values if value is not None]
+    values = []
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        values.append(_placeholder_value(node))
+    return values
 
 
 def _shape_env(values: Iterable[Any]) -> Any | None:
@@ -178,15 +182,8 @@ def unsupported_reason(shape_env: Any, size: int) -> str | None:
     return None
 
 
-def _meta_entry(value: Any) -> Any:
-    """A placeholder's dtype and shape, comparable across traces.
-
-    Symbolic dims compare as "?", so the token dimension matches across traces
-    but a structural difference -- a split graph whose subgraph takes one chunk
-    in one variant and two in another -- does not.
-    """
-    if value is None:
-        return None
+def _input_signature(value: Any) -> Any:
+    """One placeholder's dtype and dims, or its type if it is not a tensor."""
     if not isinstance(value, torch.Tensor):
         return type(value).__name__
     dims = tuple("?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape)
@@ -248,7 +245,10 @@ def _is_graph_input(node: fx.Node) -> bool:
     return False
 
 
-def _inputs(graph: fx.GraphModule) -> list[_Input]:
+def _input_records(graph: fx.GraphModule) -> list[_Input]:
+    """Every placeholder as an :class:`_Input`, for the match by name
+    (:func:`_input_permutation`); :func:`_inputs` is main's identity and
+    signature view of the same placeholders, for :func:`_pick_inputs`."""
     return [
         _Input(
             node.name,
@@ -261,9 +261,80 @@ def _inputs(graph: fx.GraphModule) -> list[_Input]:
 
 
 def _signature(graph: fx.GraphModule | Sequence[_Input]) -> tuple:
-    """The submodule input list, by dtype and shape."""
-    inputs = _inputs(graph) if isinstance(graph, fx.GraphModule) else graph
-    return tuple(_meta_entry(i.value) for i in inputs if i.value is not None)
+    """The submodule input list a handed-over runnable has to match.
+
+    Symbolic dims compare as "?", so the token dimension matches across traces
+    but a structural difference -- a split graph whose subgraph takes one chunk
+    in one variant and two in another -- does not.
+    """
+    inputs = _input_records(graph) if isinstance(graph, fx.GraphModule) else graph
+    return tuple(_input_signature(i.value) for i in inputs)
+
+
+def _inputs(graph: fx.GraphModule) -> tuple:
+    """Every placeholder as (identity or None, signature).
+
+    A variant that uses more of the model than another -- say a weight
+    replica for a sequence-parallel bucket -- lifts more inputs, and its own
+    sizes, so the two input lists differ beyond position. What identifies an
+    input across traces is what Dynamo recorded for it: a tensor it lifted
+    (marked ``tensor_dict``) is named after its source, uniquely within the
+    graph (``L['self'].norm.weight`` -> ``l_self_modules_norm_parameters_
+    weight_``); a size is its expression in one root symbol, which the
+    trace's ShapeEnv bound to sources. A tensor with neither -- one a split
+    subgraph receives from the subgraph before it -- is identified only by its
+    position; a size with neither (unbacked, or in two symbols) is not.
+    """
+    shape_env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def entry(node: fx.Node) -> tuple:
+        value = _placeholder_value(node)
+        identity: tuple | None = None
+        if isinstance(value, torch.Tensor):
+            if "tensor_dict" in node.meta:
+                identity = ("tensor", node.name)
+        elif isinstance(value, torch.SymInt) and shape_env is not None:
+            expr = shape_env.replace(value.node.expr)
+            if len(expr.free_symbols) == 1:
+                (root,) = expr.free_symbols
+                sources = shape_env.var_to_sources.get(root, ())
+                if sources:
+                    names = frozenset(s.name for s in sources)
+                    identity = ("size", names, str(expr.subs(root, root_name)))
+        return (identity, _input_signature(value))
+
+    return tuple(entry(n) for n in graph.graph.nodes if n.op == "placeholder")
+
+
+def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
+    """Indices of the live graph's inputs that make up a handed graph's, or
+    None when the handed graph needs one the live graph does not have.
+
+    A size matches a live size of the same expression in a root bound to any
+    of the same sources: the handed trace's guards made those sources equal,
+    so any of them holds its value.
+    """
+    tensors = {key: i for i, (key, _) in enumerate(live) if key and key[0] == "tensor"}
+    sizes = [
+        (key[1:], i) for i, (key, _) in enumerate(live) if key and key[0] == "size"
+    ]
+    positional = iter([i for i, (key, _) in enumerate(live) if key is None])
+    picks = []
+    for key, signature in handed:
+        if key is None:
+            index = None if signature == "SymInt" else next(positional, None)
+        elif key[0] == "tensor":
+            index = tensors.get(key)
+        else:
+            index = next(
+                (i for (srcs, expr), i in sizes if srcs & key[1] and expr == key[2]),
+                None,
+            )
+        if index is None or live[index][1] != signature:
+            return None
+        picks.append(index)
+    return tuple(picks) if next(positional, None) is None else None
 
 
 def _handover_inputs(inputs: Sequence[_Input]) -> tuple[tuple[str, Any], ...]:
@@ -273,7 +344,7 @@ def _handover_inputs(inputs: Sequence[_Input]) -> tuple[tuple[str, Any], ...]:
     one model may lift the same buffers in a different order, so the named
     graph inputs among them are matched by name (see :func:`_input_permutation`).
     """
-    return tuple((i.name, _meta_entry(i.value)) for i in inputs)
+    return tuple((i.name, _input_signature(i.value)) for i in inputs)
 
 
 def _named_positions(
@@ -321,12 +392,12 @@ def _intermediate_pairs(
     if len(stored_at) != len(current_at):
         return None, []
     if any(j != i for i, j in named.items()):
-        sizes = Counter(_meta_entry(stored[i].value) for i in stored_at)
+        sizes = Counter(_input_signature(stored[i].value) for i in stored_at)
         ambiguous = [meta for meta, size in sizes.items() if size > 1]
         if ambiguous:
             return None, ambiguous
     for i, j in zip(stored_at, current_at):
-        if _meta_entry(stored[i].value) != _meta_entry(current[j].value):
+        if _input_signature(stored[i].value) != _input_signature(current[j].value):
             return None, []
     return dict(zip(stored_at, current_at)), []
 
@@ -414,7 +485,7 @@ def _int_input_sources(graph_input: _Input) -> list[str]:
 
 def _describe_input(graph_input: _Input) -> str:
     value = graph_input.value
-    parts = [f"{graph_input.name} {_meta_entry(value)}"]
+    parts = [f"{graph_input.name} {_input_signature(value)}"]
     if isinstance(value, torch.SymInt):
         parts.append(f"expr={value.node.expr}")
     source = _input_source(graph_input) or _symbol_sources(value)
@@ -513,7 +584,9 @@ def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
     )
     for meta in ambiguous:
         names = [
-            i.name for i in stored if not i.graph_input and _meta_entry(i.value) == meta
+            i.name
+            for i in stored
+            if not i.graph_input and _input_signature(i.value) == meta
         ]
         more = len(names) - _NAMED_INPUTS_SHOWN
         delta += (
@@ -542,19 +615,214 @@ def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
 def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
     return ShapeSpecializationError(
         f"{key} was compiled by another trace of this model whose inputs "
-        f"cannot be matched to this trace's ({delta}): named graph inputs are "
-        "matched by name and intermediates in their order by dtype and shape, "
-        "unless named inputs moved while intermediates share both, and "
-        "failing that every input by position unless an input moved. "
-        "Either the graph is split, so its subgraph boundaries move with the "
-        "specialization, or the two "
-        "sides of a token-count branch lift different buffers; a bucket cannot "
-        "be handed between such traces. A split comes from "
+        f"differ from this trace's and cannot be matched to them ({delta}): "
+        "named graph inputs are matched by name and intermediates in their "
+        "order by dtype and shape, unless named inputs moved while "
+        "intermediates share both, and failing that every input by position "
+        "unless an input moved; SymInts are also matched by the source of "
+        "their root symbol, ones this trace dropped are bound to the bucket "
+        "size, and a live graph with more inputs is picked from by name. "
+        "The live graph may take more inputs than the handed one, but not "
+        "fewer. Either the graph is split, so its subgraph boundaries move "
+        "with the specialization, or the two sides of a token-count branch "
+        "lift buffers the live one lacks; a bucket cannot be handed between "
+        "such traces. A split comes from "
         "compilation_config.splitting_ops (boundaries declared by the model's "
         "config hook or the caller, or the RPA boundaries TPU_KERNEL_ITER_MODE "
         "adds): drop those boundaries, or give both sides of the branch the "
         "same inputs, to serve this model."
     )
+
+
+def _symint_sources(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: ``(root_source, expr_str)`` for a sourced SymInt, else None.
+
+    Resolves through ``ShapeEnv`` replacements so symbol identity survives traces.
+    """
+    env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def source(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) != 1:
+            return None
+        (root,) = free
+        sources = env.var_to_sources.get(root)
+        if not sources:
+            return None
+        return (sources[0].name, str(expr.subs(root, root_name)))
+
+    return tuple(source(value) for value in _placeholder_values(graph))
+
+
+def symint_permutation(
+    old: tuple[tuple, tuple], new: tuple[tuple, tuple]
+) -> list[int] | None:
+    """Map old indices to new if only sourced SymInt positions differ, else None."""
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    if len(old_sig) != len(new_sig):
+        return None
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    keys = [old_srcs[i] for i in old_ints]
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if (
+        any(key is None for key in keys)
+        or None in new_by_key
+        or len(set(keys)) != len(keys)
+        or len(new_by_key) != len(new_ints)
+        or set(keys) != set(new_by_key)
+    ):
+        return None
+    perm = [0] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        perm[o] = n
+    for o in old_ints:
+        perm[o] = new_by_key[old_srcs[o]]
+    return perm
+
+
+def _symint_exprs(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: ``(root, expr)`` for a sourced/constant SymInt, else None.
+
+    Keeps live SymPy expressions to avoid round-tripping ``FloorDiv`` via ``str``.
+    """
+    env = trace_shape_env(graph)
+
+    def expr_for(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) == 0:
+            return (None, expr)
+        if len(free) != 1:
+            return None
+        (root,) = free
+        if not env.var_to_sources.get(root):
+            return None
+        return (root, expr)
+
+    return tuple(expr_for(value) for value in _placeholder_values(graph))
+
+
+def _symint_bucket_plan(
+    old: tuple[tuple, tuple],
+    new: tuple[tuple, tuple],
+    size: int,
+    old_exprs: tuple,
+) -> list[tuple[bool, int]] | None:
+    """Map ``new`` args to ``old`` as ``(is_arg, value)`` when SymInts are dropped.
+
+    Non-SymInts match in order; kept SymInts match by source; dropped ones use ``size``.
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
+    if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
+        return None
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if len(new_by_key) != len(new_ints):
+        return None
+    plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        plan[o] = (True, n)
+    for o in old_ints:
+        src = old_srcs[o]
+        if src is not None and src in new_by_key:
+            plan[o] = (True, new_by_key[src])
+            continue
+        if old_exprs[o] is None:
+            return None
+        try:
+            root, expr = old_exprs[o]
+            val = expr if root is None else expr.subs(root, int(size))
+            if not val.is_number:
+                return None
+            plan[o] = (False, int(val))
+        except Exception:
+            return None
+    return plan
+
+
+def _symints_agree(perm: Sequence[int], sources: tuple, new_sources: tuple) -> bool:
+    """Whether every pair :func:`_input_permutation` made reads the same root
+    source in both traces (see :func:`_symint_sources`), as main requires.
+
+    Two sizes read from different sources take different values at run time,
+    however the two placeholders are named or wherever they sit. A SymInt
+    with a source paired with one without (unbacked, or with no single
+    sourced root) is no match either: main refuses that pair, and so does
+    this. Inputs other than SymInts have no source on either side.
+    """
+    return all(sources[i] == new_sources[j] for i, j in enumerate(perm))
+
+
+def _other_inputs_keep_their_order(
+    stored: Sequence[_Input], current: Sequence[_Input]
+) -> bool:
+    """Whether the inputs other than SymInts keep their relative order.
+
+    :func:`symint_permutation` and :func:`_symint_bucket_plan` match those
+    inputs by position, dtype and shape, which is a wrong call when named
+    graph inputs of the same dtype and shape swapped. So, as in the positional
+    fallback of :func:`_input_permutation`, they apply only when no named
+    input is found by name at another position or where the other trace has
+    an intermediate.
+    """
+
+    def others(inputs: Sequence[_Input]) -> list[_Input]:
+        return [i for i in inputs if not isinstance(i.value, torch.SymInt)]
+
+    old, new = others(stored), others(current)
+    if len(old) != len(new):
+        return False
+    new_names = {i.name for i in new if i.graph_input}
+    for a, b in zip(old, new):
+        if a.graph_input != b.graph_input:
+            return False
+        if a.graph_input and a.name != b.name and a.name in new_names:
+            return False
+    return True
+
+
+def _picks_keep_named_inputs(
+    stored: Sequence[_Input] | None,
+    current: Sequence[_Input] | None,
+    picks: Sequence[int],
+) -> bool:
+    """Whether :func:`_pick_inputs` gave every input other than a SymInt the
+    input of the same kind in the live graph: a named graph input the live
+    input of the same name, an intermediate an intermediate.
+
+    _pick_inputs names only a tensor Dynamo marked ``tensor_dict`` and takes
+    every other tensor by position, as the positional fallback of
+    :func:`_input_permutation` does; this refuses a pick that would pass a
+    named input another one's argument, which that fallback refuses too.
+    Without the records (a graph that is not a GraphModule) it stands aside.
+    """
+    if stored is None or current is None:
+        return True
+    for old, new in ((stored[h], current[i]) for h, i in enumerate(picks)):
+        if isinstance(old.value, torch.SymInt):
+            continue
+        if old.graph_input != new.graph_input:
+            return False
+        if old.graph_input and old.name != new.name:
+            return False
+    return True
 
 
 def graph_signature(graph: fx.GraphModule) -> tuple:
@@ -586,22 +854,35 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], list[_Input]]
+            tuple[str | None, str],
+            tuple[Callable[..., Any], tuple, tuple, tuple, tuple, list[_Input] | None],
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
 
     def get(
-        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+        self,
+        cache_dir: str | None,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None = None,
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, stored_inputs = found
-        current_inputs = _inputs(graph)
-        perm = _input_permutation(stored_inputs, current_inputs)
-        if perm is None:
-            raise _handover_error(key, _input_delta(stored_inputs, current_inputs))
+        runnable, _, sources, _, _, stored_inputs = found
+        current_inputs = (
+            _input_records(graph)
+            if stored_inputs is not None and isinstance(graph, fx.GraphModule)
+            else None
+        )
+        if (
+            stored_inputs is None
+            or current_inputs is None
+            or (perm := _input_permutation(stored_inputs, current_inputs)) is None
+            or not _symints_agree(perm, sources, _symint_sources(graph))
+        ):
+            return self._adopt_by_symint_source(key, graph, size, found, current_inputs)
         if perm == list(range(len(perm))):
             return runnable
         moved = [stored_inputs[i].name for i, j in enumerate(perm) if j != i]
@@ -621,6 +902,111 @@ class BucketExecutables:
 
         return reordered
 
+    def _adopt_by_symint_source(
+        self,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None,
+        found: tuple,
+        current_inputs: list[_Input] | None,
+    ) -> Callable[..., Any]:
+        """Main's handover, when the match by name and position
+        (:func:`_input_permutation`) cannot hand the bucket over: identical
+        inputs, SymInts that only moved (permuted by their root sources), with
+        a fixed bucket size the SymInts this trace dropped (bound to their
+        value at that size), and a live graph with more inputs (the handed
+        graph's picked by name, :func:`_pick_inputs`). The first three match
+        every other input by position, dtype and shape, so they apply only
+        while those keep their order (:func:`_other_inputs_keep_their_order`);
+        the pick must give each named input its own name
+        (:func:`_picks_keep_named_inputs`). Raises the handover refusal when
+        nothing applies.
+        """
+        runnable, signature, sources, exprs, inputs, stored_inputs = found
+        keep = (
+            stored_inputs is None
+            or current_inputs is None
+            or _other_inputs_keep_their_order(stored_inputs, current_inputs)
+        )
+        new_signature = _signature(graph)
+        new_sources = _symint_sources(graph)
+        if keep and signature == new_signature and sources == new_sources:
+            return runnable
+        perm = (
+            symint_permutation((signature, sources), (new_signature, new_sources))
+            if keep
+            else None
+        )
+        if perm is not None:
+            moved = [
+                (o, n, sources[o]) if sources[o] is not None else (o, n)
+                for o, n in enumerate(perm)
+                if o != n
+            ]
+            logger.info(
+                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
+                "permuted (old index <- new index[, source]): %s",
+                key,
+                self.traces,
+                moved,
+            )
+
+            resolved_perm = perm
+
+            def adopted(*args: Any, **kwargs: Any) -> Any:
+                return runnable(*[args[n] for n in resolved_perm], **kwargs)
+
+            return adopted
+        if keep and size is not None:
+            plan = _symint_bucket_plan(
+                (signature, sources),
+                (new_signature, new_sources),
+                size,
+                old_exprs=exprs,
+            )
+            if plan is not None:
+                logger.info(
+                    "[shape-variants] %s adopted by trace %d with %d->%d SymInt "
+                    "placeholders bound for bucket %d",
+                    key,
+                    self.traces,
+                    sum(1 for v in signature if v == "SymInt"),
+                    sum(1 for v in new_signature if v == "SymInt"),
+                    size,
+                )
+
+                bound_plan = plan
+
+                def adapted(*args: Any, **kwargs: Any) -> Any:
+                    return runnable(
+                        *[args[v] if is_arg else v for is_arg, v in bound_plan],
+                        **kwargs,
+                    )
+
+                return adapted
+        # A variant that uses more of the model (a sequence-parallel bucket's
+        # weight replicas) lifts more inputs: pick the handed graph's by name.
+        # Lists of one length that the checks above refused differ for real.
+        picks = (
+            _pick_inputs(inputs, _inputs(graph))
+            if len(new_signature) > len(signature)
+            else None
+        )
+        if picks is not None and _picks_keep_named_inputs(
+            stored_inputs, current_inputs, picks
+        ):
+            if len(picks) == 1:
+                (index,) = picks
+                return lambda *args: runnable(args[index])
+            pick = operator.itemgetter(*picks)
+            return lambda *args: runnable(*pick(args))
+        delta = (
+            f"{signature} vs {new_signature}"
+            if stored_inputs is None or current_inputs is None
+            else _input_delta(stored_inputs, current_inputs)
+        )
+        raise _handover_error(key, delta)
+
     def put(
         self,
         cache_dir: str | None,
@@ -630,8 +1016,17 @@ class BucketExecutables:
     ) -> None:
         # The inputs' names, values and sources are kept, not just their dtypes
         # and shapes, so a refused handover can name the inputs that differ and
-        # where Dynamo read them from.
-        self._runnables[(cache_dir, key)] = (runnable, _inputs(graph))
+        # where Dynamo read them from; each SymInt's root source and expression
+        # are kept so a SymInt can be matched by source or bound to a bucket.
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _signature(graph),
+            _symint_sources(graph),
+            _symint_exprs(graph),
+            _inputs(graph),
+            # Only a GraphModule has the placeholders the records read.
+            _input_records(graph) if isinstance(graph, fx.GraphModule) else None,
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -678,7 +1073,7 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
-    ready = _session.get(cache_dir, key, graph) if _session else None
+    ready = _session.get(cache_dir, key, graph, size=size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
         return ready
