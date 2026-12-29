@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -157,7 +158,7 @@ def compresses_rows(spec: KVCacheSpec) -> bool:
         return any(compresses_rows(leaf) for leaf in iter_leaf_specs(spec))
     return (
         is_full_attention_entry(spec)
-        and not isinstance(spec, MLAAttentionSpec)
+        and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
         and isinstance(spec.tokens_per_state, int)
         and spec.tokens_per_state > 1
     )
@@ -215,7 +216,9 @@ def _pool_attention_geometry(
                 g
                 for g in candidates
                 if is_full_attention_entry(g.kv_cache_spec)
-                and not isinstance(g.kv_cache_spec, MLAAttentionSpec)
+                and not isinstance(
+                    g.kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                )
                 and g.kv_cache_spec.tokens_per_state == 1
             ),
             None,
@@ -435,7 +438,7 @@ def can_share_attention_cache(
     for spec in specs:
         if (
             not isinstance(spec, AttentionSpec)
-            or isinstance(spec, MLAAttentionSpec)
+            or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
             or spec.dtype != first.dtype
             or spec.page_size_bytes != first.page_size_bytes
         ):

@@ -35,6 +35,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
     _resolve_attention_regions,
@@ -220,7 +221,10 @@ def test_get_kv_cache_spec_emits_sliding_window_mla_spec() -> None:
         "layers.0.mla": full_mla,
         "layers.1.mla": swa_mla,
     }
-    specs = runner.get_kv_cache_spec()
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+    ):
+        specs = runner.get_kv_cache_spec()
     assert isinstance(specs["layers.0.mla"], MLAAttentionSpec)
     assert not isinstance(specs["layers.0.mla"], SlidingWindowMLASpec)
     assert isinstance(specs["layers.1.mla"], SlidingWindowMLASpec)
