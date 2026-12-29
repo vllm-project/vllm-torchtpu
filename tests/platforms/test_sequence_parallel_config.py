@@ -13,11 +13,13 @@
 # limitations under the License.
 """Tests for sequence-parallel MoE platform compilation configuration."""
 
+import importlib
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 
 @pytest.fixture(scope="module")
@@ -43,17 +45,23 @@ def configure_sp_moe():
 
 
 @pytest.mark.parametrize(
-    "tp,original,expected",
+    ("tp", "dp", "original", "expected"),
     [
-        (8, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
-        (4, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
-        (2, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
+        (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
+        (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        # _configure_sequence_parallel_moe does not read data_parallel_size;
+        # `dp` only labels the DP > 1 topologies retaining TP compile-size filtering.
+        (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
+        (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
+        (4, 4, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),
     ],
 )
-def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, original, expected):
+def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, dp, original, expected):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
         tensor_parallel_size=tp,
+        data_parallel_size=dp,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
     )
@@ -314,6 +322,254 @@ def test_dense_sp_platform_rejects_unsupported_configs(
         validate_dense_sp(_gemma4_vllm_config(**overrides))
 
 
+_TP_SHARDED = (NotImplementedError, "TP-sharded vision tower")
+
+
+@pytest.mark.parametrize(
+    ("feature", "overrides", "exc_type", "match"),
+    [
+        ("prefill", {}, None, None),
+        (
+            "prefill",
+            {"architecture": "Qwen3VLMoeForConditionalGeneration"},
+            NotImplementedError,
+            "Qwen3VLMoeForConditionalGeneration",
+        ),
+        # 1016 tokens: 127 rows per rank, below the 128 an SP bucket needs.
+        (
+            "prefill",
+            {"compile_sizes": [16, 512, 1016]},
+            ValueError,
+            "got \\[16, 512, 1016\\]",
+        ),
+        # A TP bucket above an SP one would leave the TP trace live.
+        ("prefill", {"compile_sizes": [16, 1024, 1032, 1036]}, ValueError, "1036"),
+        (
+            "prefill",
+            {"tensor_parallel_size": 1},
+            ValueError,
+            "tensor_parallel_size > 1",
+        ),
+        ("prefill", {"weight_transfer_config": object()}, NotImplementedError, "stale"),
+        ("prefill", {"quantization": "fp8"}, NotImplementedError, "'fp8'"),
+        (
+            "prefill",
+            {"quantize_on_load_prefixes": ["mlp"]},
+            NotImplementedError,
+            "\\['mlp'\\]",
+        ),
+        ("vision", {"architecture": "Qwen3VLMoeForConditionalGeneration"}, None, None),
+        (
+            "vision",
+            {"architecture": "Gemma4ForConditionalGeneration"},
+            NotImplementedError,
+            "Gemma4ForConditionalGeneration",
+        ),
+        ("vision", {"tensor_parallel_size": 1}, *_TP_SHARDED),
+        ("vision", {"pipeline_parallel_size": 2}, *_TP_SHARDED),
+        ("vision", {"mm_encoder_tp_mode": "data"}, *_TP_SHARDED),
+        (
+            "vision",
+            {"multimodal": {"language_model_only": True}},
+            ValueError,
+            "unbuilt",
+        ),
+        (
+            "vision",
+            {"multimodal": {"limit_per_prompt": {"image": 0, "video": 0}}},
+            ValueError,
+            "unbuilt",
+        ),
+        # Video alone still builds the tower.
+        ("vision", {"multimodal": {"limit_per_prompt": {"image": 0}}}, None, None),
+        ("vision", {"weight_transfer_config": object()}, NotImplementedError, "stale"),
+    ],
+)
+def test_sp_qwen3_vl_platform_validation(
+    configure_sp_moe,
+    monkeypatch: pytest.MonkeyPatch,
+    feature: str,
+    overrides: dict[str, object],
+    exc_type: type[Exception] | None,
+    match: str | None,
+) -> None:
+    del configure_sp_moe
+    from vllm.config import MultiModalConfig
+
+    from vllm_torchtpu import additional_config_flags, envs
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.platforms import tpu_platform
+
+    overrides = {
+        "architecture": "Qwen3VLForConditionalGeneration",
+        "compile_sizes": [16, 512, 1024, 2048],
+        "mm_encoder_tp_mode": "weights",
+        "multimodal": {},
+        "weight_transfer_config": None,
+        "quantization": None,
+        "quantize_on_load_prefixes": [],
+        **overrides,
+    }
+    architecture = overrides.pop("architecture")
+    quantization = overrides.pop("quantization")
+    monkeypatch.setattr(
+        envs, "QUANTIZE_ON_LOAD_PREFIXES", overrides.pop("quantize_on_load_prefixes")
+    )
+    multimodal = MultiModalConfig(
+        mm_encoder_tp_mode=overrides.pop("mm_encoder_tp_mode"),
+        **overrides.pop("multimodal"),
+    )
+    cfg = _gemma4_vllm_config(
+        enabled=False,
+        additional_config={f"tpu_sequence_parallel_{feature}": True},
+        compilation_config=SimpleNamespace(
+            compile_sizes=overrides.pop("compile_sizes")
+        ),
+        **overrides,
+    )
+    cfg.model_config.architecture = architecture
+    cfg.model_config.quantization = quantization
+    cfg.model_config.multimodal_config = multimodal
+
+    def validate() -> None:
+        # As vLLM runs them: the config hook of a registered architecture,
+        # then the platform.
+        registered = additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES
+        if architecture in registered:
+            TPUQwen3VLConfig.verify_and_update_config(cfg)
+        getattr(tpu_platform, f"_validate_sequence_parallel_{feature}")(cfg)
+
+    if exc_type is None:
+        validate()
+        return
+    with pytest.raises(exc_type, match=match):
+        validate()
+
+
+# Per feature: the upstream class whose forward it swaps, and its forward.
+_SP_PATCHES = {
+    "prefill": ("Qwen3LLMModel", "_backbone_forward"),
+    "vision": ("Qwen3_VisionTransformer", "_tower_forward"),
+}
+
+
+@pytest.mark.parametrize("feature", _SP_PATCHES)
+@pytest.mark.parametrize(
+    ("on", "architecture", "patched"),
+    [
+        (False, "Qwen3VLForConditionalGeneration", False),
+        (True, "Gemma4ForConditionalGeneration", False),
+        (True, "Qwen3VLForConditionalGeneration", True),
+    ],
+)
+def test_sp_qwen3_vl_patch_swaps_the_forward_once(
+    configure_sp_moe, monkeypatch, feature, on, architecture, patched
+) -> None:
+    del configure_sp_moe
+    from vllm.model_executor.models import qwen3_vl
+
+    module = importlib.import_module(
+        f"vllm_torchtpu.models.qwen3_vl.sequence_parallel_{feature}"
+    )
+    cls_name, forward_name = _SP_PATCHES[feature]
+    cls = getattr(qwen3_vl, cls_name)
+    upstream = cls.forward
+    monkeypatch.setattr(cls, "forward", upstream)
+    monkeypatch.setattr(module, "_UPSTREAM_FORWARD", None)
+    callback = getattr(module, f"maybe_patch_qwen3_vl_sequence_parallel_{feature}")
+    config = SimpleNamespace(additional_config={f"tpu_sequence_parallel_{feature}": on})
+    for _ in range(2):  # Both of its stages run it; the second finds it applied.
+        got = callback(SimpleNamespace(architecture=architecture), config)
+        assert got is (None if patched else False)
+    assert cls.forward is (getattr(module, forward_name) if patched else upstream)
+    assert module._UPSTREAM_FORWARD is (upstream if patched else None)
+
+
+_NOT_QWEN3_VL = "Gemma4ForConditionalGeneration"
+
+
+# The features on, and the installs `on_load` runs (None: no hooks, so the
+# model stays eligible for the megakernel).
+@pytest.mark.parametrize(
+    ("architecture", "features", "installs"),
+    [
+        ("Qwen3VLForConditionalGeneration", (), None),
+        ("Qwen3VLForConditionalGeneration", ("prefill",), ("prefill",)),
+        ("Cosmos3ForConditionalGeneration", ("prefill",), ("prefill",)),
+        ("Qwen3VLForConditionalGeneration", ("vision",), ("vision",)),
+        (
+            "Qwen3VLForConditionalGeneration",
+            ("prefill", "vision"),
+            ("prefill", "vision"),
+        ),
+        # Vision serves Qwen3-VL-MoE, prefill does not.
+        ("Qwen3VLMoeForConditionalGeneration", ("vision",), ("vision",)),
+        (_NOT_QWEN3_VL, ("prefill",), None),
+    ],
+)
+def test_sp_qwen3_vl_hooks_install_the_enabled_features(
+    monkeypatch, architecture, features, installs
+) -> None:
+    from vllm.model_executor.models import config as models_config
+
+    from vllm_torchtpu.models import qwen3_vl
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.runner import model_adapters
+
+    installed = []
+    for feature in _SP_PATCHES:
+        module = importlib.import_module(
+            f"vllm_torchtpu.models.qwen3_vl.sequence_parallel_{feature}"
+        )
+        monkeypatch.setattr(
+            module, "install", lambda model, f=feature: installed.append((f, model))
+        )
+    # As the plugin loads, on tables without its earlier registrations.
+    config_map = {
+        arch: cls
+        for arch, cls in models_config.MODELS_CONFIG_MAP.items()
+        if cls is not TPUQwen3VLConfig
+    }
+    monkeypatch.setattr(models_config, "MODELS_CONFIG_MAP", config_map)
+    monkeypatch.setattr(model_adapters, "_FACTORIES", {})
+    qwen3_vl.register()
+    # The family's architectures get its config hook.
+    family = architecture != _NOT_QWEN3_VL
+    assert (config_map.get(architecture) is TPUQwen3VLConfig) is family
+    config = SimpleNamespace(
+        additional_config={f"tpu_sequence_parallel_{f}": True for f in features}
+    )
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=architecture),
+        vllm_config=config,
+        model=object(),
+    )
+    hooks = model_adapters.select_model_adapter(runner)
+    if installs is None:
+        assert hooks is None
+        return
+    assert hooks is not None
+    hooks.on_load(runner)
+    assert installed == [(f, runner.model) for f in installs]
+
+
+def test_sp_vision_tower_falls_through_unless_installed(
+    configure_sp_moe, monkeypatch
+) -> None:
+    del configure_sp_moe
+    from vllm_torchtpu.models.qwen3_vl import sequence_parallel_vision as spv
+
+    calls = []
+    upstream = lambda *a, **kw: calls.append((a, kw))  # noqa: E731
+    monkeypatch.setattr(spv, "_UPSTREAM_FORWARD", upstream)
+    tower, x, metadata = SimpleNamespace(), torch.zeros(4, 8), {}
+    spv._tower_forward(tower, x, [[1, 2, 2]], encoder_metadata=metadata)
+    assert calls == [((tower, x, [[1, 2, 2]]), {"encoder_metadata": metadata})]
+    # E.g. every modality limited to 0 per prompt: the model has no tower.
+    with pytest.raises(ValueError, match="one vision tower"):
+        spv.install(torch.nn.Linear(2, 2))
+
+
 @pytest.fixture(scope="module")
 def validate_moe_remote_scatter(configure_sp_moe):
     """Yields `_validate_moe_remote_scatter` with platform stubs active."""
@@ -433,3 +689,21 @@ def test_attn_batched_rpa_validation_skips_model_less_config(
             additional_config={"tpu_attn_batched_rpa": True}, model_config=None
         )
     )
+
+
+def test_hier_rs_platform_validation(validate_dense_sp) -> None:
+    for mode in ("bf16", "fp8"):
+        cfg = _gemma4_vllm_config(enabled=False)
+        cfg.additional_config = {"tpu_dense_sp_hier_rs": mode}
+        with pytest.raises(ValueError, match="tpu_dense_sequence_parallel"):
+            validate_dense_sp(cfg)
+
+    cfg_bad = _gemma4_vllm_config(enabled=True)
+    cfg_bad.additional_config["tpu_dense_sp_hier_rs"] = "int4"
+    with pytest.raises(ValueError, match="tpu_dense_sp_hier_rs"):
+        validate_dense_sp(cfg_bad)
+
+    for mode in ("off", "bf16", "fp8"):
+        cfg_ok = _gemma4_vllm_config(enabled=True)
+        cfg_ok.additional_config["tpu_dense_sp_hier_rs"] = mode
+        validate_dense_sp(cfg_ok)
