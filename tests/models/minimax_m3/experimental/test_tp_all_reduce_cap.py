@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Size dispatch of the TP all-reduce kernel at hidden 6144 over 8 ranks: the
-cap values that admit each decode bucket, and the libtpu flags the arm log
-reports."""
+cap values that admit each decode bucket."""
 
 import pytest
 
@@ -35,23 +34,6 @@ def test_decode_buckets_need_no_padding(rows):
 def test_cap_admits_up_to(cap, largest):
     assert kernel.view_bytes(largest, HIDDEN, N) <= cap
     assert kernel.view_bytes(largest + 8, HIDDEN, N) > cap
-
-
-def test_collective_flags_last_value_wins():
-    par = pytest.importorskip(
-        "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
-    )
-    args = (
-        " --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false"
-        " --xla_tpu_dvfs_p_state=7"
-        " --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true"
-        " --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=16777216"
-    )
-    got = par.collective_flags(args)
-    assert got["xla_tpu_enable_sparse_core_collective_offload_reduce_scatter"] == "true"
-    assert got["xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes"] == "16777216"
-    assert got["xla_tpu_enable_sparse_core_hierarchical_all_reduce"] == "default"
-    assert set(par.collective_flags("")) == set(got)
 
 
 @pytest.mark.parametrize(

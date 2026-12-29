@@ -604,26 +604,6 @@ def _gather(obj) -> list:
     return seen
 
 
-# libtpu flags that decide which all-reduces the kernel competes with: below
-# the SparseCore offload minimum, XLA's all-reduce runs on the TensorCore.
-_COLLECTIVE_FLAGS = (
-    "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes",
-    "xla_tpu_enable_sparse_core_collective_offload_reduce_scatter",
-    "xla_tpu_enable_sparse_core_hierarchical_all_reduce",
-)
-
-
-def collective_flags(libtpu_args: str) -> dict[str, str]:
-    """The last value of each of _COLLECTIVE_FLAGS in LIBTPU_INIT_ARGS (the
-    one libtpu uses), "default" when absent."""
-    found = dict.fromkeys(_COLLECTIVE_FLAGS, "default")
-    for arg in libtpu_args.split():
-        name, _, value = arg.lstrip("-").partition("=")
-        if name in found:
-            found[name] = value
-    return found
-
-
 def arm(hidden: int, device: torch.device) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group."""
