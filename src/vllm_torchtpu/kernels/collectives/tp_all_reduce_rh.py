@@ -1269,6 +1269,15 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             if q_cols:
                 project_chunk(k)
 
+        def land_sib(k):
+            """Chunk k of the sibling's half (bf16): its wait, add and projection."""
+            for p in range(parts):
+                wait(col(y_ref, k, p), ag_recv.at[k, p])
+                if epi is not None:
+                    fin(k, p)
+            if q_cols:
+                project_chunk(k)
+
         def add_stash():
             """acc += the parked sums of ORDER[2] (p3own), then ORDER[3] (own):
             the f32 summation order of the add after the whole half lands."""
@@ -1387,6 +1396,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
             if land_early:
                 land(p3own, 0 if stash_sums else None)
+            if q_cols:  # the sibling's own chunk, sent before its p3own
+                land_sib(tab_ref[SIBORDER + 3, me])
             for i in range(2):  # p2's owned chunk and its p3's (int8)
                 k = tab_ref[ORDER + i, me]
                 slot = lax.rem(k, 4)
@@ -1423,14 +1434,12 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     fin(k, p)
                 if q_cols:
                     project_chunk(k)
-        for i in range(4):  # the sibling's half (bf16)
-            k = tab_ref[SIBORDER + i, me]
-            for p in range(parts):
-                wait(col(y_ref, k, p), ag_recv.at[k, p])
-                if epi is not None:
-                    fin(k, p)
-            if q_cols:
-                project_chunk(k)
+        # The sibling's half (bf16), with the projection in the order the
+        # sibling sends it (its own chunk, its p3own, then its p2's two), so
+        # each chunk's projection runs while the next is in flight; the
+        # other epilogues keep acc's SIBORDER summation order.
+        for i in (2, 0, 1) if q_cols and q_ag else (3, 2, 0, 1) if q_cols else range(4):
+            land_sib(tab_ref[SIBORDER + i, me])
         if q_cols:
             for b in range(m // rb):
                 rows = pl.ds(b * rb, rb)
