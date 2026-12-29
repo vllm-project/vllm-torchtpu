@@ -93,6 +93,8 @@ submit() {  # submit <inbox> <task> <command>: the pod runs <command> in this HE
   mkdir -p "$work/$2"; ln -sfn "$work/tree" "$work/$2/tree"
   printf 'set -o pipefail\n%s\n' "$3" > "$work/$2/run.sh"
   tar -C "$work/$2" -chf "$work/$2.tar" tree run.sh
+  # The pod skips a task that has a .cancel mark: one left by an earlier run of this name must go.
+  gcloud storage rm -q "$1/$2.cancel" 2>/dev/null || true
   gcloud storage cp -q "$work/$2.tar" "$1/$2.tar"
 }
 
