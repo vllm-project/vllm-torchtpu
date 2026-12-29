@@ -23,7 +23,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
+from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout, as_int32, bank_dtype
 from .common import (
     QueryTile,
     _dma_rows,
@@ -333,7 +333,7 @@ def _kernel(
             prefetching(lambda: load_table(tile + 2, wait=True))
 
             def key_rows(start, count):
-                return keys[key_slot(tile), pl.ds(start, count)]
+                return as_int32(keys[key_slot(tile), pl.ds(start, count)])
 
             base = tile * key_tile + jnp.arange(PAGE_RECORDS)
             remaining = jnp.maximum(lengths_vector, 0)[:, None] - base[None, :]
@@ -714,7 +714,7 @@ def fp8_paged_mqa_logits(
 
     Args:
         q: FP8 E4M3FN [T,32,128], in request order.
-        kv_cache: One or two int32 [rows,128] banks in fp8.cache format.
+        kv_cache: One or two int32 or uint32 [rows,128] banks in fp8.cache format.
         weights: FP32 [T,32]; weighted BF16 products must be finite.
         context_lens: Int32 [T] visible index-key counts, zero for padding.
         block_table: Int32 [G,P] page IDs covering the requested output width.
@@ -780,7 +780,8 @@ def fp8_paged_mqa_logits(
         (
             pltpu.VMEM((2 * tile, heads, dim), q.dtype),
             pltpu.VMEM(
-                (config.key_buffers, tile_pages * layout.page_rows, dim), jnp.int32
+                (config.key_buffers, tile_pages * layout.page_rows, dim),
+                bank_dtype(banks),
             ),
             pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
             pltpu.SMEM((6,), jnp.int32),

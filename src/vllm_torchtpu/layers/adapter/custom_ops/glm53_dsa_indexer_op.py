@@ -198,12 +198,12 @@ def glm53_dsa_indexer_core(
     aux = aux.at[ring_block, ring_row].set(_ring_rows(k, gate), mode="drop")
 
     # Records go to rows [0, index_k_rows) of each block; disjoint from the ring.
-    banks = jax.lax.bitcast_convert_type(aux, jnp.int32).reshape(
-        num_blocks * layout.aux_rows, aux.shape[-1]
-    )
+    # The writer and the scorer take the uint32 owner as is: an s32 view of it
+    # compiles to a copy of the whole pool on each side of the writer.
+    banks = aux.reshape(num_blocks * layout.aux_rows, aux.shape[-1])
     ik_layout = index_k_layout(layout, num_blocks)
     (banks,) = write_fp8_record_words((banks,), record, words, ik_layout)
-    aux = jax.lax.bitcast_convert_type(banks, jnp.uint32).reshape(aux.shape)
+    aux = banks.reshape(aux.shape)
 
     # 3-4. Score the visible pools and select.
     lengths = jnp.where(valid, kpool.visible_pools(pos, seq_lens[request], kp), 0)

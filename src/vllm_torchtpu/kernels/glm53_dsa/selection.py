@@ -38,6 +38,7 @@ from vllm_torchtpu.kernels.index_selection.fp8.cache import (
     PAGE_RECORDS,
     PAGE_ROWS,
     PackedFP8Layout,
+    as_int32,
 )
 
 # The SparseCore direct selector is used from this score width up.
@@ -50,7 +51,7 @@ def gather_index_records(
     """Read packed records as raw words.
 
     Args:
-        banks: One or two int32 ``[rows, 128]`` owners.
+        banks: One or two int32 or uint32 ``[rows, 128]`` owners.
         records: int32 logical record ids of any shape.
         layout: Placement of the pages inside the banks.
 
@@ -75,7 +76,7 @@ def gather_index_records(
         local = addresses // PAGE_RECORDS - offset
         active = valid[:, None] & (local >= 0) & (local < bank.shape[0])
         gathered = bank[jnp.clip(local, 0, bank.shape[0] - 1), addresses % PAGE_RECORDS]
-        words = jnp.where(active, gathered, words)
+        words = jnp.where(active, as_int32(gathered), words)
         offset += bank.shape[0]
     return words.reshape(*shape, PAGE_ROWS), valid.reshape(shape)
 

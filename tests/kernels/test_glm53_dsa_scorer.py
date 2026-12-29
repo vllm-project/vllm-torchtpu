@@ -258,11 +258,12 @@ def test_end_to_end_short_sequence_selects_every_token():
     )
 
 
-def test_dense_logits_fp32_head_reduce_interpret(monkeypatch):
+@pytest.mark.parametrize("bank_dtype", [jnp.int32, jnp.uint32])
+def test_dense_logits_fp32_head_reduce_interpret(monkeypatch, bank_dtype):
     """The packed FP8 MQA kernel's FP32 path in Pallas interpret mode on CPU.
 
     The BF16 path packs head pairs with a TPU-only primitive and is covered by
-    the TPU test below.
+    the TPU test below. A uint32 bank (the GLM-5.3 aux owner) scores the same.
     """
     if jax.default_backend() == "tpu":
         pytest.skip("covered by the TPU test")
@@ -271,7 +272,7 @@ def test_dense_logits_fp32_head_reduce_interpret(monkeypatch):
     case = _build_case(7, SEQ_LENS, QUERY_POSITIONS)
     got = fp8_paged_mqa_logits(
         case["q8"],
-        case["bank"],
+        jax.lax.bitcast_convert_type(case["bank"], bank_dtype),
         case["weights"],
         case["lengths"],
         case["block_table"],

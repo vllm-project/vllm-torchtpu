@@ -16,6 +16,8 @@
 For token t and feature d, byte d%4 of word [d//4,t] contains K[t,d].
 Field 32 holds scales[t] as FP32 bits. Each [33,page_size] page is rounded
 to whole owner rows. Unwritten keys are masked by sequence lengths.
+Banks are int32 or uint32 [rows,128] owners holding the same bits; readers and
+writers take either, so a uint32 pool needs no s32 copy.
 """
 
 from dataclasses import dataclass
@@ -30,6 +32,21 @@ PAGE_ROWS = 33
 
 # Stage up to 128 touched pages, stopping at the sorted invalid-record tail.
 PACKED_FP8_WRITE_BATCH = 128
+
+_BANK_DTYPES = (jnp.dtype(jnp.int32), jnp.dtype(jnp.uint32))
+
+
+def bank_dtype(banks: tuple[jax.Array, ...]) -> jnp.dtype:
+    """The one 32-bit integer dtype all ``banks`` share."""
+    dtypes = {jnp.dtype(bank.dtype) for bank in banks}
+    if len(dtypes) != 1 or not dtypes <= set(_BANK_DTYPES):
+        raise ValueError(f"Banks must all be int32 or all uint32, got {dtypes}")
+    return dtypes.pop()
+
+
+def as_int32(words: jax.Array) -> jax.Array:
+    """Same-width view of bank words as int32 (free for int32 and uint32)."""
+    return jax.lax.bitcast_convert_type(words, jnp.int32)
 
 
 def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -141,6 +158,7 @@ def write_fp8_record_words(
     Word d//4 holds FP8 feature d in byte d%4 and word 32 the FP32 scale bits.
     """
     layout.validate(tuple(bank.shape[0] for bank in banks))
+    dtype = bank_dtype(banks)
     if values.shape != (records.size, PAGE_ROWS) or records.ndim != 1:
         raise ValueError("Expected one logical record slot per packed record")
     values = values.astype(jnp.int32)
@@ -164,7 +182,11 @@ def write_fp8_record_words(
         local = words // PAGE_RECORDS - offset
         active = valid[:, None] & (local >= 0) & (local < bank.shape[0])
         local = jnp.where(active, local, bank.shape[0])
-        updated.append(bank.at[local, words % PAGE_RECORDS].set(values, mode="drop"))
+        updated.append(
+            bank.at[local, words % PAGE_RECORDS].set(
+                jax.lax.bitcast_convert_type(values, dtype), mode="drop"
+            )
+        )
         offset += bank.shape[0]
     return tuple(updated)
 
@@ -187,7 +209,7 @@ def read_fp8_records(
         local = addresses // PAGE_RECORDS - offset
         active = valid[:, None] & (local >= 0) & (local < bank.shape[0])
         gathered = bank[jnp.clip(local, 0, bank.shape[0] - 1), addresses % PAGE_RECORDS]
-        words = jnp.where(active, gathered, words)
+        words = jnp.where(active, as_int32(gathered), words)
         offset += bank.shape[0]
     bits = (words[:, :32, None].astype(jnp.uint32) >> (jnp.arange(4) * 8)) & 255
     values = jax.lax.bitcast_convert_type(
@@ -207,10 +229,14 @@ def write_packed_pages(
     page_size: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
-    """Update unique token slots in one or two banks using global row bases."""
+    """Update unique token slots in one or two banks using global row bases.
+
+    ``values`` are int32 words; the banks may be int32 or uint32.
+    """
     count, fields = values.shape
     if not count:
         return banks
+    dtype = bank_dtype(banks)
     page_tokens = banks[0].shape[1]
     page_size = page_tokens if page_size is None else page_size
     page_rows = pl.cdiv(fields * page_size, page_tokens)
@@ -310,11 +336,14 @@ def write_packed_pages(
                     positions = jnp.arange(page_rows * page_tokens).reshape(
                         page_rows, page_tokens
                     )
-                    pages[slot] = jnp.where(
-                        (positions % page_size == column_ref[record])
-                        & (positions < fields * page_size),
-                        word,
-                        pages[slot],
+                    pages[slot] = jax.lax.bitcast_convert_type(
+                        jnp.where(
+                            (positions % page_size == column_ref[record])
+                            & (positions < fields * page_size),
+                            word,
+                            as_int32(pages[slot]),
+                        ),
+                        dtype,
                     )
                     return record + 1
 
@@ -340,7 +369,7 @@ def write_packed_pages(
             ),
             out_specs=tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in banks),
             scratch_shapes=(
-                pltpu.VMEM((batch, page_rows, page_tokens), jnp.int32),
+                pltpu.VMEM((batch, page_rows, page_tokens), dtype),
                 pltpu.SemaphoreType.DMA,
             ),
         ),

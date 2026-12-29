@@ -275,20 +275,35 @@ def test_pack_unpack_and_packed_cache_roundtrip():
     )
 
 
-def test_packed_page_writer_interpret_matches_scatter():
-    """The TPU page-merge writer, in Pallas interpret mode, matches the scatter."""
+@pytest.mark.parametrize("bank_dtype", [jnp.int32, jnp.uint32])
+def test_packed_page_writer_interpret_matches_scatter(bank_dtype):
+    """The TPU page-merge writer, in Pallas interpret mode, matches the scatter.
+
+    Both writers store the same bits into an int32 or a uint32 bank.
+    """
     rng = np.random.default_rng(8)
     layout = PackedFP8Layout(pages=6, page_size=128)
-    bank = jnp.asarray(
+    signed = jnp.asarray(
         rng.integers(-(2**31), 2**31 - 1, (layout.pages * layout.page_rows, 128)),
         jnp.int32,
     )
+    bank = jax.lax.bitcast_convert_type(signed, bank_dtype)
     records = jnp.asarray(
         np.concatenate([rng.permutation(6 * 128)[:40], [-1, -1]]), jnp.int32
     )
     keys = _bf16(rng.standard_normal((records.size, 128)))
     values = kpool.pack_index_records(*kpool.ue8m0_quantize(keys))
-    (expected,) = write_fp8_record_words((bank,), records, values, layout)
+    (expected,) = write_fp8_record_words((signed,), records, values, layout)
+    (scattered,) = write_fp8_record_words((bank,), records, values, layout)
+    assert scattered.dtype == bank_dtype
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(scattered, jnp.int32)),
+        np.asarray(expected),
+    )
+    got_words, _ = gather_index_records((scattered,), records, layout)
+    np.testing.assert_array_equal(
+        np.asarray(got_words)[:40], np.asarray(values.astype(jnp.int32))[:40]
+    )
     valid = records >= 0
     safe = jnp.maximum(records, 0)
     bases = jnp.where(valid, (safe // layout.page_size) * layout.page_stride, -1)
@@ -296,4 +311,7 @@ def test_packed_page_writer_interpret_matches_scatter():
         (bank,), bases, safe % layout.page_size, values, interpret=True
     )
     assert values.shape[1] == PAGE_ROWS
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    assert got.dtype == bank_dtype
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(got, jnp.int32)), np.asarray(expected)
+    )
