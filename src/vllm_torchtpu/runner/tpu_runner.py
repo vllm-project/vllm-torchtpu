@@ -233,9 +233,6 @@ from vllm_torchtpu.runner.model_adapters import (
     run_model_setup,
     select_model_adapter,
 )
-
-if TYPE_CHECKING:
-    from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     pcp_streaming_hbm_reserve_bytes,
@@ -296,6 +293,8 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
 
 
 @dataclass
