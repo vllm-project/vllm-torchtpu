@@ -726,8 +726,11 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
     @parameterized.product(
         kv_layout=list(configs.KVLayout),
         q_heads_per_kv=[2, 8],
+        compact_lse=[False, True],
     )
-    def test_fp8_query_cache_only_separate_out_dtype(self, kv_layout, q_heads_per_kv):
+    def test_fp8_query_cache_only_separate_out_dtype(
+        self, kv_layout, q_heads_per_kv, compact_lse
+    ):
         """FP8 queries with separate BF16 output & LSE in CACHE_ONLY mode."""
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
@@ -808,8 +811,35 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             attention_scope=configs.AttentionScope.CACHE_ONLY,
             out_dtype=jnp.bfloat16,
             return_lse=True,
-            compact_lse=False,
+            compact_lse=compact_lse,
         )
+        if not compact_lse:
+            out_no_lse, cache_no_lse = wrapper.ragged_paged_attention(
+                query,
+                dummy_k,
+                dummy_v,
+                kv_cache,
+                jnp.asarray(kv_lens, jnp.int32),
+                page_indices,
+                jnp.asarray(starts),
+                jnp.array([1, 1, 3], jnp.int32),
+                sm_scale=head_dim**-0.5,
+                kv_layout=kv_layout,
+                attention_scope=configs.AttentionScope.CACHE_ONLY,
+                out_dtype=jnp.bfloat16,
+                return_lse=False,
+                compact_lse=False,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_no_lse, np.float32),
+                np.asarray(output, np.float32),
+                atol=1e-3,
+                rtol=1e-3,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(cache_no_lse, np.float32),
+                np.asarray(kv_cache, np.float32),
+            )
 
         self.assertEqual(output.dtype, jnp.bfloat16)
         self.assertEqual(lse.dtype, jnp.bfloat16)

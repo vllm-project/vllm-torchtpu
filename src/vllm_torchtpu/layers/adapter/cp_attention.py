@@ -104,7 +104,7 @@ def _pallas_rpa_kernel_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
-    q_is_fp8_u8: bool = False,
+    direct_fp8_q: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
@@ -117,8 +117,8 @@ def _pallas_rpa_kernel_dcp(
     """
     import jax.numpy as jnp
 
-    out_dtype = jnp.bfloat16 if q_is_fp8_u8 else query.dtype
-    if q_is_fp8_u8:
+    out_dtype = jnp.bfloat16 if direct_fp8_q else query.dtype
+    if direct_fp8_q:
         # Zero-copy reinterpret of all-gathered E4M3FN bytes carried as uint8.
         query = jax.lax.bitcast_convert_type(query, jnp.float8_e4m3fn)
 
@@ -244,9 +244,7 @@ def build_dcp_kernels(
         kv_layout,
         decode_query_size,
     )
-    cache_key = (
-        ("dcp_cache", *base_key, True) if direct_fp8_q else ("dcp_cache", *base_key)
-    )
+    cache_key = ("dcp_cache", *base_key, direct_fp8_q)
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -265,7 +263,7 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
-            q_is_fp8_u8=direct_fp8_q,
+            direct_fp8_q=direct_fp8_q,
         )
         op_prefix = (
             "pallas::rpa_dcp_cache_fp8q" if direct_fp8_q else "pallas::rpa_dcp_cache"

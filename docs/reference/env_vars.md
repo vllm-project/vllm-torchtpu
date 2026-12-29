@@ -81,7 +81,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_BATCHED_RPA_COMPACT_LSE` | `False` | Opt-in. Uses a compact `[blks, kv_h * aq, 128]` LSE scratch buffer in DCP batched RPA (`compact_lse="auto"`) for buckets with `total_q_tokens > 512` when the buffer fits within `2 MiB`; smaller or oversized buckets use the padded 5D LSE layout. |
 | `TPU_DCP_Q_AG_FP8` | `False` | Opt-in. Quantizes GQA `CACHE_ONLY` queries to `float8_e4m3fn` (lossy) before the DCP all-gather when `kv_cache` is `float8_e4m3fn`; `NEW_TOKENS_ONLY` keeps BF16. |
-| `TPU_DCP_Q_AG_FP8_DIRECT` | `False` | Requires `TPU_DCP_Q_AG_FP8=1`. Passes gathered `uint8`-viewed E4M3FN queries directly into the `CACHE_ONLY` kernel instead of widening back to BF16 first; setting without `TPU_DCP_Q_AG_FP8=1` raises `ValueError`. |
+| `TPU_DCP_Q_AG_FP8_DIRECT` | `False` | Requires `TPU_DCP_Q_AG_FP8=1`. Passes gathered `uint8`-viewed E4M3FN queries directly into the `CACHE_ONLY` kernel instead of widening back to BF16 first; raises `ValueError` when a DCP attention layer initializes or runs forward without `TPU_DCP_Q_AG_FP8=1` (ignored when DCP is inactive). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
 

@@ -21,7 +21,9 @@ the registry can be checked together, including reuse across layers/layouts.
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
 from vllm.config import (
@@ -53,7 +55,11 @@ def cpu_vllm_config_context():
         yield
 
 
-def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
+def _impl(
+    cls=attention.PallasBatchedRPAAttentionBackendImpl,
+    head_size=256,
+    kv_cache_dtype="fp8",
+):
     return cls(
         num_heads=8,
         head_size=head_size,
@@ -61,7 +67,7 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
         num_kv_heads=1,
         alibi_slopes=None,
         sliding_window=None,
-        kv_cache_dtype="fp8",
+        kv_cache_dtype=kv_cache_dtype,
     )
 
 
@@ -208,10 +214,10 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
 
 
 def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
-    seen: list[object] = []
+    seen: list[tuple[object, jax.Array, object]] = []
 
     def spy_rpa(**kwargs):
-        seen.append(kwargs["compact_lse"])
+        seen.append((kwargs["compact_lse"], kwargs["queries"], kwargs["out_dtype"]))
         return kwargs["queries"], kwargs["kv_cache"], jnp.zeros((1, 1))
 
     monkeypatch.setattr(
@@ -240,7 +246,40 @@ def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
             cp_rank_val=0,
             attention_scope=AttentionScope.CACHE_ONLY,
         )
-    assert seen == [False, "auto"]
+    assert [s[0] for s in seen] == [False, "auto"]
+    assert all(s[2] == jnp.bfloat16 for s in seen)
+
+    # Also verify direct_fp8_q=True bitcast-reinterprets uint8 bytes as E4M3FN
+    # and requests bfloat16 output (never numeric astype or query dtype output).
+    seen.clear()
+    vals = jnp.array([0.0, -0.0, 2.0**-9, 1.0, -3.5, 448.0], dtype=jnp.float8_e4m3fn)
+    q_fp8_ref = jnp.broadcast_to(jnp.tile(vals[:4], 32).reshape(1, 1, 128), (1, 2, 128))
+    q_u8 = q_fp8_ref.view(jnp.uint8)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", True)
+    cp_attention._pallas_rpa_kernel_dcp(
+        cache.astype(jnp.float8_e4m3fn),
+        q_u8,
+        kv.astype(jnp.float8_e4m3fn),
+        kv.astype(jnp.float8_e4m3fn),
+        i32,
+        i32,
+        jnp.array([0, 1], dtype=jnp.int32),
+        jnp.array([1, 1, 1], dtype=jnp.int32),
+        None,
+        None,
+        None,
+        sliding_window=None,
+        cp_group_size=2,
+        cp_rank_val=0,
+        attention_scope=AttentionScope.CACHE_ONLY,
+        direct_fp8_q=True,
+    )
+    assert len(seen) == 1
+    compact_arg, got_q, got_out_dtype = seen[0]
+    assert compact_arg == "auto"
+    assert got_q.dtype == jnp.float8_e4m3fn
+    np.testing.assert_array_equal(np.asarray(got_q.view(jnp.uint8)), np.asarray(q_u8))
+    assert got_out_dtype == jnp.bfloat16
 
 
 def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
@@ -254,7 +293,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
 
         def kernel(_cache, query, *args):
             scope = fn.keywords["attention_scope"]
-            calls.append((scope, fn.keywords.get("q_is_fp8_u8"), query.dtype))
+            calls.append((scope, fn.keywords.get("direct_fp8_q"), query.dtype))
             out_dtype = torch.bfloat16 if query.dtype == torch.uint8 else query.dtype
             return (
                 torch.ones(query.shape, dtype=out_dtype),
@@ -283,7 +322,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
         impl_off.initialize_kernel(layer)
     assert len(built) == 2
-    assert all(not fn.keywords.get("q_is_fp8_u8") for _, fn, _ in built)
+    assert all(not fn.keywords.get("direct_fp8_q") for _, fn, _ in built)
 
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
     built.clear()
@@ -292,7 +331,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
         impl_on.initialize_kernel(layer)
     assert len(built) == 3  # BF16 cache fallback + direct FP8 cache + shared new.
-    fp8_ops = [b for b in built if b[1].keywords.get("q_is_fp8_u8") is True]
+    fp8_ops = [b for b in built if b[1].keywords.get("direct_fp8_q") is True]
     assert len(fp8_ops) == 1
     assert "_fp8q_" in fp8_ops[0][0]
     assert fp8_ops[0][2] is cp_attention._fake_dcp_fp8q
@@ -351,18 +390,10 @@ def test_initialize_kernel_warns_when_q_ag_fp8_self_disables(
         lambda name, fn, **kw: built.append(fn) or fn,
     )
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
-    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", False)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", True)
 
     get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
-    impl = attention.PallasBatchedRPAAttentionBackendImpl(
-        num_heads=8,
-        head_size=256,
-        scale=256**-0.5,
-        num_kv_heads=1,
-        alibi_slopes=None,
-        sliding_window=None,
-        kv_cache_dtype="auto",
-    )
+    impl = _impl(kv_cache_dtype="auto")
     layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
     with (
         set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()),
@@ -371,4 +402,4 @@ def test_initialize_kernel_warns_when_q_ag_fp8_self_disables(
         impl.initialize_kernel(layer)
     warn_once.assert_called_once()
     assert len(built) == 2
-    assert all(not fn.keywords.get("q_is_fp8_u8") for fn in built)
+    assert all(not fn.keywords.get("direct_fp8_q") for fn in built)

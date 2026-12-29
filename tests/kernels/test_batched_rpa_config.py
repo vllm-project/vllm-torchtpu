@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    _TPU_7X_INFO,
     trace_ragged_paged_attention,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
@@ -380,3 +381,112 @@ def test_lse_wait_uses_output_packing_when_q_and_out_dtypes_differ():
         with jax.disable_jit():
             schedule._compute_waits(fake_sched, 0, 1, cfgs=rpa_cfg)
         assert int(fake_sched.total_wait_lse_out[0]) == 1
+
+
+def test_validate_inputs_rejects_query_wider_than_out_dtype():
+    """Wider query packing than output packing must fail in validate_inputs."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=3,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=1,
+        page_size=16,
+        total_q_tokens=4,
+        num_page_indices=4,
+        dtype_q=jnp.float32,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        return_lse=True,
+        compact_lse=False,
+    )
+    blk = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=16, batch_size=1)
+    rpa_cfg = configs.RpaConfigs(
+        block=blk,
+        model=model_cfg,
+        serve=serve_cfg,
+        vmem_limit_bytes=64 * 1024 * 1024,
+        mode=configs.RpaCase.DECODE,
+    )
+    q = jnp.zeros((4, 3, 128), dtype=jnp.float32)
+    kv = jnp.zeros((4, 1, 128), dtype=jnp.float8_e4m3fn)
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_TPU_7X_INFO,
+    ):
+        kv_cache = jnp.zeros(
+            wrapper.get_kv_cache_shape(2, 16, 1, 128, jnp.float8_e4m3fn),
+            dtype=jnp.float8_e4m3fn,
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"dtype_q=float32.*dtype_out=bfloat16",
+        ):
+            rpa_cfg.validate_inputs(
+                q,
+                kv,
+                kv,
+                kv_cache,
+                jnp.ones((1,), dtype=jnp.int32),
+                jnp.arange(4, dtype=jnp.int32),
+                jnp.array([0, 4], dtype=jnp.int32),
+                jnp.array([1, 1, 1], dtype=jnp.int32),
+            )
+
+
+@pytest.mark.parametrize(
+    ("return_lse", "compact_lse"),
+    [
+        (False, False),
+        (True, False),
+        (True, True),
+    ],
+)
+def test_fp8_query_separate_out_dtype_traces_both_return_lse_modes(
+    return_lse, compact_lse
+):
+    """Trace FP8 query + BF16 out_dtype for both return_lse modes and compact LSE."""
+    tokens, kv_heads, q_heads, head_dim, seqs = 16, 1, 2, 128, 4
+    cache_shape = wrapper.get_kv_cache_shape(
+        8, 128, kv_heads, head_dim, jnp.float8_e4m3fn
+    )
+    args = [
+        jax.ShapeDtypeStruct(shape, dtype)
+        for shape, dtype in (
+            ((tokens, q_heads, head_dim), jnp.float8_e4m3fn),
+            ((tokens, kv_heads, head_dim), jnp.float8_e4m3fn),
+            ((tokens, kv_heads, head_dim), jnp.float8_e4m3fn),
+            (cache_shape, jnp.float8_e4m3fn),
+            ((seqs,), jnp.int32),
+            ((2 * seqs,), jnp.int32),
+            ((seqs + 1,), jnp.int32),
+            ((3,), jnp.int32),
+        )
+    ]
+
+    def fn(*xs):
+        return wrapper.ragged_paged_attention(
+            *xs,
+            out_dtype=jnp.bfloat16,
+            attention_scope=configs.AttentionScope.CACHE_ONLY,
+            return_lse=return_lse,
+            compact_lse=compact_lse,
+        )
+
+    wrapper.ragged_paged_attention.clear_cache()
+    try:
+        with patch(
+            "jax.experimental.pallas.tpu.get_tpu_info",
+            return_value=_TPU_7X_INFO,
+        ):
+            jaxpr = jax.make_jaxpr(fn)(*args)
+    finally:
+        wrapper.ragged_paged_attention.clear_cache()
+
+    expected_out_count = 3 if return_lse else 2
+    assert len(jaxpr.out_avals) == expected_out_count
+    assert jaxpr.out_avals[0].dtype == jnp.bfloat16
+    if return_lse:
+        assert jaxpr.out_avals[2].dtype == jnp.bfloat16

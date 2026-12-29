@@ -707,6 +707,13 @@ class RpaConfigs:
         if distribution.shape != (3,):
             raise ValueError(f"Expected {distribution.shape=} to be (3,).")
 
+        if self.serve.packing_q < self.serve.packing_out:
+            raise ValueError(
+                "Batched RPA does not support query dtype wider than output dtype "
+                f"(dtype_q={jnp.dtype(self.serve.dtype_q)}, "
+                f"dtype_out={jnp.dtype(self.serve.dtype_out)})."
+            )
+
         # Context Parallel Support
         if self.serve.cp_group_size is not None:
             if self.serve.attention_scope == AttentionScope.FULL:
