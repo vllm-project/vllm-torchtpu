@@ -1603,8 +1603,11 @@ def static_validate_inputs(
 
 
 def _kv_span_dtype(
-    q_dtype: jnp.dtype, max_kv_len: int, bkv_csz: int, sliding_window: int | None
-) -> jnp.dtype:
+    q_dtype: jax.typing.DTypeLike,
+    max_kv_len: int,
+    bkv_csz: int,
+    sliding_window: int | None,
+) -> jax.typing.DTypeLike:
     """int16 for the KV positions only if none wraps: the last chunk ends at
     align_to(kv_len, bkv_csz), which can pass max_kv_len, plus the window."""
     max_kv_idx = align_to(max_kv_len, bkv_csz) + (sliding_window or 0)
