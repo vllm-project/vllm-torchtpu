@@ -977,12 +977,17 @@ def rpa_kernel(
             concatenated along num kv heads dim.
         lse_hbm: pre-allocated buffer for LSE output. None when return_lse=False.
         cfgs: Configuration of the kernel.
+        o_hbm: Optional separate output buffer when query and output dtypes
+            differ; None aliases ``q_hbm``.
+        alias_q_hbm: When True, append ``q_hbm`` as a fourth return value so a
+            second kernel stage can consume the already prepared queries.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
         new_kv_cache: [num_pages, page_size, num_kv_heads // kv_packing, kv_packing,
             head_dim]. Result of new kv cache.
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
+        aliased_q_hbm: Present only when ``alias_q_hbm=True``.
     """
     return_lse = cfgs.serve.return_lse
     compact_lse = return_lse and cfgs.serve.compact_lse

@@ -93,6 +93,9 @@ from vllm_torchtpu.layers.adapter.cp_attention import (
 from vllm_torchtpu.layers.adapter.cp_attention import (
     forward_with_dcp as _forward_with_dcp,
 )
+from vllm_torchtpu.layers.adapter.cp_attention import (
+    resolve_dcp_q_ag_fp8_mode as _resolve_dcp_q_ag_fp8_mode,
+)
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_heads,
     all_gather_q_nope_pe_heads,
@@ -1711,18 +1714,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     **dcp_kernel_kwargs
                 )
-                fp8_mode = getattr(envs, "TPU_BATCHED_RPA_FP8_MODE", None)
-                fp8_mode_ok = fp8_mode is None or str(fp8_mode).lower() == "all"
-                if (
-                    envs.TPU_DCP_Q_AG_FP8
-                    and envs.TPU_DCP_Q_AG_FP8_DIRECT
-                    and self.dcp_world_size > 1
-                    and fp8_mode_ok
-                    and self.kv_cache_quantized_dtype == torch.float8_e4m3fn
-                    and q_scale is None
-                    and not isinstance(k_scale, torch.Tensor)
-                    and not isinstance(v_scale, torch.Tensor)
-                ):
+                _, direct_fp8_q = _resolve_dcp_q_ag_fp8_mode(
+                    dcp_world_size=self.dcp_world_size,
+                    kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
+                    warn_on_disable=True,
+                )
+                if direct_fp8_q:
                     # Pre-register the direct uint8-FP8 CACHE_ONLY op before
                     # Dynamo tracing; calling pallas.jax_op inside fullgraph
                     # compile fails. Keep the default BF16 op registered too

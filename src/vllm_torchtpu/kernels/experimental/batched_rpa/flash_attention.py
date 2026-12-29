@@ -38,13 +38,12 @@ def flash_attention_qk_softmax(
 
     if cfgs.serve.scale_q is not None:
         q = q / cfgs.serve.scale_q
-        if q.dtype != k.dtype:
-            if jnp.issubdtype(k.dtype, jnp.floating):
-                dtype_info = jnp.finfo(k.dtype)
-                minval = float(dtype_info.min)
-                maxval = float(dtype_info.max)
-                q = jnp.clip(q, min=minval, max=maxval)
-            q = q.astype(k.dtype)
+        if jnp.issubdtype(k.dtype, jnp.floating):
+            dtype_info = jnp.finfo(k.dtype)
+            minval = float(dtype_info.min)
+            maxval = float(dtype_info.max)
+            q = jnp.clip(q, min=minval, max=maxval)
+        q = q.astype(k.dtype)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         s = k.shape[-1]

@@ -97,7 +97,11 @@ def test_compact_lse_gates_cap_and_unpack(monkeypatch):
         q_hbm = args[5]
         kv_cache = args[7]
         lse_hbm = args[8]
-        return q_hbm, kv_cache, lse_hbm
+        o_hbm = kwargs.get("o_hbm")
+        out_buf = q_hbm if o_hbm is None else o_hbm
+        if kwargs.get("alias_q_hbm"):
+            return out_buf, kv_cache, lse_hbm, q_hbm
+        return out_buf, kv_cache, lse_hbm
 
     monkeypatch.setattr(wrapper.kernel, "rpa_kernel", fake_rpa_kernel)
     monkeypatch.setattr(wrapper.schedule, "generate_rpa_metadata", lambda *a, **k: None)

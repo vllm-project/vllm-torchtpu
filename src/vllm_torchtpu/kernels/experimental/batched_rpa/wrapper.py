@@ -370,9 +370,7 @@ def calculate_block_sizes(
         if serve_cfgs.return_lse and serve_cfgs.compact_lse:
             # Kernel-wide single compact LSE buffer (not scaled by batch_size).
             max_blks = pl.cdiv(serve_cfgs.total_q_tokens, num_lanes)
-            scratch_bytes += (
-                max_blks * aligned_num_q_heads_out * num_lanes * out_bytes
-            )
+            scratch_bytes += max_blks * aligned_num_q_heads_out * num_lanes * out_bytes
         total_bytes += scratch_bytes
 
         return total_bytes
@@ -676,7 +674,7 @@ def ragged_paged_attention(
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
             With return_raw_output=True, the kernel's buffer instead:
-            [num_kv_heads, max_num_tokens, q_per_kv // q_packing, q_packing,
+            [num_kv_heads, max_num_tokens, q_per_kv // out_packing, out_packing,
             head_dim], with q_per_kv and head_dim padded; the pad heads and
             lanes are not meaningful.
         new_kv_cache: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
@@ -887,14 +885,10 @@ def ragged_paged_attention(
             out_packing,
             aligned_q_head_dim,
         )
-        # When return_lse=True, unvisited padding rows carry lse=-inf and are
-        # masked out by nan_to_num + exp(-inf)=0 in LSE merge, avoiding an HBM
-        # zero-fill write.
-        o_hbm_init = (
-            jax.lax.empty(o_hbm_shape, out_dtype)
-            if return_lse
-            else jnp.zeros(o_hbm_shape, dtype=out_dtype)
-        )
+        # Zero-initialize rather than jax.lax.empty: lax.empty lowers to a
+        # side-effect-free AllocateBuffer that CSE can merge across layers,
+        # forcing an HBM-to-HBM copy per aliased layer output.
+        o_hbm_init = jnp.zeros(o_hbm_shape, dtype=out_dtype)
     else:
         o_hbm_init = q_hbm
 

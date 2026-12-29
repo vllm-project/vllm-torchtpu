@@ -15,15 +15,24 @@
 
 import dataclasses
 import itertools
+import math
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     trace_ragged_paged_attention,
 )
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    configs,
+    kernel,
+    schedule,
+    wrapper,
+)
 
 
 def _create_mock_tpu_info(
@@ -310,3 +319,64 @@ def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
             k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
         )
     assert kernel_calls.call_count == 0
+
+
+def test_lse_wait_uses_output_packing_when_q_and_out_dtypes_differ():
+    """LSE wait counts must use output packing, not query packing."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=2,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=1,
+        page_size=16,
+        total_q_tokens=4,
+        num_page_indices=4,
+        dtype_q=jnp.float8_e4m3fn,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        return_lse=True,
+        compact_lse=False,
+    )
+    blk = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=16, batch_size=1)
+    rpa_cfg = configs.RpaConfigs(
+        block=blk,
+        model=model_cfg,
+        serve=serve_cfg,
+        vmem_limit_bytes=64 * 1024 * 1024,
+        mode=configs.RpaCase.DECODE,
+    )
+
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+    ):
+        assert rpa_cfg.aligned_num_q_heads_per_kv_head == 4
+        assert rpa_cfg.aligned_num_q_heads_per_kv_head_out == 2
+        expected_lse_bytes = (
+            math.prod(rpa_cfg.lse_vmem_shape[1:])
+            // blk.bq_sz
+            * jnp.dtype(serve_cfg.dtype_out).itemsize
+        )
+        assert rpa_cfg.lse_bytes_per_token == expected_lse_bytes == 512
+
+        fake_sched = SimpleNamespace(
+            get_dma_kv_cache=lambda step, b, i: (0, 0, 0),
+            dma_kv_new={
+                (0, 0, i): SimpleNamespace(fetch_val=0, wb_val=0)
+                for i in range(rpa_cfg.bkv_p_new)
+            },
+            do_writeback=np.zeros((1, 1), dtype=np.int32),
+            get_dma_q=lambda step, b: (0, 1),
+            is_last_k=np.ones((1, 1), dtype=np.int32),
+            total_wait_kv_in=np.zeros(1, dtype=np.int32),
+            total_wait_kv_out=np.zeros(1, dtype=np.int32),
+            total_wait_q_in=np.zeros(1, dtype=np.int32),
+            total_wait_o_out=np.zeros(1, dtype=np.int32),
+            total_wait_lse_out=np.zeros(1, dtype=np.int32),
+        )
+        with jax.disable_jit():
+            schedule._compute_waits(fake_sched, 0, 1, cfgs=rpa_cfg)
+        assert int(fake_sched.total_wait_lse_out[0]) == 1

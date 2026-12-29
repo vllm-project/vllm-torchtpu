@@ -42,7 +42,6 @@ def _run_forward(
     *,
     query: torch.Tensor,
     dcp_world_size: int,
-    fp8_mode: str,
     flag: bool,
     direct_flag: bool = False,
     kv_quant_dtype=torch.float8_e4m3fn,
@@ -52,7 +51,6 @@ def _run_forward(
 ):
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", flag)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", direct_flag)
-    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", fp8_mode, raising=False)
     group = _FakeDcpGroup(dcp_world_size)
     monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **kw: None)
@@ -118,7 +116,7 @@ def test_default_env_is_off():
 
 
 @pytest.mark.parametrize("dcp_world_size", [2, 4])
-def test_dcp_q_ag_fp8_bit_parity_with_flash_attention_clip_cast(
+def test_dcp_q_ag_fp8_matches_e4m3_quantized_query_reference(
     monkeypatch, dcp_world_size
 ):
     # Cover ties between E4M3FN representable values, tiny subnormals, +/-0.0,
@@ -145,12 +143,10 @@ def test_dcp_q_ag_fp8_bit_parity_with_flash_attention_clip_cast(
         dtype=torch.bfloat16,
     )
     query = specials.reshape(2, 1, 8).repeat(1, 2, 1)  # [T=2, H=2, D=8]
-    # Also test mixed tokens: row 0 decode-like, row 1 large prefill-like.
     group, seen, out = _run_forward(
         monkeypatch,
         query=query,
         dcp_world_size=dcp_world_size,
-        fp8_mode="all",
         flag=True,
     )
     assert group.calls == [(torch.uint8, tuple(query.shape), 1)]
@@ -159,7 +155,7 @@ def test_dcp_q_ag_fp8_bit_parity_with_flash_attention_clip_cast(
     # NEW_TOKENS_ONLY must receive the untouched original BF16 query tensor.
     assert seen["new_q"] is query
 
-    # Verify exact bit-for-bit parity with flash_attention.py's clip+cast.
+    # Verify exact match with lossy E4M3FN clip+cast reference.
     q_np = query.float().numpy()
     jax_fp8 = jnp.clip(jnp.asarray(q_np, dtype=jnp.bfloat16), -448.0, 448.0).astype(
         jnp.float8_e4m3fn
@@ -174,40 +170,29 @@ def test_dcp_q_ag_fp8_bit_parity_with_flash_attention_clip_cast(
 
 
 @pytest.mark.parametrize(
-    "fp8_mode,flag,query_dtype,kv_quant_dtype,kv_cache_dtype,k_scale",
+    "dcp_world_size,flag,query_dtype,kv_quant_dtype,kv_cache_dtype,k_scale",
     [
-        (
-            "prefill",
-            True,
-            torch.bfloat16,
-            torch.float8_e4m3fn,
-            torch.float8_e4m3fn,
-            0.5,
-        ),
-        ("off", True, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        ("all", False, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        ("all", True, torch.float32, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        ("all", True, torch.bfloat16, None, torch.bfloat16, None),
-        ("all", True, torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, 0.5),
-        (
-            "all",
-            True,
-            torch.bfloat16,
-            torch.float8_e4m3fn,
-            torch.float8_e4m3fn,
-            torch.ones((1,)),
-        ),
+        (1, True, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        (2, False, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        (2, True, torch.float32, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        (2, True, torch.bfloat16, None, torch.bfloat16, None),
+        (2, True, torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, 0.5),
     ],
 )
 def test_dcp_q_ag_fp8_fallbacks_to_bf16_all_gather(
-    monkeypatch, fp8_mode, flag, query_dtype, kv_quant_dtype, kv_cache_dtype, k_scale
+    monkeypatch,
+    dcp_world_size,
+    flag,
+    query_dtype,
+    kv_quant_dtype,
+    kv_cache_dtype,
+    k_scale,
 ):
     query = torch.randn((2, 2, 8), dtype=query_dtype)
     group, seen, _ = _run_forward(
         monkeypatch,
         query=query,
-        dcp_world_size=2,
-        fp8_mode=fp8_mode,
+        dcp_world_size=dcp_world_size,
         flag=flag,
         kv_quant_dtype=kv_quant_dtype,
         kv_cache_dtype=kv_cache_dtype,
@@ -246,7 +231,6 @@ def test_dcp_q_ag_fp8_direct_passes_uint8_without_bf16_roundtrip(monkeypatch):
         monkeypatch,
         query=query,
         dcp_world_size=2,
-        fp8_mode="all",
         flag=True,
         direct_flag=True,
     )
@@ -263,14 +247,12 @@ def test_dcp_q_ag_fp8_direct_passes_uint8_without_bf16_roundtrip(monkeypatch):
     np.testing.assert_array_equal(
         seen["cache_q"][:, : query.shape[1]].numpy(), expected_u8.numpy()
     )
-    # Without TPU_DCP_Q_AG_FP8=1, DIRECT alone stays off.
-    group2, seen2, _ = _run_forward(
-        monkeypatch,
-        query=query,
-        dcp_world_size=2,
-        fp8_mode="all",
-        flag=False,
-        direct_flag=True,
-    )
-    assert group2.calls == [(torch.bfloat16, tuple(query.shape), 1)]
-    assert seen2["direct_fp8_q"] is False
+    # TPU_DCP_Q_AG_FP8_DIRECT=1 without TPU_DCP_Q_AG_FP8=1 raises ValueError.
+    with pytest.raises(ValueError, match="TPU_DCP_Q_AG_FP8_DIRECT=1 requires"):
+        _run_forward(
+            monkeypatch,
+            query=query,
+            dcp_world_size=2,
+            flag=False,
+            direct_flag=True,
+        )

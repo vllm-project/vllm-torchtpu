@@ -459,6 +459,16 @@ class RpaConfigs:
         )
 
     @property
+    def lse_bytes_per_token(self) -> int:
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return (
+            self.model.num_kv_heads
+            * self.aligned_num_q_heads_per_kv_head_out
+            * num_lanes
+            * jnp.dtype(self.serve.dtype_out).itemsize
+        )
+
+    @property
     def q_vmem_shape(self):
         q_per_kv_packing = self.aligned_num_q_heads_per_kv_head // self.serve.packing_q
         return (

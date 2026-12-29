@@ -19,6 +19,7 @@ the registry can be checked together, including reuse across layers/layouts.
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import jax.numpy as jnp
 import pytest
@@ -82,7 +83,7 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
 ):
     built, calls = [], []
 
-    def build_op(_name, fn):
+    def build_op(_name, fn, **_kwargs):
         built.append(fn)
 
         def kernel(_cache, query, *args):
@@ -166,7 +167,9 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
 
 def test_dcp_kernel_default_layout_reuses_explicit_nhd(monkeypatch):
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
-    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: fn)
+    monkeypatch.setattr(
+        cp_attention, "_build_dcp_kernel_op", lambda name, fn, **_kw: fn
+    )
     kwargs = dict(
         sliding_window=None,
         sm_scale=0.0625,
@@ -204,7 +207,6 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         impl.initialize_kernel(layer)
 
 
-<<<<<<< HEAD
 def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
     seen: list[object] = []
 
@@ -244,8 +246,6 @@ def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
 def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     monkeypatch, cpu_vllm_config_context
 ):
-    from vllm_torchtpu import envs
-
     built = []
     calls = []
 
@@ -276,7 +276,6 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", False)
-    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", "all", raising=False)
 
     layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
     get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
@@ -317,3 +316,59 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
         (AttentionScope.CACHE_ONLY, True, torch.uint8),
         (AttentionScope.NEW_TOKENS_ONLY, None, torch.bfloat16),
     ]
+
+
+def test_initialize_kernel_rejects_direct_fp8_without_q_ag_fp8(
+    monkeypatch, cpu_vllm_config_context
+):
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn, **kw: fn)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", False)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", True)
+
+    get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
+    impl = _impl()
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    with (
+        set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()),
+        pytest.raises(ValueError, match="TPU_DCP_Q_AG_FP8_DIRECT=1 requires"),
+    ):
+        impl.initialize_kernel(layer)
+
+
+def test_initialize_kernel_warns_when_q_ag_fp8_self_disables(
+    monkeypatch, cpu_vllm_config_context
+):
+    built = []
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(
+        cp_attention,
+        "_build_dcp_kernel_op",
+        lambda name, fn, **kw: built.append(fn) or fn,
+    )
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", False)
+
+    get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
+    impl = attention.PallasBatchedRPAAttentionBackendImpl(
+        num_heads=8,
+        head_size=256,
+        scale=256**-0.5,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    with (
+        set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()),
+        patch.object(cp_attention.logger, "warning_once") as warn_once,
+    ):
+        impl.initialize_kernel(layer)
+    warn_once.assert_called_once()
+    assert len(built) == 2
+    assert all(not fn.keywords.get("q_is_fp8_u8") for fn in built)

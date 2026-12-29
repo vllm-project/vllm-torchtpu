@@ -500,9 +500,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
         "TPU_BATCHED_RPA_COMPACT_LSE", default=False
     ),
-    # Opt-in FP8 E4M3FN query all-gather across DCP for CACHE_ONLY GQA.
+    # Opt-in lossy E4M3FN query quantization before DCP all-gather on CACHE_ONLY
+    # GQA when kv_cache is float8_e4m3fn (halves collective bytes; off by default).
     "TPU_DCP_Q_AG_FP8": env_bool("TPU_DCP_Q_AG_FP8", default=False),
-    # Opt-in direct uint8->E4M3FN query handoff into CACHE_ONLY without BF16 widen.
+    # Requires TPU_DCP_Q_AG_FP8=1: pass gathered uint8-viewed E4M3FN queries
+    # directly into CACHE_ONLY without widening back to BF16 first.
     "TPU_DCP_Q_AG_FP8_DIRECT": env_bool("TPU_DCP_Q_AG_FP8_DIRECT", default=False),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
