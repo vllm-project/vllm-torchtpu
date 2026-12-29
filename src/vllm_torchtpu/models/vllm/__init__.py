@@ -113,7 +113,36 @@ class _TPUQwen2Config(VerifyAndUpdateConfig):
         )
 
 
+def _patch_turboquant_boundary_skip_layers() -> None:
+    """Bypass vLLM's hybrid boundary-skip lookup for TPU sparse MLA models.
+
+    Upstream `TurboQuantConfig.get_boundary_skip_layers` raises
+    NotImplementedError on hybrid configs without `layer_types` (such as Kimi
+    K3.1's `linear_attn_config`) during `create_engine_config`, before
+    `TpuPlatform.check_and_update_config` runs. TPU sparse MLA TurboQuant does
+    not skip boundary layers, so return `[]` for MLA models.
+    """
+    try:
+        from vllm.model_executor.layers.quantization.turboquant.config import (
+            TurboQuantConfig,
+        )
+    except Exception:
+        return
+    orig = TurboQuantConfig.get_boundary_skip_layers
+    if getattr(orig, "_tpu_sparse_mla_patched", False):
+        return
+
+    def _patched(model_config):
+        if getattr(model_config, "use_mla", False):
+            return []
+        return orig(model_config)
+
+    _patched._tpu_sparse_mla_patched = True  # type: ignore[attr-defined]
+    TurboQuantConfig.get_boundary_skip_layers = staticmethod(_patched)
+
+
 def register_models() -> None:
+    _patch_turboquant_boundary_skip_layers()
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
