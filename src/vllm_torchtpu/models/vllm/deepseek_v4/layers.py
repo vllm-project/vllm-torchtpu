@@ -118,10 +118,13 @@ class DeepseekV4MLP(nn.Module):
             # kernel at the token counts the kernel is tuned for.
             from vllm_torchtpu.layers.adapter.linear_common import fp8_swiglu_mlp
 
-            return fp8_swiglu_mlp(x, *self.fused_operands())
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+            # Outside the tuned token counts the op runs the unfused ops,
+            # whose down projection the routed add could fold into again.
+            x = fp8_swiglu_mlp(x, *self.fused_operands())
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
+            x, _ = self.down_proj(x)
         if self.isolate_output and x.device.type == "tpu":
             x = _isolate(x)
         return x
