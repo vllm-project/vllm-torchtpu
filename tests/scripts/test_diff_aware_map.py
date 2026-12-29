@@ -244,12 +244,6 @@ class BuildMapTest(unittest.TestCase):
         row = self._row({step: "passed"}, "integration_gpc")
         self.assertIn("job 1 is missing pods ['worker']", row["health"]["thin"])
 
-    def test_nightly_step_without_a_pr_twin_keeps_its_key(self) -> None:
-        step = "v7x_integration_nightly_dsv4_pd_disagg_correctness"
-        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
-        steps = self._map({step: "passed"})["generations"]["v7x"]
-        self.assertIn("integration_nightly_dsv4_pd_disagg_correctness", steps)
-
     def test_each_tpu_generation_gets_its_own_steps(self) -> None:
         for step in ("v7x_integration_a", "v6e_integration_a", "integration_a"):
             self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))

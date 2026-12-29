@@ -302,6 +302,9 @@ def thin_reasons(
     if missing:
         reasons.append(f"parallel jobs missing: {missing}")
     if health["pods"]:
+        # Pods are known only from the folders they uploaded, so a missing pod
+        # shows only against the other pods or jobs (every multi-pod step
+        # records 2 pods today).
         if len(health["pods"]) < 2:
             reasons.append(f"only one pod recorded: {health['pods'][0]}")
         for job, pods in sorted(pods_by_job.items()):
@@ -366,10 +369,11 @@ def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     """The map row of the recorded steps (key, build_step row) that stand for
     one PR step.
 
-    Usually there is one. Several (a `*_nightly` step and its `*_pr` twin both
-    recorded) keep the union of their functions and are always thin. The
-    top-level health then sums or unions theirs, with `outcome` "mixed" when
-    they differ, and `by_step` keeps each step's own.
+    Today there is always one: each `*_pr` step's `if` is the opposite of its
+    `*_nightly` twin's, so no build records both. If one ever does, the row
+    keeps the union of their functions and is always thin; its top-level
+    health sums or unions theirs, with `outcome` "mixed" when they differ,
+    and `by_step` keeps each step's own.
     """
     keys = [key for key, _ in recorded]
     if len(recorded) == 1:
