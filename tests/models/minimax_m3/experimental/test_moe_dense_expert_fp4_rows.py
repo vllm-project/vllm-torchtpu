@@ -185,3 +185,37 @@ def test_admission():
     assert not k.can_use_dense_expert_fp4(xh, w1h, w2h, s1h, s2h, **ok)
     xs = jax.ShapeDtypeStruct((128, 3072), jnp.bfloat16)
     assert k.can_use_dense_expert_fp4(xs, w1h, w2h, s1h, s2h, **ok)
+
+
+@pytest.mark.parametrize("sparse_rows", [False, True])
+@pytest.mark.parametrize("m", [8, 16])
+def test_compiles_for_tpu7x(m, sparse_rows):
+    """Mosaic lowering of the fp4 VMEM rings, the lane-sliced fp4 DMAs, the
+    in-kernel fp4 -> fp8 cast and the VMEM admission at the MiniMax M3 shape
+    `test_admission` uses (h 3072, i 1536, chunk 512), 8 local experts
+    (deviceless AOT compile)."""
+    import functools
+
+    from tests.models.minimax_m3.experimental.tpu7x_aot import compile_for_tpu7x
+
+    h, i, e, topk = 3072, 1536, 8, 4
+    shapes = (
+        ((m, h), jnp.bfloat16),
+        ((e, h, 2 * i), FP4),
+        ((e, i, h), FP4),
+        ((e, h // 128, 1, 2 * i), jnp.float32),
+        ((e, i // 128, 1, h), jnp.float32),
+        ((m, topk), jnp.bfloat16),
+        ((m, topk), jnp.int32),
+    )
+    specs = [jax.ShapeDtypeStruct(s, d) for s, d in shapes]
+    assert k.can_use_dense_expert_fp4(
+        *specs[:5], activation="swigluoai", sparse_rows=sparse_rows
+    )
+    compiled = compile_for_tpu7x(
+        functools.partial(
+            k.dense_expert_moe_fp4, activation="swigluoai", sparse_rows=sparse_rows
+        ),
+        *shapes,
+    )
+    assert compiled.out_info.shape == (m, h)

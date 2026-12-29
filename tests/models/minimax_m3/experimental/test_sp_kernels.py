@@ -132,3 +132,23 @@ def test_e4m3_rows_matmul_matches_f64():
     )
     ref *= np.asarray(ws, np.float64)
     assert _rel(out, ref) < 4e-3
+
+
+@pytest.mark.parametrize("rows", [8, 2 * sp_norm.BLOCK_ROWS])
+def test_add_norm_quant_compiles_for_tpu7x(rows):
+    """Mosaic lowering of the (tm, 1) f32 scale output, the (1, hidden) f32
+    weight and the e4m3 store at the served hidden size, one short and one
+    multi-block shape (deviceless AOT compile)."""
+    import functools
+
+    from tests.models.minimax_m3.experimental.tpu7x_aot import compile_for_tpu7x
+
+    hidden = 6144
+    compiled = compile_for_tpu7x(
+        functools.partial(sp_norm.add_norm_quant, eps=EPS),
+        ((rows, hidden), jnp.bfloat16),
+        ((rows, hidden), jnp.bfloat16),
+        ((hidden,), jnp.float32),
+    )
+    res, q, scale = compiled.out_info
+    assert q.dtype == jnp.float8_e4m3fn and scale.shape == (rows, 1)

@@ -168,21 +168,14 @@ def test_kernel_compiles_for_tpu7x(rows):
     dot and the VMEM limit) at the served hidden size 6144, a per-rank vocab
     that is not a multiple of BLOCK_V (200064 / 8), a decode row count and
     one above BLOCK_M."""
-    import jax
-    from jax.experimental import topologies
-    from jax.sharding import SingleDeviceSharding
+    from tests.models.minimax_m3.experimental.tpu7x_aot import compile_for_tpu7x
 
-    try:
-        topology = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
-    except Exception as e:  # no libtpu
-        pytest.skip(f"no deviceless tpu7x topology: {e}")
-    sharding = SingleDeviceSharding(topology.devices[0])
     hidden, vocab = 6144, 200064 // 8
     assert vocab % kernel.BLOCK_V
-    args = (
-        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16, sharding=sharding),
-        jax.ShapeDtypeStruct((vocab, hidden), jnp.float8_e4m3fn, sharding=sharding),
-        jax.ShapeDtypeStruct((1, vocab), jnp.float32, sharding=sharding),
+    compiled = compile_for_tpu7x(
+        kernel.fp8_lm_head,
+        ((rows, hidden), jnp.bfloat16),
+        ((vocab, hidden), jnp.float8_e4m3fn),
+        ((1, vocab), jnp.float32),
     )
-    compiled = jax.jit(kernel.fp8_lm_head).lower(*args).compile()
     assert compiled.out_info.shape == (rows, vocab)

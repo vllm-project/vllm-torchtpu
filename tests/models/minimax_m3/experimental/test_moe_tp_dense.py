@@ -207,3 +207,33 @@ def test_packed_kernel_matches_reference(nhit, act):
     )
     if nhit == 0:
         assert not np.asarray(outs[0], np.float32).any()
+
+
+@pytest.mark.parametrize("bd2", [False, True])
+@pytest.mark.parametrize("mp", [8, 24])
+def test_packed_kernel_compiles_for_tpu7x(mp, bd2):
+    """Mosaic lowering of the packed kernel (DMA ring, block-diagonal LHS
+    scratch under bd2) at the agentx-c4 shapes: hidden 6144, a TP8 slice of
+    384 intermediate columns, up to 24 tokens (deviceless AOT compile)."""
+    import functools
+
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    from tests.models.minimax_m3.experimental.tpu7x_aot import compile_for_tpu7x
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+        moe_tp_dense_fp4 as kernel,
+    )
+
+    e, k, fs, n = 8, 6144, 384, 6144
+    rows = k + (n // (2 * fs)) * fs
+    srows = k // 128 + (n // (2 * fs)) * (fs // 128)
+    compiled = compile_for_tpu7x(
+        functools.partial(kernel.tp_dense_moe_packed, fs=fs, bd2=bd2),
+        ((mp, k), jnp.bfloat16),
+        ((e, mp, 128), jnp.float32),
+        ((e, rows, 2 * fs), jnp.float4_e2m1fn),
+        ((e, srows, 2 * fs), jnp.float32),
+        ((e,), jnp.int32),
+        ((1,), jnp.int32),
+    )
+    assert compiled.out_info.shape == (mp, n)

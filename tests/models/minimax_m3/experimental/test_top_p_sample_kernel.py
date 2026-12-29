@@ -70,25 +70,29 @@ def test_kernel_matches_xla_recovery(rows):
 
 def _xla_tokens(logits, drafts, temps, top_p, u):
     rows = logits.shape[0]
-    return rs._recover_tokens(
-        logits.float(),
-        drafts,
-        temps.view(-1, 1),
-        torch.zeros(rows, 1, dtype=torch.int32),
-        top_p.view(-1, 1),
-        u,
-        0,
-        True,
-        None,
-        apply_top_k=False,
-    ).to(torch.int32).view(-1)
+    return (
+        rs._recover_tokens(
+            logits.float(),
+            drafts,
+            temps.view(-1, 1),
+            torch.zeros(rows, 1, dtype=torch.int32),
+            top_p.view(-1, 1),
+            u,
+            0,
+            True,
+            None,
+            apply_top_k=False,
+        )
+        .to(torch.int32)
+        .view(-1)
+    )
 
 
 def test_draft_exclusion_and_no_mass_fallback():
     """Row 0: the draft is the top logit at a low temperature, so it holds
-    most of the mass and must be excluded (no top-p, other tokens keep mass). Row 1: top_p is so small that only
-    the draft survives, so no mass is left and the row falls back to the
-    target argmax (the draft itself)."""
+    most of the mass and must be excluded (no top-p, so other tokens keep
+    mass). Row 1: top_p is so small that only the draft survives, so no mass
+    is left and the row falls back to the target argmax (the draft itself)."""
     torch.manual_seed(7)
     rows, vocab = 2, 4 * 128 + 128
     logits = (torch.randn(rows, vocab) * 3).bfloat16()
@@ -113,3 +117,21 @@ def test_dispatch_off_by_default(monkeypatch):
     assert envs.TPU_SAMPLER_TOP_P_KERNEL is False
     assert top_p_sample.arm() is False
     assert not top_p_sample.applies(torch.zeros(2, 256))
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_top_p_rows_compiles_for_tpu7x(rows):
+    """Mosaic lowering of the SMEM scalars, the full-slab VMEM inputs, the
+    (8, 128) output and the bisection loop at the served vocab (200064 =
+    1563 x 128 lanes; deviceless AOT compile)."""
+    from tests.models.minimax_m3.experimental.tpu7x_aot import compile_for_tpu7x
+
+    groups, lanes = 200064 // 128, 128
+    compiled = compile_for_tpu7x(
+        kernel.top_p_rows,
+        ((rows, groups, lanes), jnp.bfloat16),
+        ((rows, groups, lanes), jnp.float32),
+        ((2, rows), jnp.float32),
+        ((rows,), jnp.int32),
+    )
+    assert compiled.out_info.shape == (kernel.ROWS, 128)
