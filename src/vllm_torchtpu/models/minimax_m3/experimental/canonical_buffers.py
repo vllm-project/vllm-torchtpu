@@ -65,10 +65,20 @@ class Finding:
 
 
 def _storage_key(t: torch.Tensor) -> tuple[int, int] | None:
+    """(data_ptr, nbytes) of `t`'s storage, or None for a tensor type whose
+    storage cannot be read (logged once per type and error: its storage-size
+    and alias checks are skipped)."""
     try:
         st = t.untyped_storage()
         return (int(st.data_ptr()), int(st.nbytes()))
-    except Exception:
+    except Exception as e:
+        logger.warning_once(
+            "[canonical-buffers] cannot read the storage of a %s (%s: %s): its "
+            "storage-size and alias checks are skipped",
+            type(t).__name__,
+            type(e).__name__,
+            e,
+        )
         return None
 
 

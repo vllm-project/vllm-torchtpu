@@ -83,3 +83,21 @@ def test_shared_module_counted_once() -> None:
     found = cb.canonicalize(outer, "t")
     assert sum(f.action == "replaced" for f in found) == 3
     assert _owns_buffer(outer.y.scale4d) and outer.x.scale4d is outer.y.scale4d
+
+
+def test_unreadable_storage_is_logged(monkeypatch):
+    """A tensor type whose storage cannot be read skips the storage checks,
+    and says so in the log."""
+    seen = []
+    monkeypatch.setattr(
+        cb.logger, "warning_once", lambda msg, *args: seen.append(msg % args)
+    )
+
+    class NoStorage:
+        def untyped_storage(self):
+            raise RuntimeError("no storage")
+
+    assert cb._storage_key(NoStorage()) is None
+    assert len(seen) == 1 and "NoStorage" in seen[0] and "no storage" in seen[0]
+    assert cb._storage_key(torch.zeros(4)) is not None
+    assert len(seen) == 1
