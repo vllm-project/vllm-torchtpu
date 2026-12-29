@@ -1561,8 +1561,8 @@ KNOBS: dict[str, Knob] = {
     "ar_norm_qkv": Knob(BOOL, False),
     # With ar_norm_qkv: fewest rows. D default: 256.
     "ar_norm_qkv_min_rows": Knob(INT, 256),
-    # With ar_norm_qkv: most rows. D default: 320.
-    "ar_norm_qkv_max_rows": Knob(INT, 320),
+    # With ar_norm_qkv: most rows. D default: 448.
+    "ar_norm_qkv_max_rows": Knob(INT, 320, values=(448,)),
     # moe.arm_combine_rs (arm_after_load, needs sp_qrs): routed SP MoE combine fused
     # with the TP row reduce-scatter. D default: False.
     "combine_rs": Knob(BOOL, False),

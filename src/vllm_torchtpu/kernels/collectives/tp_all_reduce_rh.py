@@ -980,6 +980,82 @@ def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
                            bytes_accessed=est.bytes_accessed + m * k_in * 2 + k_in * h)
 
 
+def _q_scratch(m: int, h: int, parts: int, q_ag: bool, epi: str | None, k_in: int,
+               q_cols: int, wire: str) -> list:
+    """`_call_q`'s scratch shapes, in its kernel's ref order (``parts``: its
+    column parts after `parts_for`)."""
+    w = h // _N
+    S = qscale_rows(m)
+    I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
+    scratch = [
+        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
+        pltpu.VMEM((2, m, w), F32),  # s2_keep
+        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
+        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src
+        pltpu.VMEM((m, w), F32),  # s3_keep
+        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in
+    ]
+    if q_ag:
+        scratch += [pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
+                    pltpu.VMEM((4, m, w), I8), pltpu.VMEM((4, S, w), F32)]  # ag slots
+    else:
+        scratch += [pltpu.VMEM((m, w), BF16)]  # red
+    scratch += [
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
+        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
+        pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
+        pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
+        pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
+        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+        pltpu.SemaphoreType.DMA((4, 2, parts)),  # agq_recv (int8 slots)
+    ]
+    if epi is not None:  # y, acc
+        scratch = [pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, _LANES), F32)] + scratch
+    if k_in:
+        scratch = [pltpu.VMEM((m, h), BF16)] + scratch  # xp
+    if q_cols:  # qacc, wq, its DMA after y, acc
+        scratch = scratch[:2] + [
+            pltpu.VMEM((m, q_cols), F32),
+            pltpu.VMEM((h, q_cols), jnp.float8_e4m3fn),
+            pltpu.SemaphoreType.DMA(()),
+        ] + scratch[2:]
+    if epi is not None:  # res chunk DMAs (into r's VMEM buffer)
+        scratch += [pltpu.SemaphoreType.DMA((_N,))]
+    if epi == "norm":  # r's VMEM buffer, its write-back DMAs
+        scratch += [pltpu.VMEM((m, h), BF16), pltpu.SemaphoreType.DMA((_N, parts))]
+    if q_ag and epi is not None and not q_cols:  # stash_sums: the row sums of the
+        scratch += [pltpu.VMEM((2, parts, m, _LANES), F32)]  # 2 chunks that land early
+    return scratch
+
+
+def q_limit_bytes(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
+                  k_in: int = 0, q_cols: int = 0, wire: str = "e4m3") -> int:
+    """`_call_q`'s vmem_limit_bytes for these arguments (`q_scoped_bytes`)."""
+    parts = parts_for(h // _N, parts)
+    if epi is None:
+        return q_vmem_bytes(m, h, q_ag, parts=parts) + (4 << 20)
+    return q_scoped_bytes(_q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire),
+                          m, h, k_in, q_cols)
+
+
+# `q_vmem_total_bytes` that compiles: the stats epilogue with the TP8 qkv
+# projection (2688 columns) compiles at 480 rows (53.2 MiB) and runs out of
+# VMEM at 512 (55.3 MiB) (tpu7x deviceless compiles).
+Q_VMEM_TOTAL_BYTES = 54 << 20
+
+
+def q_vmem_total_bytes(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
+                       k_in: int = 0, q_cols: int = 0, wire: str = "e4m3") -> int:
+    """`q_limit_bytes` plus what XLA places in VMEM beside the call: the
+    input outside the limit (an epilogue's x, or the heads with ``k_in``)
+    and the outputs (y, r or normed [m, h], the projection's [m, q_cols])."""
+    inputs = m * k_in * 2 if k_in else (m * h * 2 if epi is not None else 0)
+    return (q_limit_bytes(m, h, parts, q_ag, epi, k_in, q_cols, wire)
+            + inputs + m * h * 2 + m * q_cols * 2)
+
+
 @functools.cache
 def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0,
@@ -1035,7 +1111,6 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
-    S = qscale_rows(m)
     rb = 32 if m % 32 == 0 else 16  # epilogue row block
     # Epilogues without the projection keep acc's summation order (ORDER,
     # then SIBORDER) while this core's half lands early (`land`).
@@ -1389,31 +1464,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
-    scratch = [
-        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
-        pltpu.VMEM((2, m, w), F32),  # s2_keep
-        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
-        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src
-        pltpu.VMEM((m, w), F32),  # s3_keep
-        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in
-    ]
-    if q_ag:
-        scratch += [pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
-                    pltpu.VMEM((4, m, w), I8), pltpu.VMEM((4, S, w), F32)]  # ag slots
-    else:
-        scratch += [pltpu.VMEM((m, w), BF16)]  # red
-    scratch += [
-        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
-        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
-        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
-        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
-        pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
-        pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
-        pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
-        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
-        pltpu.SemaphoreType.DMA((4, 2, parts)),  # agq_recv (int8 slots)
-    ]
+    scratch = _q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire)
     out = jax.ShapeDtypeStruct((m, h), BF16)
     if epi == "stats":
         in_specs, out_specs = [vmem, hbm], (vmem, vmem)
@@ -1423,25 +1474,11 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         out_shapes = (out, out)
     else:
         in_specs, out_specs, out_shapes = [vmem], vmem, out
-    if epi is not None:
-        scratch = [pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, _LANES), F32)] + scratch
     if k_in:
         in_specs = in_specs[:1] + [vmem, vmem] + in_specs[1:]  # x, wo, so, ...
-        scratch = [pltpu.VMEM((m, h), BF16)] + scratch  # xp
-    if q_cols:  # x, res (HBM), g, wq (HBM), sq -> r, q; qacc, wq, its DMA after y, acc
+    if q_cols:  # x, res (HBM), g, wq (HBM), sq -> r, q
         in_specs = [vmem, hbm, vmem, pl.BlockSpec(memory_space=pl.ANY), vmem]
         out_shapes = (out, jax.ShapeDtypeStruct((m, q_cols), BF16))
-        scratch = scratch[:2] + [
-            pltpu.VMEM((m, q_cols), F32),
-            pltpu.VMEM((h, q_cols), jnp.float8_e4m3fn),
-            pltpu.SemaphoreType.DMA(()),
-        ] + scratch[2:]
-    if epi is not None:  # res chunk DMAs (into r's VMEM buffer)
-        scratch += [pltpu.SemaphoreType.DMA((_N,))]
-    if epi == "norm":  # r's VMEM buffer, its write-back DMAs
-        scratch += [pltpu.VMEM((m, h), BF16), pltpu.SemaphoreType.DMA((_N, parts))]
-    if stash_sums:  # the row sums of the 2 chunks that land ahead of their turn
-        scratch += [pltpu.VMEM((2, parts, m, _LANES), F32)]
     # norm: r overwrites res in place (operands: rank, x / heads, [wo, so], res, w).
     aliases = {(4 if k_in else 2): 1} if epi == "norm" else {}
     return pl.pallas_call(

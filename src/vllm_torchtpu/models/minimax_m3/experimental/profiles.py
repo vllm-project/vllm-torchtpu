@@ -1988,6 +1988,7 @@ D_DECODE_DEFAULTS: dict[str, str] = {
     "ar_norm_max_rows": "512",
     "ar_norm_o_proj": "on",
     "ar_norm_qkv": "on",
+    "ar_norm_qkv_max_rows": "448",
     "dcp_cand_exchange": "128-512",
     "dcp_gather_partners_min_bytes": "524288",
     "dcp_heads_merge_rh_cost_estimate": "on",

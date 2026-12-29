@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 import os
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
@@ -180,10 +181,12 @@ def test_ar_norm_e4m3_bucket_qualification_w3(monkeypatch):
     # 64 takes hier small path; 96 takes bf16 norm epilogue; 128..512 take e4m3.
     assert norm_rows == list(range(96, 513, 32))
     assert stats_rows == list(range(128, 513, 32))
-    # The o_proj prologue and the qkv epilogue within the epilogue kernels'
-    # 48 MiB cap (q_vmem_bytes, res and r no longer VMEM windows).
+    # The o_proj prologue within the epilogue kernels' 48 MiB cap
+    # (q_vmem_bytes, res and r no longer VMEM windows); the qkv epilogue
+    # within it by its scoped limit and, with its outputs, within
+    # Q_VMEM_TOTAL_BYTES (55.3 MiB at 512 rows for 2688 columns).
     assert norm_o_rows == list(range(128, 481, 32))
-    assert qkv2688_rows == list(range(128, 353, 32))
+    assert qkv2688_rows == list(range(128, 481, 32))
     assert qkv1536_rows == list(range(128, 513, 32))
     for r in stats_rows:
         assert ar_norm.kernel_args(armed, r, H_MM31, lo, hi, "stats")["mode"] == "e4m3"
@@ -209,6 +212,30 @@ def test_ar_norm_e4m3_bucket_qualification_w3(monkeypatch):
     _configure_w3_ar(monkeypatch, wire="bf16", mode="bf16", small_hier=True)
     assert ar_norm.kernel_args(armed, 256, H_MM31, lo, hi, "norm") is None
     assert ar_norm.kernel_args(armed, 256, H_MM31, lo, hi, "stats") is None
+
+
+def test_q_limit_bytes_counts_scratch():
+    """An epilogue `_call_q`'s scoped limit: its scratch, the projection
+    temporaries and the prologue's weight, below the old footprint (which
+    the plain all-reduce keeps); the stats_qkv values of the commit table."""
+    for rows in (128, 192, 256, 352, 448, 512):
+        plain = rh.q_limit_bytes(rows, H_MM31, 2, True)
+        assert plain == rh.q_vmem_bytes(rows, H_MM31, True, parts=2) + (4 << 20)
+        for epi, k_in, q_cols in (("norm", 0, 0), ("norm", K_IN_MM31, 0),
+                                  ("stats", 0, QKV_2688), ("stats", 0, 0)):
+            parts = rh.parts_for(H_MM31 // 8, 2)
+            shapes = rh._q_scratch(rows, H_MM31, parts, True, epi, k_in, q_cols, "e4m3")
+            scratch = sum(
+                math.prod(s.shape) * jnp.dtype(s.dtype).itemsize
+                for s in shapes
+                if s.memory_space == pltpu.VMEM
+            )
+            limit = rh.q_limit_bytes(rows, H_MM31, 2, True, epi, k_in, q_cols)
+            footprint = rh.q_vmem_bytes(rows, H_MM31, True, epi, k_in, q_cols, 2)
+            assert scratch < limit < footprint + (4 << 20)
+    mib = {r: rh.q_limit_bytes(r, H_MM31, 2, True, "stats", 0, QKV_2688) / 2**20
+           for r in (192, 448)}
+    assert round(mib[192], 1) == 27.0 and round(mib[448], 1) == 37.9
 
 
 def test_small_fused_parsing_and_disjoint_from_48_512(monkeypatch):

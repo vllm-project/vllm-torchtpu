@@ -191,15 +191,20 @@ def stats_qkv_kernel_args(
     armed, rows: int, hidden: int, n: int, lo: int, hi: int
 ) -> dict | None:
     """`kernel_args` of the stats epilogue with the n-column projection:
-    rows `rh.stats_proj_supported` takes, within the VMEM cap with the
-    weight and the accumulator."""
+    rows `rh.stats_proj_supported` takes whose call's scoped VMEM (with the
+    weight and the accumulator) is within the cap and, with its outputs,
+    within `rh.Q_VMEM_TOTAL_BYTES`."""
     args = kernel_args(armed, rows, hidden, lo, hi, "stats")
     if args is None or not rh.stats_proj_supported(
         rows, hidden, n, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(args["mode"]), "stats", q_cols=n)
-    if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
+    q_args = (rows, hidden, args["parts"], rh._q_ag(args["mode"]), "stats", 0, n)
+    wire = rh._wire(args["mode"])
+    if (
+        rh.q_limit_bytes(*q_args, wire) > pallas_all_reduce.RH_EXT_VMEM_BYTES
+        or rh.q_vmem_total_bytes(*q_args, wire) > rh.Q_VMEM_TOTAL_BYTES
+    ):
         return None
     return args
 
