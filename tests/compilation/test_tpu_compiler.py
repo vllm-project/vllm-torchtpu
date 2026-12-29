@@ -567,6 +567,69 @@ class TestTpuCompilerCache:
         ):
             assert counted("/tmp/counts") == counted("/data/counts") != counted("")
 
+    def test_tpu_hash_covers_npz_placement_and_env_routing_counts(self, tmp_path):
+        """NPZ placement hashes slots/replica shape (ignoring file path);
+        TPU_MOE_ROUTING_COUNTS_DIR hashes enabled-vs-disabled (ignoring dir)."""
+        import numpy as np
+
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.layers.adapter import expert_placement
+        from vllm_torchtpu.layers.core import expert_placement as core
+
+        perm_a = tmp_path / "perm_a.npz"
+        perm_b = tmp_path / "perm_b.npz"
+        core.save(
+            str(perm_a),
+            np.arange(8, dtype=np.int32)[None, :],
+            ["model.layers.0.mlp.experts"],
+            ep_size=2,
+        )
+        core.save(
+            str(perm_b),
+            np.arange(8, dtype=np.int32)[::-1][None, :],
+            ["model.layers.0.mlp.experts"],
+            ep_size=2,
+        )
+        rep_path = tmp_path / "rep.npz"
+        slot_table, rep_counts, num_slots = core.balance_with_replicas(
+            np.array([1000, 100, 10, 10, 10, 10, 10, 10], dtype=np.float64),
+            ep_size=2,
+            extra_per_rank=1,
+        )
+        core.save_replicas(
+            str(rep_path),
+            slot_table[None, :, :],
+            rep_counts[None, :],
+            ["model.layers.0.mlp.experts"],
+            ep_size=2,
+            num_slots=num_slots,
+        )
+
+        def hash_with(**env):
+            expert_placement.clear_cache()
+            with patch.dict(os.environ, env):
+                return compute_tpu_compilation_hash(self._config())
+
+        try:
+            with patch(
+                "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+                return_value=[],
+            ):
+                base = hash_with()
+                h_perm_a = hash_with(TPU_MOE_EXPERT_PLACEMENT=str(perm_a))
+                h_perm_b = hash_with(TPU_MOE_EXPERT_PLACEMENT=str(perm_b))
+                h_rep = hash_with(TPU_MOE_EXPERT_PLACEMENT=str(rep_path))
+                assert h_perm_a == h_perm_b
+                assert h_perm_a != base
+                assert h_rep != base
+                assert h_rep != h_perm_a
+
+                h_cnt_a = hash_with(TPU_MOE_ROUTING_COUNTS_DIR="/tmp/a")
+                h_cnt_b = hash_with(TPU_MOE_ROUTING_COUNTS_DIR="/tmp/b")
+                assert h_cnt_a == h_cnt_b != base
+        finally:
+            expert_placement.clear_cache()
+
     def test_runtime_hash_covers_custom_op_boundaries(self):
         source_root, hashed = _runtime_hashed_files()
         custom_op_boundaries = {

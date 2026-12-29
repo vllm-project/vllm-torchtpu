@@ -127,6 +127,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_MOE_EXPERT_PLACEMENT: str = ""
+    TPU_MOE_ROUTING_COUNTS_DIR: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -971,6 +973,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts and the router alike, so every MoE kernel serves it unchanged. A
     # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
+    # Static MoE expert placement table (.npz): logical expert -> physical slot
+    # (layers/core/expert_placement.py). Applied at weight load for NVFP4 MoE
+    # layers and remapped in moe_routing.route. Mutually exclusive with
+    # TPU_EXPERT_PLACEMENT. Empty: linear placement.
+    "TPU_MOE_EXPERT_PLACEMENT": env_str("TPU_MOE_EXPERT_PLACEMENT", ""),
+    # Count each MoE layer's routes per logical expert (real tokens only) and
+    # rewrite <dir>/routing-counts-*.npz at most once a minute and at shutdown
+    # (layers/core/expert_placement.py). Empty: no counting.
+    "TPU_MOE_ROUTING_COUNTS_DIR": env_str("TPU_MOE_ROUTING_COUNTS_DIR", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
     # live rows, so one is the ladder off. Zero leaves the choice to the
