@@ -1099,9 +1099,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             # pickling a 400 MB entry would otherwise leave a truncated file
             # that the next run reads back as a corrupt artifact.
             # Write and rename the artifact before updating its `.fp` sidecar
-            # so a polling peer overwriting a colliding key never sees the new
-            # fingerprint paired with the old artifact.
-            # The temp name is unique per attempt, like _link_artifact's: two
+            # so a writer overwriting a colliding key never exposes the new
+            # fingerprint paired with the old artifact while peers poll.
+            # The temp name is unique per attempt, like link_artifact's: two
             # writers of the same path (e.g. pods sharing a cache root, which
             # can share a PID) must not interleave into one temp file.
             with open(tmp_path, "wb") as f:

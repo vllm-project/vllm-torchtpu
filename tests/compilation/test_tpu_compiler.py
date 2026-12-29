@@ -2185,10 +2185,7 @@ class TestTpuCompilerCache:
                 fp_during_dump.append(f.read().strip())
             return orig_dump(obj, file_obj, *args, **kwargs)
 
-        with (
-            monkeypatch.context() as mp,
-            tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}),
-        ):
+        with monkeypatch.context() as mp:
             mp.setattr(pickle, "dump", spy_dump)
             compile(r0, graph=graph_a)
         assert fp_during_dump == [fp_c]
@@ -2204,6 +2201,66 @@ class TestTpuCompilerCache:
             _, handle_fail = compile(r2, graph=graph_b)
         assert handle_fail is None
         assert not os.path.exists(peer_fp_b)
+
+    def test_static_peer_wait_polls_until_fp_sidecar_lands(self, tmp_path, monkeypatch):
+        """Under the static scheduler (`allowed_dirs=None`), if a peer's main
+        path exists before its `.fp` sidecar is written, the waiter keeps
+        polling rather than failing fingerprint verification and falling back to
+        `_claim`."""
+        import shutil
+        import threading
+
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+
+        (r0, r1), compile, compiled, _ = self._peer_compilers(
+            tmp_path, monkeypatch, n=2
+        )
+        graph_a = torch.fx.symbolic_trace(lambda x: x + 1)
+        compile(r0, graph=graph_a)
+
+        assert r0.cache_dir is not None
+        main_path = os.path.join(r0.cache_dir, "artifact_bucket")
+        fp_path = main_path + peer_artifacts.FP_SUFFIX
+        with open(fp_path) as f:
+            fp_text = f.read()
+        os.remove(fp_path)
+        parsed = peer_artifacts.parse_cache_dir(r0.cache_dir)
+        assert parsed is not None
+        shutil.rmtree(os.path.join(parsed[0], parsed[1], "peer_fp"), ignore_errors=True)
+
+        r1_polled = threading.Event()
+        claim_calls: list[tuple[object, ...]] = []
+        orig_r1_peer_paths = r1._peer_paths
+
+        def spy_r1_peer_paths(key, allowed_dirs=None):
+            res = orig_r1_peer_paths(key, allowed_dirs=allowed_dirs)
+            r1_polled.set()
+            return res
+
+        monkeypatch.setattr(r1, "_peer_paths", spy_r1_peer_paths)
+        monkeypatch.setattr(
+            r1, "_claim", lambda *a: claim_calls.append(a) or r1.cache_dir
+        )
+
+        def publish_fp():
+            assert r1_polled.wait(timeout=5.0)
+            with open(fp_path + ".tmp", "w") as f:
+                f.write(fp_text)
+            os.replace(fp_path + ".tmp", fp_path)
+
+        t = threading.Thread(target=publish_fp)
+        t.start()
+        try:
+            with tpu_compiler.wait_for_peer_artifact(2.0, run_id="run_sidecar_gap"):
+                fn, _ = compile(r1, graph=graph_a)
+        finally:
+            t.join()
+
+        assert fn() == "entry-from-rank-0"
+        assert compiled == [0]
+        assert claim_calls == []
 
     @pytest.mark.parametrize("peer_replay", ["1", None])
     def test_load_refuses_another_ranks_rank_dependent_artifact(
