@@ -17,6 +17,7 @@ scale transform."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -149,3 +150,60 @@ def test_align_global_scales_rejects_other_scales(scales):
         tpd.align_global_scales(
             _layer(st, 3 * mine["w13_weight_scale_2"], mine["w2_weight_scale_2"])
         )
+
+
+@pytest.mark.parametrize("nhit", [0, 1, 4])
+@pytest.mark.parametrize("act", ["silu", "swigluoai"])
+def test_packed_kernel_matches_reference(nhit, act):
+    """`tp_dense_moe_packed` (TPU interpret mode) against `reference` over
+    the `pack` layout, for no, one and every hit expert, plain and bd2
+    (block diagonal LHS)."""
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+        moe_tp_dense_fp4 as kernel,
+    )
+
+    e, k, fs, n, mp = 4, 256, 256, 1024, 8  # two w2 chunks
+    ks = jax.random.split(jax.random.PRNGKey(nhit), 6)
+    x = jax.random.normal(ks[0], (mp, k)).astype(jnp.bfloat16)
+    w1 = jax.random.normal(ks[1], (e, k, 2 * fs)).astype(jnp.float4_e2m1fn)
+    s1 = jnp.exp2(jax.random.randint(ks[2], (e, k // 128, 2 * fs), -6, -3))
+    w2 = jax.random.normal(ks[3], (e, fs, n)).astype(jnp.float4_e2m1fn)
+    s2 = jnp.exp2(jax.random.randint(ks[4], (e, fs // 128, n), -6, -3))
+    s1, s2 = s1.astype(jnp.float32), s2.astype(jnp.float32)
+    gw = jnp.broadcast_to(jax.random.uniform(ks[5], (e, mp, 1)), (e, mp, 128))
+    gw = gw.astype(jnp.float32)
+    hit = jnp.array([2, 0, 3, 1], jnp.int32)
+    count = jnp.array([nhit], jnp.int32)
+    packed_w, packed_s = kernel.pack(w1, s1, w2, s2)
+    ref = kernel.reference(x, gw, w1, s1, w2, s2, hit, count, act=act)
+    outs = [
+        kernel.tp_dense_moe_packed(
+            x,
+            gw,
+            packed_w,
+            packed_s,
+            hit,
+            count,
+            fs=fs,
+            act=act,
+            bd2=bd2,
+            interpret=True,
+        )
+        for bd2 in (False, True)
+    ]
+    scale = max(float(jnp.max(jnp.abs(ref))), 1e-6)
+    # The MXU gives bd2 the plain kernel's bits; the CPU dot of interpret
+    # mode sums 256 rows in another order, so allow one bf16 step here.
+    np.testing.assert_allclose(
+        np.asarray(outs[1], np.float32),
+        np.asarray(outs[0], np.float32),
+        atol=2**-8 * scale,
+        rtol=0,
+    )
+    np.testing.assert_allclose(
+        np.asarray(outs[0], np.float32), np.asarray(ref), atol=1e-2 * scale, rtol=0
+    )
+    if nhit == 0:
+        assert not np.asarray(outs[0], np.float32).any()
