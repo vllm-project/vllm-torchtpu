@@ -15,7 +15,7 @@
 
 RL and distillation workloads that compare TPU rollouts with an unfused
 bfloat16 MoE (the GPU vLLM path) turn these on. Each changes one rounding
-point and both are off by default. Remove a setting once full-model evals
+point and all are off by default. Remove a setting once full-model evals
 make its rounding the default.
 """
 
@@ -31,16 +31,22 @@ SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # Keep the top-k routing weights and the expert combine in float32 instead of
 # the activation dtype.
 TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
+# Accumulate bf16 router weights with fp32 logits in fp32, as upstream's
+# cuBLAS tier does on CUDA, instead of returning bf16 values cast to fp32.
+# TODO(#3782): off by default until per-model evals and router timing show
+# the routing change is safe.
+ROUTER_FP32_ACCUM_KEY = "tpu_moe_router_fp32_accum"
 
 
 @dataclasses.dataclass(frozen=True)
 class MoEReferenceParity:
     silu_bf16: bool = False
     topk_weights_float32: bool = False
+    router_fp32_accum: bool = False
 
 
 def get_moe_reference_parity(vllm_config: "VllmConfig | None") -> MoEReferenceParity:
-    """Parse both settings; a non-bool value raises."""
+    """Parse all MoE reference-parity settings; a non-bool value raises."""
     if vllm_config is None:
         return MoEReferenceParity()
     additional_config = cast("dict[str, Any]", vllm_config.additional_config)
@@ -48,6 +54,7 @@ def get_moe_reference_parity(vllm_config: "VllmConfig | None") -> MoEReferencePa
     for field, key in (
         ("silu_bf16", SILU_BF16_KEY),
         ("topk_weights_float32", TOPK_WEIGHTS_FLOAT32_KEY),
+        ("router_fp32_accum", ROUTER_FP32_ACCUM_KEY),
     ):
         value = additional_config.get(key, False)
         if not isinstance(value, bool):
