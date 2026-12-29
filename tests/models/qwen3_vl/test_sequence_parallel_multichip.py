@@ -90,6 +90,7 @@ def _build_layer(rank: int, layer_idx: int):
         HIDDEN, HEAD_DIM, HEADS, KV_HEADS, bias=False, **tpu
     )
     attn.o_proj = RowParallelLinear(HEADS * HEAD_DIM, HIDDEN, bias=False, **tpu)
+    attn.qk_norm = True
     attn.q_norm, attn.k_norm = RMSNorm(HEAD_DIM), RMSNorm(HEAD_DIM)
     # M-RoPE positions are [3, tokens]; any position-dependent map will do.
     attn.rotary_emb = lambda positions, q, k: (
