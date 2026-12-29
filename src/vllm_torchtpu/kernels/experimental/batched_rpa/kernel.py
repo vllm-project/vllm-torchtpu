@@ -393,7 +393,8 @@ def fetch_compute_metadata(
             for i in range(cfgs.mm_ranges):
                 start = mm_ranges_ref[(row + i) * 2]
                 end = mm_ranges_ref[(row + i) * 2 + 1]
-                # An empty slot (start >= end) starts past every query.
+                # A slot with start >= end adds no later keys (unused, or a
+                # one-token span), so place its start past every query.
                 q_starts.append(jnp.where(start < end, start - q_base, _NO_QUERY))
                 k_ends.append(end - k_id)
             mm_q_start_list.append(q_starts)
@@ -1142,6 +1143,7 @@ def rpa_kernel(
         kv_new_lens,
     )
     assert (mm_ranges is not None) == bool(cfgs.mm_ranges)
+    mm_ref_idx = len(scalar_prefetches)
     if mm_ranges is not None:
         scalar_prefetches += (mm_ranges,)
 
@@ -1150,7 +1152,9 @@ def rpa_kernel(
         if mm_ranges is None:
             return ragged_paged_attention_pipeline(*refs)
         return ragged_paged_attention_pipeline(
-            *refs[:4], *refs[5:], mm_ranges_ref=refs[4]
+            *refs[:mm_ref_idx],
+            *refs[mm_ref_idx + 1 :],
+            mm_ranges_ref=refs[mm_ref_idx],
         )
 
     num_scalar_prefetch = len(scalar_prefetches)

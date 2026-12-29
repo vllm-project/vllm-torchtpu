@@ -205,6 +205,14 @@ def ref_ragged_paged_attention(
     return result, kv_cache
 
 
+_DTYPE_BITS_TOL = {
+    32: 0.15,
+    16: 0.2,
+    8: 0.2,
+    4: 0.2,
+}
+
+
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
 class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     def _test_ragged_paged_attention(
@@ -455,13 +463,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             expected_kv_cache = expected_kv_cache[..., :aligned_head_dim_rpa]
 
         dtype_bits = dtypes.itemsize_bits(jnp.dtype(kv_dtype))
-        tols = {
-            32: 0.15,
-            16: 0.2,
-            8: 0.2,
-            4: 0.2,
-        }
-        tol = tols[dtype_bits]
+        tol = _DTYPE_BITS_TOL[dtype_bits]
         if nan_rows is not None:
             # Every other sequence must stay finite and match the reference.
             self.assertTrue(jnp.isnan(output[nan_rows]).all().item())
@@ -803,9 +805,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     def test_ragged_paged_attention_mm_prefix(
         self, dtype, block_sizes, kv_layout, sliding_window, distribution
     ):
-        # Spans cross Q/KV tiles, start in cached KV, sit back to back, and hit
-        # seq end. Putting q_len=1 decode rows first lets distribution=(2, 2, 6)
-        # exercise DECODE (mm_ranges=0) alongside MIXED at non-zero s_idx.
+        # Spans cross Q/KV tiles, start in cached KV, sit back to back, hit and
+        # overshoot seq end (testing the tile-valid-KV clamp). Putting q_len=1
+        # rows first lets distribution=(2, 2, 6) test DECODE + non-zero MIXED.
         seq_lens = [(1, 129), (1, 18), (192, 328), (64, 64), (7, 300), (130, 515)]
         mm_prefix_ranges = [
             [],
@@ -813,7 +815,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             [(120, 200), (210, 327)],
             [(3, 40), (41, 60)],
             [(294, 298)],
-            [(385, 400), (401, 470), (500, 514)],
+            [(385, 400), (401, 470), (500, 520)],
         ]
         bq_sz, bkv_sz, bq_csz = block_sizes
         self._test_ragged_paged_attention(
@@ -884,7 +886,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
             mm_prefix_ranges=mm_ranges,
         )
-        tol = 0.15
+        tol = _DTYPE_BITS_TOL[32]
         self.assertAllClose(bidi_out, ref_out, atol=tol, rtol=tol)
         self.assertFalse(
             np.allclose(np.asarray(causal_out), np.asarray(ref_out), atol=tol, rtol=tol)

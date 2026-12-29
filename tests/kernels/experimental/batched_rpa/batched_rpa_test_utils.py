@@ -136,7 +136,7 @@ def trace_ragged_paged_attention(
     )
     wrapper.ragged_paged_attention.clear_cache()
     try:
-        with patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
+        with patch_tpu_7x_info():
             return trace(*args)
     finally:
         wrapper.ragged_paged_attention.clear_cache()

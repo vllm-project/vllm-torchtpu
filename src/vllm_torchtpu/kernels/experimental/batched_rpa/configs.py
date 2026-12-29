@@ -272,7 +272,8 @@ class RpaConfigs:
     def mm_ranges(self) -> int:
         """mm ranges per sequence that this kernel call reads.
 
-        DECODE reads none: a query there has no later key to attend to.
+        DECODE reads none: callers keep sequences with active prompt spans in
+        MIXED.
         """
         return self.model.max_mm_ranges if self.mode == RpaCase.MIXED else 0
 

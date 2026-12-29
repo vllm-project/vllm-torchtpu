@@ -81,9 +81,7 @@ def _sees(q_pos, k_pos, ranges, total, sliding_window):
 
 
 def _mm_ranges_ref():
-    return jnp.asarray([r for *_, ranges in _SEQS for r in ranges], jnp.int32).reshape(
-        -1
-    )
+    return jnp.asarray([x for *_, rs in _SEQS for r in rs for x in r], jnp.int32)
 
 
 def _schedule_ref():
@@ -213,14 +211,22 @@ def test_mm_ranges_pass_validation_with_a_sliding_window():
 
 
 def test_mm_ranges_reject_smem_overflow():
-    # At 1024 sequences, 41 ranges (328 KiB) exhaust the ~327 KiB schedule SMEM
-    # budget and leave no room for 128 steps; 16 ranges still fit.
-    validate_inputs(make_cfgs(1024, max_mm_ranges=16, batch_size=2))
+    # At 1024 sequences, 34 ranges still fit (>= 128 steps); 35 ranges leave
+    # fewer than num_lanes (128) positive steps (pinning the lane threshold,
+    # not just <= 0); and 41 ranges exhaust the schedule SMEM budget outright.
+    validate_inputs(make_cfgs(1024, max_mm_ranges=34, batch_size=2))
+    below_lane = make_cfgs(1024, max_mm_ranges=35, batch_size=2)
+    with patch_tpu_7x_info():
+        num_lanes = configs.pltpu.get_tpu_info().num_lanes
+        assert 1 <= below_lane._raw_max_steps_ub(below_lane.mm_ranges) < num_lanes
+    with pytest.raises(ValueError, match="SMEM"):
+        validate_inputs(below_lane)
     with pytest.raises(ValueError, match="SMEM"):
         validate_inputs(make_cfgs(1024, max_mm_ranges=41, batch_size=2))
 
 
-def test_mm_ranges_preserve_twice_causal_schedule_hbm_capacity():
+@pytest.mark.parametrize("max_mm_ranges", [16, 32])
+def test_mm_ranges_preserve_twice_causal_schedule_hbm_capacity(max_mm_ranges):
     kw = dict(
         batch_size=2,
         bkv_sz=256,
@@ -228,11 +234,19 @@ def test_mm_ranges_preserve_twice_causal_schedule_hbm_capacity():
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
     )
     causal = make_cfgs(1024, max_mm_ranges=0, **kw)
-    mm = make_cfgs(1024, max_mm_ranges=32, **kw)
+    mm = make_cfgs(1024, max_mm_ranges=max_mm_ranges, **kw)
+    decode_causal = make_cfgs(1024, max_mm_ranges=0, mode=configs.RpaCase.DECODE, **kw)
+    decode_mm = make_cfgs(
+        1024, max_mm_ranges=max_mm_ranges, mode=configs.RpaCase.DECODE, **kw
+    )
     with patch_tpu_7x_info():
         assert mm.max_steps_ub < causal.max_steps_ub
+        assert decode_mm.max_steps_ub == decode_causal.max_steps_ub
         causal_cap = causal.max_steps_ub * causal.max_schedule_size_multiplier
         mm_cap = mm.max_steps_ub * mm.max_schedule_size_multiplier
+        if max_mm_ranges == 16:
+            # Non-divisible case: fails if floor division replaces pl.cdiv.
+            assert (2 * causal_cap) % mm.max_steps_ub != 0
         assert mm_cap >= 2 * causal_cap
     validate_inputs(mm)
 

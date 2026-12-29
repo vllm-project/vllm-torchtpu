@@ -392,6 +392,14 @@ def uses_seq_along_lane_kv_page(
     return head_size != 64 and kv_layout == batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
 
 
+def _is_rpa_v3(rpa_func: Callable) -> bool:
+    """Return whether `rpa_func` dispatches to RPA v3 (`ragged_paged_attention`)."""
+    base = rpa_func
+    while isinstance(base, functools.partial):
+        base = base.func
+    return base is ragged_paged_attention
+
+
 def _live_rows(
     num_tokens: int,
     kv_lens: jax.Array,
@@ -508,16 +516,13 @@ def sharded_ragged_paged_attention(
             raise NotImplementedError(
                 "mm_prefix_ranges is not supported by the head_dim==64 RPA kernel."
             )
-        base_rpa_func = (
-            rpa_func.func if isinstance(rpa_func, functools.partial) else rpa_func
-        )
-        if base_rpa_func is ragged_paged_attention:
+        if _is_rpa_v3(rpa_func):
             raise NotImplementedError(
                 "mm_prefix_ranges is only supported by the batched RPA kernel, "
                 "not RPA v3."
             )
 
-    if use_hd64 or rpa_func is ragged_paged_attention:
+    if use_hd64 or _is_rpa_v3(rpa_func):
         # Both scalar-prefetch the whole page table; the batched kernel reads it
         # from HBM in windows.
         kv_lens, page_indices, cu_q_lens, distribution = _live_rows(

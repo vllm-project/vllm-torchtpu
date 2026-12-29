@@ -627,8 +627,8 @@ class BaseMetadataComputer:
         for i in range(self.cfgs.mm_ranges):
             slot = (s_idx * self.cfgs.mm_ranges + i) * 2
             start, end = ranges_ref[slot], ranges_ref[slot + 1]
-            # An empty slot (start >= end) that passes this test ends before
-            # q_last, so it adds nothing to the causal bound.
+            # A slot with start >= end (unused, or a one-token span) that passes
+            # this test ends at or before q_last, adding nothing past causal.
             overlaps = (start <= q_last) & (q_first <= end)
             reach = jnp.where(overlaps, jnp.maximum(reach, end), reach)
         return reach
