@@ -56,9 +56,11 @@ from vllm_torchtpu.roofline import (
 from vllm_torchtpu.roofline.collectives import CollectiveConfig
 from vllm_torchtpu.roofline.collectives import make as make_coll
 from vllm_torchtpu.roofline.constants import (
+    ACTIVATION_BYTES_BF16,
     BF16_BYTES,
     DEFAULT_VECTOR_TO_BF16_RATIO,
     FP8_BYTES,
+    FP32_BYTES,
     MATMUL_FLOP_PER_MAC,
     VECTOR_MAX_ELEMENTS_PER_WORD,
     VECTOR_SUB_BYTE_ELEMENTS_PER_WORD,
@@ -2036,12 +2038,14 @@ def test_sparse_cached_prefill_strict_kv_bounded_by_topk() -> None:
             assert pre_kv_strict <= dec_kv_strict * max_prefill_to_decode_ratio
 
 
-def test_dcp_cached_prefill_merge_emits_q_ag() -> None:
-    """Verify DCP cached-prefill output merge emits dcp_q_ag alongside lse and out."""
-    chip = CHIPS["tpu7x"]
-    parallel = Parallel(tp=8, ep=8, kv_split=4, kv_merge="ag_rs", moe="ep")
-    ctx_tokens = 131072
-    uncached_tokens = 128
+def _dcp_collectives_summary(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    ctx_tokens: int,
+    uncached_tokens: int,
+) -> tuple[dict[str, int], dict[str, list[float]]]:
+    """Return DCP collective counts and per-occurrence payloads for cached prefill."""
     shape = StepShape(
         batch=0,
         rows_per_seq=0,
@@ -2049,17 +2053,66 @@ def test_dcp_cached_prefill_merge_emits_q_ag() -> None:
         prefill_tokens=ctx_tokens,
         prefix_hit_rate=1.0 - float(uncached_tokens) / float(ctx_tokens),
     )
-    for fname in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
-        bundle = load_locked_bundle(fname)
-        counts: dict[str, int] = {}
-        for mod in pass_costs(
-            bundle.geometry, parallel, shape, bundle.dtypes, chip=chip
-        ):
-            for coll, cnt in mod.unique_collectives or ():
+    counts: dict[str, int] = {}
+    payloads: dict[str, list[float]] = {}
+    for mod in pass_costs(geometry, parallel, shape, dtypes, chip=CHIPS["tpu7x"]):
+        for coll, cnt in mod.unique_collectives or ():
+            if coll.name.startswith("dcp_"):
                 counts[coll.name] = counts.get(coll.name, 0) + cnt
-        assert counts.get("dcp_out_rs", 0) > 0
-        assert counts.get("dcp_q_ag", 0) == counts["dcp_out_rs"]
-        assert counts.get("dcp_lse_ag", 0) == counts["dcp_out_rs"]
+                payloads.setdefault(coll.name, []).append(coll.payload)
+    return counts, payloads
+
+
+def _assert_dcp_cached_prefill_case(fname: str, boundary_ctx: int) -> None:
+    """Assert exact DCP cached-prefill merge payloads and dcp_kv_ag boundary."""
+    parallel = Parallel(tp=8, ep=8, kv_split=4, kv_merge="ag_rs", moe="ep")
+    long_ctx, uncached_tokens = 131072, 128
+    bundle = load_locked_bundle(fname)
+    geom = bundle.geometry
+    q_hd = (
+        geom.kv_lora_rank + geom.qk_rope_head_dim
+        if geom.kv_lora_rank > 0
+        else geom.head_dim
+    )
+    out_hd = geom.kv_lora_rank if geom.kv_lora_rank > 0 else geom.head_dim
+    head_rows = float(
+        uncached_tokens * parallel.kv_split * (geom.num_heads // parallel.tp)
+    )
+    exp_q = head_rows * float(q_hd) * ACTIVATION_BYTES_BF16
+    exp_out = head_rows * float(out_hd) * ACTIVATION_BYTES_BF16
+    exp_lse = head_rows * FP32_BYTES
+
+    counts, payloads = _dcp_collectives_summary(
+        geom, bundle.dtypes, parallel, long_ctx, uncached_tokens
+    )
+    assert counts.get("dcp_out_rs", 0) > 0
+    assert counts.get("dcp_q_ag", 0) == counts["dcp_out_rs"]
+    assert counts.get("dcp_lse_ag", 0) == counts["dcp_out_rs"]
+    assert payloads["dcp_q_ag"][0] == pytest.approx(exp_q)
+    assert payloads["dcp_out_rs"][0] == pytest.approx(exp_out)
+    assert payloads["dcp_lse_ag"][0] == pytest.approx(exp_lse)
+    assert payloads["dcp_q_ag"][0] / payloads["dcp_out_rs"][0] == pytest.approx(
+        float(q_hd) / float(out_hd)
+    )
+
+    # Between (out + lse) and (q + out + lse), including merge_q picks dcp_kv_ag.
+    b_counts, b_payloads = _dcp_collectives_summary(
+        geom, bundle.dtypes, parallel, boundary_ctx, uncached_tokens
+    )
+    assert b_counts.get("dcp_kv_ag", 0) == counts["dcp_out_rs"]
+    assert b_counts.get("dcp_q_ag", 0) == 0
+    assert b_counts.get("dcp_out_rs", 0) == 0
+    for kv_payload in b_payloads["dcp_kv_ag"]:
+        assert exp_out + exp_lse < kv_payload <= exp_q + exp_out + exp_lse
+
+
+@pytest.mark.parametrize(
+    ("fname", "boundary_ctx"),
+    [("qwen3_5_397b_fp8.json", 4096), ("glm_5_2_fp8.json", 8192)],
+)
+def test_dcp_cached_prefill_merge_emits_q_ag(fname: str, boundary_ctx: int) -> None:
+    """Verify DCP cached-prefill merge emits exact dcp_q_ag payload and threshold."""
+    _assert_dcp_cached_prefill_case(fname, boundary_ctx)
 
 
 def test_dsa_indexshare_prefix_collectives_split_indexer_layers() -> None:

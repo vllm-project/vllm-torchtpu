@@ -806,8 +806,8 @@ def test_reference_calculator_matches_per_layer_family() -> None:
         ), label
 
 
-def test_dsa_indexer_reference_scales_with_kv_split() -> None:
-    """Verify DSA indexer strict FLOPs and reference oracle scale by kv_split."""
+def test_dsa_indexer_strict_flops_ignore_kv_split() -> None:
+    """Verify DSA indexer strict FLOPs ignore kv_split (only est_flops splits)."""
     geom_dsa = replace(
         _BASE_GEOMETRY,
         layer_types=("dsa", "dsa"),
