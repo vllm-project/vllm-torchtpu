@@ -586,15 +586,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES", 0
     ),
-    "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": env_int(
-        "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", 0
-    ),
-    "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
-        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16"]
-    ),
-    "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
-        "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
-    ),
     "TPU_TP_PALLAS_SMALL_ALL_GATHER": env_bool(
         "TPU_TP_PALLAS_SMALL_ALL_GATHER", default=False
     ),
