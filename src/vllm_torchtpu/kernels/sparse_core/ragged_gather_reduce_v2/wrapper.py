@@ -213,6 +213,6 @@ def ragged_gather_reduce_v2(
 
     # Step 5: Post-process the output (drop padding, zero empty groups, cast).
     out = out[: cfg.output_size, : cfg.hidden_size]
-    # TODO(kyuyeunk): Use zero initialization instead of masking.
+    # TODO: Use zero initialization instead of masking.
     out = jnp.where(mask[: cfg.output_size, None], out, jnp.zeros_like(out))
     return out.astype(x.dtype)

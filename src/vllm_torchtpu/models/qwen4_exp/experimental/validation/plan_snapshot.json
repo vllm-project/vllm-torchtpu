@@ -1,0 +1,23 @@
+{
+ "plans": {
+  "agentx-c1": {
+   "agentx_point": "c1"
+  },
+  "agentx-c4": {
+   "agentx_point": "c4"
+  },
+  "agentx-c8": {
+   "agentx_point": "c8"
+  },
+  "agentx-c16": {
+   "agentx_point": "c16"
+  },
+  "agentx-c32": {
+   "agentx_point": "c32"
+  },
+  "agentx-c48": {
+   "agentx_point": "c48"
+  }
+ },
+ "default": "agentx-c32"
+}
