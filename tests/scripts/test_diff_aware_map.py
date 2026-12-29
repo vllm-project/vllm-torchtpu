@@ -598,9 +598,10 @@ class BuildMapTest(unittest.TestCase):
         self.assertIn("no outcome for boom: no agent", stderr.getvalue())
 
     def test_pr_keys_reads_every_step_key_of_the_real_pipeline_tests(self) -> None:
-        # pr_keys reads keys without PyYAML; it must find every step key a YAML
-        # parse of the real file finds, or a *_nightly step would silently keep
-        # its own key. (Extra matches are harmless: pr_name only looks keys up.)
+        # pr_keys reads keys without PyYAML; it must find exactly the step keys a
+        # YAML parse of the real file finds, or a *_nightly step could silently
+        # keep its own key (a key missed) or map to a twin that isn't a step
+        # (an extra match).
         def keys(steps: list[Any]) -> set[str]:
             found = set()
             for step in steps:
@@ -613,7 +614,7 @@ class BuildMapTest(unittest.TestCase):
         doc = yaml.safe_load((_REPO_ROOT / self.bm.TESTS_PIPELINE).read_text())
         expected = keys(doc["steps"])
         self.assertTrue(any(k.endswith("_nightly") for k in expected))
-        self.assertEqual(expected - self.bm.pr_keys(_REPO_ROOT), set())
+        self.assertEqual(self.bm.pr_keys(_REPO_ROOT), expected)
 
     def test_main_writes_the_map_or_reports_no_recordings(self) -> None:
         out = self.tmp / "map.json"
