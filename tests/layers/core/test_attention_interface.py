@@ -32,6 +32,7 @@ TPU generation and on CPU.
 """
 
 import contextlib
+import functools
 from unittest import mock
 
 import jax
@@ -415,6 +416,72 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
         self.assertEqual(seen["chunk_prefill_size"], 16)
         # The hd64 kernel sizes its own blocks.
         self.assertNotIn("p_block_sizes", seen)
+
+
+class ShardedRaggedPagedAttentionMmPrefixTest(parameterized.TestCase):
+    """`mm_prefix_ranges` forwards only to batched RPA, never hd64 or RPA v3."""
+
+    def _call(self, mm_prefix_ranges, *, head_dim=128, rpa_func=None, shard=False):
+        q = jnp.zeros((16, 4, head_dim))
+        k = jnp.zeros((16, 2, head_dim))
+        kv_cache = jnp.zeros((8, 16, 2, 2, head_dim))
+        seen: dict[str, object] = {}
+
+        def fake_rpa(*args, **kwargs):
+            seen["num_args"] = len(args)
+            seen["kwargs"] = dict(kwargs)
+            return args[0], args[3]
+
+        mesh = (
+            jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+            if shard
+            else None
+        )
+        attention_interface.sharded_ragged_paged_attention(
+            mesh,
+            q,
+            k,
+            k,
+            kv_cache,
+            jnp.zeros((8,), jnp.int32),
+            jnp.zeros((8,), jnp.int32),
+            jnp.zeros((9,), jnp.int32),
+            jnp.zeros((3,), jnp.int32),
+            None,
+            sm_scale=1.0,
+            rpa_func=fake_rpa if rpa_func is None else rpa_func,
+            shard=shard,
+            mm_prefix_ranges=mm_prefix_ranges,
+        )
+        return seen
+
+    @parameterized.parameters(False, True)
+    def test_forwards_mm_prefix_ranges_as_keyword_after_eight_operands(self, shard):
+        ranges = jnp.full((8, 4, 2), -1, jnp.int32)
+        seen = self._call(ranges, shard=shard)
+        self.assertEqual(seen["num_args"], 8)
+        forwarded = seen["kwargs"]["mm_prefix_ranges"]
+        self.assertEqual(forwarded.shape, ranges.shape)
+        self.assertEqual(forwarded.dtype, ranges.dtype)
+
+    def test_omits_mm_prefix_ranges_when_none(self):
+        seen = self._call(None)
+        self.assertEqual(seen["num_args"], 8)
+        self.assertNotIn("mm_prefix_ranges", seen["kwargs"])
+
+    def test_hd64_rejects_mm_prefix_ranges(self):
+        ranges = jnp.full((8, 4, 2), -1, jnp.int32)
+        with self.assertRaisesRegex(NotImplementedError, "head_dim==64"):
+            self._call(ranges, head_dim=64)
+
+    @parameterized.parameters(False, True)
+    def test_rpa_v3_rejects_mm_prefix_ranges(self, wrap_partial):
+        ranges = jnp.full((8, 4, 2), -1, jnp.int32)
+        rpa_func = attention_interface.ragged_paged_attention
+        if wrap_partial:
+            rpa_func = functools.partial(rpa_func, use_causal_mask=True)
+        with self.assertRaisesRegex(NotImplementedError, "RPA v3"):
+            self._call(ranges, rpa_func=rpa_func)
 
 
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
