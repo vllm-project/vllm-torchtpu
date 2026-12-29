@@ -77,7 +77,9 @@ def _install_distributed_sampling_counters(worker):
     runner._greedy_top_tokens_this_step = counted_greedy
 
 
-def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
+def test_distributed_sampling_tp_runs_topk_pure_temp_top_p_mixed_and_greedy(
+    monkeypatch,
+):
     num_chips = _get_local_tpu_chip_count()
     if num_chips < 2:
         pytest.skip(f"Distributed sampling TP test needs >= 2 chips, found {num_chips}")
@@ -120,9 +122,19 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
                 SamplingParams(temperature=1.0, max_tokens=6),
             ],
         )
+        out_top_p = llm.generate(
+            ["Describe a TPU in one sentence."],
+            sampling_params=SamplingParams(temperature=1.0, top_p=0.95, max_tokens=6),
+        )
         out_greedy = llm.generate(
             ["2 + 2 ="],
             sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
+        )
+        # A nucleus this small keeps only the most likely token: greedy's
+        # (assumes no two tokens tie at the max logit on this prompt).
+        out_nucleus_of_one = llm.generate(
+            ["2 + 2 ="],
+            sampling_params=SamplingParams(temperature=1.0, top_p=1e-6, max_tokens=4),
         )
         mode_counts = llm.collective_rpc(
             lambda worker: worker.model_runner.dist_mode_counts
@@ -140,11 +152,15 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             else:
                 os.environ[k] = val
 
-    for outs in (out_topk, out_pure, out_mixed, out_greedy):
+    for outs in (out_topk, out_pure, out_mixed, out_top_p, out_greedy):
         assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
+    assert list(out_nucleus_of_one[0].outputs[0].token_ids) == list(
+        out_greedy[0].outputs[0].token_ids
+    )
 
     rank0_counts = mode_counts[0]
     assert rank0_counts.get(DistributedSamplingMode.TOPK_TOPP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.PURE_TEMP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.MIXED.value, 0) > 0
+    assert rank0_counts.get(DistributedSamplingMode.TOP_P.value, 0) > 0
     assert greedy_steps[0] > 0

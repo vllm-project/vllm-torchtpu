@@ -7607,6 +7607,9 @@ class TPUModelRunner(GPUModelRunner):
         pure_temp_width = distributed_sampling_ops.rng_width(
             mode.PURE_TEMP, tp_size, shard_vocab
         )
+        top_p_width = distributed_sampling_ops.rng_width(
+            mode.TOP_P, tp_size, shard_vocab
+        )
         # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
@@ -7656,6 +7659,15 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_top_k, out_topk, out_pure
                 )
                 synchronize_tensors(out_mix)
+                top_p_u = torch.rand(
+                    (num_reqs, top_p_width),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                out_top_p = self.sample_distributed_top_p(
+                    dummy_hidden, dummy_temperatures, dummy_top_p, top_p_u
+                )
+                synchronize_tensors(out_top_p)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -9954,6 +9966,22 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_distributed_top_p(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_top_p(
+            self._distributed_sampling_owner, hidden_states, temperatures, top_p, u
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
@@ -10005,6 +10033,10 @@ class TPUModelRunner(GPUModelRunner):
         if mode is modes.PURE_TEMP:
             return self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
+            )
+        if mode is modes.TOP_P:
+            return self.sample_distributed_top_p(
+                sample_hidden_states, temperatures, top_p, _draw_u(modes.TOP_P)
             )
         topk_tokens = self.sample_distributed_topk_topp(
             sample_hidden_states,

@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from runner_output_test_utils import _host_copy_state
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
@@ -493,6 +494,8 @@ def test_distributed_sampling_modes_lockstep_padding_and_ties(
         (2, Mode.TOPK_TOPP, 32, 0.90, 0.005, 0.020),
         (4, Mode.TOPK_TOPP, 100, 0.90, 0.010, 0.030),
         (2, Mode.PURE_TEMP, -1, 1.0, 0.060, 0.075),
+        (2, Mode.TOP_P, -1, 0.90, 0.020, 0.040),
+        (4, Mode.TOP_P, -1, 0.50, 0.010, 0.030),
     ],
 )
 def test_statistical_kl_and_support_parity(
@@ -502,7 +505,11 @@ def test_statistical_kl_and_support_parity(
     # Use shard_vocab > 4096 for TOPK_TOPP to exercise the two-stage block-max
     # + topk path; keep PURE_TEMP at 4096 so finite-sample KL bias (V / 2N)
     # stays small with 16k draws.
-    vocab = 4096 if mode is Mode.PURE_TEMP else (9000 if tp_size == 2 else 17000)
+    vocab = (
+        4096
+        if mode in (Mode.PURE_TEMP, Mode.TOP_P)
+        else (9000 if tp_size == 2 else 17000)
+    )
     hidden = 16
     weight = torch.randn(vocab, hidden, generator=gen, dtype=torch.float32) * 1.4
     h = torch.randn(1, hidden, generator=gen, dtype=torch.float32)
@@ -547,6 +554,14 @@ def test_statistical_kl_and_support_parity(
                 tp_size,
                 monkeypatch,
             )
+        elif mode is Mode.TOP_P:
+            outs = _run_across_ranks(
+                lambda r, u_step=u: distributed_sampling_ops.sample_top_p(
+                    owners[r], h_rep, t_rep, p_rep, u_step
+                ),
+                tp_size,
+                monkeypatch,
+            )
         else:
             outs = _run_across_ranks(
                 lambda r, u_step=u: distributed_sampling_ops.sample_pure_temp(
@@ -576,6 +591,62 @@ def test_statistical_kl_and_support_parity(
     assert kl < max_kl
     assert tvd < max_tvd
     assert max_err < 0.010
+
+
+def _reference_nucleus(logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Float64 top-p kept mask: every token at or above the smallest logit of
+    the shortest descending prefix whose probability reaches ``top_p``."""
+    probs = logits.double().softmax(dim=-1)
+    sorted_probs, _ = probs.sort(dim=-1, descending=True)
+    reach = (sorted_probs.cumsum(dim=-1) >= top_p).int().argmax(dim=-1, keepdim=True)
+    return probs >= sorted_probs.gather(-1, reach)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_top_p_cutoff_matches_reference_nucleus(monkeypatch, dtype, tp_size):
+    """The radix search keeps exactly the float64 nucleus, across shards, for
+    sharp and flat rows, ties, signed zeros and vocab padding."""
+    gen = torch.Generator().manual_seed(7 + tp_size)
+    shard_vocab, rows = 640, 12
+    vocab = shard_vocab * tp_size - 37  # the last shard ends in padding
+    spread = torch.tensor([0.05, 0.5, 2.0, 8.0] * 3).unsqueeze(-1)
+    logits = (torch.randn(rows, vocab, generator=gen) * spread).to(dtype)
+    logits[0, :] = 0.0  # all tied
+    logits[1, : vocab // 2] = -0.0  # signed zeros tie with +0.0
+    logits[1, vocab // 2 :] = 0.0
+    logits[2, 5::7] = logits[2, 3]  # many tokens tie with one value
+    top_p = torch.tensor([0.95, 0.9, 0.5, 0.95, 0.99, 0.3] * 2).unsqueeze(-1)
+    temps = torch.tensor([1.0, 0.7, 1.3] * 4).unsqueeze(-1)
+    padded = F.pad(logits, (0, shard_vocab * tp_size - vocab), value=float("-inf"))
+
+    def search(rank: int) -> torch.Tensor:
+        shard = padded[:, rank * shard_vocab : (rank + 1) * shard_vocab]
+        keys, bits = distributed_sampling_ops._order_keys(shard)
+        assert keys.dtype == torch.int32
+        scaled = shard.float() / temps
+        shard_max = scaled.amax(dim=-1, keepdim=True)
+        weights = torch.exp(scaled - shard_max.clamp_min(-3e38))
+        cutoff, _ = distributed_sampling_ops._search_top_p_cutoff(
+            keys,
+            bits,
+            weights,
+            shard_max,
+            top_p,
+            torch.zeros((rows, 2), dtype=torch.int32),
+            tp_size,
+        )
+        return torch.cat([keys >= cutoff, cutoff.expand(-1, 1)], dim=-1)
+
+    outs = _run_across_ranks(search, tp_size, monkeypatch)
+    for r in range(1, tp_size):
+        assert torch.equal(outs[r][:, -1], outs[0][:, -1])  # one cutoff for all
+    kept = torch.cat([o[:, :-1] for o in outs], dim=-1)[:, :vocab].bool()
+    for row in range(rows):
+        expected = _reference_nucleus(
+            logits[row].float() / temps[row], float(top_p[row])
+        )
+        assert torch.equal(kept[row], expected), row
 
 
 def test_config_enum_validation():
@@ -807,12 +878,17 @@ def test_step_eligible_and_mixed_chunk_routing():
     )
     assert distributed_sampling.select_chunk_mode(ib_mixed, 0, 3, 100000) is Mode.MIXED
 
-    # Pure top_p-only (top_k=-1, top_p=0.95) -> None (full-logits fallback).
-    ib_p, reqs_p = _make_batch(SamplingParams(temperature=0.8, top_k=-1, top_p=0.95))
+    # top_p-only (top_k=-1, top_p=0.95), beside pure-temperature and greedy
+    # rows -> Mode.TOP_P.
+    ib_p, reqs_p = _make_batch(
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
+        SamplingParams(temperature=0.9, top_k=-1, top_p=1.0),
+    )
     assert distributed_sampling.step_eligible(ib_p, reqs_p)
-    assert distributed_sampling.select_chunk_mode(ib_p, 0, 1, 100000) is None
+    assert distributed_sampling.select_chunk_mode(ib_p, 0, 3, 100000) is Mode.TOP_P
 
-    # A chunk mixing an eligible row with a top_p-only row falls back to None,
+    # A chunk mixing a top_k row with a top_p-only row falls back to None,
     # while separate chunks route individually.
     ib_mix_kp, _ = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
@@ -823,7 +899,7 @@ def test_step_eligible_and_mixed_chunk_routing():
         distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 1, 100000)
         is Mode.TOPK_TOPP
     )
-    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000) is None
+    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000) is Mode.TOP_P
 
     ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=200, top_p=0.95))
     assert distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000) is None
@@ -887,6 +963,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
     runner.sample_distributed_pure_temp = record(Mode.PURE_TEMP, 22)
+    runner.sample_distributed_top_p = record(Mode.TOP_P, 33)
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
     )
@@ -919,12 +996,13 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     """Real TPUModelRunner.execute_model + sample_tokens with an active owner:
     per-chunk modes route eligible chunks through hidden states and fallback
     chunks through full logits."""
-    # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3 (top_p-only).
+    # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3
+    # (top_k above MAX_DISTRIBUTED_TOPK: full logits).
     ib, reqs = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
         SamplingParams(temperature=1.0, top_k=32, top_p=0.95),
         SamplingParams(temperature=0.8, top_k=-1, top_p=1.0),
-        SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
+        SamplingParams(temperature=0.8, top_k=120, top_p=0.95),
         vocab_size=128,
     )
     ib.num_tokens_no_spec = [1, 1, 1, 1]
@@ -1181,15 +1259,16 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         select_sample_hidden_states=_rec_select,
         sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
         sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(t, u),
+        sample_distributed_top_p=lambda _h, t, _p, u: _rec_sample(t, u),
         select_mixed_distributed_tokens=lambda tk, a, b: (
             mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)
         ),
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
-    assert seen_temp_dtypes == [torch.float32] * 4
-    assert len(seen_u) == 4
-    assert len({id(t) for t in seen_u}) == 4
+    assert seen_temp_dtypes == [torch.float32] * 6
+    assert len(seen_u) == 6
+    assert len({id(t) for t in seen_u}) == 6
     assert mixed_calls == [4, 8]
 
 
@@ -1236,6 +1315,7 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
     for fn, args in (
         (distributed_sampling_ops.sample_topk_topp, (h, temps, top_k, top_p, u_tktp)),
         (distributed_sampling_ops.sample_pure_temp, (h, temps, u_temp)),
+        (distributed_sampling_ops.sample_top_p, (h, temps, top_p, u_temp)),
     ):
         codes: list[str] = []
         for r in range(tp_size):

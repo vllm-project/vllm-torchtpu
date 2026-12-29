@@ -29,6 +29,11 @@ TP:
   the winning shard is drawn with ``argmax(shard_lse + Gumbel)``. All ranks
   share the in-shard uniform columns because only the winning shard's draw is
   observed and the cross-shard draw is independent, keeping the marginal exact.
+- ``TOP_P`` (no ``top_k``, ``top_p < 1.0``): the ranks find the nucleus
+  cutoff, a logit of the head's dtype, by a radix search over its bits that
+  all-gathers ``_TOP_P_RADIX`` per-shard probability masses per round, then
+  sample the kept tokens as in ``PURE_TEMP``. Keeps the same tokens as
+  full-vocab ``topp_mask`` up to float rounding of the mass at the cutoff.
 """
 
 from __future__ import annotations
@@ -64,9 +69,15 @@ CANDIDATES_PER_SHARD = CANDIDATE_BLOCK
 _STAGE1_BLOCK = 32
 
 
+# Cutoff candidates per TOP_P search round: a bf16 cutoff takes 4 rounds.
+_TOP_P_RADIX_BITS = 4
+_TOP_P_RADIX = 1 << _TOP_P_RADIX_BITS
+
+
 class DistributedSamplingMode(StrEnum):
     TOPK_TOPP = "topk_topp"
     PURE_TEMP = "pure_temp"
+    TOP_P = "top_p"
     MIXED = "mixed"
 
 
@@ -74,9 +85,9 @@ def rng_width(mode: DistributedSamplingMode, tp_size: int, shard_vocab: int) -> 
     """Per-row width of the ``float32`` uniform draw consumed by ``mode``."""
     if mode is DistributedSamplingMode.TOPK_TOPP:
         return tp_size * min(shard_vocab, CANDIDATES_PER_SHARD)
-    if mode is DistributedSamplingMode.PURE_TEMP:
+    if mode in (DistributedSamplingMode.PURE_TEMP, DistributedSamplingMode.TOP_P):
         return tp_size + cdiv(shard_vocab, CANDIDATE_BLOCK) + CANDIDATE_BLOCK
-    raise ValueError(f"rng_width expects TOPK_TOPP or PURE_TEMP, got {mode!r}")
+    raise ValueError(f"rng_width expects TOPK_TOPP, PURE_TEMP or TOP_P, got {mode!r}")
 
 
 def _mask_shard_padding(
@@ -268,6 +279,114 @@ def sample_pure_temp(
 
     payload = torch.cat([shard_lse.view(torch.int32), token_id], dim=-1)
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+    winner = torch.argmax(
+        gathered[:, :, 0].view(torch.float32) + gumbel_noise_from_uniform(u_cross),
+        dim=-1,
+        keepdim=True,
+    )
+    sampled = _select_column(gathered[:, :, 1], winner)
+    return torch.where(temperatures <= SAMPLING_EPS, greedy, sampled)
+
+
+def _order_keys(logits: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Signed ``int32`` keys ordered as ``logits`` (``-0.0`` and ``+0.0``
+    equal), and the bit width of the logits dtype they span."""
+    bits = logits.dtype.itemsize * 8
+    raw = logits.view({16: torch.int16, 32: torch.int32}[bits]).to(torch.int32)
+    # The xor trick of top_k_top_p._monotonic_int32_to_float32_bit_pattern.
+    zeros = torch.zeros_like(raw)
+    keys = raw ^ torch.where(
+        raw < 0, torch.full_like(raw, (1 << (bits - 1)) - 1), zeros
+    )
+    # -0.0 maps to -1, right below +0.0's 0.
+    return torch.where(keys == -1, zeros, keys), bits
+
+
+def _search_top_p_cutoff(
+    keys: torch.Tensor,
+    bits: int,
+    weights: torch.Tensor,
+    shard_max: torch.Tensor,
+    top_p: torch.Tensor,
+    greedy_pair: torch.Tensor,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The largest key whose upper tail holds ``top_p`` of the global mass.
+
+    ``weights`` are ``exp(z - shard_max)`` on this rank's shard. Each round
+    fixes the next ``_TOP_P_RADIX_BITS`` bits of the cutoff: every rank sums
+    its weights above each candidate prefix, the sums are all-gathered and
+    rescaled to the global max, and the largest candidate whose tail holds the
+    target wins, identically on every rank. The first all-gather also carries
+    each shard's max and the greedy pair.
+
+    Returns ``([B, 1]`` cutoff keys, ``[B, 1]`` greedy tokens).
+    """
+    rows = keys.shape[0]
+    digits = torch.arange(_TOP_P_RADIX, dtype=torch.int32, device=keys.device)
+    # Candidate prefixes of the top digit: arithmetic shifts keep the sign.
+    base = torch.full(
+        (rows, 1), -(_TOP_P_RADIX // 2), dtype=torch.int32, device=keys.device
+    )
+    scale = target = greedy = cutoff = None
+    for shift in range(bits - _TOP_P_RADIX_BITS, -1, -_TOP_P_RADIX_BITS):
+        if cutoff is not None:
+            base = cutoff * _TOP_P_RADIX
+        candidates = base + digits
+        above = (keys >> shift).unsqueeze(1) >= candidates.unsqueeze(-1)
+        masses = torch.where(above, weights.unsqueeze(1), 0.0).sum(dim=-1)
+        if greedy is None:
+            payload = torch.cat([shard_max, masses], dim=-1).view(torch.int32)
+            gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+            gathered = gathered.view(torch.float32)
+            # A shard of vocab padding only has max -inf and weight 0.
+            shard_maxes = gathered[:, :, 0]
+            scale = torch.exp(shard_maxes - shard_maxes.amax(dim=-1, keepdim=True))
+            masses = gathered[:, :, 1:]
+            total = (masses[:, :, 0] * scale).sum(dim=-1, keepdim=True)
+            # top_p >= 1 keeps digit 0, i.e. every token, in every round.
+            target = torch.where(top_p < 1.0, top_p * total, float("inf"))
+        else:
+            masses = tensor_model_parallel_all_gather(masses, dim=-1).reshape(
+                rows, tp_size, _TOP_P_RADIX
+            )
+        tail = (masses * scale.unsqueeze(-1)).sum(dim=1)
+        # Digit 0 holds the target by the previous round; rounding must not
+        # drop it.
+        holds = (tail >= target) | (digits == 0)
+        cutoff = torch.where(holds, candidates, torch.iinfo(torch.int32).min).amax(
+            dim=-1, keepdim=True
+        )
+    assert cutoff is not None and greedy is not None
+    return cutoff, greedy
+
+
+def sample_top_p(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    u: torch.Tensor,
+) -> torch.Tensor:
+    """``TOP_P`` mode: exact sample from the nucleus of ``softmax(logits / T)``."""
+    logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
+        owner, hidden_states
+    )
+    keys, bits = _order_keys(logits)
+    scaled = logits.to(torch.float32) / _safe_temperatures(temperatures)
+    shard_max = scaled.amax(dim=-1, keepdim=True)
+    weights = torch.exp(scaled - shard_max.clamp_min(torch.finfo(torch.float32).min))
+    cutoff, greedy = _search_top_p_cutoff(
+        keys, bits, weights, shard_max, top_p, greedy_pair, tp_size
+    )
+    kept = torch.where(keys >= cutoff, scaled, float("-inf"))
+    blocks = _pad_to_blocks(kept, CANDIDATE_BLOCK)
+    shard_lse, token_id, u_cross = _sample_within_shard(blocks, vocab_start, tp_size, u)
+
+    payload = torch.cat([shard_lse.view(torch.int32), token_id], dim=-1)
+    gathered = tensor_model_parallel_all_gather(payload, dim=-1).reshape(
+        payload.shape[0], tp_size, 2
+    )
     winner = torch.argmax(
         gathered[:, :, 0].view(torch.float32) + gumbel_noise_from_uniform(u_cross),
         dim=-1,

@@ -218,7 +218,8 @@ def select_chunk_mode(
 
     An all-greedy chunk inside a mixed multi-chunk step uses ``TOPK_TOPP``,
     which carries the exact cross-shard argmax for greedy rows. Chunks mixing
-    ``TOPK_TOPP`` and ``PURE_TEMP`` rows return ``MIXED``. ``None`` means
+    ``TOPK_TOPP`` and ``PURE_TEMP`` rows return ``MIXED``; chunks without
+    ``top_k`` where some row sets ``top_p`` return ``TOP_P``. ``None`` means
     full-logits sampling.
     """
     if end <= start:
@@ -235,10 +236,13 @@ def select_chunk_mode(
         return DistributedSamplingMode.TOPK_TOPP
     if bool(is_pure_temp.all()):
         return DistributedSamplingMode.PURE_TEMP
+    if not bool(has_top_k.any()):
+        return DistributedSamplingMode.TOP_P
     if bool((is_topk_topp | is_pure_temp).all()):
         return DistributedSamplingMode.MIXED
     logger.info_once(
-        "%s: slices with top_k > %d or top_p without top_k gather full logits",
+        "%s: slices with top_k > %d, or with top_k beside top_p-only rows, "
+        "gather full logits",
         VOCAB_PARALLEL_SAMPLING_KEY,
         MAX_DISTRIBUTED_TOPK,
     )
