@@ -889,35 +889,6 @@ def split_staged_walk_products(
     return tables, mamba_products
 
 
-def install_staged_walk_products(
-    ctx: AttentionMetadataBuilderContext,
-    plan: BlockTableWalkPlan,
-    staged_dev: torch.Tensor,
-    products: tuple | None,
-) -> None:
-    """Hands every group's build() its staged table and mamba indices.
-
-    `products` is the `_staged_walk_products` output for `plan`, or None on
-    the single-table path, where `staged_dev` already is the table.
-    """
-    if products is None:
-        assert plan.single_table
-        gid, _, target_num_blocks = plan.entries[0]
-        length = plan.table_geom[0][1] * target_num_blocks
-        ctx.staged_block_tables = {gid: staged_dev[:length]}
-        return
-    tables, mamba_products = split_staged_walk_products(
-        plan.gids,
-        plan.mamba_geom,
-        ctx.mamba_ckpt_window,
-        ctx.mamba_prefill_ckpt_offsets is not None,
-        products,
-    )
-    ctx.staged_block_tables = tables
-    if mamba_products is not None:
-        ctx.staged_mamba_products = mamba_products
-
-
 def stage_block_table_uploads(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
@@ -976,7 +947,9 @@ def stage_block_table_uploads(
         # Exactly one group with no mamba derivation: the flat upload is
         # already the complete table view; avoid launching an unnecessary
         # device clone program.
-        install_staged_walk_products(ctx, plan, staged_dev, None)
+        gid, _, target_num_blocks = plan.entries[0]
+        length = plan.table_geom[0][1] * target_num_blocks
+        ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
     # One compiled program splits the staged tensor into per-group tables
@@ -995,4 +968,13 @@ def stage_block_table_uploads(
         ctx.mamba_ckpt_window,
         ctx.mamba_prefill_ckpt_offsets,
     )
-    install_staged_walk_products(ctx, plan, staged_dev, products)
+    tables, mamba_products = split_staged_walk_products(
+        plan.gids,
+        plan.mamba_geom,
+        ctx.mamba_ckpt_window,
+        ctx.mamba_prefill_ckpt_offsets is not None,
+        products,
+    )
+    ctx.staged_block_tables = tables
+    if mamba_products is not None:
+        ctx.staged_mamba_products = mamba_products
