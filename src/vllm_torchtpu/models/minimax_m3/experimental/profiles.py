@@ -23,11 +23,10 @@ caches come from --kv-cache-dtype int4_per_token_head, not from a profile.
 DEFAULT_PROFILE = "agentx"
 
 PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
-    # Served best (v2d / v3 FULLs): Pallas TP all-reduce up to 512 KiB views.
+    # Served best (v2d / v3 FULLs).
     "agentx": {
         "model": ("msa_sparse",),
         "draft": ("dspark",),
-        "tp_all_reduce": ("pallas_512k", "xla"),
         "msa_cache": ("kv_cache_dtype",),
     },
     # The served c4 point (agentx with the c4 settings,
@@ -35,7 +34,6 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
     "agentx-c4": {
         "model": ("msa_sparse",),
         "draft": ("dspark",),
-        "tp_all_reduce": ("pallas_512k", "xla"),
         "msa_cache": ("kv_cache_dtype",),
     },
     # agentx with the `msa_cache` slot at int4. No model code reads that
@@ -44,7 +42,6 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
     "agentx-int4": {
         "model": ("msa_sparse",),
         "draft": ("dspark",),
-        "tp_all_reduce": ("pallas_512k", "xla"),
         "msa_cache": ("int4",),
     },
 }

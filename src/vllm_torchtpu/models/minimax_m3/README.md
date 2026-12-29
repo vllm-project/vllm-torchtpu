@@ -43,8 +43,8 @@ change any supported configuration):
 - `experimental/validation/`: serving configs and the default plan snapshot.
 
 Shared-core hooks it uses: `register_tpu_quant_config`, `TpuOwnedKVCache`,
-`register_kv_head_spanning_dcp_architectures`; through its plan, the model
-attribute `model_all_reduce`.
+`register_kv_head_spanning_dcp_architectures`, and the model's
+`get_model_all_reduce` (`all_reduce.MiniMaxPallasAllReduce`).
 
 ## Serving (Experimental)
 
