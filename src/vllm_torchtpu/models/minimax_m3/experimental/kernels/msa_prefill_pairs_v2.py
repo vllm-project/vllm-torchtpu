@@ -27,7 +27,7 @@ exponentiated and multiplied by the page's values, and its ``p @ v`` and
 ``p`` (the softmax sum's per-slot parts, summed over slots once at the end)
 are added into per-token accumulators. Blocks run in turns of straight-line
 steps, so one block's matmuls overlap another's vector work, with their pages
-copied two turns ahead. The plan (XLA) decodes each pair into its token's row,
+copied _AHEAD turns ahead. The plan (XLA) decodes each pair into its token's row,
 so the kernel loads one word per pair, and sorts the local pairs (a token's
 own page, seen in part) after all others: only their blocks mask slots.
 
@@ -90,9 +90,10 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # (`_kernel.pad`), 72 ran 1.0% under 48 on TP1 PP8 prefill calls (4 KV heads
 # x 8192 tokens; 64: 0.7-0.8%, 80: 0.5-0.8%).
 _TURN = 72
-# Turns ahead that a block's page copy starts: one turn left the copies'
-# latency exposed (two turns ahead: -12% a call; three: no better).
-_AHEAD = 2
+# Turns ahead that a block's page copy starts: at 32-block turns one turn
+# left the copies' latency exposed (two turns ahead: -12% a call; three: no
+# better); at 72-block turns one turn ahead ran 0.5% under two.
+_AHEAD = 1
 # Page slots. Copied by page, segment g of a chunk goes to slot g % _RING, once
 # for all its blocks (a turn's pages, and the _AHEAD turns' in flight, are at
 # most one per block); copied by block, block j takes slot j % ((_AHEAD + 1) *
