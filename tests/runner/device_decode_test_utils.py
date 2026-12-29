@@ -103,6 +103,10 @@ def make_runner(
     r = object.__new__(TPUModelRunner)
     r.device = torch.device("cpu")
     r.model = FakeModel()
+    # No model adapter or megakernel: the stock inputs, attention metadata
+    # and forward.
+    r.model_adapter = None
+    r._megakernel = None
     r._stage_timing = MagicMock()
     r._stage_timing.take_samples.return_value = ([], [])
     r.model_config = SimpleNamespace(
@@ -146,7 +150,9 @@ def make_runner(
         pipeline_parallel_size=1,
         tensor_parallel_size=1,
         data_parallel_size=1,
+        data_parallel_index=0,
         enable_expert_parallel=False,
+        use_sequence_parallel_moe=False,
     )
     r.vllm_config = SimpleNamespace(
         parallel_config=r.parallel_config,
@@ -217,10 +223,7 @@ def make_runner(
     r._prompt_logprobs_unsupported = "the CPU test runner"
     r._min_tokens = MinTokensTracker()
     r._repetition_penalty = RepetitionPenaltyTracker(
-        VOCAB,
-        MAX_NUM_REQS,
-        async_scheduling=async_scheduling,
-        speculative_decoding=False,
+        VOCAB, MAX_NUM_REQS, speculative_decoding=False
     )
     r.late_interaction_runner = SimpleNamespace(
         on_requests_finished=lambda _ids: None,
@@ -250,6 +253,12 @@ def make_runner(
         dtype=torch.bfloat16,
         page_size_padded=16384,
     )
+    # Before the builder, which reads its group from the runner's config.
+    r.kv_cache_config = SimpleNamespace(
+        num_blocks=4096,
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+        has_mamba_layers=False,
+    )
     builder = AttentionMetadataBuilder(
         kv_cache_spec=spec,
         layer_names=["attn.0"],
@@ -257,11 +266,6 @@ def make_runner(
         device=r.device,
         runner=r,
         kv_cache_group_id=0,
-    )
-    r.kv_cache_config = SimpleNamespace(
-        num_blocks=4096,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
-        has_mamba_layers=False,
     )
     r.attn_groups = [
         [SimpleNamespace(metadata_builders=[builder], layer_names=["attn.0"])]
