@@ -95,3 +95,33 @@ def test_exporter_candidate_mask_matches_the_layer(seed):
         random_sample.apply_top_k_top_p_candidates(logits, top_k, top_p, blocks),
         top_k_top_p.apply_top_k_top_p_candidates(logits, top_k, top_p, blocks),
     )
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_exporter_candidate_blocks_with_masked_logits_compiled(device, dtype):
+    from vllm_torchtpu.layers.adapter.sample import top_k_top_p
+
+    gen = torch.Generator().manual_seed(0)
+    vocab_size = 128 * 400
+    logits = (torch.randn(4, vocab_size, generator=gen) * 3).to(dtype)
+    logits[:, -200:] = float("-inf")
+    logits[:, 5000] = float("-inf")
+    logits[3] = float("-inf")
+    logits[3, 100:160] = torch.randn(60, generator=gen).to(dtype)
+    top_k = torch.full((4, 1), 20, dtype=torch.int32)
+    top_p_val = 1.0 if dtype == torch.bfloat16 else 0.95
+    top_p = torch.full((4, 1), top_p_val, dtype=torch.float32)
+
+    expected = top_k_top_p.apply_top_k_top_p(logits.float(), top_k, top_p).to(dtype)
+    compiled = torch.compile(
+        lambda x, k, p: random_sample.apply_top_k_top_p_candidates(x, k, p, 64),
+        backend="eager" if device == "cpu" else "tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    result = compiled(logits.to(device), top_k.to(device), top_p.to(device)).cpu()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)

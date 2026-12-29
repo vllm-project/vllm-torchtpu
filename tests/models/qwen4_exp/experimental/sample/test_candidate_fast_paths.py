@@ -20,6 +20,7 @@ import torch
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
+    apply_top_k_top_p,
     apply_top_k_top_p_candidates,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
@@ -99,6 +100,40 @@ def test_top_k_top_p_candidate_logits_matches_full_row(seed, coarse):
     assert torch.all(ref[active][outside[active]] == MASKED_LOGIT_VALUE)
     # Padded rows: the unmasked scaled candidates.
     assert torch.equal(masked[~active], torch.gather(scale(logits), 1, ids)[~active])
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_top_k_top_p_candidate_logits_with_masked_logits_compiled(device, dtype):
+    gen = torch.Generator().manual_seed(0)
+    vocab_size = 128 * 400
+    logits = (torch.randn(4, vocab_size, generator=gen) * 3).to(dtype)
+    logits[:, -200:] = float("-inf")
+    logits[:, 5000] = float("-inf")
+    logits[3] = float("-inf")
+    logits[3, 100:160] = torch.randn(60, generator=gen).to(dtype)
+    top_k = torch.full((4, 1), 20, dtype=torch.int32)
+    top_p_val = 1.0 if dtype == torch.bfloat16 else 0.95
+    top_p = torch.full((4, 1), top_p_val, dtype=torch.float32)
+
+    def scale(x):
+        return x.to(torch.float32) / 0.5
+
+    expected = apply_top_k_top_p(scale(logits), top_k, top_p)
+    compiled = torch.compile(
+        lambda x, k, p: top_k_top_p_candidate_logits(x, scale, k, p, 64),
+        backend="eager" if device == "cpu" else "tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    ids, masked = compiled(logits.to(device), top_k.to(device), top_p.to(device))
+    ids, masked = ids.cpu(), masked.cpu()
+    torch.testing.assert_close(masked, torch.gather(expected, 1, ids), rtol=0, atol=0)
+    outside = torch.ones_like(expected, dtype=torch.bool).scatter(1, ids, False)
+    assert torch.all(expected[outside] == MASKED_LOGIT_VALUE)
 
 
 @pytest.mark.parametrize("coarse", [False, True])
