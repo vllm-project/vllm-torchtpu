@@ -146,9 +146,13 @@ def prefill_config(monkeypatch):
     return monkeypatch
 
 
-@pytest.mark.nightly
 @pytest.mark.parametrize(
-    "num_heads,num_tokens,q_head_major", [(1, 300, True), (2, 200, False)]
+    "num_heads,num_tokens,q_head_major",
+    [
+        # Per PR: several 128-token chunks and tokens that select no page.
+        (1, 300, True),
+        pytest.param(2, 200, False, marks=pytest.mark.nightly),
+    ],
 )
 def test_pairs_match_reference_and_tile_kernel(
     prefill_config, num_heads, num_tokens, q_head_major
