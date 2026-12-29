@@ -70,6 +70,7 @@ computed in VMEM after the all-gather.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -939,6 +940,31 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
     return total
 
 
+# Mosaic's own scratch on top of a `_call_q`'s declared scratch: at most 1.1
+# MiB on tpu7x (e4m3 wire, deviceless compiles of the decode shapes at
+# 128-480 rows, every epilogue: the smallest vmem_limit_bytes that compiles,
+# in 1-MiB steps).
+_Q_SCOPED_MARGIN = 2 << 20
+
+
+def q_scoped_bytes(scratch, m: int, h: int, k_in: int = 0, q_cols: int = 0) -> int:
+    """An epilogue `_call_q`'s vmem_limit_bytes: its VMEM ``scratch`` shapes,
+    one projection block's temporaries, and the prologue's e4m3 weight with
+    ``k_in`` (XLA leaves it in HBM under VMEM pressure, 448 rows, and stages
+    it in the call's scoped VMEM). The activations and outputs XLA places in
+    VMEM itself (`q_vmem_bytes` counts them) are outside the limit: a limit
+    above 32 MiB costs time per call (`kernels/tight_vmem.py`), and counting
+    x too made the 448-row stats_qkv call 2.7 us slower on the decode twin."""
+    w = h // _N
+    total = sum(math.prod(s.shape) * jnp.dtype(s.dtype).itemsize
+                for s in scratch if s.memory_space == pltpu.VMEM)
+    if k_in:
+        total += k_in * h + 2 * (k_in * PROJ_COLS * 2 + m * PROJ_COLS * 4)
+    if q_cols:
+        total += m * w * 2 + 2 * (w * PROJ_COLS * 2 + m * PROJ_COLS * 4)
+    return total + _Q_SCOPED_MARGIN
+
+
 def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
     """`tp_all_reduce.cost_estimate` of the all-reduce, plus the projection
     prologue's matmul flops (the part of it the sends do not hide is unknown
@@ -1430,8 +1456,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=(q_vmem_bytes(m, h, q_ag, epi, k_in, q_cols, parts)
-                              + (4 << 20)),
+            vmem_limit_bytes=(
+                q_scoped_bytes(scratch, m, h, k_in, q_cols) if epi is not None
+                else q_vmem_bytes(m, h, q_ag, parts=parts) + (4 << 20)),
             # As `_call` with its table compiled in: every DMA offset comes
             # from the validated table and every DMA is waited.
             disable_bounds_checks=True,
@@ -1476,6 +1503,14 @@ def _res_hbm(res: jax.Array) -> jax.Array:
     in under the reduce-scatter (a VMEM operand an HBM-placed residual would
     be copied in before the kernel's body)."""
     return pltpu.with_memory_space_constraint(res.astype(BF16), pltpu.HBM)
+
+
+def _wq_hbm(wq: jax.Array) -> jax.Array:
+    """The stats epilogue's projection weight, kept in HBM: the kernel copies
+    it into its scratch under the reduce-scatter (`_call_q`'s q_cols). Left
+    to XLA, a call whose scoped VMEM leaves room gets the weight prefetched
+    into VMEM first, and that copy's wait is exposed before the call."""
+    return pltpu.with_memory_space_constraint(wq, pltpu.HBM)
 
 
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
@@ -1611,7 +1646,7 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
                    q_cols=n_out, wire=_wire(mode), table=_flat(tab))
     r, q = call(rank.reshape(1).astype(jnp.int32), x,
-                _res_hbm(res), g.reshape(1, hidden).astype(F32), wq,
+                _res_hbm(res), g.reshape(1, hidden).astype(F32), _wq_hbm(wq),
                 sq.reshape(1, n_out).astype(BF16))
     return q, r
 
