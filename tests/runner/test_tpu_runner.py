@@ -2462,6 +2462,14 @@ class TestInputStagingFence:
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
+            # A warmup traces every request slot; an idle-DP padding forward
+            # carries a single one-token request.
+            ctx = runner._attn_metadata_builder_ctx
+            live = 1 if dp_lockstep else 4
+            assert ctx.query_start_loc.tolist() == [0] + [
+                min(i + 1, live) for i in range(4)
+            ]
+            assert ctx.request_distribution.tolist() == [live] * 3
             # Only this run's staged table is still held, by its own fence.
             assert runner._unfenced_h2d_sources == []
             assert len(runner._fenced_h2d_sources) == 1

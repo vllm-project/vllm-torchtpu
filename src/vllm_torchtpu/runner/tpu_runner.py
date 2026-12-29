@@ -5538,7 +5538,10 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(self.device)
-            actual_num_reqs = min(num_tokens, num_reqs)
+            # A lockstep padding forward only pairs its peers' collectives,
+            # so it carries one request: attention work grows per request,
+            # and every peer would wait for that rank's dummy requests.
+            actual_num_reqs = 1 if dp_lockstep else min(num_tokens, num_reqs)
         if self.uses_mrope:
             position_ids = torch.zeros((3, num_tokens), dtype=torch.int32).to(
                 self.device
