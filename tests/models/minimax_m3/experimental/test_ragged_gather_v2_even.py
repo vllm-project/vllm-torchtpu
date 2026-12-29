@@ -54,3 +54,26 @@ class GatherEvenTest(jtu.JaxTestCase):
         actual.block_until_ready()
 
         self.assertArraysEqual(actual[start:end], x[indices][start:end])
+
+    @parameterized.product(
+        start_end=[(0, 8000), (5, 8192), (0, 0)],
+        dtype=[jnp.int8, jnp.bfloat16],
+    )
+    def test_sc_gather_even_many_subchunks(self, start_end, dtype):
+        """Up to 8192 rows (512 sub-chunks of 16): each subcore runs several
+        sub-chunks, with a remainder; (0, 0) is an EP rank with no local
+        routes."""
+        in_size, out_size, hidden_size = 512, 8192, 512
+        start, end = start_end
+        key = jax.random.key(1)
+        x = jax.random.normal(key, (in_size, hidden_size), jnp.float32)
+        x = x.astype(dtype)
+        indices = jax.random.randint(key, (out_size,), 0, in_size, jnp.int32)
+
+        actual = ragged_gather_v2_even(
+            x, indices, jnp.array([start], jnp.int32), jnp.array([end], jnp.int32)
+        )
+        actual.block_until_ready()
+
+        self.assertEqual(actual.shape, (out_size, hidden_size))
+        self.assertArraysEqual(actual[start:end], x[indices][start:end])
