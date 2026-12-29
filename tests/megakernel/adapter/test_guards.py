@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import vllm_torchtpu.megakernel.adapter.guards as guards_mod
+from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.kv_transfer import connector_names
 from vllm_torchtpu.megakernel.adapter import testing
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
@@ -172,6 +173,17 @@ def test_undeclared_feature_is_a_named_decline(
     res = _check(runner)
     assert res is not None and res.code == code and res.message
     assert _check(runner, features={cap}) is None
+
+
+def test_routing_counts_decline_at_startup(tmp_path: Any) -> None:
+    """Routing counts are taken in the stock MoE layers, which a megakernel
+    step skips, so the megakernel declines whatever the spec declares."""
+    runner = testing.fake_runner()
+    assert _check(runner, features=_QWEN_CAPS) is None
+    runner.vllm_config.additional_config[MOE_ROUTING_COUNTS_DIR_KEY] = str(tmp_path)
+    res = _check(runner, features=_QWEN_CAPS)
+    assert res is not None and res.code == "routing_counts_unsupported"
+    assert MOE_ROUTING_COUNTS_DIR_KEY in res.message
 
 
 def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:

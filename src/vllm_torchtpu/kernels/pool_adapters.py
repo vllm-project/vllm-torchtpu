@@ -31,10 +31,13 @@ the pool in place (`input_output_aliases`); the unwritten complement is
 preserved via the HBM alias, with no read-modify-write.
 """
 
+import functools
 import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -79,25 +82,22 @@ def _out_rows(payload: tuple[int, ...], ntok: int) -> int:
     return rows
 
 
-def _lane_regroup(
-    rows: int, lanes: int, out_lanes: int | None
-) -> tuple[int, int, int, int]:
-    """(lane_split, lane_merge, rows, lanes) of a typed region read
-    ``out_lanes`` wide instead of at the pool's lane width.
+def _lane_regroup(rows: int, lanes: int, out_lanes: int | None) -> tuple[int, int, int]:
+    """(lane_split, rows, lanes) of a typed region read ``out_lanes`` wide
+    instead of at the pool's lane width.
 
-    A narrower width splits each row in place; a wider one (a multiple of
-    the pool's lanes) merges consecutive rows. Row-major bytes, and so the
-    pool layout, are the same either way.
+    A narrower width (a divisor of the pool's lanes) splits each row in
+    place; row-major bytes, and so the pool layout, are unchanged.
     """
     if out_lanes is None or out_lanes == lanes:
-        return 1, 1, rows, lanes
-    if out_lanes < lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        return lane_split, 1, rows * lane_split, out_lanes
-    lane_merge = out_lanes // lanes
-    assert out_lanes % lanes == 0 and rows % lane_merge == 0, (rows, lanes, out_lanes)
-    return 1, lane_merge, rows // lane_merge, out_lanes
+        return 1, rows, lanes
+    if out_lanes > lanes:
+        raise ValueError(
+            f"typed view of {out_lanes} lanes is wider than the pool's {lanes} lanes"
+        )
+    assert lanes % out_lanes == 0, (lanes, out_lanes)
+    lane_split = lanes // out_lanes
+    return lane_split, rows * lane_split, out_lanes
 
 
 def gather_region(
@@ -128,10 +128,8 @@ def gather_region(
     ``out_lanes`` (a divisor of the pool's lane count) the kernel splits
     lanes in place, so callers reshaping to a narrower-lane state shape
     pay no XLA lane-crossing relayout; the remaining outside reshape is
-    lane-preserving (free). An ``out_lanes`` that is a multiple of the
-    pool's lane count merges consecutive typed rows in-kernel instead,
-    for state rows wider than a pool row; that merge needs a 32-bit
-    ``out_dtype`` (see ``typed_ldst._merge_view``).
+    lane-preserving (free). An ``out_lanes`` wider than the pool's lanes
+    raises ``ValueError``.
     """
     if split > 1:
         kernel_bs = pool.shape[1]
@@ -180,9 +178,7 @@ def gather_region(
         # 3-D pool: the block ref is 2-D and the bitcast rescales the
         # token/row dim itself (the old validated sublane convention).
         out_rows = _rescale_rows(g, pool.dtype, out_dtype)
-    lane_split, lane_merge, out_rows, o_lanes = _lane_regroup(
-        out_rows, lanes, out_lanes
-    )
+    lane_split, out_rows, o_lanes = _lane_regroup(out_rows, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
@@ -190,7 +186,6 @@ def gather_region(
             pool_ref.at[0],
             view_dtype=out_dtype,
             lane_split=lane_split,
-            lane_merge=lane_merge,
         )[None]
 
     return pl.pallas_call(
@@ -240,7 +235,7 @@ def _gather_window(
     rows_pb = _out_rows(out_payload, block_size)
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, out_dtype)
-    lane_split, lane_merge, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
+    lane_split, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
@@ -249,7 +244,6 @@ def _gather_window(
                 pool_ref.at[kb0 + j],
                 view_dtype=out_dtype,
                 lane_split=lane_split,
-                lane_merge=lane_merge,
             )
 
     return pl.pallas_call(
@@ -289,7 +283,7 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split, lane_merge, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
+    lane_split, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
     assert vals.shape == (na, nblocks * v_rows_pb, v_lanes), (
         vals.shape,
         nblocks,
@@ -305,7 +299,6 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
                     pool_out_ref.at[j],
                     val_ref[0, (j - kb0) * v_rows_pb : (j - kb0 + 1) * v_rows_pb, :],
                     lane_split=lane_split,
-                    lane_merge=lane_merge,
                 )
             else:
                 # full-write rule: pass the untouched kernel blocks through
@@ -379,7 +372,7 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     v_lanes = vals.shape[-1]
     # Vals in the gather out_lanes shape are regrouped back to the pool's
     # lanes in-kernel, preserving row-major order.
-    lane_split, lane_merge, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
+    lane_split, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
     assert vals.shape == (na, chunks * v_rows, v_lanes), (
         vals.shape,
         chunks * v_rows,
@@ -394,7 +387,6 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
             pool_out_ref.at[0],
             val_ref[0],
             lane_split=lane_split,
-            lane_merge=lane_merge,
         )
 
     return pl.pallas_call(
@@ -417,6 +409,63 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     )(state_indices, vals.reshape(na * chunks, v_rows, v_lanes), pool)
 
 
+def copy_pairs_in_pool(src_indices, dst_indices, num_blocks: int):
+    """True for each copy pair whose src and dst are both in `[0, num_blocks)`."""
+    return (
+        (src_indices >= 0)
+        & (src_indices < num_blocks)
+        & (dst_indices >= 0)
+        & (dst_indices < num_blocks)
+    )
+
+
+def null_out_of_range_pairs(src_indices, dst_indices, num_blocks: int, *, in_pool=None):
+    """Replaces every copy pair with an index outside `[0, num_blocks)` by `(0, 0)`.
+
+    Block 0 is vLLM's reserved null block and `(0, 0)` is the copy's padding
+    pair: it copies the null block onto itself, so a replaced pair writes
+    nothing outside the pool and changes no block in it. A pair with both
+    indices in range is returned unchanged.
+
+    `in_pool`, if given, must be `copy_pairs_in_pool(src_indices, dst_indices,
+    num_blocks)`. A caller that also needs that mask passes it, so that it is
+    computed once.
+    """
+    if in_pool is None:
+        in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
+    return (
+        jnp.where(in_pool, src_indices, jnp.zeros_like(src_indices)),
+        jnp.where(in_pool, dst_indices, jnp.zeros_like(dst_indices)),
+    )
+
+
+def _replaced_pair_message(num_blocks: int) -> str:
+    return (
+        f"block copy: (src, dst) pair outside [0, {num_blocks}) replaced by the "
+        "(0, 0) padding pair"
+    )
+
+
+def _report_on_host(num_blocks, in_pool, src_indices, dst_indices):
+    jax.debug.callback(
+        functools.partial(_raise_on_replaced_pairs, num_blocks),
+        in_pool,
+        src_indices,
+        dst_indices,
+    )
+    return jnp.zeros((), jnp.int32)
+
+
+def _raise_on_replaced_pairs(num_blocks, in_pool, src_indices, dst_indices):
+    bad = np.flatnonzero(~np.asarray(in_pool))
+    if bad.size:
+        pairs = [(int(src_indices[i]), int(dst_indices[i])) for i in bad[:8]]
+        raise RuntimeError(
+            f"{_replaced_pair_message(num_blocks)}: {bad.size} pair(s), "
+            f"first ones: {pairs}"
+        )
+
+
 def copy_blocks(pool, src_indices, dst_indices):
     """Whole-block copies within the pool: pool[dst[i]] = pool[src[i]].
 
@@ -424,22 +473,82 @@ def copy_blocks(pool, src_indices, dst_indices):
     the block-table-derived state block advances (chunked-prefill boundary,
     decode crossing, or prefix-cache resume). Pairs with src == dst are
     no-ops used as padding.
+
+    Valid indices are `[0, pool.shape[0])`. A pair whose src or dst is
+    outside that range is replaced by the `(0, 0)` padding pair
+    (`null_out_of_range_pairs`) and changes no block. Pairs inside the pool
+    are copied unchanged.
+
+    Replaced pairs are reported only when `pl.enable_debug_checks` is set as
+    the program is traced; otherwise nothing is added to the program. With it
+    set, the report depends on where the program runs:
+    - on TPU, the copy kernel runs `pl.debug_check` on each pair, like the
+      other kernel debug checks, so a replaced pair fails the kernel's check;
+    - on the host (CPU, including Pallas's TPU interpret mode, where
+      `pl.debug_check` does nothing), a host callback raises `RuntimeError`
+      naming the first replaced pairs.
     """
+    num_blocks = pool.shape[0]
+    in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
+    src, dst = null_out_of_range_pairs(
+        src_indices, dst_indices, num_blocks, in_pool=in_pool
+    )
+    if not pl.enable_debug_checks.value:
+        return _copy_blocks_unchecked(pool, src, dst)
+    # The callback only where it can run: a TPU program holds none.
+    checked = lax.platform_dependent(
+        in_pool,
+        src_indices,
+        dst_indices,
+        cpu=functools.partial(_report_on_host, num_blocks),
+        default=lambda *_: jnp.zeros((), jnp.int32),
+    )
+    # `checked` is always 0. Adding it makes the copy depend on the report, so
+    # the report runs before the kernel; do not drop it as a no-op.
+    return _copy_blocks_unchecked(
+        pool, src + checked.astype(src.dtype), dst, in_pool=in_pool
+    )
+
+
+def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
+    """The copy kernel of `copy_blocks`. It does no bounds checks: every index
+    must be inside the pool. With `in_pool`, each grid step also runs
+    `pl.debug_check` on its pair's entry."""
     na = src_indices.shape[0]
     block_shape = (1,) + pool.shape[1:]
     pad = (0,) * (pool.ndim - 1)
 
-    def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref):
+    if in_pool is None:
+
+        def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref):
+            pool_out_ref[...] = pool_in_ref[...]
+
+        return pl.pallas_call(
+            _copy_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(na,),
+                in_specs=[pl.BlockSpec(block_shape, lambda i, s, d: (s[i],) + pad)],
+                out_specs=pl.BlockSpec(block_shape, lambda i, s, d: (d[i],) + pad),
+            ),
+            out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+            input_output_aliases={2: 0},
+        )(src_indices, dst_indices, pool)
+
+    message = _replaced_pair_message(pool.shape[0])
+
+    def _copy_kernel(src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref):
+        pl.debug_check(ok_ref[pl.program_id(0)] != 0, message)
         pool_out_ref[...] = pool_in_ref[...]
 
     return pl.pallas_call(
         _copy_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=3,
             grid=(na,),
-            in_specs=[pl.BlockSpec(block_shape, lambda i, s, d: (s[i],) + pad)],
-            out_specs=pl.BlockSpec(block_shape, lambda i, s, d: (d[i],) + pad),
+            in_specs=[pl.BlockSpec(block_shape, lambda i, s, d, ok: (s[i],) + pad)],
+            out_specs=pl.BlockSpec(block_shape, lambda i, s, d, ok: (d[i],) + pad),
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
-        input_output_aliases={2: 0},
-    )(src_indices, dst_indices, pool)
+        input_output_aliases={3: 0},
+    )(src_indices, dst_indices, in_pool.astype(jnp.int32), pool)

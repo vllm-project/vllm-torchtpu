@@ -24,14 +24,12 @@ replicated pool after the step (writes exact).
 The indexer cannot run on CPU: ``select_blocks`` is a deterministic stub
 shared by both paths. Replicated decode uses the CPU RPA stand-in; replicated
 prefill runs the block-sparse kernel in interpret mode. The per-rank partial
-attention is either set6's kernels (``production``, skipped until
-``rpa_attention`` / ``block_sparse_gqa_attention`` take ``return_lse``) or
+attention is either the production kernels (``production``:
+``rpa_attention`` / ``block_sparse_gqa_attention`` with ``return_lse``) or
 the harness reference patched in under ``qsa_rpa.decode_attention`` /
 ``_prefill_attention`` (``reference``), which exercises 2d's routing,
-lse channel and op body today.
+lse channel and op body.
 """
-
-import inspect
 
 import jax.numpy as jnp
 import numpy as np
@@ -51,9 +49,6 @@ from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     reference_attend,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa, qsa_rpa
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill import (  # noqa: E501
-    block_sparse_gqa_attention,
-)
 
 B, DH, H, INDEX_DIM, INDEX_HEADS, RATIO, ROTARY = 512, 256, 3, 128, 4, 4, 64
 TOPK = 256  # tokens (64 groups): keeps CPU time bounded
@@ -73,13 +68,6 @@ def stub_select(
     order = jnp.argsort(-score, axis=1)[:, :block_topk].astype(jnp.int32)
     count = jnp.minimum(complete, block_topk)
     return jnp.where(jnp.arange(block_topk)[None] < count[:, None], order, -1)
-
-
-def _implemented():
-    return (
-        "return_lse" in inspect.signature(qsa_rpa.rpa_attention).parameters
-        and "return_lse" in inspect.signature(block_sparse_gqa_attention).parameters
-    )
 
 
 def _reference_route(original, monkeypatch, name):
@@ -110,8 +98,6 @@ def _reference_route(original, monkeypatch, name):
 @pytest.fixture(params=ci_cases(["reference", "production"], "production"))
 def partial_kernels(request, monkeypatch):
     if request.param == "production":
-        if not _implemented():
-            pytest.skip("set6 return_lse kernels not landed")
         return
     _reference_route(qsa_rpa.decode_attention, monkeypatch, "decode_attention")
     _reference_route(qsa_rpa._prefill_attention, monkeypatch, "_prefill_attention")
@@ -247,6 +233,7 @@ OP_CASES = {
 }
 
 
+@pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
 @pytest.mark.parametrize("case", ci_cases(sorted(OP_CASES), "verify"))
 def test_dcp_op_matches_replicated_op(
     interpret, rpa_stand_in, monkeypatch, partial_kernels, case
@@ -371,6 +358,7 @@ SP_CASES = {
 }
 
 
+@pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
 @pytest.mark.parametrize("case", sorted(SP_CASES))
 def test_dcp_sp_token_shard_matches_replicated(
     interpret, rpa_stand_in, monkeypatch, partial_kernels, case
