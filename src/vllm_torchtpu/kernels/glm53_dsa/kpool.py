@@ -248,7 +248,8 @@ def gather_pool_tokens_from(
     Token ``pos - d`` is read from row ``t - d`` of this batch when that row
     belongs to the same ring slot and holds that position; otherwise it is
     read through ``read_ring`` at ring entry ``(pos - d) % ring_size`` of the
-    row's slot.
+    row's slot. Row ``t - d`` is taken by a static shift of the batch, not a
+    gather, and token ``pos`` is the row itself.
 
     Returns:
         ``(slot_k, slot_gate)``, each ``[T, kpool, 128]`` bf16.
@@ -256,19 +257,26 @@ def gather_pool_tokens_from(
     tokens = k.shape[0]
     rows = jnp.arange(tokens, dtype=jnp.int32)
     safe_slots = jnp.maximum(ring_slots, 0)
+
+    def shift(x, back):  # x[t - back]; rows t < back are masked out by in_batch
+        if back >= tokens:
+            return jnp.zeros_like(x)
+        return jnp.pad(x[: tokens - back], ((back, 0),) + ((0, 0),) * (x.ndim - 1))
+
     slot_k, slot_gate = [], []
-    for j in range(kpool):
+    for j in range(kpool - 1):
         back = kpool - 1 - j
-        source = jnp.clip(rows - back, 0, max(tokens - 1, 0))
         position = positions - back
         in_batch = (
-            (rows - back >= 0)
-            & (ring_slots[source] == ring_slots)
-            & (positions[source] == position)
+            (rows >= back)
+            & (shift(ring_slots, back) == ring_slots)
+            & (shift(positions, back) == position)
         )
         ring_k, ring_gate = read_ring(safe_slots, jnp.mod(position, ring_size))
-        slot_k.append(jnp.where(in_batch[:, None], k[source], ring_k))
-        slot_gate.append(jnp.where(in_batch[:, None], gate[source], ring_gate))
+        slot_k.append(jnp.where(in_batch[:, None], shift(k, back), ring_k))
+        slot_gate.append(jnp.where(in_batch[:, None], shift(gate, back), ring_gate))
+    slot_k.append(k)
+    slot_gate.append(gate)
     return jnp.stack(slot_k, axis=1), jnp.stack(slot_gate, axis=1)
 
 
