@@ -16,6 +16,7 @@ indexer's large (prefill) class scored with unpaired pages or another chunk
 of pages per dot gives the same candidates and caches bit for bit, at one KV
 head per rank (DCP 2) and two (DCP 4, folded index heads); default off."""
 
+import jax
 import numpy as np
 import pytest
 
@@ -55,11 +56,25 @@ def test_candidates_bitwise(dcp, g, opt, monkeypatch):
     monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
     rng, num_tokens, meta = t._setup(40 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    seen = []
+    real_prefill_opt = msa_indexer.prefill_opt
+
+    def spy():
+        seen.append(real_prefill_opt())
+        return seen[-1]
+
+    monkeypatch.setattr(msa_indexer, "prefill_opt", spy)
     monkeypatch.setitem(settings.ACTIVE, BQ, "128")
     monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
+    # block_scores is jitted and reads the setting at trace time: retrace.
+    jax.clear_caches()
     ref_caches, ref = t._full(layer, meta, dcp)
+    assert seen and all(o == msa_indexer.PrefillOpt() for o in seen)
+    seen.clear()
     monkeypatch.setitem(settings.ACTIVE, ENV, opt)
+    jax.clear_caches()
     caches, cands = t._full(layer, meta, dcp)
+    assert any(o != msa_indexer.PrefillOpt() for o in seen), seen
     assert np.isfinite(np.asarray(ref)).any()
     np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
     for r in range(dcp):
