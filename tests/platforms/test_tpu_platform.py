@@ -3376,11 +3376,17 @@ def _rpa_cache_and_connector_view(head_major: bool, kv_heads: int = 2):
 # One KV head gives the head and token dims of the view equal strides.
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("head_major", [False, True])
-def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major, kv_heads):
+def test_block_copy_hooks_round_trip_arbitrary_block_ids(
+    monkeypatch, head_major, kv_heads
+):
     cache, view = _rpa_cache_and_connector_view(head_major, kv_heads)
     original = cache.clone()
     host = torch.zeros(view.shape)
     src, dst = torch.tensor([5, 0, 3]), torch.tensor([1, 6, 2])
+    synced = []
+    monkeypatch.setattr(
+        tpu_platform, "synchronize_tensors", lambda t, wait: synced.append((t, wait))
+    )
 
     TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
     assert not host[[0, 3, 4, 5, 7]].any()
@@ -3388,6 +3394,9 @@ def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major, kv_heads):
     TpuPlatform.insert_blocks_to_device(host, view, dst, src)
     assert torch.equal(cache[src], original[src])
     assert not cache[[1, 2, 4, 6, 7]].any()
+    # The write ends in its own program, issued on the cache, not on the view.
+    assert len(synced) == 1
+    assert synced[0][0] is cache and synced[0][1] is False
 
 
 # Without enable_permute_local_kv, NIXL lays the host buffer of an LBNHC cache out
