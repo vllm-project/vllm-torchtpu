@@ -28,14 +28,13 @@ residual all-reduces.
 """
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-
-from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 # Rows per DMA unit: one sublane tile of packed bf16.
 TILE_ROWS = 16
@@ -46,9 +45,6 @@ TOKEN_BLOCK = 256
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 # Shared-expert epilogue: output columns per MXU product / store.
 _SHARED_N_CHUNK = 512
-# Shared expert's product computed before the block's tile wait (overlaps the
-# tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
-_SHARED_EARLY = settings.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
 # VMEM limit when the shared expert's down weight is resident.
 _SHARED_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
@@ -89,7 +85,6 @@ def supported_shared(
         + shared_k * hidden * 2  # resident down weight
         + 2 * TOKEN_BLOCK * shared_k * 2  # activation blocks
         + 2 * hidden * 2  # scale
-        + (TOKEN_BLOCK * hidden * 2 if _SHARED_EARLY else 0)  # early product
     )
     return vmem <= _SHARED_VMEM_LIMIT_BYTES - 6 * 1024 * 1024
 
@@ -154,27 +149,18 @@ def _kernel(
     topk: int,
     shared: bool = False,
     routed_scale: float = 1.0,
-    early: bool = False,
 ):
-    sbuf = None
-    if shared and early:
-        (
-            act_ref,
-            ws_hbm,
-            wscale_ref,
-            out_ref,
-            buf,
-            acc,
-            sems,
-            ws_vmem,
-            ws_sem,
-            sbuf,
-        ) = rest
-    elif shared:
+    if shared:
         # act_ref VMEM [TB, Ks]; ws_hbm ANY [Ks, H] bf16; wscale_ref VMEM [1, H]
         act_ref, ws_hbm, wscale_ref, out_ref, buf, acc, sems, ws_vmem, ws_sem = rest
     else:
         out_ref, buf, acc, sems = rest
+        # Unused without the shared expert; bound so every path defines them.
+        act_ref: Any = None
+        ws_hbm: Any = None
+        wscale_ref: Any = None
+        ws_vmem: Any = None
+        ws_sem: Any = None
     b = pl.program_id(0)
     nb = pl.num_programs(0)
 
@@ -218,22 +204,6 @@ def _kernel(
     def wait(i, c):
         tile_copy(b, 0, parity).wait()
         return c
-
-    if early:
-        # The shared down projection does not need this block's tiles: run
-        # it while their DMAs (issued during the previous block) land.
-        @pl.when(b == 0)
-        def _():
-            pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
-
-        # pyrefly: ignore[unbound-name]
-        act0 = act_ref[...]
-        for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
-            sl0 = slice(n0, n0 + _SHARED_N_CHUNK)
-            # pyrefly: ignore[unbound-name]
-            s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
-            # pyrefly: ignore[unbound-name, unsupported-operation]
-            sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
 
     lax.fori_loop(0, n, wait, 0)
 
@@ -316,22 +286,15 @@ def _kernel(
     def _():
         acc[...] = jnp.zeros_like(acc)
 
-    if not early:
+    @pl.when(b == 0)
+    def _():
+        pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
 
-        @pl.when(b == 0)
-        def _():
-            pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
-
-        act = act_ref[...]
+    act = act_ref[...]
     for n0 in range(0, hidden, _SHARED_N_CHUNK):
         sl = slice(n0, n0 + _SHARED_N_CHUNK)
-        if early:
-            # pyrefly: ignore[unsupported-operation]
-            s = sbuf[:, sl]
-        else:
-            # pyrefly: ignore[unbound-name]
-            s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
-            s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
+        s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
+        s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
         r = acc[:, sl].astype(jnp.bfloat16)
         if routed_scale != 1.0:
             r = r * jnp.asarray(routed_scale, jnp.bfloat16)
@@ -370,7 +333,7 @@ def tc_combine(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "routed_scale", "early", "fallback", "interpret"),
+    static_argnames=("topk", "routed_scale", "fallback", "interpret"),
 )
 def tc_combine_shared(
     x: jax.Array,
@@ -384,7 +347,6 @@ def tc_combine_shared(
     *,
     topk: int,
     routed_scale: float = 1.0,
-    early: bool | None = None,
     fallback: bool = True,
     interpret=False,
 ) -> jax.Array:
@@ -400,7 +362,6 @@ def tc_combine_shared(
         shared_w.astype(jnp.bfloat16),
         shared_scale.astype(jnp.bfloat16).reshape(1, -1),
         float(routed_scale),
-        _SHARED_EARLY if early is None else bool(early),
     )
     return _tc_combine(
         x, pos, weights, valid, group_sizes, shared, topk, interpret, fallback
@@ -408,7 +369,7 @@ def tc_combine_shared(
 
 
 def _shared_epilogue(routed, shared):
-    act, w, scale, routed_scale = shared[:4]
+    act, w, scale, routed_scale = shared
     s = jnp.dot(act, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     s = s * scale
     r = routed.astype(jnp.bfloat16)
@@ -449,7 +410,7 @@ def _tc_combine(
     vmem_limit = _VMEM_LIMIT_BYTES
     kernel_kw = {"maxt": maxt, "topk": topk}
     if shared is not None:
-        act, ws, wscale, routed_scale, early = shared
+        act, ws, wscale, routed_scale = shared
         shared_k = act.shape[1]
         in_specs += [
             pl.BlockSpec((token_block, shared_k), lambda b, *_: (b, 0)),
@@ -460,11 +421,9 @@ def _tc_combine(
             pltpu.VMEM((shared_k, hidden), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((1,)),
         ]
-        if early:
-            scratch.append(pltpu.VMEM((token_block, hidden), jnp.bfloat16))
         operands += [act, ws, wscale]
         vmem_limit = _SHARED_VMEM_LIMIT_BYTES
-        kernel_kw.update(shared=True, routed_scale=routed_scale, early=early)
+        kernel_kw.update(shared=True, routed_scale=routed_scale)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3,
         grid=(nb,),
