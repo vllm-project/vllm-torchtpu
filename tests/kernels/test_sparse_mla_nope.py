@@ -139,7 +139,10 @@ def _seq_inputs(chunk):
 
 
 @pytest.mark.parametrize("chunk", CHUNKS)
-def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk):
+@pytest.mark.parametrize(
+    "ring_slots,gather", [(4, "sc_native_sc_gather_nope_t128_ring4"), (0, "_pipe")]
+)
+def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk, ring_slots, gather):
     def attend(q, nope, topk, pages, cu_q_lens, distribution):
         return sparse_kernel.sparse_ragged_paged_attention(
             q,
@@ -152,11 +155,42 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk):
             sm_scale=0.0625,
             cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
             gather_and_attention_chunk_size=chunk,
+            sparsecore_gather_ring_slots=ring_slots,
         )
 
     mlir = _export(attend, *_seq_inputs(chunk))
-    assert "sc_native_sc_gather_nope" in mlir
+    assert "sc_native_sc_gather_nope" in mlir and gather in mlir
     assert "MLA-sparsecore-p_nope" in mlir
+
+
+@pytest.mark.parametrize("out_size,atom_rows", [(16 * GLM_TOPK, 128), (192, 64)])
+def test_nope_ring_gather_lowers(out_size, atom_rows):
+    def gather(nope, indices, num_live):
+        return native_sc_gather.dsa_gather_native_sc_nope_ring(
+            nope,
+            indices,
+            out_size=out_size,
+            atom_rows=atom_rows,
+            num_live_indices=num_live,
+        )
+
+    idx = jax.ShapeDtypeStruct((out_size,), jnp.int32)
+    live = jax.ShapeDtypeStruct((), jnp.int32)
+    mlir = _export(gather, _nope_cache(), idx, live)
+    assert f"sc_native_sc_gather_nope_t{atom_rows}_ring4_live" in mlir
+    assert "AllocateBuffer" not in mlir
+
+
+def test_nope_ring_gather_validation():
+    nope = jnp.zeros((PAGES, PAGE_SIZE, 128), jnp.uint32)
+    idx = jnp.zeros((256,), jnp.int32)
+    gather = native_sc_gather.dsa_gather_native_sc_nope_ring
+    with pytest.raises(ValueError, match="atom_rows"):
+        gather(nope, idx, out_size=256, atom_rows=24)
+    with pytest.raises(ValueError, match="ring_slots"):
+        gather(nope, idx, out_size=256, atom_rows=128, ring_slots=3)
+    with pytest.raises(ValueError, match="256 values"):
+        gather(nope, idx[:128], out_size=256, atom_rows=128)
 
 
 def test_nope_only_sparse_attention_capped_and_lse_lower():

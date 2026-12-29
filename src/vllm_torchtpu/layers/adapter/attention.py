@@ -2450,6 +2450,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         )
 
         vllm_context = get_vllm_model_wrapper_context()
+        gather_ring = sparse_mla_sc_gather_ring(
+            cast("VllmConfig | None", vllm_context.vllm_config)
+        )
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
@@ -2478,6 +2481,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 nope_spec,
                 sm_scale=layer.scale,
                 k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
             )
 
         op_name = (

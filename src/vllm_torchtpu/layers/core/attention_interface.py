@@ -1228,12 +1228,14 @@ def sparse_mla_nope_attention(
     nope_spec: SparseMLAKVCacheSpec,
     sm_scale: float | None = None,
     k_scale: float | None = None,
+    sparsecore_gather_ring: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """`sparse_mla_attention` for NoPE-only MLA (`qk_rope_head_dim=0`).
 
     No RoPE query, key or cache: the scores are `ql_nope . latent` over the
     512-wide fp8 latent alone, on the SparseCore cache layout. Masked-dense
-    routing does not apply.
+    routing does not apply. `sparsecore_gather_ring` serves the SparseCore
+    gather with its DMA ring (off: the nested `emit_pipeline`).
 
     Returns:
       The updated `kv_cache_nope` and the attention output
@@ -1252,7 +1254,10 @@ def sparse_mla_nope_attention(
             f"{nope_spec.layout.value}"
         )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
-    chunk_kwargs = sparse_mla_chunk_kwargs()
+    chunk_kwargs = {
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+    }
 
     def _attend(
         ql_nope,

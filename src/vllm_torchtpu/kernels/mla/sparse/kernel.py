@@ -37,6 +37,9 @@ DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
 DEFAULT_SPARSECORE_GATHER_RING_SLOTS = 4
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
+# Rows per indirect DMA of the NoPE-only DMA-ring gather, when they divide the
+# chunk's rows (else GATHER_ATOM_ROWS).
+NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
 
 
 def cdiv(a, b):
@@ -1222,9 +1225,10 @@ def sparse_ragged_paged_attention(
         serving on the `emit_pipeline` path (ignored when the DMA ring path is
         active).
       sparsecore_gather_ring_slots: Serve the native SparseCore gather with a
-        DMA ring of this many atoms (`dsa_gather_native_sc(ring_slots=...)`)
-        instead of its nested `emit_pipeline`; 0 keeps the pipeline.
-        Bit-identical output.
+        DMA ring of this many atoms (`dsa_gather_native_sc(ring_slots=...)`,
+        `dsa_gather_native_sc_nope_ring` when NoPE-only, which then also
+        ignores the atom-count knobs below) instead of its nested
+        `emit_pipeline`; 0 keeps the pipeline. Bit-identical output.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -1915,17 +1919,31 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
-        gathered_nope_buffer, gathered_rope_buffer = _native_sc_gather(
-            cache_kv_nope,
-            cache_kv_rope,
-            indices,
-            out_size=chunk_size * topk,
-            atoms_per_batch=gather_atoms,
-            wait_mode=sparsecore_gather_wait_mode,
-            serve_pipelined=sparsecore_gather_pipelined,
-            ring_slots=sparsecore_gather_ring_slots,
-            **live_kwargs,
-        )
+        if cache_kv_rope is None and sparsecore_gather_ring_slots > 0:
+            out_size = chunk_size * topk
+            gathered_nope_buffer = native_sc_gather.dsa_gather_native_sc_nope_ring(
+                cache_kv_nope,
+                indices,
+                out_size=out_size,
+                atom_rows=NOPE_RING_ATOM_ROWS
+                if out_size % NOPE_RING_ATOM_ROWS == 0
+                else GATHER_ATOM_ROWS,
+                ring_slots=sparsecore_gather_ring_slots,
+                num_live_indices=live_kwargs.get("num_live_indices"),
+            )
+            gathered_rope_buffer = None
+        else:
+            gathered_nope_buffer, gathered_rope_buffer = _native_sc_gather(
+                cache_kv_nope,
+                cache_kv_rope,
+                indices,
+                out_size=chunk_size * topk,
+                atoms_per_batch=gather_atoms,
+                wait_mode=sparsecore_gather_wait_mode,
+                serve_pipelined=sparsecore_gather_pipelined,
+                ring_slots=sparsecore_gather_ring_slots,
+                **live_kwargs,
+            )
         gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
         if gathered_rope_buffer is not None:
             gathered_rope_buffer = gathered_rope_buffer.reshape(

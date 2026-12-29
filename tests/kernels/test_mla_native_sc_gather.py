@@ -380,6 +380,58 @@ class NativeScGatherTest(absltest.TestCase):
                     ),
                 )
 
+    def test_nope_ring_gather_stress_is_byte_exact_across_launches(self):
+        """The NoPE-only DMA ring against numpy over back-to-back launches with
+        live counts that end mid-atom, mid-owner-round and at zero, at both
+        atom sizes, and its pipeline twin on the live rows."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size, rows, topk = 32, 1024, 64, 2176
+        count = rows * topk
+        rng = np.random.default_rng(20261229)
+        nope = jnp.asarray(
+            rng.integers(0, 2**32, (pages, page_size, 128), dtype=np.uint32)
+        )
+        flat = np.asarray(nope).reshape(-1, 128)
+        fns = {
+            atom: jax.jit(
+                lambda n, idx, live, atom=atom: (
+                    native_sc_gather.dsa_gather_native_sc_nope_ring(
+                        n, idx, out_size=count, atom_rows=atom, num_live_indices=live
+                    )
+                )
+            )
+            for atom in (64, 128)
+        }
+        pipe = jax.jit(
+            lambda n, idx, live: native_sc_gather.dsa_gather_native_sc_nope(
+                n,
+                idx,
+                out_size=count,
+                atoms_per_batch=16,
+                num_live_indices=live,
+                live_multiple=1,
+            )
+        )
+        live_counts = [0, count, 1, 127, 129, 32 * 128 + 5, 3 * topk, 37 * topk]
+        live_counts += rng.integers(0, count + 1, 24).tolist()
+        launches = []
+        for num_live in live_counts:
+            indices = rng.integers(0, pages * page_size, (rows, topk), dtype=np.int32)
+            dev = jnp.asarray(indices)
+            outs = {a: f(nope, dev, jnp.int32(num_live)) for a, f in fns.items()}
+            launches.append(
+                (num_live, indices, outs, pipe(nope, dev, jnp.int32(num_live)))
+            )
+        for i, (num_live, indices, outs, ref) in enumerate(launches):
+            want = flat[indices.reshape(-1)[:num_live]]
+            for atom, got in outs.items():
+                with self.subTest(iteration=i, num_live=num_live, atom=atom):
+                    got = np.asarray(got)[:num_live]
+                    np.testing.assert_array_equal(got, want)
+                    np.testing.assert_array_equal(got, np.asarray(ref)[:num_live])
+
 
 class NativeScGatherCpuTest(absltest.TestCase):
     def test_exported_mlir_has_no_allocate_buffer(self):
