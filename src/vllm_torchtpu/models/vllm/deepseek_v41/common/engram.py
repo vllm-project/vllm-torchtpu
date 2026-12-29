@@ -1045,6 +1045,16 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         group = upstream.get_engram_dp_group()
         return group.world_size if group is not None else 1
 
+    def release_host_table(self) -> None:
+        """Free this rank's own host table once HBM holds it (12.7 GB per layer and
+        rank on V4.1 Flash). A DP-shared table stays: other ranks map it."""
+        if self.tpu_dp_shared_memory:
+            return
+        self.weight.data = self.weight.data.new_empty((0, self.dim))
+        self.weight_scale_inv.data = self.weight_scale_inv.data.new_empty(
+            (0, self.dim // self.block_size)
+        )
+
     def node_head_shard(self) -> HeadShard:
         """This rank's head shard over the node-local Engram DP group.
 
@@ -1521,6 +1531,8 @@ class Engram(upstream.Engram):
         rows = max(m[3] for m in meta)
         device = cast(torch.Tensor, self._staged_raw).device
         table, table_scales = upload_table(weight, scales, device, rows)
+        del weight, scales
+        emb.release_host_table()
         self._hbm_table = (table, table_scales, meta, rows)
         # Buffers, so the compiled stage that calls the lookup takes them as
         # module state; non-persistent, so they never enter the state dict.

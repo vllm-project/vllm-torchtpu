@@ -339,6 +339,19 @@ def test_dp_shared_table_shards_heads_like_a_head_sharded_one(monkeypatch):
     assert shards[-1].vocab_end == sum(sizes)
 
 
+@pytest.mark.parametrize("dp_shared", [False, True])
+def test_release_host_table_frees_only_a_private_table(dp_shared):
+    emb = _embedding(dp_shared, [5, 7])
+    torch.nn.Module.__init__(emb)
+    emb.dim, emb.block_size = 8, 4
+    emb.weight = torch.nn.Parameter(torch.zeros(12, 8), requires_grad=False)
+    emb.weight_scale_inv = torch.nn.Parameter(torch.zeros(12, 2), requires_grad=False)
+    emb.release_host_table()
+    rows = 12 if dp_shared else 0
+    assert emb.weight.shape == (rows, 8)
+    assert emb.weight_scale_inv.shape == (rows, 2)
+
+
 def test_head_sharded_table_is_its_own_shard():
     emb = _embedding(False, [5, 7, 11, 13], dp_size=2, head_start=2, vocab=(12, 36))
     assert emb.node_head_shard() == (2, 2, 2, 12, 36)

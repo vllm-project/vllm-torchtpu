@@ -9,7 +9,7 @@
 #   RECIPE          workbench recipe as registered (README.md here)  shyhuang-dsv41-workbench
 #   IMAGE           image, pinned by digest                           the baseline digest below
 #   CLUSTER         cdk cluster (its nodes must allow MEM)            cloud-tpu-shared-capacity-cdk
-#   MEM             P pod memory (D keeps the recipe's 900Gi)         930Gi
+#   MEM             pod memory: above 900Gi a full node dies first     900Gi
 #   AGENTX_SECONDS  measured window                                   3600
 #   P_USERS         AgentX users on the one P host (see p_task.sh)    800
 #   K_P             P hosts; the first drives (proxy, client)         1
@@ -47,7 +47,7 @@ set -euo pipefail
 name=${1:?usage: pd_run.sh <name>}
 RECIPE=${RECIPE:-shyhuang-dsv41-workbench}
 IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0}
-CLUSTER=${CLUSTER:-cloud-tpu-shared-capacity-cdk} MEM=${MEM:-930Gi} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
+CLUSTER=${CLUSTER:-cloud-tpu-shared-capacity-cdk} MEM=${MEM:-900Gi} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
 K_P=${K_P:-1} K_D=${K_D:-1} D_TOPO=${D_TOPO:-ep8} PHASES=${PHASES:-smoke 1a} SYS_USERS=${SYS_USERS:-570} SYS_SLOTS=${SYS_SLOTS:-11}
 case $D_TOPO in
   ep8) D_RECIPE=$RECIPE D_TASK=d_ep8.sh D_CHIPS=4 ;;
