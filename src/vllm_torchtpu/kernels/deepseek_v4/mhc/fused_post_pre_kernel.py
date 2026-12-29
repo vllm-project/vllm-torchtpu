@@ -24,7 +24,7 @@ from vllm_torchtpu.kernels.deepseek_v4.mhc import utils
 from vllm_torchtpu.kernels.deepseek_v4.mhc.utils import DEFAULT_VMEM_LIMIT_BYTES
 
 
-def _fused_kernel(
+def _recombine_and_mix(
     x_ref,
     res_ref,
     post_ref,
@@ -32,20 +32,17 @@ def _fused_kernel(
     fn_hi_ref,
     fn_mid_ref,
     fn_lo_ref,
-    sc_ref,
-    hb_ref,
     newres_ref,
-    mixes_ref,
-    sqrsum_ref,
-    layer_ref,
     *,
     hc_mult,
     hidden_size,
     gemm_precision,
-    rms_eps,
-    hc_pre_eps,
 ):
-    """One token block: recombine, store once, 3-pass GEMM, collapse."""
+    """Recombine the streams, store them once, then the 3-pass mix GEMM.
+
+    Returns (mixes (tb, hc_mult3) f32, sqrsum (tb, 1) f32, the new streams
+    (tb, hc_mult * hidden_size) as f32).
+    """
     post = post_ref[...]  # (tb, hc_mult) f32
     comb = comb_ref[...]  # (tb, hc_mult * hc_mult) f32, row-major (i, j)
 
@@ -82,18 +79,119 @@ def _fused_kernel(
         acc = acc + jax.lax.dot_general(
             g_bf, fn_lo_ref[...], dn, preferred_element_type=jnp.float32
         )
-    mixes_ref[...] = acc
     gf = g_bf.astype(jnp.float32)  # f32 for the squared sum + collapse
     sqr = jnp.sum(gf * gf, axis=-1, keepdims=True)
+    return acc, sqr, gf
+
+
+def _collapse(pre_mix, gf, hc_mult, hidden_size):
+    """The streams weighted by the read gates, summed: (tb, hidden) f32."""
+    h = hidden_size
+    lay = pre_mix[:, 0:1] * gf[:, :h]
+    for i in range(1, hc_mult):
+        lay = lay + pre_mix[:, i : i + 1] * gf[:, i * h : (i + 1) * h]
+    return lay
+
+
+def _fused_kernel(
+    x_ref,
+    res_ref,
+    post_ref,
+    comb_ref,
+    fn_hi_ref,
+    fn_mid_ref,
+    fn_lo_ref,
+    sc_ref,
+    hb_ref,
+    newres_ref,
+    mixes_ref,
+    sqrsum_ref,
+    layer_ref,
+    *,
+    hc_mult,
+    hidden_size,
+    gemm_precision,
+    rms_eps,
+    hc_pre_eps,
+):
+    """One token block: recombine, store once, 3-pass GEMM, collapse."""
+    acc, sqr, gf = _recombine_and_mix(
+        x_ref,
+        res_ref,
+        post_ref,
+        comb_ref,
+        fn_hi_ref,
+        fn_mid_ref,
+        fn_lo_ref,
+        newres_ref,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        gemm_precision=gemm_precision,
+    )
+    mixes_ref[...] = acc
     sqrsum_ref[...] = sqr
 
     m, h = hc_mult, hidden_size
     scaled = acc[:, :m] * jax.lax.rsqrt(sqr / (m * h) + rms_eps)
     pre_mix = jax.nn.sigmoid(scaled * sc_ref[0, 0] + hb_ref[:, :m]) + hc_pre_eps
-    lay = pre_mix[:, 0:1] * gf[:, :h]
-    for i in range(1, m):
-        lay = lay + pre_mix[:, i : i + 1] * gf[:, i * h : (i + 1) * h]
-    layer_ref[...] = lay.astype(jnp.bfloat16)
+    layer_ref[...] = _collapse(pre_mix, gf, m, h).astype(jnp.bfloat16)
+
+
+def _gated_kernel(
+    x_ref,
+    res_ref,
+    post_ref,
+    comb_ref,
+    fn_hi_ref,
+    fn_mid_ref,
+    fn_lo_ref,
+    gate_ref,
+    norm_w_ref,
+    newres_ref,
+    post_out_ref,
+    comb_out_ref,
+    layer_ref,
+    *,
+    hc_mult,
+    hidden_size,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    norm_eps,
+):
+    """One token block of the whole seam: ``_fused_kernel``, then the gates,
+    the Sinkhorn and the next sublayer's input RMSNorm in-block."""
+    acc, sqr, gf = _recombine_and_mix(
+        x_ref,
+        res_ref,
+        post_ref,
+        comb_ref,
+        fn_hi_ref,
+        fn_mid_ref,
+        fn_lo_ref,
+        newres_ref,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        gemm_precision="highest",
+    )
+    pre_mix, post_mix, comb_mix = utils.mhc_gates_in_block(
+        acc,
+        sqr,
+        gate_ref[...],
+        hc_mult,
+        hidden_size,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+    post_out_ref[...] = post_mix
+    comb_out_ref[...] = comb_mix
+    collapsed = _collapse(pre_mix, gf, hc_mult, hidden_size).astype(jnp.bfloat16)
+    layer_ref[...] = utils.rms_norm_in_block(collapsed, norm_w_ref[...], norm_eps)
 
 
 @functools.partial(
@@ -287,4 +385,187 @@ def mhc_fused_post_pre(
         post_mix_cur.reshape(*outer_shape, hc_mult, 1),
         comb_mix_cur.reshape(*outer_shape, hc_mult, hc_mult),
         layer_input_cur.reshape(*outer_shape, hidden_size),
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "rms_eps",
+        "hc_pre_eps",
+        "hc_sinkhorn_eps",
+        "hc_post_mult_value",
+        "sinkhorn_repeat",
+        "norm_eps",
+        "token_block_size",
+        "vmem_limit_bytes",
+    ),
+)
+def fused_post_pre_gated(
+    x2d: jax.Array,
+    res2d: jax.Array,
+    post2d: jax.Array,
+    comb2d: jax.Array,
+    fn_hi: jax.Array,
+    fn_mid: jax.Array,
+    fn_lo: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+    *,
+    token_block_size: int = 256,
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The whole mHC seam as one Pallas kernel, with no XLA ops around it.
+
+    ``fused_post_pre_mixes`` plus, in-block, ``utils.mhc_pre_gates`` (the
+    Sinkhorn with the tokens on lanes) and a weighted RMSNorm of the
+    collapsed stream. The weights come pre-split (``utils.split_fn3`` and
+    ``utils.gate_table``, both once at load).
+
+    Args:
+        x2d: (num_tokens, hidden_size), bfloat16 — sublayer output.
+        res2d: (num_tokens, hc_mult * hidden_size), bfloat16 — old streams.
+        post2d: (num_tokens, hc_mult), float32.
+        comb2d: (num_tokens, hc_mult * hc_mult), float32, row-major (i, j).
+        fn_hi, fn_mid, fn_lo: (hc_mult3, hc_mult * hidden_size), bfloat16.
+        gate_table: ``utils.GATE_TABLE_SHAPE`` float32.
+        norm_weight: (1, hidden_size), float32 — the RMSNorm weight.
+        token_block_size: tokens per grid step. The Sinkhorn chain's latency
+            is paid once per block, so prefill takes the largest block that
+            fits (256: 1075 vs 1483 us for two seams at 8192 tokens on
+            tpu7x); a decode bucket is one block of its own size.
+
+    Returns:
+        new_res2d: (num_tokens, hc_mult * hidden_size), bfloat16.
+        post_mix: (num_tokens, hc_mult), float32.
+        comb_mix: (num_tokens, hc_mult * hc_mult), float32.
+        layer2d: (num_tokens, hidden_size), bfloat16 — normalized.
+    """
+    assert x2d.dtype == jnp.bfloat16, x2d.dtype
+    assert res2d.dtype == jnp.bfloat16, res2d.dtype
+    assert post2d.dtype == jnp.float32, post2d.dtype
+    assert comb2d.dtype == jnp.float32, comb2d.dtype
+    for chunk in (fn_hi, fn_mid, fn_lo):
+        assert chunk.dtype == jnp.bfloat16, chunk.dtype
+    assert gate_table.shape == utils.GATE_TABLE_SHAPE, gate_table.shape
+
+    num_tokens, hidden_size = x2d.shape
+    hc_hidden = res2d.shape[1]
+    hc_mult = hc_hidden // hidden_size
+    hc_mult3 = fn_hi.shape[0]
+    assert fn_hi.shape == (hc_mult3, hc_hidden), (fn_hi.shape, res2d.shape)
+    assert norm_weight.shape == (1, hidden_size), norm_weight.shape
+
+    tb, padded_tokens = utils.select_token_block(num_tokens, token_block_size)
+    x2d, res2d, post2d, comb2d = utils.pad_to(padded_tokens, x2d, res2d, post2d, comb2d)
+
+    compiler_params = pltpu.CompilerParams(
+        dimension_semantics=("parallel",),
+        vmem_limit_bytes=vmem_limit_bytes,
+        disable_bounds_checks=True,
+    )
+
+    resident = pl.BlockSpec((hc_mult3, hc_hidden), lambda i: (0, 0))
+    new_res, post_mix, comb_mix, layer2d = pl.pallas_call(
+        functools.partial(
+            _gated_kernel,
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_eps=norm_eps,
+        ),
+        grid=(padded_tokens // tb,),
+        in_specs=[
+            pl.BlockSpec((tb, hidden_size), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_hidden), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_mult), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_mult * hc_mult), lambda i: (i, 0)),
+            resident,
+            resident,
+            resident,
+            pl.BlockSpec(utils.GATE_TABLE_SHAPE, lambda i: (0, 0)),
+            pl.BlockSpec((1, hidden_size), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((tb, hc_hidden), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_mult), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_mult * hc_mult), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hidden_size), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((padded_tokens, hc_hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((padded_tokens, hc_mult), jnp.float32),
+            jax.ShapeDtypeStruct((padded_tokens, hc_mult * hc_mult), jnp.float32),
+            jax.ShapeDtypeStruct((padded_tokens, hidden_size), jnp.bfloat16),
+        ],
+        compiler_params=compiler_params,
+    )(x2d, res2d, post2d, comb2d, fn_hi, fn_mid, fn_lo, gate_table, norm_weight)
+
+    return cast(
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        utils.trim_to(num_tokens, new_res, post_mix, comb_mix, layer2d),
+    )
+
+
+def mhc_fused_post_pre_gated(
+    x: jax.Array,
+    residual: jax.Array,
+    post_layer_mix: jax.Array,
+    comb_res_mix: jax.Array,
+    fn_hi: jax.Array,
+    fn_mid: jax.Array,
+    fn_lo: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+    *,
+    token_block_size: int = 256,
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``mhc_fused_post_pre`` with pre-split weights, its layer input
+    RMS-normalized by ``norm_weight`` (hidden_size,), all in one kernel.
+    Returns (residual_cur, post_mix_cur, comb_mix_cur, normed_layer_input).
+    """
+    outer_shape = residual.shape[:-2]
+    hc_mult, hidden_size = residual.shape[-2:]
+
+    new_res2d, post_mix, comb_mix, layer2d = fused_post_pre_gated(
+        x.reshape(-1, hidden_size).astype(jnp.bfloat16),
+        residual.reshape(-1, hc_mult * hidden_size),
+        post_layer_mix.reshape(-1, hc_mult),
+        comb_res_mix.reshape(-1, hc_mult * hc_mult),
+        fn_hi,
+        fn_mid,
+        fn_lo,
+        gate_table,
+        norm_weight.reshape(1, hidden_size).astype(jnp.float32),
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+        token_block_size=token_block_size,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    return (
+        new_res2d.reshape(*outer_shape, hc_mult, hidden_size),
+        post_mix.reshape(*outer_shape, hc_mult, 1),
+        comb_mix.reshape(*outer_shape, hc_mult, hc_mult),
+        layer2d.reshape(*outer_shape, hidden_size),
     )

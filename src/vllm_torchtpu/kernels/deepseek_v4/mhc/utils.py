@@ -131,3 +131,111 @@ def mhc_pre_gates(
             jnp.sum(comb_mix, axis=-2, keepdims=True) + hc_sinkhorn_eps
         )
     return pre_mix, post_mix, comb_mix
+
+
+# Rows of the lane-dense gate table the in-block gates read.
+GATE_TABLE_SCALE_ROW = 0
+GATE_TABLE_BASE_ROW = 1
+GATE_TABLE_SHAPE = (8, 128)
+
+
+def gate_table(hc_scale: jax.Array, hc_base: jax.Array, hc_mult: int) -> jax.Array:
+    """Pack ``hc_scale`` / ``hc_base`` into one (8, 128) f32 tile.
+
+    Row ``GATE_TABLE_SCALE_ROW`` holds each mix column's logit scale (the
+    pre, post and comb entries of ``hc_scale`` spread over their columns),
+    row ``GATE_TABLE_BASE_ROW`` the bias ``hc_base``. A weight-only
+    transform: build it once at load, so no per-step slicing of the two
+    tiny parameters runs.
+    """
+    hc_mult3 = hc_base.shape[0]
+    assert hc_mult3 == (2 + hc_mult) * hc_mult <= GATE_TABLE_SHAPE[1], hc_mult3
+    group = jnp.array([0] * hc_mult + [1] * hc_mult + [2] * (hc_mult * hc_mult))
+    table = jnp.zeros(GATE_TABLE_SHAPE, jnp.float32)
+    table = table.at[GATE_TABLE_SCALE_ROW, :hc_mult3].set(
+        hc_scale.astype(jnp.float32)[group]
+    )
+    return table.at[GATE_TABLE_BASE_ROW, :hc_mult3].set(hc_base.astype(jnp.float32))
+
+
+def _sum(values: list[jax.Array]) -> jax.Array:
+    total = values[0]
+    for v in values[1:]:
+        total = total + v
+    return total
+
+
+def _sinkhorn_tokens_on_lanes(
+    logits_t: jax.Array, hc_mult: int, eps: float, sinkhorn_repeat: int
+) -> jax.Array:
+    """``mhc_pre_gates``' softmax + Sinkhorn on (hc_mult**2, tb) logits.
+
+    Each (i, j) entry is its own (1, tb) row with the tokens on lanes, so
+    every row/column sum of the 20-step serial chain is plain VPU adds
+    instead of a cross-lane move per step. Returns the same layout.
+    """
+    m = hc_mult
+    c = [[logits_t[i * m + j : i * m + j + 1, :] for j in range(m)] for i in range(m)]
+
+    def col_norm(c):
+        s = [_sum([c[i][j] for i in range(m)]) + eps for j in range(m)]
+        return [[c[i][j] / s[j] for j in range(m)] for i in range(m)]
+
+    # Row softmax (+ eps), then the first column normalization.
+    soft = []
+    for row in c:
+        row_max = row[0]
+        for v in row[1:]:
+            row_max = jnp.maximum(row_max, v)
+        e = [jnp.exp(v - row_max) for v in row]
+        s = _sum(e)
+        soft.append([v / s + eps for v in e])
+    c = col_norm(soft)
+    for _ in range(sinkhorn_repeat - 1):
+        row_sums = [_sum(row) + eps for row in c]
+        c = col_norm([[v / s for v in row] for row, s in zip(c, row_sums)])
+    return jnp.concatenate([v for row in c for v in row], axis=0)
+
+
+def mhc_gates_in_block(
+    mixes: jax.Array,
+    sqrsum: jax.Array,
+    gate_table_block: jax.Array,
+    hc_mult: int,
+    hidden_size: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``mhc_pre_gates`` inside a Pallas kernel, on one token block.
+
+    ``mixes`` (tb, hc_mult3) f32 raw mix logits, ``sqrsum`` (tb, 1) f32,
+    ``gate_table_block`` the (8, 128) ``gate_table`` value. Returns
+    (pre_mix (tb, M), post_mix (tb, M), comb_mix (tb, M * M) row-major).
+    """
+    m = hc_mult
+    hc_mult3 = mixes.shape[1]
+    scaled = mixes * jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
+    logits = (
+        scaled
+        * gate_table_block[GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1, :hc_mult3]
+        + gate_table_block[GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1, :hc_mult3]
+    )
+    pre_mix = jax.nn.sigmoid(logits[:, :m]) + hc_pre_eps
+    post_mix = jax.nn.sigmoid(logits[:, m : 2 * m]) * hc_post_mult_value
+    comb_t = _sinkhorn_tokens_on_lanes(
+        logits.T[2 * m :, :], m, hc_sinkhorn_eps, sinkhorn_repeat
+    )
+    return pre_mix, post_mix, comb_t.T
+
+
+def rms_norm_in_block(x_bf16: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
+    """Weighted RMSNorm of a bf16 (tb, H) block, all in f32, cast once to bf16.
+
+    Same rounding points as ``layers/adapter/ir_ops.py:rms_norm``.
+    """
+    xf = x_bf16.astype(jnp.float32)
+    variance = jnp.sum(xf * xf, axis=-1, keepdims=True) / xf.shape[-1]
+    return (xf * jax.lax.rsqrt(variance + eps) * weight).astype(jnp.bfloat16)

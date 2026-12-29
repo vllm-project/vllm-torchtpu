@@ -87,6 +87,55 @@ def _mixes_collapse_kernel(
     layer_ref[...] = lay.astype(jnp.bfloat16)
 
 
+def _gated_pre_kernel(
+    x_ref,
+    fn_hi_ref,
+    fn_mid_ref,
+    fn_lo_ref,
+    gate_ref,
+    norm_w_ref,
+    post_out_ref,
+    comb_out_ref,
+    layer_ref,
+    *,
+    hc_mult,
+    hidden_size,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    norm_eps,
+):
+    """The whole ``mhc_pre`` in one token block: GEMM, gates, Sinkhorn,
+    collapse and the sublayer input RMSNorm."""
+    m, h = hc_mult, hidden_size
+    x = x_ref[...]
+    acc = _dot3(x, fn_hi_ref, fn_mid_ref, fn_lo_ref)
+    xf = x.astype(jnp.float32)
+    sqr = jnp.sum(xf * xf, axis=-1, keepdims=True)
+    pre_mix, post_mix, comb_mix = utils.mhc_gates_in_block(
+        acc,
+        sqr,
+        gate_ref[...],
+        m,
+        h,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+    post_out_ref[...] = post_mix
+    comb_out_ref[...] = comb_mix
+    lay = pre_mix[:, 0:1] * xf[:, :h]
+    for i in range(1, m):
+        lay = lay + pre_mix[:, i : i + 1] * xf[:, i * h : (i + 1) * h]
+    layer_ref[...] = utils.rms_norm_in_block(
+        lay.astype(jnp.bfloat16), norm_w_ref[...], norm_eps
+    )
+
+
 @functools.partial(jax.jit, static_argnames=("token_block_size", "vmem_limit_bytes"))
 def mhc_pre_mixes(
     x2d: jax.Array,
@@ -312,6 +361,128 @@ def mhc_pre(
         sinkhorn_repeat,
     )
 
+    return (
+        post_mix.reshape(*outer_shape, hc_mult, 1),
+        comb_mix.reshape(*outer_shape, hc_mult, hc_mult),
+        layer2d.reshape(*outer_shape, hidden_size),
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "rms_eps",
+        "hc_pre_eps",
+        "hc_sinkhorn_eps",
+        "hc_post_mult_value",
+        "sinkhorn_repeat",
+        "norm_eps",
+        "token_block_size",
+        "vmem_limit_bytes",
+    ),
+)
+def mhc_pre_gated(
+    residual: jax.Array,
+    fn_hi: jax.Array,
+    fn_mid: jax.Array,
+    fn_lo: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+    *,
+    token_block_size: int = 256,
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``mhc_pre`` as one Pallas kernel with pre-split weights, its layer
+    input RMS-normalized by ``norm_weight`` (hidden_size,).
+
+    The weights are ``utils.split_fn3(fn)`` and ``utils.gate_table``, built
+    once at load. Returns (post_mix (..., hc_mult, 1) f32, comb_mix
+    (..., hc_mult, hc_mult) f32, normed layer_input (..., hidden_size) bf16).
+    """
+    assert residual.dtype == jnp.bfloat16, residual.dtype
+    for chunk in (fn_hi, fn_mid, fn_lo):
+        assert chunk.dtype == jnp.bfloat16, chunk.dtype
+    assert gate_table.shape == utils.GATE_TABLE_SHAPE, gate_table.shape
+
+    outer_shape = residual.shape[:-2]
+    hc_mult, hidden_size = residual.shape[-2:]
+    hc_hidden = hc_mult * hidden_size
+    hc_mult3 = fn_hi.shape[0]
+    assert fn_hi.shape == (hc_mult3, hc_hidden), (fn_hi.shape, residual.shape)
+    x2d = residual.reshape(-1, hc_hidden)
+    num_tokens = x2d.shape[0]
+
+    def _vmem_need(tb: int) -> int:
+        # As mhc_pre_mixes_collapse's: x block + f32 copy, normed output,
+        # resident fn chunks; x2 spill/scratch headroom.
+        return 2 * (
+            tb * hc_hidden * (2 * 2 + 4)
+            + tb * hidden_size * 2 * 2
+            + 3 * hc_mult3 * hc_hidden * 2
+        )
+
+    tb, padded_tokens = utils.select_token_block(
+        num_tokens,
+        token_block_size,
+        vmem_need=_vmem_need,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    (x2d,) = utils.pad_to(padded_tokens, x2d)
+
+    compiler_params = pltpu.CompilerParams(
+        dimension_semantics=("parallel",),
+        vmem_limit_bytes=vmem_limit_bytes,
+        disable_bounds_checks=True,
+    )
+
+    resident = pl.BlockSpec((hc_mult3, hc_hidden), lambda i: (0, 0))
+    post_mix, comb_mix, layer2d = pl.pallas_call(
+        functools.partial(
+            _gated_pre_kernel,
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_eps=norm_eps,
+        ),
+        grid=(padded_tokens // tb,),
+        in_specs=[
+            pl.BlockSpec((tb, hc_hidden), lambda i: (i, 0)),
+            resident,
+            resident,
+            resident,
+            pl.BlockSpec(utils.GATE_TABLE_SHAPE, lambda i: (0, 0)),
+            pl.BlockSpec((1, hidden_size), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((tb, hc_mult), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hc_mult * hc_mult), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hidden_size), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((padded_tokens, hc_mult), jnp.float32),
+            jax.ShapeDtypeStruct((padded_tokens, hc_mult * hc_mult), jnp.float32),
+            jax.ShapeDtypeStruct((padded_tokens, hidden_size), jnp.bfloat16),
+        ],
+        compiler_params=compiler_params,
+    )(
+        x2d,
+        fn_hi,
+        fn_mid,
+        fn_lo,
+        gate_table,
+        norm_weight.reshape(1, hidden_size).astype(jnp.float32),
+    )
+    post_mix, comb_mix, layer2d = utils.trim_to(num_tokens, post_mix, comb_mix, layer2d)
     return (
         post_mix.reshape(*outer_shape, hc_mult, 1),
         comb_mix.reshape(*outer_shape, hc_mult, hc_mult),

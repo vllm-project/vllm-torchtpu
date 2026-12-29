@@ -47,7 +47,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch_tpu._internal import pallas
-from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
@@ -89,6 +88,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_layout_for_config
+from vllm_torchtpu.kernels.deepseek_v4.mhc import utils as mhc_utils
 from vllm_torchtpu.layers.adapter.custom_ops import glm53_kda_tpu
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
@@ -105,7 +105,7 @@ from .dsa_indexer import Glm53DsaIndexer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_mhc_op import (  # noqa: E501
-        MHCOps,
+        MHCGatedOps,
     )
 
 logger = init_logger(__name__)
@@ -662,10 +662,12 @@ class Glm5NextHyperConnection(nn.Module):
     and the Sinkhorn, so it runs on the shared DeepSeek-V4 Pallas ops
     (`deepseek_v4_mhc_op`). GLM then applies a weighted RMSNorm
     (`sublayer_norm_weight`, the checkpoint's `input_layernorm` /
-    `post_attention_layernorm`) to the collapsed stream, through vLLM's
-    `rms_norm` op as `RMSNorm` does. The residual streams are
-    `[T, hc_mult, hidden_size]`; the parameters keep the checkpoint's
-    names and shapes.
+    `post_attention_layernorm`) to the collapsed stream, with the
+    rounding points of vLLM's `rms_norm` op. The gated ops run all of it,
+    the norm included, inside one kernel per site, on `fn` / `scale` /
+    `base` prepared once in `process_weights_after_loading`. The residual
+    streams are `[T, hc_mult, hidden_size]`; the parameters keep the
+    checkpoint's names and shapes.
     """
 
     def __init__(
@@ -692,9 +694,50 @@ class Glm5NextHyperConnection(nn.Module):
         self.sublayer_norm_weight = nn.Parameter(
             torch.ones(hidden_size, dtype=torch.float32)
         )
+        # The gated kernels' layout of fn / scale / base; not checkpoint
+        # entries, filled by `process_weights_after_loading`.
+        for name in ("fn_hi", "fn_mid", "fn_lo"):
+            self.register_buffer(
+                name,
+                torch.empty((mix, hc_mult * hidden_size), dtype=torch.bfloat16),
+                persistent=False,
+            )
+        self.register_buffer(
+            "gate_table",
+            torch.empty(mhc_utils.GATE_TABLE_SHAPE, dtype=torch.float32),
+            persistent=False,
+        )
+        self._weights_prepared = False
+
+    def process_weights_after_loading(self) -> None:
+        """Split `fn` into bf16 chunks and pack `scale` / `base`, once."""
+        # Imported here: the op module needs the model wrapper context.
+        from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
+            deepseek_v4_mhc_op,
+        )
+
+        prepared = deepseek_v4_mhc_op.prepare_mhc_weights(
+            self.fn, self.scale, self.base
+        )
+        self.fn_hi, self.fn_mid, self.fn_lo, self.gate_table = prepared
+        self._weights_prepared = True
+
+    def _prepared_weights(self) -> tuple[torch.Tensor, ...]:
+        if not self._weights_prepared:
+            raise RuntimeError(
+                "Glm5NextHyperConnection weights were never prepared; "
+                "process_weights_after_loading did not run."
+            )
+        return (
+            self.fn_hi,
+            self.fn_mid,
+            self.fn_lo,
+            self.gate_table,
+            self.sublayer_norm_weight,
+        )
 
     @property
-    def mhc_ops(self) -> MHCOps:
+    def mhc_ops(self) -> MHCGatedOps:
         """The DeepSeek-V4 mHC ops for this site's constants.
 
         Built outside the compiled region: the runner materializes every
@@ -708,28 +751,22 @@ class Glm5NextHyperConnection(nn.Module):
                 deepseek_v4_mhc_op,
             )
 
-            ops = deepseek_v4_mhc_op.get_mhc_ops(
+            ops = deepseek_v4_mhc_op.get_mhc_gated_ops(
                 self.rms_norm_eps,
                 self.hc_eps,
                 self.hc_eps,
                 GLM53_HC_POST_MULT,
                 self.hc_sinkhorn_iters,
+                self.rms_norm_eps,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
-
-    def sublayer_norm(self, collapsed: torch.Tensor) -> torch.Tensor:
-        """GLM's weighted RMSNorm of the collapsed stream (in its dtype)."""
-        return ir.ops.rms_norm(collapsed, self.sublayer_norm_weight, self.rms_norm_eps)
 
     def pre(
         self, residual: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(post, comb, sublayer_input)` for the streams `residual`."""
-        post, comb, collapsed = self.mhc_ops.pre(
-            residual, self.fn, self.scale, self.base
-        )
-        return post, comb, self.sublayer_norm(collapsed)
+        return self.mhc_ops.pre(residual, *self._prepared_weights())
 
     def post_pre(
         self,
@@ -743,10 +780,9 @@ class Glm5NextHyperConnection(nn.Module):
         Returns `(residual, post, comb, sublayer_input)`, where `residual` is
         the streams after the previous sublayer's recombine.
         """
-        residual, post, comb, collapsed = self.mhc_ops.fused(
-            sublayer_out, residual, post, comb, self.fn, self.scale, self.base
+        return self.mhc_ops.fused(
+            sublayer_out, residual, post, comb, *self._prepared_weights()
         )
-        return residual, post, comb, self.sublayer_norm(collapsed)
 
 
 class Glm5NextDecoderLayer(nn.Module):

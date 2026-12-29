@@ -323,48 +323,70 @@ def test_hyper_connection_keeps_the_checkpoint_parameters():
     assert targets == {n for n, _ in hc.named_parameters()}
 
 
-def test_hyper_connection_runs_dsv4_ops_with_glm_constants(monkeypatch):
-    """The DeepSeek-V4 ops are built once per site with GLM's constants (one
-    eps for the pre gates and Sinkhorn, post multiplier 2), take the raw
-    fp32 `fn` / `scale` / `base`, and their collapsed stream goes through
-    the weighted sublayer RMSNorm."""
+def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(monkeypatch):
+    """The gated DeepSeek-V4 ops are built once per site with GLM's constants
+    (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
+    RMSNorm eps) and take the weights prepared at load plus the sublayer
+    norm weight; their layer input is already normalized."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
 
     hc = _hc_site()
+    hc.process_weights_after_loading()
     built, calls = [], []
 
-    def _pre(residual, fn, scale, base):
-        calls.append(("pre", fn, scale, base))
-        return "post0", "comb0", residual.sum(dim=-2)
+    def _pre(residual, *weights):
+        calls.append(weights)
+        return "post0", "comb0", "normed0"
 
-    def _fused(x, residual, post, comb, fn, scale, base):
-        calls.append(("fused", fn, scale, base))
-        return residual + 1.0, f"{post}+", f"{comb}+", x * 3.0
+    def _fused(x, residual, post, comb, *weights):
+        calls.append(weights)
+        return residual + 1.0, f"{post}+", f"{comb}+", "normed1"
 
-    def _get_mhc_ops(*args):
+    def _get_mhc_gated_ops(*args):
         built.append(args)
-        return deepseek_v4_mhc_op.MHCOps(pre=_pre, fused=_fused, post=None)
+        return deepseek_v4_mhc_op.MHCGatedOps(pre=_pre, fused=_fused, post=None)
 
-    monkeypatch.setattr(deepseek_v4_mhc_op, "get_mhc_ops", _get_mhc_ops)
+    monkeypatch.setattr(deepseek_v4_mhc_op, "get_mhc_gated_ops", _get_mhc_gated_ops)
     residual = torch.randn(5, 4, 8, dtype=torch.bfloat16)
 
-    post, comb, normed = hc.pre(residual)
-    assert (post, comb) == ("post0", "comb0")
-    want = _rms(residual.sum(dim=-2), hc.sublayer_norm_weight, 1e-5)
-    torch.testing.assert_close(normed, want)
-    assert normed.dtype == torch.bfloat16
-
+    assert hc.pre(residual) == ("post0", "comb0", "normed0")
     x = torch.randn(5, 8, dtype=torch.bfloat16)
-    new_res, post, comb, normed = hc.post_pre(x, residual, post, comb)
+    new_res, post, comb, normed = hc.post_pre(x, residual, "post0", "comb0")
     torch.testing.assert_close(new_res, residual + 1.0)
-    assert (post, comb) == ("post0+", "comb0+")
-    torch.testing.assert_close(normed, _rms(x * 3.0, hc.sublayer_norm_weight, 1e-5))
+    assert (post, comb, normed) == ("post0+", "comb0+", "normed1")
 
-    assert built == [(1e-5, 1e-6, 1e-6, 2.0, 20)]
-    for _, fn, scale, base in calls:
-        assert fn is hc.fn and scale is hc.scale and base is hc.base
+    assert built == [(1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5)]
+    want = (hc.fn_hi, hc.fn_mid, hc.fn_lo, hc.gate_table, hc.sublayer_norm_weight)
+    for weights in calls:
+        assert len(weights) == len(want)
+        assert all(got is w for got, w in zip(weights, want))
+
+
+def test_hyper_connection_prepares_its_weights_once_at_load():
+    """`process_weights_after_loading` splits `fn` into three bf16 chunks that
+    sum back to it and packs `scale` / `base` into the gate table; a forward
+    before it refuses to run on the uninitialized buffers."""
+    hc = _hc_site()
+    with torch.no_grad():
+        hc.fn.copy_(torch.randn_like(hc.fn) * 0.01)
+        hc.scale.copy_(torch.tensor([0.5, 1.5, 2.5]))
+        hc.base.copy_(torch.randn_like(hc.base))
+    with pytest.raises(RuntimeError, match="never prepared"):
+        hc.pre(torch.randn(5, 4, 8, dtype=torch.bfloat16))
+
+    hc.process_weights_after_loading()
+    for chunk in (hc.fn_hi, hc.fn_mid, hc.fn_lo):
+        assert chunk.dtype == torch.bfloat16 and chunk.shape == hc.fn.shape
+    total = hc.fn_hi.double() + hc.fn_mid.double() + hc.fn_lo.double()
+    torch.testing.assert_close(total, hc.fn.double(), rtol=0, atol=0)
+    scale_row = hc.gate_table[0, :24]
+    torch.testing.assert_close(scale_row[:4], torch.full((4,), 0.5))
+    torch.testing.assert_close(scale_row[4:8], torch.full((4,), 1.5))
+    torch.testing.assert_close(scale_row[8:], torch.full((16,), 2.5))
+    torch.testing.assert_close(hc.gate_table[1, :24], hc.base.detach())
+    assert not hc.gate_table[:, 24:].any() and not hc.gate_table[2:].any()
 
 
 def test_decoder_layer_defers_each_post_into_the_next_pre():

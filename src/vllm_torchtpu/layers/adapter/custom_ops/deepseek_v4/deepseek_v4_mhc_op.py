@@ -15,7 +15,9 @@
 
 Drop-in replacements for vLLM's ``mhc_pre_torch`` / ``mhc_post_torch``, plus
 the fused seam op that runs one layer's post together with the next layer's
-pre as a single kernel.
+pre as a single kernel. The gated variants (``get_mhc_gated_ops``) also run
+the gates, the Sinkhorn and the sublayer's input RMSNorm in that kernel, on
+weights prepared once at load (``prepare_mhc_weights``).
 """
 
 import functools
@@ -31,6 +33,7 @@ from vllm_torchtpu.kernels.deepseek_v4.mhc import (
     post_kernel,
     pre_kernel,
 )
+from vllm_torchtpu.kernels.deepseek_v4.mhc import utils as mhc_utils
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_pallas_op_mesh,
 )
@@ -132,6 +135,76 @@ def _mhc_fused_post_pre_jax(
     )
 
 
+def _mhc_pre_gated_jax(
+    residual: jax.Array,
+    fn_hi: jax.Array,
+    fn_mid: jax.Array,
+    fn_lo: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """The whole pre, its output RMS-normalized, as one kernel."""
+    return pre_kernel.mhc_pre_gated(
+        residual,
+        fn_hi,
+        fn_mid,
+        fn_lo,
+        gate_table,
+        norm_weight,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+
+
+def _mhc_fused_gated_jax(
+    x: jax.Array,
+    residual: jax.Array,
+    post_layer_mix: jax.Array,
+    comb_res_mix: jax.Array,
+    fn_hi: jax.Array,
+    fn_mid: jax.Array,
+    fn_lo: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The whole seam (post, pre, gates, RMSNorm) as one kernel."""
+    return fused_post_pre_kernel.mhc_fused_post_pre_gated(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn_hi,
+        fn_mid,
+        fn_lo,
+        gate_table,
+        norm_weight,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+
+
 def _fake_pre_outputs(
     residual: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -166,6 +239,16 @@ def _fake_mhc_post(x, residual, post_layer_mix, comb_res_mix, *args, **kwargs):
 def _fake_mhc_fused_post_pre(
     x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base, *args, **kwargs
 ):
+    """Abstract implementation for PyTorch Dynamo graph tracing."""
+    return (torch.empty_like(residual), *_fake_pre_outputs(residual))
+
+
+def _fake_mhc_pre_gated(residual, *args, **kwargs):
+    """Abstract implementation for PyTorch Dynamo graph tracing."""
+    return _fake_pre_outputs(residual)
+
+
+def _fake_mhc_fused_gated(x, residual, *args, **kwargs):
     """Abstract implementation for PyTorch Dynamo graph tracing."""
     return (torch.empty_like(residual), *_fake_pre_outputs(residual))
 
@@ -313,5 +396,165 @@ def get_mhc_ops(
         fused=_mhc_fused_post_pre_op(
             rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat
         ),
+        post=get_mhc_post_op(),
+    )
+
+
+class MHCPreparedWeights(NamedTuple):
+    """One mHC site's weights in the gated kernels' layout (``prepare_mhc_weights``)."""
+
+    fn_hi: torch.Tensor  # (hc_mult3, hc_mult * hidden_size) bf16
+    fn_mid: torch.Tensor
+    fn_lo: torch.Tensor
+    gate_table: torch.Tensor  # utils.GATE_TABLE_SHAPE f32
+
+
+def prepare_mhc_weights(
+    fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor
+) -> MHCPreparedWeights:
+    """``utils.split_fn3(fn)`` and ``utils.gate_table(hc_scale, hc_base)``, once.
+
+    Runs on the host CPU, where every f32 -> bf16 cast is a separate
+    round-to-nearest-even (no compiler can fold the round trip), and returns
+    tensors on ``fn``'s device. ``mhc_test.py`` checks both against the JAX
+    definitions bit for bit.
+    """
+    device = fn.device
+    fn_f32 = fn.detach().to("cpu", torch.float32)
+    fn_hi = fn_f32.to(torch.bfloat16)
+    rem = fn_f32 - fn_hi.to(torch.float32)
+    fn_mid = rem.to(torch.bfloat16)
+    fn_lo = (rem - fn_mid.to(torch.float32)).to(torch.bfloat16)
+
+    hc_mult3 = fn.shape[0]
+    hc_mult = next(m for m in range(1, 64) if m * (m + 2) == hc_mult3)
+    group = torch.tensor([0] * hc_mult + [1] * hc_mult + [2] * (hc_mult * hc_mult))
+    table = torch.zeros(mhc_utils.GATE_TABLE_SHAPE, dtype=torch.float32)
+    table[mhc_utils.GATE_TABLE_SCALE_ROW, :hc_mult3] = hc_scale.detach().to(
+        "cpu", torch.float32
+    )[group]
+    table[mhc_utils.GATE_TABLE_BASE_ROW, :hc_mult3] = hc_base.detach().to(
+        "cpu", torch.float32
+    )
+    return MHCPreparedWeights(
+        *(t.contiguous().to(device) for t in (fn_hi, fn_mid, fn_lo, table))
+    )
+
+
+def _gated_suffix(
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> str:
+    return (
+        _gate_suffix(
+            rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat
+        )
+        + f"_n{_name_float(norm_eps)}"
+    )
+
+
+_WEIGHT_SPECS = (P(), P(), P(), P(), P())  # fn_hi, fn_mid, fn_lo, gate_table, norm
+
+
+def _mhc_pre_gated_op(*consts: Any):
+    op_name = "pallas::deepseek_v4_mhc_pre_gated_v1" + _gated_suffix(*consts)
+    op = _mhc_op_cache.get(op_name)
+    if op is None:
+        op = pallas.jax_op(
+            op_name,
+            functools.partial(_mhc_pre_gated_jax, **_gated_kwargs(*consts)),
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=(
+                P(ATTN_DATA_AXIS, None, None),  # residual
+                *_WEIGHT_SPECS,
+            ),
+        )
+        op.register_fake(_fake_mhc_pre_gated)
+        _mhc_op_cache[op_name] = op
+    return op
+
+
+def _mhc_fused_gated_op(*consts: Any):
+    op_name = "pallas::deepseek_v4_mhc_fused_gated_v1" + _gated_suffix(*consts)
+    op = _mhc_op_cache.get(op_name)
+    if op is None:
+        op = pallas.jax_op(
+            op_name,
+            functools.partial(_mhc_fused_gated_jax, **_gated_kwargs(*consts)),
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=(
+                P(ATTN_DATA_AXIS, None),  # x
+                P(ATTN_DATA_AXIS, None, None),  # residual
+                P(ATTN_DATA_AXIS, None, None),  # post_layer_mix
+                P(ATTN_DATA_AXIS, None, None),  # comb_res_mix
+                *_WEIGHT_SPECS,
+            ),
+        )
+        op.register_fake(_fake_mhc_fused_gated)
+        _mhc_op_cache[op_name] = op
+    return op
+
+
+def _gated_kwargs(
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> dict[str, Any]:
+    return dict(
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        sinkhorn_repeat=sinkhorn_repeat,
+        norm_eps=norm_eps,
+    )
+
+
+class MHCGatedOps(NamedTuple):
+    """The gated mHC ops: each site's gates, Sinkhorn and sublayer-input
+    RMSNorm run inside its kernel, on ``MHCPreparedWeights``.
+
+    ``pre(residual, fn_hi, fn_mid, fn_lo, gate_table, norm_weight)``
+        ``MHCOps.pre``'s outputs, the layer input RMS-normalized by
+        ``norm_weight`` (hidden_size,) f32.
+    ``fused(x, residual, post_layer_mix, comb_res_mix, fn_hi, fn_mid, fn_lo,
+    gate_table, norm_weight)``
+        ``MHCOps.fused``'s outputs, the layer input normalized likewise.
+    ``post`` is ``MHCOps.post``.
+    """
+
+    pre: Any
+    fused: Any
+    post: Any
+
+
+def get_mhc_gated_ops(
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> MHCGatedOps:
+    """Build (or fetch) the gated mHC ops; same outside-the-trace
+    requirement as ``get_mhc_ops``."""
+    consts = (
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+    return MHCGatedOps(
+        pre=_mhc_pre_gated_op(*consts),
+        fused=_mhc_fused_gated_op(*consts),
         post=get_mhc_post_op(),
     )

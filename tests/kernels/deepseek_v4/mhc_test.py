@@ -590,5 +590,140 @@ class MhcPrePallasTpuTest(parameterized.TestCase):
         )
 
 
+GLM_NORM_EPS = 1e-5
+
+
+def _ref_rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
+    xf = x.astype(jnp.float32)
+    var = jnp.mean(xf * xf, axis=-1, keepdims=True)
+    return (xf * jax.lax.rsqrt(var + eps) * weight).astype(jnp.bfloat16)
+
+
+def _gated_weights(fn, hc_scale, hc_base, hidden_size, rng):
+    fn_hi, fn_mid, fn_lo = utils.split_fn3(fn)
+    table = utils.gate_table(hc_scale, hc_base, HC_MULT)
+    norm_w = jnp.asarray(rng.uniform(0.5, 1.5, hidden_size).astype(np.float32))
+    return fn_hi, fn_mid, fn_lo, table, norm_w
+
+
+class MhcPrepareWeightsTest(absltest.TestCase):
+    """The load-time torch weight prep is the kernels' JAX definition."""
+
+    def test_matches_jax_split_and_gate_table_bitwise(self):
+        from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
+            deepseek_v4_mhc_op,
+        )
+
+        rng = np.random.default_rng(11)
+        _, fn, hc_scale, hc_base = _make_pre_inputs(rng, 1, 256)
+        got = deepseek_v4_mhc_op.prepare_mhc_weights(
+            torch.from_numpy(fn), torch.from_numpy(hc_scale), torch.from_numpy(hc_base)
+        )
+        want = (
+            *utils.split_fn3(jnp.asarray(fn)),
+            utils.gate_table(jnp.asarray(hc_scale), jnp.asarray(hc_base), HC_MULT),
+        )
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(g.float().numpy(), _to_np(w))
+
+
+@pytest.mark.tpu_test
+class MhcGatedPallasTest(parameterized.TestCase):
+    """Gated pre / seam kernels (gates, Sinkhorn and the sublayer RMSNorm
+    in-kernel) vs the XLA gates + jnp RMSNorm reference. Needs TPU."""
+
+    def setUp(self):
+        super().setUp()
+        if jax.default_backend() != "tpu":
+            self.skipTest("Pallas TPU kernel needs TPU hardware")
+
+    @parameterized.product(
+        num_tokens=[1, 17, 64, 200],
+        hidden_size=[256, 4096],
+        token_block_size=[32, 256],
+    )
+    def test_fused_matches_reference(self, num_tokens, hidden_size, token_block_size):
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
+
+        rng = np.random.default_rng(12)
+        args = _fused_args(rng, num_tokens, hidden_size)
+        x, res, plm, crm, fn, sc, hb = args[:7]
+        weights = _gated_weights(fn, sc, hb, hidden_size, rng)
+
+        want_res, want_post, want_comb, want_layer = _ref_mhc_fused_post_pre(*args)
+        want_layer = _ref_rms_norm(want_layer, weights[-1], GLM_NORM_EPS)
+        got = fused_post_pre_kernel.mhc_fused_post_pre_gated(
+            x,
+            res,
+            plm,
+            crm,
+            *weights,
+            *args[7:],
+            GLM_NORM_EPS,
+            token_block_size=token_block_size,
+        )
+
+        f32_rtol = FUSED_SMALL_H_RTOL if hidden_size == 256 else FUSED_F32_RTOL
+        for g, w, kind in zip(
+            got,
+            (want_res, want_post, want_comb, want_layer),
+            ("bf16", "f32", "f32", "bf16"),
+        ):
+            self.assertEqual(g.shape, w.shape)
+            rtol, atol = (
+                (BF16_RTOL, BF16_ATOL) if kind == "bf16" else (f32_rtol, FUSED_F32_ATOL)
+            )
+            np.testing.assert_allclose(_to_np(g), _to_np(w), rtol=rtol, atol=atol)
+
+    @parameterized.product(num_tokens=[1, 17, 200], hidden_size=[256, 4096])
+    def test_pre_matches_reference(self, num_tokens, hidden_size):
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import pre_kernel
+
+        rng = np.random.default_rng(13)
+        residual, fn, hc_scale, hc_base = _make_pre_inputs(rng, num_tokens, hidden_size)
+        residual = jnp.asarray(residual).astype(jnp.bfloat16)
+        weights = _gated_weights(
+            jnp.asarray(fn),
+            jnp.asarray(hc_scale),
+            jnp.asarray(hc_base),
+            hidden_size,
+            rng,
+        )
+        consts = (RMS_EPS, HC_PRE_EPS, HC_SINKHORN_EPS, HC_POST_MULT_VALUE, 20)
+
+        want_post, want_comb, want_layer = _ref_mhc_pre(
+            residual,
+            jnp.asarray(fn),
+            jnp.asarray(hc_scale),
+            jnp.asarray(hc_base),
+            *consts,
+        )
+        want_layer = _ref_rms_norm(want_layer, weights[-1], GLM_NORM_EPS)
+        got = pre_kernel.mhc_pre_gated(residual, *weights, *consts, GLM_NORM_EPS)
+
+        for g, w, (rtol, atol) in zip(
+            got,
+            (want_post, want_comb, want_layer),
+            ((F32_RTOL, F32_ATOL), (F32_RTOL, F32_ATOL), (BF16_RTOL, BF16_ATOL)),
+        ):
+            self.assertEqual(g.shape, w.shape)
+            np.testing.assert_allclose(_to_np(g), _to_np(w), rtol=rtol, atol=atol)
+
+    def test_padded_zero_rows_are_finite(self):
+        """vLLM pads token buckets with all-zero rows; they must not NaN."""
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
+
+        rng = np.random.default_rng(14)
+        args = list(_fused_args(rng, 32, 256))
+        args[0] = args[0].at[20:].set(0)
+        args[1] = args[1].at[20:].set(0)
+        weights = _gated_weights(args[4], args[5], args[6], 256, rng)
+        got = fused_post_pre_kernel.mhc_fused_post_pre_gated(
+            *args[:4], *weights, *args[7:], GLM_NORM_EPS
+        )
+        for out in got:
+            self.assertTrue(bool(jnp.isfinite(out.astype(jnp.float32)).all()))
+
+
 if __name__ == "__main__":
     absltest.main()
