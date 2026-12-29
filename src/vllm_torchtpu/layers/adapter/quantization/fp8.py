@@ -1721,9 +1721,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         """Convert dense linear checkpoint weights to runtime FP8."""
         layer = cast("TpuLinear", layer)
         if self.online_fp8:
-            # Keyed on the weight: layerwise reload rebuilds it in BF16 while
-            # the layer keeps `_tpu_online_fp8_processed`.
-            if layer.weight.dtype == torch.float8_e4m3fn:
+            # Layerwise reload rebuilds the weight in BF16 while the layer keeps
+            # `_tpu_online_fp8_processed`, and an FP8 weight this hook never
+            # quantized must still fail the BF16 check below.
+            if (
+                layer._tpu_online_fp8_processed
+                and layer.weight.dtype == torch.float8_e4m3fn
+            ):
                 return
             if layer.weight.dtype != torch.bfloat16:
                 raise ValueError(

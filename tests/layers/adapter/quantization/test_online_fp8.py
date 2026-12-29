@@ -268,6 +268,14 @@ def test_bf16_required():
         layer.quant_method.process_weights_after_loading(layer)
 
 
+def test_bf16_required_even_for_an_fp8_weight():
+    """An FP8 weight on a layer the hook has not processed is not taken as
+    already quantized."""
+    layer = linear(make_config(), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="requires BF16"):
+        layer.quant_method.process_weights_after_loading(layer)
+
+
 @pytest.mark.parametrize("scheme", ["per_channel", "per_tensor"])
 def test_zero_and_subnormal_scale_rows_stay_finite(scheme):
     # Row 1's absmax / 448 is a float32 subnormal; per-tensor, the whole

@@ -32,6 +32,11 @@ import pytest
 import torch
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
+from vllm.model_executor.model_loader.reload import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
@@ -1383,12 +1388,6 @@ class TestFp8LinearRuntimeQuant:
 def test_dense_layerwise_reload_flips_the_reloaded_weight_once():
     """The last hook call stands in for an MTP draft re-running it on a head it
     borrows from the target."""
-    from vllm.model_executor.model_loader.reload import (
-        finalize_layerwise_reload,
-        initialize_layerwise_reload,
-        record_metadata_for_reloading,
-    )
-
     generator = torch.Generator().manual_seed(0)
     first = torch.randn(128, 128, generator=generator).to(torch.bfloat16)
     source = torch.randn(128, 128, generator=generator).to(torch.bfloat16)
