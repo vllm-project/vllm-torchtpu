@@ -2486,11 +2486,15 @@ PROFILES["agentx-disagg-prefill-r24a-dw1024-rw8"] = {
     "pp_stage3_register_workers": ("8",),
 }
 # staging_fused_pack: the Stage-3 packed rows by one Pallas kernel (the same
-# bytes), inherited by every r25 PP8 P profile.
+# bytes), inherited by every r25 PP8 P profile. pp_ring_extra_steps 2: a step
+# in flight holds its prompts' running slots until its output returns, so at
+# max_num_seqs 10 a shorter queue of steps admits more prompts than the
+# default 4 extra steps does.
 PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024-rw8"] = {
     **PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024"],
     "pp_stage3_register_workers": ("8",),
     "staging_fused_pack": ("on",),
+    "pp_ring_extra_steps": ("2",),
 }
 PROFILES["agentx-disagg-prefill-r25-pp8-roofline"] = {
     **PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024-rw8"],
