@@ -3950,16 +3950,17 @@ def test_propose_bucketed_drafts_returns_padded_chunks_and_chunk_local_seeds(
 
 
 @pytest.mark.parametrize(
-    ("method", "uses_aux", "hc_count"),
+    ("method", "uses_aux", "hc_count", "target_hidden_size"),
     [
-        ("mtp", False, 1),
-        ("mtp", True, 4),
-        ("eagle3", False, 1),
+        ("mtp", False, 1, None),
+        ("mtp", True, 4, None),
+        ("mtp", True, 4, 320),
+        ("eagle3", False, 1, None),
     ],
 )
 @pytest.mark.parametrize("uses_mrope", [False, True])
 def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
-    monkeypatch, method, uses_aux, hc_count, uses_mrope
+    monkeypatch, method, uses_aux, hc_count, target_hidden_size, uses_mrope
 ):
     """_precompile_draft_gather_rows warms every (T, p) with p <= T, aliasing
     last_hidden to hidden for standard MTP and separating them (with widened
@@ -3971,6 +3972,7 @@ def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
     if uses_aux:
         proposer.draft_model = SimpleNamespace(
             uses_target_aux_hidden_states=True,
+            target_hidden_size=target_hidden_size,
             config=SimpleNamespace(hc_count=hc_count),
         )
     proposer.runner = SimpleNamespace(
@@ -4004,7 +4006,11 @@ def test_precompile_draft_gather_rows_covers_all_reachable_pairs(
     def expected_pos(t):
         return (3, t) if uses_mrope else (t,)
 
-    expected_x_w = 64 * hc_count if uses_aux else 64
+    expected_x_w = (
+        target_hidden_size
+        if target_hidden_size is not None
+        else (64 * hc_count if uses_aux else 64)
+    )
     expected_alias = method == "mtp" and not uses_aux
     assert seen == [
         (16, expected_x_w, 64, 8, expected_pos(16), expected_alias),

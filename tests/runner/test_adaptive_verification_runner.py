@@ -37,6 +37,7 @@ K = 3
 
 def _runner(device, req_ids, step_trimmed):
     runner = object.__new__(TPUModelRunner)
+    runner.drafter = None
     runner.device = device
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=K)
     runner.input_batch = SimpleNamespace(req_ids=req_ids)

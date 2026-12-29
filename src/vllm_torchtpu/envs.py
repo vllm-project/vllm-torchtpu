@@ -1243,7 +1243,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt Eagle3/MTP drafters into bucketed device drafts (also switches
     # serving draft/mamba glue away from exact-num_reqs slices) and sweep
     # spec_warmup_bucket_grid + off-diagonal verify pairs instead of
-    # range(2, max_num_seqs + 1) and async-sweep across all token buckets.
+    # range(2, max_num_seqs + 1) at the shortest and longest prompt buckets.
     # Default off.
     "TPU_SPEC_WARMUP_BUCKET_GRID": env_bool(
         "TPU_SPEC_WARMUP_BUCKET_GRID", default=False

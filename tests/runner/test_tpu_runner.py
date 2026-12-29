@@ -166,6 +166,7 @@ def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     drafter = MagicMock(spec=Eagle3Proposer)
+    drafter.bucketed_drafts = False
     drafter.propose.return_value = [[7, 8, 9]]
     captured = []
     runner = SimpleNamespace(
@@ -775,9 +776,11 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
 
 
 def _runner(K: int, block: int, max_seqs: int, budget: int, paddings: list[int]):
+    drafter = MagicMock(spec=DFlashProposer)
+    drafter.block_size = block
     return SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
-        drafter=SimpleNamespace(block_size=block),
+        drafter=drafter,
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
         # As in TPUModelRunner.__init__: raised to MIN_NUM_SEQS for padding.
         max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
@@ -3562,7 +3565,34 @@ class TestMambaSlotReadOffsets:
         compiled(ro_b, stacked_groups, nt, torch.tensor(5, dtype=torch.int32))
         assert cnt.frame_count == 1
         assert ro_a[1:9].tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert ro_a[9:17].tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
         assert ro_b[1:9].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
+        assert ro_b[9:17].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
+
+    def test_bucketed_drafter_stays_on_eager_path_when_flag_unset(self, monkeypatch):
+        """With TPU_SPEC_WARMUP_BUCKET_GRID unset, a bucketed drafter
+        (such as DFlash/DSpark) stays on the eager read-offset path."""
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "0")
+        runner = self._make_runner(num_blocks=16)
+        runner._bucketed_drafts = True
+        indices = [torch.tensor([1, 4, 0, 0], dtype=torch.int32)]
+        next_tokens = torch.tensor(
+            [
+                [10, 11, 12],
+                [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+            ],
+            dtype=torch.int32,
+        )
+        spy = MagicMock()
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets", spy)
+        out = runner._update_mamba_slot_read_offsets(indices, next_tokens, 2)
+        spy.assert_not_called()
+        assert out.tolist() == [2, 0, 0, 0]
+        assert runner.mamba_slot_read_offsets[1] == 2
+        assert runner.mamba_slot_read_offsets[4] == 0
+        assert runner.mamba_slot_read_offsets[0] == 0
 
 
 class TestReadOffsetsClearedOnReallocation:

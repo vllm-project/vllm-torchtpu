@@ -391,8 +391,6 @@ class _DpDummyDraft:
 # Subclasses the shared proposer only so the runner's drafter type checks
 # hold; every method the runner calls is defined in this copy.
 class Eagle3Proposer(_SharedEagle3Proposer):
-    bucketed_drafts = False
-
     """Eagle3/MTP draft proposer for TPU.
 
     This class is responsible for loading the draft model and generating draft
@@ -407,6 +405,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
       eagle3/mtp head fully replicated on every TPU worker; target tp runs it
       sharded across the TP group.
     """
+
+    bucketed_drafts = False
 
     def __init__(
         self,

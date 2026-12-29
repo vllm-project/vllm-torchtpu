@@ -234,26 +234,17 @@ class SpeculativeDecodingManager:
             if drafter.bucketed_drafts:
                 # Bucketed drafters take one seed tensor per chunk.
                 assert device_seed is None or isinstance(device_seed, list)
-                result = drafter.propose(
-                    sampled,
-                    discard,
-                    num_rejected_tokens_np,
-                    scheduler_output,
-                    return_device=return_device,
-                    next_tokens_per_chunk=next_tokens_per_chunk,
-                    device_seed=device_seed,
-                )
             else:
                 assert device_seed is None or isinstance(device_seed, torch.Tensor)
-                result = drafter.propose(
-                    sampled,
-                    discard,
-                    num_rejected_tokens_np,
-                    scheduler_output,
-                    return_device=return_device,
-                    next_tokens_per_chunk=next_tokens_per_chunk,
-                    device_seed=device_seed,
-                )
+            result = drafter.propose(
+                sampled,
+                discard,
+                num_rejected_tokens_np,
+                scheduler_output,
+                return_device=return_device,
+                next_tokens_per_chunk=next_tokens_per_chunk,
+                device_seed=device_seed,
+            )
             if return_device:
                 assert isinstance(result, torch.Tensor | list)
                 return result

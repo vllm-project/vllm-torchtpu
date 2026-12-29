@@ -900,7 +900,7 @@ def _chunk_mm_inputs(
 
 
 class TPUModelRunner(GPUModelRunner):
-    drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
+    drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None = None
     rejection_sampler: RejectionSampler | None
     model: torch.nn.Module
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -5746,6 +5746,9 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
             return None
+        # Checking TPU_SPEC_WARMUP_BUCKET_GRID here keeps DFlash/DSpark (whose
+        # `bucketed_drafts` is unconditionally True) on the eager path when the
+        # flag is unset.
         if (
             next_tokens is not None
             and envs.TPU_SPEC_WARMUP_BUCKET_GRID
@@ -6771,7 +6774,7 @@ class TPUModelRunner(GPUModelRunner):
                 # propose takes the sync seed path but reads the seed from
                 # `device_seed`.
                 device_seed: torch.Tensor | list[torch.Tensor]
-                if self._async_drafter.bucketed_drafts:
+                if self._bucketed_drafts:
                     # One bucketed tensor per chunk; the drafter masks the
                     # padded tail on device (no exact-count slice here).
                     device_seed = [sel.view(-1) for sel in combined_selected_tokens]
@@ -9786,7 +9789,10 @@ class TPUModelRunner(GPUModelRunner):
     @property
     def _bucketed_drafts(self) -> bool:
         """Whether ``self.drafter`` keeps per-chunk bucketed draft widths."""
-        return self.drafter is not None and self.drafter.bucketed_drafts
+        return (
+            isinstance(self.drafter, (DFlashProposer, Eagle3Proposer))
+            and self.drafter.bucketed_drafts
+        )
 
     def _warmup_spec_decode(self) -> None:
         spec_warmup.warmup_spec_decode(self)

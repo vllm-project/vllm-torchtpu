@@ -501,6 +501,7 @@ def _make_sample_runner(
         ),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         _is_async_drafter=is_eagle3,
+        _bucketed_drafts=False,
         _async_drafter=SimpleNamespace(draft_chunks=None, bucketed_drafts=False),
         _adaptive_verification=None,
         _mtp_prefill_only=False,

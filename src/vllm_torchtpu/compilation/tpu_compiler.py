@@ -261,9 +261,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Compiles the same spec-decode artifacts, just eagerly at startup.
     "SPEC_WARMUP",
     # Opts Eagle3/MTP into bucketed device drafts and bucket-grid spec warmup.
-    # Backbone, MTP forward, and helper_compile graphs are identical; Tier-3
-    # keys eager glue graphs by StableHLO IR, so existing compile caches stay
-    # valid across toggles.
+    # Backbone and MTP forward FX graphs are identical; helper_cache keys by
+    # (graph_fingerprint, input_meta) and torch_tpu Tier-3 keys by
+    # GraphSignature + compile options, so existing compile caches stay valid
+    # across toggles.
     "TPU_SPEC_WARMUP_BUCKET_GRID",
     "TORCH_TPU_BASE_PORT",
     "TORCH_TPU_MP_RENDEZVOUS_PORT",

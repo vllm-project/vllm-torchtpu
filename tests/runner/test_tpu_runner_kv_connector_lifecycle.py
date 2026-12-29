@@ -115,6 +115,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         ),
         scheduler_config=SimpleNamespace(async_scheduling=is_async),
         _is_async_drafter=method == "mtp",
+        _bucketed_drafts=False,
         _mtp_prefill_only=False,
         _fence_spec_kv_under_token_copy=fence,
         _is_dspark_pd_producer=False,
@@ -217,16 +218,15 @@ def test_device_drafter_runs_before_kv_connector_save(
     assert output.kv_connector_output.finished_recving == {"loaded"}
 
 
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    ("is_async", "chunked"), [(False, False), (True, False), (True, True)]
+)
 def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async, chunked):
     """A Stage-3 producer that registers KV blocks ahead of the finish
     enqueues the drafter's graph through its draft-token output and re-arms
     the sampled-token copy's ready event behind it, after the drafter and
     before the connector save, so the first token leaving the device proves
     the step's KV is written."""
-    if not is_async and chunked:
-        return
     events: list[str] = []
 
     def propose(**kwargs):
