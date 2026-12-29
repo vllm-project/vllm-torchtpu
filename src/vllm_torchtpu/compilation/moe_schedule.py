@@ -280,11 +280,75 @@ def _pin_sparse_core(node: Any, core_id: int) -> bool:
     return True
 
 
+# The plan-kernel (packed tables) FP4 ABI of fused_moe/v2/kernel.py make_call:
+# the plan's packed table, counts, rank (N_PACKED_PREFETCH), token gather, then
+# the gathered activation rows, their scale slab, w1, w2 and both scales.
+_PACKED_OPERANDS = 10
+_PACKED_TABLE, _PACKED_ACTIVATION = 0, 4
+# Router work an early activation submission may not hold back: free, copies
+# whose start the scheduler places for prefetch, and other async pieces.
+_NOT_ROUTER = _NOT_FILLERS | {"copy-start", "copy-done"}
+
+
+def _native_layer(kernel: Any, by_id: dict[int, Any]) -> tuple[Any, Any, Any] | None:
+    """(activation start, metadata start, metadata done) of a plan-kernel MoE.
+
+    Native preprocessing gathers the activation rows and the routing payload
+    with two plain all-gathers; the kernel reads the first directly and the
+    second through the routing plan kernel's packed table.
+    """
+    activation_done = by_id[kernel.operand_ids[_PACKED_ACTIVATION]]
+    if (
+        activation_done.opcode != "async-done"
+        or len(activation_done.operand_ids) != 1
+        or "all_gather" not in activation_done.metadata.op_name
+    ):
+        return None
+    activation = by_id[activation_done.operand_ids[0]]
+    metadata_done = _nearest(
+        by_id[kernel.operand_ids[_PACKED_TABLE]], by_id, "all_gather", "async-done"
+    )
+    if activation.opcode != "async-start" or metadata_done is None:
+        return None
+    metadata_start = by_id[metadata_done.operand_ids[0]]
+    if metadata_start.opcode != "async-start" or metadata_start.id == activation.id:
+        return None
+    return activation, metadata_start, metadata_done
+
+
+def _router_roots(
+    activation: Any, metadata_start: Any, by_id: dict[int, Any]
+) -> list[Any]:
+    """The first ops of this layer's routing: those the metadata submission
+    needs and the activation submission does not, whose own inputs are all
+    outside that set. Ordering them after the activation submission puts the
+    whole routing chain behind it without naming its ops."""
+    activation_deps = _ancestors(activation, by_id) | {activation.id}
+    routing = {
+        n
+        for n in _ancestors(metadata_start, by_id)
+        if n not in activation_deps
+        and by_id[n].opcode not in _NOT_ROUTER
+        and not by_id[n].opcode.startswith("async-")
+    }
+    return [
+        by_id[n]
+        for n in sorted(routing)
+        if not any(
+            p in routing
+            for p in (*by_id[n].operand_ids, *by_id[n].control_predecessor_ids)
+        )
+    ]
+
+
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
     """Match by kernel operands, never frontend argument names or module order.
 
     FP4 MoE's ABI has activation rows at 11, token indices at 10, and weight
-    scales at 15/16 (see make_call in fused_moe/v2/kernel.py). A compiled
+    scales at 15/16 (see make_call in fused_moe/v2/kernel.py); the plan-kernel
+    ABI (_PACKED_OPERANDS) has the activation rows at 4 and the routing plan's
+    packed table at 0, and its layers get the same placement, early activation
+    submission and metadata-wait filling. A compiled
     graph can contain several MoE layers and unrelated collectives. Unsupported
     or ambiguous patterns are left untouched rather than ordered speculatively.
     """
@@ -333,8 +397,29 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             if (
                 kernel.opcode != "custom-call"
                 or "fused_ep_moe_v2_fp4w_" not in kernel.metadata.op_name
-                or len(kernel.operand_ids) < 17
             ):
+                continue
+            if len(kernel.operand_ids) == _PACKED_OPERANDS:
+                native = _native_layer(kernel, by_id)
+                if native is None:
+                    continue
+                kernels.append(kernel)
+                layers.append((kernel, native[1], native[2]))
+                activation, metadata_start = native[0], native[1]
+                for node, core_id in ((activation, 1), (metadata_start, 0)):
+                    if _pin_sparse_core(node, core_id):
+                        comp_changed = changed = True
+                # Router edges first: a multi-SC completion that turns out to
+                # be this layer's own metadata gather is then refused as a
+                # cycle rather than refusing the router edges.
+                for node in _router_roots(activation, metadata_start, by_id):
+                    edge(activation, node)
+                activation_deps = _ancestors(activation, by_id)
+                for done in multicore_done:
+                    if done.id not in activation_deps:
+                        edge(done, activation)
+                continue
+            if len(kernel.operand_ids) < 17:
                 continue
             kernels.append(kernel)
             activation = _nearest(

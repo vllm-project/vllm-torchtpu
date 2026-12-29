@@ -195,3 +195,78 @@ def test_metadata_independent_work_fills_the_metadata_wait():
     for n in instructions:
         for dependency in (*n.operand_ids, *n.control_predecessor_ids):
             assert positions[dependency] < positions[n.id]
+
+
+@pytest.mark.cpu_test
+def test_native_plan_kernel_submits_activation_before_routing():
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands=(), marker="", cores=()):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+        if cores:
+            instruction.backend_config = json.dumps(
+                {"sparse_core_config": {"core_ids": list(cores)}}
+            ).encode()
+
+    node(1, "parameter")
+    node(20, "custom-call", [1] * 10, "fused_ep_moe_v2_fp4w_previous")
+    node(21, "fusion", [20], "hidden")
+    # The gate weight's prefetch keeps its own place.
+    node(22, "copy-start", [1])
+    node(23, "copy-done", [22])
+    # Routing, in program order before the activation rows are quantized.
+    node(4, "fusion", [21, 23], "gate")
+    node(41, "custom-call", [4], "pallas_call")
+    node(42, "concatenate", [41], "pack")
+    node(5, "async-start", [42], "all_gather", ("1",))
+    node(6, "async-done", [5], "all_gather")
+    node(40, "fusion", [21], "rowquant")
+    node(2, "async-start", [40], "all_gather", ("1",))
+    node(3, "async-done", [2], "all_gather")
+    node(7, "custom-call", [6], "moe_routing_plan/pallas_call")
+    node(8, "get-tuple-element", [7])
+    operands = [8, 8, 1, 8, 3, 8, 1, 1, 1, 1]
+    node(9, "custom-call", operands, "fused_ep_moe_v2_fp4w_test")
+    node(14, "tuple", [9])
+    comp.root_id = 14
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    assert rewritten is not None
+    instructions = Module.FromString(rewritten).computations[0].instructions
+    by_id = {n.id: n for n in instructions}
+
+    def cores(id):
+        return json.loads(by_id[id].backend_config)["sparse_core_config"]["core_ids"]
+
+    assert cores(2) == ["1"] and cores(5) == ["0"]
+    # Only the routing chain's first op waits on the activation submission.
+    assert 2 in by_id[4].control_predecessor_ids
+    for kept in (21, 22, 23, 40, 41, 42):
+        assert 2 not in by_id[kept].control_predecessor_ids
+    positions = {n.id: i for i, n in enumerate(instructions)}
+    assert positions[2] < positions[4] < positions[5]
+    for n in instructions:
+        for dependency in (*n.operand_ids, *n.control_predecessor_ids):
+            assert positions[dependency] < positions[n.id]
+
+
+@pytest.mark.cpu_test
+def test_native_layer_without_activation_gather_is_left_alone():
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+    for id, opcode, operands, marker in (
+        (1, "parameter", (), ""),
+        (4, "fusion", (1,), "gate"),
+        (5, "async-start", (4,), "all_gather"),
+        (6, "async-done", (5,), "all_gather"),
+        (7, "custom-call", (6,), "moe_routing_plan/pallas_call"),
+        (9, "custom-call", (7, 7, 1, 7, 1, 7, 1, 1, 1, 1), "fused_ep_moe_v2_fp4w_t"),
+    ):
+        n = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        n.operand_ids.extend(operands)
+        n.metadata.op_name = marker
+    comp.root_id = 9
+    assert rewrite_moe_schedule(module.SerializeToString()) is None
