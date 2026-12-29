@@ -36,7 +36,10 @@ refuses (``compilation.shape_variants``).
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
-``expert_gate``) or an ungated ``DeepseekV2MLP`` (GLM-5.2). A
+``expert_gate``) or an ungated one (GLM-5.2's ``DeepseekV2MLP``, or GLM-5.3's
+``Glm5NextMLP`` with the ``swiglu_limit`` of its clamped SwiGLU). Routed
+experts on the clamped SwiGLU GMM activation (``silu_and_mul_with_clamp``) are
+served when the shared expert clamps at the same limit. A
 ``runner.routed_scaling_factor`` (GLM-5.2: 2.5) scales the ROUTED output only,
 before the shared output is added (``_maybe_apply_routed_scale_to_output``);
 the op applies it the same way, and arming sets the runner's factor to 1.0,
@@ -66,6 +69,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     plan_weight_ring,
     vmem_bytes,
 )
+from vllm_torchtpu.kernels.megablox.gmm_v2 import SILU_AND_MUL_CLAMP_LIMIT
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -120,6 +124,7 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    swiglu_limit,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
@@ -136,7 +141,7 @@ def _gmm_layer(
         ti,
         jnp.zeros((), jnp.int32) if start is None else start,
         topk=topk,
-        activation="silu",
+        activation="silu" if swiglu_limit is None else "silu_and_mul_with_clamp",
         use_ep=start is not None,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
@@ -149,11 +154,16 @@ def _gmm_layer(
     # sigmoid of the replicated expert_gate linear (DeepseekV2MLP: no gate).
     i_s = shared_w2.shape[0]
     gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
-    shared = _quantized_matmul_jax(
-        jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
-        shared_w2,
-        shared_w2_scale.reshape(-1),
-    )
+    gate, up = gate_up[:, :i_s], gate_up[:, i_s:]
+    if swiglu_limit is None:
+        act = jax.nn.silu(gate) * up
+    else:
+        # As GLM-5.3's shared expert rounds it (glm5_next _clamped_swiglu_jax):
+        # SiLU in f32, rounded once to the activation dtype.
+        gate = jnp.minimum(gate, swiglu_limit)
+        up = jnp.clip(up, -swiglu_limit, swiglu_limit)
+        act = jax.nn.silu(gate.astype(jnp.float32)).astype(gate.dtype) * up
+    shared = _quantized_matmul_jax(act, shared_w2, shared_w2_scale.reshape(-1))
     if shared_gated:
         shared = (
             jax.nn.sigmoid(
@@ -185,6 +195,7 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    swiglu_limit=None,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -208,6 +219,7 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            swiglu_limit=swiglu_limit,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -243,6 +255,7 @@ def _layer(
         n_ranks=n_ranks,
         expert_start=start,
         routed_scale=routed_scale,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -254,6 +267,7 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    swiglu_limit: float | None = None,
 ):
     key = (
         id(mesh),
@@ -263,6 +277,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        swiglu_limit,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -276,6 +291,7 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        swiglu_limit=swiglu_limit,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a
@@ -350,9 +366,23 @@ def _shared_mlp_is_ungated_silu(mlp) -> bool:
     )
 
 
-def _shared_slice(runner) -> tuple | None:
+def _shared_mlp_swiglu_limit(mlp) -> float | None:
+    """The clamp limit L of an ungated shared expert known to compute gate_up ->
+    SiLU(min(gate, L)) * clip(up, -L, L) -> down and nothing else (GLM-5.3's
+    Glm5NextMLP, L its ``swiglu_limit``). None for any other MLP."""
+    if type(mlp).__name__ != "Glm5NextMLP":
+        return None
+    limit = getattr(mlp, "swiglu_limit", None)
+    if limit is None or getattr(mlp, "expert_gate", None) is not None:
+        return None
+    return float(limit)
+
+
+def _shared_slice(runner, swiglu_limit: float | None = None) -> tuple | None:
     """This rank's shared-expert tensors in the kernel's layout, or None. The
-    last entry, the gate weight, is None for an ungated shared expert."""
+    last entry, the gate weight, is None for an ungated shared expert. The
+    shared expert must apply the routed experts' activation: SwiGLU clamped at
+    ``swiglu_limit``, or plain SwiGLU when it is None."""
     shared = getattr(runner, "_shared_experts", None)
     mlp = getattr(shared, "_layer", None)
     if mlp is None:
@@ -362,7 +392,10 @@ def _shared_slice(runner) -> tuple | None:
     gate = getattr(mlp, "expert_gate", None)
     if gate_up is None or down is None:
         return None
-    if gate is None and not _shared_mlp_is_ungated_silu(mlp):
+    if swiglu_limit is None:
+        if gate is None and not _shared_mlp_is_ungated_silu(mlp):
+            return None
+    elif _shared_mlp_swiglu_limit(mlp) != swiglu_limit:
         return None
     shared_w1, shared_w1_scale = (
         getattr(gate_up, "weight", None),
@@ -407,9 +440,9 @@ def _shared_slice(runner) -> tuple | None:
     )
 
 
-def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
-    """(shared-expert tensors, expert_parallel, routed scale) for an eligible
-    layer, else None."""
+def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float, float | None] | None:
+    """(shared-expert tensors, expert_parallel, routed scale, SwiGLU clamp
+    limit or None) for an eligible layer, else None."""
     from vllm.distributed import get_tensor_model_parallel_world_size
 
     from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
@@ -432,7 +465,11 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     sharded_ok = sharded_ok and get_tensor_model_parallel_world_size() == n_ranks
     if not isinstance(qm, VllmFp8MoEMethodTPU) or not sharded_ok:
         return None
-    if qm._tpu_activation_str != "silu":
+    if qm._tpu_activation_str == "silu":
+        swiglu_limit = None
+    elif qm._tpu_activation_str == "silu_and_mul_with_clamp":
+        swiglu_limit = SILU_AND_MUL_CLAMP_LIMIT
+    else:
         return None
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
@@ -475,7 +512,7 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if routed_scale != 1.0 and getattr(cfg, "in_dtype", None) == torch.float16:
         # FP16: vLLM divides the shared output instead; not mirrored here.
         return None
-    shared = _shared_slice(runner)
+    shared = _shared_slice(runner, swiglu_limit)
     if shared is None:
         return None
     shared_w1, _, shared_w2, _, shared_gate_weight = shared
@@ -497,7 +534,7 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
         or (shared_gate_weight is not None and shared_gate_weight.numel() != h)
     ):
         return None
-    return shared, expert_parallel, routed_scale
+    return shared, expert_parallel, routed_scale, swiglu_limit
 
 
 def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
@@ -569,13 +606,13 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     signature = (
         n_ranks,
         tuple(
-            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale)
-            for r, shared, ep, scale in plan
+            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale, limit)
+            for r, shared, ep, scale, limit in plan
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
     armed = 0
-    for runner, shared, expert_parallel, routed_scale in plan:
+    for runner, shared, expert_parallel, routed_scale, swiglu_limit in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
@@ -616,6 +653,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                swiglu_limit,
             ),
         )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
@@ -631,7 +669,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, up to %d tokens; GMM MoE above)",
+        "routed_scale %s, swiglu_limit %s, up to %d tokens; GMM MoE above)",
         armed,
         len(runners),
         what,
@@ -640,6 +678,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         n_ranks,
         sorted({s[2] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
+        sorted({str(s[4]) for s in signature[1]}),
         max_tokens,
     )
     return armed

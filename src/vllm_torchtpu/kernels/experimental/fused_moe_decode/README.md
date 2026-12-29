@@ -27,6 +27,8 @@ out = fused_moe_decode(
     scatter_rows=False,   # True for DP attention, see below
     routed_scale=1.0,     # scales the routed experts only (GLM-5.2: 2.5)
     i_block=None,         # force blocked mode with this width (tests)
+    swiglu_limit=None,    # L: SiLU(min(gate, L)) * clip(up, -L, L)
+                          # (GLM-5.3: 10)
 )  # -> [T, H] bf16, all-reduced, identical on every rank
    #    scatter_rows=True: [T / n_ranks, H], this rank's rows only
 ```
@@ -60,6 +62,9 @@ program.
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
 GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. For the
 latter, arming sets the runner's factor to 1.0 because the op applies it.
+GLM-5.3 adds a clamped SwiGLU to GLM-5.2's convention, in the routed experts
+(the GMM path's `silu_and_mul_with_clamp`) and in the shared expert, which
+declares the same `swiglu_limit`; the op applies it to both.
 Every EP rank must arm the same layers, so arming compares across ranks and
 raises at load on any mismatch.
 
@@ -72,12 +77,14 @@ Use it when all of these hold:
 - Attention is TP (every rank sees every token, output all-reduced), or DP with
   `scatter_rows=True` (see below).
 - The MoE is TP-sharded, or EP with `ep_size == mesh size`.
-- Weights are FP8 with per-channel scales, the activation is SiLU, and there
-  are no expert biases.
-- The shared expert has a sigmoid gate (Qwen3.5) or is an ungated
-  `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
-  `routed_scaling_factor` is not 1, and there are no routed input/output
-  transforms.
+- Weights are FP8 with per-channel scales, the activation is SiLU or SiLU with
+  the GMM path's clamp (`silu_and_mul_with_clamp`), and there are no expert
+  biases.
+- The shared expert has a sigmoid gate (Qwen3.5), is an ungated
+  `DeepseekV2MLP` (GLM-5.2), or, with the clamped activation, GLM-5.3's
+  `Glm5NextMLP` clamping at the same `swiglu_limit`. The activation dtype is
+  not FP16 when `routed_scaling_factor` is not 1, and there are no routed
+  input/output transforms.
 - `i`, `i_s` and `H / n_ranks` are multiples of 128, and `i_s <= i`.
 - Experts of any size. Those whose 3 whole-expert slots do not fit VMEM
   (GLM-5.2 EP16) stream in blocks; see Design.

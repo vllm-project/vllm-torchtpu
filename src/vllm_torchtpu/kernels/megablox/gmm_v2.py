@@ -39,8 +39,12 @@ def swigluoai(
     return (up + 1.0) * glu
 
 
+# The clamp limit of the fused "silu_and_mul_with_clamp" activation.
+SILU_AND_MUL_CLAMP_LIMIT = 10.0
+
+
 def silu_and_mul_with_clamp(
-    gate: jax.Array, up: jax.Array, limit: float = 10.0
+    gate: jax.Array, up: jax.Array, limit: float = SILU_AND_MUL_CLAMP_LIMIT
 ) -> jax.Array:
     """Activation used in some models DeepSeek V4."""
     # The limit value is from DSV4's config.

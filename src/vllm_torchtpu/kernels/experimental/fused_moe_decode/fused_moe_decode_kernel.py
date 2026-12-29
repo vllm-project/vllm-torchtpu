@@ -132,6 +132,7 @@ def _kernel(
     weight_dtype,
     rows=None,
     ib=None,
+    swiglu_limit=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -184,6 +185,10 @@ def _kernel(
       shared_sem DMA [4]: shared expert transfers.
       a2a_send DMA [n], a2a_recv DMA: all-to-all.
       ag_send DMA [n], ag_recv DMA: all-gather.
+
+    swiglu_limit (static): None applies SiLU(gate) * up; a float L applies
+    SiLU(min(gate, L)) * clip(up, -L, L) (clamped SwiGLU) in the shared and
+    the routed experts alike.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0]
@@ -306,9 +311,11 @@ def _kernel(
         matmul with w2 [width, h] into acc_ref."""
         width = acc1.shape[1] // 2  # the routed or the shared intermediate size
         acc1 = acc1 * w1_scale
-        mid = jnp.where(
-            coeff != 0, jax.nn.silu(acc1[:, :width]) * acc1[:, width:] * coeff, 0.0
-        )
+        gate, up = acc1[:, :width], acc1[:, width:]
+        if swiglu_limit is not None:
+            gate = jnp.minimum(gate, swiglu_limit)
+            up = jnp.clip(up, -swiglu_limit, swiglu_limit)
+        mid = jnp.where(coeff != 0, jax.nn.silu(gate) * up * coeff, 0.0)
         qa = min(_Q_BLOCK, width)
         blocks = []
         for k in range(0, width, qa):
@@ -569,6 +576,7 @@ def fused_moe_decode(
     scatter_rows=False,
     routed_scale=1.0,
     i_block=None,
+    swiglu_limit=None,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -614,6 +622,9 @@ def fused_moe_decode(
         where the GMM path rounds them.
       i_block: force blocked mode with this block width (tests); by default
         plan_weight_ring picks it for experts too large to stream whole.
+      swiglu_limit: None for SiLU(gate) * up; L for the clamped SwiGLU
+        SiLU(min(gate, L)) * clip(up, -L, L) in every expert, shared included
+        (GLM-5.3: 10).
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -671,6 +682,7 @@ def fused_moe_decode(
         out_rows = rows if rows % 16 == 0 else -(-rows // 8) * 8
         acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
         red_shape = (8, 128)  # unused
+    clamp = "" if swiglu_limit is None else f"-clamp_{swiglu_limit:g}".replace(".", "p")
     out = pl.pallas_call(
         functools.partial(
             _kernel,
@@ -683,6 +695,7 @@ def fused_moe_decode(
             weight_dtype=weight_dtype,
             rows=rows,
             ib=ib,
+            swiglu_limit=swiglu_limit,
         ),
         out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -719,7 +732,8 @@ def fused_moe_decode(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}"
-        f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}",
+        f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
+        f"{clamp}",
     )(
         active,
         rank.reshape(1).astype(jnp.int32),

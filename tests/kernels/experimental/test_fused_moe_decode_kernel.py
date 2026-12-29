@@ -38,6 +38,7 @@ pytestmark = pytest.mark.multichip
 N, H, INTER, INTER_S, E, TOPK = 8, 1024, 256, 128, 64, 10
 F8 = jnp.float8_e4m3fn
 GLM_SCALE = 2.5  # GLM-5.2's routed_scaling_factor
+CLAMP = 10.0  # GLM-5.3's swiglu_limit, the GMM path's clamped SwiGLU limit
 
 
 @pytest.fixture(scope="module")
@@ -84,22 +85,28 @@ def setup():
     return mesh, sh, rank, weights, shared_gate_weight
 
 
-def _ffn(x, w1, w1_scale, w2, w2_scale):
+def _ffn(x, w1, w1_scale, w2, w2_scale, swiglu_limit=None):
     i = w2.shape[0]
     gu = jnp.dot(x, w1.astype(jnp.float32) * w1_scale)
-    return jnp.dot(
-        jax.nn.silu(gu[:, :i]) * gu[:, i:], w2.astype(jnp.float32) * w2_scale
-    )
+    gate, up = gu[:, :i], gu[:, i:]
+    if swiglu_limit is not None:
+        gate = jnp.minimum(gate, swiglu_limit)
+        up = jnp.clip(up, -swiglu_limit, swiglu_limit)
+    return jnp.dot(jax.nn.silu(gate) * up, w2.astype(jnp.float32) * w2_scale)
 
 
-def _routed(x, w1, w2, w1_scale, w2_scale, tw, ti, *, skip_expert=None):
+def _routed(
+    x, w1, w2, w1_scale, w2_scale, tw, ti, *, skip_expert=None, swiglu_limit=None
+):
     out = jnp.zeros((x.shape[0], H), jnp.float32)
     for e in range(E):
         coeff = jnp.sum(
             jnp.where(ti == e, tw.astype(jnp.float32), 0.0), 1, keepdims=True
         )
         if e != skip_expert:
-            out = out + coeff * _ffn(x, w1[e], w1_scale[e, 0], w2[e], w2_scale[e, 0])
+            out = out + coeff * _ffn(
+                x, w1[e], w1_scale[e, 0], w2[e], w2_scale[e, 0], swiglu_limit
+            )
     return out
 
 
@@ -121,14 +128,18 @@ def _reference(
     ep=False,
     glm=False,
     scale_shared=False,
+    swiglu_limit=None,
 ):
     """The decomposed layer in f32: routed experts + gated shared expert + psum.
     glm: GLM-5.2 as vLLM's MoERunner computes it, routed x GLM_SCALE + ungated
-    shared expert; scale_shared=True scales the shared expert too (wrong)."""
+    shared expert; scale_shared=True scales the shared expert too (wrong).
+    swiglu_limit: every expert's SwiGLU clamped at it (GLM-5.3)."""
     if ep:
         ti = ti - rank.reshape(()) * E
     xf = x.astype(jnp.float32)
-    shared = _ffn(xf, shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
+    shared = _ffn(
+        xf, shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, swiglu_limit
+    )
     if not glm:
         shared = (
             jax.nn.sigmoid(
@@ -136,7 +147,17 @@ def _reference(
             )
             * shared
         )
-    routed = _routed(xf, w1, w2, w1_scale, w2_scale, tw, ti, skip_expert=skip_expert)
+    routed = _routed(
+        xf,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        tw,
+        ti,
+        skip_expert=skip_expert,
+        swiglu_limit=swiglu_limit,
+    )
     if glm:
         routed = GLM_SCALE * routed
         shared = GLM_SCALE * shared if scale_shared else shared
@@ -160,6 +181,7 @@ def _fused(
     ep=False,
     glm=False,
     i_block=None,
+    swiglu_limit=None,
 ):
     return fused_moe_decode(
         rank.reshape(-1),
@@ -179,6 +201,7 @@ def _fused(
         expert_start=rank.reshape(()) * E if ep else None,
         routed_scale=GLM_SCALE if glm else 1.0,
         i_block=i_block,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -198,6 +221,7 @@ def _fallback(
     ti,
     ep=False,
     glm=False,
+    swiglu_limit=None,
 ):
     """The adapter's per-rank body with every token count above its cap: the GMM
     MoE + shared expert + psum path that replaces the kernel above it."""
@@ -221,15 +245,16 @@ def _fallback(
         max_tokens=1,
         shared_gated=not glm,
         routed_scale=GLM_SCALE if glm else 1.0,
+        swiglu_limit=swiglu_limit,
     )
 
 
-def _inputs(setup, m, ep, padded, seed):
+def _inputs(setup, m, ep, padded, seed, x_scale=1.0):
     """(run, ids): random routing for m tokens, replicated on every rank;
     run(fn) gives each rank's output, [N, m, H]."""
     mesh, sh, rank, weights, shared_gate_weight = setup
     rng = np.random.default_rng(seed)
-    x = rng.normal(size=(m, H)).astype(np.float32)
+    x = (rng.normal(size=(m, H)) * x_scale).astype(np.float32)
     n_global = N * E if ep else E
     ids = np.stack(
         [rng.choice(n_global, TOPK, replace=False) for _ in range(m)]
@@ -308,6 +333,22 @@ def test_glm_ungated_shared_expert_routed_scale(setup, path):
     assert np.isfinite(got).all()
     assert _max_rel(got[0], ref[0]) < 0.08
     wrong = run(functools.partial(_reference, ep=True, glm=True, scale_shared=True))
+    assert _max_rel(got[0], wrong[0]) > 0.08
+
+
+@pytest.mark.parametrize("path", ["kernel", "blocked", "gmm_fallback"])
+def test_glm53_clamped_swiglu(setup, path):
+    """GLM-5.3 under EP: GLM-5.2's convention with every expert's SwiGLU clamped
+    at CLAMP, the shared expert's too. The hidden states are scaled so that the
+    gate and up projections (std ~25) exceed the clamp. Must-fail control: the
+    unclamped reference."""
+    run, _ = _inputs(setup, 32, ep=True, padded=True, seed=300, x_scale=40.0)
+    fn = _PATHS[path]
+    got = run(functools.partial(fn, ep=True, glm=True, swiglu_limit=CLAMP))
+    ref = run(functools.partial(_reference, ep=True, glm=True, swiglu_limit=CLAMP))
+    assert np.isfinite(got).all()
+    assert _max_rel(got[0], ref[0]) < 0.08
+    wrong = run(functools.partial(_reference, ep=True, glm=True))
     assert _max_rel(got[0], wrong[0]) > 0.08
 
 

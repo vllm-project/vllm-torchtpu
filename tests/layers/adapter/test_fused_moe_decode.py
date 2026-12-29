@@ -14,8 +14,9 @@
 """Token-cap dispatch of the fused-MoE-decode op's per-rank body: up to
 FUSED_MOE_DECODE_KERNEL_MAX_TOKENS the kernel serves it; above, the GMM MoE
 fallback. Admission and fallback of GLM-5.2's convention (ungated shared
-expert, routed scale). Which modules arm_runner_models arms, with and without
-a draft model. No TPU needed: the kernels are stubs."""
+expert, routed scale) and GLM-5.3's clamped SwiGLU. Which modules
+arm_runner_models arms, with and without a draft model. No TPU needed: the
+kernels are stubs."""
 
 from types import SimpleNamespace
 
@@ -129,10 +130,11 @@ def test_glm_admission(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    shared, expert_parallel, routed_scale = bridge._admit(
+    shared, expert_parallel, routed_scale, swiglu_limit = bridge._admit(
         _glm_runner(DeepseekV2MLP(256, 128)), 2
     )
     assert shared[4] is None and expert_parallel and routed_scale == 2.5
+    assert swiglu_limit is None
     # FP16 vLLM divides the shared output instead; an ungated MLP of another
     # class is not known to be gate_up -> SiluAndMul -> down.
     fp16 = _glm_runner(DeepseekV2MLP(256, 128), dtype=torch.float16)
@@ -140,6 +142,47 @@ def test_glm_admission(monkeypatch):
     other = DeepseekV2MLP(256, 128)
     other.act_fn = torch.nn.GELU()
     assert bridge._admit(_glm_runner(other), 2) is None
+
+
+class Glm5NextMLP(DeepseekV2MLP):
+    """Same class name and attributes as GLM-5.3's shared expert: gate_up ->
+    clamped SwiGLU -> down, its limit in `swiglu_limit`, no act_fn."""
+
+    def __init__(self, h, i_s, swiglu_limit):
+        super().__init__(h, i_s)
+        del self.act_fn
+        self.swiglu_limit = swiglu_limit
+
+
+class OtherClampedMLP(Glm5NextMLP):
+    """A `swiglu_limit` on a class not known to apply exactly that activation."""
+
+
+def test_glm53_clamped_swiglu_admission(monkeypatch):
+    """Routed experts on the clamped SwiGLU GMM activation arm with a shared
+    expert clamped at the same limit, and only then."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+
+    def runner(mlp, activation):
+        r = _glm_runner(mlp)
+        r._quant_method._tpu_activation_str = activation
+        return r
+
+    clamp = "silu_and_mul_with_clamp"
+    admitted = bridge._admit(runner(Glm5NextMLP(256, 128, 10.0), clamp), 2)
+    assert admitted is not None
+    shared, expert_parallel, routed_scale, swiglu_limit = admitted
+    assert shared[4] is None and expert_parallel and routed_scale == 2.5
+    assert swiglu_limit == bridge.SILU_AND_MUL_CLAMP_LIMIT == 10.0
+    # The shared expert must clamp where the routed experts do.
+    assert bridge._admit(runner(Glm5NextMLP(256, 128, 7.0), clamp), 2) is None
+    assert bridge._admit(runner(DeepseekV2MLP(256, 128), clamp), 2) is None
+    assert bridge._admit(runner(Glm5NextMLP(256, 128, 10.0), "silu"), 2) is None
+    assert bridge._admit(runner(OtherClampedMLP(256, 128, 10.0), clamp), 2) is None
 
 
 def test_admission_declines_silu_bf16(monkeypatch):
@@ -218,6 +261,60 @@ def test_glm_fallback_scales_routed_only(monkeypatch):
     shared = (np.asarray(jax.nn.silu(gate_up[:, :2])) * gate_up[:, 2:]) @ w2s
     np.testing.assert_allclose(got, 2.5 * x + shared, rtol=1e-4, atol=1e-4)
     assert not np.allclose(got, 2.5 * (x + shared), rtol=1e-2, atol=1e-2)
+
+
+def test_glm53_fallback_clamps_shared_and_routed(monkeypatch):
+    """Above the cap with swiglu_limit: the routed GMM takes the clamped SwiGLU
+    activation and the shared expert clamps its gate and up at the limit."""
+    activations = []
+
+    def routed(x, *a, activation, **k):
+        activations.append(activation)
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_func", routed)
+    monkeypatch.setattr(bridge, "_quantized_matmul_jax", lambda a, w, s: a @ (w * s))
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(4, H)).astype(np.float32) * 20
+    w1s, w2s = (rng.normal(size=s).astype(np.float32) for s in ((H, 4), (2, H)))
+    w = np.zeros((1, 1), np.float32)
+
+    def body(x, swiglu_limit):
+        return bridge._layer(
+            np.array([[0, 0]], np.int32),
+            x,
+            *([w] * 4),
+            w1s,
+            np.ones(4, np.float32),
+            w2s,
+            np.ones(H, np.float32),
+            w,
+            np.zeros((4, 2), np.float32),
+            np.zeros((4, 2), np.int32),
+            n_ranks=1,
+            topk=2,
+            expert_parallel=False,
+            max_tokens=1,
+            shared_gated=False,
+            routed_scale=2.5,
+            swiglu_limit=swiglu_limit,
+        )
+
+    def run(swiglu_limit):
+        fn = jax.vmap(lambda v: body(v, swiglu_limit), axis_name=EP_AXIS_NAME)
+        with jax.default_matmul_precision("float32"):
+            return np.asarray(fn(x[None])[0])
+
+    got = run(10.0)
+    assert activations == ["silu_and_mul_with_clamp"]
+    gate_up = x @ w1s
+    gate, up = np.minimum(gate_up[:, :2], 10.0), np.clip(gate_up[:, 2:], -10.0, 10.0)
+    shared = (np.asarray(jax.nn.silu(gate)) * up) @ w2s
+    np.testing.assert_allclose(got, 2.5 * x + shared, rtol=1e-4, atol=1e-3)
+    # The inputs make the clamp bind: without it the output differs.
+    assert not np.allclose(run(None), got, rtol=1e-2, atol=1e-2)
+    assert activations == ["silu_and_mul_with_clamp", "silu"]
 
 
 class _Runner:
