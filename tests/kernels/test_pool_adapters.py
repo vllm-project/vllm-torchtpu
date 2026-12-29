@@ -101,6 +101,48 @@ def test_copy_blocks(debug_checks):
     np.testing.assert_array_equal(after[2], before[2])
 
 
+def test_copy_blocks_multi_interpret_skips_noop_pairs_and_oob(monkeypatch):
+    """Verify copy_blocks_multi compacts live pairs, skips src==dst pads,
+    nulls out-of-range pairs, chunks across staging slots, and copies across
+    multiple pools identically in Pallas TPU interpret mode."""
+    monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
+    with jax.default_device(jax.devices("cpu")[0]):
+        rng = np.random.default_rng(3)
+        nb = 40
+        pools = [
+            jnp.asarray(
+                rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+            )
+            for _ in range(3)
+        ]
+        before = [np.asarray(p) for p in pools]
+        live_src = np.array([2, 5, 11, 20, 7], dtype=np.int32)
+        live_dst = np.array([30, 31, 32, 33, 34], dtype=np.int32)
+        src = jnp.asarray([2, 0, 5, 4, 99, 11, -1, 20, 7, 1], dtype=jnp.int32)
+        dst = jnp.asarray([30, 0, 31, 4, 7, 32, 8, 33, 34, 1], dtype=jnp.int32)
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+            out = pool_adapters.copy_blocks_multi(pools, src, dst)
+    for got, want in zip(out, before):
+        want = want.copy()
+        want[live_dst] = want[live_src]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.parametrize("debug_checks", [False, True])
+def test_copy_blocks_multi_lowers_for_tpu(debug_checks):
+    pools = [jax.ShapeDtypeStruct((64, 16, 2, 2, 128), jnp.bfloat16) for _ in range(3)]
+    idx = jax.ShapeDtypeStruct((16,), jnp.int32)
+    with pl.enable_debug_checks(debug_checks):
+        lowered = (
+            jax.jit(pool_adapters.copy_blocks_multi)
+            .trace(pools, idx, idx)
+            .lower(lowering_platforms=("tpu",))
+        )
+    text = lowered.as_text()
+    assert "_copy_multi_kernel" in text
+    assert "callback" not in text
+
+
 @pytest.mark.parametrize(
     "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
 )

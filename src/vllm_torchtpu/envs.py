@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
+    TPU_MAMBA_COPY_BLOCKS_MULTI: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -919,6 +920,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "USE_MOE_FUSED_EP_KERNEL": lambda: (
         environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
+    ),
+    # Opt-in fused multi-pool Mamba/KV block copy kernel (compacts live
+    # src != dst pairs in SMEM and alternates two VMEM slot buffers across pools
+    # with matching shape/dtype). Callers must supply non-overlapping src/dst
+    # pairs. Default False.
+    "TPU_MAMBA_COPY_BLOCKS_MULTI": env_bool(
+        "TPU_MAMBA_COPY_BLOCKS_MULTI", default=False
     ),
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
