@@ -76,6 +76,9 @@ WEIGHT_DMA_PRIORITY = 1
 # The collective this kernel's barrier and remote copies belong to. Shared
 # with any other collective kernel built with the same id.
 COLLECTIVE_ID = 0
+# Rows one static issue chunk of the three-slot input stream fetches. A tile
+# fetches only the chunks its live rows reach.
+INPUT_CHUNK_ROWS = 16
 # The jax whose private ref-level bitcast the four-bit weight stream binds
 # to. Recorded so the failure names the version this was built against
 # rather than only the version that broke it.
@@ -411,7 +414,6 @@ def expert_ffn_blockscale(
     act_fn="silu",
     w1b=None,
     after_gate_up=None,
-    after_down_dot=None,
     logical_intermediate_size=None,
 ):
     """One expert's FFN on block-scaled weights: the same body as
@@ -462,8 +464,6 @@ def expert_ffn_blockscale(
                     DN,
                     preferred_element_type=jnp.float32,
                 )
-                if down and after_down_dot is not None and b == 0:
-                    after_down_dot(n_start // FP4_OUTPUT_CHUNK)
                 part = part * scales[b : (b + 1), n_start:n_end]
                 acc = part if acc is None else acc + part
             assert acc is not None
@@ -794,6 +794,11 @@ def _build_fused_ep_moe_kernel(
         layout_rows is not None and any(height % layout_rows for height in height_rungs)
     ):
         layout_rows = None
+    # Issue and wait both count a tile's rows in whole INPUT_CHUNK_ROWS groups
+    # (streamed_rows), and the prime path issues them in ROWBLK blocks.
+    assert not interleave_inputs or (
+        tile_m % INPUT_CHUNK_ROWS == 0 and INPUT_CHUNK_ROWS % ROWBLK == 0
+    ), (tile_m, INPUT_CHUNK_ROWS, ROWBLK)
     input_slots = 3 if interleave_inputs else OUT_PARITIES
     # The prefetch schedule this build can afford: the deepest runway whose
     # nbuf copies of one expert still leave the rest of the buffers inside
@@ -1381,6 +1386,15 @@ def _build_fused_ep_moe_kernel(
                     token_gather_sem1,
                 ).wait()
 
+        def streamed_rows(live_rows):
+            """Rows the three-slot input stream fetches for a tile: its live rows
+            in whole INPUT_CHUNK_ROWS chunks, the chunk's tail repeating the last
+            live row. Rows past them are never shipped, so they are not fetched;
+            the tile's height rung still computes on them as stale VMEM, which
+            is safe only while every FFN and epilogue step is per row."""
+            chunks = (live_rows + INPUT_CHUNK_ROWS - 1) // INPUT_CHUNK_ROWS
+            return jnp.minimum(chunks * INPUT_CHUNK_ROWS, tile_m)
+
         def lhs_issue_tile(row_base, live_blocks, slot, gather_slot, gather_offset):
             """Issue one tile's activations using a resident index window."""
 
@@ -1403,7 +1417,11 @@ def _build_fused_ep_moe_kernel(
 
                 lax.fori_loop(
                     0,
-                    tile_blocks if interleave_inputs else live_blocks,
+                    (
+                        streamed_rows(live_blocks * ROWBLK) // ROWBLK
+                        if interleave_inputs
+                        else live_blocks
+                    ),
                     issue_block,
                     jnp.int32(0),
                 )
@@ -1760,8 +1778,11 @@ def _build_fused_ep_moe_kernel(
                         wait_commits(parity, pending)
 
                 # Consume the current input. The three-slot stream issues i+2
-                # during down; the legacy path below issues i+1 at tile head.
-                lhs_ready_tile(tile_m if interleave_inputs else live_rows, input_slot)
+                # after gate/up; the legacy path below issues i+1 at tile head.
+                lhs_ready_tile(
+                    streamed_rows(live_rows) if interleave_inputs else live_rows,
+                    input_slot,
+                )
                 other_parity = jnp.int32(1) - parity
 
                 if interleave_inputs:
@@ -1819,36 +1840,49 @@ def _build_fused_ep_moe_kernel(
                             expert_base_sm[visit_sm[visit_i + 1]], next_wslot
                         )
 
-                def wait_next_input_index():
-                    wait_gather_window(copy_base, copy_slot)
+                def issue_input_group(group):
+                    """Start one INPUT_CHUNK_ROWS group of the tile-after-next's
+                    rows, the group's tail repeating its last live row."""
+                    for r in range(INPUT_CHUNK_ROWS):
+                        dst_row = group * INPUT_CHUNK_ROWS + r
+                        src_row = jnp.minimum(jnp.int32(dst_row), copy_rows - 1)
+                        token = token_gather_sm[
+                            copy_slot * gather_window_rows + copy_offset + src_row
+                        ]
+                        pltpu.make_async_copy(
+                            lhs_hbm.at[token],
+                            lhs_vm.at[copy_input_slot, dst_row],
+                            lhs_sems.at[copy_input_slot],
+                        ).start()
 
-                def issue_input_chunk(column):
-                    # Static slices, no runtime branch/fori_loop in the DMA path.
-                    # Source groups occupy the first tile_m // 16 columns. Final LLO
-                    # must confirm their issue positions and available runway.
-                    if column < tile_m // 16:
-                        for r in range(16):
-                            dst_row = column * 16 + r
-                            src_row = jnp.minimum(jnp.int32(dst_row), copy_rows - 1)
-                            token = token_gather_sm[
-                                copy_slot * gather_window_rows + copy_offset + src_row
-                            ]
-                            pltpu.make_async_copy(
-                                lhs_hbm.at[token],
-                                lhs_vm.at[copy_input_slot, dst_row],
-                                lhs_sems.at[copy_input_slot],
-                            ).start()
-                        if column == 0 and has_act_scale:
-                            assert ls_hbm is not None and ls_vm is not None
-                            pltpu.make_async_copy(
-                                ls_hbm.at[
-                                    pl.ds(
-                                        copy_base // HIDDEN_LANE_BLOCK, ls_window_rows
-                                    )
-                                ],
-                                ls_vm.at[copy_input_slot],
-                                lhs_sems.at[copy_input_slot],
-                            ).start()
+                def issue_next_input():
+                    """Start the tile-after-next's input: the groups its live rows
+                    reach (streamed_rows) and its row scales.
+
+                    Issued at the gate/up boundary in one place rather than one
+                    group per down chunk: a predicated group inside the down matmul
+                    splits the matmul's straight-line schedule at every group.
+                    """
+                    wait_gather_window(copy_base, copy_slot)
+                    # Every tile has a live row, so the first group always issues.
+                    issue_input_group(0)
+
+                    @pl.when(copy_rows > INPUT_CHUNK_ROWS)
+                    def _():
+                        for group in range(1, tile_m // INPUT_CHUNK_ROWS):
+                            pl.when(group * INPUT_CHUNK_ROWS < copy_rows)(
+                                functools.partial(issue_input_group, group)
+                            )
+
+                    if has_act_scale:
+                        assert ls_hbm is not None and ls_vm is not None
+                        pltpu.make_async_copy(
+                            ls_hbm.at[
+                                pl.ds(copy_base // HIDDEN_LANE_BLOCK, ls_window_rows)
+                            ],
+                            ls_vm.at[copy_input_slot],
+                            lhs_sems.at[copy_input_slot],
+                        ).start()
 
                 # The alternate activation slot has retired its previous tile.
                 # Fill the next expert's first tile before this final FFN so
@@ -1946,10 +1980,7 @@ def _build_fused_ep_moe_kernel(
                             qb=rhs_qb,
                             act_fn=act_fn,
                             w1b=w1b_row,
-                            after_gate_up=wait_next_input_index
-                            if interleave_inputs
-                            else None,
-                            after_down_dot=issue_input_chunk
+                            after_gate_up=issue_next_input
                             if interleave_inputs
                             else None,
                             logical_intermediate_size=(
@@ -2292,7 +2323,10 @@ def _build_fused_ep_moe_kernel(
             @pl.when(n_visit > 0)
             def drain_last_input():
                 for j in range(2):
-                    lhs_ready_tile(tile_m, tile_plan_sm[(total_tiles + j) * 3 + 2])
+                    lhs_ready_tile(
+                        streamed_rows(tile_plan_sm[(total_tiles + j) * 3 + 1]),
+                        tile_plan_sm[(total_tiles + j) * 3 + 2],
+                    )
                 wait_gather_window(
                     tile_plan_sm[(total_tiles + 2) * 3 + 0],
                     lax.rem(carry_end[0], jnp.int32(2)),
