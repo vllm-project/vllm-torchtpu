@@ -133,11 +133,30 @@ def test_arms_on_a_supported_layer():
 
 def test_refuses_chip_with_non_matching_sublanes():
     layer = _layer()
-    fake_info = SimpleNamespace(
+    matching_info = SimpleNamespace(
+        smem_capacity_bytes=1024 * 1024,
+        get_sublane_tiling=lambda _dt: bridge.U32_SUBLANE_TILE,
+    )
+    with patch.object(bridge, "tpu_info_or_none", return_value=matching_info):
+        assert _prebuild(layer) == "op"
+        assert (
+            bridge.fused_moe_ep_unsupported_reason(
+                layer,
+                (
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                ),
+                "silu",
+            )
+            is None
+        )
+    mismatch_info = SimpleNamespace(
         smem_capacity_bytes=1024 * 1024,
         get_sublane_tiling=lambda _dt: 16,
     )
-    with patch.object(bridge, "tpu_info_or_none", return_value=fake_info):
+    with patch.object(bridge, "tpu_info_or_none", return_value=mismatch_info):
         assert _prebuild(layer) is None
         reason = bridge.fused_moe_ep_unsupported_reason(
             layer,

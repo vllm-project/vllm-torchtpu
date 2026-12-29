@@ -731,13 +731,10 @@ def _build_fused_ep_moe_kernel(
     ):
         scale_slots = 2
     scales_ahead = scale_slots > nbuf
-    if rhs_packed4:
-        # Asked here, beside the other device reads, because the packed
-        # four-bit layout is the one place a written-down device fact and a
-        # queried one have to agree: the block-size check above uses the
-        # constant and the buffers the accounting just sized used the
-        # record.
-        host.check_u32_sublane_tile()
+    # Asked here, beside the other device reads, because both FP8/FP4
+    # slab-run copies, replica layouts, and packed 4-bit weights assume
+    # U32_SUBLANE_TILE while the VMEM buffers are sized from the device record.
+    host.check_u32_sublane_tile()
     # The only thing standing between an over-budget model and a kernel that
     # will not fit. It must not be strippable. What it refuses is now only
     # what the descent above could not rescue: the figures it quotes are the

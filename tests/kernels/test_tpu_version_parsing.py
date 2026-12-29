@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3 import util as rpa_v3_util
         ("TPU v8i", 8),
         ("TPU8t", 8),
         ("TPU v8t", 8),
+        ("TPU", -1),
         ("cpu", -1),
         ("NVIDIA H100", -1),
     ],
