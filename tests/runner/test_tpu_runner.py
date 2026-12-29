@@ -88,6 +88,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
 )
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
@@ -1007,22 +1008,6 @@ def test_mtp_prefill_warmup_retries_each_bucket_without_a_pipeline():
 
 def _spec(method="mtp", eagle=True):
     return SimpleNamespace(method=method, use_eagle=lambda: eagle)
-
-
-@pytest.mark.parametrize(
-    "pp, pcp, mtp, expected",
-    [
-        (1, False, True, False),
-        (1, True, True, True),
-        (4, False, True, True),
-        (4, False, False, False),
-    ],
-)
-def test_prefill_only_mtp_follows_context_or_pipeline_parallelism(
-    pp, pcp, mtp, expected
-):
-    parallel_config = SimpleNamespace(pipeline_parallel_size=pp)
-    assert TPUModelRunner._prefill_only_mtp(parallel_config, pcp, mtp) is expected
 
 
 def test_only_the_last_pipeline_stage_hosts_a_drafter():
@@ -5548,15 +5533,17 @@ def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
         is_multimodal_model=False, multimodal_config=None, max_model_len=32
     )
 
-    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
-    with caplog.at_level(
-        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
-    ):
-        runner._truncate_rope_caches(model)
-    assert "no position-indexed rope cache" not in caplog.text
+    for additional_config in ({}, {"tpu_rope_in_graph": True}):
+        caplog.clear()
+        runner.vllm_config = SimpleNamespace(additional_config=additional_config)
+        with caplog.at_level(
+            logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+        ):
+            runner._truncate_rope_caches(model)
+        assert "no position-indexed rope cache" not in caplog.text
 
     caplog.clear()
-    runner.vllm_config = SimpleNamespace(additional_config={})
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": False})
     with caplog.at_level(
         logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
     ):
@@ -6183,3 +6170,87 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+@pytest.mark.parametrize(
+    "speculative, over_dp, drafter_cls, replayed, raises",
+    [
+        pytest.param(True, True, Eagle3Proposer, True, False, id="eagle_replayed"),
+        pytest.param(True, True, DFlashProposer, True, False, id="dflash_replayed"),
+        pytest.param(True, True, Eagle3Proposer, False, True, id="not_replayed"),
+        # Any other drafter is refused, whatever it reports.
+        pytest.param(True, True, NgramProposer, True, True, id="ngram"),
+        pytest.param(True, True, None, None, True, id="no_drafter"),
+        pytest.param(True, False, Eagle3Proposer, False, False, id="embedding_on_tp"),
+        # Without speculative decoding there is no draft to check, and the
+        # lm_head shards over DP with the embedding.
+        pytest.param(False, True, None, None, False, id="no_speculation"),
+    ],
+)
+def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
+    monkeypatch, speculative, over_dp, drafter_cls, replayed, raises
+):
+    """Once the draft has loaded, an embedding sharded over DP under
+    speculative decoding needs an EAGLE/MTP or DFlash drafter whose forwards
+    idle DP engines replay (`_dp_lockstep_sharded`), or its lookups would
+    block every engine. The DP-wide logits rows follow only a sharded
+    lm_head, which speculative decoding keeps on the TP group."""
+    from tests.runner.test_model_hooks import patch_load_model_deps
+    from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+    events: list = []
+    patch_load_model_deps(monkeypatch, torch.nn.Linear(1, 1), events)
+    monkeypatch.setattr(
+        dp_vocab_parallel, "check_layers_sharded_over_dp", lambda m: over_dp
+    )
+    drafter = None if drafter_cls is None else object.__new__(drafter_cls)
+    if drafter is not None:
+        drafter._dp_lockstep_sharded = lambda: replayed
+    is_async = drafter_cls in (Eagle3Proposer, DFlashProposer)
+    spec = (
+        SimpleNamespace(method="mtp", num_speculative_tokens=2) if speculative else None
+    )
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="ToyDpVocabForCausalLM", quantization=None
+        ),
+        kv_cache_manager=SimpleNamespace(),
+        device_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+            additional_config={},
+            speculative_config=spec,
+        ),
+        speculative_config=spec,
+        pcp_manager=None,
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        is_pooling_model=True,
+        max_num_tokens=8,
+        drafter=drafter,
+        _async_drafter=drafter,
+        _pp_is_last=True,
+        _is_async_drafter=is_async,
+        _load_async_drafter=lambda: events.append("draft"),
+        _relayout_tables=lambda draft_model: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _resolve_static_pooler=lambda: None,
+        _init_token_lookback=lambda: None,
+        _initialize_pallas_kernels=lambda: None,
+        _install_model_all_reduce=lambda: None,
+        _arm_hier_reduce_scatter=lambda: None,
+        _update_num_xla_graphs=lambda case: events.append(case),
+    )
+
+    loaded = ["load", "draft"] if is_async else ["load"]
+    if raises:
+        with pytest.raises(RuntimeError, match="idle DP engines replay"):
+            TPUModelRunner.load_model(runner)
+        assert events == loaded
+    else:
+        TPUModelRunner.load_model(runner)
+        assert events == [*loaded, "load_model"]
+        assert runner._dp_vocab_logits is (over_dp and not speculative)

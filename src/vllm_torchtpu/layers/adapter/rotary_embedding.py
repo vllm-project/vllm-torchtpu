@@ -42,14 +42,15 @@ upstream class name, so each upstream class that needs the fix gets one entry:
 the numerics do not depend on ``CompilationConfig.custom_ops`` enabling the op:
 CUDA runs the FP32 kernel in both cases, and so should TPU.
 
-Tier-1 in-graph RoPE (``--additional-config '{"tpu_rope_in_graph": true}'``):
+Tier-1 in-graph RoPE (on by default; opt out via
+``--additional-config '{"tpu_rope_in_graph": false}'``):
 
 * Verified static-forward classes (``TIER1_STATIC_ROPE_CLASSES``) and 3D
   multimodal classes (``TIER1_MROPE_CLASSES``), both derived from
   ``rope_in_graph.rope_class_registry``, mix in ``Tier1InGraphRopeMixin``,
   installing a 0-row ``_compute_cos_sin_cache`` stub + ``RopeInGraphSpec`` at
   ``__init__`` so ``load_model()`` allocates 0 B peak and steady-state HBM.
-* Without it, all ``Tpu*`` classes keep upstream
+* When opted out (``tpu_rope_in_graph: false``), all ``Tpu*`` classes keep upstream
   ``_compute_cos_sin_cache()`` and FP32 table-gather rotation (with NeoX
   trailing-identity compaction on static classes), matching legacy execution.
 """

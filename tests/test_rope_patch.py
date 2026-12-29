@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1157,7 +1158,7 @@ def test_rotary_base_never_uses_content_recovery_and_warns(
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
     [
-        ({}, False),
+        ({}, True),
         ({"tpu_rope_in_graph": False}, False),
         ({"tpu_rope_in_graph": True}, True),
     ],
@@ -1180,21 +1181,29 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
         rope_in_graph_flag.in_graph_enabled(config)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_tier1_reads_the_flag_from_the_current_vllm_config(enabled: bool) -> None:
+@pytest.mark.parametrize(
+    ("additional_config", "expected"),
+    [
+        ({}, rope_in_graph.InGraphCosSinCache),
+        ({"tpu_rope_in_graph": True}, rope_in_graph.InGraphCosSinCache),
+        ({"tpu_rope_in_graph": False}, torch.Tensor),
+    ],
+)
+def test_tier1_reads_the_flag_from_the_current_vllm_config(
+    additional_config: dict[str, object], expected: type
+) -> None:
     """No monkeypatching: the flag reaches Tier 1 through `set_current_vllm_config`."""
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
-        additional_config={"tpu_rope_in_graph": enabled},
+        additional_config=additional_config,
     )
     with set_current_vllm_config(config):
         rope = RotaryEmbedding(
             _HEAD_SIZE, _HEAD_SIZE, 128, 10000.0, True, torch.float32
         )
-    expected = rope_in_graph.InGraphCosSinCache if enabled else torch.Tensor
     assert isinstance(rope.cos_sin_cache, expected)
 
 
@@ -1235,6 +1244,19 @@ def test_in_graph_cos_sin_cache_torch_index_select_reads_arguments_by_name() -> 
     assert torch.equal(torch.index_select(cache, 0, idx), expected)
     assert torch.equal(torch.index_select(cache, index=idx, dim=0), expected)
     assert torch.equal(torch.index_select(input=cache, dim=0, index=idx), expected)
+
+
+def test_in_graph_cos_sin_cache_unsupported_access_names_opt_out() -> None:
+    segment = rope_in_graph.CosSinSegment(start=0, length=16, inv_freq=(1.0, 0.25))
+    cache = rope_in_graph.InGraphCosSinCache([segment], torch.float32, 16, 4)
+    hint = re.escape("""--additional-config '{"tpu_rope_in_graph": false}'""")
+
+    with pytest.raises(NotImplementedError, match=hint):
+        cache.index_select(1, torch.tensor([0]))
+    with pytest.raises(NotImplementedError, match=hint):
+        cache[0, 1]
+    with pytest.raises(NotImplementedError, match=hint):
+        torch.nn.functional.pad(cache, (0, 1))
 
 
 def test_linear_scaling_spec_folds_inv_freq_and_matches_table() -> None:
