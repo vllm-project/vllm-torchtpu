@@ -5691,10 +5691,16 @@ class TPUModelRunner(GPUModelRunner):
 
     def _new_sampling_generator(self) -> torch.Generator:
         """Return a new generator on ``self.device`` seeded with
-        ``model_config.seed``, the same value on every worker. Both sampling
-        generators are built here."""
+        ``model_config.seed``, mixed with ``data_parallel_index`` on DP replicas
+        other than the first, so TP ranks in one replica share the seed and
+        distinct DP replicas do not. Both sampling generators are built here."""
+        seed = int(self.model_config.seed or 0)
+        data_parallel_index = self.parallel_config.data_parallel_index
+        if data_parallel_index:
+            seed_sequence = np.random.SeedSequence((seed, data_parallel_index))
+            seed = int(seed_sequence.generate_state(1)[0])
         gen = torch.Generator(device=self.device)
-        gen.manual_seed(int(self.model_config.seed or 0))
+        gen.manual_seed(seed)
         return gen
 
     def _get_sampling_generator(self) -> torch.Generator:
@@ -5702,14 +5708,7 @@ class TPUModelRunner(GPUModelRunner):
 
         TP ranks in one replica share a seed; distinct DP replicas do not."""
         if self._sampling_generator is None:
-            seed = int(self.model_config.seed or 0)
-            data_parallel_index = self.parallel_config.data_parallel_index
-            if data_parallel_index:
-                seed_sequence = np.random.SeedSequence((seed, data_parallel_index))
-                seed = int(seed_sequence.generate_state(1)[0])
-            gen = torch.Generator(device=self.device)
-            gen.manual_seed(seed)
-            self._sampling_generator = gen
+            self._sampling_generator = self._new_sampling_generator()
         return self._sampling_generator
 
     def _get_warmup_sampling_generator(self) -> torch.Generator:

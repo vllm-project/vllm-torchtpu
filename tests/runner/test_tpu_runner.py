@@ -5223,6 +5223,7 @@ def _tpu_sampler_runner(input_batch):
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("tpu")
     runner.model_config = SimpleNamespace(seed=0)
+    runner.parallel_config = SimpleNamespace(data_parallel_index=0)
     runner.vocab_size = _TPU_VOCAB_SIZE
     runner._hidden_states_dtype = torch.bfloat16
     runner.num_reqs_paddings = [8, 16]
@@ -5697,6 +5698,7 @@ def test_warmup_sampling_generator_is_made_on_a_runner_built_without_init(monkey
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("cpu")
     runner.model_config = SimpleNamespace(seed=7)
+    runner.parallel_config = SimpleNamespace(data_parallel_index=0)
 
     warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
 
@@ -5714,7 +5716,7 @@ def _sampling_generator_runner(
     data_parallel_index: int,
     rank: int = 0,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    runner = SimpleNamespace(
         device=torch.device("cpu"),
         model_config=SimpleNamespace(seed=seed),
         parallel_config=SimpleNamespace(
@@ -5722,7 +5724,12 @@ def _sampling_generator_runner(
             rank=rank,
         ),
         _sampling_generator=None,
+        _warmup_sampling_generator=None,
     )
+    runner._new_sampling_generator = TPUModelRunner._new_sampling_generator.__get__(
+        runner
+    )
+    return runner
 
 
 def _upstream_dp_seed(
@@ -5795,6 +5802,23 @@ def test_sampling_generator_seed_matches_across_tp_ranks_in_same_dp_rank():
         torch.rand((8,), generator=gen_zero),
         torch.rand((8,), generator=gen_one),
     )
+
+
+@pytest.mark.parametrize("data_parallel_index", [0, 1, 3])
+def test_warmup_sampling_generator_is_seeded_like_the_serving_one(
+    data_parallel_index: int,
+):
+    """One helper builds both generators, so the precompile's warm-up
+    generator gets the serving seed on every DP replica, as its own object."""
+    runner = _sampling_generator_runner(
+        seed=42, data_parallel_index=data_parallel_index
+    )
+
+    serving = TPUModelRunner._get_sampling_generator(runner)
+    warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
+
+    assert warmup is not serving
+    assert warmup.initial_seed() == serving.initial_seed()
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
