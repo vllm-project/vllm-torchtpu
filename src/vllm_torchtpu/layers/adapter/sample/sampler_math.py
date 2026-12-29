@@ -60,8 +60,8 @@ def sample_from_logits_impl(
     if apply_topk_topp:
         masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
     else:
-        # No request sets top-k/top-p: skip the two 32-step vocabulary
-        # bisections (separate graph, warmed in the precompile).
+        # No request sets top-k/top-p: skip the two vocabulary searches
+        # (separate graph, warmed in the precompile).
         masked_logits = scaled_logits
     noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
     final_logits = torch.where(is_greedy, logits, noisy_logits)

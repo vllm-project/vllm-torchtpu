@@ -57,9 +57,7 @@ def _eager(fn):
 def _reference_bonus(logits, temps, u, top_k, top_p):
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    runner = types.SimpleNamespace(
-        _apply_temperature=functools.partial(TPUModelRunner._apply_temperature, None)
-    )
+    runner = types.SimpleNamespace()
     out = _eager(TPUModelRunner.sample_from_logits)(
         runner, logits, temps, u, top_k, top_p, all_greedy=False
     )
