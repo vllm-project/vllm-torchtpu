@@ -228,16 +228,23 @@ def test_check_tokens_divide_by_tp():
 
 
 def test_forward_patch_skipped_with_flag_off(monkeypatch):
-    """When TPU_MOE_SEQUENCE_PARALLEL=0, methods remain the upstream objects."""
-    for attr in ("__init__", "_project_qkv_gate", "forward"):
-        monkeypatch.setattr(
-            qwen3_next.Qwen3NextAttention,
-            attr,
-            getattr(qwen3_next.Qwen3NextAttention, attr),
-        )
+    """When TPU_MOE_SEQUENCE_PARALLEL=0, attention patches install while
+    decoder/model forwards remain the upstream objects."""
+    for attr, upstream in (
+        ("__init__", patch_mod.UPSTREAM_ATTENTION_INIT),
+        ("_project_qkv_gate", patch_mod.UPSTREAM_PROJECT_QKV_GATE),
+        ("forward", UPSTREAM_ATTENTION_FORWARD),
+    ):
+        monkeypatch.setattr(qwen3_next.Qwen3NextAttention, attr, upstream)
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
     result = maybe_patch_qwen3_next()
     assert result is None
+    assert qwen3_next.Qwen3NextAttention.__init__ is patch_mod.patched_attention_init
+    assert (
+        qwen3_next.Qwen3NextAttention._project_qkv_gate
+        is patch_mod.patched_project_qkv_gate
+    )
+    assert qwen3_next.Qwen3NextAttention.forward is patch_mod.patched_attention_forward
     assert qwen3_next.Qwen3NextDecoderLayer.forward is UPSTREAM_DECODER_LAYER_FORWARD
     assert qwen3_next.Qwen3NextModel.forward is UPSTREAM_MODEL_FORWARD
 

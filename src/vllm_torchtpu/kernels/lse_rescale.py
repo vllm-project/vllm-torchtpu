@@ -91,7 +91,12 @@ def lse_rescale_quantize(
     start: int,
     out_dtype: str,
 ) -> tuple[jax.Array, jax.Array]:
-    """Rescale head-major `[H, T, D]` slice `[start:start+R]` and quantize."""
+    """Rescale head-major `[H, T, D]` slice `[start:start+R]` and quantize.
+
+    `start` must be a multiple of the chosen VMEM block size (up to 128).
+    Returns `(q, scale)` with quantized values `[R, H * D]` in `out_dtype` and
+    per-token `float32` scales `[R, 1]`.
+    """
     heads, _, dim = output.shape
     rows = lse.shape[0]
     dtype = jnp.dtype(out_dtype)
@@ -130,6 +135,6 @@ def lse_rescale_quantize(
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=min(4 * block_bytes + overhead, vmem_limit),
+            vmem_limit_bytes=4 * block_bytes + overhead,
         ),
     )(lse, merged_lse, output)

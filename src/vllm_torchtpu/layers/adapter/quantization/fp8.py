@@ -382,14 +382,29 @@ def _process_fp8_linear_weights(
         logical_widths=layer.logical_widths,
         out_dtype=torch.float32,
     )
-    if getattr(layer, DCP_ROWS_ATTR, False) and requant_dtype.is_floating_point:
-        group = get_dcp_group()
-        assert group is not None
-        w, s = quantize_tensor(
-            group.all_gather(weight_f, dim=1), quant_dtype=requant_dtype, axis=-1
-        )
-        layer.weight_dcp = fresh_buffer(w.transpose(0, 1))
-        layer.weight_scale_dcp = fresh_buffer(s.reshape(-1))
+    if getattr(layer, DCP_ROWS_ATTR, False):
+        if (
+            requant_dtype == torch.float8_e4m3fn
+            and requant_block_size is None
+            and not blockwise_kernel
+        ):
+            group = get_dcp_group()
+            assert group is not None
+            w, s = quantize_tensor(
+                group.all_gather(weight_f, dim=1), quant_dtype=requant_dtype, axis=-1
+            )
+            layer.weight_dcp = fresh_buffer(w.transpose(0, 1))
+            layer.weight_scale_dcp = fresh_buffer(s.reshape(-1))
+        else:
+            logger.warning_once(
+                "Skipping TPU_DCP_DUPLICATE_O_PROJ replicated FP8 weight for "
+                "REQUANTIZE_WEIGHT_DTYPE=%s, requant_block_size=%s, "
+                "blockwise_kernel=%s (requires per-channel float8_e4m3fn XLA "
+                "matmul); keeping the reduce-scatter.",
+                desired_quant_dtype,
+                requant_block_size,
+                blockwise_kernel,
+            )
     if requant_block_size is not None and weight_f.shape[-1] < requant_block_size:
         # Sub-block TP partition along the contracting dimension (e.g. RowParallel
         # down_proj with input_size_per_partition=64 < 128 at TP=16) has a single

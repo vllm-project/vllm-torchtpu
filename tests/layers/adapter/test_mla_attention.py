@@ -945,7 +945,7 @@ class _FakeQProj:
         self._out = out
 
     def __call__(self, _hidden):
-        return (self._out(_hidden) if callable(self._out) else self._out), None
+        return self._out, None
 
 
 class _FakeHeadGatherGroup:
@@ -1195,17 +1195,23 @@ def _setup_qrep_dcp_layer(partial_dtype=torch.bfloat16):
 
 
 @pytest.mark.parametrize(
-    "model_tag,rs_bf16,partial_dtype,want_dtype",
+    "model_tag,rs_bf16,partial_dtype,w_uv_scale,want_dtype",
     [
-        ("backbone", True, torch.bfloat16, torch.bfloat16),
-        ("backbone", False, torch.bfloat16, torch.float32),
-        ("eagle_head", True, torch.bfloat16, torch.float32),
+        ("backbone", True, torch.bfloat16, False, torch.bfloat16),
+        ("backbone", True, torch.bfloat16, True, torch.bfloat16),
+        ("backbone", False, torch.bfloat16, False, torch.float32),
+        ("backbone", False, torch.float32, True, torch.float32),
+        ("eagle_head", True, torch.bfloat16, False, torch.float32),
     ],
 )
 def test_mla_forward_qrep_applies_w_uv_before_the_merge(
-    model_tag, rs_bf16, partial_dtype, want_dtype, monkeypatch
+    model_tag, rs_bf16, partial_dtype, w_uv_scale, want_dtype, monkeypatch
 ):
     impl, layer, inputs = _setup_qrep_dcp_layer(partial_dtype)
+    if w_uv_scale:
+        layer.W_UV_dcp_qrep_scale = torch.linspace(
+            0.25, 2.5, 32 * 128, dtype=torch.float32
+        ).reshape(32, 1, 128)
     partial = torch.randn(4, 32, 512).to(partial_dtype)
     layer.sparse_mla_dcp_op = MagicMock(return_value=(partial, torch.zeros(4, 32)))
     monkeypatch.setattr(attention_adapter.envs, "TPU_DCP_RS_OUT_PRECISION", rs_bf16)
@@ -1230,9 +1236,22 @@ def test_mla_forward_qrep_applies_w_uv_before_the_merge(
         model_tag == "backbone"
     )
     assert kw["use_head_major_rescale"] is True
-    projected = torch.bmm(
-        partial.to(want_dtype).transpose(0, 1), layer.W_UV_dcp_qrep.to(want_dtype)
-    ).transpose(0, 1)
+    if w_uv_scale:
+        projected = (
+            (
+                torch.bmm(
+                    partial.to(torch.float32).transpose(0, 1),
+                    layer.W_UV_dcp_qrep.to(torch.float32),
+                )
+                * layer.W_UV_dcp_qrep_scale
+            )
+            .transpose(0, 1)
+            .to(want_dtype)
+        )
+    else:
+        projected = torch.bmm(
+            partial.to(want_dtype).transpose(0, 1), layer.W_UV_dcp_qrep.to(want_dtype)
+        ).transpose(0, 1)
     torch.testing.assert_close(seen_out, projected)
     torch.testing.assert_close(got, projected[:, :16].to(got.dtype).reshape(4, -1))
 
@@ -1285,6 +1304,89 @@ def test_mla_forward_oproj_all_reduce_returns_quantized_chunks(monkeypatch):
         (512, torch.float8_e4m3fn, 128),
     ]
     assert merge_calls == [16, 128, 256]
+
+    # When TPU_DCP_LSE_MERGE_A2A=True, buckets up to A2A_MAX_TOKENS stay on
+    # the A2A merge instead of chunked o_proj.
+    weight_calls.clear()
+    merge_calls.clear()
+    monkeypatch.setattr(attention_adapter.envs, "TPU_DCP_LSE_MERGE_A2A", True)
+    monkeypatch.setattr(attention_adapter.envs, "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 256)
+    monkeypatch.setattr(
+        attention_adapter.vllm_compilation_backends, "model_tag", "backbone"
+    )
+    for n_tok, want_list in ((256, False), (512, True)):
+        layer.sparse_mla_dcp_op = MagicMock(
+            return_value=(
+                torch.randn(n_tok, 32, 512, dtype=torch.bfloat16),
+                torch.zeros(n_tok, 32),
+            )
+        )
+        got = impl.forward(
+            layer=layer,
+            **inputs,
+            topk_indices=torch.zeros((n_tok, 8), dtype=torch.int32),
+            q_dcp_replicated=(torch.randn(n_tok, 32, 128), torch.randn(n_tok, 32, 64)),
+        )
+        assert isinstance(got, list if want_list else torch.Tensor)
+    assert weight_calls == [(512, torch.float8_e4m3fn, 128)]
+    assert merge_calls == [256]
+
+
+def test_mla_after_jax_and_fake_after():
+    x = jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.bfloat16)
+    dep = jnp.array([[9.0, 8.0], [7.0, 6.0]], dtype=jnp.bfloat16)
+    out = mla_attention_op._after_jax(x, dep)  # noqa: SLF001
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+    np.testing.assert_array_equal(
+        np.asarray(out, np.float32), np.asarray(x, np.float32)
+    )
+
+    fake_x = torch.empty((4, 8), dtype=torch.bfloat16)
+    fake_dep = torch.empty((2, 3), dtype=torch.float32)
+    fake_out = mla_attention_op._fake_after(fake_x, fake_dep)  # noqa: SLF001
+    assert fake_out.shape == fake_x.shape
+    assert fake_out.dtype == fake_x.dtype
+
+
+def test_fp8_weight_dcp_requires_per_channel_e4m3fn(monkeypatch, caplog):
+    gather_calls = []
+    fake_group = SimpleNamespace(
+        world_size=2,
+        all_gather=lambda t, dim=0: gather_calls.append((t.shape, dim))
+        or torch.cat([t, t], dim=dim),
+    )
+    monkeypatch.setattr(fp8_mod, "get_dcp_group", lambda: fake_group)
+
+    caplog.set_level(logging.WARNING)
+    for quant_cfg in (
+        ("float8_e4m3fn", torch.float8_e4m3fn, 128, True),
+        ("float8_e4m3fn", torch.float8_e4m3fn, None, True),
+        ("float8_e5m2", torch.float8_e5m2, None, False),
+    ):
+        layer = torch.nn.Module()
+        layer.logical_widths = [128]
+        setattr(layer, DCP_ROWS_ATTR, True)
+        w = torch.randn((128, 256)).to(torch.float8_e4m3fn)
+        s = torch.full((1, 2), 0.25)
+        layer.register_parameter("weight", torch.nn.Parameter(w, requires_grad=False))
+        layer.register_parameter(
+            "weight_scale_inv", torch.nn.Parameter(s, requires_grad=False)
+        )
+        fp8_mod._process_fp8_linear_weights(  # noqa: SLF001
+            layer,
+            block_quant=True,
+            weight_block_size=(128, 128),
+            linear_config=None,
+            linear_quant_config=quant_cfg,
+        )
+        assert not hasattr(layer, "weight_dcp")
+        assert not hasattr(layer, "weight_scale_dcp")
+    assert gather_calls == []
+    assert any(
+        "Skipping TPU_DCP_DUPLICATE_O_PROJ replicated FP8 weight" in r.message
+        for r in caplog.records
+    )
 
 
 def test_mla_uv_and_oproj_gates_preserve_bucket_graph_signature(monkeypatch):
@@ -1661,9 +1763,10 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         assert mla.W_UV_dcp_qrep is None
         assert len([r for r in caplog.records if "FP8 o_proj" in r.message]) == 1
 
-        # With eligible W_O_dcp_qrep, PCP=1 gathers W_UV_dcp_qrep while PCP > 1
-        # skips W_UV_dcp_qrep even with TPU_DCP_DUPLICATE_O_PROJ=1.
+        # With eligible W_O_dcp_qrep, PCP=1 gathers W_UV_dcp_qrep (and scale)
+        # while PCP > 1 skips them even with TPU_DCP_DUPLICATE_O_PROJ=1.
         mla.W_O_dcp_qrep, mla.W_O_dcp_qrep_scale = saved_w_o, saved_w_o_scale
+        mla.W_UV_scale = torch.linspace(0.5, 1.5, 2 * 4).reshape(2, 1, 4)
         pcp1_cfg = SimpleNamespace(
             parallel_config=SimpleNamespace(prefill_context_parallel_size=1)
         )
@@ -1673,8 +1776,13 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
             mla._gather_dcp_qrep_weights()
         assert mla.W_O_dcp_qrep is not None
         assert mla.W_UV_dcp_qrep is not None
+        assert mla.W_UV_dcp_qrep_scale is not None
         torch.testing.assert_close(
             mla.W_UV_dcp_qrep, fake_group.all_gather(mla.W_UV.contiguous(), dim=0)
+        )
+        torch.testing.assert_close(
+            mla.W_UV_dcp_qrep_scale,
+            fake_group.all_gather(mla.W_UV_scale.contiguous(), dim=0),
         )
 
         pcp2_cfg = SimpleNamespace(
@@ -1686,6 +1794,7 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
             mla._gather_dcp_qrep_weights()
         assert mla.W_O_dcp_qrep is not None
         assert mla.W_UV_dcp_qrep is None
+        assert mla.W_UV_dcp_qrep_scale is None
 
     # Under pcp_kv_gather=True, forward must not apply uv_first to
     # _forward_pcp_kv_gather output (which has kv_lora_rank, not v_head_dim).

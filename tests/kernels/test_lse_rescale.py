@@ -125,6 +125,8 @@ def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
         assert block == want_block
         assert limit == want_limit
         assert limit <= vmem_bytes * 3 // 4
+        with pytest.raises(ValueError, match="not a multiple of"):
+            lse_rescale_quantize(output, lse, lse, block // 2, "float8_e4m3fn")
 
     # Even block=8 exceeds a tiny VMEM cap -> ValueError.
     monkeypatch.setattr(

@@ -1234,6 +1234,9 @@ class VllmTPUMLAAttention(MLAAttention):
                 and prev_w_o.shape == weight_dcp.shape
                 and prev_w_o.dtype == weight_dcp.dtype
                 and prev_w_o.device == weight_dcp.device
+                and prev_w_o_scale.shape == scale_dcp.shape
+                and prev_w_o_scale.dtype == scale_dcp.dtype
+                and prev_w_o_scale.device == scale_dcp.device
             ):
                 with torch.no_grad():
                     prev_w_o.copy_(weight_dcp)

@@ -151,6 +151,8 @@ class DCPGroupRowParallelLinear(TpuRowParallelLinear):
             tp_size=self.tp_size,
         )
 
+        # Mirrors upstream RowParallelLinear.__init__, deferring this import to
+        # avoid the linear <-> quantization.online.fp8 import cycle.
         from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
         quant_method = self.quant_method
