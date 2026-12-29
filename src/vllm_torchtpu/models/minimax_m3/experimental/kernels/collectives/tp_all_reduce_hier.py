@@ -421,7 +421,10 @@ def all_reduce(
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_hier mode {mode!r} not in {MODES}")
     full = mode == "full"
-    # r5c2-line kernel variants, off by default (same output bits).
+    # Two scheduling variants with the same output bits. early_d2d: XOR peer
+    # order, with the sibling's d2d started before the peers arrive.
+    # cost_est: a flops/bytes cost estimate for XLA's scheduler. The served
+    # settings turn both on; the parser default and agentx-c4 leave them off.
     early_d2d = bool(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D)
     cost_est = bool(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE)
     rows, hidden = x.shape
