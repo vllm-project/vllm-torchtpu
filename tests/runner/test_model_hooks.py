@@ -243,6 +243,13 @@ def test_try_forward_runs_first_and_can_take_the_forward():
     assert declined.model_hooks.calls == [("try_forward", ids)]
 
 
+def test_chunk_start_index_is_unset_before_the_first_chunk():
+    # `try_forward` hooks read the chunk's input-batch row from the runner;
+    # before `_prepare_inputs` has run there is none.
+    runner = object.__new__(TPUModelRunner)
+    assert runner.chunk_start_index is None
+
+
 def test_sample_verify_chunk_can_own_the_chunk():
     owned = torch.zeros(2, 3)
     runner = NS(model_hooks=_Recorder(owned=owned))
