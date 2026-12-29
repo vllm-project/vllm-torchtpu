@@ -452,6 +452,7 @@ def _select_fp8_indexer_jax(
     score_width: int,
     *,
     prefill_chunk_rows: int | None = None,
+    resident_keys: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     layout = PackedFP8Layout(*layout_args)
     tokens, width = q.shape[0], score_width
@@ -617,7 +618,8 @@ def _select_fp8_indexer_jax(
             cache_layout=layout,
             query_start=start if shared else 0,
             query_count=rows,
-            reuse_keys=prefill_chunk_rows is not None,
+            reuse_keys=prefill_chunk_rows is not None
+            and (capacity == key_tile or resident_keys),
             fill_unscored=fill_unscored,
         )
         if group is None:
@@ -794,17 +796,30 @@ def select_fp8_indexer_jax(
     ):
         return _select_fp8_indexer_jax(*arguments, score_width)
 
-    # Preserve score-buffer row boundaries for both widths. Only contexts
-    # covered by one K tile can narrow the scores and retain their keys.
+    # Preserve score-buffer row boundaries for every width. Only contexts
+    # covered by one K tile can narrow the scores; contexts within the
+    # scorer's K buffers keep a request's tiles resident across query tiles,
+    # longer ones prefetch each query tile's tiles.
     live = (requests >= 0) & (requests < page_table.shape[0])
     longest = jnp.where(live, lengths, 0).max()
     grouped = jnp.all(requests[1:] >= requests[:-1])
-    return jax.lax.cond(
-        grouped & (longest <= width),
-        lambda: _select_fp8_indexer_jax(*arguments, width, prefill_chunk_rows=chunk),
-        lambda: _select_fp8_indexer_jax(
-            *arguments, score_width, prefill_chunk_rows=chunk
-        ),
+    resident = PACKED_FP8_MQA_CONFIG.key_buffers * width
+    branch = jnp.where(
+        grouped & (longest <= width), 0, jnp.where(longest <= resident, 1, 2)
+    )
+    return jax.lax.switch(
+        branch,
+        [
+            lambda: _select_fp8_indexer_jax(
+                *arguments, width, prefill_chunk_rows=chunk
+            ),
+            lambda: _select_fp8_indexer_jax(
+                *arguments, score_width, prefill_chunk_rows=chunk, resident_keys=True
+            ),
+            lambda: _select_fp8_indexer_jax(
+                *arguments, score_width, prefill_chunk_rows=chunk
+            ),
+        ],
     )
 
 

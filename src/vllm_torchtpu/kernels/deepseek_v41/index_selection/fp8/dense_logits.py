@@ -237,8 +237,8 @@ class _QueryBlock:
         self.k.load_pages(0, self.k.tile_pages, self.page_slot(0), 0)
         self.k.wait_keys(0)
 
-    def load_keys(self, tile):
-        """Synchronously load one K tile into its slot from its waited table."""
+    def start_keys(self, tile):
+        """Start loading one K tile into its slot; its table must be waited."""
         k = self.k
         page_slot, key_slot = self.page_slot(tile), self.key_slot(tile)
         chunk = next(c for c in (8, 6, 4, 2, 1) if k.tile_pages % c == 0)
@@ -248,7 +248,10 @@ class _QueryBlock:
                 k.load_page(i * chunk + j, page_slot, key_slot)
 
         lax.fori_loop(0, k.tile_pages // chunk, load, None)
-        k.wait_keys(key_slot)
+
+    def load_keys(self, tile):
+        self.start_keys(tile)
+        self.k.wait_keys(self.key_slot(tile))
 
     def prefill(self, i):
         page_slot, key_slot = self.page_slot(i), self.key_slot(i)
@@ -348,11 +351,28 @@ class _QueryBlock:
 
     def step_resident(self, tile, _):
         # Up to key_buffers tiles of one request stay resident across its
-        # query tiles; a group needing more loads every tile and keeps none.
+        # query tiles. A group needing more keeps none: it streams its tiles
+        # through the slots, loading the next tile while scoring this one.
         pl.when(tile + 3 < self.table_tiles)(partial(self.load_table, tile + 3))
-        self.load_table(tile, wait=True)
-        missing = (tile >= self.loaded) | ~self.resident
-        pl.when(missing)(partial(self.load_keys, tile))
+
+        def resident():
+            self.load_table(tile, wait=True)
+            pl.when(tile >= self.loaded)(partial(self.load_keys, tile))
+
+        def streamed():
+            @pl.when(tile == 0)
+            def first():
+                self.load_table(tile, wait=True)
+                self.start_keys(tile)
+
+            self.k.wait_keys(self.key_slot(tile))
+
+            @pl.when(tile + 1 < self.tile_count)
+            def following():
+                self.load_table(tile + 1, wait=True)
+                self.start_keys(tile + 1)
+
+        lax.cond(self.resident, resident, streamed)
         pl.when(tile >= 2)(partial(self.publish, tile - 2, wait=True))
         self.score_tile(tile, False)
         self.publish(tile)
