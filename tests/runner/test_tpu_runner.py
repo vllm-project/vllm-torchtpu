@@ -3312,6 +3312,7 @@ class TestUnifiedReadOffsetMigration:
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = block_size
         runner._mamba_ckpt_window = ckpt_window
+        runner._two_slot_ckpts = False
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
         for name in (
@@ -3658,6 +3659,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _has_mamba_state=False,
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
+        _two_slot_ckpts=False,
         _prefill_ckpt_units=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},
@@ -6278,6 +6280,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         drafter=drafter,
         _async_drafter=drafter,
         _pp_is_last=True,
+        _two_slot_ckpts=False,
         _is_async_drafter=is_async,
         _load_async_drafter=lambda: events.append("draft"),
         _relayout_tables=lambda draft_model: None,
