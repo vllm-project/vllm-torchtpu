@@ -139,6 +139,12 @@ def installed_model_all_reduce() -> str | None:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+def model_all_reduce_impl() -> ModelAllReduce | None:
+    """The `ModelAllReduce` in use (`install_model_all_reduce`), if any: a
+    model may run an all-reduce of that group inside a kernel of its own."""
+    return None if _model_all_reduce is None else _model_all_reduce.impl
+
+
 def _packed_dispatch_reason(
     hidden_states: torch.Tensor, router_logits: torch.Tensor
 ) -> str | None:
