@@ -40,6 +40,13 @@ logger = init_logger(__name__)
 # name-matched list would not.
 KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 
+# Marks a linear layer whose raw `.weight` / `.weight_scale` are consumed by a
+# fused W8A8 kernel bypassing `VllmFp8LinearMethodTPU.apply` (such as pooled-PCP
+# GDN `in_proj_qkvz`). Online FP8 rejects positive `w8a16_max_rows` for marked
+# layers and normalizes inherited `TPU_FP8_LINEAR_W8A16_MAX_ROWS` to 0 so
+# startup validation and logs match execution.
+FUSED_W8A8_CONSUMER_ATTR = "_tpu_fused_w8a8_consumer"
+
 # Idempotence guard, set by the linear method once it has flipped a weight.
 # Not how `apply` picks its contraction -- that keys off the marker above.
 #
