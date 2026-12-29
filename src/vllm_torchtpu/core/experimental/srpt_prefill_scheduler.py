@@ -127,10 +127,13 @@ def load_levels_apply(vllm_config) -> bool:
 # The DP prefill cadence pacing runs on: paced chunks run every PACE_INTERVAL-th
 # lockstep step. A short interval only stretches a long prompt's run of chunk
 # steps over more decoding requests; a long one leaves it in the background of
-# the decodes. On DeepSeek-V4.1 AgentX (DP8, one 2x2x1 host) a replay of
-# client concurrency 64 put the p90 interactivity change at 2: -3 %, 4: +3 %,
-# 8: +9 %, 12: +11 %, 16: +12 %, and p90 E2E latency at +2.4 % from 16 on.
-PACE_INTERVAL = 12
+# the decodes, and gives its chunks more steps to join another prompt's chunk
+# instead of taking a step of their own. On DeepSeek-V4.1 AgentX (DP8, one
+# 2x2x1 host) a replay of client concurrency 64 put p90 E2E latency / p90
+# interactivity, against 12 (8 seeds), at 16: -1.0 / +0.5 %, 20: -0.75 /
+# +1.0 %, 24: -0.75 / +1.3 %; at 20 paced chunks wait 28 % more steps and
+# join another prompt's chunk 27 % more often.
+PACE_INTERVAL = 20
 
 
 def pacing_applies(vllm_config) -> bool:
