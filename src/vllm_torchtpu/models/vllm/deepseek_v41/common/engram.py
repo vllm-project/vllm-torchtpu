@@ -990,6 +990,8 @@ class Engram(upstream.Engram):
         self._staged_views_by_tokens: dict[int, torch.Tensor] = {}
         self._prepared_uploads: dict[int, list[PreparedEngramUpload]] | None = None
         self._active_upload: PreparedEngramUpload | None = None
+        # The next start_prepared_embeddings's slot, picked ahead of its hashes.
+        self._reserved_upload: PreparedEngramUpload | None = None
         # Each upload slot's row gather into its host words (raw_gatherer).
         self._slot_gathers: dict[
             PreparedEngramUpload, Callable[[torch.Tensor], None]
@@ -1065,13 +1067,32 @@ class Engram(upstream.Engram):
             )
         return next(slot for slot in slots if slot is not self._active_upload)
 
+    def reserve_prepared_upload(self, num_tokens: int) -> None:
+        """Pick and free the upload slot of the next ``num_tokens``-row staging.
+
+        It depends on the token count only, so a caller may do it before the
+        step's hashes reach the host; ``start_prepared_embeddings`` then fills it.
+        """
+        if num_tokens > self._host_raw.shape[0]:
+            raise ValueError("Engram hashes exceed the configured staging capacity")
+        upload = self._reserve_upload(num_tokens)
+        upload.acquire()
+        upload.release_consumers()
+        self._reserved_upload = upload
+
+    def drop_reserved_upload(self) -> None:
+        self._reserved_upload = None
+
     def start_prepared_embeddings(
         self, hash_ids: torch.Tensor
     ) -> "PreparedEngramUpload":
         num_tokens = hash_ids.shape[0]
-        if num_tokens > self._host_raw.shape[0]:
-            raise ValueError("Engram hashes exceed the configured staging capacity")
-        upload = self._reserve_upload(num_tokens)
+        if self._reserved_upload is None:
+            self.reserve_prepared_upload(num_tokens)
+        upload, self._reserved_upload = self._reserved_upload, None
+        assert upload is not None
+        if upload.device.shape[0] != num_tokens:
+            raise ValueError("The reserved Engram slot holds another token count")
         packed = upload.acquire().view(torch.uint8)
         gather = self._slot_gathers.get(upload)
         if gather is None:

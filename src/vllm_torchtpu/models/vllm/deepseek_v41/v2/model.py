@@ -427,6 +427,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _stage_engram_hashes: torch.Tensor | None = None
 
     @cached_property
+    def _reserved_engrams(self) -> list:
+        """Engrams holding a slot ``_reserve_engram_uploads`` picked this step."""
+        return []
+
+    @cached_property
     def _window_starts_upload(self) -> dict:
         """Last window-starts upload (TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS)."""
         return {}
@@ -702,6 +707,39 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
         )
 
+    def _reserve_engram_uploads(self, start_layer: int, end_layer: int) -> None:
+        """Pick each segment Engram's upload slot before the step's hashes
+        (gathered lazily, or still pending) reach the host.
+
+        A DP-shared table's node gather keeps the hashes' token count (no
+        collective), so the slot is known ahead of the hash download.
+        """
+        if not self.engram_dp_shared_memory:
+            return
+        step_hashes = self._gathered_engram_hashes
+        hashes = (
+            self._pending_engram_hashes if step_hashes is None else step_hashes.hashes
+        )
+        if hashes is None:
+            return
+        prefetched = self._prefetched_uploads or {}
+        for layer in islice(self.layers, start_layer, end_layer):
+            engram = getattr(layer, "engram", None)
+            if (
+                isinstance(engram, Engram)
+                and _stages_engram_on_host(layer)
+                and engram.embed_tokens.dp_size == 1
+                and engram.layer_hash_index not in prefetched
+            ):
+                engram.reserve_prepared_upload(hashes.shape[0])
+                self._reserved_engrams.append(engram)
+
+    def _drop_engram_reservations(self) -> None:
+        """Forget the slots a failed forward reserved and did not stage."""
+        for engram in self._reserved_engrams:
+            engram.drop_reserved_upload()
+        self._reserved_engrams.clear()
+
     def _stage_engram_layers(
         self,
         start_layer: int,
@@ -933,6 +971,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             self._gathered_engram_hashes = None
             self._pending_engram_hashes = None
             self._stage_engram_hashes = None
+            self._drop_engram_reservations()
         # Match the runner's convention for compiled backends that wrap the
         # model result in a single-element output list.
         if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
@@ -1133,6 +1172,12 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         synchronize_tensors(carry, wait=False)
         self._record_engram_consumers(
             self.start_layer, split if first_split is None else first_split, carry
+        )
+        # The upload slots need no hashes: picked and freed before the hash
+        # download, they leave the download-to-dispatch link to the row
+        # staging and the stage call.
+        self._reserve_engram_uploads(
+            split if first_split is None else first_split, self._ced_boundary
         )
         if self._pending_engram_hashes is not None:
             self._gathered_engram_hashes = self._gather_engram_hashes(
