@@ -28,12 +28,21 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_BATCHED_RPA_FP8_MODE: str = "off"
+    TPU_BATCHED_RPA_DECODE_BLOCK: tuple[int, int, int | None] | None = None
+    TPU_BATCHED_RPA_VERIFY_BLOCK: str | tuple[int, int, int | None] | None = None
+    TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK: tuple[int, int, int | None] | None = None
+    TPU_BATCHED_RPA_TRIM_SCHED_FLUSH: bool = False
     TPU_BATCHED_RPA_COMPACT_LSE: bool = False
+    TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS: bool = False
+    TPU_BATCHED_RPA_MIXED_CACHE_CARRY_ONLY: bool = False
+    TPU_BATCHED_RPA_MIXED_CACHE_QC64: bool = False
     TPU_BATCHED_RPA_Q_RESIDENT: bool = False
     TPU_BATCHED_RPA_HALF_WIDTH_DECODE: bool = False
     TPU_BATCHED_RPA_MERGED_PHASES: bool = False
     TPU_DCP_Q_AG_FP8: bool = False
     TPU_DCP_Q_AG_FP8_DIRECT: bool = False
+    TPU_DCP_Q_AG_FP8_DIRECT_QC64: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
@@ -463,6 +472,47 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
     return _get_positive_int_or_none_env
 
 
+def _parse_rpa_block_tuple(value: str, env_name: str) -> tuple[int, int, int | None]:
+    parts = value.split(",")
+    if len(parts) not in (2, 3) or not all(
+        p.strip().isdigit() and int(p) > 0 for p in parts
+    ):
+        raise ValueError(
+            f"Invalid value '{value}' for {env_name}: expected 'bkv,batch' or "
+            "'bkv,batch,buffers' with positive integers."
+        )
+    bkv = int(parts[0])
+    batch = int(parts[1])
+    buffers = int(parts[2]) if len(parts) == 3 else None
+    return bkv, batch, buffers
+
+
+def _get_batched_rpa_decode_block() -> tuple[int, int, int | None] | None:
+    """Parse TPU_BATCHED_RPA_DECODE_BLOCK as 'bkv,batch' or 'bkv,batch,buffers'."""
+    value = os.getenv("TPU_BATCHED_RPA_DECODE_BLOCK", "").strip()
+    if not value:
+        return None
+    return _parse_rpa_block_tuple(value, "TPU_BATCHED_RPA_DECODE_BLOCK")
+
+
+def _get_batched_rpa_verify_block() -> str | tuple[int, int, int | None] | None:
+    """Parse TPU_BATCHED_RPA_VERIFY_BLOCK as 'window' or 'bkv,batch[,buffers]'."""
+    value = os.getenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "").strip()
+    if not value:
+        return None
+    if value == "window":
+        return value
+    return _parse_rpa_block_tuple(value, "TPU_BATCHED_RPA_VERIFY_BLOCK")
+
+
+def _get_batched_rpa_dcp_new_decode_block() -> tuple[int, int, int | None] | None:
+    """Parse TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK as 'bkv,batch[,buffers]'."""
+    value = os.getenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "").strip()
+    if not value:
+        return None
+    return _parse_rpa_block_tuple(value, "TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK")
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 MoE at TP > 1: reduce-scatter the attention output, run the
     # post-attention norm and router gate on the token shard, and fold the
@@ -497,11 +547,45 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # Opt-in FP8 compute mode for batched RPA ("off", "prefill", or "all").
+    "TPU_BATCHED_RPA_FP8_MODE": env_with_choices(
+        "TPU_BATCHED_RPA_FP8_MODE",
+        "off",
+        ["off", "prefill", "all"],
+        case_sensitive=False,
+    ),
+    # Opt-in decode block of batched RPA as "bkv,batch" or "bkv,batch,buffers".
+    "TPU_BATCHED_RPA_DECODE_BLOCK": _get_batched_rpa_decode_block,
+    # Opt-in verify-window decode block ("window" or "bkv,batch[,buffers]").
+    "TPU_BATCHED_RPA_VERIFY_BLOCK": _get_batched_rpa_verify_block,
+    # Opt-in decode block override ("bkv,batch[,buffers]") scoped strictly to
+    # DCP NEW_TOKENS_ONLY (default unset, keeping CACHE_ONLY and PREFILL untouched).
+    "TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK": _get_batched_rpa_dcp_new_decode_block,
+    # Opt-in live-step trimming on the final RPA schedule HBM flush (default off).
+    "TPU_BATCHED_RPA_TRIM_SCHED_FLUSH": env_bool(
+        "TPU_BATCHED_RPA_TRIM_SCHED_FLUSH", default=False
+    ),
     # Opt-in compact [blks, kv_h * aq, 128] LSE VMEM/HBM buffer (default off).
     # Active only for buckets > 512 tokens whose compact buffer fits within the
     # 2 MiB single-scratch VMEM cap; smaller or oversized buckets use padded LSE.
     "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
         "TPU_BATCHED_RPA_COMPACT_LSE", default=False
+    ),
+    # Opt-in causal/local mask skip on full interior DCP MIXED CACHE_ONLY tiles
+    # (default off).
+    "TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS": env_bool(
+        "TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS", default=False
+    ),
+    # Opt-in carry-only interior specialization for DCP MIXED CACHE_ONLY tiles
+    # (requires TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS; default off).
+    "TPU_BATCHED_RPA_MIXED_CACHE_CARRY_ONLY": env_bool(
+        "TPU_BATCHED_RPA_MIXED_CACHE_CARRY_ONLY", default=False
+    ),
+    # Opt-in bq_c_sz=64 subchunk override for eligible DCP MIXED CACHE_ONLY
+    # log2-FP8 (b2, q512, k512, qc128) tiles to halve live softmax P; requires
+    # TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS and default off.
+    "TPU_BATCHED_RPA_MIXED_CACHE_QC64": env_bool(
+        "TPU_BATCHED_RPA_MIXED_CACHE_QC64", default=False
     ),
     # Opt-in resident query buffer for DECODE when the full query fits in 2x
     # the triple-buffered Q window (default off).
@@ -522,6 +606,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Requires TPU_DCP_Q_AG_FP8=1: pass gathered uint8-viewed E4M3FN queries
     # directly into CACHE_ONLY without widening back to BF16 first.
     "TPU_DCP_Q_AG_FP8_DIRECT": env_bool("TPU_DCP_Q_AG_FP8_DIRECT", default=False),
+    # With TPU_DCP_Q_AG_FP8_DIRECT=1 + TPU_BATCHED_RPA_MIXED_CACHE_QC64=1,
+    # remap default FP8 (768, 768, qc=48) MIXED CACHE_ONLY to (512, 512, qc=64).
+    "TPU_DCP_Q_AG_FP8_DIRECT_QC64": env_bool(
+        "TPU_DCP_Q_AG_FP8_DIRECT_QC64", default=True
+    ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

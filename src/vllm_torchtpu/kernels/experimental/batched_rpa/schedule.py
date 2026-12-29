@@ -373,6 +373,7 @@ def _write_schedule_to_hbm(
     *,
     cfgs: configs.RpaConfigs,
     scalars_only: bool = False,
+    trim_to_live: bool = False,
 ):
     """Writes `num_steps` of metadata from `schedule_smem` to `schedule_hbm`
     at `hbm_offset`, or only the scalar leaves when `scalars_only` is True."""
@@ -392,7 +393,11 @@ def _write_schedule_to_hbm(
             if scalars_only:
                 continue
             write_size = num_steps * element_size
-            write_size = utils.align_to(write_size, 128)
+            if trim_to_live:
+                # Match kernel.py's 1024-element aligned schedule read bound.
+                write_size = jnp.minimum(utils.align_to(write_size, 1024), s.shape[0])
+            else:
+                write_size = utils.align_to(write_size, 128)
             output_offset = hbm_offset_aligned * element_size
         else:
             write_size = h.shape[0]
@@ -498,7 +503,7 @@ def get_end_k_idx(
         return jnp.asarray(num_k)
     end_k_idx_causal = (
         q_offset + q_idx * cfgs.bq_sz + q_sz_task - 1
-    ) // cfgs.bkv_sz + 1
+    ) // cfgs.logical_bkv_sz + 1
     return jnp.minimum(num_k, end_k_idx_causal)
 
 
@@ -510,6 +515,8 @@ def flush_to_hbm(
     dma_sem: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
+    is_final: bool = False,
+    static_flush: bool = False,
 ):
     last_step = utils.align_to(count, cfgs.batch_size)
 
@@ -520,13 +527,24 @@ def flush_to_hbm(
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
     _compute_waits(schedule, 0, last_step // cfgs.batch_size, cfgs=cfgs)
+    # Copy only filled steps (clamped to >= 1 so DMAs stay non-empty);
+    # kernel.py's execute_schedule_chunk only executes up to actual_steps per
+    # chunk (and bref_override._step_guard guards out-of-range pipeline steps).
+    # CPU interpret=True cannot discharge a traced DMA slice size, so keep the
+    # static upper bound under interpret mode.
+    num_write_steps = (
+        cfgs.max_steps_ub
+        if static_flush
+        else jnp.clip(last_step // cfgs.batch_size, 1, cfgs.max_steps_ub)
+    )
     _write_schedule_to_hbm(
         schedule,
         schedule_hbm_ref,
         hbm_offset,
-        cfgs.max_steps_ub,
+        num_write_steps,
         dma_sem,
         cfgs=cfgs,
+        trim_to_live=not static_flush and is_final and cfgs.serve.trim_sched_flush,
     )
 
     return hbm_offset + cfgs.max_steps_ub, 0
@@ -579,6 +597,7 @@ class BaseMetadataComputer:
         self.page_indices_hbm_ref: Any = page_indices_hbm_ref
         self.page_indices_ref: Any = page_indices_ref
         self.page_indices_sem: Any = page_indices_sem
+        self.static_flush = bool(kwargs.get("static_flush", False))
 
     def page_window_idx(self, s_idx):
         """Window holding sequence `s_idx`'s page_indices row."""
@@ -771,6 +790,7 @@ class BaseMetadataComputer:
             carry.hbm_offset,
             self.dma_sem,
             cfgs=self.cfgs,
+            static_flush=self.static_flush,
         )
         return LoopCarry(new_hbm_offset, 0)
 
@@ -806,7 +826,7 @@ class BaseMetadataComputer:
             cfgs=cfgs,
         )
         if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-            start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
+            start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.logical_bkv_sz)
         k_loop_fn = functools.partial(
             self.k_loop,
             s_idx=s_idx,
@@ -842,7 +862,7 @@ class BaseMetadataComputer:
         kv_new_len = kv_new_lens_ref[s_idx]
         k_len = kv_cache_len + kv_new_len
         num_q = pl.cdiv(q_len, self.cfgs.bq_sz)
-        num_k = pl.cdiv(k_len, self.cfgs.bkv_sz)
+        num_k = pl.cdiv(k_len, self.cfgs.logical_bkv_sz)
         win_idx = self.page_window_idx(s_idx)
         win_seqs = self.cfgs.page_window_seqs
 
@@ -917,6 +937,7 @@ def rpa_metadata_schedule_kernel(
     *,
     cfgs: configs.RpaConfigs,
     computer_cls: type[BaseMetadataComputer] = BaseMetadataComputer,
+    static_flush: bool = False,
 ):
     """Generates the HBM-to-VMEM DMA schedule.
 
@@ -965,6 +986,7 @@ def rpa_metadata_schedule_kernel(
         page_indices_hbm_ref=page_indices_hbm_ref,
         page_indices_ref=page_indices_ref,
         page_indices_sem=page_indices_sem,
+        static_flush=static_flush,
     )
     loop_carry = computer.compute(
         cu_q_lens_ref=cu_q_lens_ref,
@@ -986,6 +1008,8 @@ def rpa_metadata_schedule_kernel(
             hbm_offset,
             dma_sem,
             cfgs=cfgs,
+            is_final=True,
+            static_flush=static_flush,
         )
 
     def _flush_scalars_only():
@@ -1031,6 +1055,7 @@ def generate_rpa_metadata(
             rpa_metadata_schedule_kernel,
             cfgs=cfgs,
             computer_cls=computer_cls,
+            static_flush=bool(interpret),
         ),
         out_shape=schedule_hbm.out_shapes(),
         grid_spec=pltpu.PrefetchScalarGridSpec(

@@ -79,12 +79,21 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_GREEDY_TOP_TOKENS` | `False` | Opt-in. Steps whose requests are all greedy, with no logprobs, structured outputs, request below `min_tokens`, or `repetition_penalty`, take the vocabulary-parallel argmax (`LogitsProcessor.get_top_tokens`) instead of gathering the full logits. Model load fails with `NotImplementedError` when no module holds an `lm_head` and a `logits_processor` with `get_top_tokens`, when the logit scale is not positive, when `compute_logits` does more than one `logits_processor(lm_head, hidden_states, lm_head.bias)` call returned unchanged (for example `Gemma4ForConditionalGeneration` with `suppress_tokens`), or under expert-parallel data parallelism with a tensor-parallel LM head. |
 | `TPU_DP_VOCAB_PARALLEL` | `False` | Opt-in. Shards the input embedding and lm_head over every DP x TP rank (the EP group) instead of each DP engine's TP group, cutting their HBM per device by DP x. Needs DP with expert parallelism; ignored, with a warning, under pipeline or context parallelism, speculative decoding, LoRA, pooling or multimodal models, or `TPU_GREEDY_TOP_TOKENS`. |
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
+| `TPU_BATCHED_RPA_FP8_MODE` | `"off"` | Opt-in. Selects FP8xFP8 QK/PV compute with log2-folded softmax scaling in batched RPA (`"off"`, `"prefill"`, or `"all"`). |
+| `TPU_BATCHED_RPA_DECODE_BLOCK` | `None` | Opt-in. Overrides the one-query decode block size in batched RPA as `"bkv,batch"` or `"bkv,batch,buffers"`. |
+| `TPU_BATCHED_RPA_VERIFY_BLOCK` | `None` | Opt-in. Overrides the speculative verify-window decode block size in batched RPA (`"window"` to use the kernel's `decode_query_size` default with `bq_c_sz == bq_sz`, or `"bkv,batch[,buffers]"`). |
+| `TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK` | `None` | Opt-in. Overrides the `NEW_TOKENS_ONLY` decode block size for DCP batched RPA as `"bkv,batch[,buffers]"`. Setting `bkv=512` also activates the 4096-partition 512-token window when eligible. |
+| `TPU_BATCHED_RPA_TRIM_SCHED_FLUSH` | `False` | Opt-in. Trims the final batched RPA schedule HBM flush to live 1024-aligned elements instead of `max_steps_ub`. |
 | `TPU_BATCHED_RPA_COMPACT_LSE` | `False` | Opt-in. Uses a compact `[blks, kv_h * aq, 128]` LSE scratch buffer in DCP batched RPA (`compact_lse="auto"`) for buckets with `total_q_tokens > 512` when the buffer fits within `2 MiB`; smaller or oversized buckets use the padded 5D LSE layout. |
+| `TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS` | `False` | Opt-in. Skips KV stitch, valid-V masking, and QK masks on full interior `MIXED` `CACHE_ONLY` DCP tiles. |
+| `TPU_BATCHED_RPA_MIXED_CACHE_CARRY_ONLY` | `False` | Opt-in. Requires `TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS=1`. Uses carry-only online softmax updates on interior `MIXED` `CACHE_ONLY` DCP tiles without per-step reset selects. |
+| `TPU_BATCHED_RPA_MIXED_CACHE_QC64` | `False` | Opt-in. Requires `TPU_BATCHED_RPA_MIXED_CACHE_SKIP_MASKS=1`. Halves `bq_c_sz` (`128 -> 64`) on eligible `MIXED` `CACHE_ONLY` FP8 tiles. |
 | `TPU_BATCHED_RPA_Q_RESIDENT` | `False` | Opt-in. Keeps the full query tensor in a single resident VMEM buffer across DECODE steps when it fits in `2x` the triple-buffered Q window, avoiding per-step Q DMAs. |
 | `TPU_BATCHED_RPA_HALF_WIDTH_DECODE` | `False` | Opt-in. Executes a half-batch-width DECODE step body when all sequence lanes in the second half of the step are empty (`batch_size >= 2`). |
 | `TPU_BATCHED_RPA_MERGED_PHASES` | `False` | Opt-in. Executes DECODE and MIXED batched RPA phases sequentially inside a single `pallas_call` so shared VMEM/SMEM allocations are reused across phases. |
 | `TPU_DCP_Q_AG_FP8` | `False` | Opt-in. Quantizes GQA `CACHE_ONLY` queries to `float8_e4m3fn` (lossy) before the DCP all-gather when `kv_cache` is `float8_e4m3fn`; `NEW_TOKENS_ONLY` keeps BF16. |
 | `TPU_DCP_Q_AG_FP8_DIRECT` | `False` | Requires `TPU_DCP_Q_AG_FP8=1`. Passes gathered `uint8`-viewed E4M3FN queries directly into the `CACHE_ONLY` kernel instead of widening back to BF16 first; raises `ValueError` when a DCP attention layer initializes or runs forward without `TPU_DCP_Q_AG_FP8=1` (ignored when DCP is inactive). |
+| `TPU_DCP_Q_AG_FP8_DIRECT_QC64` | `True` | With `TPU_DCP_Q_AG_FP8_DIRECT=1` and `TPU_BATCHED_RPA_MIXED_CACHE_QC64=1`, remaps default FP8 `(768, 768, qc=48)` `MIXED` `CACHE_ONLY` tiles to `(512, 512, qc=64)`. |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
 
@@ -225,6 +234,14 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 `--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
+
+### DCP `NEW_TOKENS_ONLY` decode window
+
+`--additional-config '{"tpu_batched_rpa_dcp_new_decode_window": true}'` (default `false`) runs the physical KV window in batched RPA's DCP `NEW_TOKENS_ONLY` `DECODE` pass as a page-aligned `512`-token window while preserving the `4096`-token logical partition. It activates when `pages_per_seq * page_size >= 4096`, `decode_block_sizes` is unset or has `bkv_sz == 512`, `cp_group_size` is set, `attention_scope == NEW_TOKENS_ONLY`, `causal=True`, `sliding_window is None`, `skip_kv_update=False`, `kv_layout == SEQ_ALONG_LANE` (`HND`), `page_size in (128, 256)`, and `decode_query_size <= 8`. A non-bool value fails at startup, and the setting is part of the compile cache key.
+
+### DCP cache-run coalescing
+
+`--additional-config '{"tpu_dcp_cache_run_coalescing": true}'` (default `false`) coalesces intra-manager-block page reads in pooled DCP `DECODE` `CACHE_ONLY` batched RPA when `KVCacheManager` proves contiguous ascending kernel pages per manager block (`R = manager_block_size // kernel_block_size >= 2`) without block-major translation, sliding window, or shared KV layers; otherwise `R` stays `1`. A non-bool value fails at startup, and the setting is part of the compile cache key.
 
 ---
 

@@ -214,10 +214,17 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
 
 
 def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
-    seen: list[tuple[object, jax.Array, object]] = []
+    seen: list[tuple[object, jax.Array, object, object]] = []
 
     def spy_rpa(**kwargs):
-        seen.append((kwargs["compact_lse"], kwargs["queries"], kwargs["out_dtype"]))
+        seen.append(
+            (
+                kwargs["compact_lse"],
+                kwargs["queries"],
+                kwargs["out_dtype"],
+                kwargs.get("q_compute_dtype"),
+            )
+        )
         return kwargs["queries"], kwargs["kv_cache"], jnp.zeros((1, 1))
 
     monkeypatch.setattr(
@@ -249,8 +256,8 @@ def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
     assert [s[0] for s in seen] == [False, "auto"]
     assert all(s[2] == jnp.bfloat16 for s in seen)
 
-    # Also verify direct_fp8_q=True bitcast-reinterprets uint8 bytes as E4M3FN
-    # and requests bfloat16 output (never numeric astype or query dtype output).
+    # Also verify q_is_fp8_u8=True keeps uint8 bytes in HBM and requests
+    # float8_e4m3fn compute + bfloat16 output.
     seen.clear()
     vals = jnp.array([0.0, -0.0, 2.0**-9, 1.0, -3.5, 448.0], dtype=jnp.float8_e4m3fn)
     q_fp8_ref = jnp.broadcast_to(jnp.tile(vals[:4], 32).reshape(1, 1, 128), (1, 2, 128))
@@ -272,13 +279,14 @@ def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
         cp_group_size=2,
         cp_rank_val=0,
         attention_scope=AttentionScope.CACHE_ONLY,
-        direct_fp8_q=True,
+        q_is_fp8_u8=True,
     )
     assert len(seen) == 1
-    compact_arg, got_q, got_out_dtype = seen[0]
+    compact_arg, got_q, got_out_dtype, got_q_compute_dtype = seen[0]
     assert compact_arg == "auto"
-    assert got_q.dtype == jnp.float8_e4m3fn
-    np.testing.assert_array_equal(np.asarray(got_q.view(jnp.uint8)), np.asarray(q_u8))
+    assert got_q.dtype == jnp.uint8
+    assert got_q_compute_dtype == jnp.float8_e4m3fn
+    np.testing.assert_array_equal(np.asarray(got_q), np.asarray(q_u8))
     assert got_out_dtype == jnp.bfloat16
 
 
@@ -293,7 +301,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
 
         def kernel(_cache, query, *args):
             scope = fn.keywords["attention_scope"]
-            calls.append((scope, fn.keywords.get("direct_fp8_q"), query.dtype))
+            calls.append((scope, fn.keywords.get("q_is_fp8_u8"), query.dtype))
             out_dtype = torch.bfloat16 if query.dtype == torch.uint8 else query.dtype
             return (
                 torch.ones(query.shape, dtype=out_dtype),
@@ -315,6 +323,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", False)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", "all")
 
     layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
     get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
@@ -322,7 +331,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
         impl_off.initialize_kernel(layer)
     assert len(built) == 2
-    assert all(not fn.keywords.get("direct_fp8_q") for _, fn, _ in built)
+    assert all(not fn.keywords.get("q_is_fp8_u8") for _, fn, _ in built)
 
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
     built.clear()
@@ -331,7 +340,7 @@ def test_initialize_kernel_prebuilds_direct_fp8_q_for_fullgraph_compile(
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
         impl_on.initialize_kernel(layer)
     assert len(built) == 3  # BF16 cache fallback + direct FP8 cache + shared new.
-    fp8_ops = [b for b in built if b[1].keywords.get("direct_fp8_q") is True]
+    fp8_ops = [b for b in built if b[1].keywords.get("q_is_fp8_u8") is True]
     assert len(fp8_ops) == 1
     assert "_fp8q_" in fp8_ops[0][0]
     assert fp8_ops[0][2] is cp_attention._fake_dcp_fp8q
@@ -391,6 +400,7 @@ def test_initialize_kernel_warns_when_q_ag_fp8_self_disables(
     )
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", True)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", True)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", "all")
 
     get_current_vllm_config().cache_config.kv_cache_layout = "LBNHC"
     impl = _impl(kv_cache_dtype="auto")
@@ -402,4 +412,167 @@ def test_initialize_kernel_warns_when_q_ag_fp8_self_disables(
         impl.initialize_kernel(layer)
     warn_once.assert_called_once()
     assert len(built) == 2
-    assert all(not fn.keywords.get("direct_fp8_q") for fn in built)
+    assert all(not fn.keywords.get("q_is_fp8_u8") for fn in built)
+
+
+def test_dcp_new_decode_block_env_and_registry_isolation(monkeypatch):
+    import inspect
+
+    from torch_tpu._internal.pallas import pallas as pallas_internal
+
+    assert envs.TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK is None
+    monkeypatch.setenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "512,8")
+    assert envs.TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK == (512, 8, None)
+    monkeypatch.setenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "256,8,3")
+    assert envs.TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK == (256, 8, 3)
+    monkeypatch.setenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "0,8")
+    with pytest.raises(ValueError, match="TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK"):
+        _ = envs.TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK
+
+    monkeypatch.setenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "512,8")
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(
+        cp_attention, "_build_dcp_kernel_op", lambda _name, fn, **_kw: fn
+    )
+    cache_fn, new_fn = cp_attention.build_dcp_kernels(
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+        cp_rank=0,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=8,
+        cache_run_ratio=3,
+    )
+    for fn in (cache_fn, new_fn):
+        pallas_internal._verify_signature(
+            inspect.signature(inspect.unwrap(fn), eval_str=True),
+            pallas_internal._get_bound_names(fn),
+        )
+    # CACHE_ONLY untouched (keeps cache_run_ratio=3); NEW_TOKENS_ONLY gets (512, 8).
+    assert cache_fn.keywords["cache_run_ratio"] == 3
+    assert cache_fn.keywords.get("decode_block_bkv") is None
+    assert new_fn.keywords["decode_block_bkv"] == 512
+    assert new_fn.keywords["decode_block_batch"] == 8
+
+    # Changing the NEW override must miss the registry and not reuse the old op.
+    monkeypatch.setenv("TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK", "256,8")
+    cache_fn2, new_fn2 = cp_attention.build_dcp_kernels(
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+        cp_rank=0,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=8,
+        cache_run_ratio=3,
+    )
+    assert cache_fn2 is cache_fn
+    assert new_fn2 is not new_fn
+    assert new_fn2.keywords["decode_block_bkv"] == 256
+    assert new_fn2.keywords["decode_block_batch"] == 8
+
+
+@pytest.mark.parametrize("use_dcp_new_decode_window", [False, True])
+def test_dcp_and_batched_jax_op_signatures_valid(
+    monkeypatch, use_dcp_new_decode_window
+):
+    import functools
+    import inspect
+
+    from torch_tpu._internal.pallas import pallas as pallas_internal
+
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(
+        cp_attention, "_build_dcp_kernel_op", lambda _name, fn, **_kw: fn
+    )
+    cache_fn, new_fn = cp_attention.build_dcp_kernels(
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+        cp_rank=0,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        use_dcp_new_decode_window=use_dcp_new_decode_window,
+    )
+    for fn in (cache_fn, new_fn):
+        pallas_internal._verify_signature(
+            inspect.signature(inspect.unwrap(fn), eval_str=True),
+            pallas_internal._get_bound_names(fn),
+        )
+    raw_sig = inspect.signature(cp_attention._pallas_rpa_kernel_dcp, eval_str=True)
+    assert "use_dcp_new_decode_window" in raw_sig.parameters
+    assert not cache_fn.keywords.get("use_dcp_new_decode_window", False)
+    assert new_fn.keywords["use_dcp_new_decode_window"] is use_dcp_new_decode_window
+
+    batched_fn = functools.partial(
+        attention._pallas_rpa_kernel_batched,
+        mesh=None,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        sliding_window=None,
+        skip_kv_update=False,
+        decode_query_size=4,
+    )
+    pallas_internal._verify_signature(
+        inspect.signature(inspect.unwrap(batched_fn), eval_str=True),
+        pallas_internal._get_bound_names(batched_fn),
+    )
+
+
+def test_dcp_new_decode_window_flag_and_registry_isolation(
+    monkeypatch, cpu_vllm_config_context
+):
+    from vllm_torchtpu.additional_config_flags import (
+        BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY,
+    )
+
+    cfg = get_current_vllm_config()
+    cfg.cache_config.kv_cache_layout = "LBHNC"
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(
+        cp_attention, "_build_dcp_kernel_op", lambda _name, fn, **_kw: fn
+    )
+
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+
+    # Default OFF: no-op (use_dcp_new_decode_window=False).
+    impl_off = _impl()
+    assert impl_off.use_dcp_new_decode_window is False
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_off.initialize_kernel(layer)
+    assert not impl_off.rpa_dcp_cache_kernel.keywords.get(
+        "use_dcp_new_decode_window", False
+    )
+    assert impl_off.rpa_dcp_new_kernel.keywords["use_dcp_new_decode_window"] is False
+
+    # Opt-in ON: CACHE_ONLY stays untouched and reuses cached kernel;
+    # NEW_TOKENS_ONLY gets use_dcp_new_decode_window=True in a distinct slot.
+    cfg.additional_config = {BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY: True}
+    impl_on = _impl()
+    assert impl_on.use_dcp_new_decode_window is True
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_on.initialize_kernel(layer)
+    assert impl_on.rpa_dcp_cache_kernel is impl_off.rpa_dcp_cache_kernel
+    assert impl_on.rpa_dcp_new_kernel is not impl_off.rpa_dcp_new_kernel
+    assert not impl_on.rpa_dcp_cache_kernel.keywords.get(
+        "use_dcp_new_decode_window", False
+    )
+    assert impl_on.rpa_dcp_new_kernel.keywords["use_dcp_new_decode_window"] is True
+
+    # Non-bool value raises loudly.
+    for bad in ("true", 1, None):
+        cfg.additional_config = {BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY: bad}
+        with pytest.raises(ValueError, match=BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY):
+            _impl()

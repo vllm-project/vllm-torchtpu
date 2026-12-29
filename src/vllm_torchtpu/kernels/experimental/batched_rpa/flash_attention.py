@@ -12,12 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 from vllm_torchtpu.kernels.experimental.batched_rpa.schedule import SmemWrapper
+
+_LOG2_E = 1.0 / math.log(2.0)
+# Exact power-of-two scale (2^8 = 256 <= E4M3 max 448) maps softmax P in [0, 1]
+# to [0, 256], avoiding E4M3 subnormal/underflow under strong attention sinks.
+_FP8_P_LOG2_SHIFT = 8.0
+_FP8_P_SCALE = 256.0
 
 
 def flash_attention_qk_softmax(
@@ -28,22 +36,25 @@ def flash_attention_qk_softmax(
     l_prev: jax.Array,  # [KV, TQ, 128]
     is_last_k: SmemWrapper,  # [steps, B]
     *,
-    custom_mask: list[jax.Array],
+    custom_mask: list[jax.Array] | None,
     cfgs: configs.RpaConfigs,
     bq_start: int,
     k_scale: jax.Array | float | None = None,  # [B, KV, S]
+    carry_only: bool = False,
 ):
     """Flash attention kernel."""
     b, k_heads, tq, h_size = q.shape
 
-    if cfgs.serve.scale_q is not None:
-        q = q / cfgs.serve.scale_q
-        if jnp.issubdtype(k.dtype, jnp.floating):
-            dtype_info = jnp.finfo(k.dtype)
-            minval = float(dtype_info.min)
-            maxval = float(dtype_info.max)
-            q = jnp.clip(q, min=minval, max=maxval)
-        q = q.astype(k.dtype)
+    use_log2_fp8_softmax = cfgs.use_log2_fp8_softmax
+
+    if cfgs.serve.scale_q is not None or cfgs.use_fp8_compute:
+        if cfgs.serve.scale_q is not None and float(cfgs.serve.scale_q) != 1.0:
+            q = q / cfgs.serve.scale_q
+        if q.dtype != k.dtype:
+            if jnp.issubdtype(k.dtype, jnp.floating):
+                dtype_info = jnp.finfo(k.dtype)
+                q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
+            q = q.astype(k.dtype)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         s = k.shape[-1]
@@ -63,10 +74,20 @@ def flash_attention_qk_softmax(
         )
     qk = qk.reshape(b, k_heads, tq, s)
 
-    qk *= cfgs.model.sm_scale
+    # Fuse scalar multipliers (sm_scale, static scale_q, static k_scale, and
+    # optional log2(e)) into a single FP32 VPU multiply on qk.
+    scalar_scale = float(cfgs.model.sm_scale)
+    if use_log2_fp8_softmax:
+        scalar_scale *= _LOG2_E
     if cfgs.serve.scale_q is not None:
-        qk *= cfgs.serve.scale_q
-    if k_scale is not None:
+        scalar_scale *= float(cfgs.serve.scale_q)
+    scalar_k_scale = isinstance(k_scale, (int, float))
+    if scalar_k_scale:
+        scalar_scale *= float(k_scale)
+
+    if scalar_scale != 1.0:
+        qk *= scalar_scale
+    if k_scale is not None and not scalar_k_scale:
         qk *= k_scale
 
     # Masks without a query dimension ([KV, 1, S]: the key-position-only
@@ -89,7 +110,7 @@ def flash_attention_qk_softmax(
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
 
-    if not key_only_mask:
+    if custom_mask is not None and not key_only_mask:
         qk_masked = []
         for b_idx in range(cfgs.block.batch_size):
             mask_b = custom_mask[b_idx]
@@ -101,23 +122,36 @@ def flash_attention_qk_softmax(
     alpha_list = []
     m_next_list = []
 
+    exp_fn = jnp.exp2 if use_log2_fp8_softmax else jnp.exp
     for b_idx in range(cfgs.block.batch_size):
         m_curr_b = m_curr[b_idx]
         m_next_b = jnp.maximum(m_prev, m_curr_b)
-        alpha_b = jnp.exp(m_prev - m_next_b)
+        alpha_b = exp_fn(m_prev - m_next_b)
         alpha_list.append(alpha_b)
         m_next_list.append(m_next_b)
-        m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
+        m_prev = (
+            m_next_b
+            if carry_only
+            else jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
+        )
 
     m_next = jnp.stack(m_next_list, axis=0)
-    p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
+    qk_shifted = qk - utils.broadcast_minor(m_next, qk.shape)
+    if use_log2_fp8_softmax:
+        # Add +8.0 after (qk - m_next) <= 0 rather than subtracting from m_next,
+        # so large BF16 m_next (e.g. 2064 where ULP=16) cannot round m_next - 8
+        # down and push the peak past E4M3 max (448). Both l and o scale by 256x
+        # and cancel identically in the final o / l division.
+        p = jnp.exp2(qk_shifted + jnp.asarray(_FP8_P_LOG2_SHIFT, dtype=qk.dtype))
+    else:
+        p = exp_fn(qk_shifted)
     p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
 
     l_next_list = []
     for b_idx in range(cfgs.block.batch_size):
         l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
         l_next_list.append(l_next_b)
-        if cfgs.fuse_accum:
+        if cfgs.fuse_accum and not carry_only:
             # Reset with a select rather than relying on alpha == 0 (since
             # 0 * NaN == NaN). Note: these NaNs are not produced by this kernel
             # itself; they are observed mid-batch during decode when a corrupted
@@ -144,6 +178,7 @@ def flash_attention_pv(
     is_last_k: SmemWrapper,  # [steps, B]
     cfgs: configs.RpaConfigs,
     v_scale: jax.Array | None = None,  # [B, KV, S]
+    carry_only: bool = False,
 ):
     """Flash attention kernel."""
     b, k_heads, tq, s = p.shape
@@ -157,6 +192,14 @@ def flash_attention_pv(
         # We can scale p or v, and because p will be smaller especially for decode
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
+
+    use_fp8_pv = cfgs.use_fp8_compute
+    p_folded_in_softmax = cfgs.use_log2_fp8_softmax
+    if use_fp8_pv:
+        if not p_folded_in_softmax:
+            p = (p * jnp.asarray(_FP8_P_SCALE, dtype=p.dtype)).astype(v.dtype)
+        else:
+            p = p.astype(v.dtype)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]
@@ -174,17 +217,23 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
+    v_scale_scalar = (
+        float(cfgs.serve.scale_v)
+        if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None
+        else 1.0
+    )
+    if use_fp8_pv and not p_folded_in_softmax:
+        v_scale_scalar /= _FP8_P_SCALE
+    if v_scale_scalar != 1.0:
+        pv = pv * v_scale_scalar
     pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
-
-    if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
-        pv *= cfgs.serve.scale_v
 
     o_next_list = []
     for b_idx in range(cfgs.block.batch_size):
         alpha_b = utils.broadcast_minor(alpha_list[b_idx], o_prev.shape)
         o_next_b = alpha_b * o_prev + pv[b_idx]
         o_next_list.append(o_next_b)
-        if cfgs.fuse_accum:
+        if cfgs.fuse_accum and not carry_only:
             # Same select reset as l_prev in flash_attention_qk_softmax.
             o_prev = jnp.where(is_last_k[step, b_idx], 0.0, o_next_b)
         else:
@@ -192,3 +241,22 @@ def flash_attention_pv(
     o_next = jnp.stack(o_next_list, axis=0)
 
     return o_next, o_prev
+
+
+def compute_lse(
+    batch_m: jax.Array,
+    batch_l: jax.Array,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """Computes natural-log unscaled LSE from running softmax (m, l) state."""
+    if cfgs.use_log2_fp8_softmax:
+        # batch_m is in log2 units and batch_l is scaled by _FP8_P_SCALE;
+        # convert once per sequence back to unscaled natural-log LSE.
+        ln2 = jnp.asarray(math.log(2.0), dtype=jnp.float32)
+        log_p_scale = jnp.asarray(math.log(_FP8_P_SCALE), dtype=jnp.float32)
+        return (
+            batch_m.astype(jnp.float32) * ln2
+            + jnp.log(jnp.maximum(batch_l.astype(jnp.float32), 1e-9))
+            - log_p_scale
+        )
+    return batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))

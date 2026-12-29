@@ -130,7 +130,7 @@ def calculate_and_store_out(
 
     def _stage_lse(b_idx: int, batch_m: jax.Array, batch_l: jax.Array):
         assert lse_o_vref is not None
-        lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+        lse_val = flash_attention.compute_lse(batch_m, batch_l, cfgs)
         if (
             cfgs.aligned_num_q_heads_per_kv_head
             != cfgs.aligned_num_q_heads_per_kv_head_out
@@ -380,7 +380,8 @@ def fetch_stitch_metadata(
         s_idx = schedule_ref.s_idx[step, b_idx]
         is_valid = s_idx != -1
         k_idx = schedule_ref.k_idx[step, b_idx]
-        k_id = jnp.where(is_valid, k_idx * cfgs.bkv_sz, 0)
+        k_origin = k_idx if cfgs.use_dcp_new_partition_window else k_idx * cfgs.bkv_sz
+        k_id = jnp.where(is_valid, k_origin, 0)
         kv_cache_len_val = jnp.where(is_valid, kv_cache_lens_ref[s_idx], 0)
         kv_new_len_val = jnp.where(is_valid, kv_new_lens_ref[s_idx], 0)
         q_end = jnp.where(is_valid, cu_q_lens_ref[s_idx + 1], 0)
@@ -442,7 +443,8 @@ def fetch_compute_metadata(
         is_valid = s_idx != -1
         q_idx = schedule_ref.q_idx[step, b_idx]
         k_idx = schedule_ref.k_idx[step, b_idx]
-        k_id = jnp.where(is_valid, k_idx * cfgs.bkv_sz, 0)
+        k_origin = k_idx if cfgs.use_dcp_new_partition_window else k_idx * cfgs.bkv_sz
+        k_id = jnp.where(is_valid, k_origin, 0)
         q_offset = jnp.where(is_valid, q_offsets_ref[s_idx], 0)
 
         # Causal base offset: K_base - Q_base
@@ -535,6 +537,130 @@ def generate_mask(
     return masks
 
 
+def _load_seq_along_lane_side(
+    kv_in_vref: jax.Ref,
+    *,
+    is_v: bool,
+    cfgs: configs.RpaConfigs,
+    step_meta: ComputeMetadata,
+    stitch_meta: StitchMetadata,
+    masked: bool,
+) -> jax.Array:
+    pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+    head_offset = 1 if is_v else 0
+    token = (
+        lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
+        if (is_v and masked and cfgs.serve.mask_invalid_v)
+        else None
+    )
+    out_b = []
+    for b_idx in range(cfgs.batch_size):
+        valid = (
+            _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+            if token is not None
+            else None
+        )
+        heads = []
+        for kv_head in range(cfgs.model.num_kv_heads):
+            head_slot = kv_head * 2 + head_offset
+            if cfgs.cache_run_coalesced:
+                pages = []
+                for p_i in range(cfgs.bkv_p):
+                    p_ref = kv_in_vref.at[b_idx, p_i, head_slot].bitcast(jnp.uint32)
+                    pages.append(
+                        utils.strided_load(
+                            p_ref.reshape(-1, cfgs.serve.page_size), 0, pack_dim, 1
+                        )
+                    )
+                head_u32 = jnp.concatenate(pages, axis=1)
+            else:
+                h_slice = kv_in_vref.at[b_idx, head_slot].bitcast(jnp.uint32)
+                head_u32 = utils.strided_load(
+                    h_slice.reshape((-1, cfgs.kv_vmem_lanes)), 0, pack_dim, 1
+                )
+            if valid is not None:
+                # HND packs channels of one token together. Mask the words
+                # before unpacking, including any co-located V scale channels.
+                head_u32 = jnp.where(
+                    valid,
+                    head_u32[:, : cfgs.bkv_sz],
+                    jnp.zeros_like(head_u32[:, : cfgs.bkv_sz]),
+                )
+            if cfgs.serve.dtype_kv == jnp.uint8:
+                heads.append(
+                    pltpu.bitcast(head_u32, jnp.float4_e2m1fn)[:, : cfgs.bkv_sz]
+                )
+            else:
+                heads.append(
+                    pltpu.bitcast(head_u32, cfgs.serve.dtype_kv)[
+                        :, : cfgs.bkv_sz
+                    ].reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)
+                )
+        out_b.append(jnp.stack(heads, axis=0))
+    return jnp.stack(out_b, axis=0)
+
+
+def _skips_masks_on_interior_blocks(cfgs: configs.RpaConfigs) -> bool:
+    """Whether a full cache block implies all-true masks for this config."""
+    decode_ok = (
+        cfgs.serve.skip_interior_masks
+        and cfgs.mode == configs.RpaCase.DECODE
+        and cfgs.model.causal
+        and cfgs.model.sliding_window is None
+        and cfgs.serve.attention_scope
+        in (configs.AttentionScope.FULL, configs.AttentionScope.CACHE_ONLY)
+        and not cfgs.serve.skip_kv_update
+    )
+    return decode_ok or cfgs.use_mixed_cache_skip_masks
+
+
+def _defers_v_load(cfgs: configs.RpaConfigs) -> bool:
+    """Whether single-chunk decode/verify defers V load until PV matmul."""
+    return (
+        cfgs.serve.defer_v_load
+        and cfgs.mode == configs.RpaCase.DECODE
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and cfgs.bq_c_sz >= cfgs.bq_sz
+        and not cfgs.serve.per_token_scale
+    )
+
+
+def _is_interior_block(
+    step: jax.Array | int,
+    schedule_ref: schedule.RpaSchedule,
+    stitch_meta: StitchMetadata,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """Whether every lane in ``step`` is a full unmasked interior cache tile."""
+    if not cfgs.use_mixed_cache_skip_masks:
+        return functools.reduce(
+            jnp.logical_and,
+            [
+                (c == cfgs.bkv_sz) & (n == 0)
+                for c, n in zip(
+                    stitch_meta.bkv_sz_frm_cache, stitch_meta.bkv_sz_frm_new
+                )
+            ],
+        )
+    preds = []
+    for b_idx, (c, n) in enumerate(
+        zip(stitch_meta.bkv_sz_frm_cache, stitch_meta.bkv_sz_frm_new)
+    ):
+        s_idx = schedule_ref.s_idx[step, b_idx]
+        _, q_sz = schedule_ref.get_dma_q(step, b_idx)
+        is_last_k = schedule_ref.is_last_k[step, b_idx]
+        do_wb = schedule_ref.do_writeback[step, b_idx]
+        preds.append(
+            (s_idx != -1)
+            & (q_sz > 0)
+            & (c == cfgs.bkv_sz)
+            & (n == 0)
+            & (is_last_k == 0)
+            & (do_wb == 0)
+        )
+    return functools.reduce(jnp.logical_and, preds)
+
+
 def rpa_body(
     step: jax.Array,
     slot: int | jax.Array,
@@ -581,7 +707,57 @@ def rpa_body(
         kv_new_lens_ref,
         cfgs=cfgs,
     )
+    attend = functools.partial(
+        _attend,
+        step,
+        q_vref,
+        kv_in_vref,
+        o_vref,
+        lse_o_vref,
+        schedule_ref,
+        m_scratch_ref,
+        l_scratch_ref,
+        acc_scratch_ref,
+        q_offsets_ref=q_offsets_ref,
+        kv_cache_lens_ref=kv_cache_lens_ref,
+        stitch_meta=stitch_meta,
+        cfgs=cfgs,
+        start_next_fetch=start_next_fetch,
+        start_kv_writeback=start_kv_writeback,
+        q_resident=q_resident,
+    )
+    if _skips_masks_on_interior_blocks(cfgs):
+        interior = _is_interior_block(step, schedule_ref, stitch_meta, cfgs)
+        lax.cond(
+            interior,
+            functools.partial(attend, masked=False),
+            functools.partial(attend, masked=True),
+        )
+    else:
+        attend(masked=True)
 
+
+def _attend(
+    step: jax.Array,
+    q_vref: jax.Ref,
+    kv_in_vref: jax.Ref,
+    o_vref: jax.Ref,
+    lse_o_vref: jax.Ref | None,
+    schedule_ref: schedule.RpaSchedule,
+    m_scratch_ref: jax.Ref,
+    l_scratch_ref: jax.Ref,
+    acc_scratch_ref: jax.Ref,
+    *,
+    q_offsets_ref: jax.Ref,
+    kv_cache_lens_ref: jax.Ref,
+    stitch_meta: StitchMetadata,
+    cfgs: configs.RpaConfigs,
+    start_next_fetch: Callable[[], None],
+    start_kv_writeback: Callable[[], None],
+    masked: bool,
+    q_resident: bool = False,
+):
+    """Steps 2-4 of one pipeline step; `masked=False` skips stitch and masks."""
     always_true = kv_cache_lens_ref[0] >= 0
 
     # This conditional always executes. We create a basic block boundary here so:
@@ -594,6 +770,8 @@ def rpa_body(
     @pl.when(always_true)
     @jax.named_scope("stitch_and_issue_writeback")
     def _kv_store_fence():
+        if not masked or cfgs.cache_run_coalesced:
+            return
         if (
             cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
             and cfgs.stitches_new_kv
@@ -671,60 +849,31 @@ def rpa_body(
     k_b = []
     v_b = []
 
+    defer_v = _defers_v_load(cfgs)
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
-        token = (
-            lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
-            if cfgs.serve.mask_invalid_v
-            else None
+        k = _load_seq_along_lane_side(
+            kv_in_vref,
+            is_v=False,
+            cfgs=cfgs,
+            step_meta=step_meta,
+            stitch_meta=stitch_meta,
+            masked=masked,
         )
-        for b_idx in range(cfgs.batch_size):
-            valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
-                if token is not None
-                else None
+        v = (
+            None
+            if defer_v
+            else _load_seq_along_lane_side(
+                kv_in_vref,
+                is_v=True,
+                cfgs=cfgs,
+                step_meta=step_meta,
+                stitch_meta=stitch_meta,
+                masked=masked,
             )
-            ks = []
-            vs = []
-            for kv_head in range(cfgs.model.num_kv_heads):
-                k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
-                v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
-
-                target_shape = (-1, cfgs.kv_vmem_lanes)
-                k_head_ref = k_slice.reshape(target_shape)
-                v_head_ref = v_slice.reshape(target_shape)
-
-                # Load as uint32 to avoid dtype conversion during strided load
-                k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
-                if valid is not None:
-                    # HND packs channels of one token together. Mask the words
-                    # before unpacking, including any co-located V scale channels.
-                    v_head_u32 = jnp.where(
-                        valid,
-                        v_head_u32[:, : cfgs.bkv_sz],
-                        jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
-                    )
-
-                if cfgs.serve.dtype_kv == jnp.uint8:
-                    fp4 = jnp.float4_e2m1fn
-                    k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
-                    v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
-                    ks.append(k_head)
-                    vs.append(v_head)
-                else:
-                    k_head_loaded = pltpu.bitcast(k_head_u32, cfgs.serve.dtype_kv)
-                    v_head_loaded = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)
-                    k_head = k_head_loaded[:, : cfgs.bkv_sz]
-                    v_head = v_head_loaded[:, : cfgs.bkv_sz]
-                    ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-                    vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-
-            k_b.append(jnp.stack(ks, axis=0))
-            v_b.append(jnp.stack(vs, axis=0))
+        )
     else:
         token = None
-        if cfgs.serve.mask_invalid_v:
+        if masked and cfgs.serve.mask_invalid_v:
             token = lax.broadcasted_iota(
                 jnp.int32, (cfgs.bkv_sz, cfgs.aligned_kv_head_dim), 0
             )
@@ -756,13 +905,81 @@ def rpa_body(
             k_b.append(k)
             v_b.append(v)
 
-    # Stack to (batch, num_heads, bkv_sz, num_lanes)
-    k = jnp.stack(k_b, axis=0)
-    v = jnp.stack(v_b, axis=0)
+        # Stack to (batch, num_heads, bkv_sz, num_lanes)
+        k = jnp.stack(k_b, axis=0)
+        v = jnp.stack(v_b, axis=0)
 
-    k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+    if defer_v:
+        k, _, k_scale, _ = get_scale_factors(k, k, cfgs=cfgs)
+        v_scale = None
+    else:
+        assert v is not None
+        k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
 
     # Step 3: Perform compute.
+    carry_only = cfgs.use_mixed_cache_carry_only and not masked
+    if carry_only:
+        prev_p = prev_alpha_list = prev_q_slice = None
+        for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
+            bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
+            q_start = bq_start * cfgs.aligned_num_q_heads_per_kv_head
+            q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
+            q_slice = slice(q_start, q_end)
+
+            q_chunk = cast(jax.Array, q)[:, :, q_slice]
+            p, alpha_list, _, _, m_carry, l_carry = (
+                flash_attention.flash_attention_qk_softmax(
+                    step,
+                    q_chunk,
+                    k,
+                    m_scratch_ref[:, q_slice],
+                    l_scratch_ref[:, q_slice],
+                    schedule_ref.is_last_k,
+                    custom_mask=None,
+                    cfgs=cfgs,
+                    bq_start=bq_start,
+                    k_scale=k_scale,
+                    carry_only=True,
+                )
+            )
+            m_scratch_ref[:, q_slice] = m_carry
+            l_scratch_ref[:, q_slice] = l_carry
+
+            if prev_p is not None:
+                assert v is not None
+                _, o_carry = flash_attention.flash_attention_pv(
+                    prev_p,
+                    v,
+                    cast(list[jax.Array], prev_alpha_list),
+                    acc_scratch_ref[:, prev_q_slice],
+                    step,
+                    schedule_ref.is_last_k,
+                    cfgs=cfgs,
+                    # pyrefly: ignore[bad-argument-type]
+                    v_scale=v_scale,
+                    carry_only=True,
+                )
+                acc_scratch_ref[:, prev_q_slice] = o_carry
+
+            prev_p = p
+            prev_alpha_list = alpha_list
+            prev_q_slice = q_slice
+
+        assert prev_p is not None and v is not None
+        _, o_carry = flash_attention.flash_attention_pv(
+            prev_p,
+            v,
+            cast(list[jax.Array], prev_alpha_list),
+            acc_scratch_ref[:, prev_q_slice],
+            step,
+            schedule_ref.is_last_k,
+            cfgs=cfgs,
+            # pyrefly: ignore[bad-argument-type]
+            v_scale=v_scale,
+            carry_only=True,
+        )
+        acc_scratch_ref[:, prev_q_slice] = o_carry
+        return
     m_val = m_scratch_ref[...]
     l_val = l_scratch_ref[...]
     acc_val = acc_scratch_ref[...]
@@ -778,17 +995,21 @@ def rpa_body(
         q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
         q_slice = slice(q_start, q_end)
 
-        custom_mask = generate_mask(
-            shape=(
-                cfgs.batch_size,
-                cfgs.model.num_kv_heads,
-                q_end - q_start,
-                cfgs.bkv_sz,
-            ),
-            bq_start=bq_start,
-            step_meta=step_meta,
-            stitch_meta=stitch_meta,
-            cfgs=cfgs,
+        custom_mask = (
+            generate_mask(
+                shape=(
+                    cfgs.batch_size,
+                    cfgs.model.num_kv_heads,
+                    q_end - q_start,
+                    cfgs.bkv_sz,
+                ),
+                bq_start=bq_start,
+                step_meta=step_meta,
+                stitch_meta=stitch_meta,
+                cfgs=cfgs,
+            )
+            if masked
+            else None
         )
 
         p, alpha_list, m_next, l_next, m_carry, l_carry = (
@@ -812,6 +1033,7 @@ def rpa_body(
         l_new_list.append(l_next)
 
         if prev_p is not None:
+            assert v is not None
             o_next, o_carry = flash_attention.flash_attention_pv(
                 prev_p,
                 v,
@@ -829,7 +1051,16 @@ def rpa_body(
         prev_alpha_list = alpha_list
         prev_q_slice = q_slice
 
-    assert prev_p is not None
+    if defer_v:
+        v = _load_seq_along_lane_side(
+            kv_in_vref,
+            is_v=True,
+            cfgs=cfgs,
+            step_meta=step_meta,
+            stitch_meta=stitch_meta,
+            masked=masked,
+        )
+    assert prev_p is not None and v is not None
     o_next, o_carry = flash_attention.flash_attention_pv(
         prev_p,
         v,
@@ -964,6 +1195,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += f"-sw{cfgs.model.sliding_window}"
     if not cfgs.model.causal:
         name += "-nc"
+    if cfgs.cache_run_coalesced:
+        name += f"-cr{cfgs.serve.cache_run_ratio}"
     return name
 
 
