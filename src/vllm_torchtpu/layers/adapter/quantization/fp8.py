@@ -136,6 +136,13 @@ logger = init_logger(__name__)
 
 _PROCESSED_ATTR = "_already_called_process_weights_after_loading"
 
+# Per-layer stack of pre-quantized `(x_q_u8, x_scale_f32)` activations pushed
+# around `mlp.experts(...)` in `qwen3_5_patch` when
+# `TPU_SHARED_EXPERT_PREQUANT_FP8=1` so `SharedExperts.gate_up_proj` reuses the
+# already-quantized FP8 rows instead of re-quantizing bf16 hidden states.
+_ACTIVE_SHARED_PREQUANT: list[tuple[torch.Tensor, torch.Tensor]] = []
+SHARED_EXPERT_PREQUANT_ATTR = "_tpu_shared_expert_prequant_enabled"
+
 
 def _first_processing_call(layer: torch.nn.Module) -> bool:
     """vLLM's layerwise loader processes a layer, then calls again after loading."""
@@ -1877,6 +1884,29 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
                 if fence is not None:
                     x = fence(x)
+                if (
+                    envs.TPU_SHARED_EXPERT_PREQUANT_FP8
+                    and bias is None
+                    and _ACTIVE_SHARED_PREQUANT
+                    and getattr(layer, SHARED_EXPERT_PREQUANT_ATTR, False)
+                    and x.ndim == 2
+                    and x.shape[0] > int(self.w8a16_max_rows or 0)
+                    and weight.dtype == torch.float8_e4m3fn
+                    and layer.weight_scale.ndim == 1
+                    and (
+                        getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+                        or getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+                    )
+                ):
+                    x_q, x_scale = _ACTIVE_SHARED_PREQUANT[-1]
+                    if (
+                        x_q.shape == x.shape
+                        and x_q.dtype == torch.uint8
+                        and x_scale.dtype == torch.float32
+                    ):
+                        return fp8_linear_op.prequantized_fp8_matmul(
+                            x_q, x_scale, weight, layer.weight_scale
+                        )
                 out = quantized_matmul(
                     x,
                     weight,
