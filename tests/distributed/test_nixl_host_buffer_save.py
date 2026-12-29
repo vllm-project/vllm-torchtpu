@@ -100,6 +100,9 @@ def test_patched_saves_the_whole_table_once_on_the_completing_step(patched):
     assert _step(scheduler, req, 2, None, new=False) == [1, 2]
     assert "r" not in scheduler._reqs_need_save
     assert scheduler._tpu_save_block_ids == {}
+    # Decode steps keep scheduling the request, which no longer waits to save.
+    assert _step(scheduler, req, 1, [3], new=False) is None
+    assert scheduler._tpu_save_block_ids == {}
 
 
 def test_patched_accumulates_new_blocks_and_takes_a_resumed_full_table(patched):

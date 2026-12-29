@@ -80,15 +80,15 @@ def _build_save_meta(self: Any, meta: Any, scheduler_output: Any) -> None:
         self._reqs_need_save.pop(req_id)
 
 
-def patch_nixl_host_buffer_save(vllm_config: "VllmConfig | None" = None) -> bool | None:
+def patch_nixl_host_buffer_save(vllm_config: "VllmConfig | None" = None) -> None:
     """Replace ``_build_save_meta`` when NixlConnector is the KV connector."""
     # Workers enter their stages without a config, and only the engine core's
     # scheduler builds save metadata.
     if vllm_config is None:
-        return None
+        return
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None or kv_transfer_config.kv_connector != "NixlConnector":
-        return None
+        return
     # Imported only here: importing the nixl package loads the native NIXL agent.
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
         NixlBaseConnectorScheduler,
@@ -96,7 +96,7 @@ def patch_nixl_host_buffer_save(vllm_config: "VllmConfig | None" = None) -> bool
 
     current = NixlBaseConnectorScheduler._build_save_meta
     if getattr(current, _PATCH_FLAG, False):
-        return None
+        return
     sha = source_sha256(current)
     if sha != BUILD_SAVE_META_SHA256:
         raise RuntimeError(
@@ -111,4 +111,3 @@ def patch_nixl_host_buffer_save(vllm_config: "VllmConfig | None" = None) -> bool
         "Applied TPU patch: NixlConnector host-buffer prefills save every block once, "
         "after their last chunk."
     )
-    return None
