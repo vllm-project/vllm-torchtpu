@@ -1004,6 +1004,18 @@ def _attend_step(
     def wait(req):
         run(copies(req, islot(req)), "wait")
 
+    def wait_full(req):
+        # A live request with a full query block (`copies`): one wait per
+        # semaphore, for the bytes of all its copies.
+        slot = islot(req)
+        pltpu.make_async_copy(
+            kv_hbm.at[pl.ds(0, num_cols)], buf.at[slot], sem.at[slot]
+        ).wait()
+        if not in_vmem:
+            pltpu.make_async_copy(
+                q_hbm.at[pl.ds(0, q_block)], q_buf.at[slot], q_sem.at[slot]
+            ).wait()
+
     def rows_out(req, src):
         if in_vmem:
             return []
@@ -1098,18 +1110,15 @@ def _attend_step(
         return int(off.min()), int(off.max())
 
     def trim_ok(r):
+        """With `tail_only(r)` (rows before keys - tail >= bare_end cached):
+        the last page holds no cached key and the first row past the first
+        page is seen by every token of a full query block."""
         cache_len = cache_ref[r]
         first_seen = cache_len - (sliding_window - 1)
-        base = [blocks_ref[r * num_cols + c] * page_size for c in range(num_cols)]
+        second = blocks_ref[r * num_cols + 1] * page_size + lane_span(0, 1)[0]
         ok = qlen_ref[r] == q_block
-        ok &= base[num_cols - 1] + lane_span(0, page_rows)[0] >= cache_len
-        for c in range(1, num_cols):
-            lo, hi = c * page_rows, min((c + 1) * page_rows, bare_end)
-            if lo < hi:
-                first, last = lane_span(lo - c * page_rows, hi - c * page_rows)
-                ok &= base[c] + first >= first_seen + q_block - 1
-                ok &= base[c] + last < cache_len
-        return ok
+        ok &= functools.reduce(jnp.maximum, cached_rows(r)) <= kept
+        return ok & (second >= first_seen + q_block - 1)
 
     def mask_values(j):
         """Zeroes the value entries of the uncached keys of request ``j``
@@ -1327,7 +1336,8 @@ def _attend_step(
     @pl.when(every)
     def _():
         for req in step_reqs:
-            wait(req)
+            # trim_ok: every request is live with a full query block.
+            (wait_full if trim else wait)(req)
         if work is attend and trim:
             # Each request's PV waits for its scores' max; the other
             # requests' QK^T fill the MXUs meanwhile.
