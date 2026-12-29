@@ -232,6 +232,8 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["plugin_load"] == [
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
+        "register_hy_v4_flash_config",
+        "register_dfly_method",
         "install_device_ids_patch",
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]

@@ -528,6 +528,22 @@ def test_active_needs_installed_settings(monkeypatch):
     assert settings.active() is served
 
 
+def test_the_runner_setup_installs_the_configs_settings(monkeypatch):
+    from vllm_torchtpu.models import hy_v4_flash
+    from vllm_torchtpu.models.hy_v4_flash import hooks
+
+    calls = []
+    monkeypatch.setattr(hooks, "register_cache_key", lambda: calls.append("key"))
+    monkeypatch.setattr(settings, "_active", None)
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", f"{_FLAG}=true")
+    config = _config({"profile": "agent"})
+    resolved = settings.resolve(config)
+
+    hy_v4_flash._setup_runner(config)
+
+    assert settings.active() == resolved and calls == ["key"]
+
+
 def test_the_section_is_part_of_the_compile_cache_key():
     from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 

@@ -218,6 +218,19 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # Register the Hy4-Flash HF config with transformers AutoConfig before
+    # any ModelConfig is parsed; kept out of models/hy_v4_flash.register() so
+    # that hook stays framework-free.
+    Patch(
+        "vllm_torchtpu.models.hy_v4_flash.config:register_hy_v4_flash_config",
+        ("plugin_load",),
+    ),
+    # Hy4-Flash's DFly drafter as `--speculative-config '{"method": "dfly"}'`,
+    # registered in every process before any speculative config is parsed.
+    Patch(
+        "vllm_torchtpu.models.hy_v4_flash.dfly_config:register_dfly_method",
+        ("plugin_load",),
+    ),
     # Before create_engine_config resolves --device-ids.
     Patch(
         "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
