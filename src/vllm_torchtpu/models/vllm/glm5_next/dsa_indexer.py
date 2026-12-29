@@ -26,6 +26,7 @@ from __future__ import annotations
 from functools import cache
 from typing import Any, cast
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -34,6 +35,7 @@ from torch import nn
 from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from vllm_torchtpu.distributed.ep_mesh import _ep_mesh_order
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
 from vllm_torchtpu.layers.adapter.custom_ops.glm53_dsa_indexer_op import (
     Glm53DsaIndexerSpec,
@@ -72,6 +74,31 @@ def _tp_world_mesh(axis_name: str) -> Mesh | None:
     from torch.tpu.pallas import get_pallas_mesh
 
     return get_pallas_mesh(axis_names=(axis_name,))
+
+
+def tp_row_mesh(axis_name: str) -> tuple[Mesh, int] | None:
+    """The TP world mesh in the device order of ``build_ep_mesh``, and this
+    rank's position on it; None when there is no TP world mesh.
+
+    torch_tpu compiles every Pallas kernel of a module under one
+    DeviceAssignment, so the indexer's ``shard_map`` takes the EP mesh's order
+    (``_ep_mesh_order``): beside the fused MoE decode kernel's EP mesh, a
+    torch-rank-ordered mesh fails to compile.
+    """
+    if not dist.is_initialized():
+        return None
+    return _tp_row_mesh(axis_name)
+
+
+@cache
+def _tp_row_mesh(axis_name: str) -> tuple[Mesh, int] | None:
+    ranked = _tp_world_mesh(axis_name)
+    if ranked is None:
+        return None
+    devices = list(ranked.devices.flat)  # position r holds torch rank r
+    order = _ep_mesh_order(tuple(int(d.id) for d in devices))
+    mesh = Mesh(np.asarray([devices[r] for r in order]), axis_names=(axis_name,))
+    return mesh, order.index(dist.get_rank())
 
 
 INDEXER_CHECKPOINT_TENSORS = (
@@ -160,7 +187,8 @@ class Glm53DsaIndexer(nn.Module):
             max_model_len=max_model_len,
             query_size=layout.num_speculative_tokens + 1,
         )
-        row_mesh = tp_world_mesh(_ROW_AXIS)
+        row = tp_row_mesh(_ROW_AXIS)
+        row_mesh = None if row is None else row[0]
         self.indexer_op = build_glm53_dsa_indexer_op(
             prefix, self.spec, row_mesh=row_mesh
         )
@@ -168,9 +196,7 @@ class Glm53DsaIndexer(nn.Module):
         self.row_index: torch.Tensor | None
         self.register_buffer(
             "row_index",
-            None
-            if row_mesh is None
-            else torch.tensor([dist.get_rank()], dtype=torch.int32),
+            None if row is None else torch.tensor([row[1]], dtype=torch.int32),
             persistent=False,
         )
         self._wp_fp32: torch.Tensor | None = None
