@@ -147,6 +147,7 @@ A model directory can turn `tpu_cpu_pinning` on by default for its architectures
 | `TPU_ATTN_MOE_OVERLAP` | `False` | Overlaps Qwen3.5 MoE post-attention norm and router gate with TP collectives on token buckets >= 8 MiB per rank. |
 | `TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER` | `False` | Requires `TPU_ATTN_MOE_OVERLAP=True` (`PP=1`). TP-overlap path only (separate from DP/PCP `TPU_MOE_FP8_ALL_GATHER`): keeps the overlapped residual sharded across layers via post-MoE `reduce-scatter` and quantizes pre-attention and pre-MoE TP all-gathers to per-row `fp8` with `float32` scales. Off by default pending accuracy validation on non-FP8 `bfloat16` checkpoints and long-context evaluations. Applies only to token buckets at or above the overlap threshold (8 MiB per TP rank; e.g., 8192 tokens at hidden size 4096, `bfloat16`, `TP8`), so a request's output can differ with the batch it shares. |
 | `TPU_MOE_ROUTER_TOPK` | `"rowmax"` | MoE router top-k kernel implementation (`"rowmax"` or standard top-k). |
+| `TPU_GATE_LINEAR_BF16_K_MAJOR` | `False` | Opt-in. Stores bias-free `bfloat16` MoE router gate weights in K-major `[H, E]` layout via `VllmUnquantizedLinearMethod`. Exact at decode sizes (64/128/256 rows); minor reduction-order diffs at 2048+ rows. |
 | `TPU_MOE_FP8_ALL_GATHER` | `False` | Performs MoE activation all-gather in `fp8` before expert computation. MoE layers whose GMM weight `w1` is native fp4 (`torch.float4_e2m1fn_x2`) run W4A16 and keep a `bfloat16` gather, with a log line, when they reach `pipelined_fused_moe_gmm`: FP4 layers on `VllmFp8MoEMethodTPU` always do with this flag, while NVFP4 (`VllmNvfp4MoEMethod`, including `modelopt_mixed`) and compressed-tensors MXFP4 (`VllmCompressedTensorsW4ANMxfp4MoEMethod`) reach it only with `TPU_MOE_COLLECTION_CHUNK_SIZE` > 0. Methods that pass non-`float4_e2m1fn_x2` tensors to GMM (`VllmCompressedTensorsW4A16MoEMethod`, `VllmMxfp4MoEMethod`, and `VllmDeepseekV4Mxfp4MoEMethod`) still quantize the gather to `fp8`. |
 | `ENABLE_QUANTIZED_MATMUL_KERNEL` | `False` | Dispatches quantized linear layers to the custom Pallas quantized matmul kernel. |
 | `QUANTIZE_ON_LOAD_PREFIXES` | `[]` | Comma-separated dot-bounded module prefix names for checkpoint-unquantized layers to quantize on load (e.g., `"self_attn,shared_experts,layers.0.mlp"`). Covers `LinearBase` and `VocabParallelEmbedding` / `ParallelLMHead` (`unquantized`, `compressed-tensors`, and `modelopt_mixed` only) using fixed per-channel `float8_e4m3fn` (ignoring `REQUANTIZE_*`), and `RoutedExperts` without expert bias using `MOE_REQUANTIZE_WEIGHT_DTYPE` / `MOE_REQUANTIZE_BLOCK_SIZE` (default per-channel `float8_e4m3fn`). Raises `ValueError` if a `LinearBase` layer is also targeted by `additional_config["tpu_online_fp8"]`. See [Quantization](../user_guide/quantization.md#4-selective-load-time-fp8-quantization). |
@@ -273,6 +274,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 ---
 
 ## 7. Sampling & Logits
+
+### Hidden-major LM head & looped top-1
+
+`--additional-config '{"tpu_lm_head_hidden_major": true}'` (default `false`) stores each untied, unquantized vocab-parallel LM head shard hidden-major `[hidden, shard rounded up to 128]` via `runner.utils.relayout_lm_heads`, streaming weights without a transposed push and routing decode-sized greedy rows through the looped `lm_head_top1` Pallas kernel (`layers/adapter/lm_head_top1.py`). Off by default because it changes weight storage layout and does not support in-place weight reloads or separate `head_dtype`.
 
 ### Vocab-parallel sampling
 

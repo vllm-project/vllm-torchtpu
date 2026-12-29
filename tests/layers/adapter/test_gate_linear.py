@@ -196,6 +196,27 @@ def test_tier_is_off_with_the_tpu_linear_method(bf16x3_calls, monkeypatch):
     assert not bf16x3_calls
 
 
+@torch.no_grad()
+def test_bf16_gate_stores_its_weight_k_major_only_when_opted_in(monkeypatch):
+    """A bf16 router gate keeps upstream's method by default and switches to
+    TPU's K-major [H, E] linear method when TPU_GATE_LINEAR_BF16_K_MAJOR=1."""
+    from vllm_torchtpu import envs
+
+    weight, x = _router_inputs(4)
+    monkeypatch.setattr(envs, "TPU_GATE_LINEAR_BF16_K_MAJOR", False)
+    default_gate = _loaded_gate(weight, params_dtype=BF16, out_dtype=None)
+    assert type(default_gate.quant_method) is not VllmUnquantizedLinearMethod
+    assert default_gate.weight.shape == (ROUTER_EXPERTS, ROUTER_HIDDEN)
+
+    monkeypatch.setattr(envs, "TPU_GATE_LINEAR_BF16_K_MAJOR", True)
+    gate = _loaded_gate(weight, params_dtype=BF16, out_dtype=None)
+    assert type(gate.quant_method) is VllmUnquantizedLinearMethod
+    assert gate.weight.shape == (ROUTER_HIDDEN, ROUTER_EXPERTS)
+    logits, _ = gate(x)
+    want = torch.nn.functional.linear(x, weight.to(BF16))
+    torch.testing.assert_close(logits, want, rtol=1e-2, atol=1e-2)
+
+
 def test_reload_rebuilds_the_split():
     """A reload is split again; non-finite weights turn the tier off and
     finite ones back on."""
