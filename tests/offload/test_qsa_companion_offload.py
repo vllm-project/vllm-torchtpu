@@ -23,7 +23,9 @@ import torch
 from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
+    make_offload_key,
 )
+from vllm.v1.outputs import KVConnectorOutput
 
 from tests.offload.test_raiden_store_offload import (
     FakeKVCacheStore,
@@ -35,8 +37,15 @@ from vllm_torchtpu.models.qwen4_exp.config import (
     _verify_mtp_runtime,
     _verify_sparse_qsa_index_pool,
 )
-from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+from vllm_torchtpu.offload.raiden_connector import (
+    RaidenOffloadingConnectorMetadata,
+    RaidenOffloadingWorkerMetadata,
+    TPURaidenOffloadingConnector,
+    TPURaidenOffloadingScheduler,
+    _ParkedStore,
+)
 from vllm_torchtpu.offload.raiden_store import (
+    AdmissionOp,
     CompanionPoolSpec,
     RaidenStoreOffloadingWorker,
     TPURaidenStoreOffloadingSpec,
@@ -774,3 +783,429 @@ def test_spec_rejects_global_registry_and_storage_with_companions() -> None:
             cfg,
             kv_cache_config,
         )
+
+
+def _store_intact_block(
+    store: FakeKVCacheStore,
+    mgr,
+    *,
+    job_id: int,
+    key,
+    device_block_id: int,
+    factor: int,
+    ns: bytes,
+    req_id: str = "seed",
+) -> list[bytes]:
+    ctx = ReqContext(req_id=req_id)
+    prep = mgr.prepare_store([key], ctx)
+    assert prep is not None and prep.keys_to_store == [key]
+    mgr.submit_store_job(job_id, [key], [device_block_id])
+    sh = sub_hashes(key, device_block_size_factor=factor, key_namespace=ns)
+    store.complete_save(sh, success=True)
+    finished = mgr.poll_finished_jobs()
+    assert len(finished) == 1 and finished[0].success
+    return sh
+
+
+@pytest.mark.parametrize("completion_order", ["forward", "reversed"])
+def test_intra_block_partial_store_failure_no_hit_and_no_leaked_pins(
+    completion_order: str,
+) -> None:
+    store = FakeKVCacheStore()
+    ns = b"0123456789abcdef"
+    factor = 7
+    mgr = make_manager(
+        store,
+        device_block_size_factor=factor,
+        num_blocks=8,
+        world_size=2,
+        key_namespace=ns,
+    )
+    k_intact = make_offload_key(b"intact_prefix_0", 0)
+    k_fail = make_offload_key(b"fresh_prefix_0", 0)
+    _store_intact_block(
+        store,
+        mgr,
+        job_id=1,
+        key=k_intact,
+        device_block_id=10,
+        factor=factor,
+        ns=ns,
+    )
+
+    reader = ReqContext(req_id="concurrent_reader")
+    mgr.on_new_request(reader)
+    prep = mgr.prepare_store([k_fail], ReqContext(req_id="writer"))
+    assert prep is not None and prep.keys_to_store == [k_fail]
+    mgr.submit_store_job(2, [k_fail], [20])
+    sh = sub_hashes(k_fail, device_block_size_factor=factor, key_namespace=ns)
+    if completion_order == "forward":
+        good_part, bad_part = sh[:3], sh[3:]
+    else:
+        good_part, bad_part = sh[4:], sh[:4]
+
+    # One subset lands while the rest stays in flight: concurrent lookup must
+    # never see a usable HIT before all sub-blocks (main + companion) complete.
+    store.complete_save(good_part, success=True)
+    assert mgr.poll_finished_jobs() == []
+    assert mgr.lookup(k_fail, reader) == LookupResult.HIT_PENDING
+
+    # First attempt fails on the remaining sub-blocks; manager retries only the
+    # failed subset and concurrent lookup still refuses to report HIT.
+    store.complete_save(bad_part, success=False)
+    assert mgr.poll_finished_jobs() == []
+    assert store.calls_named("save")[-1].args[0] == bad_part
+    assert mgr.lookup(k_fail, reader) == LookupResult.HIT_PENDING
+
+    # Retry also fails: job finalizes as failure with zero leaked pins and
+    # lookup reports MISS, while the separate intact prefix still hits.
+    store.complete_save(bad_part, success=False)
+    finished = mgr.poll_finished_jobs()
+    assert len(finished) == 1
+    assert finished[0].op == AdmissionOp.STORE
+    assert finished[0].success is False
+    assert store.pinned_hashes() == {}
+    assert mgr.lookup(k_fail, reader) == LookupResult.MISS
+    assert mgr.lookup(k_intact, reader) == LookupResult.HIT
+
+
+@pytest.mark.parametrize("completion_order", ["forward", "reversed"])
+def test_intra_block_partial_reload_failure_reports_failed_recving_and_keeps_host(
+    completion_order: str,
+) -> None:
+    store = FakeKVCacheStore()
+    ns = b"0123456789abcdef"
+    factor = 7
+    mgr = make_manager(
+        store,
+        device_block_size_factor=factor,
+        num_blocks=8,
+        world_size=2,
+        key_namespace=ns,
+    )
+    k0 = make_offload_key(b"prefix_a_blk0", 0)
+    k1 = make_offload_key(b"prefix_a_blk1", 0)
+    k_other = make_offload_key(b"prefix_b_blk0", 0)
+    sh0 = _store_intact_block(
+        store, mgr, job_id=1, key=k0, device_block_id=1, factor=factor, ns=ns
+    )
+    sh1 = _store_intact_block(
+        store, mgr, job_id=2, key=k1, device_block_id=2, factor=factor, ns=ns
+    )
+    _store_intact_block(
+        store, mgr, job_id=3, key=k_other, device_block_id=3, factor=factor, ns=ns
+    )
+
+    req_a = ReqContext(req_id="req_a")
+    req_b = ReqContext(req_id="req_b")
+    mgr.on_new_request(req_a)
+    mgr.on_new_request(req_b)
+
+    spec = mgr.prepare_load([k0, k1], req_a)
+    assert spec.pinned is True
+    mgr.submit_load_job(10, [k0, k1], [100, 101], "req_a", pinned=True)
+
+    # Inject an intra-block failure inside k1 (both completion orders).
+    if completion_order == "forward":
+        store.complete_load(sh0 + sh1[:4], success=True)
+        assert mgr.poll_finished_jobs() == []
+        store.complete_load(sh1[4:], success=False)
+    else:
+        store.complete_load(sh1[3:], success=True)
+        assert mgr.poll_finished_jobs() == []
+        store.complete_load(sh1[:3], success=False)
+        store.complete_load(sh0, success=True)
+
+    finished = mgr.poll_finished_jobs()
+    assert len(finished) == 1
+    assert finished[0].op == AdmissionOp.LOAD
+    assert finished[0].success is False
+    assert finished[0].req_id == "req_a"
+    assert finished[0].failed_device_block_ids == [100, 101]
+    assert store.pinned_hashes() == {}
+
+    # Worker echo surface must carry req_a in failed_recving alongside
+    # finished_recving, and get_finished() must refuse to hide the failure.
+    meta = RaidenOffloadingConnectorMetadata(
+        load_jobs={},  # pyrefly: ignore[unexpected-keyword]
+        store_jobs={},  # pyrefly: ignore[unexpected-keyword]
+        finished_load_jobs={finished[0].job_id: "req_a"},
+        failed_load_req_ids={"req_a"},
+    )
+    worker_conn = SimpleNamespace(
+        connector_worker=object(),
+        _get_connector_metadata=lambda: meta,
+        _pool_sync_tensors=[],
+        _pending_fences=[],
+        _fenced_jobs={},
+        _completed_jobs={},
+    )
+    results = TPURaidenOffloadingConnector.get_transfer_results(worker_conn, set())
+    assert results.finished_recving == {"req_a"}
+    assert results.failed_recving == {"req_a"}
+    worker_conn.get_transfer_results = (
+        lambda finished_req_ids: TPURaidenOffloadingConnector.get_transfer_results(
+            worker_conn, finished_req_ids
+        )
+    )
+    with pytest.raises(RuntimeError, match="get_transfer_results"):
+        TPURaidenOffloadingConnector.get_finished(worker_conn, set())
+
+    # Valid host copies remain intact: req_a reloads k0 and recomputes from k1,
+    # while another request still hits k1 and the separate intact prefix hits.
+    assert mgr.lookup(k0, req_a) == LookupResult.HIT
+    assert mgr.lookup(k1, req_a) == LookupResult.MISS
+    assert mgr.lookup(k1, req_b) == LookupResult.HIT
+    assert mgr.lookup(k_other, req_b) == LookupResult.HIT
+
+
+def test_lagging_rank_fence_holds_save_and_flush_protects_source_blocks() -> None:
+    store = FakeKVCacheStore()
+    ns = b"0123456789abcdef"
+    factor = 7
+    mgr = make_manager(
+        store,
+        device_block_size_factor=factor,
+        num_blocks=8,
+        world_size=2,
+        key_namespace=ns,
+    )
+    scheduler = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    scheduler._raiden_manager = mgr
+    scheduler.config = SimpleNamespace(num_workers=2)
+    scheduler._fence_pending = {}
+
+    # Case 1: Rank 0 acks the fence while rank 1 lags; source block is reused
+    # (cancelled) before rank 1 arrives, so save() never fires even on late ack.
+    k_cancel = make_offload_key(b"lag_cancel_blk", 0)
+    prep = mgr.prepare_store([k_cancel], ReqContext(req_id="r1"))
+    assert prep is not None and prep.keys_to_store == [k_cancel]
+    scheduler._fence_pending[1] = _ParkedStore(keys=[k_cancel], device_block_ids=[11])
+
+    def _deliver_ack(job_id: int) -> None:
+        stats = SimpleNamespace(aggregate=lambda other: other)
+        output = KVConnectorOutput(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                completed_jobs={},  # pyrefly: ignore[unexpected-keyword]
+                transfer_stats=stats,  # pyrefly: ignore[unexpected-keyword]
+                fenced_jobs={job_id: 1},
+            )
+        )
+        with patch(
+            "vllm_torchtpu.offload.raiden_connector."
+            "OffloadingConnectorScheduler.update_connector_output"
+        ):
+            scheduler.update_connector_output(output)
+
+    _deliver_ack(1)
+    assert store.calls_named("save") == []
+    assert 1 in scheduler._fence_pending
+
+    # Flush cancels parked store before DMA launches.
+    parked = scheduler._fence_pending.pop(1)
+    mgr.on_store_job_cancelled(parked.keys)
+    _deliver_ack(1)  # Late ack from lagging rank 1 must be ignored.
+    assert store.calls_named("save") == []
+    assert store.pinned_hashes() == {}
+    assert mgr.lookup(k_cancel, ReqContext(req_id="r2")) == LookupResult.MISS
+
+    # Case 2: Both ranks ack (rank 1 lags one step), save launches, and a
+    # timed-out drain while half the sub-blocks are in flight poisons the job
+    # so torn bytes never commit as a usable hit.
+    k_poison = make_offload_key(b"lag_poison_blk", 0)
+    prep2 = mgr.prepare_store([k_poison], ReqContext(req_id="r3"))
+    assert prep2 is not None and prep2.keys_to_store == [k_poison]
+    scheduler._fence_pending[2] = _ParkedStore(keys=[k_poison], device_block_ids=[12])
+    _deliver_ack(2)
+    assert store.calls_named("save") == []
+    _deliver_ack(2)
+    assert len(store.calls_named("save")) == 1
+
+    sh_poison = sub_hashes(k_poison, device_block_size_factor=factor, key_namespace=ns)
+    store.complete_save(sh_poison[:3], success=True)
+    with patch("vllm_torchtpu.offload.raiden_store._DRAIN_TIMEOUT_S", 0.0):
+        drained = mgr.drain_jobs({2})
+    assert drained == []
+    # Even if remaining sub-blocks later complete, the poisoned job fails.
+    store.complete_save(sh_poison[3:], success=True)
+    finished = mgr.poll_finished_jobs()
+    assert len(finished) == 1 and finished[0].success is False
+    assert store.pinned_hashes() == {}
+
+
+def test_distinct_main_and_companion_arrays_overwrite_reload_and_atomic_eviction() -> (
+    None
+):
+    num_blocks = 4
+    factor = 7
+    num_kernel_blocks = num_blocks * factor
+    main_shape = (4, 1, 4, 4)
+    comp_shape = (2, 2, 4)
+    comp_owners = (
+        "model.layers.0.self_attn.attn",
+        "mtp.layers.0.self_attn.attn",
+    )
+    comp_spec = CompanionPoolSpec("qsa_index_pool", comp_owners, comp_shape, "bfloat16")
+
+    main_pool = torch.zeros((num_kernel_blocks, *main_shape), dtype=torch.uint8)
+    comp_pools = [
+        torch.zeros((num_kernel_blocks, *comp_shape), dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+
+    captured: list = []
+    worker_stub = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_groups=[SimpleNamespace(layer_names=[], kv_cache_spec=None)],
+            hisparse_host_num_blocks=None,
+            prefix_cacheable_group_ids=(0,),
+        ),
+        spec=SimpleNamespace(
+            skip_draft_kv=False,
+            companion_pool_specs=(comp_spec,),
+            device_block_size_factor=factor,
+        ),
+        _init_worker=captured.append,
+    )
+    connector = SimpleNamespace(
+        connector_worker=worker_stub,
+        _vllm_config=None,
+        _companion_kv_caches=[],
+        _companion_owner_names=None,
+        _pool_sync_tensors=[],
+    )
+    TPURaidenOffloadingConnector.set_companion_kv_caches(
+        connector, comp_pools, owner_names=comp_owners
+    )
+    TPURaidenOffloadingConnector.register_kv_caches(
+        connector, {"model.layers.0.attn": main_pool}
+    )
+
+    registered_dev_tensors: list[torch.Tensor] = []
+    with (
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+            return_value=(256, main_shape, torch.uint8, 256 * factor),
+        ),
+        patch.object(
+            RaidenStoreOffloadingWorker,
+            "_init_registration",
+            side_effect=lambda dev_tensors, *a, **kw: registered_dev_tensors.extend(
+                dev_tensors
+            ),
+        ),
+    ):
+        RaidenStoreOffloadingWorker(
+            captured[0],
+            vllm_config=SimpleNamespace(),
+            kv_cache_config=worker_stub.kv_cache_config,
+            host_blocks_to_allocate=num_kernel_blocks,
+            controller_address="127.0.0.1:0",
+            rank=0,
+            companion_pool_specs=(comp_spec,),
+        )
+    assert len(registered_dev_tensors) == 3
+
+    # Distinct patterns in main KV vs companion BF16 index pools for two
+    # separate logical blocks (block 1 = prefix A, block 2 = intact prefix B).
+    for blk, base in ((1, 10), (2, 120)):
+        lo, hi = blk * factor, (blk + 1) * factor
+        main_pool[lo:hi].copy_(
+            torch.arange(base, base + main_pool[lo:hi].numel(), dtype=torch.int64)
+            .remainder(251)
+            .to(torch.uint8)
+            .reshape(main_pool[lo:hi].shape)
+        )
+        for c_idx, comp in enumerate(comp_pools):
+            vals = (
+                torch.arange(comp[lo:hi].numel(), dtype=torch.float32)
+                * (0.25 if c_idx == 0 else -0.5)
+                + float(base + c_idx * 7)
+            ).to(torch.bfloat16)
+            comp[lo:hi].copy_(vals.reshape(comp[lo:hi].shape))
+
+    orig_main_1 = main_pool[factor : 2 * factor].clone()
+    orig_comp_1 = [c[factor : 2 * factor].clone() for c in comp_pools]
+    orig_main_2 = main_pool[2 * factor : 3 * factor].clone()
+    orig_comp_2 = [c[2 * factor : 3 * factor].clone() for c in comp_pools]
+
+    # Host-DRAM byte store keyed by sub-hash: each single entry stores main KV
+    # and all companion tensors together as one eviction unit.
+    host_slabs: dict[bytes, list[torch.Tensor]] = {}
+    store = FakeKVCacheStore()
+    ns = b"fedcba9876543210"
+    mgr = make_manager(
+        store,
+        device_block_size_factor=factor,
+        num_blocks=8,
+        world_size=1,
+        key_namespace=ns,
+    )
+    k_a = make_offload_key(b"distinct_prefix_a", 0)
+    k_b = make_offload_key(b"distinct_prefix_b", 0)
+
+    def _save_to_host(job_id: int, key, dev_blk: int) -> list[bytes]:
+        prep = mgr.prepare_store([key], ReqContext(req_id="save"))
+        assert prep is not None and prep.keys_to_store == [key]
+        mgr.submit_store_job(job_id, [key], [dev_blk])
+        sh = sub_hashes(key, device_block_size_factor=factor, key_namespace=ns)
+        for sub_idx, h in enumerate(sh):
+            kblk = dev_blk * factor + sub_idx
+            host_slabs[h] = [t[kblk].clone() for t in registered_dev_tensors]
+        store.complete_save(sh, success=True)
+        assert mgr.poll_finished_jobs()[0].success is True
+        return sh
+
+    sh_a = _save_to_host(1, k_a, 1)
+    sh_b = _save_to_host(2, k_b, 2)
+
+    # Simulate HBM eviction and destination reuse with a different prefix.
+    main_pool[factor : 2 * factor].fill_(0xFE)
+    for c in comp_pools:
+        c[factor : 2 * factor].fill_(-99.5)
+
+    # Successful reload into the overwritten block restores BOTH main KV and
+    # companion BF16 index pools byte-for-byte.
+    req1 = ReqContext(req_id="reload_ok")
+    mgr.on_new_request(req1)
+    assert mgr.lookup(k_a, req1) == LookupResult.HIT
+    mgr.prepare_load([k_a], req1)
+    mgr.submit_load_job(3, [k_a], [1], "reload_ok", pinned=True)
+    for sub_idx, h in enumerate(sh_a):
+        kblk = 1 * factor + sub_idx
+        for dev_t, host_t in zip(registered_dev_tensors, host_slabs[h], strict=True):
+            dev_t[kblk].copy_(host_t)
+    store.complete_load(sh_a, success=True)
+    assert mgr.poll_finished_jobs()[0].success is True
+    assert torch.equal(main_pool[factor : 2 * factor], orig_main_1)
+    for c, expected in zip(comp_pools, orig_comp_1, strict=True):
+        assert torch.equal(c[factor : 2 * factor], expected)
+
+    # Evicting prefix A's single host entry reclaims BOTH main and companion
+    # host copies atomically, while separate prefix B still hits and restores.
+    for h in sh_a:
+        store.entries.pop(h)
+        host_slabs.pop(h)
+    store.simulate_evict(sh_a)
+    assert not any(h in host_slabs for h in sh_a)
+    assert mgr.lookup(k_a, req1) == LookupResult.MISS
+    assert len(mgr.take_events()) == 1
+
+    main_pool[3 * factor : 4 * factor].fill_(0xAB)
+    for c in comp_pools:
+        c[3 * factor : 4 * factor].fill_(42.0)
+    req2 = ReqContext(req_id="reload_b")
+    mgr.on_new_request(req2)
+    assert mgr.lookup(k_b, req2) == LookupResult.HIT
+    mgr.prepare_load([k_b], req2)
+    mgr.submit_load_job(4, [k_b], [3], "reload_b", pinned=True)
+    for sub_idx, h in enumerate(sh_b):
+        kblk = 3 * factor + sub_idx
+        for dev_t, host_t in zip(registered_dev_tensors, host_slabs[h], strict=True):
+            dev_t[kblk].copy_(host_t)
+    store.complete_load(sh_b, success=True)
+    assert mgr.poll_finished_jobs()[0].success is True
+    assert torch.equal(main_pool[3 * factor : 4 * factor], orig_main_2)
+    for c, expected in zip(comp_pools, orig_comp_2, strict=True):
+        assert torch.equal(c[3 * factor : 4 * factor], expected)
