@@ -30,9 +30,9 @@ from .metadata import (
     AttentionBackend,
     active_cache,
     cache_slots,
+    compressed_write_plan,
     get_kv_rope_op,
     layer_meta,
-    non_replay_write_mask,
     query_token_requests,
     rotate_rope,
 )
@@ -80,8 +80,9 @@ def save_compress_norm(
         if isinstance(state_cache, PagedCacheRows) and state_cache.null_block
         else 0
     )
-    # Avoid treating block-0-clamped CircularBufferSpec slots as active state slots.
-    valid_slots = slot_mapping >= min_slot
+    # Avoid treating block-0-clamped CircularBufferSpec slots or negative padding
+    # positions (where -1 % 2 == 1) as active ring state slots.
+    valid_slots = (slot_mapping >= min_slot) & (pos_i64 >= 0)
     num_tokens = positions.shape[0]
     token_rows = torch.arange(num_tokens, device=positions.device)
     if query_start_loc is not None and query_start_loc.numel() > 1:
@@ -225,14 +226,14 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
         k_cache = active_cache(k_layer)
         if not k_cache.numel():
             return
-        ratio = self.compress_ratio
-        # Avoid positions // ratio: compressed group j owns RoPE position j * ratio.
-        rope_positions = (positions // ratio) * ratio
-        rotated = rotate_rope(latent, rope_positions, rotary_emb, self.kv_rope_op)
-        slots = cache_slots(k_cache, meta, positions, compress_ratio=ratio)
-        keep = ((positions + 1) % ratio == 0) & non_replay_write_mask(
-            meta, positions, self.window_size
+        rope_positions, slots, keep = compressed_write_plan(
+            k_cache,
+            meta,
+            positions,
+            compress_ratio=self.compress_ratio,
+            window_size=self.window_size,
         )
+        rotated = rotate_rope(latent, rope_positions, rotary_emb, self.kv_rope_op)
         write_cache(k_cache, slots, rotated, keep)
 
 

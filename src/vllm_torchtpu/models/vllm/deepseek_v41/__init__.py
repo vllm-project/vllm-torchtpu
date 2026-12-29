@@ -35,7 +35,6 @@ from .ced import (
 from .compressor import (
     CompressorStateCache,
     DeepseekCompressor,
-    save_compress_norm,
 )
 from .engram import (
     Engram,
@@ -77,7 +76,6 @@ __all__ = [
     "dequant_fp8_rows",
     "plan_decoder_replay",
     "prefix_replay_enabled",
-    "save_compress_norm",
     "scatter_decoder_outputs",
     "sync_decoder_replay_plan",
     "write_cache",

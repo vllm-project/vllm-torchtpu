@@ -322,6 +322,25 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
         # Req 0 has start=0 (all writable); req 1 has start=10 -> [10, 14) skipped.
         assert mask.tolist() == [True, True, True, False, False, True]
 
+    # Shorter replay-start tensors right-pad with 0 (never duplicating the last
+    # sequence's non-zero start onto trailing sequences); longer tensors slice.
+    with override_forward_context(
+        _forward_ctx(
+            meta_a,
+            {"deepseek_v41_window_starts": torch.tensor([10], dtype=torch.int32)},
+        )
+    ):
+        rs_short = replay_starts(3, torch.device("cpu"), ced_decoder=False)
+        assert rs_short is not None and rs_short.tolist() == [10, 0, 0]
+    with override_forward_context(
+        _forward_ctx(
+            meta_a,
+            {"deepseek_v41_window_starts": torch.tensor([2, 4, 6], dtype=torch.int32)},
+        )
+    ):
+        rs_long = replay_starts(2, torch.device("cpu"), ced_decoder=False)
+        assert rs_long is not None and rs_long.tolist() == [2, 4]
+
 
 def test_should_reexport_and_forward_kv_rope_op_in_model_layers(
     cpu_dist_ctx: None,
@@ -873,6 +892,20 @@ def test_should_match_zeroed_ring_bit_exact_across_chunks_on_unzeroed_nan_paged_
     assert torch.isfinite(n_out0).all() and torch.equal(n_out0, z_out0)
     assert torch.isfinite(n_out1).all() and torch.equal(n_out1, z_out1)
 
+    # Direct callers passing negative padding position (-1, where -1 % 2 == 1)
+    # with an active block-1 slot_mapping must not read uninitialized/NaN ring slots.
+    _, nan_neg_pcr = _make_rings()
+    neg_pos = torch.tensor([-1, 0], dtype=torch.int32)
+    nonneg_slots = torch.tensor([ring_cap + 0, ring_cap + 1], dtype=torch.int32)
+    neg_out = save_compress_norm(
+        kv_chunk0[:2], neg_pos, nan_neg_pcr, nonneg_slots, norm_w, 1e-6, 2
+    )
+    assert torch.isfinite(neg_out).all()
+    expected_row0 = rms_norm(kv_chunk0[:1, :head_dim].float(), norm_w.float(), 1e-6).to(
+        torch.bfloat16
+    )
+    assert torch.equal(neg_out[:1], expected_row0)
+
     # torch.compile fullgraph path (exercises `after=raw_prev` ordering).
     def _traceable_write(
         bank: torch.Tensor,
@@ -1315,7 +1348,11 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
 
     # Case C: Consumer skips candidate_indices when max_keys <= candidate window.
     dense_idx_pool = torch.zeros((3, 8, ROW_WORDS), dtype=torch.int32)
-    idx_cache.kv_cache = dense_idx_pool
+    idx_cache.bind_kv_cache(
+        dense_idx_pool,
+        raw_cache=dense_idx_pool,
+        layout=((3, 16, INDEX_HEAD_DIM), torch.bfloat16, 8 * ROW_BYTES, 0),
+    )
     meta_small = _make_attn_meta(
         block_tables=torch.tensor([[1]], dtype=torch.int32),
         seq_lens=torch.tensor([8], dtype=torch.int32),
@@ -1334,6 +1371,30 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
     assert calls[-1]["page_rows"] == 8
     assert calls[-1]["block_tables"].tolist() == [[1]]
     assert calls[-1]["candidate_indices"] is None
+
+    # Non-empty raw Tensor assigned without PagedCacheRows binding fails fast.
+    with set_current_vllm_config(vcfg):
+        raw_idx_cache = IndexerCache(
+            INDEX_HEAD_DIM,
+            torch.bfloat16,
+            "model.layers.19.attn.indexer.raw_only",
+            vcfg.cache_config,
+            compress_ratio=1,
+        )
+    raw_idx_cache.kv_cache = dense_idx_pool
+    raw_op = TpuSparseAttnIndexer(raw_idx_cache, topk_tokens=4)
+    with (
+        override_forward_context(
+            _forward_ctx({"model.layers.19.attn.indexer.raw_only": meta_small})
+        ),
+        pytest.raises(TypeError, match="PagedCacheRows"),
+    ):
+        raw_op(
+            hidden2,
+            (cast(torch.Tensor, q_s), None),
+            pos_38_39,
+            cast(torch.Tensor, w_s),
+        )
 
     # Case D: Folded short-context pool distinguishes page_rows (8) from
     # raw_folded.shape[1] (64) when computing max_keys:
@@ -1624,23 +1685,6 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
             k_cache=idx_l2,
             main_head_dim=MAIN_HEAD_DIM,
         )
-        indexer_l19 = DeepseekV41Indexer(
-            vllm_config=vcfg,
-            config=vcfg.model_config.hf_config,
-            hidden_size=HIDDEN_SIZE,
-            q_lora_rank=Q_LORA_RANK,
-            quant_config=None,
-            cache_config=vcfg.cache_config,
-            topk_indices_buffer=topk_buf,
-            compress_ratio=2,
-            prefix="model.layers.19.attn.indexer",
-            owns_k=False,
-            k_cache=idx_l2,
-            main_head_dim=MAIN_HEAD_DIM,
-            candidate_block_buffer=cand_buf,
-            candidate_block_size=4,
-            candidate_write=True,
-        )
         indexer_l20 = DeepseekV41Indexer(
             vllm_config=vcfg,
             config=vcfg.model_config.hf_config,
@@ -1656,10 +1700,27 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
             main_head_dim=MAIN_HEAD_DIM,
             candidate_block_buffer=cand_buf,
             candidate_block_size=4,
+            candidate_write=True,
+        )
+        indexer_l24 = DeepseekV41Indexer(
+            vllm_config=vcfg,
+            config=vcfg.model_config.hf_config,
+            hidden_size=HIDDEN_SIZE,
+            q_lora_rank=Q_LORA_RANK,
+            quant_config=None,
+            cache_config=vcfg.cache_config,
+            topk_indices_buffer=topk_buf,
+            compress_ratio=1,
+            prefix="model.layers.24.attn.indexer",
+            owns_k=False,
+            k_cache=idx_l20,
+            main_head_dim=MAIN_HEAD_DIM,
+            candidate_block_buffer=cand_buf,
+            candidate_block_size=4,
             candidate_write=False,
         )
     for seed_i, mod in enumerate(
-        (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20), start=31
+        (comp_l2, comp_l20, indexer_l2, indexer_l20, indexer_l24), start=31
     ):
         _init_module_bf16(mod, seed_i)
 
@@ -1727,10 +1788,12 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         lat_all: torch.Tensor,
         ratio: int,
         allowed_keys: list[int] | None = None,
+        k_owner: DeepseekV41Indexer | None = None,
     ) -> list[int]:
         # Compute unsplit q_rot, unsplit k_rot, and head-scaled weights directly
         # from raw inputs so a missing `[even_64 | odd_64]` split-lane transform
         # in `forward_q` fails this assertion.
+        key_src = idx_layer if k_owner is None else k_owner
         q_pre, _ = idx_layer.wq_b(q_lora[11:12])
         q_rot = _cpu_trailing_rope(
             q_pre.view(1, idx_layer.n_head, idx_layer.head_dim),
@@ -1741,9 +1804,9 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         )
         valid_pos = torch.arange(ratio - 1, num_tokens, ratio, dtype=torch.int32)
         rope_pos = (valid_pos // ratio) * ratio
-        k_pre, _ = idx_layer.wk(lat_all[valid_pos])
+        k_pre, _ = key_src.wk(lat_all[valid_pos])
         k_rot = _cpu_trailing_rope(
-            idx_layer.k_norm(k_pre),
+            key_src.k_norm(k_pre),
             cos_sin_cpu[rope_pos.long()],
         ).float()
         scores = (torch.relu(q_rot @ k_rot.T) * w_scale.unsqueeze(-1)).sum(dim=0)
@@ -1771,27 +1834,36 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
             indexer_l2, lat2, ratio=2
         )
 
-        q19, _, w19 = indexer_l19(q_lora, None, weights, positions, rotary)
-        assert q19 is not None and w19 is not None
-        indexer_l19.indexer_op(hidden, (q19, None), positions, w19)
-        assert sorted(cand_buf[11, :2].tolist()) == [0, 1]
-
+        # Ratio-1 producer `indexer_l20` populates `idx_l20` (12 keys -> blocks
+        # 0, 1, 2) and writes block-max candidates to `cand_buf` for ratio-1
+        # consumer `indexer_l24` without truncating keys 8..11.
         lat20 = comp_l20(comp_l20.project(hidden), positions)
         comp_l20.insert_cache(lat20, positions, rotary)
         q20, _, w20 = indexer_l20(q_lora, lat20, weights, positions, rotary)
         assert q20 is not None and w20 is not None
         topk_l20 = indexer_l20.indexer_op(hidden, (q20, None), positions, w20)
-        # Consumer `indexer_l20` scores only candidate keys expanded from
-        # `cand_buf[11]` (blocks 0 and 1 -> keys 0..7, 8 > topk=4).
+        assert topk_l20.shape == (num_tokens, 4)
+        assert topk_l20[11].tolist() == _independent_row11_topk(
+            indexer_l20, lat20, ratio=1
+        )
+        assert sorted(b for b in cand_buf[11].tolist() if b >= 0) == [0, 1, 2]
+
+        q24, _, w24 = indexer_l24(q_lora, None, weights, positions, rotary)
+        assert q24 is not None and w24 is not None
+        topk_l24 = indexer_l24.indexer_op(hidden, (q24, None), positions, w24)
         cand_keys_row11 = [
             bid * 4 + off
             for bid in cand_buf[11].tolist()
             if bid >= 0
             for off in range(4)
         ]
-        assert topk_l20.shape == (num_tokens, 4)
-        assert topk_l20[11].tolist() == _independent_row11_topk(
-            indexer_l20, lat20, ratio=1, allowed_keys=cand_keys_row11
+        assert topk_l24.shape == (num_tokens, 4)
+        assert topk_l24[11].tolist() == _independent_row11_topk(
+            indexer_l24,
+            lat20,
+            ratio=1,
+            allowed_keys=cand_keys_row11,
+            k_owner=indexer_l20,
         )
 
 
@@ -2056,23 +2128,6 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             k_cache=idx_l2,
             main_head_dim=MAIN_HEAD_DIM,
         )
-        indexer_l19 = DeepseekV41Indexer(
-            vllm_config=vcfg,
-            config=vcfg.model_config.hf_config,
-            hidden_size=HIDDEN_SIZE,
-            q_lora_rank=Q_LORA_RANK,
-            quant_config=None,
-            cache_config=vcfg.cache_config,
-            topk_indices_buffer=topk_buf,
-            compress_ratio=2,
-            prefix="model.layers.19.attn.indexer",
-            owns_k=False,
-            k_cache=idx_l2,
-            main_head_dim=MAIN_HEAD_DIM,
-            candidate_block_buffer=cand_buf,
-            candidate_block_size=4,
-            candidate_write=True,
-        )
         indexer_l20 = DeepseekV41Indexer(
             vllm_config=vcfg,
             config=vcfg.model_config.hf_config,
@@ -2088,6 +2143,23 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             main_head_dim=MAIN_HEAD_DIM,
             candidate_block_buffer=cand_buf,
             candidate_block_size=4,
+            candidate_write=True,
+        )
+        indexer_l24 = DeepseekV41Indexer(
+            vllm_config=vcfg,
+            config=vcfg.model_config.hf_config,
+            hidden_size=HIDDEN_SIZE,
+            q_lora_rank=Q_LORA_RANK,
+            quant_config=None,
+            cache_config=vcfg.cache_config,
+            topk_indices_buffer=topk_buf,
+            compress_ratio=1,
+            prefix="model.layers.24.attn.indexer",
+            owns_k=False,
+            k_cache=idx_l20,
+            main_head_dim=MAIN_HEAD_DIM,
+            candidate_block_buffer=cand_buf,
+            candidate_block_size=4,
             candidate_write=False,
         )
         rotary = upstream_attn.build_deepseek_v4_rope(
@@ -2098,7 +2170,7 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             compress_ratio=1,
         )
     for seed_i, mod in enumerate(
-        (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20), start=51
+        (comp_l2, comp_l20, indexer_l2, indexer_l20, indexer_l24), start=51
     ):
         _init_module_bf16(mod, seed_i)
 
@@ -2151,15 +2223,17 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             q_row_in: torch.Tensor,
             q_pos: int,
             w_row_in: torch.Tensor,
+            k_owner: DeepseekV41Indexer | None = None,
         ) -> torch.Tensor:
+            key_src = idx_mod_cpu if k_owner is None else k_owner
             q_pre, _ = idx_mod_cpu.wq_b(q_row_in)
             q_rot = _cpu_trailing_rope(
                 q_pre.view(1, idx_mod_cpu.n_head, idx_mod_cpu.head_dim),
                 cos_sin_cpu[torch.tensor([q_pos], dtype=torch.long)],
             )[0].float()
-            k_pre, _ = idx_mod_cpu.wk(lat_keys)
+            k_pre, _ = key_src.wk(lat_keys)
             k_rot = _cpu_trailing_rope(
-                idx_mod_cpu.k_norm(k_pre),
+                key_src.k_norm(k_pre),
                 cos_sin_cpu[key_positions.long()],
             ).float()
             w_scale = (
@@ -2177,17 +2251,18 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             11,
             weights_cpu[11],
         )
-        scores_l20_row11 = _ref_row_scores(
-            indexer_l20,
+        scores_l24_row11 = _ref_row_scores(
+            indexer_l24,
             lat20_ref_req0,
             torch.arange(0, 12, dtype=torch.int32),
             q_lora_cpu[11:12],
             11,
             weights_cpu[11],
+            k_owner=indexer_l20,
         )
 
     rotary = rotary.to(dev)
-    for mod in (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20):
+    for mod in (comp_l2, comp_l20, indexer_l2, indexer_l20, indexer_l24):
         mod.to(dev)
 
     runner = _RunnerTestHarness(vcfg, dev, max_num_reqs=4)
@@ -2286,15 +2361,15 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         q2, _, w2 = indexer_l2(qr_in, lat2, w_in, pos_in, rotary)
         assert q2 is not None and w2 is not None
         tk2 = indexer_l2.indexer_op(h_in, (q2, None), pos_in, w2)
-        q19, _, w19 = indexer_l19(qr_in, None, w_in, pos_in, rotary)
-        assert q19 is not None and w19 is not None
-        indexer_l19.indexer_op(h_in, (q19, None), pos_in, w19)
         lat20 = comp_l20(comp_l20.project(h_in), pos_in)
         comp_l20.insert_cache(lat20, pos_in, rotary)
         q20, _, w20 = indexer_l20(qr_in, lat20, w_in, pos_in, rotary)
         assert q20 is not None and w20 is not None
-        tk20 = indexer_l20.indexer_op(h_in, (q20, None), pos_in, w20)
-        return lat2, tk2, tk20
+        indexer_l20.indexer_op(h_in, (q20, None), pos_in, w20)
+        q24, _, w24 = indexer_l24(qr_in, None, w_in, pos_in, rotary)
+        assert q24 is not None and w24 is not None
+        tk24 = indexer_l24.indexer_op(h_in, (q24, None), pos_in, w24)
+        return lat2, tk2, tk24
 
     torch.compiler.reset()
     compiled_fn = torch.compile(
@@ -2305,9 +2380,9 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         override_forward_context(_forward_ctx(meta_map_tpu)),
         torch.no_grad(),
     ):
-        for mod in (comp_l2, comp_l20, indexer_l2, indexer_l19, indexer_l20):
+        for mod in (comp_l2, comp_l20, indexer_l2, indexer_l20, indexer_l24):
             _ = mod.kv_rope_op
-        lat2_out, tk2_out, tk20_out = compiled_fn(
+        lat2_out, tk2_out, tk24_out = compiled_fn(
             hidden_tpu, q_lora_tpu, weights_tpu, positions_tpu
         )
 
@@ -2317,8 +2392,8 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     assert torch.allclose(lat2_cpu[13:14], lat2_ref_odd_req1, atol=5e-2, rtol=5e-2)
 
     tk2_cpu = tk2_out.cpu()
-    tk20_cpu = tk20_out.cpu()
-    assert tk2_cpu.shape == (16, 4) and tk20_cpu.shape == (16, 4)
+    tk24_cpu = tk24_out.cpu()
+    assert tk2_cpu.shape == (16, 4) and tk24_cpu.shape == (16, 4)
     # Row 11 has 6 valid ratio-2 keys and 12 valid ratio-1 keys (both > topk=4);
     # verify TPU top-K matches CPU reference scores within BF16 tolerance.
     sel2 = tk2_cpu[11].tolist()
@@ -2332,19 +2407,19 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     assert tk2_cpu[13, 0].item() == 0
 
     cand11 = cand_buf.cpu()[11].tolist()
-    assert sorted(b for b in cand11 if b >= 0) == [0, 1]
+    assert sorted(b for b in cand11 if b >= 0) == [0, 1, 2]
     assert cand_buf.cpu()[13, 0].item() == 0
 
-    # Consumer `indexer_l20` scores only candidate keys expanded from `cand11`
-    # (blocks 0 and 1 -> keys 0..7, 8 > topk=4).
-    allowed20 = [bid * 4 + off for bid in cand11 if bid >= 0 for off in range(4)]
-    sel20 = tk20_cpu[11].tolist()
-    assert len(set(sel20)) == 4 and all(idx in allowed20 for idx in sel20)
-    ref_top20 = torch.topk(scores_l20_row11[allowed20], k=4).values
-    ref_bot20 = torch.topk(scores_l20_row11[allowed20], k=4, largest=False).values
-    assert float(ref_top20.sum() - ref_bot20.sum()) > 1e-2
+    # Consumer `indexer_l24` scores all 12 ratio-1 candidate keys expanded from
+    # `cand11` (blocks 0, 1, 2 -> keys 0..11) without truncating keys 8..11.
+    allowed24 = [bid * 4 + off for bid in cand11 if bid >= 0 for off in range(4)]
+    sel24 = tk24_cpu[11].tolist()
+    assert len(set(sel24)) == 4 and all(idx in allowed24 for idx in sel24)
+    ref_top24 = torch.topk(scores_l24_row11[allowed24], k=4).values
+    ref_bot24 = torch.topk(scores_l24_row11[allowed24], k=4, largest=False).values
+    assert float(ref_top24.sum() - ref_bot24.sum()) > 1e-2
     assert torch.isclose(
-        scores_l20_row11[sel20].sum(), ref_top20.sum(), atol=1e-3, rtol=2e-2
+        scores_l24_row11[sel24].sum(), ref_top24.sum(), atol=1e-3, rtol=2e-2
     )
 
     for raw_root in runner.kv_cache_raw_tensors:

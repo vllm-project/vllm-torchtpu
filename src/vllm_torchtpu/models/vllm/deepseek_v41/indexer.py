@@ -35,10 +35,9 @@ from .metadata import (
     AttentionBackend,
     active_cache,
     block_table,
-    cache_slots,
+    compressed_write_plan,
     get_kv_rope_op,
     layer_meta,
-    non_replay_write_mask,
     rotate_rope,
 )
 
@@ -136,26 +135,22 @@ class TpuSparseAttnIndexer(nn.Module):
             table = block_table(meta)
             candidate_blocks = self.candidate_blocks
             candidate_block_size = self.candidate_block_size
-            if isinstance(k_cache, PagedCacheRows):
-                records_per_page = k_cache.shape[1]
-                page_rows = max(
-                    1, (records_per_page * k_cache.record_bytes) // ROW_BYTES
+            if not isinstance(k_cache, PagedCacheRows):
+                raise TypeError(
+                    "Indexer cache must be bound to PagedCacheRows, "
+                    f"got {type(k_cache).__name__}."
                 )
-                k_pool = k_cache.raw
-                phys_block_tables = k_cache.pages(table)
-                if phys_block_tables is None:
-                    raise ValueError(
-                        "Indexer PagedCacheRows requires page-aligned block layout "
-                        f"(records_per_page={records_per_page}, "
-                        f"page_record_stride={k_cache.page_record_stride}, "
-                        f"record_offset={k_cache.record_offset})"
-                    )
-            else:
-                # Unit-test fallback: tests may assign pre-packed int32 word
-                # rows directly to kv_cache without binding PagedCacheRows.
-                k_pool = k_cache
-                page_rows = k_cache.shape[1]
-                phys_block_tables = table.int()
+            records_per_page = k_cache.shape[1]
+            page_rows = max(1, (records_per_page * k_cache.record_bytes) // ROW_BYTES)
+            k_pool = k_cache.raw
+            phys_block_tables = k_cache.pages(table)
+            if phys_block_tables is None:
+                raise ValueError(
+                    "Indexer PagedCacheRows requires page-aligned block layout "
+                    f"(records_per_page={records_per_page}, "
+                    f"page_record_stride={k_cache.page_record_stride}, "
+                    f"record_offset={k_cache.record_offset})"
+                )
 
             seq_lens = cast(Tensor, meta.seq_lens).int()
             cu_q_lens = cast(Tensor, meta.query_start_loc).int()
@@ -280,34 +275,31 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
         meta = layer_meta(self.k_cache.prefix)
         if meta is None or not k_cache.numel():
             return
-        ratio = self.compress_ratio
         k_pre, _ = self.wk(latent)
-        # Avoid positions // ratio: compressed group j owns RoPE position j * ratio.
-        rope_positions = (positions // ratio) * ratio
+        rope_positions, slots, keep = compressed_write_plan(
+            k_cache,
+            meta,
+            positions,
+            compress_ratio=self.compress_ratio,
+            window_size=self.window_size,
+        )
         k_rotated = rotate_rope(
             self.k_norm(k_pre),
             rope_positions,
             rotary_emb,
             self.kv_rope_op,
         )
-        slots = cache_slots(k_cache, meta, positions, compress_ratio=ratio)
-        keep = ((positions + 1) % ratio == 0) & non_replay_write_mask(
-            meta, positions, self.window_size
-        )
         write_cache(k_cache, slots, k_rotated, keep)
 
-    # pyrefly: ignore[bad-override]
     def forward_q(
         self,
-        q_lora: Tensor,
-        q_lora_scale: Tensor | None,
+        qr: Any,
+        qr_scale: Tensor | None,
         indexer_weights: Tensor,
         positions: Tensor,
         rotary_emb: nn.Module,
     ) -> tuple[Tensor, Tensor | None, Tensor]:
-        query_heads = self._wq_b_proj(q_lora, q_lora_scale).view(
-            -1, self.n_head, self.head_dim
-        )
+        query_heads = self._wq_b_proj(qr, qr_scale).view(-1, self.n_head, self.head_dim)
         q_rotated = rotate_rope(query_heads, positions, rotary_emb, self.kv_rope_op)
         # word_scores.py unpacks packed int32 BF16 keys into [even_64 | odd_64]
         # lanes to avoid cross-lane shuffles; permute q to match so q.k holds.
@@ -316,20 +308,24 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
         scaled_weights = (indexer_weights.float() * scale).unsqueeze(-1)
         return q_split, None, scaled_weights
 
-    # pyrefly: ignore[bad-override]
     def forward(
         self,
-        q_lora: Tensor,
+        qr: Any,
         latent: Tensor | None,
         indexer_weights: Tensor,
         positions: Tensor,
         rotary_emb: nn.Module,
-        q_lora_scale: Tensor | None = None,
+        qr_scale: Tensor | None = None,
+        *,
+        cache_latent: Tensor | None = None,
+        cache_positions: Tensor | None = None,
     ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-        self.produce_k(latent, positions, rotary_emb)
-        return self.forward_q(
-            q_lora, q_lora_scale, indexer_weights, positions, rotary_emb
+        self.produce_k(
+            latent if cache_latent is None else cache_latent,
+            positions if cache_positions is None else cache_positions,
+            rotary_emb,
         )
+        return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
 
 __all__ = [

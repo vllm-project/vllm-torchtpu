@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 from vllm import forward_context
 from vllm.config import VllmConfig
@@ -176,8 +177,12 @@ def _context_starts(key: str, num_seqs: int, device: torch.device) -> Tensor | N
     raw = forward_context.get_forward_context().additional_kwargs.get(key)
     if not (isinstance(raw, Tensor) and raw.numel() > 0):
         return None
-    seq_indices = torch.arange(num_seqs, device=device).clamp_max(raw.shape[0] - 1)
-    return raw.int()[seq_indices]
+    vals = raw.to(device=device, dtype=torch.int32)
+    if vals.shape[0] >= num_seqs:
+        return vals[:num_seqs]
+    # Right-pad with 0 (no replay skip) rather than clamping onto the last entry,
+    # which would duplicate a non-zero replay start onto trailing sequences.
+    return F.pad(vals, (0, num_seqs - vals.shape[0]), value=0)
 
 
 def replay_starts(
@@ -224,11 +229,30 @@ def non_replay_write_mask(
     return ~in_replay_window
 
 
+def compressed_write_plan(
+    cache: PagedCacheRows | Tensor,
+    meta: AttentionMetadata,
+    positions: Tensor,
+    *,
+    compress_ratio: int,
+    window_size: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return ``(rope_positions, slots, keep)`` for compressed KV/index writes."""
+    # Avoid positions // ratio: compressed group j owns RoPE position j * ratio.
+    rope_positions = (positions // compress_ratio) * compress_ratio
+    slots = cache_slots(cache, meta, positions, compress_ratio=compress_ratio)
+    keep = ((positions + 1) % compress_ratio == 0) & non_replay_write_mask(
+        meta, positions, window_size
+    )
+    return rope_positions, slots, keep
+
+
 __all__ = [
     "AttentionBackend",
     "active_cache",
     "block_table",
     "cache_slots",
+    "compressed_write_plan",
     "gather_cos_sin",
     "get_kv_rope_op",
     "layer_meta",
