@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
@@ -267,7 +268,7 @@ def test_disjoint_previous_results_settle_after_launches():
         wait_for_copy=lambda: events.append("wait") or torch.tensor([[71]]),
     )
 
-    runner._flush_disjoint_async_results(defer=True)
+    runner._flush_disjoint_async_results()
     assert runner._pre_async_results is None
     assert not events and done.output_token_ids == [5, 0]
 
@@ -281,3 +282,52 @@ def test_disjoint_previous_results_settle_after_launches():
     assert done.output_token_ids == [5, 71]
     assert runner._disjoint_async_results is None
     assert runner._pre_async_results.req_id_to_index_copy == {"r0": 0}
+
+
+@pytest.mark.parametrize("returns", [False, True])
+def test_step_without_tokens_leaves_previous_results_pending(returns):
+    """The DP dummy step follows a step without tokens, so that step may not wait
+    for the device; the results settle before one of their requests returns."""
+    runner = _fake_runner(None, True, False, MagicMock())
+    for name in (
+        "_flush_disjoint_async_results",
+        "_modify_prev_results",
+        "_settle_results_before_their_requests_return",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    state = SimpleNamespace(output_token_ids=[5, 0])  # 0: step k's placeholder
+    events = []
+    runner.execute_model_state = None
+    runner._async_results_skipped_a_step = False
+    runner._update_states = lambda _: events.append(f"update {state.output_token_ids}")
+    runner._dp_bound_next_step = lambda _: None
+    runner.vllm_config = None
+    runner.kv_connector_no_forward = lambda *_: "idle"
+    runner._pre_async_results = SimpleNamespace(
+        req_ids=["r"],
+        req_id_to_index_copy={"r": 0},
+        request_seq_lens=[(0, state, 16, "r")],
+        discard_sampled_tokens_req_indices=[],
+        num_draft_per_req=None,
+        wait_for_copy=lambda: events.append("wait") or torch.tensor([[71]]),
+    )
+
+    def execute(tokens):
+        return TPUModelRunner.execute_model(
+            runner,
+            SimpleNamespace(
+                total_num_scheduled_tokens=sum(tokens.values()),
+                num_scheduled_tokens=tokens,
+            ),
+        )
+
+    with patch.object(tpu_runner, "has_kv_transfer_group", return_value=True):
+        assert execute({}) == execute({}) == "idle"
+    assert events == ["update [5, 0]"] * 2
+    # The next step with tokens; its launch is out of scope here.
+    runner._pcp_enabled = False
+    runner._reorder_batch_for_rpa = MagicMock(side_effect=StopIteration)
+    with pytest.raises(StopIteration):
+        execute({"r" if returns else "new": 16})
+    assert events[2:] == (["wait", "update [5, 71]"] if returns else ["update [5, 0]"])
+    assert not runner._async_results_skipped_a_step
