@@ -23,11 +23,15 @@ fewest round trips, at more bytes, which is the right trade while a step's
 latency outweighs its transfer. Mesh indices 2i and 2i + 1 should be the two
 TensorCores of one chip, so the first exchange takes the die-to-die link.
 
-Live rows: only the rows up to the call's live-row count go on the wire when
-it fits a bucket of m / 4 or m / 2 rows (`fold_rows`), with the same adds in
-the same order; they are refolded lane-dense to [m, h * b / m] first, and rows
-from the bucket on come out 0, the zero-tail contract of moe_tp_decode's
-all-reduce too.
+Two variants move fewer bytes, with the same adds in the same order:
+- Live rows: only the rows up to the call's live-row count go on the wire when
+  it fits a bucket of m / 4 or m / 2 rows (`fold_rows`); they are refolded
+  lane-dense to [m, h * b / m] first, and rows from the bucket on come out 0,
+  the zero-tail contract of moe_tp_decode's all-reduce too.
+- Pairs (n = 4 only, `PAIR_MIN_BYTES` and up): the chip pair exchanges halves
+  (a reduce-scatter), each core trades its half of the pair's sum with the
+  other chip, and the pair exchanges the reduced halves back. The cross-chip
+  step carries half the bytes for one more die-to-die step.
 
 The barrier semaphore gets one signal from each partner and from this rank at
 entry, and is waited for all of them before the first remote copy, so every
@@ -52,6 +56,10 @@ from jax.experimental.pallas import tpu as pltpu
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
 _MESH = pl.DeviceIdType.MESH
+# Measured on tpu7x, 4 ranks over 2 chips (chained calls, us): the pair form
+# 8.3-8.5 vs 9.4-10.5 at 256 KiB, 6.5-6.6 vs 6.9-7.1 at 128 KiB (inside the
+# run-to-run spread), behind at 64 KiB.
+PAIR_MIN_BYTES = 256 * 1024
 # Live-row buckets, as fractions of the padded rows.
 _FOLD_FRACTIONS = (4, 2)
 
@@ -82,6 +90,10 @@ def fold_rows(m: int, h: int, lanes: int) -> tuple[int, ...]:
 def bucket_rows(m: int, h: int, lanes: int, live: int) -> int:
     """The rows a call with `live` live rows reduces; the rest come out 0."""
     return next((b for b in fold_rows(m, h, lanes) if live <= b), m)
+
+
+def _pairs(n: int, m: int, w: int, lanes: int) -> bool:
+    return n == 4 and m * w * 2 >= PAIR_MIN_BYTES and (w // 2) % lanes == 0
 
 
 def _remote(src, dst, send_sem, recv_sem, peer):
@@ -115,6 +127,35 @@ def _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners):
         copy.wait_send()
 
 
+def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners):
+    """src [m, w] -> res, n = 4: pair reduce-scatter, cross-chip exchange of
+    this core's half, pair all-gather. Core c of a chip owns half c; each add
+    is the butterfly's, so the result is bit-identical to it."""
+    pair, cross = partners
+    hw = w // 2
+    core = lax.bitwise_and(me, 1)
+    mine = pl.ds(pl.multiple_of(core * hw, hw), hw)
+    other = pl.ds(pl.multiple_of((1 - core) * hw, hw), hw)
+    got_pair = recv.at[0, :, pl.ds(0, hw)]
+    got_cross = recv.at[1, :, pl.ds(0, hw)]
+    pair_sum = part.at[0, :, pl.ds(0, hw)]
+    sends = [_remote(src.at[:, other], got_pair, send_sem.at[0], recv_sem.at[0], pair)]
+    _wait_recv(got_pair, recv_sem.at[0])
+    pair_sum[...] = (src[:, mine].astype(F32) + got_pair[...].astype(F32)).astype(BF16)
+    sends.append(_remote(pair_sum, got_cross, send_sem.at[1], recv_sem.at[1], cross))
+    _wait_recv(got_cross, recv_sem.at[1])
+    res[:, mine] = (pair_sum[...].astype(F32) + got_cross[...].astype(F32)).astype(
+        res.dtype
+    )
+    # The pair partner owns the other half: write ours straight into its res.
+    sends.append(
+        _remote(res.at[:, mine], res.at[:, mine], send_sem.at[2], recv_sem.at[2], pair)
+    )
+    _wait_recv(res.at[:, other], recv_sem.at[2])
+    for copy in sends:
+        copy.wait_send()
+
+
 def _kernel(
     live_ref,
     x_ref,
@@ -126,6 +167,7 @@ def _kernel(
     *stage,
     axis,
     n,
+    lanes,
     folds,
 ):
     m, h = x_ref.shape
@@ -138,7 +180,10 @@ def _kernel(
 
     def reduce(src, res, w):
         pl.semaphore_wait(barrier, steps + 1)
-        _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
+        if _pairs(n, m, w, lanes):
+            _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners)
+        else:
+            _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
 
     def folded(b):
         # Row r's column block j (width w) travels as row j * b + r.
@@ -178,8 +223,8 @@ def all_reduce_call(
     scratch = [
         pltpu.VMEM((steps, m, h), BF16),
         pltpu.VMEM((max(steps - 1, 1), m, h), BF16),
-        pltpu.SemaphoreType.DMA((steps,)),
-        pltpu.SemaphoreType.DMA((steps,)),
+        pltpu.SemaphoreType.DMA((steps + 1,)),
+        pltpu.SemaphoreType.DMA((steps + 1,)),
     ]
     folds = fold_rows(m, h, lanes) if live_rows else ()
     if folds:
@@ -188,7 +233,7 @@ def all_reduce_call(
     # in, out, the scratch buffers and two f32 temporaries
     tiles = 2 + steps + max(steps - 1, 1) + (2 if folds else 0) + 4
     return pl.pallas_call(
-        functools.partial(_kernel, axis=axis, n=n, folds=folds),
+        functools.partial(_kernel, axis=axis, n=n, lanes=lanes, folds=folds),
         out_shape=jax.ShapeDtypeStruct((m, h), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
