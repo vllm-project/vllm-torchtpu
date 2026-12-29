@@ -99,3 +99,6 @@ QUANTIZE_ON_LOAD_PREFIXES="self_attn,experts" vllm serve nvidia/Qwen3-30B-A3B-NV
 QUANTIZE_ON_LOAD_PREFIXES="experts" MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 \
   vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel
 ```
+
+> [!NOTE]
+> For `Qwen4Exp` FP8 checkpoints that keep the QSA `qkv_proj` / `o_proj` in BF16, `tpu_online_fp8` is enabled automatically for those projections on chips where `tpu_info.is_matmul_supported(tpu_type, "float8_e4m3fn", "float8_e4m3fn")` is true (currently TPU 7, TPU 7x, TPU 8i, and TPU 8t). It is not applied over an explicit `tpu_online_fp8` setting or when `QUANTIZE_ON_LOAD_PREFIXES` already selects those projections. To keep them in BF16, pass `--additional-config '{"tpu_online_fp8": {"enabled": false}}'`.
