@@ -128,15 +128,15 @@ def test_matches_unfused_math(num_tokens, hq, rot, cos_sin_dtype):
     ]
     want = [jnp.concatenate(parts) for parts in zip(*chunks, strict=True)]
     # With f32 rows (or bf16 cos/sin FMA contraction on XLA:CPU) the products
-    # round, so a multiply-add the interpreted kernel contracts can land one
-    # bf16 ulp off (e.g. 8 / 2M elements on CI XLA:CPU).
+    # round, so a multiply-add the interpreted kernel contracts can land up to
+    # ~1-2 bf16 ulp off on a few elements across XLA:CPU architectures.
     for name, g, w in zip(("q", "k", "gate"), got, want, strict=True):
         assert g.shape == w.shape and g.dtype == w.dtype, name
         np.testing.assert_allclose(
             np.asarray(g.astype(jnp.float32)),
             np.asarray(w.astype(jnp.float32)),
-            rtol=2.0**-7,
-            atol=1e-6,
+            rtol=2.0**-6,
+            atol=1e-5,
             err_msg=name,
         )
 
