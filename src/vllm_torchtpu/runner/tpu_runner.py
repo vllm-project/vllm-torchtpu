@@ -1427,8 +1427,8 @@ class TPUModelRunner(GPUModelRunner):
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
         self._init_phased_profiling()
-        # host-bytes key -> ((temps, top_k, top_p) device tensors, host
-        # sources), least recently used first
+        # host-bytes key -> (temps, top_k, top_p) device tensors, least
+        # recently used first
         self._sampling_param_uploads: OrderedDict[tuple, tuple] = OrderedDict()
         self._stage_timing = RunnerStageTiming(profiler_rank)
 
@@ -10978,7 +10978,8 @@ class TPUModelRunner(GPUModelRunner):
             # The dtype of the uploaded temperatures, which `temp_dtype` may
             # set apart from the logits dtype.
             temps_cpu.dtype,
-            str(logits.device),
+            # The device stage_h2d_upload uploads to.
+            str(self.device),
             _host_bytes(temps_cpu),
             _host_bytes(top_k_cpu),
             _host_bytes(top_p_cpu),
@@ -10988,7 +10989,7 @@ class TPUModelRunner(GPUModelRunner):
             # A hit makes the entry the newest, so rows that recur every step
             # stay cached while other row sets come and go.
             self._sampling_param_uploads.move_to_end(key)
-            return cached[0]
+            return cached
         # Host tensors built for this call. Sampling runs after the step's
         # input-staging fence is recorded, so staging keeps them alive until
         # the next recorded fence has been waited on.
@@ -10998,19 +10999,10 @@ class TPUModelRunner(GPUModelRunner):
             stage_h2d_upload(self, top_p_cpu.unsqueeze(1)),
         )
         if len(self._sampling_param_uploads) >= _SAMPLING_PARAM_UPLOAD_CACHE_MAX:
-            # The evicted set's upload may still be reading its host rows, so
-            # the input-staging fence keeps them alive until it has been
-            # waited on.
-            _, (_, evicted_hosts) = self._sampling_param_uploads.popitem(last=False)
-            for host in evicted_hosts:
-                retain_h2d_source(self, host)
-        # While cached, the entry keeps the host sources alive: TorchTPU may
-        # read them after the non-blocking upload returns (see
-        # stage_h2d_upload).
-        self._sampling_param_uploads[key] = (
-            uploaded,
-            (temps_cpu, top_k_cpu, top_p_cpu),
-        )
+            # Staging, not the entry, holds the host rows of an upload that
+            # may still be in flight, so eviction drops only device copies.
+            self._sampling_param_uploads.popitem(last=False)
+        self._sampling_param_uploads[key] = uploaded
         return uploaded
 
     def _topk_candidate_blocks(self) -> int:

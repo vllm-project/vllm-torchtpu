@@ -4397,10 +4397,12 @@ def _sampling_param_runner(max_num_reqs=64):
             top_p_cpu_tensor=torch.ones(max_num_reqs, dtype=torch.float32),
         ),
         vocab_size=_SAMPLING_VOCAB,
+        device=torch.device("cpu"),
         _sampling_param_uploads=OrderedDict(),
         _input_staging_fence=None,
         _unfenced_h2d_sources=[],
         _fenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
 
 
@@ -4415,7 +4417,10 @@ def _fresh_padded_sampling_params(runner, start, end, logits, **kwargs):
     fresh = SimpleNamespace(
         input_batch=runner.input_batch,
         vocab_size=runner.vocab_size,
+        device=runner.device,
         _sampling_param_uploads=OrderedDict(),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     return _padded_sampling_params(fresh, start, end, logits, **kwargs)
 
@@ -4571,8 +4576,8 @@ def test_sampling_param_reuse_keys_on_the_uploaded_temperature_dtype(h2d_uploads
 @pytest.mark.usefixtures("h2d_uploads")
 def test_sampling_param_reuse_keys_on_values_not_buffers():
     """A cached upload does not follow later writes to the persistent batch: a
-    changed temperature uploads again. Each entry holds the host rows its
-    non-blocking upload reads."""
+    changed temperature uploads again, and the first upload keeps its values.
+    An entry holds only the three device copies."""
     runner = _sampling_param_runner()
     logits = torch.zeros(16, 4, dtype=torch.float32)
     first = _padded_sampling_params(runner, 0, 10, logits)
@@ -4582,10 +4587,9 @@ def test_sampling_param_reuse_keys_on_values_not_buffers():
     assert first[0][0, 0].item() == 1.0
     assert second[0][0, 0].item() == 0.5
     assert all(a is b for a, b in zip(second, third, strict=True))
-    assert len(runner._sampling_param_uploads) == 2
-    for uploaded, hosts in runner._sampling_param_uploads.values():
-        for device_rows, host_rows in zip(uploaded, hosts, strict=True):
-            assert torch.equal(device_rows, host_rows.unsqueeze(1))
+    first_cached, second_cached = runner._sampling_param_uploads.values()
+    assert all(a is b for a, b in zip(first_cached, first, strict=True))
+    assert all(a is b for a, b in zip(second_cached, second, strict=True))
 
 
 def test_sampling_param_cache_evicts_the_least_recently_used_entry(h2d_uploads):
@@ -4624,13 +4628,13 @@ def test_sampling_param_cache_evicts_the_least_recently_used_entry(h2d_uploads):
     assert uploads_for(new[-(cache_max - 1)]) == 3
 
 
-@pytest.mark.usefixtures("h2d_uploads")
-def test_sampling_param_eviction_keeps_host_rows_until_the_fence(monkeypatch):
-    """TorchTPU does not hold the host source of a non-blocking upload, and an
-    evicted entry's upload may still be reading its rows. Eviction hands them
-    to the input-staging fence: they stay registered when the next fence is
-    recorded and go only once that fence has been waited on. Hits and misses
-    that evict nothing register nothing."""
+def test_sampling_param_eviction_keeps_host_rows_until_the_fence(
+    monkeypatch, h2d_uploads
+):
+    """TorchTPU does not hold the host source of a non-blocking upload, so
+    every upload is staged: its host rows stay registered when the next fence
+    is recorded and go only once that fence has been waited on, even if its
+    entry is evicted first. A hit stages nothing, and neither does eviction."""
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=_FakeTpuEvent), raising=False
     )
@@ -4642,32 +4646,34 @@ def test_sampling_param_eviction_keeps_host_rows_until_the_fence(monkeypatch):
         runner.input_batch.temperature_cpu_tensor[0] = temperature
         _padded_sampling_params(runner, 0, 4, logits)
 
+    call(0.1)
+    first = [weakref.ref(host) for host, _ in runner._unfenced_h2d_sources]
+    assert len(first) == 3
+    call(0.1)
+    assert len(runner._unfenced_h2d_sources) == 3
+    # `cache_max` new row sets; the last one evicts the first set's entry.
     for i in range(cache_max):
-        call(0.1 * (i + 1))
-    call(0.1 * cache_max)
-    assert runner._unfenced_h2d_sources == []
-    _, oldest_hosts = next(iter(runner._sampling_param_uploads.values()))
-    oldest = [weakref.ref(host) for host in oldest_hosts]
-    del oldest_hosts
-
-    call(5.0)
+        call(0.2 + 0.1 * i)
     assert len(runner._sampling_param_uploads) == cache_max
-    assert [id(host) for host, _ in runner._unfenced_h2d_sources] == [
-        id(ref()) for ref in oldest
-    ]
+    assert len(runner._unfenced_h2d_sources) == 3 * (cache_max + 1)
     gc.collect()
-    assert all(ref() is not None for ref in oldest)
+    assert all(ref() is not None for ref in first)
 
     TPUModelRunner._record_input_staging_fence(runner)
     assert runner._unfenced_h2d_sources == []
-    assert len(runner._fenced_h2d_sources) == len(oldest)
+    assert len(runner._fenced_h2d_sources) == 3 * (cache_max + 1)
     gc.collect()
-    assert all(ref() is not None for ref in oldest)
+    assert all(ref() is not None for ref in first)
 
     TPUModelRunner._wait_input_staging_fence(runner)
     assert runner._fenced_h2d_sources == []
     gc.collect()
-    assert all(ref() is None for ref in oldest)
+    assert all(ref() is None for ref in first)
+
+    # The first set was evicted, so its rows upload again.
+    before = h2d_uploads.count
+    call(0.1)
+    assert h2d_uploads.count - before == 3
 
 
 def test_host_bytes_tell_bf16_rows_from_their_float32_values():
