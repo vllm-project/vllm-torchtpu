@@ -786,13 +786,6 @@ class BlockTableWalkPlan:
         return len(self.entries) == 1 and not self.mamba_geom
 
 
-def _walk_derives_unified_mamba(runner: Any, compact_slot_ids: bool) -> bool:
-    """Whether a walk derives unified-pool mamba indices from its staged
-    tables: with the unified layout, unless the builders get compact slot
-    ids, which win in build()."""
-    return runner._unified_kv_layout and not compact_slot_ids
-
-
 def block_table_walk_plan(
     runner: Any,
     use_max_model_len: bool,
@@ -800,15 +793,15 @@ def block_table_walk_plan(
     num_reqs_padded: int,
     gids: set[int] | None = None,
     *,
-    unified_mamba: bool | None = None,
+    compact_slot_ids: bool,
 ) -> BlockTableWalkPlan | None:
     """The layout `stage_block_table_uploads` stages for a walk.
 
     `gids` limits the walk to a subset of groups; None walks every group.
-    `unified_mamba` says whether the walk derives unified-pool mamba indices
-    from the staged tables; None takes the serving walk's choice, which hands
-    the builders compact slot ids instead whenever the runner keeps a compact
-    mamba slot pool. Returns None when no group participates.
+    `compact_slot_ids` says whether the builders get compact mamba slot ids,
+    which win in build(); without them, the unified layout derives each
+    mamba group's indices from its staged table. Returns None when no group
+    participates.
     """
     # Walk in the same order the builds will, deduping shared group ids.
     entries: list[tuple[int, Any, int]] = []
@@ -835,12 +828,11 @@ def block_table_walk_plan(
         table_geom.append((offset, num_reqs_padded, target_num_blocks))
         offset += num_reqs_padded * target_num_blocks
 
-    if unified_mamba is None:
-        # The runner hands the builders compact slot ids exactly when it
-        # keeps a compact mamba slot pool.
-        unified_mamba = _walk_derives_unified_mamba(runner, runner._has_mamba_state)
     mamba_geom: list[tuple[int, int, int, int | None]] = []
-    if unified_mamba:
+    # Mirror of build()'s branch order: compact slot ids win, otherwise the
+    # unified layout derives per-group indices, which the walk program
+    # batches.
+    if runner._unified_kv_layout and not compact_slot_ids:
         for i, builder in enumerate(entry_builders):
             if builder.is_mamba_group:
                 mamba_geom.append(
@@ -946,18 +938,13 @@ def stage_block_table_uploads(
         # groups exist; each build() synthesizes its own table there.
         return
 
-    # Mirror of build()'s branch order: the compact path
-    # (ctx.mamba_state_indices) wins, otherwise the unified layout derives
-    # per-group indices — which is what the walk program batches.
     plan = block_table_walk_plan(
         runner,
         ctx.use_max_model_len,
         ctx.mamba_ckpt_window,
         num_reqs_padded,
         gids,
-        unified_mamba=_walk_derives_unified_mamba(
-            runner, ctx.mamba_state_indices is not None
-        ),
+        compact_slot_ids=ctx.mamba_state_indices is not None,
     )
     if plan is None:
         return
