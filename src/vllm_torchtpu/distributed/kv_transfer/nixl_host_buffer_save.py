@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 
 from vllm_torchtpu.core.newreq_blkarr import source_sha256
+from vllm_torchtpu.distributed.kv_transfer.connector_names import kv_connector_names
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -81,13 +82,17 @@ def _build_save_meta(self: Any, meta: Any, scheduler_output: Any) -> None:
 
 
 def patch_nixl_host_buffer_save(vllm_config: "VllmConfig | None" = None) -> None:
-    """Replace ``_build_save_meta`` when NixlConnector is the KV connector."""
+    """Replace ``_build_save_meta`` when NixlConnector is a KV connector in effect."""
     # Workers enter their stages without a config, and only the engine core's
     # scheduler builds save metadata.
     if vllm_config is None:
         return
     kv_transfer_config = vllm_config.kv_transfer_config
-    if kv_transfer_config is None or kv_transfer_config.kv_connector != "NixlConnector":
+    # Also as a multi-connector's child, so the patch never depends on the
+    # platform rejecting that setup.
+    if kv_transfer_config is None or "NixlConnector" not in kv_connector_names(
+        kv_transfer_config
+    ):
         return
     # Imported only here: importing the nixl package loads the native NIXL agent.
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (

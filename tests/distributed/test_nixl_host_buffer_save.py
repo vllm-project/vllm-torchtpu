@@ -29,19 +29,22 @@ from vllm_torchtpu.distributed.kv_transfer import nixl_host_buffer_save
 UPSTREAM_BUILD_SAVE_META = NixlBaseConnectorScheduler._build_save_meta
 
 
-def _config(kv_connector: str | None) -> SimpleNamespace:
-    kv_transfer_config = kv_connector and SimpleNamespace(kv_connector=kv_connector)
+def _config(kv_connector: str | None, *children: str) -> SimpleNamespace:
+    connectors = [{"kv_connector": child} for child in children]
+    kv_transfer_config = kv_connector and SimpleNamespace(
+        kv_connector=kv_connector, kv_connector_extra_config={"connectors": connectors}
+    )
     return SimpleNamespace(kv_transfer_config=kv_transfer_config)
 
 
-@pytest.fixture
-def patched(monkeypatch):
+@pytest.fixture(params=[("NixlConnector",), ("TPUMultiConnector", "NixlConnector")])
+def patched(monkeypatch, request):
     # Restores upstream's method after the test.
     monkeypatch.setattr(
         NixlBaseConnectorScheduler, "_build_save_meta", UPSTREAM_BUILD_SAVE_META
     )
     assert (
-        nixl_host_buffer_save.patch_nixl_host_buffer_save(_config("NixlConnector"))
+        nixl_host_buffer_save.patch_nixl_host_buffer_save(_config(*request.param))
         is None
     )
     assert (
@@ -131,14 +134,14 @@ def test_patched_forgets_requests_aborted_mid_prefill(patched):
     assert scheduler._tpu_save_block_ids == {}
 
 
-@pytest.mark.parametrize("kv_connector", [None, "TPURaidenConnector"])
-def test_patch_leaves_other_connectors_alone(monkeypatch, kv_connector):
+@pytest.mark.parametrize(
+    "names", [(None,), ("TPURaidenConnector",), ("TPUMultiConnector", "TPUConnector")]
+)
+def test_patch_leaves_other_connectors_alone(monkeypatch, names):
     monkeypatch.setattr(
         NixlBaseConnectorScheduler, "_build_save_meta", UPSTREAM_BUILD_SAVE_META
     )
-    assert (
-        nixl_host_buffer_save.patch_nixl_host_buffer_save(_config(kv_connector)) is None
-    )
+    assert nixl_host_buffer_save.patch_nixl_host_buffer_save(_config(*names)) is None
     assert NixlBaseConnectorScheduler._build_save_meta is UPSTREAM_BUILD_SAVE_META
 
 
