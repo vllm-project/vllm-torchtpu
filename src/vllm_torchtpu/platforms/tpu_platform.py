@@ -871,6 +871,9 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        "TPU_MOE_SP_LOCAL_EXPERT_COUNTS",
+        "TPU_RMOE_GMM_SMALL_ROW_BUCKETS",
+        "TPU_RMOE_GMM_DECODE_TILE_K2",
     ]
 
     @classmethod

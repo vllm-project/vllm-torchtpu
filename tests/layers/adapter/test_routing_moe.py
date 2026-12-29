@@ -503,3 +503,197 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "small_buckets", "tile_k2", "remote", "want"),
+    [
+        # Defaults leave the base plan untouched.
+        (64, False, 0, True, None),
+        (128, False, 0, True, None),
+        # Floors tile_m at 16 so T=16 is not inflated to 32.
+        (16, True, 0, True, (16, 16, None)),
+        (64, True, 0, True, (64, 32, None)),
+        (128, True, 0, True, (64, 32, None)),
+        (256, True, 0, True, (64, 32, None)),
+        (512, True, 0, True, (64, 32, None)),
+        (2048, True, 0, True, (128, 64, None)),
+        (8192, True, 0, True, None),
+        # tile_k2=256 applies only to remote scatter decode tiles (< 128).
+        (64, True, 256, True, (64, 32, 256)),
+        (128, True, 256, True, (64, 32, 256)),
+        (2048, True, 256, True, (128, 64, None)),
+        (64, True, 256, False, (64, 32, None)),
+    ],
+)
+def test_gmm_plan_for_call_optin_flags(
+    num_tokens, small_buckets, tile_k2, remote, want
+):
+    with (
+        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", small_buckets),
+        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", tile_k2),
+    ):
+        plan = bridge._gmm_plan_for_call(
+            None,
+            num_tokens=num_tokens,
+            topk=10,
+            num_experts=512,
+            intermediate_size=2048,
+            remote_scatter=remote,
+        )
+    if want is None:
+        assert plan is None
+    else:
+        assert (plan.tile_m, plan.bucket_base, plan.tile_k2) == want
+
+
+def test_gmm_plan_for_call_preserves_vmem_fraction():
+    base = bridge.tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.75)
+    with (
+        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
+        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", 256),
+    ):
+        plan = bridge._gmm_plan_for_call(
+            base,
+            num_tokens=128,
+            topk=10,
+            num_experts=512,
+            intermediate_size=2048,
+            remote_scatter=True,
+        )
+    assert (plan.tile_m, plan.bucket_base, plan.tile_k2, plan.vmem_usage_fraction) == (
+        64,
+        32,
+        256,
+        0.75,
+    )
+
+
+@pytest.mark.parametrize("rows", [2, 64], ids=["one_hot", "counted"])
+def test_sp_routing_moe_local_counts_match_global_onehot(rows):
+    """Execute the real _sp_routing_moe local function (with stubbed mesh
+    collectives/kernels) and verify topk_ids/group_sizes match global one-hot
+    bitwise across both rows*topk >= num_experts and < num_experts branches."""
+    ep, num_experts, topk = 2, 16, 2
+    rng = np.random.default_rng(7)
+    all_ids = rng.integers(0, num_experts, size=(ep * rows, topk), dtype=np.int32)
+    all_ids[0, 0] = num_experts  # skipped pick
+    want_groups = np.asarray(
+        jax.nn.one_hot(all_ids.reshape(-1), num_experts, dtype=jnp.int32).sum(axis=0)
+    )
+    seen = {}
+    abs_mesh = jax.sharding.AbstractMesh((ep,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(abs_mesh, "silu", True)
+    plan = bridge.tk_plan.RoutingMoEPlan(remote_scatter=True)
+    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
+
+    def fake_shard_map(fn, **kw):
+        def run(*args):
+            return fn(*args)
+
+        return run
+
+    def fake_prepare(topk_ids, topk_weights, ep_shard_idx, *, local_num_experts, cfg):
+        return ep * local_num_experts, jnp.array([0], jnp.int32), topk_ids, topk_weights
+
+    def fake_ag(x_c, extras, axis_name):
+        assert len(extras) == 1
+        seen["extra_shape"] = tuple(extras[0].shape)
+        # Replicate shard 0 + build shard 1 counts consistently when packed.
+        shard0 = np.asarray(extras[0])
+        if shard0.shape[1] > topk:
+            width = shard0.shape[1] - topk
+            ids1 = jnp.asarray(all_ids[rows:])
+            c1 = jax.nn.one_hot(ids1.reshape(-1), num_experts, dtype=jnp.int32).sum(0)
+            c1 = jnp.pad(c1, (0, rows * width - num_experts))
+            shard1 = np.asarray(
+                jnp.concatenate([ids1, c1.reshape(rows, width)], axis=1)
+            )
+            return x_c, (jnp.asarray(np.concatenate([shard0, shard1], axis=0)),)
+        return x_c, (jnp.asarray(all_ids),)
+
+    def fake_gmm(*, group_sizes, row_group, gather, scatter, **kw):
+        seen["group_sizes"] = np.asarray(group_sizes)
+        seen["row_group"] = np.asarray(row_group)
+        return jnp.zeros((ep * rows, 256), jnp.bfloat16)
+
+    x_in = jnp.zeros((rows, 256), jnp.bfloat16)
+    w_in = jnp.ones((rows, topk), jnp.bfloat16)
+    ids_in = jnp.asarray(all_ids[:rows])
+    w1_in = jnp.zeros((num_experts // ep, 256, 512), jnp.float8_e4m3fn)
+    w2_in = jnp.zeros((num_experts // ep, 256, 256), jnp.float8_e4m3fn)
+    w1s_in = jnp.ones((num_experts // ep, 1, 512), jnp.float8_e8m0fnu)
+    w2s_in = jnp.ones((num_experts // ep, 1, 256), jnp.float8_e8m0fnu)
+    ep_idx_in = jnp.array([0], jnp.int32)
+
+    with (
+        patch.object(
+            bridge.tk_extended_tpu_info,
+            "get_extended_tpu_info",
+            return_value=tpu_info,
+        ),
+        patch.object(bridge.jax, "shard_map", side_effect=fake_shard_map),
+        patch.object(bridge.tk_modular, "_prepare_inputs", side_effect=fake_prepare),
+        patch.object(bridge.tk_pack, "input_pack", side_effect=lambda x, *a, **k: x),
+        patch.object(bridge.tk_packed_gather, "all_gather_data", side_effect=fake_ag),
+        patch.object(bridge.tk_gmm, "routing_gmm", side_effect=fake_gmm),
+        patch.object(
+            bridge.tk_combine,
+            "output_reduce_unpack",
+            side_effect=lambda r, *a, **k: r[:rows],
+        ),
+    ):
+        bridge._sp_routing_moe(
+            x_in,
+            w_in,
+            ids_in,
+            w1_in,
+            w2_in,
+            w1s_in,
+            w2s_in,
+            ep_idx_in,
+            mesh=abs_mesh,
+            spec=spec,
+            plan=plan,
+        )
+    np.testing.assert_array_equal(seen["group_sizes"], want_groups)
+    np.testing.assert_array_equal(seen["row_group"], np.sort(all_ids.reshape(-1)))
+    if rows * topk >= num_experts:
+        assert seen["extra_shape"][1] > topk
+    else:
+        assert seen["extra_shape"][1] == topk
+
+
+def test_moe_fn_dispatches_sp_local_counts_only_when_opted_in():
+    abs_mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(abs_mesh, "silu", True)
+    plan = bridge.tk_plan.RoutingMoEPlan(remote_scatter=True)
+    moe = bridge._moe_fn(abs_mesh, spec, plan, None)
+    args = (
+        jax.ShapeDtypeStruct((128, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((128, 2), jnp.bfloat16),
+        jax.ShapeDtypeStruct((128, 2), jnp.int32),
+        jax.ShapeDtypeStruct((8, 256, 512), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8, 256, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8, 1, 512), jnp.float32),
+        jax.ShapeDtypeStruct((8, 1, 256), jnp.float32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+    )
+    calls = []
+    with (
+        patch.object(
+            bridge,
+            "_sp_routing_moe",
+            side_effect=lambda *a, **k: calls.append("sp"),
+        ),
+        patch.object(
+            bridge.tk_modular,
+            "routing_moe",
+            side_effect=lambda *a, **k: calls.append("tk"),
+        ),
+    ):
+        with patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", False):
+            moe(*args)
+        with patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", True):
+            moe(*args)
+    assert calls == ["tk", "sp"]
