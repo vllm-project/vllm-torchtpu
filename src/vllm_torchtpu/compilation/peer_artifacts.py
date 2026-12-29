@@ -390,10 +390,17 @@ def replay_from_peer(
                 for p in cur_paths
                 if peer_fingerprint_matches(p, fingerprint, warn=False)
             ]
-        elif fingerprint is not None:
-            # Wait for the owner's `.fp` sidecar to land after `os.replace(tmp, path)`
-            # so a static waiter does not inspect an incomplete pair and re-claim.
-            cur_paths = [p for p in cur_paths if os.path.exists(p + FP_SUFFIX)]
+        else:
+            # Wait for `.fp` only on paths written during this run; pre-existing
+            # paths without `.fp` fall through to `_claim` instead of timing out.
+            def _ready_or_stale(p: str) -> bool:
+                if os.path.exists(p + FP_SUFFIX):
+                    return True
+                with contextlib.suppress(OSError):
+                    return os.path.getmtime(p) < PROCESS_START
+                return False
+
+            cur_paths = [p for p in cur_paths if _ready_or_stale(p)]
         return cur_fp, cur_paths
 
     fp_paths, paths = _matching_candidates()

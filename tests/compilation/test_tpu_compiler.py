@@ -2203,12 +2203,12 @@ class TestTpuCompilerCache:
         assert not os.path.exists(peer_fp_b)
 
     def test_static_peer_wait_polls_until_fp_sidecar_lands(self, tmp_path, monkeypatch):
-        """Under the static scheduler (`allowed_dirs=None`), if a peer's main
-        path exists before its `.fp` sidecar is written, the waiter keeps
-        polling rather than failing fingerprint verification and falling back to
-        `_claim`."""
+        """Under the static scheduler (`allowed_dirs=None`):
+        1. If a fresh peer main path exists before its `.fp` sidecar is written,
+           the waiter keeps polling rather than falling back to `_claim`.
+        2. If a peer main path without `.fp` predates `PROCESS_START`, the
+           waiter falls back to `_claim` immediately without timing out."""
         import shutil
-        import threading
 
         import torch
 
@@ -2220,7 +2220,7 @@ class TestTpuCompilerCache:
         graph_a = torch.fx.symbolic_trace(lambda x: x + 1)
         compile(r0, graph=graph_a)
 
-        assert r0.cache_dir is not None
+        assert r0.cache_dir is not None and r1.cache_dir is not None
         main_path = os.path.join(r0.cache_dir, "artifact_bucket")
         fp_path = main_path + peer_artifacts.FP_SUFFIX
         with open(fp_path) as f:
@@ -2228,39 +2228,57 @@ class TestTpuCompilerCache:
         os.remove(fp_path)
         parsed = peer_artifacts.parse_cache_dir(r0.cache_dir)
         assert parsed is not None
-        shutil.rmtree(os.path.join(parsed[0], parsed[1], "peer_fp"), ignore_errors=True)
+        peer_fp_dir = os.path.join(parsed[0], parsed[1], "peer_fp")
+        shutil.rmtree(peer_fp_dir, ignore_errors=True)
 
-        r1_polled = threading.Event()
-        claim_calls: list[tuple[object, ...]] = []
-        orig_r1_peer_paths = r1._peer_paths
-
-        def spy_r1_peer_paths(key, allowed_dirs=None):
-            res = orig_r1_peer_paths(key, allowed_dirs=allowed_dirs)
-            r1_polled.set()
-            return res
-
-        monkeypatch.setattr(r1, "_peer_paths", spy_r1_peer_paths)
+        # Case 1: fresh main path missing `.fp` -> poll until `.fp` lands.
         monkeypatch.setattr(
-            r1, "_claim", lambda *a: claim_calls.append(a) or r1.cache_dir
+            peer_artifacts, "PROCESS_START", os.path.getmtime(main_path) - 10
+        )
+        sleep_calls: list[float] = []
+        claim_calls: list[tuple[object, ...]] = []
+        write_on_sleep = [True]
+
+        def spy_sleep(secs: float) -> None:
+            sleep_calls.append(secs)
+            if write_on_sleep[0]:
+                write_on_sleep[0] = False
+                with open(fp_path + ".tmp", "w") as f:
+                    f.write(fp_text)
+                os.replace(fp_path + ".tmp", fp_path)
+
+        monkeypatch.setattr(peer_artifacts.time, "sleep", spy_sleep)
+        monkeypatch.setattr(
+            r1,
+            "_claim",
+            lambda k, *a: claim_calls.append((k, *a)) or os.path.join(r1.cache_dir, k),
         )
 
-        def publish_fp():
-            assert r1_polled.wait(timeout=5.0)
-            with open(fp_path + ".tmp", "w") as f:
-                f.write(fp_text)
-            os.replace(fp_path + ".tmp", fp_path)
-
-        t = threading.Thread(target=publish_fp)
-        t.start()
-        try:
-            with tpu_compiler.wait_for_peer_artifact(2.0, run_id="run_sidecar_gap"):
-                fn, _ = compile(r1, graph=graph_a)
-        finally:
-            t.join()
+        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_sidecar_gap"):
+            fn, _ = compile(r1, graph=graph_a)
 
         assert fn() == "entry-from-rank-0"
         assert compiled == [0]
         assert claim_calls == []
+        assert len(sleep_calls) == 1
+
+        # Case 2: pre-existing main path older than PROCESS_START without `.fp`
+        # -> claim immediately without polling until timeout.
+        os.remove(fp_path)
+        shutil.rmtree(peer_fp_dir, ignore_errors=True)
+        shutil.rmtree(r1.cache_dir, ignore_errors=True)
+        os.makedirs(r1.cache_dir, exist_ok=True)
+        legacy_mtime = peer_artifacts.PROCESS_START - 60
+        os.utime(main_path, (legacy_mtime, legacy_mtime))
+        sleep_calls.clear()
+
+        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_legacy_no_fp"):
+            fn2, _ = compile(r1, graph=graph_a)
+
+        assert sleep_calls == []
+        assert len(claim_calls) == 1
+        assert compiled == [0, 1]
+        assert fn2() == "entry-from-rank-1"
 
     @pytest.mark.parametrize("peer_replay", ["1", None])
     def test_load_refuses_another_ranks_rank_dependent_artifact(
