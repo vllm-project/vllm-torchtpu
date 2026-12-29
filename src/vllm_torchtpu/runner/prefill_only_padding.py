@@ -17,6 +17,14 @@ prefill-only MTP producers.
 vLLM's ``pad_spec_decode`` rule pads a waiting request that has one prompt
 token left with ``-1`` draft placeholders so it matches a decode verify step.
 
+``core/prefill_only_mtp.py`` (``patch_prompt_end_cut``) and
+``TpuPipelineChunkScheduler`` already cut waiting prefill chunks at the prompt
+end for standard in-repo schedulers. This runner-side strip intentionally stays
+alongside those scheduler cuts as a defense-in-depth safety net for out-of-repo
+or custom schedulers (including subclasses that override
+``_mamba_block_aligned_split``) and allows ``patch_prompt_end_cut`` to be
+removed in a follow-up PR.
+
 TODO(https://github.com/vllm-project/vllm/pull/72572): delete this module and
 its ``execute_model`` call when the vLLM pin exposes
 ``SchedulerConfig.spec_decode_padding`` and the platform turns it off.
