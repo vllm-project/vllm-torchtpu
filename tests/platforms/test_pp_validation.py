@@ -34,6 +34,7 @@ def _config(
     nnodes=1,
     slices=None,
     kv_offloading_size=None,
+    dcp=1,
 ):
     return SimpleNamespace(
         additional_config={} if slices is None else {"pp_slices": slices},
@@ -42,6 +43,7 @@ def _config(
             pipeline_parallel_size=pp,
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
             data_parallel_size=dp,
             enable_expert_parallel=ep,
             nnodes=nnodes,
@@ -216,6 +218,16 @@ def stage_meshes(monkeypatch):
     )
 
 
+def test_accepts_standalone_tp4_prefill():
+    validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True))
+
+
+@pytest.mark.parametrize("extra", [{"kv_transfer": RAIDEN}, {"dcp": 2}, {"dp": 2}])
+def test_rejects_other_tp4_layouts(extra):
+    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
+        validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True, **extra))
+
+
 def test_accepts_context_parallel_stages(stage_meshes):
     validate_pipeline_parallel_config(_config(pp=4, pcp=2))
 
@@ -228,6 +240,13 @@ def test_rejects_context_parallel_stages_until_served():
 def test_rejects_expert_parallel_stages_until_served():
     with pytest.raises(NotImplementedError, match="stages of several devices"):
         validate_pipeline_parallel_config(_config(pp=4, dp=2, ep=True))
+
+
+@pytest.mark.parametrize("dp", [2, 4])
+def test_accepts_glm_loop_pp4_dp_ep(dp):
+    cfg = _config(pp=4, dp=dp, ep=True)
+    cfg.model_config.architectures = ["GlmLoopForCausalLM"]
+    validate_pipeline_parallel_config(cfg)
 
 
 def test_pipeline_stages_of_one_device_skip_the_stage_check(monkeypatch):

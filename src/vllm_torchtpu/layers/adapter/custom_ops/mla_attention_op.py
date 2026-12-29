@@ -14,6 +14,7 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
+from functools import partial
 from typing import Any, ClassVar, cast
 
 import jax
@@ -58,6 +59,15 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config as streamidx_config,
+)
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    select_with_glm52_prefill_window,
+)
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.glm52_dense import (
+    FUSED_PREFILL_MIN_TOKENS,
+    glm52_dense_indexer,
+    glm52_dense_indexer_dcp,
+    supports_glm52_dense_indexer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
@@ -449,6 +459,23 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # writes this indexer's K cache picks the same writer and layout.
         self.kv_cache_mode = _explicit_indexer_kv_cache_mode()
         vllm_config = get_current_vllm_config_or_none()
+        model_config = getattr(vllm_config, "model_config", None)
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        text_model_type = getattr(hf_text_config, "model_type", None)
+        model_type = (
+            text_model_type
+            if isinstance(text_model_type, str)
+            else getattr(hf_config, "model_type", None)
+        )
+        is_glm = isinstance(model_type, str) and model_type in (
+            "glm_moe_dsa",
+            "glm_loop",
+            "glm_loop_text",
+            "glm_loop_mtp",
+        )
+        glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
+        glm_dense_fused = glm_dense_v2 and envs.TPU_GLM_DENSE_INDEXER_FUSED
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -462,21 +489,41 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self.pcp_kv_gather = pcp_size > 1 and dcp_size > 1
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
-        self.topk_op = self._build_streamidx_op()
+        self.topk_op = (
+            self._build_streamidx_op(
+                glm52_prefill=is_glm,
+                glm_dense_v2=glm_dense_v2,
+                glm_dense_fused=glm_dense_fused,
+            )
+            if is_glm
+            else self._build_streamidx_op()
+        )
         self.topk_op_dcp = None
         self.interleave_size = 1
         if dcp_size > 1:
             assert parallel_config is not None
             self.interleave_size = parallel_config.cp_kv_cache_interleave_size
-            self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, self.interleave_size
+            self.topk_op_dcp = (
+                self._build_streamidx_dcp_op(
+                    dcp_size,
+                    self.interleave_size,
+                    glm_dense_v2=glm_dense_v2,
+                )
+                if is_glm
+                else self._build_streamidx_dcp_op(dcp_size, self.interleave_size)
             )
         if self.pcp_kv_gather:
             self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(
                 dcp_size, pcp_size, self.interleave_size, max_model_len
             )
 
-    def _build_streamidx_op(self):
+    def _build_streamidx_op(
+        self,
+        *,
+        glm52_prefill: bool = False,
+        glm_dense_v2: bool = False,
+        glm_dense_fused: bool = False,
+    ):
         pcp_enabled = self.pcp_size > 1
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
@@ -527,17 +574,88 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            if (
+                glm_dense_fused
+                and not pcp_enabled
+                and q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+            ):
+                if chunk_tokens is not None:
+                    logger.warning_once(
+                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped because "
+                        "TPU_STREAMIDX_CHUNK_TOKENS=%s is set "
+                        "(tokens=%d, k=%d).",
+                        chunk_tokens,
+                        q.shape[0],
+                        topk,
+                    )
+                elif supports_glm52_dense_indexer(
+                    q,
+                    cache_kv,
+                    page_indices,
+                    seq_lens,
+                    k=topk,
+                    kv_layout=kv_layout,
+                    dcp_size=1,
+                    chunk_rows=None,
+                    use_fused=True,
+                ):
+                    topk_indices = glm52_dense_indexer(
+                        q,
+                        weights,
+                        cache_kv,
+                        seq_lens,
+                        page_indices,
+                        cu_q_lens,
+                        distribution,
+                        k=topk,
+                        chunk_rows=None,
+                        selector="fused",
+                        scheduling_group_slot=scheduling_group_slot,
+                    )
+                    return cache_kv, topk_indices
+                else:
+                    logger.warning_once(
+                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped: unsupported "
+                        "prefill shape (tokens=%d, k=%d, kv_layout=%s).",
+                        q.shape[0],
+                        topk,
+                        kv_layout,
+                    )
+            if glm_dense_v2 and supports_glm52_dense_indexer(
+                q,
+                cache_kv,
+                page_indices,
+                seq_lens,
+                k=topk,
+                kv_layout=kv_layout,
+                dcp_size=1,
+                chunk_rows=chunk_tokens,
+            ):
+                topk_indices = glm52_dense_indexer(
+                    q,
+                    weights,
+                    cache_kv,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    k=topk,
+                    chunk_rows=chunk_tokens,
+                    scheduling_group_slot=scheduling_group_slot,
+                )
+                return cache_kv, topk_indices
+
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
-            topk_indices = streamindex_topk(
+            select = partial(
+                streamindex_topk,
                 q,
                 weights,
                 cache_kv,
                 seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -549,6 +667,22 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     scheduling_group_slot, q.shape[0], chunk_tokens
                 ),
             )
+            if (
+                glm52_prefill
+                and topk == 2048
+                and q.shape[0] in (256, 512, 1024)
+                and kv_layout == KVLayout.SEQ_ALONG_LANE
+                and cache_kv.shape[-1] == 1024
+                and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
+            ):
+                topk_indices = select_with_glm52_prefill_window(
+                    partial(select, stream_long_glm_prefill=True),
+                    page_indices,
+                    seq_lens,
+                    distribution,
+                )
+            else:
+                topk_indices = select(page_indices)
             return cache_kv, topk_indices
 
         jax_op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
@@ -568,7 +702,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self._streamidx_op = op
         return op
 
-    def _build_streamidx_dcp_op(self, dcp_size: int, interleave_size: int):
+    def _build_streamidx_dcp_op(
+        self,
+        dcp_size: int,
+        interleave_size: int,
+        *,
+        glm_dense_v2: bool = False,
+    ):
         """The DCP twin of `_build_streamidx_op`.
 
         DCP shards the KV cache and leaves the *queries*
@@ -628,6 +768,36 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            if glm_dense_v2 and supports_glm52_dense_indexer(
+                q,
+                cache_kv,
+                page_indices,
+                seq_lens,
+                k=topk,
+                kv_layout=kv_layout,
+                dcp_size=dcp_size,
+                chunk_rows=chunk_tokens,
+            ):
+                local_topk = glm52_dense_indexer_dcp(
+                    q,
+                    weights,
+                    cache_kv,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    mesh=mesh,
+                    k=topk,
+                    dcp_size=dcp_size,
+                    interleave_size=interleave_size,
+                    chunk_rows=chunk_tokens,
+                    a2a_merge=_dcp_indexer_a2a_for_bucket(
+                        q.shape[0], a2a_merge, a2a_min_tokens
+                    ),
+                    scheduling_group_slot=scheduling_group_slot,
+                )
+                return cache_kv, local_topk
+
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
@@ -1023,22 +1193,58 @@ class VllmTPUIndexer(Indexer):
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-        q_pe, q_nope = torch.split(
-            q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
         k_pe, k_nope, weights = self._project_k(hidden_states)
 
-        q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
-        # Note: RoPE (NeoX) can introduce extra leading dimensions during
-        # compilation so we need to reshape back to token-flattened shapes
-        q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
-        k_pe = k_pe.reshape(-1, 1, self.rope_dim)
+        extracted = (
+            rope_in_graph.extract_rotary_cos_sin(rotary_emb, positions, q)
+            if q.device.type == "tpu"
+            and self.rope_dim < self.head_dim
+            and self.head_dim <= 256
+            else None
+        )
+        if (
+            extracted is not None
+            and not extracted[2]
+            and extracted[0].shape[-1] * 2 == self.rope_dim
+        ):
+            # Rotate `[T, n_head, head_dim]` in place via MXU permutation without
+            # splitting `q_pe`/`q_nope` or concatenating them back.
+            cos, sin, is_neox = extracted
+            num_tokens = q.shape[0]
+            q = rope_in_graph.rotate_fp32(
+                q,
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.head_dim,
+                rotary_dim=self.rope_dim,
+                is_neox_style=is_neox,
+            )
+            k_pe = rope_in_graph.rotate_fp32(
+                k_pe.unsqueeze(1),
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.rope_dim,
+                rotary_dim=self.rope_dim,
+                is_neox_style=is_neox,
+            ).reshape(-1, 1, self.rope_dim)
+            k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+        else:
+            q_pe, q_nope = torch.split(
+                q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
+            # Note: RoPE (NeoX) can introduce extra leading dimensions during
+            # compilation so we need to reshape back to token-flattened shapes
+            q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+            k_pe = k_pe.reshape(-1, 1, self.rope_dim)
 
-        # `rotary_emb` is shape-preserving; `q_pe` is already
-        # [num_tokens, n_head, rope_dim].
-        q = torch.cat([q_pe, q_nope], dim=-1)
-        # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
-        k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+            # `rotary_emb` is shape-preserving; `q_pe` is already
+            # [num_tokens, n_head, rope_dim].
+            q = torch.cat([q_pe, q_nope], dim=-1)
+            # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
+            k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
 
         # we only quant q here since k quant is fused with cache insertion
         q = q.view(-1, self.head_dim)
@@ -1107,8 +1313,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = (
-                lambda config: TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = lambda config: (
+                TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
@@ -1151,6 +1357,10 @@ class VllmTPUMLAAttention(MLAAttention):
         self.kv_sharing_target_layer_name = None
         self.attn_type = AttentionType.DECODER
         self.sliding_window = None
+        self.dcp_sharded = True
+        self.loop_source_layer_name: str | None = None
+        self.loop_swa_window: int | None = None
+        self._tpu_mla_weights_processed = False
 
         self.kv_cache_quantized_dtype = None
         if self.kv_cache_dtype != "auto":
@@ -1186,6 +1396,67 @@ class VllmTPUMLAAttention(MLAAttention):
             )
 
     def process_weights_after_loading(self) -> None:
+        if getattr(self, "_tpu_mla_weights_processed", False):
+            return
+        source_mla = self.__dict__.get("loop_source_mla_attn")
+        if source_mla is not None:
+            # Later-cycle MLA shares kv_b_proj with its Cycle 0 pair, which
+            # extracts W_UK_T/W_UV and frees kv_b_proj's parameter buffers.
+            # Ensure Cycle 0 runs first, then alias its processed weights.
+            if not getattr(source_mla, "_tpu_mla_weights_processed", False):
+                source_mla.process_weights_after_loading()
+            self.W_UK_T = source_mla.W_UK_T
+            self.W_UV = source_mla.W_UV
+            for attr in (
+                "W_UK_T_scale",
+                "W_UV_scale",
+                "W_UK_T_dcp_qrep",
+                "W_UK_T_dcp_qrep_scale",
+                "_q_scale",
+                "_q_scale_float",
+                "_k_scale",
+                "_k_scale_float",
+                "_v_scale",
+                "_v_scale_float",
+            ):
+                if hasattr(source_mla, attr):
+                    setattr(self, attr, getattr(source_mla, attr))
+            impl = cast(PallasMLAttentionBackendImpl, self.impl)
+            self.sparse_mla_prefix_read_lse_op = (
+                impl._build_sparse_mla_prefix_read_lse_op(self)
+            )
+            self.sparse_mla_gathered_prefix_lse_op = (
+                impl._build_sparse_mla_gathered_prefix_lse_op(self)
+            )
+            self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
+                self, int(self.loop_swa_window or 128)
+            )
+            dcp_size = getattr(impl, "dcp_size", 1)
+            self.sparse_mla_dcp_prefix_read_lse_op = None
+            self.sparse_mla_dcp_gathered_prefix_lse_op = None
+            if dcp_size > 1:
+                self.sparse_mla_dcp_prefix_read_lse_op = (
+                    impl._build_sparse_mla_dcp_prefix_read_lse_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
+                self.sparse_mla_dcp_gathered_prefix_lse_op = (
+                    impl._build_sparse_mla_dcp_gathered_prefix_lse_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
+                dcp_group = get_dcp_group()
+                is_rank0 = (
+                    int(dcp_group.rank_in_group) == 0 if dcp_group is not None else True
+                )
+                self.register_buffer(
+                    "_dcp_is_rank0",
+                    torch.tensor(is_rank0, dtype=torch.bool, device=self.W_UK_T.device),
+                    persistent=False,
+                )
+            self._tpu_mla_weights_processed = True
+            return
+
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
         # asserts the [n_out, n_in] shape. The TPU linear method has already
@@ -1271,18 +1542,30 @@ class VllmTPUMLAAttention(MLAAttention):
             self, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
         )
         self.sparse_mla_op = impl._build_sparse_mla_op(self)
+        is_loop_source = bool(getattr(self, "is_loop_source_mla_attn", False))
+        self.sparse_mla_export_gathered_op = (
+            impl._build_sparse_mla_export_gathered_op(self) if is_loop_source else None
+        )
 
         dcp_size = getattr(impl, "dcp_size", 1)
         self.sparse_mla_dcp_op = None
+        self.sparse_mla_dcp_export_gathered_op = None
         if dcp_size > 1:
             self.sparse_mla_dcp_op = impl._build_sparse_mla_dcp_op(
                 self, dcp_size, impl.dcp_interleave_size
             )
+            if is_loop_source:
+                self.sparse_mla_dcp_export_gathered_op = (
+                    impl._build_sparse_mla_dcp_export_gathered_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
         self.pcp_write_split_op = None
         self.pcp_prefill_op = None
         if getattr(impl, "pcp_kv_gather", False):
             self.pcp_write_split_op = impl._build_pcp_write_split_op(self)
             self.pcp_prefill_op = impl._build_pcp_prefill_op(self)
+        self._tpu_mla_weights_processed = True
 
     def forward(
         self,

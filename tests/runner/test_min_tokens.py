@@ -720,6 +720,9 @@ def test_plain_step_masks_random_sampling_below_min_tokens(num_output, expected)
     runner._sampler_applies_topk_topp = (
         TPUModelRunner._sampler_applies_topk_topp.__get__(runner)
     )
+    runner._sampler_top_k_top_p_flags = (
+        TPUModelRunner._sampler_top_k_top_p_flags.__get__(runner)
+    )
     runner._get_sampling_generator = lambda: torch.Generator().manual_seed(0)
     runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
@@ -957,6 +960,11 @@ def _verify(
         torch.full((2, 1), 0.01),
         torch.zeros((2, 1), dtype=torch.int32),
         torch.ones((2, 1)),
+    )
+    runner._build_spec_row_sampling_params = lambda _s, _e, _md, rows, dev: (
+        torch.full((rows,), 0.01, device=dev),
+        torch.zeros((rows,), dtype=torch.int32, device=dev),
+        torch.ones((rows,), device=dev),
     )
     runner._sampler_topk_candidates = lambda *_args: 0
     fused = MagicMock(wraps=runner.spec_bonus_and_target_logits)

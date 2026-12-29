@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import logging
 import math
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -37,6 +38,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config,
     dcp_sc_compact,
     metadata,
+    streaming_topk,
 )
 
 try:
@@ -1058,6 +1060,30 @@ def _effective_row_lengths(
     return jnp.where(valid, jnp.minimum(visible, num_positions), 0)
 
 
+def select_with_glm52_prefill_window[T](
+    select: Callable[[jax.Array], T],
+    page_indices: jax.Array,
+    seq_lens: jax.Array,
+    distribution: jax.Array,
+) -> T:
+    """Bound the score width for GLM prefill with 1,024-token KV pages."""
+    window_pages = 64
+    window_tokens = window_pages * 1024
+    table = page_indices.reshape(seq_lens.size, -1)
+    if table.shape[1] <= window_pages:
+        return select(page_indices)
+
+    # Only the first distribution[2] slots are live. Slice each request's
+    # logical page table separately, preserving its physical page IDs.
+    active = jnp.arange(seq_lens.size) < distribution[2]
+    fits = jnp.all(~active | (seq_lens <= window_tokens))
+    return lax.cond(
+        (distribution[0] < distribution[2]) & fits,
+        lambda: select(table[:, :window_pages].reshape(-1)),
+        lambda: select(page_indices),
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1074,6 +1100,7 @@ def _effective_row_lengths(
         "cp_size",
         "interleave_size",
         "return_scores",
+        "stream_long_glm_prefill",
         "uniform_q_len",
         "scheduling_group_slot",
     ),
@@ -1104,6 +1131,7 @@ def streamindex_topk(
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
     return_scores: bool = False,
+    stream_long_glm_prefill: bool = False,
     uniform_q_len: int | None = None,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
@@ -1617,6 +1645,19 @@ def streamindex_topk(
                     return_scores=True,
                 )
                 topk_scores_list.append(chunk_topk_scores)
+            elif (
+                stream_long_glm_prefill
+                and scores.shape[1] > 65536
+                and streaming_topk.is_supported(scores.shape[1], k)
+            ):
+                chunk_topk_idxs = streaming_topk.streaming_topk(
+                    scores,
+                    k=k,
+                    valid_lengths=eff_row_lengths[start : start + chunk_len],
+                    exclude_neg_inf=True,
+                    unordered=False,
+                    scheduling_group_id=sc_group,
+                )
             else:
                 chunk_topk_idxs = sparsecore_topk(
                     scores,

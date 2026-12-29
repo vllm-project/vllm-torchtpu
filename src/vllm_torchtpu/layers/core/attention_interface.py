@@ -32,6 +32,8 @@ from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched
 import vllm_torchtpu.kernels.mla.sparse.kernel as sparse_mla_kernel
+import vllm_torchtpu.kernels.mla.sparse.tuned_block_sizes as sparse_mla_tuning
+import vllm_torchtpu.kernels.mla.sparse.window_compact as sparse_mla_window_compact
 import vllm_torchtpu.kernels.mla.v2.kernel as mla_v2_kernel
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_default
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel_hd64 as rpa_hd64
@@ -44,9 +46,13 @@ from vllm_torchtpu.kernels.flash_attention.kernel import flash_attention
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+    KVCacheLayout,
+    KVCacheType,
     SparseMLAKVCacheSpec,
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
+    update_sparse_mla_unified_kv_cache,
+    update_sparse_mla_unified_kv_cache_dcp,
 )
 from vllm_torchtpu.kernels.mla.v2.tuned_params import (
     TuningKey,
@@ -96,6 +102,23 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
             f"sparse MLA attention kernel batch size ({batch})."
         )
     return {"gather_and_attention_chunk_size": chunk}
+
+
+def _matches_glm52_mla_bucket(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+    *,
+    tokens: int,
+) -> bool:
+    """Match the per-device shape shared by the tuned prefill and verify paths."""
+    return (
+        topk_indices.shape == (tokens, 2048)
+        and ql_nope.shape == (tokens, 64, 512)
+        and q_pe.shape == (tokens, 64, 64)
+        and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    )
 
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
@@ -1040,14 +1063,1593 @@ def sparse_mla_write_kv_shard(
     )
 
 
-def sparse_mla_attention(
+def sparse_mla_write_unified_kv_shard(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    spec: SparseMLAKVCacheSpec,
+    dcp_size: int = 1,
+    interleave_size: int = 1,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+) -> jax.Array:
+    """Write NOPE+ROPE latents into a unified SparseCore shard in one scatter."""
+    if dcp_size > 1:
+        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
+        return update_sparse_mla_unified_kv_cache_dcp(
+            kv_cache,
+            kv_c_normed,
+            k_pe,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            spec=spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+        )
+    return update_sparse_mla_unified_kv_cache(
+        kv_cache,
+        kv_c_normed,
+        k_pe,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        spec=spec,
+    )
+
+
+def _isolate_read_only_gather(
+    ql_nope: jax.Array, topk_idx: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    # Tie the prefix indices to this cycle's query. Otherwise CSE can reuse
+    # the writer's gather and keep every layer's output live across cycles.
+    # Leave the KV pool out of the barrier to preserve in-place updates.
+    return jax.lax.optimization_barrier((ql_nope, topk_idx))
+
+
+def sparse_mla_attention_unified(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
+    kv_cache: jax.Array,
+    topk_indices: jax.Array | None,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+    skip_kv_update: bool = False,
+    return_lse: bool = False,
+    window_size: int | None = None,
+    allow_compact_window: bool = False,
+    return_gathered_kv: bool = False,
+) -> tuple[jax.Array, ...]:
+    """Sharded wrapper for sparse MLA over a unified 576B SparseCore KV cache.
+
+    Supports optional ``skip_kv_update=True`` (read-only Bank A), ``window_size``
+    (causal sliding-window indices computed from ``_row_positions`` for Bank B),
+    ``return_lse=True`` (returns per-(token, head) f32 LSE alongside output),
+    and ``return_gathered_kv=True`` (exports gathered NOPE/ROPE HBM buffers and
+    raw per-token valid Top-K counts for Cycle-1 prefix reuse).
+    """
+    assert spec.cache_type is KVCacheType.UNIFIED
+    if return_gathered_kv and (skip_kv_update or return_lse or window_size is not None):
+        raise ValueError(
+            "return_gathered_kv in sparse_mla_attention_unified is only "
+            "supported for Cycle-0 full-prefix writes"
+        )
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None
+    if window_size is None:
+        assert topk_indices is not None
+
+    cache_spec = sparse_mla_cache_partition_spec()
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    topk_arg = (
+        topk_indices if topk_indices is not None else jnp.zeros((1, 1), dtype=jnp.int32)
+    )
+    in_specs = (
+        P(None, None, None),  # ql_nope
+        P(None, None, None),  # q_pe
+        P(None, None),  # kv_c_normed
+        P(None, None),  # k_pe
+        cache_spec,  # kv_cache (unified)
+        P(None),  # topk_indices
+        P(None),  # seq_lens
+        P(None),  # block_tables
+        P(None),  # query_start_loc
+        P(None),  # request_distribution
+    )
+    if return_gathered_kv:
+        out_specs: tuple[Any, ...] = (
+            P(None, None, None),  # attn output
+            cache_spec,  # updated unified cache
+            *([P(None, None, None)] * GATHERED_KV_SLOTS),  # nope_slots[0..7]
+            *([P(None, None, None)] * GATHERED_KV_SLOTS),  # rope_slots[0..7]
+            P(None),  # raw_kv_lens
+        )
+    elif skip_kv_update and return_lse:
+        out_specs = (
+            P(None, None, None),  # attn output
+            P(None, None),  # lse
+        )
+    elif return_lse:
+        out_specs = (
+            P(None, None, None),  # attn output
+            P(None, None),  # lse
+            cache_spec,  # updated unified cache
+        )
+    elif skip_kv_update:
+        out_specs = (P(None, None, None),)
+    else:
+        out_specs = (
+            P(None, None, None),  # attn output
+            cache_spec,  # updated unified cache
+        )
+
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    chunk_kwargs: dict[str, Any] = {
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+    }
+    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    if (
+        window_size is None
+        and tune_glm52
+        and sparsecore_gather_ring
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and topk_indices is not None
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    ):
+        blocks = sparse_mla_tuning.unified_prefill_blocks(
+            ql_nope, q_pe, topk_indices.shape
+        )
+        if blocks:
+            chunk_kwargs.update(blocks)
+            split_q = True
+
+    effective_sm_scale = sm_scale or 1.0
+    allow_compact_swa128 = (
+        allow_compact_window and spec.layout is KVCacheLayout.SPARSECORE
+    )
+
+    def _local(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        topk_idx,
+        seq_lens_,
+        block_tables_,
+        query_start_loc_,
+        request_distribution_,
+    ):
+        def _default_path(
+            c,
+            q_n,
+            q_r,
+            k_c,
+            k_r,
+            s_len,
+            b_tab,
+            q_loc,
+            r_dist,
+            *,
+            do_kv_update: bool = not skip_kv_update,
+            return_updated_cache: bool = not skip_kv_update,
+        ):
+            local_kv_cache = c
+            local_topk_idx = topk_idx
+            if do_kv_update:
+                local_kv_cache = sparse_mla_write_unified_kv_shard(
+                    local_kv_cache,
+                    k_c,
+                    k_r,
+                    s_len,
+                    b_tab,
+                    q_loc,
+                    spec=spec,
+                )
+            if window_size is not None:
+                local_topk_idx = kv_cache_utils.build_causal_window_indices(
+                    q_n.shape[0], s_len, q_loc, window_size
+                )
+            elif skip_kv_update:
+                q_n, local_topk_idx = _isolate_read_only_gather(q_n, local_topk_idx)
+            raw_kv_lens = (
+                jnp.sum(local_topk_idx >= 0, axis=-1).astype(jnp.int32)
+                if return_gathered_kv
+                else None
+            )
+            owns = None
+            if return_lse:
+                owns = jnp.any(local_topk_idx >= 0, axis=-1)
+                local_topk_idx = local_topk_idx.at[:, 0].set(
+                    jnp.where(owns, local_topk_idx[:, 0], jnp.int32(0))
+                )
+            if split_q:
+                q, split_kwargs = (
+                    q_n,
+                    {"q_pe": q_r, **({"lse_lane_dense": True} if return_lse else {})},
+                )
+            else:
+                q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+            res = sparse_mla_ragged_paged_attention(
+                q,
+                local_kv_cache,
+                None,
+                local_topk_idx,
+                b_tab,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=return_lse,
+                cache_layout=cache_layout,
+                return_gathered_kv=return_gathered_kv,
+                **chunk_kwargs,
+                **split_kwargs,
+            )
+            if return_gathered_kv:
+                output, nope_chunks, rope_chunks = cast(
+                    tuple[
+                        jax.Array,
+                        tuple[jax.Array, ...],
+                        tuple[jax.Array, ...],
+                    ],
+                    res,
+                )
+                assert raw_kv_lens is not None
+                nope_slots, rope_slots = _pack_gathered_kv_slots(
+                    nope_chunks, rope_chunks, q_n.shape[0]
+                )
+                out_slice = output[..., :lkv_dim]
+                return (
+                    out_slice,
+                    local_kv_cache,
+                    *nope_slots,
+                    *rope_slots,
+                    raw_kv_lens,
+                )
+            if return_lse:
+                output, lse = res
+                assert owns is not None
+                lse = jnp.where(owns[:, None], lse, -jnp.inf)
+                out_slice = output[..., :lkv_dim]
+                return (
+                    (out_slice, lse, local_kv_cache)
+                    if return_updated_cache
+                    else (out_slice, lse)
+                )
+            out_slice = res[..., :lkv_dim]
+            return (out_slice, local_kv_cache) if return_updated_cache else (out_slice,)
+
+        if allow_compact_swa128 and sparse_mla_window_compact.can_use_compact_swa128(
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            request_distribution_,
+            page_size=spec.page_size,
+            window_size=window_size,
+            skip_kv_update=skip_kv_update,
+            return_lse=return_lse,
+            dequant_scale=dequant_scale,
+            sm_scale=effective_sm_scale,
+            dcp_size=mesh.shape.get(streamindex_topk.DCP_AXIS_NAME, 1),
+        ):
+            # Both branches execute the identical KV shard scatter. Hoisting it
+            # outside jax.lax.cond donates kv_cache in place and avoids a full
+            # conditional output buffer copy of the KV pool in XLA HLO.
+            updated_cache = sparse_mla_write_unified_kv_shard(
+                kv_cache,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                spec=spec,
+            )
+            return sparse_mla_window_compact.compact_swa128_with_fallback(
+                updated_cache,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                request_distribution_,
+                write_fn=None,
+                fallback_fn=lambda c, q_n, q_r, k_c, k_r, s_len, b_tab, q_loc, r_dist: (
+                    _default_path(
+                        c,
+                        q_n,
+                        q_r,
+                        k_c,
+                        k_r,
+                        s_len,
+                        b_tab,
+                        q_loc,
+                        r_dist,
+                        do_kv_update=False,
+                        return_updated_cache=False,
+                    )
+                ),
+                sm_scale=effective_sm_scale,
+            )
+        return _default_path(
+            kv_cache,
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            request_distribution_,
+        )
+
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_arg,
+        k_pe_arg,
+        kv_cache,
+        topk_arg,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+    )
+    if return_gathered_kv:
+        output = results[0]
+        new_kv_cache = results[1]
+        nope_slots = tuple(results[2 : 2 + GATHERED_KV_SLOTS])
+        rope_slots = tuple(results[2 + GATHERED_KV_SLOTS : 2 + 2 * GATHERED_KV_SLOTS])
+        raw_kv_lens = results[-1]
+        return new_kv_cache, output, nope_slots, rope_slots, raw_kv_lens
+    if skip_kv_update and return_lse:
+        output, lse = results
+        return output, lse
+    if return_lse:
+        output, lse, new_kv_cache = results
+        return new_kv_cache, output, lse
+    if skip_kv_update:
+        (output,) = results
+        return (output,)
+    output, new_kv_cache = results
+    return new_kv_cache, output
+
+
+def sparse_mla_attention_dcp_unified(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
+    kv_cache: jax.Array,
+    local_topk_indices: jax.Array,
+    seq_lens: jax.Array | None,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    dcp_size: int,
+    interleave_size: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+    skip_kv_update: bool = False,
+    return_gathered_kv: bool = False,
+) -> tuple[jax.Array, ...]:
+    """DCP sparse MLA attention over a unified 576B SparseCore KV cache shard."""
+    assert spec.cache_type is KVCacheType.UNIFIED
+    if return_gathered_kv and skip_kv_update:
+        raise ValueError(
+            "return_gathered_kv in sparse_mla_attention_dcp_unified requires "
+            "skip_kv_update=False"
+        )
+    if dcp_size <= 1:
+        raise ValueError(
+            f"sparse_mla_attention_dcp_unified requires dcp_size > 1, got {dcp_size}"
+        )
+    if dcp_axis_name not in mesh.axis_names or mesh.shape[dcp_axis_name] != dcp_size:
+        raise ValueError(
+            f"dcp_size={dcp_size} does not match mesh axis {dcp_axis_name!r} "
+            f"in {mesh.shape}"
+        )
+    num_tokens = ql_nope.shape[0]
+    if local_topk_indices.shape[0] != dcp_size * num_tokens:
+        raise ValueError(
+            f"expected {dcp_size * num_tokens} local_topk_indices rows, got "
+            f"{local_topk_indices.shape[0]}"
+        )
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None and seq_lens is not None
+
+    replicated_3d = P(None, None, None)
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, ql_nope.shape[-1]), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = (
+        k_pe if k_pe is not None else jnp.zeros((1, q_pe.shape[-1]), dtype=q_pe.dtype)
+    )
+    seq_lens_arg = (
+        seq_lens if seq_lens is not None else jnp.zeros((1,), dtype=jnp.int32)
+    )
+    in_specs = (
+        replicated_3d,
+        replicated_3d,
+        P(None, None),
+        P(None, None),
+        cache_spec,
+        P(dcp_axis_name, None),
+        P(None),
+        P(None),
+        P(None),
+        P(None),
+    )
+    if return_gathered_kv:
+        out_specs: tuple[Any, ...] = (
+            cache_spec,
+            P(dcp_axis_name, None, None),
+            P(dcp_axis_name, None),
+            P(dcp_axis_name, None, None),
+            P(dcp_axis_name, None, None),
+            P(dcp_axis_name),
+        )
+    elif skip_kv_update:
+        out_specs = (
+            P(dcp_axis_name, None, None),
+            P(dcp_axis_name, None),
+        )
+    else:
+        out_specs = (
+            cache_spec,
+            P(dcp_axis_name, None, None),
+            P(dcp_axis_name, None),
+        )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    gather_kwargs: dict[str, Any] = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
+
+    def _local(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        topk_idx,
+        seq_lens_,
+        block_tables_,
+        query_start_loc_,
+        request_distribution_,
+    ):
+        if not skip_kv_update:
+            kv_cache = sparse_mla_write_unified_kv_shard(
+                kv_cache,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                spec=spec,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                dcp_axis_name=dcp_axis_name,
+            )
+        else:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
+        raw_kv_lens = (
+            jnp.sum(topk_idx >= 0, axis=-1).astype(jnp.int32)
+            if return_gathered_kv
+            else None
+        )
+        owns = jnp.any(topk_idx >= 0, axis=-1)
+        topk_idx = topk_idx.at[:, 0].set(jnp.where(owns, topk_idx[:, 0], jnp.int32(0)))
+        tune_decode = (
+            tune_glm52
+            and sparsecore_gather_ring
+            and not envs.TPU_DCP_MLA_TOPK_CAP
+            and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+            and dcp_size == 2
+            and interleave_size == 4
+            and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_idx, tokens=48)
+        )
+        if split_q or tune_decode:
+            q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
+        topk_cap = None if return_gathered_kv else envs.TPU_DCP_MLA_TOPK_CAP
+        if not (topk_cap and topk_idx.shape[-1] > topk_cap):
+            topk_cap = None
+        chunk_kwargs = (
+            {"gather_and_attention_chunk_size": envs.TPU_DCP_MLA_TOPK_CAP_CHUNK}
+            if topk_cap
+            else sparse_mla_chunk_kwargs()
+        )
+        if tune_decode:
+            chunk_kwargs = {"attention_kernel_batch_size": 8}
+        local_block_tables = jnp.mod(block_tables_, jnp.int32(spec.num_pages))
+        res = sparse_mla_kernel.sparse_ragged_paged_attention(
+            q,
+            kv_cache,
+            None,
+            topk_idx,
+            local_block_tables,
+            query_start_loc_,
+            request_distribution_,
+            sm_scale=sm_scale or 1.0,
+            k_scale=dequant_scale,
+            return_lse=True,
+            cache_layout=cache_layout,
+            topk_cap=topk_cap,
+            use_live_rows=tune_decode,
+            return_gathered_kv=return_gathered_kv,
+            **chunk_kwargs,
+            **gather_kwargs,
+            **split_kwargs,
+        )
+        if return_gathered_kv:
+            output, lse, nope_chunks, rope_chunks = cast(
+                tuple[
+                    jax.Array,
+                    jax.Array,
+                    tuple[jax.Array, ...],
+                    tuple[jax.Array, ...],
+                ],
+                res,
+            )
+            assert raw_kv_lens is not None
+            gathered_nope = (
+                nope_chunks[0]
+                if len(nope_chunks) == 1
+                else jnp.concatenate(nope_chunks, axis=0)
+            )
+            gathered_rope = (
+                rope_chunks[0]
+                if len(rope_chunks) == 1
+                else jnp.concatenate(rope_chunks, axis=0)
+            )
+            lse = jnp.where(owns[:, None], lse, -jnp.inf)
+            out_slice = output[..., : ql_nope.shape[-1]]
+            return (
+                kv_cache,
+                out_slice,
+                lse,
+                gathered_nope,
+                gathered_rope,
+                raw_kv_lens,
+            )
+        output, lse = res
+        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        out_slice = output[..., : ql_nope.shape[-1]]
+        if skip_kv_update:
+            return (out_slice, lse)
+        return (kv_cache, out_slice, lse)
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_arg,
+        k_pe_arg,
+        kv_cache,
+        local_topk_indices,
+        seq_lens_arg,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+    )
+
+
+GATHERED_KV_SLOTS = 8
+
+
+def _pack_gathered_kv_slots(
+    nope_chunks: tuple[jax.Array, ...],
+    rope_chunks: tuple[jax.Array, ...],
+    num_tokens: int,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """Pack gathered NOPE/ROPE chunks into 8 fixed-rank ``[num_tokens, ...]`` slots.
+
+    For the 1024-token 8x128 prefill bucket, each ``[128, topk, 128]`` chunk is
+    reshaped directly to ``[1024, topk // 8, 128]`` — an aligned ``(8, 128)``
+    zero-copy XLA bitcast that keeps ``shape[0] == num_tokens`` for vLLM's
+    dynamic-batch ``IntermediateTensors`` contract while avoiding a 1.25 GiB
+    ``jnp.concatenate`` copy.
+    """
+    topk = nope_chunks[0].shape[1]
+    rope_rows = rope_chunks[0].shape[1]
+    if (
+        num_tokens % GATHERED_KV_SLOTS != 0
+        or topk % GATHERED_KV_SLOTS != 0
+        or rope_rows % GATHERED_KV_SLOTS != 0
+    ):
+        raise ValueError(
+            f"Gathered-KV slot packing requires num_tokens ({num_tokens}), "
+            f"topk ({topk}) and rope_rows ({rope_rows}) divisible by "
+            f"{GATHERED_KV_SLOTS}"
+        )
+    step = num_tokens // GATHERED_KV_SLOTS
+    if len(nope_chunks) == GATHERED_KV_SLOTS and all(
+        c.shape[0] == step for c in nope_chunks
+    ):
+        return (
+            tuple(
+                c.reshape(num_tokens, topk // GATHERED_KV_SLOTS, 128)
+                for c in nope_chunks
+            ),
+            tuple(
+                c.reshape(num_tokens, rope_rows // GATHERED_KV_SLOTS, 128)
+                for c in rope_chunks
+            ),
+        )
+    full_nope = (
+        nope_chunks[0]
+        if len(nope_chunks) == 1
+        else jnp.concatenate(nope_chunks, axis=0)
+    )
+    full_rope = (
+        rope_chunks[0]
+        if len(rope_chunks) == 1
+        else jnp.concatenate(rope_chunks, axis=0)
+    )
+    return (
+        tuple(
+            full_nope[i * step : (i + 1) * step].reshape(
+                num_tokens, topk // GATHERED_KV_SLOTS, 128
+            )
+            for i in range(GATHERED_KV_SLOTS)
+        ),
+        tuple(
+            full_rope[i * step : (i + 1) * step].reshape(
+                num_tokens, rope_rows // GATHERED_KV_SLOTS, 128
+            )
+            for i in range(GATHERED_KV_SLOTS)
+        ),
+    )
+
+
+def _unpack_gathered_kv_slots(
+    nope_slots: tuple[jax.Array, ...],
+    rope_slots: tuple[jax.Array, ...],
+    chunk_size: int,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """Unpack 8 ``[num_tokens, ...]`` slots back into per-chunk NOPE/ROPE buffers."""
+    if len(nope_slots) != GATHERED_KV_SLOTS or len(rope_slots) != GATHERED_KV_SLOTS:
+        raise ValueError(
+            f"Expected {GATHERED_KV_SLOTS} nope/rope slots, got "
+            f"{len(nope_slots)} and {len(rope_slots)}"
+        )
+    num_tokens = nope_slots[0].shape[0]
+    topk = nope_slots[0].shape[1] * GATHERED_KV_SLOTS
+    rope_rows = rope_slots[0].shape[1] * GATHERED_KV_SLOTS
+    num_chunks = (num_tokens + chunk_size - 1) // chunk_size
+    if num_chunks == GATHERED_KV_SLOTS and num_tokens == GATHERED_KV_SLOTS * chunk_size:
+        return (
+            tuple(s.reshape(chunk_size, topk, 128) for s in nope_slots),
+            tuple(s.reshape(chunk_size, rope_rows, 128) for s in rope_slots),
+        )
+    step = num_tokens // GATHERED_KV_SLOTS
+    full_nope = jnp.concatenate(
+        [s.reshape(step, topk, 128) for s in nope_slots], axis=0
+    )
+    full_rope = jnp.concatenate(
+        [s.reshape(step, rope_rows, 128) for s in rope_slots], axis=0
+    )
+    if num_chunks == 1:
+        return (full_nope,), (full_rope,)
+    return (
+        tuple(
+            full_nope[i * chunk_size : min((i + 1) * chunk_size, num_tokens)]
+            for i in range(num_chunks)
+        ),
+        tuple(
+            full_rope[i * chunk_size : min((i + 1) * chunk_size, num_tokens)]
+            for i in range(num_chunks)
+        ),
+    )
+
+
+def sparse_mla_from_gathered_kv(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    gathered_nope_slots: tuple[jax.Array, ...] | jax.Array,
+    gathered_rope_slots: tuple[jax.Array, ...] | jax.Array,
+    raw_kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Cycle-1 Bank A sparse MLA consuming Cycle-0's HBM-cached gathered KV."""
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+    slot_mode = isinstance(gathered_nope_slots, tuple)
+    if slot_mode:
+        assert isinstance(gathered_rope_slots, tuple)
+        if (
+            len(gathered_nope_slots) != GATHERED_KV_SLOTS
+            or len(gathered_rope_slots) != GATHERED_KV_SLOTS
+        ):
+            raise ValueError(
+                f"Expected {GATHERED_KV_SLOTS} gathered NOPE/ROPE slots, got "
+                f"{len(gathered_nope_slots)} and {len(gathered_rope_slots)}"
+            )
+        topk = gathered_nope_slots[0].shape[1] * GATHERED_KV_SLOTS
+        in_specs: tuple[Any, ...] = (
+            P(None, None, None),  # ql_nope
+            P(None, None, None),  # q_pe
+            P(None),  # raw_kv_lens
+            P(None),  # query_start_loc
+            P(None),  # request_distribution
+            *([P(None, None, None)] * GATHERED_KV_SLOTS),
+            *([P(None, None, None)] * GATHERED_KV_SLOTS),
+        )
+    else:
+        assert not isinstance(gathered_rope_slots, tuple)
+        topk = gathered_nope_slots.shape[1]
+        in_specs = (
+            P(None, None, None),  # ql_nope
+            P(None, None, None),  # q_pe
+            P(None),  # raw_kv_lens
+            P(None),  # query_start_loc
+            P(None),  # request_distribution
+            P(None, None, None),  # gathered_nope
+            P(None, None, None),  # gathered_rope
+        )
+    out_specs = (
+        P(None, None, None),  # attn output
+        P(None, None),  # lse
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    chunk_kwargs: dict[str, Any] = {
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+    }
+    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    if (
+        tune_glm52
+        and sparsecore_gather_ring
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    ):
+        blocks = sparse_mla_tuning.unified_prefill_blocks(
+            ql_nope, q_pe, (ql_nope.shape[0], topk)
+        )
+        if blocks:
+            chunk_kwargs.update(blocks)
+            split_q = True
+    effective_chunk_size = int(
+        chunk_kwargs.get(
+            "gather_and_attention_chunk_size",
+            sparse_mla_kernel.DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
+        )
+    )
+    effective_sm_scale = sm_scale or 1.0
+
+    def _local(
+        q_n,
+        q_r,
+        kv_lens_raw,
+        q_loc,
+        r_dist,
+        *g_buffers,
+    ):
+        owns = kv_lens_raw > 0
+        safe_kv_lens = jnp.where(owns, kv_lens_raw, jnp.int32(1))
+        if slot_mode:
+            g_nope, g_rope = _unpack_gathered_kv_slots(
+                g_buffers[:GATHERED_KV_SLOTS],
+                g_buffers[GATHERED_KV_SLOTS:],
+                effective_chunk_size,
+            )
+        else:
+            g_nope, g_rope = g_buffers[0], g_buffers[1]
+        if split_q:
+            q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+        output, lse = cast(
+            tuple[jax.Array, jax.Array],
+            sparse_mla_kernel.sparse_attention_from_gathered_kv(
+                q,
+                g_nope,
+                g_rope,
+                safe_kv_lens,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=True,
+                cache_layout=cache_layout,
+                **chunk_kwargs,
+                **split_kwargs,
+            ),
+        )
+        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        return output[..., :lkv_dim], lse
+
+    extra_args = (
+        (*gathered_nope_slots, *gathered_rope_slots)
+        if isinstance(gathered_nope_slots, tuple)
+        and isinstance(gathered_rope_slots, tuple)
+        else (gathered_nope_slots, gathered_rope_slots)
+    )
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        raw_kv_lens,
+        query_start_loc,
+        request_distribution,
+        *extra_args,
+    )
+
+
+def resolve_sparse_mla_slot_chunk_kwargs(
+    ql_nope: jax.Array | Any,
+    q_pe: jax.Array | Any,
+    topk: int,
+    *,
+    num_slot_chunks: int,
+    chunk_cap: int,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+) -> tuple[dict[str, Any], int, bool]:
+    """Resolve consistent chunk kwargs, chunk count and split-Q for slot ops."""
+    num_tokens = int(ql_nope.shape[0])
+    chunk_kwargs: dict[str, Any] = {
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+    }
+    split_q = (
+        _resolve_sparse_mla_split_q(ql_nope, q_pe)
+        if isinstance(ql_nope, jax.Array)
+        else False
+    )
+    if (
+        tune_glm52
+        and sparsecore_gather_ring
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and isinstance(ql_nope, jax.Array)
+        and isinstance(q_pe, jax.Array)
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    ):
+        blocks = sparse_mla_tuning.unified_prefill_blocks(
+            ql_nope, q_pe, (num_tokens, topk)
+        )
+        if blocks:
+            chunk_kwargs.update(blocks)
+            split_q = True
+    elif (
+        tune_glm52
+        and sparsecore_gather_ring
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and num_tokens == 1024
+        and int(ql_nope.shape[1]) == 64
+        and int(ql_nope.shape[2]) == 512
+        and int(q_pe.shape[2]) == 64
+        and topk == 2048
+    ):
+        chunk_kwargs.update(
+            {
+                "gather_and_attention_chunk_size": 128,
+                "attention_kernel_batch_size": 8,
+            }
+        )
+        split_q = True
+    chunk_size = int(
+        chunk_kwargs.get(
+            "gather_and_attention_chunk_size",
+            sparse_mla_kernel.DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
+        )
+    )
+    num_chunks = (num_tokens + chunk_size - 1) // chunk_size
+    if num_chunks > num_slot_chunks or chunk_size > chunk_cap:
+        chunk_size = min(chunk_cap, num_tokens)
+        chunk_kwargs["gather_and_attention_chunk_size"] = chunk_size
+        num_chunks = (num_tokens + chunk_size - 1) // chunk_size
+    if num_chunks > num_slot_chunks:
+        raise ValueError(
+            f"Token count {num_tokens} needs {num_chunks} chunks of {chunk_size}, "
+            f"exceeding persistent slot capacity {num_slot_chunks}x{chunk_cap}"
+        )
+    return chunk_kwargs, num_chunks, split_q
+
+
+def sparse_mla_attention_unified_into_slot(
     ql_nope: jax.Array,
     q_pe: jax.Array,
     kv_c_normed: jax.Array,
     k_pe: jax.Array,
+    kv_cache: jax.Array,
+    topk_indices: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    slot_nope_bufs: tuple[jax.Array, ...],
+    slot_rope_bufs: tuple[jax.Array, ...],
+    slot_lens_buf: jax.Array,
+    layer_idx: int,
+    chunk_cap: int,
+    mesh: Mesh,
+    spec: kv_cache_utils.SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    tuple[jax.Array, ...],
+    tuple[jax.Array, ...],
+    jax.Array,
+]:
+    """Cycle-0 unified sparse MLA writing gathered KV directly into a
+    persistent ping-pong HBM slot without allocating dynamic per-step buffers.
+    """
+    if spec.cache_type is not KVCacheType.UNIFIED:
+        raise ValueError(
+            "sparse_mla_attention_unified_into_slot requires KVCacheType.UNIFIED"
+        )
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+    num_slot_chunks = len(slot_nope_bufs)
+    if len(slot_rope_bufs) != num_slot_chunks:
+        raise ValueError("slot_nope_bufs and slot_rope_bufs length mismatch")
+    topk = int(topk_indices.shape[-1])
+    chunk_kwargs, num_chunks, split_q = resolve_sparse_mla_slot_chunk_kwargs(
+        ql_nope,
+        q_pe,
+        topk,
+        num_slot_chunks=num_slot_chunks,
+        chunk_cap=chunk_cap,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+        tune_glm52=tune_glm52,
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    effective_sm_scale = sm_scale or 1.0
+    cache_spec = P(None, None) if kv_cache.ndim == 2 else P(None, None, None)
+    in_specs: tuple[Any, ...] = (
+        P(None, None, None),  # ql_nope
+        P(None, None, None),  # q_pe
+        P(None, None),  # kv_c_normed
+        P(None, None),  # k_pe
+        cache_spec,  # kv_cache
+        P(None),  # topk_indices
+        P(None),  # seq_lens
+        P(None),  # block_tables
+        P(None),  # query_start_loc
+        P(None),  # request_distribution
+        *([P(None, None, None)] * num_slot_chunks),
+        *([P(None, None, None)] * num_slot_chunks),
+        P(None, None),  # slot_lens_buf
+    )
+    out_specs: tuple[Any, ...] = (
+        P(None, None, None),  # attn output
+        cache_spec,  # updated unified cache
+        *([P(None, None, None)] * num_slot_chunks),
+        *([P(None, None, None)] * num_slot_chunks),
+        P(None, None),  # updated slot_lens_buf
+    )
+
+    def _local(
+        q_n,
+        q_r,
+        k_c,
+        k_r,
+        c,
+        topk_idx,
+        s_len,
+        b_tab,
+        q_loc,
+        r_dist,
+        *slot_args,
+    ):
+        nope_in = slot_args[:num_slot_chunks]
+        rope_in = slot_args[num_slot_chunks : 2 * num_slot_chunks]
+        lens_in = slot_args[-1]
+        updated_cache = sparse_mla_write_unified_kv_shard(
+            c,
+            k_c,
+            k_r,
+            s_len,
+            b_tab,
+            q_loc,
+            spec=spec,
+        )
+        raw_kv_lens = jnp.sum(topk_idx >= 0, axis=-1).astype(jnp.int32)
+        if split_q:
+            q, split_kwargs = q_n, {"q_pe": q_r}
+        else:
+            q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+        kv_token_offset = jnp.int32(layer_idx * chunk_cap)
+        output, updated_active_nope, updated_active_rope = cast(
+            tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]],
+            sparse_mla_ragged_paged_attention(
+                q,
+                updated_cache,
+                None,
+                topk_idx,
+                b_tab,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=False,
+                cache_layout=cache_layout,
+                return_gathered_kv=True,
+                out_nope_bufs=nope_in[:num_chunks],
+                out_rope_bufs=rope_in[:num_chunks],
+                kv_token_offset=kv_token_offset,
+                **chunk_kwargs,
+                **split_kwargs,
+            ),
+        )
+        updated_nope = (*updated_active_nope, *nope_in[num_chunks:])
+        updated_rope = (*updated_active_rope, *rope_in[num_chunks:])
+        updated_lens = jax.lax.dynamic_update_slice(
+            lens_in, raw_kv_lens[None, :], (layer_idx, 0)
+        )
+        return (
+            output[..., :lkv_dim],
+            updated_cache,
+            *updated_nope,
+            *updated_rope,
+            updated_lens,
+        )
+
+    results = jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        topk_indices,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        *slot_nope_bufs,
+        *slot_rope_bufs,
+        slot_lens_buf,
+    )
+    out = results[0]
+    new_kv_cache = results[1]
+    new_nope = tuple(results[2 : 2 + num_slot_chunks])
+    new_rope = tuple(results[2 + num_slot_chunks : 2 + 2 * num_slot_chunks])
+    new_lens = results[-1]
+    return new_kv_cache, out, new_nope, new_rope, new_lens
+
+
+def sparse_mla_from_gathered_kv_slot(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    slot_nope_bufs: tuple[jax.Array, ...],
+    slot_rope_bufs: tuple[jax.Array, ...],
+    slot_lens_buf: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    layer_idx: int,
+    chunk_cap: int,
+    mesh: Mesh,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Cycle-1 Bank A sparse MLA reading directly from a persistent HBM slot."""
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+    num_slot_chunks = len(slot_nope_bufs)
+    if len(slot_rope_bufs) != num_slot_chunks:
+        raise ValueError("slot_nope_bufs and slot_rope_bufs length mismatch")
+    topk = int(slot_nope_bufs[0].shape[1])
+    chunk_kwargs, num_chunks, split_q = resolve_sparse_mla_slot_chunk_kwargs(
+        ql_nope,
+        q_pe,
+        topk,
+        num_slot_chunks=num_slot_chunks,
+        chunk_cap=chunk_cap,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+        tune_glm52=tune_glm52,
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    effective_sm_scale = sm_scale or 1.0
+    in_specs: tuple[Any, ...] = (
+        P(None, None, None),  # ql_nope
+        P(None, None, None),  # q_pe
+        P(None),  # query_start_loc
+        P(None),  # request_distribution
+        *([P(None, None, None)] * num_chunks),
+        *([P(None, None, None)] * num_chunks),
+        P(None, None),  # slot_lens_buf
+    )
+    out_specs = (
+        P(None, None, None),  # attn output
+        P(None, None),  # lse
+    )
+
+    def _local(q_n, q_r, q_loc, r_dist, *slot_args):
+        active_nope = slot_args[:num_chunks]
+        active_rope = slot_args[num_chunks : 2 * num_chunks]
+        lens_in = slot_args[-1]
+        raw_kv_lens = jax.lax.dynamic_slice(lens_in, (layer_idx, 0), (1, q_n.shape[0]))[
+            0
+        ]
+        owns = raw_kv_lens > 0
+        safe_kv_lens = jnp.where(owns, raw_kv_lens, jnp.int32(1))
+        if split_q:
+            q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+        kv_token_offset = jnp.int32(layer_idx * chunk_cap)
+        output, lse = cast(
+            tuple[jax.Array, jax.Array],
+            sparse_mla_kernel.sparse_attention_from_gathered_kv(
+                q,
+                active_nope,
+                active_rope,
+                safe_kv_lens,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=True,
+                cache_layout=cache_layout,
+                kv_token_offset=kv_token_offset,
+                **chunk_kwargs,
+                **split_kwargs,
+            ),
+        )
+        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        return output[..., :lkv_dim], lse
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        query_start_loc,
+        request_distribution,
+        *slot_nope_bufs[:num_chunks],
+        *slot_rope_bufs[:num_chunks],
+        slot_lens_buf,
+    )
+
+
+def sparse_mla_dcp_from_gathered_kv(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    gathered_nope: jax.Array,
+    gathered_rope: jax.Array,
+    raw_kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    dcp_size: int,
+    interleave_size: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """DCP Cycle-1 Bank A sparse MLA consuming Cycle-0's HBM-cached gathered KV."""
+    if dcp_size <= 1:
+        raise ValueError(
+            f"sparse_mla_dcp_from_gathered_kv requires dcp_size > 1, got {dcp_size}"
+        )
+    if dcp_axis_name not in mesh.axis_names or mesh.shape[dcp_axis_name] != dcp_size:
+        raise ValueError(
+            f"dcp_size={dcp_size} does not match mesh axis {dcp_axis_name!r} "
+            f"in {mesh.shape}"
+        )
+    num_tokens = ql_nope.shape[0]
+    if gathered_nope.shape[0] != dcp_size * num_tokens:
+        raise ValueError(
+            f"expected {dcp_size * num_tokens} sharded gathered_nope rows, "
+            f"got {gathered_nope.shape[0]}"
+        )
+    replicated_3d = P(None, None, None)
+    in_specs = (
+        replicated_3d,
+        replicated_3d,
+        P(dcp_axis_name, None, None),
+        P(dcp_axis_name, None, None),
+        P(dcp_axis_name),
+        P(None),
+        P(None),
+    )
+    out_specs = (
+        P(dcp_axis_name, None, None),
+        P(dcp_axis_name, None),
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    gather_kwargs = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
+    has_topk_cap = bool(envs.TPU_DCP_MLA_TOPK_CAP)
+    chunk_tokens_override = envs.TPU_SPARSE_MLA_CHUNK_TOKENS
+    default_chunk_kwargs = sparse_mla_chunk_kwargs()
+    effective_sm_scale = sm_scale or 1.0
+
+    def _local(
+        q_n,
+        q_r,
+        g_nope,
+        g_rope,
+        kv_lens_raw,
+        q_loc,
+        r_dist,
+    ):
+        owns = kv_lens_raw > 0
+        safe_kv_lens = jnp.where(owns, kv_lens_raw, jnp.int32(1))
+        tune_decode = (
+            tune_glm52
+            and sparsecore_gather_ring
+            and not has_topk_cap
+            and chunk_tokens_override is None
+            and dcp_size == 2
+            and interleave_size == 4
+            and g_nope.shape[:2] == (48, 2048)
+            and q_n.shape == (48, 64, 512)
+            and q_r.shape == (48, 64, 64)
+            and q_n.dtype == q_r.dtype == jnp.bfloat16
+            and sparse_mla_kernel.supports_split_q(q_n, q_r)
+        )
+        if split_q or tune_decode:
+            q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+        chunk_kwargs = (
+            {"attention_kernel_batch_size": 8} if tune_decode else default_chunk_kwargs
+        )
+        output, lse = cast(
+            tuple[jax.Array, jax.Array],
+            sparse_mla_kernel.sparse_attention_from_gathered_kv(
+                q,
+                g_nope,
+                g_rope,
+                safe_kv_lens,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=True,
+                cache_layout=cache_layout,
+                use_live_rows=tune_decode,
+                **chunk_kwargs,
+                **gather_kwargs,
+                **split_kwargs,
+            ),
+        )
+        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        return output[..., : q_n.shape[-1]], lse
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        gathered_nope,
+        gathered_rope,
+        raw_kv_lens,
+        query_start_loc,
+        request_distribution,
+    )
+
+
+def sparse_mla_pcp_write_split_unified(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    restore_idx: jax.Array,
+    split_seq_lens: jax.Array,
+    split_block_tables: jax.Array,
+    split_query_start_loc: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    *,
+    dcp_size: int,
+    pcp_size: int,
+    interleave_size: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+) -> jax.Array:
+    """PCP manager unified split write."""
+    from vllm_torchtpu.layers.core import pcp_workspace as ws
+
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
+    sharded = P(dcp_axis_name)
+    replicated = P()
+    in_specs = (
+        cache_spec,
+        sharded,
+        sharded,
+        replicated,
+        replicated,
+        replicated,
+        replicated,
+    )
+    out_specs = cache_spec
+
+    def _local(
+        kv_cache,
+        kv_c_normed,
+        k_pe,
+        restore_idx_,
+        split_seq_lens_,
+        split_block_tables_,
+        split_qsl_,
+    ):
+        gather = functools.partial(
+            ws.pcp_gather_rows, dcp_axis_name=dcp_axis_name, pcp_size=pcp_size
+        )
+        return sparse_mla_write_unified_kv_shard(
+            kv_cache,
+            gather(kv_c_normed, restore_idx_),
+            gather(k_pe, restore_idx_),
+            split_seq_lens_,
+            split_block_tables_,
+            split_qsl_,
+            spec=spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
+        )
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        kv_cache,
+        kv_c_normed,
+        k_pe,
+        restore_idx,
+        split_seq_lens,
+        split_block_tables,
+        split_query_start_loc,
+    )
+
+
+def sparse_mla_attention_pcp_prefill_unified(
+    kv_cache: jax.Array,
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+    split_block_tables: jax.Array,
+    ws_req: jax.Array,
+    ws_vpage: jax.Array,
+    ws_page_offset: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    num_split_reqs: jax.Array,
+    ws_used_pages: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    dcp_size: int,
+    interleave_size: int,
+    chunk_pages: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
+) -> jax.Array:
+    """PCP manager split-prefill attention over a unified 576B SparseCore cache."""
+    from vllm_torchtpu.layers.core import pcp_workspace as ws
+
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    sharded = P(dcp_axis_name)
+    replicated = P()
+    in_specs = (
+        sharded,
+        sharded,
+        sharded,
+        sharded,
+        replicated,
+        replicated,
+        replicated,
+        sharded,
+        sharded,
+        sharded,
+        replicated,
+        replicated,
+    )
+    out_specs = sharded
+
+    def _local(
+        kv_cache,
+        ql_nope,
+        q_pe,
+        topk_idx,
+        split_block_tables_,
+        ws_req_,
+        ws_vpage_,
+        ws_page_offset_,
+        qsl_,
+        rd_,
+        num_split_,
+        ws_used_pages_,
+    ):
+        num_tokens, num_heads, lkv_dim = ql_nope.shape
+
+        def run(cache):
+            pages = ws.workspace_pages(
+                split_block_tables_,
+                split_block_tables_.shape[0],
+                ws_req_,
+                ws_vpage_,
+                spec.num_pages,
+            )
+            coords = ws.topk_workspace_coords(
+                topk_idx,
+                qsl_,
+                ws_page_offset_,
+                qsl_[rd_[2]],
+                page_size=spec.page_size,
+                dcp_size=dcp_size,
+                interleave=interleave_size,
+            )
+            ws_idx = ws.remap_topk_chunked(
+                coords,
+                chunk_pages=chunk_pages,
+                page_size=spec.page_size,
+                dcp_size=dcp_size,
+            )
+            num_ws_chunks = ws_req_.shape[0] // chunk_pages
+            rows_per_chunk = dcp_size * chunk_pages
+            ws_rows = num_ws_chunks * rows_per_chunk
+
+            def gather_body(c, buf):
+                chunk_ids = jax.lax.dynamic_slice_in_dim(
+                    pages, c * chunk_pages, chunk_pages
+                )
+                g_kv = ws.gather_workspace(cache, chunk_ids, axis_name=dcp_axis_name)
+                at = c * rows_per_chunk
+                return jax.lax.dynamic_update_slice_in_dim(
+                    buf, g_kv.reshape(-1, *g_kv.shape[2:]), at, axis=0
+                )
+
+            num_chunks = (ws_used_pages_[0] + chunk_pages - 1) // chunk_pages
+            init = jnp.zeros((ws_rows, *cache.shape[1:]), cache.dtype)
+            ws_kv = jax.lax.fori_loop(0, num_chunks, gather_body, init)
+
+            q = jnp.concatenate([ql_nope, q_pe], axis=-1)
+            output = sparse_mla_kernel.sparse_ragged_paged_attention(
+                q,
+                ws_kv,
+                None,
+                ws_idx,
+                None,
+                qsl_,
+                rd_,
+                sm_scale=sm_scale or 1.0,
+                k_scale=dequant_scale,
+                cache_layout=cache_layout,
+                **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+            )
+            return output[..., :lkv_dim].astype(ql_nope.dtype)
+
+        def skip(cache):
+            del cache
+            return jnp.zeros((num_tokens, num_heads, lkv_dim), ql_nope.dtype)
+
+        return jax.lax.cond(num_split_[0] > 0, run, skip, kv_cache)
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        kv_cache,
+        ql_nope,
+        q_pe,
+        topk_indices,
+        split_block_tables,
+        ws_req,
+        ws_vpage,
+        ws_page_offset,
+        query_start_loc,
+        request_distribution,
+        num_split_reqs,
+        ws_used_pages,
+    )
+
+
+def sparse_mla_attention(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
-    topk_indices: jax.Array,
+    topk_indices: jax.Array | None,
     seq_lens: jax.Array,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -1060,7 +2662,11 @@ def sparse_mla_attention(
     *,
     allow_masked_dense: bool = False,
     sparsecore_gather_ring: bool = True,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    tune_glm52: bool = False,
+    skip_kv_update: bool = False,
+    return_lse: bool = False,
+    window_size: int | None = None,
+) -> tuple[jax.Array, ...]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
     Args:
@@ -1096,7 +2702,7 @@ def sparse_mla_attention(
         - The sparse attention output (`[num_tokens, num_heads, lkv_dim]`).
 
     Contract notes:
-      * By default (`TPU_MLA_SPARSE_SPLIT_Q=0`), the kernel takes a single
+      * With `TPU_MLA_SPARSE_SPLIT_Q=0`, the kernel takes a single
         concatenated `q` of shape (T, N, nope+rope) in token-major order;
         when `TPU_MLA_SPARSE_SPLIT_Q=1`, `ql_nope` and `q_pe` are passed
         separately if `supports_split_q(ql_nope, q_pe)` holds (packed
@@ -1104,6 +2710,7 @@ def sparse_mla_attention(
         to the concatenated path with a `warning_once`. (Note: layers routed
         through `mla_dispatch.attention_from_parts` under `allow_masked_dense`
         do not call this wrapper and still concatenate `[ql_nope, q_pe]`.)
+      * If unset, tune_glm52 enables split Q on the supported prefill bucket.
       * `q` must be bf16 (pre-quantization): the kernel dequantizes the
         gathered KV to bf16 and has no q-scale plumbing.
       * Fused KV-cache insert: writes current step's `kv_c_normed` and `k_pe`
@@ -1114,7 +2721,7 @@ def sparse_mla_attention(
     # Both gather implementations move 512 NoPE bytes and one padded
     # 128-byte RoPE row per token; other head dims do not fit their address
     # arithmetic.
-    lkv_dim, rope_dim = kv_c_normed.shape[-1], k_pe.shape[-1]
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
     word_bytes = kv_cache_utils.WORD_BYTES
     lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
@@ -1123,8 +2730,21 @@ def sparse_mla_attention(
         f"rope head dimension to be {lane_bytes // 2}, got {lkv_dim}+"
         f"{rope_dim}"
     )
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None
+    if window_size is None:
+        assert topk_indices is not None
 
     cache_spec = sparse_mla_cache_partition_spec()
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    topk_arg = (
+        topk_indices if topk_indices is not None else jnp.zeros((1, 1), dtype=jnp.int32)
+    )
     in_specs = (
         P(None, None, None),  # ql_nope
         P(None, None, None),  # q_pe
@@ -1138,11 +2758,18 @@ def sparse_mla_attention(
         P(None),  # query_start_loc
         P(None),  # request_distribution
     )
-    out_specs = (
-        P(None, None, None),  # attn output (T, N, D)
-        cache_spec,  # updated nope cache
-        cache_spec,  # updated rope cache
-    )
+    if skip_kv_update and return_lse:
+        out_specs: tuple[Any, ...] = (P(None, None, None), P(None, None))
+    elif return_lse:
+        out_specs = (P(None, None, None), P(None, None), cache_spec, cache_spec)
+    elif skip_kv_update:
+        out_specs = (P(None, None, None),)
+    else:
+        out_specs = (
+            P(None, None, None),  # attn output (T, N, D)
+            cache_spec,  # updated nope cache
+            cache_spec,  # updated rope cache
+        )
 
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     if nope_spec.layout is not rope_spec.layout:
@@ -1156,6 +2783,19 @@ def sparse_mla_attention(
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    # The non-DCP path handles the full 1024-token prefill chunk. Keep
+    # explicit chunk overrides, small requests and non-ring layouts intact.
+    if (
+        window_size is None
+        and tune_glm52
+        and sparsecore_gather_ring
+        and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and topk_indices is not None
+        and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_indices, tokens=1024)
+    ):
+        chunk_kwargs["gather_and_attention_chunk_size"] = 128
+        split_q = True
 
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
@@ -1170,22 +2810,35 @@ def sparse_mla_attention(
         query_start_loc_,
         request_distribution_,
     ):
-        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope,
-            kv_cache_rope,
-            kv_c_normed,
-            k_pe,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
-            num_seqs=request_distribution_[2],
-        )
+        if not skip_kv_update:
+            kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
+                kv_cache_nope,
+                kv_cache_rope,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                nope_spec=nope_spec,
+                rope_spec=rope_spec,
+                num_seqs=request_distribution_[2],
+            )
+        if window_size is not None:
+            topk_idx = kv_cache_utils.build_causal_window_indices(
+                ql_nope.shape[0], seq_lens_, query_start_loc_, window_size
+            )
+        elif skip_kv_update:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
 
         # Opt-in masked-dense routing builds Q inside each device branch.
-        if allow_masked_dense and mla_dispatch.applies(
-            ql_nope, q_pe, kv_cache_nope, kv_cache_rope, topk_idx, cache_layout
+        if (
+            not return_lse
+            and not skip_kv_update
+            and window_size is None
+            and allow_masked_dense
+            and mla_dispatch.applies(
+                ql_nope, q_pe, kv_cache_nope, kv_cache_rope, topk_idx, cache_layout
+            )
         ):
             output = mla_dispatch.attention_from_parts(
                 ql_nope,
@@ -1202,11 +2855,21 @@ def sparse_mla_attention(
             )
             return output, kv_cache_nope, kv_cache_rope
 
+        owns = None
+        if return_lse:
+            owns = jnp.any(topk_idx >= 0, axis=-1)
+            topk_idx = topk_idx.at[:, 0].set(
+                jnp.where(owns, topk_idx[:, 0], jnp.int32(0))
+            )
+
         if split_q:
-            q, split_kwargs = ql_nope, {"q_pe": q_pe}
+            q, split_kwargs = (
+                ql_nope,
+                {"q_pe": q_pe, **({"lse_lane_dense": True} if return_lse else {})},
+            )
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
-        output = sparse_mla_ragged_paged_attention(
+        res = sparse_mla_ragged_paged_attention(
             q,
             kv_cache_nope,
             kv_cache_rope,
@@ -1216,18 +2879,34 @@ def sparse_mla_attention(
             request_distribution_,
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
+            return_lse=return_lse,
             cache_layout=cache_layout,
             **chunk_kwargs,
             **split_kwargs,
         )
 
         lkv_dim = ql_nope.shape[-1]
+        if return_lse:
+            output, lse = res
+            assert owns is not None
+            lse = jnp.where(owns[:, None], lse, -jnp.inf)
+            out_slice = output[..., :lkv_dim]
+            return (
+                (out_slice, lse)
+                if skip_kv_update
+                else (out_slice, lse, kv_cache_nope, kv_cache_rope)
+            )
         # On the concat path, the kernel's output is lkv_dim + rope_dim wide
         # (on the split-q path it is already lkv_dim wide); drop any rope tail
         # before the W_UV projection.
-        return output[..., :lkv_dim], kv_cache_nope, kv_cache_rope
+        out_slice = res[..., :lkv_dim]
+        return (
+            (out_slice,)
+            if skip_kv_update
+            else (out_slice, kv_cache_nope, kv_cache_rope)
+        )
 
-    output, new_kv_cache_nope, new_kv_cache_rope = jax.jit(
+    results = jax.jit(
         shard_map.shard_map(
             _sparse_mla_ragged_paged_attention,
             mesh=mesh,
@@ -1238,28 +2917,38 @@ def sparse_mla_attention(
     )(
         ql_nope,
         q_pe,
-        kv_c_normed,
-        k_pe,
+        kv_c_arg,
+        k_pe_arg,
         kv_cache_nope,
         kv_cache_rope,
-        topk_indices,
+        topk_arg,
         seq_lens,
         block_tables,
         query_start_loc,
         request_distribution,
     )
+    if skip_kv_update and return_lse:
+        output, lse = results
+        return output, lse
+    if return_lse:
+        output, lse, new_kv_cache_nope, new_kv_cache_rope = results
+        return new_kv_cache_nope, new_kv_cache_rope, output, lse
+    if skip_kv_update:
+        (output,) = results
+        return (output,)
+    output, new_kv_cache_nope, new_kv_cache_rope = results
     return new_kv_cache_nope, new_kv_cache_rope, output
 
 
 def sparse_mla_attention_dcp(
     ql_nope: jax.Array,
     q_pe: jax.Array,
-    kv_c_normed: jax.Array,
-    k_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
     local_topk_indices: jax.Array,
-    seq_lens: jax.Array,
+    seq_lens: jax.Array | None,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
@@ -1273,7 +2962,9 @@ def sparse_mla_attention_dcp(
     interleave_size: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
     sparsecore_gather_ring: bool = True,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    tune_glm52: bool = False,
+    skip_kv_update: bool = False,
+) -> tuple[jax.Array, ...]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
     Args:
@@ -1323,7 +3014,7 @@ def sparse_mla_attention_dcp(
             f"at dcp_size={dcp_size}, got {local_topk_indices.shape[0]}."
         )
 
-    lkv_dim, rope_dim = kv_c_normed.shape[-1], k_pe.shape[-1]
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
     word_bytes = kv_cache_utils.WORD_BYTES
     lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
@@ -1331,6 +3022,17 @@ def sparse_mla_attention_dcp(
         f"head dimension to be {word_bytes * lane_bytes} and the fp8 "
         f"rope head dimension to be {lane_bytes // 2}, got {lkv_dim}+"
         f"{rope_dim}"
+    )
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None and seq_lens is not None
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    seq_lens_arg = (
+        seq_lens if seq_lens is not None else jnp.zeros((1,), dtype=jnp.int32)
     )
 
     replicated_3d = P(None, None, None)
@@ -1348,11 +3050,18 @@ def sparse_mla_attention_dcp(
         P(None),  # query_start_loc
         P(None),  # request_distribution
     )
-    out_specs = (
-        cache_spec,  # nope cache shard
-        cache_spec,  # rope cache shard
-        P(dcp_axis_name, None, None),  # partial output
-        P(dcp_axis_name, None),  # partial lse
+    out_specs: tuple[Any, ...] = (
+        (
+            P(dcp_axis_name, None, None),  # partial output
+            P(dcp_axis_name, None),  # partial lse
+        )
+        if skip_kv_update
+        else (
+            cache_spec,  # nope cache shard
+            cache_spec,  # rope cache shard
+            P(dcp_axis_name, None, None),  # partial output
+            P(dcp_axis_name, None),  # partial lse
+        )
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     # One cache_layout below governs both caches, so they must agree.
@@ -1378,21 +3087,24 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
-        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope,
-            kv_cache_rope,
-            kv_c_normed,
-            k_pe,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
-            dcp_size=dcp_size,
-            interleave_size=interleave_size,
-            dcp_axis_name=dcp_axis_name,
-            num_seqs=request_distribution_[2],
-        )
+        if not skip_kv_update:
+            kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
+                kv_cache_nope,
+                kv_cache_rope,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                nope_spec=nope_spec,
+                rope_spec=rope_spec,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                dcp_axis_name=dcp_axis_name,
+                num_seqs=request_distribution_[2],
+            )
+        else:
+            ql_nope, topk_idx = _isolate_read_only_gather(ql_nope, topk_idx)
 
         # A rank owning none of a token's top-k still has to be handed one
         # valid entry: the kernel derives `kv_len` from the `-1` tail and
@@ -1405,7 +3117,19 @@ def sparse_mla_attention_dcp(
         # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
         # [T, H, 640] concat). The merge below needs the lse, so it also comes
         # out lane-dense as f32[T, H] rather than f32[T, H, 1].
-        if split_q:
+        # Only specialize the validated DCP verify shape. Keep explicit chunks,
+        # capped attention and non-ring gather on their configured paths.
+        tune_decode = (
+            tune_glm52
+            and sparsecore_gather_ring
+            and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+            and not envs.TPU_DCP_MLA_TOPK_CAP
+            and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+            and dcp_size == 2
+            and interleave_size == 4
+            and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_idx, tokens=48)
+        )
+        if split_q or tune_decode:
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1423,6 +3147,8 @@ def sparse_mla_attention_dcp(
             if topk_cap
             else sparse_mla_chunk_kwargs()
         )
+        if tune_decode:
+            chunk_kwargs = {"attention_kernel_batch_size": 8}
         # Virtual page ordinal -> physical block in this rank's own shard, the
         # same resolution the scatter above and `streamindex_topk_dcp` use.
         local_block_tables = jnp.mod(block_tables_, jnp.int32(nope_spec.num_pages))
@@ -1442,13 +3168,17 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            use_live_rows=tune_decode,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,
         )
         lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
+        out_slice = output[..., : ql_nope.shape[-1]]
+        if skip_kv_update:
+            return (out_slice, lse)
+        return (kv_cache_nope, kv_cache_rope, out_slice, lse)
 
     return jax.jit(
         shard_map.shard_map(
@@ -1457,12 +3187,12 @@ def sparse_mla_attention_dcp(
     )(
         ql_nope,
         q_pe,
-        kv_c_normed,
-        k_pe,
+        kv_c_arg,
+        k_pe_arg,
         kv_cache_nope,
         kv_cache_rope,
         local_topk_indices,
-        seq_lens,
+        seq_lens_arg,
         block_tables,
         query_start_loc,
         request_distribution,

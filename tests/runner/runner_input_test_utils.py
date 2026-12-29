@@ -100,6 +100,9 @@ def _make_runner(
     runner._pp_is_first = True
     runner._pp_is_last = True
     runner._pp_handoff = None
+    runner._glm_loop_pp = False
+    runner._glm_loop_pending = None
+    runner._glm_loop_next_step_probe = None
     runner._adaptive_verification = None
     runner._routed_experts = None
     runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state
@@ -199,6 +202,7 @@ def _make_runner(
     )
     runner._cached_query_start_loc = None
     runner._cached_logits_indices = None
+    runner._idle_logits_indices = {}
     runner._cached_request_distribution = None
     runner._h2d_reuse = {}
     runner._upload_unless_unchanged = types.MethodType(
@@ -531,6 +535,7 @@ def _make_sample_runner(
         TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
+        TPUModelRunner._sampler_top_k_top_p_flags,
         TPUModelRunner._modify_prev_results,
         TPUModelRunner._settle_in_flight_outputs,
         TPUModelRunner._settle_prev_async_results,

@@ -57,6 +57,22 @@ class Config:
         assert self.in_dtype in (jnp.bfloat16, jnp.float32)
 
     @property
+    def use_final_row_scatter(self) -> bool:
+        """Restrict final-row writes to the measured TPU7x prefill shape."""
+        return (
+            self.tpu_info.chip_version == pltpu.ChipVersion.TPU_7X
+            and self.in_dtype == jnp.bfloat16
+            and self.sc_info.num_lanes == 16
+            and self.source_rows == 32768
+            and self.input_size == 32768
+            and self.reduce_group_size == 8
+            and self.hidden_size == 6144
+            # Only the mask is padded. Each partition must contain full
+            # chunks of indices and weights, including its last gather.
+            and self.input_size % (self.num_row_partitions * self.row_chunk_size) == 0
+        )
+
+    @property
     def sc_info(self):
         sc_info = self.tpu_info.sparse_core
         assert sc_info is not None
@@ -252,6 +268,10 @@ class Config:
 
         # Larger chunk sizes cause larger pipeline bubbles, so cap it.
         max_safe_col = min(max_safe_col, _CostModelConstants.MAX_COL_CHUNK_SIZE)
+        # The 3072-column final-row partition runs faster in four 768-column
+        # stages. Keep the ordinary cap on every other shape.
+        if self.use_final_row_scatter and self.col_size == 3072:
+            max_safe_col = min(max_safe_col, 768)
 
         start_col = (min(self.col_size, max_safe_col) // num_lanes) * num_lanes
         for chunk in range(start_col, num_lanes - 1, -num_lanes):

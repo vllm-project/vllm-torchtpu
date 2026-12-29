@@ -210,11 +210,20 @@ def main_kernel_v2(
     )(indices_hbm_ref)
 
 
-@jax.jit
+@jax.jit(static_argnames=("output_stride",))
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    output_stride: int | None = None,
 ) -> jax.Array:
-    """Perform gather on indices within dynamic array start and end using BlockSpec."""
+    """Gather rows in [start, end). Only the first x.shape[1] columns are written.
+
+    An explicit output_stride lets a packed input reuse the downstream
+    full-width result's allocation. The consumer must ignore the extra columns.
+    """
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -230,6 +239,8 @@ def ragged_gather_v2(
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
+        if output_stride is not None:
+            raise ValueError("A wider gather output requires SparseCore")
         return x[indices]
 
     hidden_size = x.shape[-1]
@@ -240,6 +251,10 @@ def ragged_gather_v2(
     col_size = calculate_col_size(hidden_size, packing)
 
     aligned_hidden_size = ((hidden_size + col_size - 1) // col_size) * col_size
+    if output_stride is not None:
+        if output_stride < aligned_hidden_size or output_stride % 128:
+            raise ValueError("output_stride must cover the input and be 128-aligned")
+        aligned_hidden_size = output_stride
 
     num_simd_lanes = sc_info.num_lanes
     num_cores = sc_info.num_cores * sc_info.num_subcores
@@ -285,4 +300,6 @@ def ragged_gather_v2(
         ],
         mesh=vector_mesh,
         name="sc_ragged_gather_v2",
-    )(start, end, x, indices)[:out_size, :hidden_size]
+    )(start, end, x, indices)[
+        :out_size, : output_stride if output_stride else hidden_size
+    ]

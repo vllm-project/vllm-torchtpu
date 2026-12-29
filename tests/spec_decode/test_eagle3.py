@@ -870,6 +870,14 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
         _dp_lockstep_enabled=lambda: False,
     )
     proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    # Bypass @tpu_compile on CPU under _RecordOpShapes (TorchDispatchMode) while
+    # still recording every inner op shape of _draft_async_seed_prep.
+    _raw_async_seed_prep = proposer._draft_async_seed_prep
+    while hasattr(_raw_async_seed_prep, "__wrapped__"):
+        _raw_async_seed_prep = _raw_async_seed_prep.__wrapped__
+    proposer._draft_async_seed_prep = lambda nt, nd, qsl_e, ov: _raw_async_seed_prep(
+        proposer, nt, nd, qsl_e, ov
+    )
 
     def seed_ops(num_reqs, discard):
         # Requests 1.. of the batch, two tokens each: start_index offsets
@@ -3322,6 +3330,81 @@ def test_index_share_turns_off_when_its_loop_step_program_cannot_be_built():
     assert proposer.draft_model.model.skip_topk is None
 
 
+def test_build_mtp_fused_loop_supports_index_share(monkeypatch):
+    """VLLM_TPU_FUSED_DRAFT_LOOP builds for IndexShare MTP drafts with its own
+    compile-cache prefix so steps 1..K-1 compile with skip_topk=True."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    import vllm_torchtpu.spec_decode.mtp_fused_loop as mfl
+    import vllm_torchtpu.spec_decode.mtp_loop_model as mlm
+
+    proposer = _mtp_proposer_with_buffer(torch.zeros(8, 4, dtype=torch.int32))
+    proposer.speculative_config.num_speculative_tokens = 5
+    proposer.draft_model._dynamic_arg_dims = dict(mlm.MTP_DYNAMIC_ARG_DIMS)
+    proposer.draft_vllm_config = object()
+    built = {}
+
+    def null(*_args, **_kwargs):
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    monkeypatch.setattr(e3, "set_model_tag", null)
+    monkeypatch.setattr(e3, "set_vllm_model_wrapper_context", null)
+    monkeypatch.setattr(e3, "set_current_vllm_config", null)
+    monkeypatch.setattr(
+        mfl,
+        "build_mtp_fused_loop",
+        lambda **kw: built.update(kw) or SimpleNamespace(**kw),
+    )
+
+    proposer._build_mtp_fused_loop()
+
+    assert proposer._mtp_fused_loop is not None
+    assert built["prefix"] == "mtp_index_share_fused_loop_k5"
+    assert built["num_steps"] == 4
+    assert proposer._mtp_fused_loop_warm is False
+
+
+def test_maybe_shard_mtp_eh_proj_replaces_replicated_linear(monkeypatch):
+    """Plain nn.Linear eh_proj is replaced with ColumnParallelLinear across TP
+    while preserving the checkpoint parameter name *.eh_proj.weight."""
+    import vllm.distributed as vdist
+    import vllm.model_executor.layers.linear as vlin
+
+    from vllm_torchtpu.spec_decode.utils import maybe_shard_mtp_eh_proj
+
+    class _FakeColLinear(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            self.weight = torch.nn.Parameter(
+                torch.empty(kwargs["output_size"] // 2, kwargs["input_size"])
+            )
+
+    layer = torch.nn.Module()
+    layer.eh_proj = torch.nn.Linear(16, 8, bias=False, dtype=torch.bfloat16)
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.model.layers = torch.nn.ModuleDict({"78": layer})
+
+    monkeypatch.setattr(vdist, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(vdist, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vlin, "ColumnParallelLinear", _FakeColLinear)
+
+    # Replicated draft stays untouched.
+    assert maybe_shard_mtp_eh_proj(draft, draft_replicated=True) == 0
+    assert type(layer.eh_proj) is torch.nn.Linear
+
+    # Sharded draft replaces eh_proj with ColumnParallelLinear(gather_output=True).
+    assert maybe_shard_mtp_eh_proj(draft, draft_replicated=False) == 1
+    assert isinstance(layer.eh_proj, _FakeColLinear)
+    assert layer.eh_proj.kwargs["input_size"] == 16
+    assert layer.eh_proj.kwargs["output_size"] == 8
+    assert layer.eh_proj.kwargs["gather_output"] is True
+    assert layer.eh_proj.kwargs["return_bias"] is False
+    assert layer.eh_proj.kwargs["quant_config"] is None
+    assert "model.layers.78.eh_proj.weight" in dict(draft.named_parameters())
+
+
 def _fake_attn(with_impl: bool = True):
     return SimpleNamespace(
         kv_sharing_target_layer_name=None,
@@ -3753,3 +3836,176 @@ def test_max_loop_bucket_clamps_to_largest_token_padding():
     proposer.runner.num_tokens_paddings = [512]
     proposer.runner.max_num_reqs = 1024
     assert proposer._max_loop_bucket() == 512
+
+
+def test_draft_forward_and_fused_loop_mark_token_padding(monkeypatch):
+    """Step-0, per-step loop, fused MTP loop, multi-chunk, PCP, and EP-DP dummy
+    draft forwards each refresh `token_padding.mark_padding` with their own
+    valid row counts so stale target or sibling-chunk masks never leak."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
+
+    def null(*_a, **_kw):
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(e3, "set_model_tag", null)
+    monkeypatch.setattr(e3, "set_forward_context", null)
+    monkeypatch.setattr(e3, "set_vllm_model_wrapper_context", null)
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+
+    state = TokenPaddingState.create(64, torch.device("cpu"))
+    # Seed a stale target-step mask (24 valid of 48) that would hide padding
+    # inside a 16-row fused loop and corrupt a smaller multi-chunk step.
+    state.update(24, 48)
+
+    seen_masks: list[tuple[str, list[bool]]] = []
+
+    proposer = make_proposer(method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 5
+    proposer.draft_vllm_config = object()
+    proposer.runner = SimpleNamespace(
+        mesh=None,
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=8,
+        max_num_reqs=8,
+        num_tokens_paddings=[16, 32, 48],
+        _dp_target_bucket=48,
+        _dp_step_max_reqs=8,
+        _dp_lockstep_enabled=lambda: True,
+        _dp_num_tokens_across_dp=lambda _n: None,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        pcp_manager=None,
+    )
+    proposer._draft_has_moe_cache = True
+    proposer._draft_moe_ctx = null
+
+    def fake_draft_model(input_ids, positions, hidden_states, spec_step_idx=0):
+        n = input_ids.shape[0]
+        seen_masks.append(
+            (f"step{spec_step_idx}_{n}", state.get_local_padding_mask(n).tolist())
+        )
+        return hidden_states
+
+    def fake_fused_loop(input_ids, positions, hidden_states, seq_lens):
+        n = input_ids.shape[0]
+        seen_masks.append((f"fused_{n}", state.get_local_padding_mask(n).tolist()))
+        return tuple(torch.zeros(n, dtype=torch.int32) for _ in range(4))
+
+    proposer.draft_model = fake_draft_model
+    proposer._mtp_fused_loop = fake_fused_loop
+    proposer._mtp_fused_loop_warm = True
+    proposer._draft_propose_token = lambda h: torch.zeros(h.shape[0], dtype=torch.int32)
+    shared_seq_lens = torch.ones(8, dtype=torch.int32)
+    proposer._build_draft_attn_metadata = lambda **_kw: {
+        "mtp": SimpleNamespace(seq_lens=shared_seq_lens)
+    }
+
+    chunk_small = SimpleNamespace(
+        num_reqs=3,
+        query_start_loc_np=np.array([0, 6, 12, 18], dtype=np.int32),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    chunk_large = SimpleNamespace(
+        num_reqs=5,
+        query_start_loc_np=np.array([0, 6, 12, 18, 24, 30], dtype=np.int32),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    chunk_pcp = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        pcp_draft_layout=object(),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+
+    token_padding.set_padding_state(state)
+    try:
+        # 1) Multi-chunk step 0: smaller chunk 18/32 followed by larger chunk
+        # 30/32 must not let chunk 0's mask truncate chunk 1's real rows.
+        proposer._forward_draft(
+            chunk=chunk_small,
+            input_ids=torch.zeros(32, dtype=torch.int32),
+            positions=torch.zeros(32, dtype=torch.int32),
+            target_hidden_states=torch.zeros(32, 4),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=32,
+        )
+        proposer._forward_draft(
+            chunk=chunk_large,
+            input_ids=torch.zeros(32, dtype=torch.int32),
+            positions=torch.zeros(32, dtype=torch.int32),
+            target_hidden_states=torch.zeros(32, 4),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=32,
+        )
+        # 2) PCP draft layout step 0 leaves all rows unmasked.
+        proposer._forward_draft(
+            chunk=chunk_pcp,
+            input_ids=torch.zeros(16, dtype=torch.int32),
+            positions=torch.zeros(16, dtype=torch.int32),
+            target_hidden_states=torch.zeros(16, 4),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=16,
+        )
+        # 3) Per-step loop marks [num_reqs, p) as padding.
+        proposer._forward_draft(
+            chunk=chunk_small,
+            input_ids=torch.zeros(16, dtype=torch.int32),
+            positions=torch.zeros(16, dtype=torch.int32),
+            target_hidden_states=torch.zeros(16, 4),
+            step_idx=1,
+            seq_lens_delta=1,
+            num_rejected_np=None,
+            num_tokens_padded=16,
+        )
+        # 4) Fused MTP loop marks [num_reqs, p) per chunk (e.g. 3/16 and 5/16).
+        for ch in (chunk_small, chunk_large):
+            proposer._run_mtp_fused_loop(
+                chunk=ch,
+                input_ids=torch.zeros(16, dtype=torch.int32),
+                positions=torch.zeros(16, dtype=torch.int32),
+                hidden_states=torch.zeros(16, 4),
+                num_rejected_np=None,
+                num_rejected_dev=None,
+                loop_query_start_loc=torch.zeros(9, dtype=torch.int32),
+                loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+            )
+
+        # 5) EP-DP dummy step 0, per-step loop, and fused loop mark ALL rows
+        # as padding even though dummy.chunk carries non-zero synthetic counts.
+        class _CallableDraft:
+            config = SimpleNamespace(hidden_size=4)
+            model = SimpleNamespace(use_aux_hidden_state=False)
+
+            def __call__(self, *args, **kwargs):
+                return fake_draft_model(*args, **kwargs)
+
+        proposer.draft_model = _CallableDraft()
+        dummy = proposer._build_dp_dummy_draft()
+        proposer._dp_dummy_draft_step(dummy, 0)
+        proposer._dp_dummy_draft_step(dummy, 1)
+        proposer._dp_dummy_fused_loop(dummy)
+    finally:
+        token_padding.set_padding_state(None)
+
+    assert seen_masks == [
+        ("step0_32", [False] * 18 + [True] * 14),
+        ("step0_32", [False] * 30 + [True] * 2),
+        ("step0_16", [False] * 16),
+        ("step1_16", [False] * 3 + [True] * 13),
+        ("fused_16", [False] * 3 + [True] * 13),
+        ("fused_16", [False] * 5 + [True] * 11),
+        ("step0_48", [True] * 48),
+        ("step1_16", [True] * 16),
+        ("fused_16", [True] * 16),
+    ]

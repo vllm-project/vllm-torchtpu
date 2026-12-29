@@ -856,12 +856,14 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_V2_SHARDED_PLAN",
         "MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS",
         "TPU_DP_VOCAB_PARALLEL",
+        "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
+        "TPU_GLM52_SGL_MOE_DECODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
@@ -1354,11 +1356,28 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if vllm_config.model_config is not None and any(
-            arch in vllm_config.model_config.architectures
-            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
-        ):
-            supported = ["BLHNC"]
+        model_config = vllm_config.model_config
+        if model_config is not None:
+            architectures = model_config.architectures or ()
+            if any(
+                arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
+                for arch in architectures
+            ):
+                supported = ["BLHNC"]
+            elif any(
+                arch in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration")
+                for arch in architectures
+            ):
+                from vllm_torchtpu.models.vllm.glm_loop.kv_config import (
+                    GlmLoopKVCacheOptions,
+                )
+
+                scheduler_config = vllm_config.scheduler_config
+                if (
+                    scheduler_config is None
+                    or not scheduler_config.disable_hybrid_kv_cache_manager
+                ) and GlmLoopKVCacheOptions.from_vllm_config(vllm_config).swa:
+                    supported = ["BLNHC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so

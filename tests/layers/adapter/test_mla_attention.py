@@ -670,6 +670,96 @@ def test_mla_wrapper_forwards_the_shared_topk_buffer():
     assert kwargs["topk_indices_buffer"] is modules.topk_indices_buffer
 
 
+@pytest.mark.parametrize(
+    "dcp,pcp,model_type,source,window,tokens,scale,k_scale,eligible",
+    [
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, True),
+        (2, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 2, "glm_loop_text", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_moe_dsa", "src", 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", None, 128, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 256, 1024, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 48, 1 / 16, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 8, 1.0, False),
+        (1, 1, "glm_loop_text", "src", 128, 1024, 1 / 16, 0.5, False),
+    ],
+)
+def test_compact_window_trace(
+    dcp, pcp, model_type, source, window, tokens, scale, k_scale, eligible
+):
+    """Trace the registered unified op. DCP gathers all 64 heads too."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.mla import kv_cache_utils as kv
+    from vllm_torchtpu.kernels.mla.sparse import window_compact
+    from vllm_torchtpu.layers.core import attention_interface as interface
+
+    impl, layer, _, _ = _make_impl_and_layer(k_scale=k_scale)
+    impl.dcp_size = dcp
+    layer.layer_name = "model.layers.54.self_attn.attn"
+    layer.loop_source_layer_name = source
+    layer.scale = scale
+    text = SimpleNamespace(model_type=model_type, loop_cycles=2)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp
+        ),
+        additional_config={"loop_kv_cache_swa": False},
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",))
+    ctx = SimpleNamespace(mesh=mesh, vllm_config=config)
+    spec = kv.SparseMLAKVCacheSpec.create(
+        kv.KVCacheType.UNIFIED, kv.KVCacheLayout.SPARSECORE, 1025, 1024, 576, 4, 64
+    )
+
+    def gather(q, *args, **kwargs):
+        return jnp.zeros_like(q), jnp.zeros(q.shape[:2], jnp.float32)
+
+    with (
+        patch.object(
+            attention_adapter, "get_vllm_model_wrapper_context", return_value=ctx
+        ),
+        patch.object(attention_adapter.pallas, "jax_op") as register,
+        patch.object(envs, "TPU_MLA_SPARSE_SPLIT_Q", None),
+        patch.object(envs, "TPU_SPARSE_MLA_CHUNK_TOKENS", None),
+        patch.object(interface, "sparse_mla_ragged_paged_attention", gather),
+        patch.object(
+            interface,
+            "update_sparse_mla_unified_kv_cache",
+            kv.update_sparse_mla_unified_kv_cache_jax,
+        ),
+        patch.object(
+            window_compact,
+            "compact_swa128_with_fallback",
+            wraps=window_compact.compact_swa128_with_fallback,
+        ) as compact,
+    ):
+        impl._build_sparse_mla_window_lse_op(layer, window)
+        layer.mla_kv_spec = (spec,)
+        unified = register.call_args_list[0]
+        assert unified.kwargs["donate_argnums"] == (0,)
+        shape = jax.ShapeDtypeStruct
+        cache, out, lse = jax.eval_shape(
+            unified.args[1],
+            shape(spec.shape, jnp.uint32),
+            shape((tokens, 64, 512), jnp.bfloat16),
+            shape((tokens, 64, 64), jnp.bfloat16),
+            shape((tokens, 512), jnp.float8_e4m3fn),
+            shape((tokens, 64), jnp.float8_e4m3fn),
+            shape((8,), jnp.int32),
+            shape((8192,), jnp.int32),
+            shape((9,), jnp.int32),
+            shape((3,), jnp.int32),
+        )
+    assert compact.called is eligible
+    assert cache.shape == spec.shape and cache.dtype == jnp.uint32
+    assert out.shape == (tokens, 64, 512) and out.dtype == jnp.bfloat16
+    assert lse.shape == (tokens, 64) and lse.dtype == jnp.float32
+
+
 @pytest.mark.parametrize("allowed", [None, False, True])
 def test_sparse_mla_op_reads_admission_when_traced(allowed):
     """The op is built before the KV cache is allocated, so it reads the
@@ -736,6 +826,41 @@ def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expecte
         layer.mla_kv_spec = ("nope_spec", "rope_spec")
         captured["core"](*range(11))
     assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
+
+
+@pytest.mark.parametrize(
+    "model_type,dense_v2,split_q,expected",
+    [
+        ("glm_moe_dsa", True, None, True),
+        ("glm_moe_dsa", True, True, True),
+        ("glm_moe_dsa", True, False, False),
+        ("glm_moe_dsa", False, None, False),
+        ("deepseek_v3", True, None, False),
+    ],
+)
+def test_glm52_sparse_mla_policy(monkeypatch, model_type, dense_v2, split_q, expected):
+    config = MagicMock()
+    config.model_config.hf_config.model_type = model_type
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_V2", dense_v2)
+    monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", split_q)
+    assert attention_adapter._use_glm52_sparse_mla(config) is expected
+    assert not attention_adapter._use_glm52_sparse_mla(None)
+
+
+def test_sparse_indexer_model_type_ignores_non_str_hf_text_config(monkeypatch):
+    """MagicMock hf_text_config must not shadow a real hf_config.model_type."""
+    config = MagicMock()
+    config.model_config.hf_config.model_type = "glm_moe_dsa"
+    # Unconfigured MagicMock.model_type is not a str; fallback must resolve it.
+    assert not isinstance(config.model_config.hf_text_config.model_type, str)
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_V2", True)
+    monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", None)
+    assert attention_adapter._use_glm52_sparse_mla(config) is True
+    # String hf_text_config.model_type takes precedence (multimodal configs).
+    config.model_config.hf_text_config.model_type = "glm_loop_text"
+    assert attention_adapter._use_glm52_sparse_mla(config) is True
+    config.model_config.hf_text_config.model_type = "deepseek_v3"
+    assert attention_adapter._use_glm52_sparse_mla(config) is False
 
 
 def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
@@ -2094,6 +2219,21 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
     )
     assert padded == 640 * block_size
 
+    (unified,) = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        3, block_size, 576, fp8
+    )
+    assert unified.shape == (3, block_size * 9 // 8, 128)
+    assert unified.token_bytes == 576
+    assert unified.rope_dim == 64
+    assert (
+        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size, 576, fp8
+        )
+        == 576 * block_size
+        == padded - 64 * block_size
+    )
+
+    monkeypatch.setenv("TPU_SPARSE_MLA_UNIFIED_CACHE", "0")
     nope, rope = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
         3, block_size, 576, fp8
     )
@@ -2108,6 +2248,7 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
         == 576 * block_size
         == padded - 64 * block_size
     )
+    monkeypatch.delenv("TPU_SPARSE_MLA_UNIFIED_CACHE", raising=False)
 
     monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
@@ -2228,3 +2369,168 @@ def test_indexer_k_append_xla_writes_every_row_in_place():
             k_packed[t]
         )
     np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
+    monkeypatch, dcp_size
+):
+    """Cycle-1 Bank A consumes Cycle-0's captured gathered KV without calling
+    the paged source_kv_cache gather op, and falls back when uncaptured."""
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    impl.dcp_size = dcp_size
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    unified_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    topk = torch.zeros((8, 32), dtype=torch.int32)
+    inputs["kv_cache"] = unified_cache
+    inputs["topk_indices"] = topk
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = topk
+
+    g_tuple = (
+        (
+            *(torch.ones((8, 4, 128), dtype=torch.int32) for _ in range(8)),
+            *(torch.ones((8, 1, 128), dtype=torch.int32) for _ in range(8)),
+            torch.full((8,), 32, dtype=torch.int32),
+        )
+        if dcp_size == 1
+        else (
+            torch.ones((8, 32, 128), dtype=torch.int32),
+            torch.ones((8, 8, 128), dtype=torch.int32),
+            torch.full((8,), 32, dtype=torch.int32),
+        )
+    )
+    lse_zeros = torch.zeros((8, src_layer.num_heads * dcp_size), dtype=torch.float32)
+    dcp_out = op_out.repeat(1, dcp_size, 1)
+
+    if dcp_size == 1:
+        src_layer.sparse_mla_export_gathered_op = MagicMock(
+            return_value=(op_out, g_tuple)
+        )
+        dst_layer.sparse_mla_gathered_prefix_lse_op = MagicMock(
+            return_value=(op_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_prefix_read_lse_op = MagicMock(
+            return_value=(op_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, lse_zeros))
+    else:
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_heads",
+            lambda x, **_kw: x.repeat(1, dcp_size, 1),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_q_nope_pe_heads",
+            lambda qn, qp, *_a, **_kw: (
+                qn.repeat(1, dcp_size, 1),
+                qp.repeat(1, dcp_size, 1),
+            ),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "merge_lse_partials_scatter_heads",
+            lambda partial, lse, **_kw: partial[:, : src_layer.num_heads, :],
+        )
+        dst_layer._dcp_is_rank0 = 0
+        src_layer.sparse_mla_dcp_op = MagicMock(return_value=(dcp_out, lse_zeros))
+        src_layer.sparse_mla_dcp_export_gathered_op = MagicMock(
+            return_value=(dcp_out, lse_zeros, g_tuple)
+        )
+        dst_layer.sparse_mla_dcp_gathered_prefix_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_window_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    # 1. Capture active: Cycle 0 exports gathered KV, Cycle 1 consumes it.
+    src_layer.__dict__["_capture_loop_gathered_kv"] = True
+    impl.forward(layer=src_layer, **inputs)
+    assert src_layer.__dict__.get("_captured_loop_gathered_kv") is g_tuple
+    impl.forward(layer=dst_layer, **dst_inputs)
+
+    if dcp_size == 1:
+        src_layer.sparse_mla_export_gathered_op.assert_called_once()
+        dst_layer.sparse_mla_gathered_prefix_lse_op.assert_called_once()
+        dst_layer.sparse_mla_prefix_read_lse_op.assert_not_called()
+    else:
+        src_layer.sparse_mla_dcp_export_gathered_op.assert_called_once()
+        dst_layer.sparse_mla_dcp_gathered_prefix_lse_op.assert_called_once()
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_not_called()
+
+    # 2. Uncaptured (e.g. PP=1 T=1024 bucket): Cycle 1 falls back to prefix read.
+    src_layer.__dict__.pop("_capture_loop_gathered_kv", None)
+    src_layer.__dict__.pop("_captured_loop_gathered_kv", None)
+    impl.forward(layer=dst_layer, **dst_inputs)
+    if dcp_size == 1:
+        dst_layer.sparse_mla_prefix_read_lse_op.assert_called_once()
+    else:
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_called_once()
+
+
+def test_dual_bank_persistent_slot_ctx_dispatches_in_place_ops(monkeypatch):
+    """When _loop_gkv_slot_ctx is active (folded PP4), Cycle 0 writes in place
+    via sparse_mla_export_slot_op_* and Cycle 1 reads via
+    sparse_mla_gathered_slot_prefix_lse_op_* without dynamic outputs."""
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    impl.dcp_size = 1
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    unified_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    topk = torch.zeros((8, 32), dtype=torch.int32)
+    inputs["kv_cache"] = unified_cache
+    inputs["topk_indices"] = topk
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = topk
+
+    slot_nope = (torch.zeros((16, 32, 128), dtype=torch.int32),)
+    slot_rope = (torch.zeros((16, 8, 128), dtype=torch.int32),)
+    slot_lens = torch.zeros((2, 16), dtype=torch.int32)
+    lse_zeros = torch.zeros((8, src_layer.num_heads), dtype=torch.float32)
+
+    export_slot_mock = MagicMock(return_value=op_out)
+    prefix_slot_mock = MagicMock(return_value=(op_out, lse_zeros))
+    src_layer.sparse_mla_export_slot_op_1 = export_slot_mock
+    dst_layer.sparse_mla_gathered_slot_prefix_lse_op_1 = prefix_slot_mock
+    dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, lse_zeros))
+    dst_layer.sparse_mla_prefix_read_lse_op = MagicMock(
+        return_value=(op_out, lse_zeros)
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    src_layer.__dict__["_loop_gkv_slot_ctx"] = (slot_nope, slot_rope, slot_lens, 0, 8)
+    impl.forward(layer=src_layer, **inputs)
+    assert "_captured_loop_gathered_kv" not in src_layer.__dict__
+    export_slot_mock.assert_called_once()
+
+    impl.forward(layer=dst_layer, **dst_inputs)
+    prefix_slot_mock.assert_called_once()
+    dst_layer.sparse_mla_prefix_read_lse_op.assert_not_called()

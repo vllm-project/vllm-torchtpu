@@ -220,11 +220,14 @@ def test_rotated_sweeps_hold_no_collective():
         runner, lg, t
     )
     graphs = []
-    for all_greedy, topk_candidates, apply_topk_topp in [
-        (False, 0, True),
-        (False, 0, False),
-        (True, 0, True),
-        (False, 2, True),
+    for all_greedy, topk_candidates, apply_top_k, apply_top_p in [
+        (False, 0, True, True),
+        (False, 0, False, True),
+        (False, 0, True, False),
+        (False, 0, False, False),
+        (True, 0, True, True),
+        (False, 2, True, True),
+        (False, 2, True, False),
     ]:
         graphs += _trace(
             TPUModelRunner.sample_from_logits,
@@ -236,7 +239,8 @@ def test_rotated_sweeps_hold_no_collective():
             torch.ones(n, 1),
             all_greedy=all_greedy,
             topk_candidates=topk_candidates,
-            apply_topk_topp=apply_topk_topp,
+            apply_top_k=apply_top_k,
+            apply_top_p=apply_top_p,
         )
     graphs += _trace(
         TPUModelRunner.gather_logprobs,

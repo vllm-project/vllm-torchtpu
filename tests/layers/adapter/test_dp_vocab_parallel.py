@@ -197,6 +197,82 @@ def test_lm_head_logits_match_unsharded(dp, tp, rows):
         )
 
 
+@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("dp, tp", [(4, 2), (2, 1)])
+def test_lm_head_top_tokens_match_unsharded(dp, tp, rows):
+    torch.manual_seed(7)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    # Force an exact tie on row 0 across two shards (token 5 vs token 100) to
+    # verify ties resolve to the lowest token id, matching torch.argmax.
+    table[100] = table[5]
+    heads = _build(ParallelLMHead, ranks, table)
+
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.get_top_tokens(
+            processor, hidden[r.dp_rank], heads[ranks.index(r)], None
+        ),
+    )
+
+    for r, got in zip(ranks, out, strict=True):
+        ref = (hidden[r.dp_rank] @ table.T).argmax(dim=-1).to(torch.int32)
+        assert got.dtype == torch.int32
+        assert got.shape == (rows,)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+def test_draft_top_tokens_applies_deepseek_shared_head_norm():
+    """DeepSeek/GLM-5.2 MTP drafts keep RMSNorm on shared_head; draft_top_tokens
+    must apply shared_head(hidden) before projecting onto the DP-sharded head."""
+    dp, tp, rows = 4, 2, 4
+    torch.manual_seed(11)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    # Non-uniform affine scaling so skipping shared_head would change argmax.
+    scale_vec = torch.linspace(0.2, 3.0, HIDDEN)
+
+    class _SharedHead(torch.nn.Module):
+        def __init__(self, head):
+            super().__init__()
+            self.head = head
+
+        def forward(self, x):
+            return x * scale_vec
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, head):
+            super().__init__()
+            self.shared_head = _SharedHead(head)
+
+    drafts = [
+        SimpleNamespace(
+            model=SimpleNamespace(
+                mtp_start_layer_idx=78,
+                num_mtp_layers=1,
+                layers=torch.nn.ModuleDict({"78": _Layer(heads[i])}),
+                logits_processor=processor,
+            )
+        )
+        for i in range(len(ranks))
+    ]
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.draft_top_tokens(
+            drafts[ranks.index(r)], hidden[r.dp_rank], spec_step_idx=2
+        ),
+    )
+    for r, got in zip(ranks, out, strict=True):
+        ref = ((hidden[r.dp_rank] * scale_vec) @ table.T).argmax(dim=-1).to(torch.int32)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
 def test_lm_head_projects_each_engines_rows_once_per_tp_index():
     """An engine's TP ranks hold the same rows, so each rank projects the rows
     of the DP x 1 ranks sharing its TP index, not of all DP x TP ranks."""
@@ -408,13 +484,13 @@ def _group_for(
         pytest.param({"config": _config(ep=False)}, None, id="no_ep"),
         pytest.param({"config": _config(pp=2)}, None, id="pipeline_parallelism"),
         pytest.param({"config": _config(pcp=2)}, None, id="prefill_context_parallel"),
-        pytest.param({"config": _config(dcp=2)}, None, id="decode_context_parallel"),
-        pytest.param({"config": _config(spec=object())}, None, id="spec_decoding"),
+        pytest.param({"config": _config(dcp=2)}, "ep", id="decode_context_parallel"),
+        pytest.param({"config": _config(spec=object())}, "ep", id="spec_decoding"),
         pytest.param({"config": _config(lora=object())}, None, id="lora"),
         pytest.param({"config": _config(runner="pooling")}, None, id="pooling_model"),
         pytest.param({"config": _config(mm=True)}, None, id="multimodal_model"),
         pytest.param(
-            {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, None, id="greedy_top_tokens"
+            {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, "ep", id="greedy_top_tokens"
         ),
         # 250 rows pad to 256 (padding_size 64): 8 ranks split it, 6 do not.
         pytest.param({"dp_size": 3}, None, id="vocab_does_not_split_over_dp_x_tp"),
@@ -484,6 +560,28 @@ def test_patched_init_marks_layers_built_over_the_dp_group(monkeypatch):
         assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
 
 
+def test_patched_init_lm_head_only_keeps_embedding_on_tp(monkeypatch):
+    """Under TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1, only ParallelLMHead shards
+    over the EP group; untied VocabParallelEmbedding stays on the TP group."""
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY", "1")
+    vpe = "vllm.model_executor.layers.vocab_parallel_embedding"
+    ranks = _layout(2, 1)
+    with (
+        patch.object(
+            dp_vocab_parallel, "group_for_new_layer", return_value=ranks[0].ep
+        ) as group_for,
+        patch(f"{vpe}.get_tensor_model_parallel_rank", return_value=0),
+        patch(f"{vpe}.get_tensor_model_parallel_world_size", return_value=1),
+    ):
+        embed = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
+        head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32)
+    assert not getattr(embed, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+    assert getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+    assert head.parallel_group is ranks[0].ep
+    assert group_for.call_count == 1
+
+
 def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
     """With the flag off, building a stock embedding takes vLLM's path as is."""
     monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
@@ -496,3 +594,438 @@ def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
         layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
     group_for.assert_not_called()
     assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+def test_glm_loop_packed_bf16_max_ties_and_boundaries():
+    x = torch.full((9, 4840), -torch.inf, dtype=torch.bfloat16)
+    x[1, 127:129] = -1
+    x[2, -1] = torch.inf
+    x[3, :2] = torch.tensor([-0.0, 0.0])
+    x[4, :3] = torch.tensor([torch.inf, torch.nan, torch.nan])
+    x[5, -1] = torch.finfo(x.dtype).min
+    x[6, -2:] = torch.tensor([2.0, 2.0])
+    x[7, 0] = -torch.nan
+    x[8, 1] = torch.finfo(x.dtype).tiny
+    bits, ids = dp_vocab_parallel._packed_bf16_max(x)
+    values, ref = x.max(-1)
+    assert ids.dtype == bits.dtype == torch.int32
+    torch.testing.assert_close(ids.long(), ref)
+    torch.testing.assert_close(
+        bits.view(torch.float32), values.float(), rtol=0, atol=0, equal_nan=True
+    )
+
+
+def _glm_loop_config(dp):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=2,
+            tensor_parallel_size=2,
+            data_parallel_size=dp,
+            enable_expert_parallel=True,
+        ),
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=5),
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("pipeline_parallel_size", 4),
+        ("prefill_context_parallel_size", 2),
+        ("decode_context_parallel_size", 1),
+        ("tensor_parallel_size", 1),
+        ("data_parallel_size", 8),
+        ("enable_expert_parallel", False),
+        ("method", "eagle"),
+        ("num_speculative_tokens", 1),
+        ("TPU_GREEDY_TOP_TOKENS", False),
+        ("TPU_DP_VOCAB_PARALLEL", False),
+    ],
+)
+def test_glm_loop_packed_top_tokens_opt_out(field, value):
+    config = _glm_loop_config(16)
+    settings = dict(TPU_GREEDY_TOP_TOKENS=True, TPU_DP_VOCAB_PARALLEL=True)
+    if field in settings:
+        settings[field] = value
+    elif hasattr(config.parallel_config, field):
+        setattr(config.parallel_config, field, value)
+    else:
+        setattr(config.speculative_config, field, value)
+    target_processor = _TPU(154880)
+    draft_processor = _TPU(154880)
+    with patch.multiple(dp_vocab_parallel.envs, **settings):
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            target_processor, config, draft=False
+        )
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            draft_processor, config, draft=True
+        )
+    assert target_processor._glm_loop_packed_rows is None
+    if field == "TPU_GREEDY_TOP_TOKENS" and value is False:
+        # Draft greedy argmax stays on _packed_bf16_max even without
+        # TPU_GREEDY_TOP_TOKENS (non-greedy target serving).
+        assert draft_processor._glm_loop_packed_rows == 16
+    else:
+        assert draft_processor._glm_loop_packed_rows is None
+
+
+def test_dp_vocab_sample_cpu_matches_unsharded_and_tp_parity():
+    dp, tp, rows = 4, 2, 6
+    torch.manual_seed(17)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    temps = [torch.tensor([0.0, 1.0, 0.7, 1.0, 0.0, 1.2]) for _ in range(dp)]
+    top_k = [torch.tensor([0, 0, 20, 0, 0, 50], dtype=torch.int32) for _ in range(dp)]
+    top_p = [torch.tensor([1.0, 0.95, 0.9, 1.0, 1.0, 0.95]) for _ in range(dp)]
+    drafts = [
+        torch.tensor([3, 10, 25, -1, 7, 100], dtype=torch.int32) for _ in range(dp)
+    ]
+    seeds = [torch.tensor([100 + d, 200 + d], dtype=torch.int32) for d in range(dp)]
+    owners = [
+        SimpleNamespace(lm_head=heads[i], logits_processor=processor)
+        for i in range(len(ranks))
+    ]
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.dp_vocab_sample(
+            owners[ranks.index(r)],
+            hidden[r.dp_rank],
+            temps[r.dp_rank],
+            top_k[r.dp_rank],
+            top_p[r.dp_rank],
+            drafts[r.dp_rank],
+            seeds[r.dp_rank],
+        ),
+    )
+    for d in range(dp):
+        o0, o1 = out[d * tp], out[d * tp + 1]
+        torch.testing.assert_close(o0.sampled_tokens, o1.sampled_tokens)
+        torch.testing.assert_close(o0.draft_probs, o1.draft_probs)
+        torch.testing.assert_close(o0.recovered_tokens, o1.recovered_tokens)
+        torch.testing.assert_close(o0.greedy_tokens, o1.greedy_tokens)
+        ref_greedy = (hidden[d] @ table.T).argmax(dim=-1).to(torch.int32)
+        torch.testing.assert_close(o0.greedy_tokens, ref_greedy)
+        assert int(o0.sampled_tokens[0]) == int(ref_greedy[0])
+        assert float(o0.draft_probs[3]) == 0.0
+
+
+def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab():
+    """P0-3 regression: when a model has small added_vocab such that only a
+    subset of EP ranks have shard_indices.num_added_elements > 0, every EP rank
+    must uniformly reject (never split-admit and deadlock precompile)."""
+    ranks = _layout(4, 2)
+
+    class _Model(torch.nn.Module):
+        def __init__(self, head, processor):
+            super().__init__()
+            self.lm_head = head
+            self.logits_processor = processor
+
+    # 1. No added vocab: every EP rank uniformly admits and registers its
+    #    non-persistent logical ep_rank buffer on CPU as well as TPU.
+    heads_clean = _build(ParallelLMHead, ranks, torch.randn(VOCAB, HIDDEN))
+    proc_clean = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    admitted = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_clean))
+        is not None
+        for h in heads_clean
+    ]
+    assert admitted == [True] * len(ranks)
+    for r, h in zip(ranks, heads_clean):
+        buf = getattr(h, dp_vocab_parallel._EP_RANK_BUFFER_ATTR, None)
+        assert isinstance(buf, torch.Tensor)
+        assert buf.dtype == torch.int32
+        assert int(buf.item()) == r.ep.rank_in_group
+        assert dp_vocab_parallel._EP_RANK_BUFFER_ATTR in h._non_persistent_buffers_set
+
+    # 2. Small added_vocab (4 tokens, padded to 64 across 8 EP ranks -> only
+    #    a subset of ranks see rank-local num_added_elements > 0).
+    total_vocab = VOCAB + 4
+    heads_added = []
+    for r in ranks:
+        with (
+            patch.dict(os.environ, {"TPU_DP_VOCAB_PARALLEL": "1"}),
+            patch.object(dp_vocab_parallel, "group_for_new_layer", return_value=r.ep),
+        ):
+            head = ParallelLMHead(
+                total_vocab,
+                HIDDEN,
+                org_num_embeddings=VOCAB,
+                params_dtype=torch.float32,
+            )
+        heads_added.append(head)
+    per_rank_added = [h.shard_indices.num_added_elements for h in heads_added]
+    # Confirm the scenario actually splits rank-local num_added_elements.
+    assert any(n > 0 for n in per_rank_added) and any(n == 0 for n in per_rank_added)
+    proc_added = dp_vocab_parallel.TpuLogitsProcessor(total_vocab, org_vocab_size=VOCAB)
+    admitted_added = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_added))
+        is not None
+        for h in heads_added
+    ]
+    assert admitted_added == [False] * len(ranks)
+    for h in heads_added:
+        assert not hasattr(h, dp_vocab_parallel._EP_RANK_BUFFER_ATTR)
+
+    # Even if processor.vocab_size == org_vocab_size, head mismatch still rejects
+    # uniformly across all EP ranks.
+    admitted_head_only = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_clean))
+        is not None
+        for h in heads_added
+    ]
+    assert admitted_head_only == [False] * len(ranks)
+
+
+def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
+    """Armed jax_op is bound to the lm_head instance, re-checked against
+    (dp_size, tp_size, vocab_size, shard_vocab), and requires the registered
+    logical ep_rank buffer (including on empty trailing shards)."""
+    dp = SimpleNamespace(world_size=1, all_gather=lambda x, dim=0: x)
+    tp = SimpleNamespace(world_size=1)
+    group = SimpleNamespace(world_size=1)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+
+    head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
+    setattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    head.parallel_group = group
+    # Simulate an empty trailing shard (vocab_start == vocab_end == VOCAB)
+    # where vocab_start // shard_vocab would produce the wrong ep_rank.
+    head.register_buffer(
+        "org_vocab_start_index", torch.tensor(VOCAB, dtype=torch.int32)
+    )
+    head.register_buffer("org_vocab_end_index", torch.tensor(VOCAB, dtype=torch.int32))
+    owner = SimpleNamespace(lm_head=head, logits_processor=processor)
+
+    # Pre-arm with a STALE signature (shard_vocab=999) and verify dp_vocab_sample
+    # ignores the stale op and builds a fresh one matching local.shape[-1].
+    stale_calls = []
+    fresh_calls = []
+
+    def fake_op(name):
+        def _run(*args):
+            (stale_calls if name == "stale" else fresh_calls).append(args)
+            rows = args[1].shape[1]
+            return (
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.zeros((1, rows), dtype=torch.float32),
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.ones((1,), dtype=torch.int32),
+            )
+
+        return _run
+
+    setattr(
+        head,
+        dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
+        ((1, 1, VOCAB, 999), fake_op("stale")),
+    )
+
+    class _TpuLikeTensor:
+        """Minimal wrapper returning device.type == 'tpu' for local logits."""
+
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+            self.device = SimpleNamespace(type="tpu")
+            self.shape = t.shape
+
+        def reshape(self, *s):
+            return self._t.reshape(*s)
+
+    local = _TpuLikeTensor(torch.zeros((2, 32), dtype=torch.float32))
+    temps_in = torch.tensor([0.7, 1.0], dtype=torch.float32)
+    topk_in = torch.tensor([20, -1], dtype=torch.int32)
+    topp_in = torch.tensor([0.9, 0.95], dtype=torch.float32)
+    drafts_in = torch.tensor([5, -1], dtype=torch.int32)
+    seed_in = torch.tensor([111, 222], dtype=torch.int32)
+
+    # Missing _EP_RANK_BUFFER_ATTR must raise rather than silently computing
+    # a wrong rank from vocab_start // shard_vocab on empty trailing shards.
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(
+            dp_vocab_parallel, "_dp_vocab_sample_jax_op", return_value=fake_op("fresh")
+        ),
+        pytest.raises(RuntimeError, match="resolve_dp_vocab_sample_owner"),
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
+        )
+
+    head.register_buffer(
+        dp_vocab_parallel._EP_RANK_BUFFER_ATTR,
+        torch.tensor(7, dtype=torch.int32),
+        persistent=False,
+    )
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(
+            dp_vocab_parallel, "_dp_vocab_sample_jax_op", return_value=fake_op("fresh")
+        ) as build_op,
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
+        )
+    assert len(stale_calls) == 0
+    assert len(fresh_calls) == 1
+    build_op.assert_called_once_with(1, 1, VOCAB, 32)
+    # Verify packed [1, R, 6] all_meta and logical ep_rank=7 operand.
+    packed_meta = fresh_calls[0][1][0]
+    assert packed_meta.shape == (2, 6)
+    torch.testing.assert_close(packed_meta[:, 0].view(torch.float32), temps_in)
+    torch.testing.assert_close(packed_meta[:, 1], topk_in)
+    torch.testing.assert_close(packed_meta[:, 2].view(torch.float32), topp_in)
+    torch.testing.assert_close(packed_meta[:, 3], drafts_in)
+    assert packed_meta[:, 4].tolist() == [111, 111]
+    assert packed_meta[:, 5].tolist() == [222, 222]
+    ep_rank_arg = fresh_calls[0][4]
+    assert ep_rank_arg.dtype == torch.int32
+    assert ep_rank_arg.tolist() == [7]
+
+    # Now arm with matching signature and confirm cached op is reused directly.
+    setattr(
+        head,
+        dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
+        ((1, 1, VOCAB, 32), fake_op("stale")),
+    )
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(dp_vocab_parallel, "_dp_vocab_sample_jax_op") as build_op2,
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
+        )
+    assert len(stale_calls) == 1
+    build_op2.assert_not_called()
+
+
+@pytest.mark.parametrize("dp", [4, 16])
+@pytest.mark.parametrize("draft,rows", [(False, 48), (True, 16), (True, 32)])
+def test_glm_loop_packed_top_tokens_dispatch(dp, draft, rows):
+    """Inspect the EP pair for source rank 1, duplicating it to mock the peers."""
+    processor = _TPU(154880)
+    ep = dp * 2
+    width = 154880 // ep
+    bounds = SimpleNamespace(org_vocab_start_index=width, org_vocab_end_index=2 * width)
+    head = SimpleNamespace(
+        parallel_group=SimpleNamespace(world_size=ep),
+        shard_indices=bounds,
+        org_vocab_start_index=torch.tensor(width),
+        org_vocab_end_index=torch.tensor(2 * width),
+        _tpu_dp_vocab=True,
+    )
+    group = SimpleNamespace(world_size=dp, all_gather=lambda x, dim: x.repeat(dp, 1))
+    hidden = torch.zeros(rows, 6144, dtype=torch.bfloat16)
+    local = torch.full((dp * rows, width), -1.0, dtype=torch.bfloat16)
+    local[:, -1] = 0
+    local[::rows, 0] = 0
+    expected = torch.full((rows,), 2 * width - 1, dtype=torch.int64)
+    expected[0] = width
+
+    with (
+        patch.multiple(
+            dp_vocab_parallel.envs,
+            TPU_DP_VOCAB_PARALLEL=True,
+            TPU_GREEDY_TOP_TOKENS=True,
+        ),
+        patch.object(
+            dp_vocab_parallel,
+            "_groups",
+            return_value=(group, SimpleNamespace(world_size=2)),
+        ),
+        patch.object(dp_vocab_parallel, "all_to_all", lambda send, _group: send),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(
+            dp_vocab_parallel,
+            "_packed_bf16_max",
+            wraps=dp_vocab_parallel._packed_bf16_max,
+        ) as packed,
+    ):
+        torch.testing.assert_close(processor.get_top_tokens(head, hidden), expected)
+        packed.assert_not_called()
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            processor, _glm_loop_config(dp), draft=draft
+        )
+        torch.testing.assert_close(processor.get_top_tokens(head, hidden), expected)
+        packed.assert_called_once()
+        processor.scale = 2.0
+        torch.testing.assert_close(processor.get_top_tokens(head, hidden), expected)
+        packed.assert_called_once()
+
+
+@pytest.mark.parametrize("dp", [4, 16])
+def test_glm_loop_packed_dynamic_mtp_trace(dp):
+    """The fused draft trace must be valid for every vLLM compile bucket."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    processor = _TPU(154880)
+    width = 154880 // (dp * 2)
+    group = SimpleNamespace(world_size=dp, all_gather=lambda x, dim: x.repeat(dp, 1))
+    tp = SimpleNamespace(world_size=2)
+    bounds = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=width)
+    head = SimpleNamespace(
+        parallel_group=SimpleNamespace(world_size=dp * 2),
+        shard_indices=bounds,
+        _tpu_dp_vocab=True,
+    )
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def forward(x):
+        return dp_vocab_parallel.get_top_tokens(processor, x, head, None)
+
+    with (
+        patch.multiple(
+            dp_vocab_parallel.envs,
+            TPU_DP_VOCAB_PARALLEL=True,
+            TPU_GREEDY_TOP_TOKENS=True,
+        ),
+        patch.object(dp_vocab_parallel, "_groups", lambda: (group, tp)),
+        patch.object(dp_vocab_parallel, "all_to_all", lambda send, _group: send),
+        patch.object(
+            processor, "_apply_head", lambda h, x, b: x[:, :1].expand(-1, width)
+        ),
+    ):
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            processor, _glm_loop_config(dp), draft=True
+        )
+        x = torch.ones(16, 6144, dtype=torch.bfloat16)
+        torch._dynamo.maybe_mark_dynamic(x, 0)
+        ids = torch.compile(forward, fullgraph=True, backend=backend, dynamic=False)(x)
+        assert ids.shape == (16,) and not ids.any()
+    (graph,) = graphs
+    assert "amax" in graph.code
+    shape_env = shape_variants.trace_shape_env(graph)
+    assert shape_env is not None and shape_env.var_to_range
+    for size in (16, 32, 48, 1024):
+        assert shape_variants.unsupported_reason(shape_env, size) is None

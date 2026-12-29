@@ -216,6 +216,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PRECOMPILE_PEER_REPLAY",
     "TPU_PRECOMPILE_PEER_WAIT_S",
     "TPU_PRECOMPILE_TRACE_FIRST",
+    # In-process Mosaic TPU lowering deduplication kill-switch only; cached
+    # lowering emits the same compiled artifacts as uncached lowering.
+    "TPU_PALLAS_LOWERING_CACHE",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting
@@ -327,6 +330,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # EP4 dispatch owns the stage mesh and the reduction inside the custom op.
+    "vllm_torchtpu/layers/adapter/paired_moe.py",
     # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
     # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -343,6 +348,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Likewise traced only by the sequence-parallel side of a token-count
     # branch, after the TP side's trace pinned cache_dir.
     "vllm_torchtpu/distributed/sequence_parallel.py",
+    # Registers the EP-sharded non-greedy candidate sampling op via `jax_op`.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.

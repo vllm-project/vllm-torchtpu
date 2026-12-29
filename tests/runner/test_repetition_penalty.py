@@ -340,6 +340,9 @@ class TestRunnerIntegration:
         runner._sampler_applies_topk_topp = (
             TPUModelRunner._sampler_applies_topk_topp.__get__(runner)
         )
+        runner._sampler_top_k_top_p_flags = (
+            TPUModelRunner._sampler_top_k_top_p_flags.__get__(runner)
+        )
         runner._get_sampling_generator = lambda: torch.Generator().manual_seed(0)
         runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
         runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(
@@ -558,6 +561,9 @@ class TestRunnerIntegration:
         assert "speculative_config" in log.warning_once.call_args.args[0]
         runner.input_batch.all_greedy = True
         runner._greedy_head_owner = object()
+        runner._local_greedy_top_tokens_eligible = (
+            TPUModelRunner._local_greedy_top_tokens_eligible.__get__(runner)
+        )
         with patch.object(greedy_top_tokens, "step_eligible", return_value=True):
             assert TPUModelRunner._greedy_top_tokens_this_step(runner)
 

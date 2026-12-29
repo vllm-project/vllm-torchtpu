@@ -81,6 +81,12 @@ PATCHES = (
         "patch_torchtpu_skip_unread_aot_autograd_save",
         _ACTIVE,
     ),
+    # TODO(jax-ml/jax): Remove this patch once upstream JAX and TorchTPU
+    # deduplicate Mosaic TPU lowering across calls.
+    Patch(
+        "vllm_torchtpu.compilation.pallas_lowering_cache:patch_pallas_lowering_cache",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     # After compile_all_ranges: wraps the compile_all_ranges it installs under
@@ -94,6 +100,18 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # TODO(vllm-project/vllm): Remove this patch once upstream
+    # `vllm.compilation.caching.get_code_factors` omits synthetic `<...>`
+    # virtual filenames from its returned code factors.
+    Patch(
+        "vllm_torchtpu.compilation.code_factors_patch:"
+        "patch_vllm_filter_virtual_code_factors",
+        _ACTIVE,
+        refresh=(
+            "vllm_torchtpu.compilation.code_factors_patch:"
+            "patch_vllm_filter_virtual_code_factors"
+        ),
+    ),
     # MoE routing and collectives.
     # TODO(vllm-project/vllm#76918): Remove this patch once upstream vLLM
     # exposes a platform hook for ParallelConfig.use_sequence_parallel_moe.
@@ -151,6 +169,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
+    Patch("vllm_torchtpu:_patch_group_coordinator_device", _ACTIVE),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
@@ -242,6 +261,12 @@ PATCHES = (
         "vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin",
         _ACTIVE,
         vllm_config=True,
+    ),
+    # Register GLM-5.4 (glm_loop) HF configs, MTP override, and MLA detection
+    # before ModelConfig / SpeculativeConfig parsing in every process.
+    Patch(
+        "vllm_torchtpu.models.vllm.glm_loop.config:register_glm_loop_control_plane",
+        ("plugin_load", *_ENGINE),
     ),
     # Model-specific patches.
     # Append patches for new models here with
