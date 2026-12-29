@@ -758,6 +758,12 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
 
     patch_registry.apply("engine_core")
+    # The pipeline patches below read what models register at plugin load
+    # (pp_validation: the ring's extra steps in flight), and EngineCore loads
+    # the general plugins only when it is built, after them.
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
     from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_handoff

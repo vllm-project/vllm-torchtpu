@@ -1299,14 +1299,33 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
 
 
 def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
+    import vllm.plugins
+
+    from vllm_torchtpu.distributed import pp_push
+
     events = []
     monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
+    monkeypatch.setattr(
+        vllm.plugins, "load_general_plugins", lambda: events.append("plugins")
+    )
+    monkeypatch.setattr(
+        pp_push,
+        "patch_executor_for_pp_handoff",
+        lambda vllm_config: events.append("pp_handoff"),
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
     plugin._run_engine_core_with_tpu_patches("engine", rank=2)
-    assert events == ["engine_core", (("engine",), {"rank": 2})]
+    # The pipeline hand-off reads model registrations (the ring's extra steps),
+    # so the general plugins load before it.
+    assert events == [
+        "engine_core",
+        "plugins",
+        "pp_handoff",
+        (("engine",), {"rank": 2}),
+    ]
 
 
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):
