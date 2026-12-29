@@ -30,6 +30,7 @@ from jax.sharding import Mesh
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import override_forward_context
 from vllm.ir.ops import rms_norm
+from vllm.model_executor.layers import rotary_embedding as rope_lib
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.deepseek_v41 import attention as upstream_attn
 from vllm.models.deepseek_v41 import compressor as compressor_upstream
@@ -110,6 +111,7 @@ from vllm_torchtpu.models.vllm.deepseek_v41.metadata import (
     active_cache,
     block_table,
     cache_slots,
+    gather_cos_sin,
     get_kv_rope_op,
     layer_meta,
     non_replay_write_mask,
@@ -122,7 +124,16 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.rope_in_graph import InGraphCosSinCache
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
+
+
+def _cos_sin_table_cpu(rotary: Any) -> torch.Tensor:
+    cache: Any = rotary.cos_sin_cache
+    if isinstance(cache, torch.Tensor):
+        return cache.detach().cpu()
+    # Evaluate InGraphCosSinCache on CPU when tpu_rope_in_graph=True.
+    return cache.to("cpu")[:]
 
 
 def _init_module_bf16(module: nn.Module, seed: int) -> None:
@@ -173,7 +184,9 @@ def _identity_rope_op(inputs: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tens
     return out
 
 
-def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> None:
+def test_should_route_metadata_slots_rope_and_replay_windows_when_batched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rotary = _DummyRotaryEmb(max_pos=10, rope_dim=8)
     seen_cos_sin: list[torch.Tensor] = []
 
@@ -190,6 +203,33 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched() -> N
         seen_cos_sin[0],
         rotary.cos_sin_cache[torch.tensor([0, 0, 9, 9], dtype=torch.long)],
     )
+
+    # Verify gather_cos_sin always returns float32 even when InGraphCosSinCache
+    # (#3352) is cast to bfloat16 (required by Pallas rope_op's fp32 contract).
+    vcfg_rope = _make_dsv41_vllm_config(block_size=16)
+    with monkeypatch.context() as mp:
+        mp.setattr(rope_lib, "_ROPE_DICT", {})
+        with set_current_vllm_config(vcfg_rope):
+            in_graph_rotary = upstream_attn.build_deepseek_v4_rope(
+                vcfg_rope.model_config.hf_config,
+                head_dim=MAIN_HEAD_DIM,
+                rope_head_dim=ROPE_HEAD_DIM,
+                max_position_embeddings=16,
+                compress_ratio=1,
+            )
+        in_graph_rotary.to(torch.bfloat16)
+        assert isinstance(in_graph_rotary.cos_sin_cache, InGraphCosSinCache)
+        gathered_cs = gather_cos_sin(
+            torch.tensor([-2, 0, 5, 99], dtype=torch.int32), in_graph_rotary
+        )
+        assert gathered_cs.dtype == torch.float32
+        assert gathered_cs.shape == (4, ROPE_HEAD_DIM)
+        assert torch.equal(
+            gathered_cs,
+            in_graph_rotary.cos_sin_cache[
+                torch.tensor([0, 0, 5, 15], dtype=torch.long)
+            ].float(),
+        )
 
     # active_cache returns PagedCacheRows when bound, else dense kv_cache tensor.
     dense_layer = _PlainDenseCacheLayer(torch.ones((2, 4), dtype=torch.bfloat16))
@@ -1756,7 +1796,7 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
             max_position_embeddings=128,
             compress_ratio=1,
         )
-    cos_sin_cpu = cast(torch.Tensor, rotary.cos_sin_cache).detach().cpu()
+    cos_sin_cpu = _cos_sin_table_cpu(rotary)
     num_tokens = 12
     positions = torch.arange(num_tokens, dtype=torch.int32)
     gen_comp = torch.Generator().manual_seed(123)
@@ -2188,7 +2228,7 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
         torch.randn((16, Q_LORA_RANK), generator=gen, dtype=torch.float32) * 0.25
     ).bfloat16()
     weights_cpu = (0.5 + torch.rand((16, 4), generator=gen) * 2.5).bfloat16()
-    cos_sin_cpu = cast(torch.Tensor, rotary.cos_sin_cache).detach().cpu()
+    cos_sin_cpu = _cos_sin_table_cpu(rotary)
 
     with torch.no_grad():
         kv_score_2_ref = comp_l2.project(hidden_cpu)

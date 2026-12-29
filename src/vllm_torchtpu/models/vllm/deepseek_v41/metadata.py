@@ -89,12 +89,14 @@ class AttentionBackend(VllmAttentionBackend):
 
 
 def gather_cos_sin(positions: Tensor, rotary_emb: nn.Module) -> Tensor:
-    """Gather per-token ``[T, rotary_dim]`` cos/sin rows with OOB clamping."""
+    """Gather per-token ``[T, rotary_dim]`` fp32 cos/sin rows with OOB clamping."""
     cos_sin_cache = cast(Tensor, rotary_emb.cos_sin_cache)
     max_pos = cos_sin_cache.shape[0] - 1
     # Avoid negative or out-of-range padding positions indexing cos_sin_cache OOB.
     clamped_positions = positions.clamp(0, max_pos).int()
-    return cos_sin_cache.index_select(0, clamped_positions).contiguous()
+    # Cast to float32: Pallas rope_op expects fp32 cos/sin rows, whereas
+    # InGraphCosSinCache (#3352) returns bfloat16 when rotary_emb uses bf16.
+    return cos_sin_cache.index_select(0, clamped_positions).float().contiguous()
 
 
 def rotate_rope(
