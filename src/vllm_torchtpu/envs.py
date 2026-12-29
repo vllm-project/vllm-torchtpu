@@ -491,8 +491,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 64),
     # Opt-in Gray-code collective ordering for stock GQA attention
     # (forward_with_dcp) at DCP=4 (2x2) or DCP=8 (2x4) on single-core physical
-    # planes (pp=1). Skipped with warning on unsupported shapes or dual-core
-    # duplicate coords; MLA and drafter DCP paths keep the rank-ordered group.
+    # planes (pp=1). Raises RuntimeError at startup if 3D device.coords are
+    # unavailable; skipped with warning on unsupported DCP sizes, pp > 1,
+    # non-planar shapes, or duplicate chip coords. MLA and drafter DCP paths
+    # keep the rank-ordered group.
     "TPU_DCP_GRAY_ORDER": env_bool("TPU_DCP_GRAY_ORDER", default=False),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.

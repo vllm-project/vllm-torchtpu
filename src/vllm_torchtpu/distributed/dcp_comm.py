@@ -35,11 +35,10 @@ _DCP_GRAY_GROUP_CACHE: dict[tuple[Any, ...], Any] = {}
 
 def _resolve_dcp_mesh_device_coords(
     raw_devices: Sequence[Any],
-) -> tuple[list[tuple[int, int, int]], str]:
+) -> list[tuple[int, int, int]]:
     """Resolve physical 3D coords in exact ``raw_devices`` mesh order."""
-    n = len(raw_devices)
-    if n == 0:
-        return [], "empty"
+    if not raw_devices:
+        return []
     coords: list[tuple[int, int, int]] = []
     for idx, dev in enumerate(raw_devices):
         c = getattr(dev, "coords", None)
@@ -49,7 +48,7 @@ def _resolve_dcp_mesh_device_coords(
                 f"device; device index {idx} has coords={c!r}."
             )
         coords.append((int(c[0]), int(c[1]), int(c[2])))
-    return coords, "device.coords"
+    return coords
 
 
 def compute_dcp_gray_order(
@@ -116,10 +115,16 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
     Must be called collectively across all ranks in deterministic order (at
     layer init, outside Dynamo tracing).
     """
-    if group is None or int(group.world_size) not in (4, 8):
+    if group is None:
         return None
-
     dcp_size = int(group.world_size)
+    if dcp_size not in (4, 8):
+        if dcp_size > 1:
+            logger.warning_once(
+                "TPU_DCP_GRAY_ORDER skipped: requires DCP in (4, 8), got %d.",
+                dcp_size,
+            )
+        return None
     mesh = get_or_create_dcp_mesh()
     raw_devices = list(mesh.devices.flat)
     if len(raw_devices) % dcp_size != 0:
@@ -135,7 +140,7 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
         _DCP_GRAY_GROUP_CACHE[outcome_key] = None
         return None
 
-    coords, coords_src = _resolve_dcp_mesh_device_coords(raw_devices)
+    coords = _resolve_dcp_mesh_device_coords(raw_devices)
     cache_key = ("coords", dcp_size, tuple(coords))
     cached = _DCP_GRAY_GROUP_CACHE.get(cache_key, _CACHE_MISS)
     if cached is not _CACHE_MISS:
@@ -149,11 +154,9 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
         order, reason = compute_dcp_gray_order(sub_coords)
         if order is None:
             logger.warning(
-                "TPU_DCP_GRAY_ORDER skipped: lane=%d failed (%s, coords_src=%s, "
-                "coords=%s).",
+                "TPU_DCP_GRAY_ORDER skipped: lane=%d failed (%s, coords=%s).",
                 lane,
                 reason,
-                coords_src,
                 sub_coords,
             )
             _DCP_GRAY_GROUP_CACHE[cache_key] = None
@@ -163,10 +166,8 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
         lane_orders.append(order)
     if all(o == tuple(range(dcp_size)) for o in lane_orders):
         logger.info(
-            "TPU_DCP_GRAY_ORDER: DCP lanes already Gray-ordered (dcp_size=%d, "
-            "coords_src=%s).",
+            "TPU_DCP_GRAY_ORDER: DCP lanes already Gray-ordered (dcp_size=%d).",
             dcp_size,
-            coords_src,
         )
         _DCP_GRAY_GROUP_CACHE[cache_key] = None
         return None
@@ -204,11 +205,10 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
         )
     _DCP_GRAY_GROUP_CACHE[cache_key] = gray_pg
     logger.info(
-        "TPU_DCP_GRAY_ORDER armed: dcp_size=%d, lanes=%d, coords_src=%s, "
+        "TPU_DCP_GRAY_ORDER armed: dcp_size=%d, lanes=%d, "
         "lane0_order=%s, lane0_ranks=%s, lane0_coords=%s.",
         dcp_size,
         lane_size,
-        coords_src,
         lane_orders[0],
         gray_groups[0],
         coords[:dcp_size],

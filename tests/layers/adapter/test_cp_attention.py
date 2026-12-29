@@ -19,7 +19,7 @@ the registry can be checked together, including reuse across layers/layouts.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -69,13 +69,14 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
     )
 
 
-def _config():
+def _config(pp=1):
     return SimpleNamespace(
         model_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=8,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
+            pipeline_parallel_size=pp,
         ),
     )
 
@@ -239,8 +240,8 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         ),
         # Sparse 4-device diagonal with bounding extents (2, 4, 1): must skip cleanly.
         ([(0, 0, 0), (1, 1, 0), (0, 2, 0), (1, 3, 0)], None),
-        # Duplicate chip coordinates (e.g., two cores per chip): skip.
-        ([(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0)], None),
+        # Duplicate chip coords with (2, 2, 1) extents so len(set) check runs.
+        ([(0, 0, 0), (0, 0, 0), (0, 1, 0), (1, 0, 0)], None),
         # Unsupported degree.
         ([(0, 0, 0), (1, 0, 0)], None),
     ],
@@ -282,7 +283,10 @@ def test_get_or_create_dcp_gray_group_builds_caches_and_restores(monkeypatch):
     monkeypatch.setattr(dcp_comm.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dcp_comm.dist, "new_group", orig_new_group)
 
+    seen_groups: list[list[list[int]]] = []
+
     def fake_init_mpg(groups, local_rank, backend, group_name="dcp"):
+        seen_groups.append([list(g) for g in groups])
         # Invoke dist.new_group for rank 0's lane to verify sort_ranks=False.
         pg = dcp_comm.dist.new_group(groups[0], backend=backend)
         assert built_calls[-1]["sort_ranks"] is False
@@ -294,11 +298,29 @@ def test_get_or_create_dcp_gray_group_builds_caches_and_restores(monkeypatch):
 
     grp = SimpleNamespace(world_size=4, rank_in_group=0)
     pg1 = get_or_create_dcp_gray_group(grp)
+    assert seen_groups == [[[0, 2, 3, 1], [4, 6, 7, 5]]]
     assert pg1.ranks == [0, 2, 3, 1]
     assert dcp_comm.dist.new_group is orig_new_group
     # Cache hit does not rebuild.
     assert get_or_create_dcp_gray_group(grp) is pg1
     assert len(built_calls) == 1
+
+    # Unsupported DCP > 1 size logs warning_once and returns None.
+    with patch.object(dcp_comm.logger, "warning_once") as warn_once:
+        assert get_or_create_dcp_gray_group(SimpleNamespace(world_size=2)) is None
+        warn_once.assert_called_once()
+
+    # Backend returning sorted ranks instead of expected Gray order raises RuntimeError.
+    monkeypatch.setattr(dcp_comm, "_DCP_GRAY_GROUP_CACHE", {})
+    monkeypatch.setattr(
+        dcp_comm.parallel_state,
+        "init_model_parallel_group",
+        lambda groups, local_rank, backend, group_name="dcp": SimpleNamespace(
+            ranks=sorted(groups[0]), group_name=group_name
+        ),
+    )
+    with pytest.raises(RuntimeError, match="expected Gray order"):
+        get_or_create_dcp_gray_group(grp)
 
     # Missing coords raise so ranks cannot diverge silently.
     bad_mesh = SimpleNamespace(
@@ -308,15 +330,22 @@ def test_get_or_create_dcp_gray_group_builds_caches_and_restores(monkeypatch):
     with pytest.raises(RuntimeError, match="device.coords"):
         get_or_create_dcp_gray_group(grp)
 
-    # None skip outcome (duplicate coords) is cached and warns once.
+    # None skip outcome (duplicate coords) runs real compute_dcp_gray_order
+    # once and caches None.
     dup_mesh = SimpleNamespace(
         devices=np.array(
-            [SimpleNamespace(coords=(0, 0, 0)) for _ in range(4)], dtype=object
+            [
+                SimpleNamespace(coords=c)
+                for c in [(0, 0, 0), (0, 0, 0), (0, 1, 0), (1, 0, 0)]
+            ],
+            dtype=object,
         )
     )
     monkeypatch.setattr(dcp_comm, "get_or_create_dcp_mesh", lambda: dup_mesh)
     monkeypatch.setattr(
-        dcp_comm, "compute_dcp_gray_order", MagicMock(return_value=(None, "dup"))
+        dcp_comm,
+        "compute_dcp_gray_order",
+        MagicMock(wraps=dcp_comm.compute_dcp_gray_order),
     )
     assert get_or_create_dcp_gray_group(grp) is None
     assert get_or_create_dcp_gray_group(grp) is None
@@ -401,3 +430,13 @@ def test_forward_with_dcp_uses_gray_group_when_configured(
     out_impl = impl._run_dcp_forward(layer, q, k, k, torch.empty(1), metadata)
     assert out_impl.shape == q.shape
     assert calls[-2:] == ["gray_ag", ("rs", True)]
+
+    # pp > 1 skips Gray ordering with warning_once instead of risking peer hang.
+    impl_pp = _impl()
+    with (
+        set_vllm_model_wrapper_context(mesh=None, vllm_config=_config(pp=2)),
+        patch.object(attention.logger, "warning_once") as warn_once,
+    ):
+        impl_pp.initialize_kernel(layer)
+    assert impl_pp.dcp_gray_group is None
+    warn_once.assert_called_once()

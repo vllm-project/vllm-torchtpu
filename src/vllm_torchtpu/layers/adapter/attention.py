@@ -1703,7 +1703,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.dcp_rank = int(dcp_group.rank_in_group)
                 self.dcp_gray_group = None
                 if envs.TPU_DCP_GRAY_ORDER:
-                    self.dcp_gray_group = _get_or_create_dcp_gray_group(dcp_group)
+                    if parallel_config.pipeline_parallel_size == 1:
+                        self.dcp_gray_group = _get_or_create_dcp_gray_group(dcp_group)
+                    else:
+                        logger.warning_once(
+                            "TPU_DCP_GRAY_ORDER skipped: requires "
+                            "pipeline_parallel_size=1, got %d.",
+                            parallel_config.pipeline_parallel_size,
+                        )
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
