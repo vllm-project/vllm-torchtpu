@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_GLM_DENSE_INDEXER_V2: bool = True
     TPU_GLM_DENSE_INDEXER_FUSED: bool = False
+    TPU_GLM_DENSE_INDEXER_SELECTOR: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -1093,14 +1094,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
     "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
     # Opt-in to the prefill-only persistent TC+SC fused score + block top-k
-    # kernel on TPU v7x. Active-length dynamic bounding runs the 64K-wide
-    # variant whenever max(lengths) <= 65536 and the full-width variant above.
+    # kernel on TPU v7x (dispatched directly with zero outer lax.cond).
     # Takes effect only when TPU_GLM_DENSE_INDEXER_V2=1,
     # TPU_STREAMIDX_CHUNK_TOKENS is unset, dcp=1, pcp=1, tokens > 128, and the
     # fused kernel supports the prefill shape. Decode buckets stay on the
     # default dense_logits_v2 + block_topk path.
     "TPU_GLM_DENSE_INDEXER_FUSED": env_bool(
         "TPU_GLM_DENSE_INDEXER_FUSED", default=False
+    ),
+    # Override the SparseCore top-k selector for GLM dense indexer V2 prefill
+    # ("auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused").
+    # "auto" selects gvr_sparsecore_topk for pipelined unsharded prefill.
+    "TPU_GLM_DENSE_INDEXER_SELECTOR": lambda: (
+        os.environ.get("TPU_GLM_DENSE_INDEXER_SELECTOR", "auto").strip().lower()
+        or "auto"
     ),
     # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
