@@ -64,11 +64,16 @@ import torch
 class PlainChunkProcessor(Protocol):
     """Hooks for a chunk with one row per request.
 
-    Full logits: ``apply`` runs after the grammar and ``min_tokens`` masks
-    (``logprob_logits`` is taken before both), the runner samples, then
-    ``on_sampled`` runs. Top tokens: ``override_top_tokens`` rewrites the
-    greedy tokens, then ``on_sampled`` runs. Processors run in order, each on
-    the previous one's output, and ``on_sampled`` gets the final tokens.
+    Full logits: ``apply`` runs after the grammar mask, ``min_tokens`` mask,
+    and ``repetition_penalty``, the runner samples, then ``on_sampled`` runs.
+    In ``raw_*`` logprobs modes, ``logprob_logits`` is taken after the grammar
+    mask and before ``min_tokens``, ``repetition_penalty``, and processors. In
+    ``processed_*`` modes, logprobs come from the post-sampling processed
+    logits and ``TraceReplayPlainChunk`` forcing is deferred from ``apply`` to
+    ``override_top_tokens`` after sampling. Top tokens:
+    ``override_top_tokens`` rewrites the greedy tokens, then ``on_sampled``
+    runs. Processors run in order, each on the previous one's output, and
+    ``on_sampled`` gets the final tokens.
     """
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
