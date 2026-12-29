@@ -301,7 +301,7 @@ class HbmReserves(NamedTuple):
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
-    device_decode: int
+    device_decode: int = 0
     megakernel: int = 0
     draft_step: int = 0
     draft_probs: int = 0
