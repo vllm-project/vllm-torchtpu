@@ -1022,9 +1022,13 @@ class HybridStateRetention:
         full_ids: set[int] = set()
         hit = 0
         full_hit = 0
+        # The deepest state taken at or below the safe prompt.
+        safe_hit = 0
 
         def take(found: list[KVCacheBlock], at: int) -> None:
-            nonlocal full_hit
+            nonlocal full_hit, safe_hit
+            if at <= target_len:
+                safe_hit = max(safe_hit, at)
             for b in found:
                 if id(b) not in seen_ids:
                     seen_ids.add(id(b))
@@ -1055,16 +1059,23 @@ class HybridStateRetention:
             hit = max(hit, fine_hit)
 
         # 3. Any CoW partial-tail blocks HybridRetentionMambaManager recorded.
+        #    vLLM keys an internal checkpoint at its own position, which can
+        #    cover a token past the safe prompt; such a block is taken only
+        #    when no safe state was found.
         tracked = self._tracked_blocks.get(request.request_id)
         if tracked:
-            for (_, _), (b, b_tokens) in sorted(tracked.items()):
-                if (
-                    not b.is_null
-                    and b.block_hash is not None
-                    and self._is_own_boundary(request, b_tokens)
-                ):
-                    take([b], b_tokens)
-                    hit = max(hit, b_tokens)
+            own = [
+                (b, b_tokens)
+                for (_, _), (b, b_tokens) in sorted(tracked.items())
+                if not b.is_null
+                and b.block_hash is not None
+                and self._is_own_boundary(request, b_tokens)
+            ]
+            if safe_hit or any(b_tokens <= target_len for _, b_tokens in own):
+                own = [(b, n) for b, n in own if n <= target_len]
+            for b, b_tokens in own:
+                take([b], b_tokens)
+                hit = max(hit, b_tokens)
 
         max_blocks = self._max_retained_blocks_per_turn()
         if len(states) > max_blocks:

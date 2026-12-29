@@ -43,10 +43,12 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import hybrid_retention
 from vllm_torchtpu.core.hybrid_retention import (
+    _MIN_FORK_ANCHORS_KEPT,
     HybridRetentionMambaManager,
     HybridRetentionMambaSpec,
     HybridStateRetention,
     _ConvLRUEntry,
+    _ForkLRUEntry,
     register_hybrid_retention_mamba_spec,
     retention_kv_cache_config,
     retention_wanted,
@@ -740,7 +742,7 @@ class _GuardPool:
 class _GuardKVM:
     """KVCacheManager stand-in with vLLM's two allocate_slots refusals."""
 
-    def __init__(self, free: int, need: int):
+    def __init__(self, free: int, need: int, watermark: int = 0):
         self.pool = _GuardPool(free)
         self.need = need
         self.mamba_mgr = _mamba_manager(block_size=640, cached_blocks_this_step=set())
@@ -756,7 +758,7 @@ class _GuardKVM:
             get_num_blocks_to_allocate=self._need,
         )
         self.enable_caching = True
-        self.watermark_blocks = 0
+        self.watermark_blocks = watermark
         self.calls = 0
 
     def _need(self, **kwargs) -> int:
@@ -786,14 +788,28 @@ class _GuardKVM:
         need = self.coordinator.get_num_blocks_to_allocate(
             new_computed_blocks=getattr(new_computed_blocks, "blocks", None)
         )
-        if need > self.pool.get_num_free_blocks() - reserved_blocks:
+        # As vLLM: the watermark applies to a waiting or preempted request,
+        # and only when another request is already scheduled.
+        watermark = 0
+        if has_scheduled_reqs and request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            watermark = self.watermark_blocks
+        if need + watermark > self.pool.get_num_free_blocks() - reserved_blocks:
             return None
         self.pool.free -= need
         return "blocks"
 
 
-def _guarded(free: int, need: int, n_convs: int = 10, blocks_per_conv: int = 5):
-    kvm = _GuardKVM(free, need)
+def _guarded(
+    free: int,
+    need: int,
+    n_convs: int = 10,
+    blocks_per_conv: int = 5,
+    watermark: int = 0,
+):
+    kvm = _GuardKVM(free, need, watermark)
     ret = _retention(kvm, max_conversations=256)
     assert ret.enabled
     for i in range(n_convs):
@@ -918,6 +934,39 @@ def test_retention_guard_reads_positional_arguments(passed):
     ret.begin_step()
     assert call(kvm, _waiting_req(), 0, delay_cache_blocks=True) == "blocks"
     assert ret.step_admits == 1 and ret.step_async_admits == 1
+
+
+@pytest.mark.parametrize("passed", ["by_keyword", "by_position"])
+@pytest.mark.parametrize(
+    ("status", "scheduled", "evicted"),
+    [
+        # 105 needed + 12 watermark, 100 free: four 5-block conversations.
+        (RequestStatus.WAITING, True, 4),
+        # No other request scheduled: no watermark, one conversation.
+        (RequestStatus.WAITING, False, 1),
+        # A running request never gets the watermark.
+        (RequestStatus.RUNNING, True, 1),
+    ],
+    ids=["waiting-scheduled", "waiting-alone", "running"],
+)
+def test_retention_guard_evicts_for_the_watermark_as_vllm_applies_it(
+    passed, status, scheduled, evicted
+):
+    """The shortfall the guard evicts for includes vLLM's watermark exactly
+    when vLLM applies it: for a waiting request with has_scheduled_reqs."""
+    kvm, ret = _guarded(free=100, need=105, watermark=12)
+    request = SimpleNamespace(request_id="w", status=status)
+    ret.begin_step()
+    if passed == "by_keyword":
+        res = kvm.allocate_slots(request, 640, has_scheduled_reqs=scheduled)
+    else:
+        res = kvm.allocate_slots(
+            *_positional(request, 640, has_scheduled_reqs=scheduled)
+        )
+    assert res == "blocks"
+    assert ret.alloc_none_evicted["no_blocks"] == evicted
+    assert len(ret._conv_lru) == 10 - evicted
+    assert sum(ret.alloc_none.values()) == 0
 
 
 def test_retention_guard_counts_async_admission_and_running_refusals():
@@ -1484,6 +1533,36 @@ def test_lowering_the_cap_to_zero_evicts_every_retained_entry():
     assert not ret._conv_lru and ret.num_pinned_blocks() == 0
 
 
+@pytest.mark.parametrize(
+    ("anchors", "evicted"),
+    [(_MIN_FORK_ANCHORS_KEPT + 1, "oldest anchor"), (_MIN_FORK_ANCHORS_KEPT, "conv")],
+)
+def test_the_cap_keeps_the_newest_fork_anchors_before_a_conversation(anchors, evicted):
+    """Over the pinned block cap, fork anchors beyond the newest
+    _MIN_FORK_ANCHORS_KEPT go before a latest-turn conversation entry; at
+    that count the conversation entry goes first."""
+    kvm, ret = _guarded(free=100, need=1, n_convs=1, blocks_per_conv=1)
+    for i in range(anchors):
+        ret._fork_lru[("f", i)] = _ForkLRUEntry(
+            fork_key=("f", i),
+            req_id=f"f{i}",
+            boundary_idx=0,
+            boundary_hash=None,
+            blocks=[SimpleNamespace(ref_cnt=1, is_null=False)],
+            hit=640,
+        )
+    assert ret.num_pinned_blocks() == anchors + 1
+    ret.max_pinned_blocks = anchors
+    ret._enforce_pinned_block_cap()
+    assert ret.num_pinned_blocks() == anchors
+    if evicted == "conv":
+        assert not ret._conv_lru
+        assert list(ret._fork_lru) == [("f", i) for i in range(anchors)]
+    else:
+        assert list(ret._conv_lru) == [("c", 0)]
+        assert list(ret._fork_lru) == [("f", i) for i in range(1, anchors)]
+
+
 def test_fork_checkpoint_is_not_taken_as_this_turns_boundary():
     # prompt 3201, safe prompt 3197 (EAGLE block drop off): full boundary 2560,
     # fork checkpoint 1920. Only the fork checkpoint is cached: it is kept as
@@ -1804,6 +1883,34 @@ def test_tracked_block_is_the_block_vllm_keyed(
         mamba.cache_hit_alignment_tokens,
     )
     assert hit == expected_position and hit_blocks[0][-1] is block
+
+
+@pytest.mark.parametrize("prefilled", [True, False], ids=["with_a_safe_state", "alone"])
+def test_a_tracked_state_past_the_safe_prompt_counts_only_without_a_safe_one(
+    prefilled,
+):
+    """A tracked block past the safe prompt (as an internal prefill
+    checkpoint at 288 for a 290-token prompt, safe prompt 286, would be) is
+    this turn's state only when the turn has none at or below the safe
+    prompt. The tracked block is seeded: vLLM keys it, retention only records
+    it."""
+    mgr = _fine_manager(False)
+    ret = _retention(mgr)
+    tail = _tail(290, False, _FINE_BS, _FINE_HB)
+    req = _fine_request("t0", range(1000, 1290))
+    if prefilled:
+        _prefill(mgr, ret, req)
+        mgr.new_step_starts()
+    past = SimpleNamespace(is_null=False, block_hash="past the safe prompt")
+    ret._tracked_blocks.setdefault("t0", {})[(1, 288)] = (past, 288)
+    states, hit, full_blocks, full_hit = ret._probe_own_states_with_full(req)
+    if prefilled:
+        assert all(b is not past for b in states)
+        assert tail.fork < hit <= tail.eff, (hit, tail)
+        assert full_hit <= tail.eff, (full_hit, tail)
+    else:
+        assert states == [past] and hit == 288
+        assert full_blocks == () and full_hit == 0
 
 
 # 128: the chunk after the junction ends a block later; 512: it starts at the
