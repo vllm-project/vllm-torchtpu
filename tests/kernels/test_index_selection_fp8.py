@@ -46,16 +46,20 @@ def _quantize_ue8m0(x: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
     return q, scale.squeeze(-1)
 
 
-def _build_fixture(seed: int = 0):
+def _build_fixture(
+    seed: int = 0,
+    seq_lens=(300, 180),
+    query_pos=((299, 200, 15), (179, 64)),
+    block_table=((2, 5, 1), (6, 3, 4)),
+):
+    """Queries at `query_pos` see `pos + 1` keys; a position of -1 sees none."""
     rng = np.random.default_rng(seed)
-    seq_lens = [300, 180]
-    query_pos = [[299, 200, 15], [179, 64]]
-    pages = 3
+    block_table = np.array(block_table, dtype=np.int32)
+    pages = block_table.shape[1]
     layout = PackedFP8Layout(
-        pages=len(seq_lens) * pages + 1, page_size=PAGE, page_stride=40
+        pages=int(block_table.max()) + 1, page_size=PAGE, page_stride=40
     )
     bank = jnp.zeros((layout.pages * layout.page_stride, 128), jnp.int32)
-    block_table = np.array([[2, 5, 1], [6, 3, 4]], dtype=np.int32)
     key_vals, key_scales = [], []
     for r, n in enumerate(seq_lens):
         raw_k = jnp.asarray(rng.standard_normal((n, D)), jnp.float32).astype(
@@ -79,7 +83,9 @@ def _build_fixture(seed: int = 0):
     q8, q_scale = _quantize_ue8m0(raw_q)
     weights = jnp.asarray(rng.standard_normal((tokens, H)), jnp.float32) * q_scale
     lengths = jnp.asarray(positions + 1, jnp.int32)
-    starts = jnp.asarray([0, len(query_pos[0]), tokens], jnp.int32)
+    starts = jnp.asarray(
+        np.concatenate([[0], np.cumsum([len(p) for p in query_pos])]), jnp.int32
+    )
     width = pages * PAGE
 
     ref = np.full((tokens, width), -np.inf, dtype=np.float64)
@@ -147,6 +153,45 @@ def test_fp8_paged_mqa_logits_fp32_head_reduce_interpret(monkeypatch):
     finite = np.isfinite(case["ref"])
     np.testing.assert_array_equal(np.isfinite(got), finite)
     np.testing.assert_allclose(got[finite], case["ref"][finite], rtol=1e-4, atol=1e-5)
+
+
+def test_fp8_paged_mqa_logits_multi_tile_interpret(monkeypatch):
+    """A width of several key tiles: rows ending in each tile, a row that sees
+    no keys and a partial last tile; only live tiles are published."""
+    if jax.default_backend() == "tpu":
+        pytest.skip("covered by TPU test")
+    info = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    pages = 72  # 9216 keys: three 4096-key tiles, the last one partial
+    table = np.random.default_rng(3).permutation(2 * pages).reshape(2, pages) + 1
+    case = _build_fixture(
+        11,
+        seq_lens=(pages * PAGE, 3000),
+        query_pos=((pages * PAGE - 1, 6000, 4100, 100, -1), (2999, 0)),
+        block_table=table,
+    )
+    for query_size in (1, 4):
+        got = np.asarray(
+            fp8_paged_mqa_logits(
+                case["q8"],
+                case["bank"],
+                case["weights"],
+                case["lengths"],
+                case["block_table"],
+                query_start_loc=case["query_start_loc"],
+                max_model_len=case["width"],
+                q_scale=case["ones"],
+                query_size=query_size,
+                cache_layout=case["layout"],
+                fp32_head_reduce=True,
+                interpret=True,
+            )
+        )
+        finite = np.isfinite(case["ref"])
+        np.testing.assert_array_equal(np.isneginf(got), ~finite)
+        np.testing.assert_allclose(
+            got[finite], case["ref"][finite], rtol=1e-4, atol=1e-5
+        )
 
 
 def _numpy_topk_ids(scores: np.ndarray, lengths: np.ndarray, k: int) -> np.ndarray:

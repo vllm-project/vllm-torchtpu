@@ -146,13 +146,13 @@ def _kernel(
         )
 
     def release_outputs(pair):
-        count = counts[pair]
+        # counts[slot]: rows of the publish still in flight from score slot `slot`.
         for slot in (2 * pair, 2 * pair + 1)[:tiles]:
             src = scores.at[slot]
-            _dma_rows(src, src, write_sem.at[slot], count, wait=True)
+            _dma_rows(src, src, write_sem.at[slot], counts[slot], wait=True)
         if candidate_block_size is not None:
             src = block_rows(pair)
-            _dma_rows(src, src, block_sem.at[pair], counts[2 + pair], wait=True)
+            _dma_rows(src, src, block_sem.at[pair], counts[4 + pair], wait=True)
 
     def load_page(i, page_slot, slot):
         record = page_record(i, page_slot)
@@ -565,25 +565,37 @@ def _kernel(
         else:
             lax.fori_loop(0, tile_count, step_tile, None)
 
-        counts[q_slot] = jnp.where(tile_count == tiles, query.count, 0)
+        # The last two live tiles' publishes stay in flight until this slot pair
+        # is reused (release_outputs); padding below drains them first.
+        in_flight = (tile_count > 0) if prefilled else (tile_count == tiles)
+        if tiles == 1:
+            counts[2 * q_slot] = jnp.where(in_flight, query.count, 0)
+        else:
+            # Consecutive tiles alternate slots, so these are the pair's two slots.
+            counts[output_slot(tile_count - 2)] = jnp.where(
+                in_flight & (tile_count > 1), query.count, 0
+            )
+            counts[output_slot(tile_count - 1)] = jnp.where(in_flight, query.count, 0)
 
-        @pl.when(tile_count < tiles)
-        def fill_padding():
-            @pl.when(tile_count > 0)
-            def drain():
-                publish(tile_count - 1, wait=True)
-                pl.when(tile_count > 1)(lambda: publish(tile_count - 2, wait=True))
+        # A prefilled output already holds -inf past the live tiles.
+        if not prefilled:
 
-            if prefilled:
-                # The aliased output already holds -inf past the live tiles.
-                return
-            scores[output_slot(0)] = jnp.full(scores.shape[1:], -jnp.inf, jnp.float32)
-            for wait in (False, True):
+            @pl.when(tile_count < tiles)
+            def fill_padding():
+                @pl.when(tile_count > 0)
+                def drain():
+                    publish(tile_count - 1, wait=True)
+                    pl.when(tile_count > 1)(lambda: publish(tile_count - 2, wait=True))
 
-                def body(tile, _, wait=wait):
-                    publish(tile, wait=wait, slot=output_slot(0))
+                scores[output_slot(0)] = jnp.full(
+                    scores.shape[1:], -jnp.inf, jnp.float32
+                )
+                for wait in (False, True):
 
-                lax.fori_loop(tile_count, tiles, body, None)
+                    def body(tile, _, wait=wait):
+                        publish(tile, wait=wait, slot=output_slot(0))
+
+                    lax.fori_loop(tile_count, tiles, body, None)
 
         if candidate_block_size is not None:
             assert block_out is not None
@@ -595,7 +607,7 @@ def _kernel(
                 src_start=query_slot(query),
                 dst_start=query.start - begin,
             )
-            counts[2 + q_slot] = query.count
+            counts[4 + q_slot] = query.count
 
         return (
             following,
@@ -614,8 +626,8 @@ def _kernel(
     second = next_query(first)
     third = next_query(second)
     initial = (first, second, third)
-    for pair in range(4):
-        counts[pair] = jnp.int32(0)
+    for slot in range(6):
+        counts[slot] = jnp.int32(0)
     copy_queries(first, 0, zero=True)
     lax.while_loop(
         lambda state: state[0].start < end,
@@ -771,7 +783,7 @@ def fp8_paged_mqa_logits(
                 (config.key_buffers, tile_pages * layout.page_rows, dim), jnp.int32
             ),
             pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
-            pltpu.SMEM((4,), jnp.int32),
+            pltpu.SMEM((6,), jnp.int32),
             pltpu.SMEM((4 * page_count,), jnp.int32),
         ),
         tuple(
@@ -780,6 +792,7 @@ def fp8_paged_mqa_logits(
         ),
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
+    prefetched = (query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32))
     inputs = (q, weights * q_scale, banks, table)
     in_specs = (hbm, vmem, tuple(hbm for _ in banks), hbm)
     # Multi-tile rows publish only their live tiles into an output that starts
@@ -789,8 +802,8 @@ def fp8_paged_mqa_logits(
     if prefilled:
         inputs += (jnp.full((tokens, width), -jnp.inf, jnp.float32),)
         in_specs += (hbm,)
-        # Operand indices count the three scalar-prefetch arguments first.
-        aliases = {3 + len(jax.tree.leaves(inputs)) - 1: 0}
+        # The buffer is the last operand, after the scalar-prefetch ones.
+        aliases = {len(prefetched) + len(jax.tree.leaves(inputs)) - 1: 0}
     kernel = partial(
         _kernel,
         config=config,
@@ -834,7 +847,7 @@ def fp8_paged_mqa_logits(
         kernel,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=len(prefetched),
             grid=(1,),
             in_specs=(in_specs,),
             out_specs=out_specs,
@@ -848,7 +861,7 @@ def fp8_paged_mqa_logits(
         interpret=pltpu.InterpretParams() if interpret else False,
         input_output_aliases=aliases,
         name="fp8_paged_mqa_logits_dense",
-    )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
+    )(*prefetched, inputs)
     if candidate_block_size is not None:
         scores, blocks = result
         return scores[:, :max_model_len], blocks[
