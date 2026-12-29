@@ -2091,6 +2091,12 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch):
         def __call__(self, **kwargs):
             mask = get_forward_context().is_padding
             assert mask is not None
+            assert not token_padding.is_padding_mask_suspended()
+            active_mask = token_padding.get_padding_mask_for_tokens(
+                mask.shape[0], is_local_tensor=True
+            )
+            assert active_mask is not None
+            assert torch.equal(active_mask, mask)
             seen_masks.append((kwargs["spec_step_idx"], mask))
             return kwargs["hidden_states"]
 
@@ -2107,19 +2113,23 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch):
         )
     }
 
-    dummy = proposer._build_dp_dummy_draft()
-    proposer._dp_dummy_draft_step(dummy, 0)
-    proposer._dp_dummy_draft_step(dummy, 1)
-    proposer._forward_draft(
-        chunk=dummy.chunk,
-        input_ids=dummy.input_ids,
-        positions=dummy.positions,
-        target_hidden_states=dummy.target_hidden_states,
-        step_idx=0,
-        seq_lens_delta=0,
-        num_rejected_np=None,
-        num_tokens_padded=dummy.bucket,
-    )
+    token_padding.set_padding_state(state)
+    try:
+        dummy = proposer._build_dp_dummy_draft()
+        proposer._dp_dummy_draft_step(dummy, 0)
+        proposer._dp_dummy_draft_step(dummy, 1)
+        proposer._forward_draft(
+            chunk=dummy.chunk,
+            input_ids=dummy.input_ids,
+            positions=dummy.positions,
+            target_hidden_states=dummy.target_hidden_states,
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=dummy.bucket,
+        )
+    finally:
+        token_padding.set_padding_state(None)
 
     assert len(seen_masks) == 3
     assert seen_masks[0][0] == 0 and seen_masks[0][1].shape == (32,)
@@ -4047,6 +4057,80 @@ def test_run_mtp_fused_loop_suspends_target_padding_mask(monkeypatch):
                 loop_request_distribution=torch.zeros(3, dtype=torch.int32),
             )
         assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_run_mtp_fused_loop_keeps_device_padding_mask(monkeypatch):
+    """_run_mtp_fused_loop keeps _padding_state active and exposes
+    ForwardContext.is_padding when use_device_qsl_mask=True."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+    device = torch.device("cpu")
+    state = token_padding.TokenPaddingState.create(4, device, use_device_qsl_mask=True)
+    token_padding.set_padding_state(state)
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            is_moe_model=False,
+        ),
+        compilation_config=SimpleNamespace(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+        ),
+    )
+    proposer.runner = SimpleNamespace(
+        mesh=object(),
+        _dp_num_tokens_across_dp=lambda n: n,
+        _token_padding_state=state,
+    )
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "layer0": AttentionMetadata(
+            input_positions=None,
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            seq_lens=torch.ones(2, dtype=torch.int32),
+        )
+    }
+
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+
+    observed_suspended: bool | None = None
+    observed_mask: torch.Tensor | None = None
+
+    def _fused_loop(input_ids, positions, hidden_states, sl):
+        nonlocal observed_suspended, observed_mask
+        observed_suspended = token_padding.is_padding_mask_suspended()
+        observed_mask = token_padding.get_padding_mask_for_tokens(
+            4, is_local_tensor=True
+        )
+        return (input_ids,)
+
+    proposer._mtp_fused_loop = _fused_loop
+    proposer._mtp_fused_loop_warm = True
+    try:
+        toks = proposer._run_mtp_fused_loop(
+            chunk=SimpleNamespace(),
+            input_ids=torch.zeros(4, dtype=torch.int32),
+            positions=torch.zeros(4, dtype=torch.int32),
+            hidden_states=torch.zeros((4, 2)),
+            num_rejected_np=None,
+            num_rejected_dev=None,
+            loop_query_start_loc=torch.zeros(3, dtype=torch.int32),
+            loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+        )
+        assert len(toks) == 1
+        assert observed_suspended is False
+        assert observed_mask is not None
+        assert observed_mask.tolist() == [False, False, True, True]
     finally:
         token_padding.set_padding_state(None)
 
