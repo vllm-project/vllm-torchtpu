@@ -650,13 +650,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
     "USE_MOE_SPARSE_CORE": lambda: bool(int(_setting("USE_MOE_SPARSE_CORE") or "1")),
-    "VLLM_TPU_EVICT_DECODE_FIRST": env_bool("VLLM_TPU_EVICT_DECODE_FIRST"),
-    "VLLM_TPU_EVICT_PROTECTED_FRAC": env_nonnegative_float(
-        "VLLM_TPU_EVICT_PROTECTED_FRAC", 0.3
-    ),
-    "VLLM_TPU_EVICT_PROTECT_HITS": env_nonnegative_int(
-        "VLLM_TPU_EVICT_PROTECT_HITS", 0
-    ),
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB": env_int(
         "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB", 128
     ),

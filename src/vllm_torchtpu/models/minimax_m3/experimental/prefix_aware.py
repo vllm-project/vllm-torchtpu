@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Sibling hold for the MiniMax M3 serving schedulers (VLLM_TPU_SIBLING_HOLD,
-VLLM_TPU_SIBLING_HOLD_MAX_S) and the reuse-aware eviction install
-(VLLM_TPU_EVICT_DECODE_FIRST), on top of the shared PrefixAwareScheduler.
+VLLM_TPU_SIBLING_HOLD_MAX_S), on top of the shared PrefixAwareScheduler.
 
 With ``VLLM_TPU_SIBLING_HOLD`` (default off), requests that share a prefix
 with a request still prefilling it (subagent forks sent together) are held:
@@ -33,7 +32,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.experimental import envs, reuse_aware_eviction
+from vllm_torchtpu.models.minimax_m3.experimental import envs
 
 logger = init_logger(__name__)
 
@@ -51,9 +50,6 @@ class SiblingHoldScheduler(PrefixAwareScheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        kvm = getattr(self, "kv_cache_manager", None)
-        if kvm is not None and reuse_aware_eviction.enabled():
-            reuse_aware_eviction.install(kvm)
         self._sib_hold = envs.VLLM_TPU_SIBLING_HOLD
         self._sib_max_s = envs.VLLM_TPU_SIBLING_HOLD_MAX_S
         self._sib_first = {}
