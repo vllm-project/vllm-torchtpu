@@ -617,7 +617,7 @@ def _select_fp8_indexer_jax(
             cache_layout=layout,
             query_start=start if shared else 0,
             query_count=rows,
-            reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            reuse_keys=prefill_chunk_rows is not None,
             fill_unscored=fill_unscored,
         )
         if group is None:

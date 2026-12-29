@@ -164,26 +164,38 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     assert diff < 1e-3, f"{diff=}"
 
 
-def test_unfilled_tiles_keep_scored_scores():
-    """Without the -inf fill, every key tile up to each row's length is unchanged."""
+@pytest.mark.parametrize("reuse_keys", [False, True])
+def test_unfilled_tiles_keep_scored_scores(reuse_keys):
+    """Without the -inf fill, every key tile up to each row's length is unchanged.
+
+    Resident keys must score as the prefetching path does, also for a request
+    needing more tiles than stay resident and for two query tiles of one request.
+    """
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
-    page_size, max_model_len = 128, 262144
+    page_size, max_model_len = 128, 524288
     rng = np.random.default_rng(11)
-    counts = np.array([6, 6, 4])
-    bases = np.array([200000, 70, 0])  # Multi-tile, one partial tile, empty.
+    counts = np.array([6, 12, 6, 4])
+    # Beyond the resident tiles, two tiles over two query tiles, one partial
+    # tile, empty.
+    bases = np.array([300000, 120000, 70, 0])
     lengths = np.concatenate([b + np.arange(c) for b, c in zip(bases, counts)])
     lengths[-counts[-1] :] = 0
-    per_request = -(-max_model_len // page_size)
-    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
-    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
-    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    needed = [-(-int(b + c) // page_size) for b, c in zip(bases, counts)]
+    layout = PackedFP8Layout(sum(needed), page_size=page_size)
+    table = np.full((len(counts), max_model_len // page_size), -1)
+    pages = iter(rng.permutation(layout.pages))
+    for request, count in enumerate(needed):
+        table[request, :count] = [next(pages) for _ in range(count)]
+    keys = jnp.asarray(
+        rng.standard_normal((layout.pages * page_size, 128), np.float32), jnp.bfloat16
+    )
     pool, _ = _pack(keys, layout)
     tokens = len(lengths)
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
 
-    def score(fill_unscored):
+    def score(fill_unscored, reuse_keys=False):
         return np.asarray(
             fp8_paged_mqa_logits(
                 q,
@@ -199,10 +211,11 @@ def test_unfilled_tiles_keep_scored_scores():
                 query_size=6,
                 cache_layout=layout,
                 fill_unscored=fill_unscored,
+                reuse_keys=reuse_keys,
             )
         )
 
-    filled, unfilled = score(True), score(False)
+    filled, unfilled = score(True), score(False, reuse_keys)
     tile = paged_mqa_key_tile(max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
     assert tile < max_model_len
     for row, length in enumerate(lengths):

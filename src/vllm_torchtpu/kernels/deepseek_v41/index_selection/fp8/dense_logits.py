@@ -201,7 +201,8 @@ class _QueryBlock:
 
     def key_slot(self, tile):
         if self.k.reuse_keys:
-            return 0
+            # Resident tiles keep their own slots; see `step_resident`.
+            return 0 if self.k.tiles == 1 else lax.rem(tile, self.k.config.key_buffers)
         return lax.rem(self.tile_base + tile, self.k.config.key_buffers)
 
     def page_slot(self, tile):
@@ -235,6 +236,19 @@ class _QueryBlock:
         # A complete K tile stays resident across query groups of one request.
         self.k.load_pages(0, self.k.tile_pages, self.page_slot(0), 0)
         self.k.wait_keys(0)
+
+    def load_keys(self, tile):
+        """Synchronously load one K tile into its slot from its waited table."""
+        k = self.k
+        page_slot, key_slot = self.page_slot(tile), self.key_slot(tile)
+        chunk = next(c for c in (8, 6, 4, 2, 1) if k.tile_pages % c == 0)
+
+        def load(i, _):
+            for j in range(chunk):
+                k.load_page(i * chunk + j, page_slot, key_slot)
+
+        lax.fori_loop(0, k.tile_pages // chunk, load, None)
+        k.wait_keys(key_slot)
 
     def prefill(self, i):
         page_slot, key_slot = self.page_slot(i), self.key_slot(i)
@@ -332,6 +346,17 @@ class _QueryBlock:
             emit = partial(self.emit_tile, tile, prefetch)
             lax.cond(short, partial(emit, k.half), partial(emit, k.fragments))
 
+    def step_resident(self, tile, _):
+        # Up to key_buffers tiles of one request stay resident across its
+        # query tiles; a group needing more loads every tile and keeps none.
+        pl.when(tile + 3 < self.table_tiles)(partial(self.load_table, tile + 3))
+        self.load_table(tile, wait=True)
+        missing = (tile >= self.loaded) | ~self.resident
+        pl.when(missing)(partial(self.load_keys, tile))
+        pl.when(tile >= 2)(partial(self.publish, tile - 2, wait=True))
+        self.score_tile(tile, False)
+        self.publish(tile)
+
     def step_tile(self, tile, _):
         # Four slots retain the current mask while prefetching metadata
         # one tile ahead of the two-tile K prefetch.
@@ -369,7 +394,14 @@ class _QueryBlock:
             pl.when(newly & (i < self.table_tiles))(partial(self.load_table, i))
         k.release_outputs(q_slot)
         scored = self.tile_count > 0
-        if k.reuse_keys:
+        resident = k.reuse_keys and k.tiles > 1
+        if resident:
+            # ready holds the resident tiles' owner and count.
+            codes = k.config.key_buffers + 1
+            owned = lax.div(self.ready + codes, codes) - 1 == query.page_row
+            self.loaded = jnp.where(owned, lax.rem(self.ready + codes, codes), 0)
+            self.resident = self.tile_count <= k.config.key_buffers
+        elif k.reuse_keys:
             pl.when(scored)(partial(self.load_table, 0, wait=True))
             # In this mode ready identifies the retained tile's request owner.
             pl.when(scored & (self.ready != query.page_row))(self.fill_keys)
@@ -387,6 +419,8 @@ class _QueryBlock:
         self.lhs = _head_order(queries, k.q_tile, k.sublanes)
         if k.tiles == 1:
             pl.when(scored)(partial(self.step_tile, jnp.int32(0), None))
+        elif resident:
+            lax.fori_loop(0, self.tile_count, self.step_resident, None)
         else:
             lax.fori_loop(0, self.tile_count, self.step_tile, None)
 
@@ -402,7 +436,13 @@ class _QueryBlock:
             k.counts[6 + q_slot] = jnp.int32(0)
 
         ready = jnp.minimum(2, self.next_tiles + self.ahead_tiles)
-        if k.reuse_keys:
+        if resident:
+            loaded = jnp.where(
+                self.resident, jnp.maximum(self.loaded, self.tile_count), 0
+            )
+            code = query.page_row * (k.config.key_buffers + 1) + loaded
+            ready = jnp.where(scored, code, self.ready)
+        elif k.reuse_keys:
             ready = jnp.where(scored, query.page_row, self.ready)
         tiles = (self.next_tiles, self.ahead_tiles, self.far_tiles)
         step, base = self.step + 1, self.tile_base + self.tile_count
@@ -456,8 +496,9 @@ def fp8_paged_mqa_logits(
         cache_layout: Shared cache placement; None means tightly packed pages.
         query_start: First query to read from the full input arrays and offsets.
         query_count: Output rows; defaults to the full query batch.
-        reuse_keys: Keep a single complete K tile resident across query groups
-            belonging to the same request. Multi-tile outputs retain prefetching.
+        reuse_keys: Keep up to `key_buffers` complete K tiles resident across
+            query groups of the same request instead of prefetching each
+            group's tiles; a group needing more tiles loads each of them.
         fill_unscored: Write -inf to key tiles past each query tile's longest
             row. False leaves them unwritten, for consumers that read no score
             past a row's length rounded up to the key tile.
@@ -508,7 +549,6 @@ def fp8_paged_mqa_logits(
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
-    reuse_keys = reuse_keys and width == config.key_tile
     kernel = partial(_kernel, (config, info, layout, reuse_keys, fill_unscored))
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     result = pl.pallas_call(
