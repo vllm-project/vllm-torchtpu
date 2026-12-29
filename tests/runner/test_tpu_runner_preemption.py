@@ -52,6 +52,7 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
         wait_for_copy=lambda: copied,
     )
     runner._pre_async_results = previous
+    runner._owed_async_results = []
     runner._install_spec_token_room_guard = lambda: None
     runner._mamba_state_pos = {"resumed": 9, "continuing": 12}
     runner._mamba_offset_seeded = {"resumed", "continuing"}

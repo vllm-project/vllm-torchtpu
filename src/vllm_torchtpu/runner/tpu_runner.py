@@ -1087,11 +1087,9 @@ class TPUModelRunner(GPUModelRunner):
         self.mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         self.execute_model_state: ExecuteModelState | None = None
         self._pre_async_results: AsyncPreResults | None = None
-        # The previous step's results when this step's batch holds none of
-        # their requests; this step's sample_tokens settles them.
-        self._disjoint_async_results: AsyncPreResults | None = None
-        # A step without tokens ran since `_pre_async_results` was sampled.
-        self._async_results_skipped_a_step = False
+        # Results whose requests all left the batch, until those requests
+        # return or finish.
+        self._owed_async_results: list[AsyncPreResults] = []
         self._min_tokens = min_tokens_mask.MinTokensTracker()
         # 1 on TP rank 0, else 0; built lazily on first use by
         # _sync_replicated_drafts_across_tp (needs the TP group initialized).
@@ -2621,16 +2619,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    def _flush_disjoint_async_results(self) -> None:
+    def _set_aside_disjoint_async_results(self) -> None:
         """Set aside the previous step's results when this step's batch holds
         none of their requests, so this step reads nothing from them.
 
-        Settling them waits for the previous step's sampled-token copy and
-        writes only those requests' tokens, which no input of this step reads.
-        sample_tokens settles them after this step's launches: waiting here
-        would hold this rank out of the DP step agreement until its device
-        finishes the previous step, idling every rank (~10 ms after each
-        prefill step that finishes a request).
+        Settling results waits for the device to finish the step that sampled
+        them, and every DP rank waits for a rank that does. Only a request that
+        comes back needs its tokens on this side, so results wait for that.
         """
         if self._pre_async_results is None:
             return
@@ -2638,24 +2633,46 @@ class TPUModelRunner(GPUModelRunner):
         previous_req_ids = self._pre_async_results.req_id_to_index_copy
         if any(req_id in current_req_ids for req_id in previous_req_ids):
             return
-        self._disjoint_async_results = self._pre_async_results
+        self._owed_async_results.append(self._pre_async_results)
         self._pre_async_results = None
 
-    def _settle_results_before_their_requests_return(
-        self, scheduler_output: "SchedulerOutput"
-    ) -> None:
-        """A step without tokens left the results of the step before it pending
-        and took their requests out of the batch. A request that comes back is
-        rebuilt from its cached tokens, so its results must be in them first."""
-        pending = self._pre_async_results
-        if pending is not None and any(
-            req_id in pending.req_id_to_index_copy
-            for req_id in scheduler_output.num_scheduled_tokens
-        ):
-            self._modify_prev_results()
-            self._pre_async_results = None
-        if scheduler_output.total_num_scheduled_tokens:
-            self._async_results_skipped_a_step = False
+    def _settle_owed_async_results(self, scheduler_output: "SchedulerOutput") -> None:
+        """Settle the results of the requests that come back in this step: the
+        batch rebuilds a request from its cached tokens."""
+        still_owed = []
+        for results in self._owed_async_results:
+            if any(
+                req_id in results.req_id_to_index_copy
+                for req_id in scheduler_output.num_scheduled_tokens
+            ):
+                self._modify_prev_results(results)
+            else:
+                still_owed.append(results)
+        self._owed_async_results = still_owed
+
+    def _forget_async_results(self, req_ids: set[str]) -> None:
+        """Drop these requests from the results of earlier steps: they belong to
+        freed KV state. Other requests keep their source rows."""
+        pending = self._owed_async_results
+        if self._pre_async_results is not None:
+            pending = [*pending, self._pre_async_results]
+        for results in pending:
+            for req_id in req_ids:
+                results.req_id_to_index_copy.pop(req_id, None)
+            results.request_seq_lens = [
+                record
+                for record in results.request_seq_lens
+                if record[3] not in req_ids
+            ]
+        still_owed = []
+        for results in self._owed_async_results:
+            if results.req_id_to_index_copy:
+                still_owed.append(results)
+            else:
+                # Its host buffer may not go before the copy lands. It has: a
+                # request finishes on the output of this step.
+                results.wait_for_copy()
+        self._owed_async_results = still_owed
 
     def _install_spec_token_room_guard(self) -> None:
         """Wrap InputBatch.update_req_spec_token_ids to clamp its *write*.
@@ -2797,16 +2814,9 @@ class TPUModelRunner(GPUModelRunner):
             self._mamba_state_pos.pop(req_id, None)
             self._replay_starts.pop(req_id, None)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
-        if self._pre_async_results is not None and invalidated_req_ids:
-            # These results belong to freed KV state, including a finished ID
-            # resubmitted in this step. Other requests retain their source rows.
-            for req_id in invalidated_req_ids:
-                self._pre_async_results.req_id_to_index_copy.pop(req_id, None)
-            self._pre_async_results.request_seq_lens = [
-                record
-                for record in self._pre_async_results.request_seq_lens
-                if record[3] not in invalidated_req_ids
-            ]
+        if invalidated_req_ids:
+            # Including a finished ID resubmitted in this step.
+            self._forget_async_results(invalidated_req_ids)
         # Disable vLLM's native GPU async spec-decode num_computed_tokens
         # correction. The TPU runner does its own async rejection correction,
         # so letting the base also correct would double-count.
@@ -2840,25 +2850,28 @@ class TPUModelRunner(GPUModelRunner):
             self._apply_dense_kv_cache_block_copies(copies)
         return result
 
-    def _modify_prev_results(self):
-        if self._pre_async_results is None:
+    def _modify_prev_results(self, results: AsyncPreResults | None = None) -> None:
+        """Commit the sampled tokens of `results`, by default the previous
+        step's, over the placeholders of their requests."""
+        results = results or self._pre_async_results
+        if results is None:
             return
 
-        pre_req_ids = self._pre_async_results.req_ids
-        pre_request_seq_lens = self._pre_async_results.request_seq_lens
+        pre_req_ids = results.req_ids
+        pre_request_seq_lens = results.request_seq_lens
         if not pre_request_seq_lens:
-            if getattr(self._pre_async_results, "copy_state", None) is not None:
-                self._pre_async_results.wait_for_copy()
+            if getattr(results, "copy_state", None) is not None:
+                results.wait_for_copy()
             return
         pre_discard_sampled_tokens_req_indices = (
-            self._pre_async_results.discard_sampled_tokens_req_indices
+            results.discard_sampled_tokens_req_indices
         )
         # Per-request draft count from the previous step (keyed by the
         # request_seq_lens index); sizes the optimistic-placeholder rollback
         # below. None/absent -> 0 drafts (non-spec or a non-spec mixed chunk).
-        pre_num_draft_per_req = self._pre_async_results.num_draft_per_req
+        pre_num_draft_per_req = results.num_draft_per_req
 
-        pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
+        pre_next_tokens_cpu = results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
         pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
@@ -4146,18 +4159,15 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
-        if self._async_results_skipped_a_step:
-            self._settle_results_before_their_requests_return(scheduler_output)
+        if self._owed_async_results:
+            self._settle_owed_async_results(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
+        self._set_aside_disjoint_async_results()
         # Published after this step's launches, by this step or, on a step
         # with nothing scheduled, by the idle step that runs instead.
         self._dp_next_bound = self._dp_bound_next_step(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens == 0:
-            # The previous step's results stay for the next step with tokens:
-            # settling them here would wait for the device before the DP dummy
-            # step that the worker runs next, and every rank waits for that.
-            self._async_results_skipped_a_step = self._pre_async_results is not None
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # Even for a zero-token step and if DP lockstep is enabled, we must
@@ -4166,8 +4176,6 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
-        if self.scheduler_config.async_scheduling:
-            self._flush_disjoint_async_results()
         if self._pcp_enabled and self._mtp_enabled:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
@@ -5509,11 +5517,6 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         if self.scheduler_config.async_scheduling:
-            if self._disjoint_async_results is not None:
-                # Deferred by execute_model; nothing has replaced the (None)
-                # previous results since.
-                self._pre_async_results = self._disjoint_async_results
-                self._disjoint_async_results = None
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -8222,7 +8225,7 @@ class TPUModelRunner(GPUModelRunner):
         # The last async warmup step parks an AsyncPreResults (in-flight D2H copy
         # + optimistic 1+K placeholders) with no follower step to drain it.
         # Finish the copy and null it BEFORE the drain below so the drain's
-        # _flush_disjoint_async_results early-returns instead of issuing a stray
+        # _set_aside_disjoint_async_results early-returns instead of issuing a stray
         # D2H / placeholder rollback on the torn-down synthetic request, and no
         # in-flight copy host buffer is freed mid-transfer (defensive: covers the
         # `if present:`-skip path). No-op in sync (always None).
@@ -8267,7 +8270,7 @@ class TPUModelRunner(GPUModelRunner):
             cleanup_succeeded = False
             logger.exception("spec-decode warmup chunk cleanup failed")
         self._pre_async_results = None
-        self._disjoint_async_results = None
+        self._owed_async_results.clear()
         self.mm_embed_inputs = None
         if self.input_batch.num_reqs != 0:
             cleanup_succeeded = False

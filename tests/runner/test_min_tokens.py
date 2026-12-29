@@ -416,7 +416,7 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner._min_tokens.add("old", SamplingParams(min_tokens=3, stop_token_ids=[9]))
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
-    runner._pre_async_results = None
+    runner._pre_async_results, runner._owed_async_results = None, []
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None
@@ -451,7 +451,7 @@ def test_update_states_keeps_preempted_and_resumed_requests():
     runner._min_tokens.add("p", SamplingParams(min_tokens=10, stop_token_ids=[9]))
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
-    runner._pre_async_results = None
+    runner._pre_async_results, runner._owed_async_results = None, []
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None

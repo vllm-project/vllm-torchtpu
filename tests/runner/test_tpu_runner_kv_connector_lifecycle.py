@@ -106,7 +106,8 @@ def _fake_runner(method, is_async, verify, propose):
         _sample_spec_verify_chunk=lambda *_args: torch.tensor([[7, -1]]),
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
-        _disjoint_async_results=None,
+        _pre_async_results=None,
+        _owed_async_results=[],
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _assemble_async_spec_substitution=lambda *_args: async_source,
@@ -251,58 +252,35 @@ def test_device_drafter_runs_before_kv_connector_save(
     assert output.kv_connector_output.finished_recving == {"loaded"}
 
 
-def test_disjoint_previous_results_settle_after_launches():
-    """A step whose batch holds none of the previous step's sampled requests
-    waits for their copy only in sample_tokens, and still commits it there."""
-    runner = _fake_runner(None, True, False, MagicMock())
-    for name in ("_flush_disjoint_async_results", "_modify_prev_results"):
-        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
-    done = SimpleNamespace(output_token_ids=[5, 0])  # 0: step k's placeholder
-    events = []
-    runner._pre_async_results = SimpleNamespace(
-        req_ids=["done"],
-        req_id_to_index_copy={"done": 0},
-        request_seq_lens=[(0, done, 16, "done")],
-        discard_sampled_tokens_req_indices=[],
-        num_draft_per_req=None,
-        wait_for_copy=lambda: events.append("wait") or torch.tensor([[71]]),
-    )
-
-    runner._flush_disjoint_async_results()
-    assert runner._pre_async_results is None
-    assert not events and done.output_token_ids == [5, 0]
-
-    def launch(*args, **kwargs):
-        events.append("launch")
-        return _host_copy(*args, **kwargs)
-
-    with patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=launch):
-        TPUModelRunner._sample_tokens(runner, None)
-    assert events == ["launch", "wait"]
-    assert done.output_token_ids == [5, 71]
-    assert runner._disjoint_async_results is None
-    assert runner._pre_async_results.req_id_to_index_copy == {"r0": 0}
-
-
-@pytest.mark.parametrize("returns", [False, True])
-def test_step_without_tokens_leaves_previous_results_pending(returns):
-    """The DP dummy step follows a step without tokens, so that step may not wait
-    for the device; the results settle before one of their requests returns."""
+@pytest.mark.parametrize("fate", ["stays away", "returns", "finishes"])
+@pytest.mark.parametrize("idle_steps", [0, 2])
+def test_results_wait_until_their_requests_return(idle_steps, fate):
+    """Settling results waits for the device, and every DP rank waits for a rank
+    that does. So a step without their requests leaves them, and they settle
+    before the batch rebuilds one of those requests."""
     runner = _fake_runner(None, True, False, MagicMock())
     for name in (
-        "_flush_disjoint_async_results",
+        "_forget_async_results",
         "_modify_prev_results",
-        "_settle_results_before_their_requests_return",
+        "_set_aside_disjoint_async_results",
+        "_settle_owed_async_results",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     state = SimpleNamespace(output_token_ids=[5, 0])  # 0: step k's placeholder
     events = []
-    runner.execute_model_state = None
-    runner._async_results_skipped_a_step = False
-    runner._update_states = lambda _: events.append(f"update {state.output_token_ids}")
+    launched, runner.execute_model_state = runner.execute_model_state, None
+
+    def update_states(scheduler_output):
+        events.append(f"update {state.output_token_ids}")
+        runner._forget_async_results(scheduler_output.finished_req_ids)
+
+    runner._update_states = update_states
     runner._dp_bound_next_step = lambda _: None
     runner.vllm_config = None
     runner.kv_connector_no_forward = lambda *_: "idle"
+    runner._pcp_enabled = False
+    # The launch of a step with tokens is out of scope here.
+    runner._reorder_batch_for_rpa = MagicMock(side_effect=StopIteration)
     runner._pre_async_results = SimpleNamespace(
         req_ids=["r"],
         req_id_to_index_copy={"r": 0},
@@ -312,22 +290,40 @@ def test_step_without_tokens_leaves_previous_results_pending(returns):
         wait_for_copy=lambda: events.append("wait") or torch.tensor([[71]]),
     )
 
-    def execute(tokens):
+    def execute(tokens, finished=()):
         return TPUModelRunner.execute_model(
             runner,
             SimpleNamespace(
                 total_num_scheduled_tokens=sum(tokens.values()),
                 num_scheduled_tokens=tokens,
+                finished_req_ids=set(finished),
             ),
         )
 
     with patch.object(tpu_runner, "has_kv_transfer_group", return_value=True):
-        assert execute({}) == execute({}) == "idle"
-    assert events == ["update [5, 0]"] * 2
-    # The next step with tokens; its launch is out of scope here.
-    runner._pcp_enabled = False
-    runner._reorder_batch_for_rpa = MagicMock(side_effect=StopIteration)
+        for _ in range(idle_steps):
+            assert execute({}) == "idle"
     with pytest.raises(StopIteration):
-        execute({"r" if returns else "new": 16})
-    assert events[2:] == (["wait", "update [5, 71]"] if returns else ["update [5, 0]"])
-    assert not runner._async_results_skipped_a_step
+        execute({"new": 16})
+    runner.execute_model_state = launched
+    with patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy):
+        TPUModelRunner._sample_tokens(runner, None)
+    assert events == ["update [5, 0]"] * (idle_steps + 1)
+
+    events.clear()
+    with pytest.raises(StopIteration):
+        execute(
+            {"r" if fate == "returns" else "new": 16},
+            finished=["r"] if fate == "finishes" else (),
+        )
+    assert (
+        events
+        == {
+            "stays away": ["update [5, 0]"],
+            "returns": ["wait", "update [5, 71]"],
+            "finishes": ["update [5, 0]", "wait"],
+        }[fate]
+    )
+    assert any(
+        "r" in results.req_id_to_index_copy for results in runner._owed_async_results
+    ) == (fate == "stays away")
