@@ -34,6 +34,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_torchtpu.layers.core.quantization import quantize_kv
 
@@ -260,6 +261,11 @@ class K3DSparkModel(nn.Module):
 
 class K3DSparkForCausalLM(nn.Module):
     """vLLM model-registry entry used by ``architectures=K3DSparkModel``."""
+
+    # vLLM's DSpark config reads this through the registry. Without it, the
+    # draft counts as DeepSeek-V4's in-target draft and its architecture is
+    # rewritten to DSparkDraftModel.
+    speculator_config_class = DSparkSpeculatorConfig
 
     has_own_embed_tokens = False
     has_own_lm_head = False

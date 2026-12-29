@@ -41,6 +41,7 @@ import pytest
 from absl.testing import parameterized
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+from kernels.gdn.v3.kernel_package import V3
 from kernels.gdn.v3.vmem_test_utils import (
     get_vmem_declared_bytes,
     weight_refs_vmem_bytes,
@@ -1310,12 +1311,15 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
                     for s in cfg.get_scratch_shape_dict().values()
                     if s is not None
                 )
-                weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
+                weights_bytes = weight_refs_vmem_bytes(
+                    cfg, num_lanes, num_sublanes, kernel=V3
+                )
                 declared = get_vmem_declared_bytes(
                     cfg,
                     conv_state_dim_size=dim_size,
                     num_lanes=num_lanes,
                     num_sublanes=num_sublanes,
+                    kernel=V3,
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
 
@@ -1733,22 +1737,80 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         kwargs.update(overrides)
         return kwargs
 
-    def test_rejects_wide_value_heads_on_the_unified_pool(self):
-        """The unified pool's lane-row granules need d_v == 128."""
+    def test_rejects_unaligned_wide_value_heads_on_the_unified_pool(self):
+        """The unified pool requires d_v to be a multiple of 128."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
-        # fp32 unified pool: [blocks, granules, packing=1, lanes].
         kwargs = self._wide_value_head_kwargs(
             jnp.zeros((9, 64, 1, 128)),
+            d_v=192,
+            qkv=jnp.zeros((8, 1 * (2 * 256 + 192)), dtype=jnp.bfloat16),
+            conv_weight=jnp.zeros((1 * (2 * 256 + 192), 1, 4), dtype=jnp.bfloat16),
             conv_dtype=jnp.float32,
             recurrent_dtype=jnp.float32,
         )
         with (
             use_abstract_mesh(mesh),
-            self.assertRaisesRegex(NotImplementedError, "d_v == 128"),
+            self.assertRaisesRegex(NotImplementedError, "positive multiple of 128"),
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
+
+    def test_rejects_unaligned_key_heads_on_the_unified_pool(self):
+        """Compact pool states are reshaped by rows, so d_k is a sublane multiple."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        for d_v in (128, 256):
+            with self.subTest(d_v=d_v):
+                d_k = 12
+                dim = 2 * d_k + d_v
+                kwargs = self._wide_value_head_kwargs(
+                    jnp.zeros((9, 64, 1, 128)),
+                    d_k=d_k,
+                    d_v=d_v,
+                    qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
+                    a=jnp.zeros((8, d_k)),
+                    dt_bias=jnp.zeros((1, d_k)),
+                    conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
+                    conv_dtype=jnp.float32,
+                    recurrent_dtype=jnp.float32,
+                )
+                with (
+                    use_abstract_mesh(mesh),
+                    self.assertRaisesRegex(NotImplementedError, "d_k divisible by"),
+                ):
+                    wrapper.fused_conv1d_gdn(**kwargs)
+
+    def test_rejects_bf16_state_with_unaligned_packed_key_heads_on_the_unified_pool(
+        self,
+    ):
+        """A bf16 pool state packs d_k in pairs, so d_k must be a multiple of 16."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        for d_k in (8, 17):
+            for d_v in (128, 512):
+                with self.subTest(d_k=d_k, d_v=d_v):
+                    dim = 2 * d_k + d_v
+                    kwargs = self._wide_value_head_kwargs(
+                        jnp.zeros((9, 64, 1, 128)),
+                        d_k=d_k,
+                        d_v=d_v,
+                        qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
+                        a=jnp.zeros((8, d_k)),
+                        dt_bias=jnp.zeros((1, d_k)),
+                        conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
+                        conv_dtype=jnp.float32,
+                        recurrent_dtype=jnp.bfloat16,
+                    )
+                    with (
+                        use_abstract_mesh(mesh),
+                        self.assertRaisesRegex(
+                            NotImplementedError, "d_k divisible by 16"
+                        ),
+                    ):
+                        wrapper.fused_conv1d_gdn(**kwargs)
 
     def test_rejects_wide_value_heads_with_a_bf16_recurrent_state(self):
         """The full-row granule for d_v > 128 is only used with fp32 states."""
@@ -1764,6 +1826,24 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         with (
             use_abstract_mesh(mesh),
             self.assertRaisesRegex(NotImplementedError, "bf16 recurrent"),
+        ):
+            wrapper.fused_conv1d_gdn(**kwargs)
+
+    def test_unified_pool_rejects_wide_value_head_spec_decode(self):
+        """Wide unified-pool value heads have no spec-decode TPU coverage."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        kwargs = self._wide_value_head_kwargs(
+            jnp.zeros((9, 64, 1, 128)),
+            conv_dtype=jnp.float32,
+            recurrent_dtype=jnp.float32,
+            num_spec_tokens=1,
+            read_offsets=jnp.zeros((8,), dtype=jnp.int32),
+        )
+        with (
+            use_abstract_mesh(mesh),
+            self.assertRaisesRegex(NotImplementedError, "Speculative decoding"),
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
 
