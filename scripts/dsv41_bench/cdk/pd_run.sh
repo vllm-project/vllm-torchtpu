@@ -135,11 +135,16 @@ log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~70), then $PHASES"
 for _ in $(seq 1800); do  # <= 5 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
   [[ $(prefix "$P_JOB") == "$PP" ]] || { log "P pod restarted (reclaimed); rerun"; exit 1; }
-  # D ended before P did (rc != 0): P would wait 3 h for its address. The workbenches stay up for reuse.
-  for j in "${ds[@]}"; do
-    gcloud storage cat "$(outbox "$j" "$name-d")/rc" 2>/dev/null | grep -qv '^0$' || continue
-    for t in "$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}"; do echo | gcloud storage cp -q - "$t.cancel"; done
-    log "D failed on $j (its outbox has d_server.log); reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB='${ds[*]}'"; exit 1
+  # A server ended before the client did (rc != 0): the others would wait hours for its address.
+  # Stop them; the workbenches stay up for reuse.
+  servers=(); for j in "${ds[@]}"; do servers+=("$(outbox "$j" "$name-d")"); done
+  for i in "${!peers[@]}"; do servers+=("$(outbox "${peers[$i]}" "$name-p$i")"); done
+  for o in "${servers[@]}"; do
+    gcloud storage cat "$o/rc" 2>/dev/null | grep -qv '^0$' || continue
+    tasks=("$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}")
+    for i in "${!peers[@]}"; do tasks+=("${peer_inbox[i]}/$name-p$i"); done
+    for t in "${tasks[@]}"; do echo | gcloud storage cp -q - "$t.cancel"; done
+    log "server failed: $o has its log; reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB='${ds[*]}'"; exit 1
   done
   # A reclaimed v7x-8 pod restarts with an empty inbox (a v7x-16's is the job's): hand it its
   # task again; the driving P waits for peers and D long enough for one restart.

@@ -94,7 +94,7 @@ start_p() {
   log "P start: host tier $(( HOST_TIER_BYTES * 8 >> 30 )) GiB per host"
   setsid bash "$P/start_1p1d_epic.sh" prefill > "$OUT/p_server.log" 2>&1 &
   SERVER=$!
-  health 8100 45
+  health 8100 90  # a dead server ends this at once; a cold compile at 3,072 tokens takes 37 min
 }
 P_HOSTS=
 if [[ ${P_SERVE:-1} == 1 ]]; then
