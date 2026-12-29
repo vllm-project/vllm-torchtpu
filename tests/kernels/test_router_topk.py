@@ -18,6 +18,7 @@ clamp and the tie rule are gated without a TPU. It does not gate Mosaic
 lowering.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -338,3 +339,44 @@ def test_v2_env_wiring_and_platform_cache_keys(monkeypatch):
         "TPU_ROUTER_TOPK_V2_MODE",
     ):
         assert env_name in TpuPlatform.additional_env_vars
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("mode", ["chunk128", "argmax", "argmax_rt32"])
+def test_v2_tpu_matches_rowmax_topk(mode):
+    """Run router_topk v2 on TPU (interpret=False) with ties, poisoned rows,
+    and a partial last block against CPU rowmax_topk."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    rng = np.random.default_rng(123)
+    rows = 550  # block=512 -> 1 full block + 38-row partial tail
+    scores = rng.random((rows, EXPERTS), dtype=np.float32)
+    scores[0] = 1.0 / EXPERTS  # all tied
+    for col in (125, 127, 128, 255, 256, 383, 384, 511, 12, 13, 140, 260, 390):
+        scores[1, col] = 4.0  # cross-chunk ties
+    scores[2] = np.nan
+    scores[3] = -np.inf
+    scores[4] = np.finfo(np.float32).min
+    scores[5, :3] = np.nan
+    scores[5, 300:310] = np.linspace(1.0, 0.1, 10)
+    # Also place tied + poisoned rows in the partial tail (>= 512).
+    scores[520] = 0.5
+    scores[521] = np.nan
+
+    fn = jax.jit(
+        lambda s: select(
+            s,
+            TOPK,
+            interpret=False,
+            block_rows_override=512,
+            v2_mode_override=mode,
+        )
+    )
+    kw, ki = fn(jnp.asarray(scores))
+    kw_np, ki_np = np.asarray(kw), np.asarray(ki)
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    np.testing.assert_array_equal(ki_np, ri.numpy())
+    poisoned = [2, 3, 4, 521]
+    assert np.isnan(kw_np[poisoned]).all() and np.isnan(rw.numpy()[poisoned]).all()
+    clean = [i for i in range(rows) if i not in poisoned]
+    np.testing.assert_array_equal(kw_np[clean], rw.numpy()[clean])

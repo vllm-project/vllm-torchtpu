@@ -693,3 +693,105 @@ def test_replica_parse_rejects_malformed_tables(bad_layers, match):
     table = {"experts": 8, "shards": 2, "extra_per_rank": 1, "layers": bad_layers}
     with pytest.raises(ValueError, match=match):
         expert_placement.parse(table)
+
+
+def test_replica_placement_rank1_route_and_gmm_matches_unplaced(tmp_path, monkeypatch):
+    """Rank 1 of a replica table gets experts_start = ep_rank * per_rank (5),
+    so route() + local GMM matches the unplaced MoE reference."""
+    import torch.nn.functional as F
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    torch.manual_seed(0)
+    num_tokens, hidden, inter, topk = 6, 8, 4, 2
+    x = torch.randn(num_tokens, hidden, dtype=torch.float32)
+    w1_global = torch.randn(8, hidden, 2 * inter, dtype=torch.float32) * 0.2
+    w2_global = torch.randn(8, inter, hidden, dtype=torch.float32) * 0.2
+
+    def _build_ep_runner(rank: int):
+        r = _Runner("model.layers.3.ffn.experts", rank=rank, hidden=hidden)
+        layer = r.routed_experts
+        layer.moe_config.moe_parallel_config.use_ep = True
+        layer.moe_config.moe_parallel_config.ep_size = 2
+        layer.moe_config.ep_size = 2
+        layer.moe_config.ep_rank = rank
+        layer.moe_config.experts_per_token = topk
+        layer.global_num_experts = 8
+        layer.renormalize = True
+        layer.scoring_func = "softmax"
+        layer.e_score_correction_bias = None
+        layer.capture_fn = None
+        layer._tpu_routing_counts = None
+        layer.w13_weight = torch.nn.Parameter(
+            torch.empty(5, hidden, 2 * inter), requires_grad=False
+        )
+        assert expert_placement.apply(r)
+        expert_placement.register_slots_buffer(layer, device=torch.device("cpu"))
+        moe_routing.register_experts_start_buffer(layer, device=torch.device("cpu"))
+        return r
+
+    r0 = _build_ep_runner(0)
+    r1 = _build_ep_runner(1)
+    assert int(r0.routed_experts._experts_start.item()) == 0
+    assert int(r1.routed_experts._experts_start.item()) == 5
+
+    logits = torch.randn(num_tokens, 8, dtype=torch.float32)
+
+    def _gmm_cpu_ref(x_in, w1, w2, topk_weights, topk_ids, experts_start):
+        out = torch.zeros_like(x_in)
+        local_ids = topk_ids - experts_start
+        for t in range(x_in.shape[0]):
+            for k_i in range(topk_ids.shape[1]):
+                lid = int(local_ids[t, k_i].item())
+                if 0 <= lid < w1.shape[0]:
+                    h = x_in[t] @ w1[lid]
+                    act = F.silu(h[:inter]) * h[inter:]
+                    out[t] += topk_weights[t, k_i] * (act @ w2[lid])
+        return out
+
+    # Rank 1 routes to physical slots via to_slots and runs local GMM with start=5.
+    w1_r0 = w1_global[[0, 1, 2, 3, 7]]
+    w2_r0 = w2_global[[0, 1, 2, 3, 7]]
+    w1_r1 = w1_global[[0, 4, 5, 6, 7]]
+    w2_r1 = w2_global[[0, 4, 5, 6, 7]]
+
+    tw0, tids0 = moe_routing.route(r0.routed_experts, x, logits)
+    tw1, tids1 = moe_routing.route(r1.routed_experts, x, logits)
+    assert torch.equal(tw0, tw1) and torch.equal(tids0, tids1)
+    # Specifically ensure slot 9 (rank 1's replica of expert 7) or slots 5..9 are hit.
+    assert ((tids1 >= 5) & (tids1 <= 9)).any()
+
+    out0 = _gmm_cpu_ref(
+        x, w1_r0, w2_r0, tw0, tids0, int(r0.routed_experts._experts_start)
+    )
+    out1 = _gmm_cpu_ref(
+        x, w1_r1, w2_r1, tw1, tids1, int(r1.routed_experts._experts_start)
+    )
+
+    # Compare against unplaced model (all 8 experts starting at 0, without placement).
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT")
+    unplaced = _Runner(
+        "model.layers.3.ffn.experts", rank=0, hidden=hidden
+    ).routed_experts
+    unplaced.moe_config.moe_parallel_config.use_ep = False
+    unplaced.moe_config.experts_per_token = topk
+    unplaced.renormalize = True
+    unplaced.scoring_func = "softmax"
+    unplaced.e_score_correction_bias = None
+    unplaced.capture_fn = None
+    unplaced._tpu_routing_counts = None
+    tw_ref, tids_ref = moe_routing.route(unplaced, x, logits)
+    ref_out = _gmm_cpu_ref(x, w1_global, w2_global, tw_ref, tids_ref, 0)
+
+    torch.testing.assert_close(out0 + out1, ref_out, rtol=1e-5, atol=1e-5)

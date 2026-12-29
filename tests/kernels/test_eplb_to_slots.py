@@ -15,6 +15,7 @@
 
 from types import SimpleNamespace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -87,3 +88,47 @@ def test_eplb_to_slots_validates_inputs():
             jnp.ones((8,), dtype=jnp.int32),
             interpret=True,
         )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_experts,rows,topk,max_reps",
+    [
+        (300, 17, 8, 1),
+        (300, 17, 8, 5),
+        (300, 1025, 10, 1),
+        (300, 1025, 10, 5),
+    ],
+)
+def test_eplb_to_slots_tpu_matches_to_slots(num_experts, rows, topk, max_reps):
+    """Run eplb_to_slots on TPU (interpret=False) vs CPU to_slots."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    rng = np.random.default_rng((num_experts, rows, max_reps))
+    if max_reps == 1:
+        rep_counts = np.ones((num_experts,), dtype=np.int32)
+        slot_table = rng.permutation(num_experts).astype(np.int32)[:, None]
+    else:
+        rep_counts = rng.integers(1, max_reps + 1, size=(num_experts,), dtype=np.int32)
+        slot_table = np.full((num_experts, max_reps), -1, dtype=np.int32)
+        for e in range(num_experts):
+            slot_table[e, : rep_counts[e]] = rng.choice(
+                num_experts + 64, size=int(rep_counts[e]), replace=False
+            )
+    topk_ids_np = rng.integers(-2, num_experts + 5, size=(rows, topk), dtype=np.int32)
+    fn = jax.jit(
+        lambda ids, tbl, rc: eplb_to_slots(ids, tbl, rc, interpret=False),
+    )
+    got = np.asarray(
+        fn(
+            jnp.asarray(topk_ids_np),
+            jnp.asarray(slot_table),
+            jnp.asarray(rep_counts),
+        )
+    )
+    layer = SimpleNamespace(
+        _expert_slot_table=torch.from_numpy(slot_table),
+        _expert_rep_counts=torch.from_numpy(rep_counts),
+    )
+    ref = expert_placement.to_slots(layer, torch.from_numpy(topk_ids_np)).numpy()
+    np.testing.assert_array_equal(got, ref)

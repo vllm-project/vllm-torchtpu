@@ -373,13 +373,14 @@ def get_experts_start(layer) -> int | None:
     """Return the first global expert id owned by this shard, or None for non-EP.
 
     Mirrors the formula vLLM's ``determine_expert_map`` uses for linear
-    placement (``vllm/model_executor/layers/fused_moe/layer.py``), so this is
-    a pure function of ``ep_rank``, ``ep_size``, and ``global_num_experts`` --
-    known at layer construction time. ``validate_linear_ep_placement`` enforces
-    that the placement is linear before this value is used.
+    placement (``vllm/model_executor/layers/fused_moe/layer.py``), or derives
+    the slot offset from ``num_slots`` for replica-placed layers.
     """
     if not layer.moe_config.moe_parallel_config.use_ep:
         return None
+    slots = expert_placement.num_slots(layer)
+    if slots is not None:
+        return layer.moe_config.ep_rank * (slots // layer.moe_config.ep_size)
     base = layer.global_num_experts // layer.moe_config.ep_size
     remainder = layer.global_num_experts % layer.moe_config.ep_size
     return layer.moe_config.ep_rank * base + min(layer.moe_config.ep_rank, remainder)

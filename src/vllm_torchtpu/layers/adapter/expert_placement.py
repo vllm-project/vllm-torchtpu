@@ -309,6 +309,20 @@ def current() -> Placement | None:
     return _load(value) if value else None
 
 
+def compile_key_factor() -> dict[str, object] | None:
+    """Compile-cache descriptor for replica placement (None if unplaced/perm)."""
+    placement = current()
+    if placement is None or placement.extra_per_rank == 0:
+        return None
+    return {
+        "extra_per_rank": placement.extra_per_rank,
+        "slot_tables": {
+            layer: list(table.shape)
+            for layer, (table, _) in sorted(placement.slot_tables.items())
+        },
+    }
+
+
 def layer_index(name: str) -> int | None:
     """The table layer a module prefix or checkpoint tensor name belongs to:
     its decoder layer, or n + i for a drafter's MoE layer i (an n-layer
