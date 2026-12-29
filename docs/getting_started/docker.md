@@ -46,6 +46,13 @@ Nightly images are built automatically every night from the `main` branch (`--ta
   docker pull vllm/vllm-torchtpu:nightly-20261029-1689a6b-v0.32.0
   ```
 
+The moving `:nightly` tag names no commit. Each image records the commit it was built from in its `org.opencontainers.image.revision` label, which you can read without pulling the image. An image built before the label was added, which includes tags published earlier and releases from branches cut earlier, prints nothing:
+
+```bash
+docker buildx imagetools inspect vllm/vllm-torchtpu:nightly \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
+
 Browse all available release and nightly tags at [`https://hub.docker.com/r/vllm/vllm-torchtpu/tags`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags).
 
 ### Running the Container on a Cloud TPU VM
@@ -71,11 +78,11 @@ CI image target built from `--target ci`.
 
 Use this image for CI and test infrastructure. It includes extra tooling on top of the base runtime, such as:
 
-* `git`
+* C/C++ build toolchain (`build-essential`, `cmake`, `ninja-build`) and `git`
+* `openssh-client` (for SSH git remotes) and `less`
 * `google-cloud-cli`
 * `gcsfuse`
-* `lsof`
-* `psmisc` / `fuser`
+* `lsof` and `psmisc` (`fuser`)
 
 > [!NOTE]
 > This image does not install the `vllm-torchtpu` project itself, only the dependencies and tools needed for CI.
@@ -103,7 +110,7 @@ Example build using the standard helper script:
 ### `prod:latest`
 Production image target built from `--target prod`.
 
-This image is intended for regular runtime usage. It performs a standard install of the project and is the best target for production-style execution.
+This image is intended for regular runtime usage. It builds directly on the minimal runtime `base` stage (which retains `procps` for `ps`/`top`/`free` pod debugging), performs a standard install of the project, and omits `git`, `openssh-client`, `less`, C/C++ build tools (`build-essential`, `cmake`, `ninja-build`), `psmisc`, `lsof`, `google-cloud-cli`, and `gcsfuse`. Use `--target dev` (or `:nightly`) if you need compilers, `git`, or additional debugging and process utilities.
 
 Example build using the standard helper script:
 

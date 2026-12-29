@@ -1,0 +1,22 @@
+{
+  "mmlu_llama": {
+    "exact_match,strict_match": 0.7957017543859649,
+    "exact_match_stderr,strict_match": 0.005158842498145846
+  },
+  "mmlu_llama_humanities": {
+    "exact_match,strict_match": 0.7992307692307692,
+    "exact_match_stderr,strict_match": 0.010762006135129457
+  },
+  "mmlu_llama_other": {
+    "exact_match,strict_match": 0.783076923076923,
+    "exact_match_stderr,strict_match": 0.01084968215411716
+  },
+  "mmlu_llama_social_sciences": {
+    "exact_match,strict_match": 0.8508333333333333,
+    "exact_match_stderr,strict_match": 0.01011227514694282
+  },
+  "mmlu_llama_stem": {
+    "exact_match,strict_match": 0.7671052631578947,
+    "exact_match_stderr,strict_match": 0.009455279182452918
+  }
+}

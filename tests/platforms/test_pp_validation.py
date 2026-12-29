@@ -31,14 +31,21 @@ def _config(
     dp=1,
     ep=False,
     index_topk=None,
+    nnodes=1,
+    slices=None,
+    kv_offloading_size=None,
 ):
     return SimpleNamespace(
+        additional_config={} if slices is None else {"pp_slices": slices},
+        cache_config=SimpleNamespace(kv_offloading_size=kv_offloading_size),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pp,
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
             data_parallel_size=dp,
             enable_expert_parallel=ep,
+            nnodes=nnodes,
+            world_size=pp * tp * pcp,
         ),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         speculative_config=speculative,
@@ -203,31 +210,31 @@ def test_rejects_tensor_parallel_stages():
 
 @pytest.fixture
 def stage_meshes(monkeypatch):
-    """A torch_tpu that builds meshes over a stage's process group."""
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: True)
+    """Stages of several devices served (once a TPU test covers them)."""
+    monkeypatch.setattr(
+        pp_validation, "_serves_stages_of_several_devices", lambda: True
+    )
 
 
 def test_accepts_context_parallel_stages(stage_meshes):
     validate_pipeline_parallel_config(_config(pp=4, pcp=2))
 
 
-def test_rejects_context_parallel_stages_on_world_size_meshes(monkeypatch):
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
+def test_rejects_context_parallel_stages_until_served():
     with pytest.raises(NotImplementedError, match="stages of several devices"):
         validate_pipeline_parallel_config(_config(pp=4, pcp=2, kv_transfer=RAIDEN))
 
 
-def test_rejects_expert_parallel_stages_on_world_size_meshes(monkeypatch):
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
+def test_rejects_expert_parallel_stages_until_served():
     with pytest.raises(NotImplementedError, match="stages of several devices"):
         validate_pipeline_parallel_config(_config(pp=4, dp=2, ep=True))
 
 
-def test_pipeline_stages_of_one_device_skip_the_torch_tpu_check(monkeypatch):
+def test_pipeline_stages_of_one_device_skip_the_stage_check(monkeypatch):
     def unexpected():
-        raise AssertionError("probed torch_tpu for a stage of one device")
+        raise AssertionError("checked a stage of one device")
 
-    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", unexpected)
+    monkeypatch.setattr(pp_validation, "_serves_stages_of_several_devices", unexpected)
     validate_pipeline_parallel_config(_config(pp=8))
     validate_pipeline_parallel_config(_config(pp=4, dp=2))
     validate_pipeline_parallel_config(_config(pp=8, ep=True))
@@ -310,3 +317,73 @@ def test_a_removed_pipeline_env_var_that_is_still_set_fails(monkeypatch, name, r
         validate_pipeline_parallel_config(_config(pp=2))
     # Without a pipeline it changes nothing.
     validate_pipeline_parallel_config(_config(pp=1))
+
+
+@pytest.fixture
+def mp_backend(monkeypatch):
+    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+
+
+def test_accepts_a_pipeline_over_slices(mp_backend):
+    config = _config(pp=4, nnodes=2, slices=2)
+    validate_pipeline_parallel_config(config)
+    # resolved into the stages of each slice
+    assert config.additional_config == {"pp_slices": [2, 2]}
+
+
+@pytest.mark.parametrize(
+    ("pp", "nnodes", "message"),
+    [
+        (3, 2, r"must divide --pipeline-parallel-size \(3\)"),
+        (4, 3, r"must divide --nnodes \(3\)"),
+    ],
+)
+def test_slices_must_split_the_stages_and_hosts_evenly(mp_backend, pp, nnodes, message):
+    with pytest.raises(ValueError, match=message):
+        validate_pipeline_parallel_config(_config(pp=pp, nnodes=nnodes, slices=2))
+
+
+def test_slices_without_a_pipeline_are_refused(mp_backend):
+    with pytest.raises(ValueError, match=r"must divide --pipeline-parallel-size \(1\)"):
+        validate_pipeline_parallel_config(_config(pp=1, nnodes=2, slices=2))
+
+
+@pytest.mark.parametrize("nnodes", [1, 2])
+def test_a_pipeline_over_slices_rejects_data_parallelism(mp_backend, nnodes):
+    # Refused before the slices are fitted to --nnodes, which a multi-host
+    # data-parallel launch does not pass.
+    with pytest.raises(
+        NotImplementedError, match="data parallelism yet. Use --data-parallel-size 1"
+    ):
+        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, dp=2, slices=2))
+
+
+@pytest.mark.parametrize("nnodes", [1, 2])
+def test_a_pipeline_over_slices_rejects_the_ray_backend(monkeypatch, nnodes):
+    # A Ray launch passes no --nnodes.
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
+    with pytest.raises(NotImplementedError, match="mp backend only"):
+        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, slices=2))
+
+
+@pytest.mark.parametrize(
+    "kv",
+    [{"kv_transfer": RAIDEN}, {"kv_offloading_size": 64.0}],
+    ids=["connector", "offload"],
+)
+def test_a_pipeline_over_slices_rejects_a_kv_connector(mp_backend, kv):
+    # --kv-offloading-size makes vLLM add its connector after this check.
+    with pytest.raises(NotImplementedError, match="KV transfer connectors yet"):
+        validate_pipeline_parallel_config(_config(pp=4, nnodes=2, slices=2, **kv))
+    # The same setting on a pipeline in one slice stays admitted.
+    validate_pipeline_parallel_config(_config(pp=4, nnodes=2, **kv))
+
+
+def test_a_pipeline_over_slices_rejects_speculative_decoding(mp_backend):
+    with pytest.raises(
+        NotImplementedError,
+        match=r"\(pp_slices\) does not support speculative decoding",
+    ):
+        validate_pipeline_parallel_config(
+            _config(pp=4, nnodes=2, slices=2, speculative=MTP_K1)
+        )

@@ -209,25 +209,41 @@ def _batched_rpa_impl() -> Any:
     )
 
     impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+    impl.head_size = 128
     impl.decode_query_size = 8
     impl.initialize_kernel = lambda *args, **kwargs: None
     return impl
 
 
 def _runner_bound_draft_impl(draft_tp: int) -> Any:
-    """A draft attention impl after `TPUModelRunner._initialize_attention_kernels`."""
+    """A draft attention impl after `TPUModelRunner._initialize_attention_kernels`,
+    on an engine export accepts: the target's tp equal to the draft's, one
+    stage, and a pool the local kernel reads."""
     from unittest.mock import MagicMock, patch
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     impl = _batched_rpa_impl()
+    impl._bm_kernel = False
+    impl._pool_is_seq_along_lane = False
     runner = MagicMock(spec=TPUModelRunner)
     runner._attention_kernels_initialized = False
     runner.model = None
     runner.mesh = MagicMock()
     runner.vllm_config = MagicMock()
+    # Export requires the draft's tp to equal the target's
+    # (draft_model.load_draft_model).
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=draft_tp, pipeline_parallel_size=1
+    )
     runner.drafter = SimpleNamespace(_draft_attn_layer_names={"draft.0"})
     runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=draft_tp)
+    # verify_prefill_stage.stage_len reads these; head_dim 128 keeps MIXED.
+    runner._static_verify_q_len = None
+    runner._static_verify_from_stage = False
+    runner._verify_prefill_stage_refused = False
+    runner.pcp_manager = None
+    runner._megakernel = None
     with (
         patch(
             "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",

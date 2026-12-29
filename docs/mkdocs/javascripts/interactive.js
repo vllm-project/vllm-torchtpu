@@ -100,12 +100,9 @@ function updateCommandGenerator() {
 
 const PROVISION_DATA = {
     "v7x": {
-        runtime: "v2-alpha-tpuv7x",
         zone: "us-central1-c",
-        accel_prefix: "tpu7x-",
-        uses_core_count: true,
         supports_flex: true,
-        valid_chips: [1, 4, 8, 16, 32, 64]
+        valid_chips: [4]
     },
     "v6e": {
         runtime: "v2-alpha-tpuv6e",
@@ -213,8 +210,13 @@ function updateProvisionGenerator() {
 
         containerEl.style.display = 'block';
 
-        if (hw === 'v6e' || hw === 'v5p') {
-            const machineType = hw === 'v6e' ? `ct6e-standard-${chips}t` : `ct5p-hightpu-${chips}t`;
+        if (hw === 'v7x' || hw === 'v6e' || hw === 'v5p') {
+            const machineType = {
+                v7x: `tpu7x-standard-${chips}t`,
+                v6e: `ct6e-standard-${chips}t`,
+                v5p: `ct5p-hightpu-${chips}t`,
+            }[hw];
+            const imageFamily = hw === 'v7x' ? 'ubuntu-accel-2404-amd64-tpu-tpu7x' : 'ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e';
             const gceNote = hw === 'v6e' ? ' <em>(Note: 16+ chip topologies require multi-host MIGs or GKE)</em>' : ' <em>(Note: 8+ chip topologies require multi-host MIGs or GKE)</em>';
             if (model === 'flex_start') {
                 cmdEl.innerHTML = highlightShell(`gcloud compute instances create my-tpu-vm \\
@@ -226,7 +228,7 @@ function updateProvisionGenerator() {
   --max-run-duration=4h \\
   --instance-termination-action=DELETE \\
   --image-project=ubuntu-os-accelerator-images \\
-  --image-family=ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e \\
+  --image-family=${imageFamily} \\
   --maintenance-policy=TERMINATE`);
                 instEl.innerHTML = `Provision a discounted <strong>${chips}-chip TPU ${hw.toUpperCase()}</strong> VM instance using Compute Engine (GCE) with Flex-start (DWS). Replace <code>PROJECT_ID</code> and <code>ZONE</code> with your values.${gceNote}`;
             } else {
@@ -235,7 +237,7 @@ function updateProvisionGenerator() {
   --zone=ZONE \\
   --machine-type=${machineType} \\
   --image-project=ubuntu-os-accelerator-images \\
-  --image-family=ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e \\
+  --image-family=${imageFamily} \\
   --maintenance-policy=TERMINATE`);
                 instEl.innerHTML = `Provision a standard <strong>${chips}-chip TPU ${hw.toUpperCase()}</strong> VM instance using Compute Engine (GCE). Replace <code>PROJECT_ID</code> and <code>ZONE</code> with your values.${gceNote}`;
             }
@@ -246,9 +248,6 @@ function updateProvisionGenerator() {
                 const cores = parseInt(chips, 10) * 2;
                 accelerator = data.accel_prefix + cores;
                 coreNote = ` (${cores} TensorCores)`;
-                if (parseInt(chips, 10) === 1) {
-                    coreNote += ` — <em>Note: minimum standard slice for ${hw.toUpperCase()} is 4 chips (${data.accel_prefix}8)</em>`;
-                }
             } else {
                 accelerator = data.accel_prefix + chips;
             }

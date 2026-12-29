@@ -78,6 +78,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         num_prompt_logprobs={},
         _thinking_budget=None,
         _device_decode=None,
+        _trace_replay=None,
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],
@@ -94,6 +95,8 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=1,
             req_ids=["r0"],
             req_id_to_index={"r0": 0},
@@ -140,6 +143,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
@@ -285,7 +289,9 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
         return drafts
 
     # Both real assemblers return a rejected count (the bootstrap's is
-    # zeros), so the source is padded to max_num_reqs * (1 + K) tokens.
+    # zeros), so `_park_async_spec_source` pads the source to
+    # `_async_spec_source_rows()` * (1 + K) tokens and the counts to
+    # `_async_spec_source_rows()`.
     # The bootstrap's drafts belong to the next step, so like the real one
     # it gives this step 0 drafts per request; the spec source gives 1.
     rejected = torch.zeros(1, dtype=torch.int32)
@@ -306,6 +312,11 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
     runner._modify_prev_results = lambda: events.append("apply")
     runner._sync_replicated_drafts_across_tp = pin
     runner.max_num_reqs = 2
+    # One chunk per step: the async-spec source holds max_num_reqs rows.
+    runner._async_spec_source_rows = lambda: runner.max_num_reqs
+    runner._park_async_spec_source = TPUModelRunner._park_async_spec_source.__get__(
+        runner
+    )
     runner._assemble_async_spec_substitution = assembler("spec source", {0: 1})
     runner._assemble_async_prefill_bootstrap = assembler("bootstrap source", {0: 0})
     runner._update_placeholder = placeholders
@@ -341,7 +352,7 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
         num_drafts = {0: 1} if verify else {0: 0}
         expected += [source, ("placeholders", [], rows, {0: 0}, num_drafts)]
         assert parked.next_tokens_tpu.tolist() == [7, 8, 0, 0]
-        assert parked.spec_decode_num_rejected_tokens is rejected
+        assert parked.spec_decode_num_rejected_tokens.tolist() == [0, 0]
     else:
         expected += [("placeholders", [], rows, {0: 0}, None)]
     assert events == expected
