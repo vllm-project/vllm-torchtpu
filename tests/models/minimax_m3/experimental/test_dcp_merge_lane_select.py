@@ -57,10 +57,17 @@ def test_lane_select_matches_default(monkeypatch, rows, ties, missing):
         ties,
         missing,
     )
+    # merge_candidates reads the setting at trace time and jax.jit caches the
+    # trace by function: retrace for each setting.
     monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
+    jax.clear_caches()
     ref = np.asarray(jax.jit(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
+    off = str(jax.make_jaxpr(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
     monkeypatch.setitem(settings.ACTIVE, ENV, "1")
+    jax.clear_caches()
     got = np.asarray(jax.jit(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
+    on = str(jax.make_jaxpr(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
+    assert on != off  # the lane-select branch was traced
     np.testing.assert_array_equal(got, ref)
     assert ref.shape == (rows, topk)
 
