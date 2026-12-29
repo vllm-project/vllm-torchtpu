@@ -46,6 +46,7 @@ from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
 from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.additional_config_flags import (
@@ -58,6 +59,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     build_ep_mesh,
     ep_mesh_index,
     ep_rank_order,
+    get_ep_group,
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
@@ -81,6 +83,34 @@ def routing_moe_supported(owner: Any) -> bool:
     return getattr(owner, ROUTING_MOE_OP_ATTR, None) is not None
 
 
+def _is_unreduced_overlap_layer(layer) -> bool:
+    return bool(
+        envs.TPU_ROUTING_MOE_UNREDUCED
+        and getattr(layer, "_tpu_routing_moe_unreduced_overlap", False)
+    )
+
+
+def _tp_matches_ep_group(*, expected_size: int) -> bool:
+    """True when EP and TP groups exist, have size ``expected_size``, and
+    share identical ordered ranks."""
+    ep_group = get_ep_group()
+    if ep_group is None:
+        return False
+    try:
+        tp_group = parallel_state.get_tp_group()
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
+    if tp_group is None:
+        return False
+    ep_ranks = tuple(int(r) for r in ep_group.ranks)
+    tp_ranks = tuple(int(r) for r in tp_group.ranks)
+    return (
+        len(ep_ranks) == expected_size
+        and len(tp_ranks) == expected_size
+        and ep_ranks == tp_ranks
+    )
+
+
 def unsupported_reason(layer) -> str | None:
     """Why this integration can't run the layer, or None if it can.
 
@@ -91,7 +121,9 @@ def unsupported_reason(layer) -> str | None:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
         return "prefill context parallelism isn't wired up here"
-    if layer.moe_config.skip_final_all_reduce:
+    if layer.moe_config.skip_final_all_reduce and not _is_unreduced_overlap_layer(
+        layer
+    ):
         return "the model reduces the MoE output itself"
     return None
 
@@ -109,7 +141,7 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _moe_spec(mesh, activation: str, use_sp: bool):
+def _moe_spec(mesh, activation: str, use_sp: bool, *, reduce_output: bool = True):
     """tokamax's layer spec, which fixes the operands' partition specs."""
 
     # Workaround until routing moe is exposed as torch-tpu op in tokamax.
@@ -141,7 +173,7 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
         ep_axis=EP_AXIS_NAME,
         tp_axis=None,
         use_sp=use_sp,
-        reduce_output=True,
+        reduce_output=reduce_output,
     )
 
 
@@ -211,14 +243,16 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    reduce_output: bool = True,
 ):
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
-    spec = _moe_spec(mesh, activation, use_sp)
+    spec = _moe_spec(mesh, activation, use_sp, reduce_output=reduce_output)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
     scatter = "remote" if remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
+    reduced = "" if reduce_output else "_unreduced"
     # An op name can't hold "." or "-": 0.8 reads "_vmem0p8".
     vmem = (
         ""
@@ -226,7 +260,7 @@ def _build_op(
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{reduced}{vmem}",
         _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
@@ -291,6 +325,54 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     vllm_config = get_current_vllm_config_or_none()
     remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
     vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
+    unreduced_overlap = _is_unreduced_overlap_layer(layer)
+    parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    if unreduced_overlap:
+        if not moe_config.skip_final_all_reduce:
+            raise _refusal(
+                "TPU_ROUTING_MOE_UNREDUCED requires skip_final_all_reduce=True"
+            )
+        if not envs.TPU_ATTN_MOE_OVERLAP or envs.USE_MOE_FUSED_EP_KERNEL:
+            raise _refusal(
+                "TPU_ROUTING_MOE_UNREDUCED requires TPU_ATTN_MOE_OVERLAP=1 with "
+                "USE_MOE_FUSED_EP_KERNEL off"
+            )
+        if remote_scatter:
+            raise _refusal(
+                "TPU_ROUTING_MOE_UNREDUCED is mutually exclusive with remote scatter"
+            )
+        if parallel_cfg is None:
+            raise _refusal(
+                "TPU_ROUTING_MOE_UNREDUCED requires vllm_config.parallel_config "
+                "to verify DP=PP=PCP=1 and TP == EP > 1"
+            )
+        if (
+            use_sp
+            or moe_config.dp_size != 1
+            or moe_config.pcp_size != 1
+            or parallel_cfg.data_parallel_size != 1
+            or parallel_cfg.pipeline_parallel_size != 1
+            or getattr(parallel_cfg, "prefill_context_parallel_size", 1) != 1
+        ):
+            raise _refusal("TPU_ROUTING_MOE_UNREDUCED requires DP=PP=PCP=1 and SP=0")
+        # Under EP, vLLM rewrites moe_config.tp_size to 1; check the real
+        # world TP size from parallel_config and the TP/EP process groups.
+        tp_size = parallel_cfg.tensor_parallel_size
+        if ep <= 1 or tp_size != ep:
+            raise _refusal(
+                f"TPU_ROUTING_MOE_UNREDUCED requires EP == TP > 1 "
+                f"(got ep={ep}, tp={tp_size})"
+            )
+        if tuple(order) != tuple(range(ep)):
+            raise _refusal(
+                f"TPU_ROUTING_MOE_UNREDUCED requires identity EP mesh order "
+                f"(got {tuple(order)})"
+            )
+        if not _tp_matches_ep_group(expected_size=ep):
+            raise _refusal(
+                "TPU_ROUTING_MOE_UNREDUCED requires TP and EP groups to have "
+                "identical ordered ranks"
+            )
     if remote_scatter and not use_sp:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
@@ -305,15 +387,299 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         persistent=False,
     )
     order = tuple(order)
+    scatter_desc = (
+        "unreduced-overlap"
+        if unreduced_overlap
+        else ("remote" if remote_scatter else "default")
+    )
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
         "scatter; routing_gmm VMEM fraction %s.",
         ep,
         local_experts,
         "per-device" if use_sp else "replicated",
-        "remote" if remote_scatter else "default",
+        scatter_desc,
         "default" if vmem_fraction is None else vmem_fraction,
     )
+    if unreduced_overlap:
+        if envs.TPU_SUBGROUP_REDUCE_SCATTER:
+            from vllm_torchtpu.distributed.subgroup_reduce_scatter import (
+                SUPPORTED_SGRS_SIZES,
+                build_subgroup_reduce_scatter_op,
+            )
+            from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+            if ep not in SUPPORTED_SGRS_SIZES:
+                raise _refusal(
+                    f"TPU_SUBGROUP_REDUCE_SCATTER requires TP=EP in "
+                    f"{SUPPORTED_SGRS_SIZES} (got ep={ep})"
+                )
+            sgrs_mode = envs.TPU_SGRS_MODE
+            sgrs_compute_type = envs.TPU_SGRS_COMPUTE_TYPE
+            raw_min_tokens = envs.TPU_SGRS_MIN_TOKENS
+            sgrs_min_tokens = (
+                (
+                    1024
+                    if (sgrs_mode.startswith("a2a_") or sgrs_mode == "pallas_3d_bf16")
+                    else 0
+                )
+                if raw_min_tokens < 0
+                else raw_min_tokens
+            )
+            rs_op = build_subgroup_reduce_scatter_op(
+                mesh,
+                EP_AXIS_NAME,
+                mode=sgrs_mode,
+                compute_type=sgrs_compute_type,
+            )
+            if rs_op is not None:
+                fp8_mode = str(envs.TPU_PALLAS_RS3D_FP8_WIRE or "off").strip().lower()
+                fp8_scope = (
+                    str(envs.TPU_PALLAS_RS3D_FP8_WIRE_SCOPE or "all").strip().lower()
+                )
+                rs_attn_op = rs_op
+                rs_moe_op = rs_op
+                if (
+                    sgrs_mode == "pallas_3d_bf16"
+                    and fp8_mode != "off"
+                    and fp8_scope in ("attn", "moe")
+                ):
+                    rs_attn_op = (
+                        build_subgroup_reduce_scatter_op(
+                            mesh,
+                            EP_AXIS_NAME,
+                            mode=sgrs_mode,
+                            compute_type=sgrs_compute_type,
+                            fp8_wire_override=(
+                                fp8_mode if fp8_scope == "attn" else "off"
+                            ),
+                        )
+                        or rs_op
+                    )
+                    rs_moe_op = (
+                        build_subgroup_reduce_scatter_op(
+                            mesh,
+                            EP_AXIS_NAME,
+                            mode=sgrs_mode,
+                            compute_type=sgrs_compute_type,
+                            fp8_wire_override=(
+                                fp8_mode if fp8_scope == "moe" else "off"
+                            ),
+                        )
+                        or rs_op
+                    )
+                qwen3_5_patch.set_subgroup_rs_op(
+                    rs_op,
+                    divisor=ep,
+                    min_tokens=sgrs_min_tokens,
+                    attn_op=rs_attn_op,
+                    moe_op=rs_moe_op,
+                )
+                if (
+                    envs.TPU_PALLAS_RS3D_PURE_PREFILL_GUARD
+                    and sgrs_mode == "pallas_3d_bf16"
+                    and fp8_mode != "off"
+                    and parallel_cfg is not None
+                    and parallel_cfg.data_parallel_size == 1
+                ):
+                    from vllm_torchtpu.distributed.subgroup_reduce_scatter import (
+                        build_subgroup_rs_prefill_cond_op,
+                    )
+
+                    cond_op = build_subgroup_rs_prefill_cond_op(
+                        mesh, EP_AXIS_NAME, wire_mode=fp8_mode
+                    )
+                    qwen3_5_patch.set_subgroup_rs_prefill_cond_op(
+                        cond_op, scope=fp8_scope
+                    )
+                    if cond_op is not None:
+                        rs_bf16 = (
+                            build_subgroup_reduce_scatter_op(
+                                mesh,
+                                EP_AXIS_NAME,
+                                mode=sgrs_mode,
+                                compute_type=sgrs_compute_type,
+                                fp8_wire_override="off",
+                            )
+                            or rs_op
+                        )
+                        qwen3_5_patch.set_subgroup_rs_op(
+                            rs_bf16,
+                            divisor=ep,
+                            min_tokens=sgrs_min_tokens,
+                            attn_op=(
+                                rs_bf16 if fp8_scope in ("all", "attn") else rs_attn_op
+                            ),
+                            moe_op=(
+                                rs_bf16 if fp8_scope in ("all", "moe") else rs_moe_op
+                            ),
+                        )
+                else:
+                    qwen3_5_patch.set_subgroup_rs_prefill_cond_op(None)
+                if envs.TPU_PALLAS_RS3D_FP8_HBM_INPUT and sgrs_mode == "pallas_3d_bf16":
+                    from vllm_torchtpu.distributed.subgroup_reduce_scatter import (
+                        build_subgroup_rs_prequant_op,
+                    )
+
+                    pq_op, pq_mode = build_subgroup_rs_prequant_op(mesh, EP_AXIS_NAME)
+                    qwen3_5_patch.set_subgroup_rs_prequant_op(
+                        pq_op,
+                        mode=pq_mode,
+                        scope=envs.TPU_PALLAS_RS3D_FP8_WIRE_SCOPE,
+                    )
+                else:
+                    qwen3_5_patch.set_subgroup_rs_prequant_op(None)
+                if envs.TPU_RS3D_FUSE_SHARED_DOWN and sgrs_mode == "pallas_3d_bf16":
+                    from vllm_torchtpu.distributed.subgroup_reduce_scatter import (
+                        build_subgroup_rs_shared_down_op,
+                    )
+
+                    shdn_sg1 = build_subgroup_rs_shared_down_op(
+                        mesh, EP_AXIS_NAME, has_sg=True
+                    )
+                    shdn_sg0 = build_subgroup_rs_shared_down_op(
+                        mesh, EP_AXIS_NAME, has_sg=False
+                    )
+                    qwen3_5_patch.set_subgroup_rs_shared_down_ops(shdn_sg1, shdn_sg0)
+                else:
+                    qwen3_5_patch.set_subgroup_rs_shared_down_ops(None, None)
+                logger.info_once(
+                    "[MoE]: subgroup reduce-scatter armed "
+                    "(TP=%d, mode=%s, compute_type=%s, min_tokens=%d).",
+                    ep,
+                    sgrs_mode,
+                    sgrs_compute_type,
+                    sgrs_min_tokens,
+                )
+            else:
+                qwen3_5_patch.set_subgroup_rs_op(None)
+                qwen3_5_patch.set_subgroup_rs_prequant_op(None)
+                qwen3_5_patch.set_subgroup_rs_prefill_cond_op(None)
+                qwen3_5_patch.set_subgroup_rs_shared_down_ops(None, None)
+                logger.warning_once(
+                    "[MoE]: subgroup reduce-scatter topology check failed "
+                    "for TP=EP=%d (mode=%s); falling back to stock reduce-scatter.",
+                    ep,
+                    sgrs_mode,
+                )
+        if envs.TPU_SUBGROUP_ALL_GATHER:
+            from vllm_torchtpu.distributed.subgroup_all_gather import (
+                SUPPORTED_AG2D_SIZES,
+                build_subgroup_all_gather_op,
+                set_subgroup_ag_op,
+            )
+
+            ag_mode = envs.TPU_SUBGROUP_AG_MODE
+            if ag_mode == "pallas_3d":
+                from vllm_torchtpu.distributed.pallas_all_gather_3d import (
+                    SUPPORTED_PALLAS_AG3D_SIZES,
+                    build_pallas_3d_all_gather_op,
+                )
+
+                if ep in SUPPORTED_PALLAS_AG3D_SIZES:
+                    ag_op = build_pallas_3d_all_gather_op(mesh, EP_AXIS_NAME)
+                    if ag_op is not None:
+                        set_subgroup_ag_op(ag_op, factor=ep)
+                        logger.info_once(
+                            "[MoE]: pallas_3d TP=%d 3-color open-line "
+                            "all-gather armed.",
+                            ep,
+                        )
+                    else:
+                        set_subgroup_ag_op(None)
+                        logger.warning_once(
+                            "[MoE]: pallas_3d TP=%d topology check failed; "
+                            "falling back to stock all-gather.",
+                            ep,
+                        )
+                else:
+                    set_subgroup_ag_op(None)
+                    logger.warning_once(
+                        "[MoE]: TPU_SUBGROUP_AG_MODE=pallas_3d only supports "
+                        "TP=EP in %s (got %d); falling back to stock all-gather.",
+                        SUPPORTED_PALLAS_AG3D_SIZES,
+                        ep,
+                    )
+            elif ep in SUPPORTED_AG2D_SIZES:
+                ag_op = build_subgroup_all_gather_op(mesh, EP_AXIS_NAME)
+                if ag_op is not None:
+                    set_subgroup_ag_op(ag_op, factor=ep)
+                    logger.info_once(
+                        "[MoE]: 2-stage TP=%d z->xy 2D all-gather armed.",
+                        ep,
+                    )
+                else:
+                    set_subgroup_ag_op(None)
+                    logger.warning_once(
+                        "[MoE]: 2-stage TP=%d all-gather topology check "
+                        "failed; falling back to stock all-gather.",
+                        ep,
+                    )
+            else:
+                set_subgroup_ag_op(None)
+                logger.warning_once(
+                    "[MoE]: TPU_SUBGROUP_ALL_GATHER only supports TP=EP in %s "
+                    "(got %d); falling back to stock all-gather.",
+                    SUPPORTED_AG2D_SIZES,
+                    ep,
+                )
+        if envs.TPU_PALLAS_3D_AR:
+            from vllm_torchtpu.distributed.pallas_all_reduce_3d import (
+                SUPPORTED_PALLAS_AR3D_SIZES,
+                build_pallas_3d_all_reduce_op,
+            )
+            from vllm_torchtpu.distributed.tpu_communicator import (
+                set_pallas_3d_ar_op,
+            )
+
+            if ep in SUPPORTED_PALLAS_AR3D_SIZES and _tp_matches_ep_group(
+                expected_size=ep
+            ):
+                ar_op = build_pallas_3d_all_reduce_op(mesh, EP_AXIS_NAME)
+                if ar_op is not None:
+                    tp_ranks = tuple(
+                        int(r) for r in parallel_state.get_tp_group().ranks
+                    )
+                    ar_min = envs.TPU_PALLAS_3D_AR_MIN_TOKENS
+                    ar_max = envs.TPU_PALLAS_3D_AR_MAX_TOKENS
+                    set_pallas_3d_ar_op(
+                        ar_op,
+                        tp_ranks,
+                        min_tokens=ar_min,
+                        max_tokens=ar_max,
+                    )
+                    logger.info_once(
+                        "[MoE]: pallas_3d_ar_bf16 armed "
+                        "(TP=%d, min_tokens=%d, max_tokens=%d).",
+                        ep,
+                        ar_min,
+                        ar_max,
+                    )
+                else:
+                    set_pallas_3d_ar_op(None)
+                    logger.warning_once(
+                        "[MoE]: pallas_3d_ar_bf16 topology check failed "
+                        "for TP=%d; falling back to stock all-reduce.",
+                        ep,
+                    )
+            else:
+                set_pallas_3d_ar_op(None)
+                logger.warning_once(
+                    "[MoE]: TPU_PALLAS_3D_AR skipped (TP=EP=%d, supported=%s, "
+                    "tp_matches_ep=%s).",
+                    ep,
+                    SUPPORTED_PALLAS_AR3D_SIZES,
+                    _tp_matches_ep_group(expected_size=ep),
+                )
+        return _build_op(
+            mesh,
+            activation,
+            None,
+            False,
+            False,
+            vmem_fraction,
+            reduce_output=False,
+        )
     return _build_op(
         mesh,
         activation,

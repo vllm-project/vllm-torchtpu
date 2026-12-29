@@ -477,3 +477,71 @@ def test_build_subgroup_op_wraps_shard_map_with_real_annotations(
     partials = np.arange(8 * 8 * 4, dtype=np.float32).reshape(8, 8, 4)
     got = np.asarray(captured["fn"](jnp.asarray(partials.reshape(64, 4))))
     assert np.array_equal(got, partials.sum(axis=0))
+
+
+def test_qwen3_5_tp_reduce_scatter_dim0_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+    calls: list[tuple[str, tuple[int, ...]]] = []
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim: calls.append(("stock", tuple(x.shape))) or x[: x.shape[0] // 8],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_op",
+        lambda x: calls.append(("subgroup", tuple(x.shape))) or x[: x.shape[0] // 8],
+    )
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_attn_op", None)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_moe_op", None)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_prequant_op", None)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_prefill_cond_op", None)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_divisor", 8)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_min_tokens", 0)
+    qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((16, 4)))
+    qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((4, 4)))
+    qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((9, 4)))
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_op", None)
+    qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((16, 4)))
+    assert calls == [
+        ("subgroup", (16, 4)),
+        ("stock", (4, 4)),
+        ("stock", (9, 4)),
+        ("stock", (16, 4)),
+    ]
+    calls.clear()
+    qwen3_5_patch.set_subgroup_rs_op(
+        lambda x: calls.append(("subgroup16", tuple(x.shape))) or x[: x.shape[0] // 16],
+        divisor=16,
+    )
+    try:
+        qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((32, 4)))
+        qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((16, 4)))
+        qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((24, 4)))
+    finally:
+        qwen3_5_patch.set_subgroup_rs_op(None)
+    assert calls == [
+        ("subgroup16", (32, 4)),
+        ("subgroup16", (16, 4)),
+        ("stock", (24, 4)),
+    ]
+    calls.clear()
+    qwen3_5_patch.set_subgroup_rs_op(
+        lambda x: calls.append(("a2a", tuple(x.shape))) or x[: x.shape[0] // 8],
+        divisor=8,
+        min_tokens=1024,
+    )
+    try:
+        qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((512, 4)))
+        qwen3_5_patch._tp_reduce_scatter_dim0(torch.zeros((1024, 4)))
+    finally:
+        qwen3_5_patch.set_subgroup_rs_op(None)
+    assert calls == [
+        ("stock", (512, 4)),
+        ("a2a", (1024, 4)),
+    ]

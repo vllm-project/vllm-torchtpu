@@ -503,3 +503,85 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def test_unreduced_overlap_routing_moe_guards_and_op_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPU_ROUTING_MOE_UNREDUCED accepts skip_final_all_reduce only under matching
+    marker + overlap flags, verifies EP==TP>1, identity mesh order, matching
+    TP/EP ranks, and passes reduce_output=False to _build_op."""
+
+    def _run_prebuild(
+        target_layer,
+        *,
+        tp: int = 2,
+        pp: int = 1,
+        dp: int = 1,
+        pcp: int = 1,
+        ep_order: tuple[int, ...] = (0, 1),
+        additional_config: dict | None = None,
+        build_op=None,
+    ):
+        mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+        vllm_cfg = SimpleNamespace(
+            additional_config=additional_config or {},
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tp,
+                pipeline_parallel_size=pp,
+                data_parallel_size=dp,
+                prefill_context_parallel_size=pcp,
+            ),
+        )
+        build_op = build_op or (lambda *_a, **_kw: "op")
+        with (
+            patch.object(
+                bridge, "get_current_vllm_config_or_none", return_value=vllm_cfg
+            ),
+            patch.object(bridge, "build_ep_mesh", return_value=mesh),
+            patch.object(bridge, "ep_mesh_index", return_value=0),
+            patch.object(bridge, "ep_rank_order", return_value=ep_order),
+            patch.object(bridge, "_build_op", side_effect=build_op),
+        ):
+            return bridge.prebuild_routing_moe(target_layer, activation="silu")
+
+    layer = _layer(
+        moe_config=_moe_config(skip_final_all_reduce=True),
+        _tpu_routing_moe_unreduced_overlap=True,
+    )
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_UNREDUCED", False),
+        pytest.raises(ValueError, match="reduces the MoE output itself"),
+    ):
+        _run_prebuild(layer)
+
+    seen: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(bridge, "get_ep_group", lambda: SimpleNamespace(ranks=[0, 1]))
+    monkeypatch.setattr(
+        bridge.parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(ranks=[0, 1]),
+    )
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_UNREDUCED", True),
+        patch.object(envs, "TPU_ATTN_MOE_OVERLAP", True),
+        patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", False),
+        patch.object(envs, "TPU_SUBGROUP_REDUCE_SCATTER", False),
+        patch.object(envs, "TPU_SUBGROUP_ALL_GATHER", False),
+        patch.object(envs, "TPU_PALLAS_3D_AR", False),
+    ):
+        _run_prebuild(
+            layer,
+            build_op=lambda *args, **kw: seen.append((args, kw)) or "op",
+        )
+        assert seen[-1][0][1:] == ("silu", None, False, False, None)
+        assert seen[-1][1] == {"reduce_output": False}
+
+        with pytest.raises(ValueError, match="EP == TP > 1"):
+            _run_prebuild(layer, tp=4)
+        with pytest.raises(ValueError, match="DP=PP=PCP=1"):
+            _run_prebuild(layer, dp=2)
+        with pytest.raises(ValueError, match="identity EP mesh order"):
+            _run_prebuild(layer, ep_order=(1, 0))
+        with pytest.raises(ValueError, match="mutually exclusive with remote scatter"):
+            _run_prebuild(layer, additional_config={"tpu_moe_remote_scatter": True})

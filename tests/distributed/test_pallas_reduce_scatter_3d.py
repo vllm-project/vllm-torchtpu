@@ -1922,3 +1922,134 @@ def test_rs3d_single_dma_sub8192_odd_row_scales_interpret(
     odd_rl2 = float(np.linalg.norm(odd_got - odd_want) / np.linalg.norm(odd_want))
     assert odd_cos > 0.999, f"odd_cos={odd_cos}"
     assert odd_rl2 < 0.03, f"odd_rl2={odd_rl2}"
+
+
+def test_quant_for_rs3d_prequant_int8_col_bf16_accuracy() -> None:
+    import torch
+
+    from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+    torch.manual_seed(0)
+    m_local, h = 8192, 8192
+    x = torch.randn((m_local, h), dtype=torch.bfloat16)
+    q, s_8h = qwen3_5_patch._quant_for_rs3d_prequant(x, "int8_col_bf16")
+    assert q.dtype == torch.int8
+    assert q.shape == (m_local, h)
+    assert s_8h.dtype == torch.bfloat16
+    assert s_8h.shape == (8, h)
+    assert torch.equal(s_8h, s_8h[:1, :].expand_as(s_8h))
+    deq = q.to(torch.bfloat16) * s_8h[:1, :]
+    rl2 = ((deq.float() - x.float()).norm() / x.float().norm()).item()
+    assert rl2 < 0.02, f"unexpected int8_col_bf16 rl2={rl2}"
+
+
+def test_quant_for_rs3d_prequant_int8_col_matches_op_contract() -> None:
+    import torch
+
+    from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+    n, m_loc, h = 8, 1024, 8192
+    x = torch.randn((n * m_loc, h), dtype=torch.bfloat16)
+    q, s_8h = qwen3_5_patch._quant_for_rs3d_prequant(x, "int8_col_bf16")
+    assert q.shape == (n * m_loc, h) and s_8h.shape == (8, h)
+    plan, _ = prs.make_rs3d_plan(_coords(n, (2, 2, 2)))
+    assert plan is not None
+    mesh = _abstract_ep_mesh(n)
+    with jax.sharding.use_abstract_mesh(mesh):
+        col_fn = jax.shard_map(
+            lambda x_q, x_s: prs.pallas_3d_reduce_scatter_jax(
+                x_q,
+                "ep",
+                plan,
+                double_buf_override=False,
+                fp8_wire_mode_override="int8_col_bf16",
+                x_wire_scale=x_s,
+            ),
+            mesh=mesh,
+            in_specs=(P("ep", None), P("ep", None)),
+            out_specs=P("ep", None),
+            check_vma=False,
+        )
+        exp = export.export(jax.jit(col_fn), platforms=("tpu",))(
+            jax.ShapeDtypeStruct((n * q.shape[0], q.shape[1]), jnp.int8),
+            jax.ShapeDtypeStruct((n * s_8h.shape[0], s_8h.shape[1]), jnp.bfloat16),
+        )
+    assert exp.out_avals[0].shape == (n * m_loc, h)
+    assert "pallas_3d_rs_fp8_int8_col_bf16_pq_n8" in exp.mlir_module()
+
+
+def test_tp_reduce_scatter_prefill_cond_prefers_mamba_dist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import torch
+
+    from vllm_torchtpu.models.vllm import qwen3_5_patch
+
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_op",
+        lambda x: (calls.append(("bf16", None)), x[:1])[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_attn_op",
+        lambda x: (calls.append(("bf16_attn", None)), x[:1])[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_moe_op",
+        lambda x: (calls.append(("bf16_moe", None)), x[:1])[1],
+    )
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_prequant_op", None)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_divisor", 8)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_min_tokens", 0)
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_prefill_cond_op",
+        lambda x, d: (calls.append(("cond", tuple(d.tolist()))), x[:1])[1],
+    )
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_prefill_cond_scope", "attn")
+
+    req_dist = torch.tensor([0, 2, 2], dtype=torch.int32)
+    mamba_dist = torch.tensor([2, 2, 2], dtype=torch.int32)
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: types.SimpleNamespace(
+            attn_metadata={
+                "l0": types.SimpleNamespace(
+                    request_distribution=req_dist,
+                    mamba_request_distribution=mamba_dist,
+                )
+            }
+        ),
+    )
+    x = torch.zeros((8, 128), dtype=torch.bfloat16)
+    qwen3_5_patch._tp_reduce_scatter_dim0(x, callsite="attn")
+    qwen3_5_patch._tp_reduce_scatter_dim0(x, callsite="moe")
+    assert calls == [("cond", (2, 2, 2)), ("bf16_moe", None)]
+
+    calls.clear()
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: types.SimpleNamespace(
+            attn_metadata={
+                "l0": types.SimpleNamespace(
+                    request_distribution=req_dist,
+                    mamba_request_distribution=None,
+                )
+            }
+        ),
+    )
+    qwen3_5_patch._tp_reduce_scatter_dim0(x, callsite="attn")
+    assert calls == [("cond", (0, 2, 2))]
+
+    calls.clear()
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: types.SimpleNamespace(attn_metadata=None),
+    )
+    qwen3_5_patch._tp_reduce_scatter_dim0(x, callsite="attn")
+    assert calls == [("bf16_attn", None)]
