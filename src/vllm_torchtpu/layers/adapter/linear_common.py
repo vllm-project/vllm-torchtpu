@@ -20,6 +20,9 @@ from vllm_torchtpu.kernels.quantized_matmul.buffered import (
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_mlp as fp8_swiglu_mlp_jax,
 )
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    fp8_swiglu_mlp_pair,
+)
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 # Some layers have their `.weight` read raw -- bypassing the linear method's
@@ -249,6 +252,81 @@ def get_fp8_swiglu_mlp_op(limit: float) -> Callable:
             )
             _fp8_swiglu_mlp_ops[limit] = op
         return _fp8_swiglu_mlp_ops[limit]
+
+
+# One op per limit for every layer and token bucket; never evicted, or a
+# rebuilt op would re-register the same op name while serving.
+@functools.cache
+def fp8_swiglu_mlp_pairs_op(
+    limit: float, mesh: Mesh, chip_pairs: tuple[tuple[int, int], ...]
+) -> Callable:
+    """Torch op ``(x, w13, s13, w2, s2, rank [1, 1]) -> fp8_swiglu_mlp(x, ...)``
+    over the 1-D ``mesh``, with each chip's two ranks splitting decode-sized
+    steps (``fp8_swiglu_mlp_pair``). ``rank`` is the rank's mesh index and
+    ``chip_pairs[r]`` (mesh index r's chip-mate, r's half). Every rank calls
+    it in the same order. Build it before tracing."""
+    specs, out_spec = _mlp_pairs_specs(mesh)
+
+    # jax_op reads the annotations.
+    def mlp_pairs(
+        x: jax.Array,
+        w13: jax.Array,
+        s13: jax.Array,
+        w2: jax.Array,
+        s2: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return fp8_swiglu_mlp_pairs(
+            x, w13, s13, w2, s2, rank, mesh=mesh, chip_pairs=chip_pairs, limit=limit
+        )
+
+    tag = f"{limit:g}".replace(".", "p").replace("-", "m")
+    op = pallas.jax_op(
+        f"pallas::fp8_swiglu_mlp_pairs_limit_{tag}",
+        mlp_pairs,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_spec,
+    )
+    op.register_fake(
+        lambda x, w13, s13, w2, s2, rank: x.new_empty((x.shape[0], w2.shape[1]))
+    )
+    return op
+
+
+def _mlp_pairs_specs(mesh: Mesh):
+    """(input specs, output spec) of ``fp8_swiglu_mlp_pairs``: every operand
+    is the ranks' shards stacked on the mesh axis; the 1-D scales stay 1-D,
+    which needs no relayout before the kernel ([1, n] compiled to a reduce)."""
+    axis = mesh.axis_names[0]
+    rows, flat = P(axis, None), P(axis)
+    return (rows, rows, flat, rows, flat, rows), rows
+
+
+def fp8_swiglu_mlp_pairs(
+    x: jax.Array,
+    w13: jax.Array,
+    s13: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    rank: jax.Array,
+    *,
+    mesh: Mesh,
+    chip_pairs: tuple[tuple[int, int], ...],
+    limit: float,
+) -> jax.Array:
+    """``fp8_swiglu_mlp_pairs_op``'s computation on the ranks' stacked shards
+    (``rank``: [ranks, 1] mesh indices)."""
+    specs, out_spec = _mlp_pairs_specs(mesh)
+
+    def local(x, w13, s13, w2, s2, rank):
+        return fp8_swiglu_mlp_pair(
+            x, w13, s13, w2, s2, rank.reshape(-1), chip_pairs=chip_pairs, limit=limit
+        )
+
+    return jax.shard_map(
+        local, mesh=mesh, in_specs=specs, out_specs=out_spec, check_vma=False
+    )(x, w13, s13, w2, s2, rank)
 
 
 def fp8_swiglu_mlp(

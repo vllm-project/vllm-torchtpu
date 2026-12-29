@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
     TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
@@ -543,6 +544,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel reads from VMEM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
+    ),
+    # DP>1 / EP / TP1: in steps of up to 32 tokens per rank of the target
+    # model and of a lockstep draft, each chip's two TensorCores split the FP8
+    # shared expert: each runs half of the gate/up and half of the down
+    # weight windows for both cores' rows, so a core streams half of the
+    # weights (fused_shared_expert_pair). Same outputs as the per-core
+    # kernel. Every rank must run the same token bucket.
+    "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

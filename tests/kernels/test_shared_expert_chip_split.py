@@ -156,6 +156,18 @@ def test_pairs_match_single_core(rows, pattern):
             functools.partial(paired, chip_pairs=relabelled), x, *weights, rank
         )
         differ["relabelled"] = int(np.sum(bits != np.asarray(flipped.view(jnp.uint16))))
+        # The served op's own sharding: [ranks, 1] mesh indices, 1-D scales.
+        from vllm_torchtpu.layers.adapter import linear_common
+
+        op_path = jax.jit(
+            functools.partial(
+                linear_common.fp8_swiglu_mlp_pairs,
+                mesh=mesh,
+                chip_pairs=pairs,
+                limit=LIMIT,
+            )
+        )(x, *weights, rank.reshape(WORLD, 1))
+        differ["op_path"] = int(np.sum(bits != np.asarray(op_path.view(jnp.uint16))))
         # A kernel that put a core's rows in its mate's slot, or swapped the
         # halves' columns, would fail these checks: both differ here.
         assert np.any(np.asarray(_mates_swapped(want, pairs, rows)) != np.asarray(want))

@@ -111,9 +111,17 @@ class DeepseekV4MLP(nn.Module):
         # isolated, the projection is free to run while the MoE layer waits
         # on its routing all-gather.
         self.isolate_output = not reduce_results
+        # The one-kernel form split with the chip-mate (``pair_chip_mate``).
+        self._pairs_op = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fused_form_mismatch() is None:
+        if self._pairs_op is not None:
+            w13, s13, w2, s2, _ = self.fused_operands()
+            out = self._pairs_op(
+                x.reshape(-1, x.shape[-1]), w13, s13, w2, s2, self._pair_rank
+            )
+            x = out.reshape(*x.shape[:-1], w2.shape[1])
+        elif self._fused_form_mismatch() is None:
             # One op computes all three modules (bitwise); it runs as a single
             # kernel at the token counts the kernel is tuned for.
             from vllm_torchtpu.layers.adapter.linear_common import fp8_swiglu_mlp
@@ -160,6 +168,23 @@ class DeepseekV4MLP(nn.Module):
                 "and beta 0"
             )
         return None
+
+    def pair_chip_mate(
+        self, mesh, chip_pairs: tuple[tuple[int, int], ...], rank: int
+    ) -> None:
+        """Split decode-sized steps of the one-kernel form with the chip-mate
+        (``linear_common.fp8_swiglu_mlp_pairs_op``): ``rank`` is this rank's
+        index in the 1-D ``mesh``, whose ranks must all run this layer at the
+        same token count. Call once the weights are processed."""
+        from vllm_torchtpu.layers.adapter.linear_common import fp8_swiglu_mlp_pairs_op
+
+        w13, *_, limit = self.fused_operands()
+        self._pairs_op = fp8_swiglu_mlp_pairs_op(float(limit), mesh, chip_pairs)
+        self.register_buffer(
+            "_pair_rank",
+            torch.tensor([[rank]], dtype=torch.int32, device=w13.device),
+            persistent=False,
+        )
 
     def fused_operands(
         self,

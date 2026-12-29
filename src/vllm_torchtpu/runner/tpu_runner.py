@@ -5142,6 +5142,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_vocab_parallel_logits()
         self._init_output_projection_pairs()
         self._init_q_projection_pairs()
+        self._init_shared_expert_pairs()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -7618,14 +7619,22 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT"
             ).pair_q_projections()
 
+    def _init_shared_expert_pairs(self) -> None:
+        if envs.TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT:
+            self._lockstep_deepseek_v41(
+                "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT"
+            ).pair_shared_experts()
+
     def _init_draft_projection_pairs(self, draft_model) -> None:
-        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT and TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
-        for the draft's DeepSeek-V4.1 attention layers, when every lockstep
-        rank runs the draft forward at the same token bucket (a draft with EP
-        collectives)."""
+        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT, TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
+        and TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT for the draft's DeepSeek-V4.1
+        attention layers and one-kernel FP8 shared experts, when every
+        lockstep rank runs the draft forward at the same token bucket (a
+        draft with EP collectives)."""
         split_o = envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT
         split_q = envs.TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
-        if not (split_o or split_q):
+        split_shared = envs.TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT
+        if not (split_o or split_q or split_shared):
             return
         drafter = self._async_drafter
         if not (isinstance(drafter, DFlashProposer) and drafter._dp_lockstep_sharded()):
@@ -7651,6 +7660,18 @@ class TPUModelRunner(GPUModelRunner):
             len(paired_o),
             len(paired_q),
         )
+        if split_shared:
+            from vllm_torchtpu.models.vllm.deepseek_v4.layers import DeepseekV4MLP
+            from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import pair_mlps
+
+            pair_mlps(
+                [
+                    module
+                    for module in draft_model.modules()
+                    if isinstance(module, DeepseekV4MLP)
+                    and module._fused_form_mismatch() is None
+                ]
+            )
 
     def _lockstep_deepseek_v41(self, flag: str):
         """The DeepSeek-V4.1 model, for a flag whose collectives every EP

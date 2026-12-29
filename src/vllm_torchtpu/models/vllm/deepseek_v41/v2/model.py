@@ -28,6 +28,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 )
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.deepseek_v4.layers import DeepseekV4MLP
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common.mhc import (
@@ -1639,6 +1640,20 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     module_direct_call.install(type(stage))
 
 
+def pair_mlps(mlps) -> None:
+    """Split each of ``mlps`` (DeepseekV4MLP layers in the one-kernel FP8
+    form, run by every EP rank in lockstep) with the chip-mate over the EP
+    mesh (TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT)."""
+    from ..common.chip_groups import ep_mesh_and_chip_groups
+    from .csa2_adapter import chip_pair_rank, chip_pair_table
+
+    mesh, groups = ep_mesh_and_chip_groups()
+    pairs, rank = chip_pair_table(), chip_pair_rank()
+    for mlp in mlps:
+        mlp.pair_chip_mate(mesh, pairs, rank)
+    logger.info("[DSV41] %d shared experts split over chip pairs %s", len(mlps), groups)
+
+
 class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
     model_cls = DeepseekV41Model
 
@@ -1751,6 +1766,39 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         ):
             return self._logits_head(hidden_states, weight)
         return super().compute_logits(hidden_states)
+
+    def pair_shared_experts(self) -> None:
+        """TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT: split every layer's decode-step
+        FP8 shared expert with the chip-mate; the runner calls this once the
+        weights are processed."""
+        model = self.model
+        mlps = [
+            module
+            for layer in islice(model.layers, model.start_layer, model.end_layer)
+            for module in layer.modules()
+            if isinstance(module, DeepseekV4MLP)
+        ]
+        for mlp in mlps:
+            mismatch = mlp._fused_form_mismatch()
+            if mismatch is not None:
+                raise ValueError(
+                    "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT=1 needs the one-kernel "
+                    f"shared expert: {mismatch}"
+                )
+        # A fused EP op that computes the shared expert itself
+        # (MOE_FUSED_EP_PUSH_SHARED_EXPERT) never calls the module's forward.
+        if any(
+            getattr(getattr(module, "quant_method", None), "shared_expert_limit", None)
+            is not None
+            for layer in islice(model.layers, model.start_layer, model.end_layer)
+            for module in layer.modules()
+        ):
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT=1 splits the shared expert "
+                "module, which the fused EP op computes in-op here; set "
+                "MOE_FUSED_EP_PUSH_SHARED_EXPERT=0 or leave the split off"
+            )
+        pair_mlps(mlps)
 
     def forward(self, *args, **kwargs):
         # Materialize upstream's persistent history outside the compiled model.
