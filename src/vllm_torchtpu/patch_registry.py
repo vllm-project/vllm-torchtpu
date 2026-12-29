@@ -339,6 +339,7 @@ PATCHES = (
         model_config=True,
         vllm_config=True,
     ),
+    # Ray data-parallel actors.
     # TODO(https://github.com/vllm-project/vllm/issues/77446):
     # Remove the rebind once pinned vLLM runs a platform setup hook in dense
     # and MoE Ray actors before DP reconfiguration and device selection,

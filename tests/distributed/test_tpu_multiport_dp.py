@@ -411,11 +411,7 @@ def test_registration_lets_core_indexed_device_ids_through(
     additional = ON if flag else {}
     if flag:
         assert _resolve_device_ids([4, 5], additional) == [4, 5]
-        assert (
-            TpuPlatform.device_control_env_var
-            == Platform.device_control_env_var
-            == "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
-        )
+        assert TpuPlatform.device_control_env_var == Platform.device_control_env_var
     else:
         with pytest.raises(ValueError, match="out of range"):
             _resolve_device_ids([4, 5], additional)

@@ -152,11 +152,11 @@ Known limitations:
 - Dense actors reduce their DP width to one. The executor may need the
   original `TORCH_TPU_DP_SIZE` to compute slice geometry. A stale value can
   also give MoE engines the wrong geometry.
-- Ray DP does not support `tpu_multiport_dp`. It requires a dictionary for
-  `additional_config` to carry the driver's EP decision. Custom
-  `SupportsCompileFactors` objects cannot carry it. The boolean key
-  `_tpu_ep_device_control` is reserved for internal use. Leave it unset,
-  since reactivation preserves an existing value.
+- Ray DP does not support `tpu_multiport_dp`.
+- Ray DP requires a dictionary for `additional_config` to carry the driver's
+  EP decision. Custom `SupportsCompileFactors` objects cannot carry it.
+- The boolean key `_tpu_ep_device_control` is reserved for internal use.
+  Leave it unset, since reactivation preserves an existing value.
 
 ## Multi-Slice Ray Clusters
 

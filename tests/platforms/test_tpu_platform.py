@@ -39,6 +39,7 @@ from vllm.config import (
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
 from vllm.model_executor.layers.attention import Attention
+from vllm.platforms.interface import Platform
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
@@ -425,9 +426,7 @@ class TestTpuPlatform:
             ):
                 TpuPlatform.check_and_update_config(config)
             assert TpuPlatform.device_control_env_var == (
-                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
-                if restore_ep
-                else "TPU_VISIBLE_CHIPS"
+                Platform.device_control_env_var if restore_ep else "TPU_VISIBLE_CHIPS"
             )
         else:
             ray_actor_registry.apply("platform_activation", vllm_config=config)
@@ -475,9 +474,7 @@ class TestTpuPlatform:
 
         def init(*args, **kwargs):
             expected = (
-                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
-                if restore_ep
-                else "TPU_VISIBLE_CHIPS"
+                Platform.device_control_env_var if restore_ep else "TPU_VISIBLE_CHIPS"
             )
             assert TpuPlatform.device_control_env_var == expected
             record("init")(*args, **kwargs)
@@ -506,9 +503,7 @@ class TestTpuPlatform:
             # Without the driver's decision, use the actor's default backend.
             del config.additional_config[TPU_EP_DEVICE_CONTROL_KEY]
             ray_dp_actor._setup_actor(config)
-            assert TpuPlatform.device_control_env_var == (
-                "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
-            )
+            assert TpuPlatform.device_control_env_var == Platform.device_control_env_var
 
     @pytest.mark.parametrize("is_moe", [False, True])
     def test_ray_dp_manager_selects_tpu_actor(self, ray_actor_registry, is_moe):

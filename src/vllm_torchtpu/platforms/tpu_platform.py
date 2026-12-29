@@ -1068,7 +1068,7 @@ class TpuPlatform(Platform):
 
     @classmethod
     def _configure_ep_device_control(cls) -> None:
-        cls.device_control_env_var = "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+        cls.device_control_env_var = Platform.device_control_env_var
 
     @classmethod
     def _prepare_singlehost_tpu_env(cls, world_size: int) -> None:
