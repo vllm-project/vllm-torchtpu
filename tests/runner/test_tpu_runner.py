@@ -90,6 +90,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.spec_decode import proposer_registry
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -876,6 +877,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -919,6 +921,7 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -940,8 +943,9 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
 
     TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
 
-    # R decoders plus the mixed extras (one, then two prefill requests).
-    assert len(new_reqs) == R + 3
+    # R decoders plus the mixed extras: one, then two prefill requests at the
+    # full step, then one filling each smaller target bucket (32, 64, 128).
+    assert len(new_reqs) == R + 6
     flat = [i for r in new_reqs for ids in r.block_ids for i in ids]
     assert len(set(flat)) == len(flat)
     assert min(flat) >= 1 and max(flat) < runner.kv_cache_config.num_blocks
@@ -1056,6 +1060,9 @@ def test_dflash_proposer_cls_rejects_unsupported_and_mixed_dflash2(archs):
 
 
 def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
+    # The shared proposers only: a model directory's register() may have
+    # added factories in this process.
+    monkeypatch.setattr(proposer_registry, "_FACTORIES", {})
     monkeypatch.setattr(tpu_runner, "RejectionSampler", MagicMock())
     dflash_cls = MagicMock()
     dflash2_cls = MagicMock()
@@ -5931,6 +5938,7 @@ def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -6043,6 +6051,7 @@ def _glue_runner(
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
         _token_lookback=None,
+        drafter=None,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
     # padded to a token bucket.
@@ -6083,9 +6092,10 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
         warmed_subtract.add(("packed", *_shapes(packed), num_seq, *_shapes(*args)))
         return packed[:num_seq], packed[num_seq:]
 
-    def record_extract(*args):
-        warmed_extract.add(_shapes(*args))
-        return args[1]
+    def record_extract(input_ids, logits_indices, target_logits_indices, skipped_id):
+        # `skipped_id` is the drafter's token id or None, not a tensor.
+        warmed_extract.add(_shapes(input_ids, logits_indices, target_logits_indices))
+        return logits_indices
 
     monkeypatch.setattr(
         tpu_runner, "compiled_subtract_num_rejected_tokens", record_subtract
@@ -6093,6 +6103,19 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
     monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
     monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
     return warmed_subtract, warmed_extract
+
+
+def test_skipped_draft_token_id_is_the_dflash_drafters():
+    """Only a `DFlashProposer` declares a token for the drafts it skips: the
+    runner reads it there, and reads none without one."""
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    runner = SimpleNamespace(drafter=drafter)
+    assert tpu_runner._skipped_draft_token_id(runner) is None
+    drafter.skipped_draft_token_id = 7
+    assert tpu_runner._skipped_draft_token_id(runner) == 7
+    for other in (None, Eagle3Proposer.__new__(Eagle3Proposer)):
+        runner = SimpleNamespace(drafter=other)
+        assert tpu_runner._skipped_draft_token_id(runner) is None
 
 
 def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
@@ -6309,3 +6332,24 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         TPUModelRunner.load_model(runner)
         assert events == [*loaded, "load_model"]
         assert runner._dp_vocab_logits is (over_dp and not speculative)
+
+
+def test_mixed_warmup_fills_each_smaller_target_bucket():
+    """Beside the mixed step that fills the token budget, the warm-up runs
+    one whose prefill fills each smaller target bucket, so a bucketed
+    drafter's input programs meet every target bucket."""
+    runner = SimpleNamespace(num_tokens_paddings=[16, 32, 64, 128, 256, 512, 1024])
+    full = 1024 - 8
+    assert tpu_runner._smaller_mixed_prefills(runner, 8, 16, full) == [
+        [24],
+        [56],
+        [120],
+        [248],
+        [504],
+    ]
+    # A prefill shorter than the shortest prompt fills no bucket.
+    assert tpu_runner._smaller_mixed_prefills(runner, 8, 64, full) == [
+        [120],
+        [248],
+        [504],
+    ]

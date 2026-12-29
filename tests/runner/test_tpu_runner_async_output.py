@@ -158,6 +158,26 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "extract_draft_token_ids",
+    [extract_draft_token_ids, compiled_extract_draft_token_ids],
+    ids=["eager", "compiled"],
+)
+def test_extract_draft_token_ids_reads_skipped_drafts_as_none(
+    device, extract_draft_token_ids
+):
+    input_ids = torch.tensor([10, 7, 12, 7], dtype=torch.int32, device=device)
+    logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    target_logits_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+
+    out = extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices, skipped_id=7
+    )
+
+    assert out.tolist() == [-1, 12, -1]
+
+
+@pytest.mark.tpu_test
 def test_compute_num_rejected(device):
     # K=3. req0: 3 accepted + bonus (4 valid) -> 0 rejected; req1: 1 accepted +
     # bonus (2 valid) -> 2; req2: bonus only (1 valid) -> 3.

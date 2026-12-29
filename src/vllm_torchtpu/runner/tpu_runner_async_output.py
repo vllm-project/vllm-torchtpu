@@ -381,11 +381,18 @@ def extract_draft_token_ids(
     input_ids: torch.Tensor,
     logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
+    skipped_id: int | None = None,
 ) -> torch.Tensor:
     """Gather the draft tokens the target just verified, from the (post-async-
     substitution) device ``input_ids``.
+
+    A draft equal to ``skipped_id`` (a drafter's mark for a draft it does not
+    want verified) becomes -1, which the rejection samplers read as no draft.
     """
-    return input_ids[logits_indices[target_logits_indices + 1]]
+    drafts = input_ids[logits_indices[target_logits_indices + 1]]
+    if skipped_id is None:
+        return drafts
+    return torch.where(drafts == skipped_id, -1, drafts)
 
 
 # The async-spec glue around the verify forward, compiled on TPU so each is one
@@ -470,6 +477,7 @@ def compiled_extract_draft_token_ids(
     input_ids: torch.Tensor,
     logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
+    skipped_id: int | None = None,
 ) -> torch.Tensor:
     """`extract_draft_token_ids`, as one compiled program on TPU."""
     fn = (
@@ -477,7 +485,7 @@ def compiled_extract_draft_token_ids(
         if input_ids.device.type == "tpu"
         else extract_draft_token_ids
     )
-    return fn(input_ids, logits_indices, target_logits_indices)
+    return fn(input_ids, logits_indices, target_logits_indices, skipped_id)
 
 
 def compute_num_rejected(

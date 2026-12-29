@@ -11,18 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Optional model-owned EAGLE/MTP draft proposer, keyed on the draft architecture.
+"""Optional model-owned draft proposer, keyed on the draft architecture.
 
-A model directory that keeps its own copy of the draft proposer registers a
-factory for its draft model's architectures; the runner asks for one where it
-builds the EAGLE/MTP proposer. With no registration (the default) the selection
-returns None and the runner builds the shared `Eagle3Proposer` as before.
+A model directory that keeps its own draft proposer registers a factory for
+its draft model's architectures; the runner asks for one where it builds the
+EAGLE/MTP proposer (`build_draft_proposer`) and the DFlash one
+(`build_dflash_proposer`). With no registration (the default) the selection
+returns None and the runner builds the shared proposer as before.
 
 The factory is called as `factory(runner, vllm_config)` and must return a
-drop-in replacement for `Eagle3Proposer`: the runner type-checks its drafter,
-so the replacement subclasses it (checked at startup). Beyond the methods,
-shared code reads or writes these `Eagle3Proposer` attributes, so a
-replacement must keep them with the same meaning:
+drop-in replacement for the shared proposer: the runner type-checks its
+drafter, so the replacement subclasses `Eagle3Proposer` (EAGLE/MTP) or
+`DFlashProposer` (DFlash), checked at startup. Beyond the methods, shared
+code reads or writes these `Eagle3Proposer` attributes, so a replacement must
+keep them with the same meaning (a `DFlashProposer` keeps the same names but
+`draft_vllm_config`):
 
 - `draft_vllm_config` (set by `load_model`): its
   `compilation_config.compile_sizes` are the draft's compiled buckets
@@ -41,6 +44,10 @@ replacement must keep them with the same meaning:
   runner's KV transfer include;
 - `draft_chunks` (written by the runner): the per-chunk draft inputs of the
   step, set before the forward and cleared after the spec-decode warmup.
+
+The runner also reads `DFlashProposer.skipped_draft_token_id`: the token a
+DFlash replacement writes in place of a draft it doesn't want verified (None,
+the default, skips none).
 """
 
 from __future__ import annotations
@@ -54,14 +61,17 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 logger = init_logger(__name__)
 
-# Imports nothing at module load (vLLM and `Eagle3Proposer` only under
+# Imports nothing at module load (vLLM and the proposers only under
 # TYPE_CHECKING), so a model directory's import-free `register()` can call
 # `register_draft_proposer`.
-DraftProposerFactory = Callable[["TPUModelRunner", "VllmConfig"], "Eagle3Proposer"]
+DraftProposerFactory = Callable[
+    ["TPUModelRunner", "VllmConfig"], "Eagle3Proposer | DFlashProposer"
+]
 
 _FACTORIES: dict[str, DraftProposerFactory] = {}
 
@@ -97,14 +107,15 @@ def register_draft_proposer(
 def select_draft_proposer(vllm_config: VllmConfig) -> DraftProposerFactory | None:
     """The factory registered for the draft model's architecture, else None.
 
-    Only called for EAGLE/MTP, whose speculative config always has a draft
-    model config; a missing one fails loudly.
+    Only called with a draft model config: EAGLE/MTP always has one (a
+    missing one fails loudly), and `build_dflash_proposer` doesn't look up a
+    DFlash config without one.
     """
     if not _FACTORIES:
         return None
     spec = vllm_config.speculative_config
     assert spec is not None and spec.draft_model_config is not None, (
-        "EAGLE/MTP speculative decoding needs a draft model config"
+        "EAGLE/MTP and DFlash speculative decoding need a draft model config"
     )
     # vLLM resolves the draft model to one architecture; key on that one, as
     # the block size utils do, so the proposer matches the loaded model.
@@ -123,14 +134,48 @@ def build_draft_proposer(
     # Imported here: it pulls in torch, vLLM and torch_tpu.
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
+    drafter = _build_registered(runner, vllm_config, Eagle3Proposer)
+    return Eagle3Proposer(runner, vllm_config) if drafter is None else drafter
+
+
+def build_dflash_proposer(
+    runner: TPUModelRunner,
+    vllm_config: VllmConfig,
+    default: type[DFlashProposer],
+) -> DFlashProposer:
+    """Build the DFlash proposer: the registered one, else `default`.
+
+    The runner sizes the token padding for the draft forward, replays the
+    draft on idle data-parallel ranks and hands the draft context over to a
+    disaggregated decode instance only for an `isinstance(drafter,
+    DFlashProposer)`, so a factory that returns anything else is rejected
+    here, at startup.
+    """
+    # Imported here: it pulls in torch, vLLM and torch_tpu.
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    spec = vllm_config.speculative_config
+    # A DFlash config without a draft model config has no architecture that a
+    # registered factory could match.
+    if spec is None or spec.draft_model_config is None:
+        return default(runner, vllm_config)
+    drafter = _build_registered(runner, vllm_config, DFlashProposer)
+    return default(runner, vllm_config) if drafter is None else drafter
+
+
+def _build_registered[P](
+    runner: TPUModelRunner, vllm_config: VllmConfig, base: type[P]
+) -> P | None:
+    """The registered factory's proposer, which must subclass `base`, or None
+    when no factory is registered for the draft architecture."""
     factory = select_draft_proposer(vllm_config)
     if factory is None:
-        return Eagle3Proposer(runner, vllm_config)
+        return None
     drafter = factory(runner, vllm_config)
-    if not isinstance(drafter, Eagle3Proposer):
+    if not isinstance(drafter, base):
         raise TypeError(
             f"draft proposer factory {factory!r} returned "
-            f"{type(drafter).__name__}, which does not subclass Eagle3Proposer"
+            f"{type(drafter).__name__}, which does not subclass {base.__name__}"
         )
     logger.info(
         "Draft proposer: %s.%s (registered)",
