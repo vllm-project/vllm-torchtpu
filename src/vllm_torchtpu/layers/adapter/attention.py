@@ -1462,6 +1462,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
+        layer_any: Any = layer
         return _forward_with_dcp(
             layer=layer,
             query=query,
@@ -1474,7 +1475,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
             dcp_world_size=self.dcp_world_size,
-            dcp_rank=layer.dcp_rank,
+            dcp_rank=layer_any.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
         )
@@ -1726,7 +1727,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 if hasattr(layer, "register_buffer"):
                     layer.register_buffer("dcp_rank", rank_buf, persistent=False)
                 else:
-                    layer.dcp_rank = rank_buf
+                    layer_any: Any = layer
+                    layer_any.dcp_rank = rank_buf
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
