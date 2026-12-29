@@ -114,6 +114,12 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tracing.kv_transfer_tracer import (
+    SchedulerKVTransferTracer,
+    TPUConnectorWorkerMetadata,
+    WorkerKVTransferTracer,
+    poll_engine_stats,
+)
 from vllm_torchtpu.utils import min_over_group, record_fence_event, synchronize_tensors
 
 logger = init_logger(__name__)
@@ -1042,7 +1048,9 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.update_connector_output(connector_output)
 
-    def build_connector_worker_meta(self) -> RaidenSendResults | None:
+    def build_connector_worker_meta(
+        self,
+    ) -> RaidenSendResults | TPUConnectorWorkerMetadata | None:
         assert self.connector_worker is not None, (
             "Raiden worker metadata must be collected from the worker role"
         )
@@ -1128,6 +1136,16 @@ class TPURaidenConnectorScheduler:
         self._stage3_block_tables: dict[str, list[list[int]]] = {}
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
+        self._kv_tracer_impl = SchedulerKVTransferTracer()
+
+    @property
+    def _kv_tracer(self) -> SchedulerKVTransferTracer:
+        # Lazy init keeps object.__new__(TPURaidenConnectorScheduler) tests working.
+        tracer = self.__dict__.get("_kv_tracer_impl")
+        if tracer is None:
+            tracer = SchedulerKVTransferTracer()
+            self.__dict__["_kv_tracer_impl"] = tracer
+        return tracer
 
     def _stage3_handoff_prefix(self, request: "Request") -> int:
         """Use a positive decode checkpoint that preserves all multimodal items."""
@@ -1549,6 +1567,13 @@ class TPURaidenConnectorScheduler:
             group_block_ids=group_block_ids,
             skip_tokens=skip_tokens,
         )
+        self._kv_tracer.register_load(
+            request,
+            uuid=uuid,
+            local_block_ids=local_block_ids,
+            peer=src_controller_address,
+            is_inline_load=dist_utils.get_raiden_inline_load(),
+        )
         params["_remote_kv_processed"] = True
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
@@ -1622,6 +1647,15 @@ class TPURaidenConnectorScheduler:
             src_parallelism=params["src_parallelism"],
             fail_only=True,
         )
+        self._kv_tracer.register_load(
+            request,
+            uuid=params["uuid"],
+            local_block_ids=local_block_ids,
+            peer=params["src_controller_address"],
+            fail_only=True,
+            is_inline_load=dist_utils.get_raiden_inline_load(),
+            fail_reason=reason,
+        )
         params["_remote_kv_processed"] = True
 
     def _enqueue_stage3_release(
@@ -1686,6 +1720,10 @@ class TPURaidenConnectorScheduler:
             self.reqs_to_load = {}
         if self.reqs_to_release:
             meta.reqs_to_release, self.reqs_to_release = self.reqs_to_release, {}
+        meta.sampled_req_ids = self._kv_tracer.take_sampled_req_ids(
+            is_producer=self.is_producer,
+            active_metas=meta.reqs_to_send if self.is_producer else meta.reqs_to_load,
+        )
         return meta
 
     def _stage3_register_ahead(self, scheduler_output: SchedulerOutput) -> None:
@@ -1710,6 +1748,7 @@ class TPURaidenConnectorScheduler:
             if uuid is not None:
                 self._stage3_finished_sends.pop(req_id, None)
                 self.reqs_to_release[req_id] = uuid
+                self._kv_tracer.discard_send(req_id, uuid)
         computed_before: dict[str, int] = {}
         tables = self._stage3_block_tables
         for new_req in scheduler_output.scheduled_new_reqs:
@@ -1778,6 +1817,7 @@ class TPURaidenConnectorScheduler:
             if record is not None and record[0] == early_uuid:
                 del self._stage3_finished_sends[req_id]
             self.reqs_to_release[req_id] = early_uuid
+            self._kv_tracer.discard_send(req_id, early_uuid)
         return delay_free_blocks, params
 
     def _request_finished_stage3(
@@ -2080,6 +2120,9 @@ class TPURaidenConnectorScheduler:
             ),
             registered_ahead=ahead,
         )
+        self._kv_tracer.register_send(
+            request, uuid=uuid, num_blocks=len(normalized_ids)
+        )
         params: dict[str, Any] = {
             "req_id": request.request_id,
             "uuid": uuid,
@@ -2116,6 +2159,14 @@ class TPURaidenConnectorScheduler:
         return True, params
 
     def update_connector_output(self, connector_output: Any) -> None:
+        active_send_uuids = {
+            req_id: self._stage3_finished_sends[req_id][0]
+            for req_id in (connector_output.finished_sending or ())
+            if req_id in self._stage3_finished_sends
+        }
+        self._kv_tracer.finalize_from_output(
+            connector_output, active_send_uuids=active_send_uuids
+        )
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
 
@@ -2159,6 +2210,7 @@ class TPURaidenConnectorWorker:
         self._pd_send_results = (
             RaidenSendResults() if send_completion_enabled(vllm_config) else None
         )
+        self._kv_tracer_impl = WorkerKVTransferTracer()
         self._pending_failed_recving: set[str] = set()
         self._pending_failed_block_ids: set[int] = set()
         self.runner: TPUModelRunner | None = None
@@ -2320,6 +2372,15 @@ class TPURaidenConnectorWorker:
             self.tp_size,
             self.dp_rank,
         )
+
+    @property
+    def _kv_tracer(self) -> WorkerKVTransferTracer:
+        # Lazy init keeps object.__new__(TPURaidenConnectorWorker) tests working.
+        tracer = self.__dict__.get("_kv_tracer_impl")
+        if tracer is None:
+            tracer = WorkerKVTransferTracer()
+            self.__dict__["_kv_tracer_impl"] = tracer
+        return tracer
 
     def _get_raiden_stats(self):
         # Drain buffered metrics from the Raiden C++ library when buffered
@@ -3551,6 +3612,7 @@ class TPURaidenConnectorWorker:
         report_completion: bool = True,
     ) -> None:
         engine = self._ensure_raiden_transfer_engine()
+        self._kv_tracer.record_metadata(metadata, is_producer=self.is_producer)
         if self.is_producer:
             if self._stage3_send_park_enabled:
                 self._process_send_load_parked(metadata)
@@ -4199,6 +4261,7 @@ class TPURaidenConnectorWorker:
                 # controller lookup sees the complete source unit set, and are
                 # terminal immediately with no native transfer to wait for.
                 self._stage3_send_outcomes.setdefault(req_id, "done")
+                self._kv_tracer.mark_empty_send(req_id, uuid)
             logger.info(
                 "%s",
                 json.dumps(
@@ -4337,6 +4400,10 @@ class TPURaidenConnectorWorker:
         self._failed_recving.add(req_id)
         self._failed_block_ids.update(block_ids)
         self._stage3_terminal_loads.add(req_id)
+        if self._kv_tracer.is_recv_sampled(req_id):
+            self._kv_tracer.record_recv_failure(
+                req_id, transfer_rank=self._local_raiden_transfer_rank()
+            )
 
     def _clear_stage3_draining_cancelled_load(self, req_id: str) -> None:
         self._stage3_draining_cancelled_loads.pop(req_id, None)
@@ -4770,6 +4837,14 @@ class TPURaidenConnectorWorker:
                     if req_id not in self._stage3_reported_sends
                 }
             )
+        if outcomes and self._kv_tracer.has_sampled():
+            transfer_rank = self._local_raiden_transfer_rank()
+            for req_id, outcome in outcomes.items():
+                reg = self._stage3_registered_sends.get(req_id)
+                if reg is not None and req_id not in self._stage3_reported_sends:
+                    self._kv_tracer.record_send_outcome(
+                        req_id, int(reg.uuid), outcome, transfer_rank=transfer_rank
+                    )
         done = {r for r, outcome in outcomes.items() if outcome == "done"}
         failed = {r for r, outcome in outcomes.items() if outcome == "failed"}
         cancelled = {r for r, outcome in outcomes.items() if outcome == "cancelled"}
@@ -4837,6 +4912,9 @@ class TPURaidenConnectorWorker:
             if status != _STAGE3_REGISTRY_STATUS_CANCELLED:
                 continue
             self._stage3_send_outcomes[req_id] = "cancelled"
+            self._kv_tracer.note_send_consumer_cancelled(
+                req_id, int(self._stage3_registered_sends[req_id].uuid)
+            )
             logger.info(
                 "%s",
                 json.dumps(
@@ -4851,12 +4929,13 @@ class TPURaidenConnectorWorker:
                 ),
             )
 
-    def take_pd_send_results(self) -> RaidenSendResults | None:
+    def take_pd_send_results(
+        self,
+    ) -> RaidenSendResults | TPUConnectorWorkerMetadata | None:
         results = self._pd_send_results
-        if results is None or not results.outcomes:
-            return None
-        self._pd_send_results = RaidenSendResults()
-        return results
+        if results is not None and results.outcomes:
+            self._pd_send_results = RaidenSendResults()
+        return self._kv_tracer.drain_worker_meta(results)
 
     @staticmethod
     def _start_stage3_transfer_with_d5_retry(facade: Any, **kwargs: Any) -> bool:
@@ -5064,6 +5143,9 @@ class TPURaidenConnectorWorker:
                 # one receive terminal per rank); one rank releases.
                 local_blocks = list(req_meta.local_block_ids)
                 self._load_block_ids[destination_req_id] = local_blocks
+                self._kv_tracer.note_recv_failure_hint(
+                    destination_req_id, code="INVALID_ARGUMENT", reason=None
+                )
                 self._record_stage3_load_failure(destination_req_id, local_blocks)
                 if tp_group is None or self.tp_rank == 0:
                     self._stage3_release_producer_registration(
@@ -5083,6 +5165,9 @@ class TPURaidenConnectorWorker:
                 )
                 local_blocks = list(req_meta.local_block_ids)
                 self._load_block_ids[destination_req_id] = local_blocks
+                self._kv_tracer.note_recv_failure_hint(
+                    destination_req_id, code="INVALID_ARGUMENT", reason=str(exc)
+                )
                 self._record_stage3_load_failure(destination_req_id, local_blocks)
                 continue
             existing_uuid = self._stage3_submitted_loads.get(destination_req_id)
@@ -6218,6 +6303,13 @@ class TPURaidenConnectorWorker:
                 and req_id not in self._reported_recving
             ):
                 done_recving.add(req_id)
+                if self._kv_tracer.is_recv_sampled(req_id):
+                    self._kv_tracer.note_recv_failure_hint(
+                        req_id, code="CANCELLED", reason="request aborted"
+                    )
+                    self._kv_tracer.record_recv_failure(
+                        req_id, transfer_rank=self._local_raiden_transfer_rank()
+                    )
                 if req_meta is not None:
                     self._stage3_release_producer_registration(req_id, req_meta)
             elif (
@@ -6250,6 +6342,7 @@ class TPURaidenConnectorWorker:
             self._stage3_deferred_native_failures.pop(req_id, None)
             self._stage3_terminal_loads.discard(req_id)
             self._stage3_finished_loads_pending_cleanup.discard(req_id)
+            self._kv_tracer.cleanup_recv(req_id)
         self._done_sending = set()
         self._done_recving = set()
         return done_sending, done_recving
@@ -6278,10 +6371,16 @@ class TPURaidenConnectorWorker:
     def _poll_finished(self, engine: "KVCacheManager") -> None:
         if not self.is_producer and not self._stage3_sharded_consumer():
             self._drain_stage3_submit_outcomes()
-        done_sending, done_recving, failed_recving = engine.poll_stats()
+        done_sending, done_recving, failed_recving, poll_details = poll_engine_stats(
+            engine, include_details=self._kv_tracer.has_sampled()
+        )
         sender_failures: set[str] = set()
         cancelled_sends: set[str] = set()
         if self.is_producer:
+            if poll_details:
+                self._kv_tracer.stash_send_details(
+                    poll_details, self._stage3_registered_sends
+                )
             # The native manager's third tuple is named failed_recving for
             # historical pull semantics, but ReshardPush sender failures are
             # reported there too. Native completion is per transfer plan, so
@@ -6313,6 +6412,11 @@ class TPURaidenConnectorWorker:
                 if (destination_req_id := self._stage3_destination_request_id(req_id))
                 is not None
             ]
+            if poll_details:
+                for src_id, detail in poll_details.items():
+                    dest_id = self._stage3_destination_request_id(src_id)
+                    if dest_id is not None:
+                        self._kv_tracer.note_recv_detail(dest_id, detail)
             unmapped_terminal_ids = (
                 set(native_done_recving) | set(native_failed_recving)
             ) - self._stage3_destination_req_ids.keys()
@@ -6435,6 +6539,9 @@ class TPURaidenConnectorWorker:
                         dist_utils.get_p2p_wait_pull_timeout(),
                     )
                     timeout_logged.add(req_id)
+                self._kv_tracer.note_recv_failure_hint(
+                    req_id, code="DEADLINE_EXCEEDED", reason="receive timed out"
+                )
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
             aborted_active = [
@@ -6446,6 +6553,9 @@ class TPURaidenConnectorWorker:
                 and req_id not in self._stage3_pending_submits
             ]
             for req_id in aborted_active:
+                self._kv_tracer.note_recv_failure_hint(
+                    req_id, code="CANCELLED", reason="request aborted"
+                )
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
             self._stage3_terminal_loads.update(done_recving)
@@ -6537,6 +6647,12 @@ class TPURaidenConnectorWorker:
                 )
         else:
             for req_id in done_recving:
+                if req_id not in self._reported_recving and (
+                    self._kv_tracer.is_recv_sampled(req_id)
+                ):
+                    self._kv_tracer.record_recv_done(
+                        req_id, transfer_rank=self._local_raiden_transfer_rank()
+                    )
                 uuid = self._stage3_submitted_loads.get(req_id)
                 num_tokens = self._stage3_submitted_load_tokens.get(req_id)
                 source_req_id = self._stage3_source_request_id(req_id)

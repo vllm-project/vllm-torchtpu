@@ -101,6 +101,8 @@ class RaidenSendResults(KVConnectorWorkerMetadata):
         assert isinstance(other, RaidenSendResults), (
             "Raiden send results must aggregate with the same connector type"
         )
+        if isinstance(other, type(self)) and type(other) is not type(self):
+            return other.aggregate(self)
         for req_id, outcome in other.outcomes.items():
             self.outcomes[req_id] = merge_raiden_send_outcomes(
                 self.outcomes.get(req_id), outcome
