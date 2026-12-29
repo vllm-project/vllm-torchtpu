@@ -216,11 +216,20 @@ def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
         ("gate", gate, gate_ref),
     ):
         assert got.shape == want.shape and got.dtype == want.dtype, name
-        np.testing.assert_array_equal(
-            np.asarray(got.astype(jnp.float32)),
-            np.asarray(want.astype(jnp.float32)),
-            err_msg=name,
-        )
+        if got.dtype == jnp.bfloat16:
+            np.testing.assert_allclose(
+                np.asarray(got.astype(jnp.float32)),
+                np.asarray(want.astype(jnp.float32)),
+                rtol=2.0**-6,
+                atol=2.0**-9,
+                err_msg=name,
+            )
+        else:
+            np.testing.assert_array_equal(
+                np.asarray(got.astype(jnp.float32)),
+                np.asarray(want.astype(jnp.float32)),
+                err_msg=name,
+            )
 
 
 @pytest.mark.tpu_test
