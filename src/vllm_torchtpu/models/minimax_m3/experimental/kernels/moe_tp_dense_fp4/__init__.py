@@ -11,7 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TP-sliced fp4 decode MoE, dense over tokens and sparse over hit experts (prototype, not wired)."""
+"""TP-sliced fp4 decode MoE, dense over tokens and sparse over hit experts.
+
+Caller: `moe_tp_dense.tp_dense_routed`, for MoE steps of up to
+TPU_MOE_TP_DENSE_FP4_MAX_TOKENS tokens (the `agentx-c4` profile sets 24,
+with TPU_MOE_TP_DENSE_FP4_BD2); off in the default profile.
+"""
 
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_tp_dense_fp4.kernel import (
     pack,
