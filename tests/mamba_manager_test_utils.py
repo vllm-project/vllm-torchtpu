@@ -73,6 +73,7 @@ class Geometry:
     # Main-KV group block when it is a multiple of the Mamba block while
     # vLLM's DCP size is 1 (DCP inside the model); None: the hash block.
     attention_block: int | None = None
+    decode_context_parallel_size: int = 1
 
     @property
     def scheduler_block(self) -> int:
@@ -119,7 +120,8 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
             SimpleNamespace(
                 cache_config=SimpleNamespace(enable_prefix_caching=True),
                 parallel_config=SimpleNamespace(
-                    decode_context_parallel_size=1, prefill_context_parallel_size=1
+                    decode_context_parallel_size=geometry.decode_context_parallel_size,
+                    prefill_context_parallel_size=1,
                 ),
                 kv_transfer_config=None,
             ),

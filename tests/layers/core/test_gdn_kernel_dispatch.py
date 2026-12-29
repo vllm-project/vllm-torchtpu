@@ -15,10 +15,11 @@
 """The GDN kernel dispatch: the dense and pooled GDN ops run the kernel module
 named by the process's shared feature `gdn_kernel_module` (the shared kernel in
 kernels/gdn/v3 by default, a model directory's copy when it turns one on), and
-nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper`,
-apart from the PCP prefill (`run_jax_gdn_attention_pcp_tp_prefill`), which
-calls the shared kernel directly. Which configurations turn the Qwen3.5 copy on
-is tested in tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
+nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper` (or
+`_get_gdn_wrapper`, which routes every call path including PCP prefill to
+Tokamax when `VLLM_TPU_USE_TOKAMAX_GDN=1`). Which configurations turn the
+Qwen3.5 copy on is tested in
+tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
 
 import ast
 import inspect

@@ -3276,3 +3276,48 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_tokamax_gdn_validation_and_env_forwarding(monkeypatch):
+    for var in (
+        "VLLM_TPU_USE_TOKAMAX_GDN",
+        "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE",
+        "VLLM_TPU_GDN_PREFILL_CKPT_DCP2",
+    ):
+        assert var in TpuPlatform.additional_env_vars
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen3_5MoeForConditionalGeneration"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+        cache_config=SimpleNamespace(),
+    )
+    # Early return when flag is unset.
+    monkeypatch.delenv("VLLM_TPU_USE_TOKAMAX_GDN", raising=False)
+    monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", "1")
+    monkeypatch.setattr(tpu_platform, "unified_kv_layout_enabled", lambda _cfg: True)
+    tpu_platform._validate_tokamax_gdn_config(cfg)
+
+    # Early return (without raising) when architecture is outside
+    # QWEN_GDN_ARCHITECTURES.
+    monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.delenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", raising=False)
+    non_qwen_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiLinearForCausalLM"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+        cache_config=SimpleNamespace(),
+    )
+    tpu_platform._validate_tokamax_gdn_config(non_qwen_cfg)
+
+    with pytest.raises(ValueError, match="TPU_GDN_PREFILL_CHECKPOINT=1"):
+        tpu_platform._validate_tokamax_gdn_config(cfg)
+
+    monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        tpu_platform._validate_tokamax_gdn_config(cfg)
+
+    monkeypatch.setattr(tpu_platform, "unified_kv_layout_enabled", lambda _cfg: False)
+    tpu_platform._validate_tokamax_gdn_config(cfg)
+
+    monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "bad")
+    with pytest.raises(ValueError, match="VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE"):
+        tpu_platform._validate_tokamax_gdn_config(cfg)

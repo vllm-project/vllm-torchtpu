@@ -19,6 +19,7 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 import functools
 import importlib
 from types import ModuleType
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +28,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from vllm import envs
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     pcp_wrapper as gdn_pcp_fused_wrapper,
 )
@@ -35,9 +37,60 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_mesh_shape_product
 
+logger = init_logger(__name__)
+
 _GDN_TP_AXIS_NAME = "tp"
+UNSET_DECODE_TILE = object()
+
+
+def _use_tokamax_gdn(use_tokamax: bool | None = None) -> bool:
+    """Returns whether ``VLLM_TPU_USE_TOKAMAX_GDN`` opts into Tokamax GDN."""
+    if use_tokamax is not None:
+        return bool(use_tokamax)
+    return bool(tpu_envs.VLLM_TPU_USE_TOKAMAX_GDN)
+
+
+def _gdn_decode_tile_kwargs(
+    *,
+    use_tokamax: bool | None = None,
+    decode_tile_size: Any = UNSET_DECODE_TILE,
+) -> dict[str, int]:
+    """Returns Tokamax GDN decode_tile_size kwargs (defaults to 4).
+
+    Set ``VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE`` to a positive integer to
+    override the tile size, or ``0`` / ``auto`` to let Tokamax pick it.
+    """
+    if not _use_tokamax_gdn(use_tokamax):
+        return {}
+    if decode_tile_size is not UNSET_DECODE_TILE:
+        tile_size = decode_tile_size
+    else:
+        tile_size = tpu_envs.parse_tokamax_gdn_decode_tile_size(
+            tpu_envs.VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE
+        )
+    return {} if tile_size is None else {"decode_tile_size": tile_size}
+
+
+def _get_gdn_wrapper(
+    kernel_module: str | None = None,
+    *,
+    use_tokamax: bool | None = None,
+) -> ModuleType:
+    """Returns Tokamax GDN wrapper when opted in, else vendored v3."""
+    if _use_tokamax_gdn(use_tokamax):
+        if kernel_module is not None:
+            logger.warning_once(
+                "VLLM_TPU_USE_TOKAMAX_GDN=1 replaces configured "
+                "gdn_kernel_module %r with Tokamax fused_conv1d_gdn.",
+                kernel_module,
+            )
+        return importlib.import_module(
+            "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+        )
+    return gdn_kernel_wrapper(kernel_module)
 
 
 def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
@@ -48,6 +101,8 @@ def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
     the shared kernel in `kernels/gdn/v3` unless a model directory turned on
     its own copy of that kernel for the served configuration; a copy is
     imported only then. `None` is the shared kernel too: the PCP prefills do
+    not pass `kernel_module` and always run the shared kernel unless
+    ``VLLM_TPU_USE_TOKAMAX_GDN=1`` overrides all GDN call paths to Tokamax.
     not ask and always run `kernels/gdn/v3`
     (`run_jax_gdn_attention_pcp_tp_prefill`, and
     `run_jax_gdn_attention_pooled_pcp_prefill`, which calls
@@ -94,6 +149,8 @@ def run_jax_gdn_attention(
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    use_tokamax: bool | None = None,
+    tokamax_decode_tile: Any = UNSET_DECODE_TILE,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -128,7 +185,8 @@ def run_jax_gdn_attention(
         kernel_size: Convolution kernel size.
         mesh: The device mesh for distributed computation.
         kernel_module: The GDN v3 wrapper module to run, by name
-          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3` unless
+          ``VLLM_TPU_USE_TOKAMAX_GDN=1`` overrides dispatch to Tokamax.
 
     Returns:
         A tuple containing:
@@ -169,18 +227,50 @@ def run_jax_gdn_attention(
 
     tp_size = get_mesh_shape_product(mesh, "model")
 
-    p_run_jax_gdn_attention_local = functools.partial(
-        gdn_kernel_wrapper(kernel_module).fused_conv1d_gdn,
-        n_kq=n_kq // tp_size,
-        n_v=n_v // tp_size,
-        d_k=d_k,
-        d_v=d_v,
-        kernel_size=kernel_size,
-        num_spec_tokens=num_spec_tokens,
-    )
+    def _run_jax_gdn_attention_local(
+        qkv,
+        b,
+        a,
+        states,
+        conv_weight,
+        conv_bias,
+        a_log,
+        dt_bias,
+        q_start_loc,
+        s_indices,
+        dist,
+        s_lens,
+        read_offsets=None,
+    ):
+        return _get_gdn_wrapper(
+            kernel_module, use_tokamax=use_tokamax
+        ).fused_conv1d_gdn(
+            qkv,
+            b,
+            a,
+            states,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+            q_start_loc,
+            s_indices,
+            dist,
+            s_lens,
+            read_offsets=read_offsets,
+            n_kq=n_kq // tp_size,
+            n_v=n_v // tp_size,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            num_spec_tokens=num_spec_tokens,
+            **_gdn_decode_tile_kwargs(
+                use_tokamax=use_tokamax, decode_tile_size=tokamax_decode_tile
+            ),
+        )
 
     mapped_fn = jax.shard_map(
-        p_run_jax_gdn_attention_local,
+        _run_jax_gdn_attention_local,
         mesh=mesh,
         in_specs=in_specs,
         out_specs=out_specs,
@@ -573,6 +663,8 @@ def run_jax_gdn_attention_pcp_tp_prefill(
     pcp_size: int,
     interleave_size: int,
     mesh: jax.sharding.Mesh,
+    use_tokamax: bool | None = None,
+    tokamax_decode_tile: Any = UNSET_DECODE_TILE,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """GDN PCP prefill using an op-local PCP mesh.
 
@@ -740,26 +832,29 @@ def run_jax_gdn_attention_pcp_tp_prefill(
                 f"got {recurrent_state_.shape[1]}."
             )
 
-        (new_conv_shard, new_rec_shard), seq_output_shard = (
-            gdn_v3_wrapper.fused_conv1d_gdn(
-                qkv_shard,
-                b_shard,
-                a_shard,
-                (conv_state_, recurrent_state_),
-                weight_shard,
-                bias_shard,
-                A_shard,
-                dt_shard,
-                query_start_loc_,
-                state_indices_,
-                distribution_,
-                seq_lens_,
-                n_kq=local_n_kq,
-                n_v=local_n_v,
-                d_k=d_k,
-                d_v=d_v,
-                kernel_size=kernel_size,
-            )
+        (new_conv_shard, new_rec_shard), seq_output_shard = _get_gdn_wrapper(
+            use_tokamax=use_tokamax
+        ).fused_conv1d_gdn(
+            qkv_shard,
+            b_shard,
+            a_shard,
+            (conv_state_, recurrent_state_),
+            weight_shard,
+            bias_shard,
+            A_shard,
+            dt_shard,
+            query_start_loc_,
+            state_indices_,
+            distribution_,
+            seq_lens_,
+            n_kq=local_n_kq,
+            n_v=local_n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            **_gdn_decode_tile_kwargs(
+                use_tokamax=use_tokamax, decode_tile_size=tokamax_decode_tile
+            ),
         )
 
         seq_output_shard = seq_output_shard.reshape(
@@ -872,6 +967,8 @@ def run_jax_gdn_attention_pooled_local(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    use_tokamax: bool | None = None,
+    tokamax_decode_tile: Any = UNSET_DECODE_TILE,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -885,7 +982,21 @@ def run_jax_gdn_attention_pooled_local(
     pool_shape = recurrent_state.shape
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
 
-    pool, output = gdn_kernel_wrapper(kernel_module).fused_conv1d_gdn(
+    tokamax_enabled = _use_tokamax_gdn(use_tokamax)
+    wrapper_mod = _get_gdn_wrapper(kernel_module, use_tokamax=tokamax_enabled)
+    ckpt_kwargs: dict[str, Any] = {}
+    if not tokamax_enabled:
+        ckpt_kwargs["prefill_ckpt_offsets"] = prefill_ckpt_offsets
+        ckpt_kwargs["prefill_ckpt_indices"] = prefill_ckpt_indices
+    elif prefill_ckpt_offsets is not None or prefill_ckpt_indices is not None:
+        raise NotImplementedError(
+            "VLLM_TPU_USE_TOKAMAX_GDN=1 does not support internal prefill "
+            "checkpoints (prefill_ckpt_offsets / prefill_ckpt_indices). "
+            "Unset TPU_GDN_PREFILL_CHECKPOINT (or set it to 0), or unset "
+            "VLLM_TPU_USE_TOKAMAX_GDN."
+        )
+
+    pool, output = wrapper_mod.fused_conv1d_gdn(
         mixed_qkv,
         b,
         a,
@@ -898,8 +1009,8 @@ def run_jax_gdn_attention_pooled_local(
         state_indices,
         distribution,
         seq_lens,
-        read_offsets,
-        ckpt_indices,
+        read_offsets=read_offsets,
+        ckpt_indices=ckpt_indices,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -908,8 +1019,10 @@ def run_jax_gdn_attention_pooled_local(
         recurrent_dtype=jnp.dtype(recurrent_state_dtype),
         conv_dtype=jnp.dtype(jnp.float32),
         num_spec_tokens=num_spec_tokens,
-        prefill_ckpt_offsets=prefill_ckpt_offsets,
-        prefill_ckpt_indices=prefill_ckpt_indices,
+        **ckpt_kwargs,
+        **_gdn_decode_tile_kwargs(
+            use_tokamax=tokamax_enabled, decode_tile_size=tokamax_decode_tile
+        ),
     )
     return pool.reshape(pool_shape), output
 
@@ -942,6 +1055,8 @@ def run_jax_gdn_attention_pooled(
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
     kernel_module: str | None = None,
+    use_tokamax: bool | None = None,
+    tokamax_decode_tile: Any = UNSET_DECODE_TILE,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -979,7 +1094,8 @@ def run_jax_gdn_attention_pooled(
         prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
           for prefill checkpoints (-1 for none).
         kernel_module: The GDN v3 wrapper module to run, by name
-          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3` unless
+          ``VLLM_TPU_USE_TOKAMAX_GDN=1`` overrides dispatch to Tokamax.
 
     Returns:
         A tuple containing:
@@ -1054,6 +1170,8 @@ def run_jax_gdn_attention_pooled(
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
         kernel_module=kernel_module,
+        use_tokamax=use_tokamax,
+        tokamax_decode_tile=tokamax_decode_tile,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,

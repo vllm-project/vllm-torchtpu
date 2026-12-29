@@ -169,6 +169,58 @@ def test_checkpoints_follow_the_env_switch(default_pool):
     assert prefill_checkpoint_enabled(_vllm_config())
 
 
+def test_checkpoints_dcp2_opt_in(default_pool):
+    default_pool.setenv("VLLM_TPU_GDN_PREFILL_CKPT_DCP2", "0")
+    assert not prefill_checkpoint_enabled(_vllm_config(decode_context_parallel_size=2))
+    default_pool.setenv("VLLM_TPU_GDN_PREFILL_CKPT_DCP2", "1")
+    assert prefill_checkpoint_enabled(_vllm_config(decode_context_parallel_size=2))
+    assert not prefill_checkpoint_enabled(_vllm_config(decode_context_parallel_size=4))
+    assert not prefill_checkpoint_enabled(
+        _vllm_config(
+            decode_context_parallel_size=2,
+            prefix_match_unit=128,
+            mamba_block_size=384,
+            prefill_context_parallel_size=1,
+        )
+    )
+
+
+def test_checkpoints_disabled_under_tokamax_gdn(default_pool):
+    default_pool.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+    assert not prefill_checkpoint_enabled(_vllm_config())
+    # Non-Qwen GDN architectures are unaffected by VLLM_TPU_USE_TOKAMAX_GDN.
+    assert prefill_checkpoint_enabled(
+        _vllm_config(architecture="KimiLinearForCausalLM")
+    )
+    default_pool.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "0")
+    assert prefill_checkpoint_enabled(_vllm_config())
+
+
+def test_worker_offsets_match_manager_reservations_dcp2_opt_in(
+    scheduler_split, upstream_block_pool, default_pool
+):
+    """Exercise upstream KVCacheManager/MambaManager + checkpoint units at DCP=2."""
+    default_pool.setenv("VLLM_TPU_GDN_PREFILL_CKPT_DCP2", "1")
+    geometry = Geometry(
+        block=BLOCK,
+        hash_block=BLOCK,
+        spec_blocks=1,
+        eagle=True,
+        budget=BUDGET,
+        retention=0,
+        decode_context_parallel_size=2,
+    )
+    lockstep = Lockstep(geometry, scheduler_split)
+    request = make_request("dcp2", _token_ids(22000), BLOCK)
+    chunks, reserved = _reservations(lockstep, request)
+    assert chunks == [15360, 6640]
+    assert reserved == [None, 18432]
+    lockstep.free(request)
+    second = make_request("dcp2-hit", _token_ids(28000), BLOCK)
+    assert lockstep.admit(second) == 18432
+    lockstep.prefill(second)
+
+
 # Lockstep tests: the patched scheduler split selects each chunk, KVCacheManager
 # allocates blocks with the scratch-hash shim installed, and the worker exports
 # checkpoints from its append-only block table into the reserved blocks.

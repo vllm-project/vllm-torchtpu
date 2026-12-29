@@ -2170,3 +2170,34 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+def test_tokamax_gdn_op_tags_names_and_rejects_pooled_pcp(
+    monkeypatch, cpu_vllm_config_context
+):
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    pcp_mesh = SimpleNamespace(shape={"pcp": 8, "tp": 1})
+    monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "8")
+
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=_mesh(), vllm_config=_vllm_config(pcp_size=8)
+        ),
+        patch.object(gdn_attention_op.pallas, "jax_op") as mock_jax_op,
+        patch.object(gdn_attention_op, "get_pcp_world_size", return_value=8),
+        patch.object(gdn_attention_op, "get_or_create_pcp_mesh", return_value=pcp_mesh),
+        patch.object(gdn_attention_op, "get_shared_mamba_jax_op") as mock_shared_op,
+    ):
+        attn._build_gdn_op(pcp_streaming=False)
+        attn._build_gdn_op(pcp_streaming=True)
+        attn._build_pooled_gdn_op(block_major=False)
+        pooled_pcp_impl = attn._build_pooled_pcp_gdn_op()
+
+    regular_call, pcp_call = mock_jax_op.call_args_list
+    assert regular_call.args[0].startswith("pallas::gdn_attention_tokamax_")
+    assert pcp_call.args[0].startswith("pallas::gdn_attention_pcp_tokamax_")
+    assert mock_shared_op.call_args.args[0] == "gdn_attention_pooled_tokamax"
+    assert mock_shared_op.call_args.args[1][-2:] == (True, 8)
+    with pytest.raises(NotImplementedError, match="VLLM_TPU_USE_TOKAMAX_GDN=1"):
+        pooled_pcp_impl()
