@@ -8565,8 +8565,9 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 out = self.gather_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
-                out = self.gather_sampled_token_logprobs(dummy_logits, dummy_tokens)
-                synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_token_logprobs(dummy_logits, dummy_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -8801,8 +8802,9 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_logits = self._dummy_logits(num_tokens)
                 out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
-                out = self.gather_sampled_token_logprobs(dummy_logits, row_tokens)
-                synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_token_logprobs(dummy_logits, row_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -11024,9 +11026,19 @@ class TPUModelRunner(GPUModelRunner):
         return self.model.compute_logits(hidden_states)
 
     def _distributed_sampling_step_eligible(self) -> bool:
+        logprobs_mode = (
+            getattr(
+                getattr(self, "model_config", None), "logprobs_mode", "raw_logprobs"
+            )
+            or "raw_logprobs"
+        )
         return (
             self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            and distributed_sampling.step_eligible(
+                self.input_batch,
+                self.requests,
+                logprobs_mode=logprobs_mode,
+            )
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (
                 self._thinking_budget
@@ -11106,7 +11118,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @tpu_compile
+    @helper_compile("gather_distributed_sampled_logprobs")
     def gather_distributed_sampled_logprobs(
         self, hidden_states: torch.Tensor, sampled_tokens: torch.Tensor
     ) -> LogprobsTensors:

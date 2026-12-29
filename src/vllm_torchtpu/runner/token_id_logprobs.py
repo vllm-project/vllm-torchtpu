@@ -235,12 +235,15 @@ def gather_chunk_logprobs(
     """Dispatch a chunk's logprobs to the matching compiled graph.
 
     With `plan.width == 0`, chooses `gather_sampled_token_logprobs`
-    (`max_num_logprobs == 0`) or `gather_logprobs`; else
-    `gather_logprobs_for_token_ids` (`not plan.include_topk`) or
-    `gather_logprobs_with_token_ids`.
+    (`max_num_logprobs == 0` and `model_config.max_logprobs > 0`) or
+    `gather_logprobs`; else `gather_logprobs_for_token_ids`
+    (`not plan.include_topk`) or `gather_logprobs_with_token_ids`.
     """
     if plan.width == 0:
-        if runner.input_batch.max_num_logprobs == 0:
+        if (
+            runner.input_batch.max_num_logprobs == 0
+            and runner.model_config.max_logprobs > 0
+        ):
             return runner.gather_sampled_token_logprobs(logits, sampled_tokens)
         return runner.gather_logprobs(logits, sampled_tokens)
     chunk_req_ids = runner.input_batch.req_ids[cur_start_idx : cur_start_idx + num_reqs]

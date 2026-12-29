@@ -917,10 +917,20 @@ def test_step_eligible_and_chunk_routing():
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
     )
-    # logprobs=0 asks for the sampled token alone, which the shards report.
+    # logprobs=0 asks for the sampled token alone, which the shards report
+    # only in raw_logprobs mode.
     assert distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0)
     )
+    for mode in ("raw_logits", "processed_logprobs", "processed_logits"):
+        assert not distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0),
+            logprobs_mode=mode,
+        )
+        assert distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=None),
+            logprobs_mode=mode,
+        )
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
     )
