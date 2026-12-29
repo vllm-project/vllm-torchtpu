@@ -263,3 +263,53 @@ def test_runtime_dcp_rank_buffer_shares_ops_and_slices_lse_per_rank(
         )
         torch.testing.assert_close(out_got, out_ref)
         torch.testing.assert_close(lse_got, lse_ref)
+
+
+def test_shared_dcp_rank_buffer_dedups_dynamo_placeholder_and_enables_cse(
+    monkeypatch, cpu_vllm_config_context
+):
+    """All DCP layers must share one dcp_rank tensor object so Dynamo lifts one
+    placeholder instead of N distinct args that defeat rpa_metadata_schedule
+    CSE."""
+    monkeypatch.setattr(attention, "_SHARED_DCP_RANK_BUFFERS", {})
+    monkeypatch.setattr(
+        attention, "_build_dcp_kernels", lambda **_kw: (object(), object())
+    )
+    monkeypatch.setattr(
+        attention,
+        "_get_dcp_group",
+        lambda: SimpleNamespace(world_size=4, rank_in_group=2, ranks=(0, 1, 2, 3)),
+    )
+
+    layers = []
+    for _ in range(2):
+        impl = _impl()
+        layer = torch.nn.Module()
+        layer._k_scale_float = 0.5
+        layer._v_scale_float = 0.25
+        layer.register_buffer("_k_scale", torch.tensor(0.5))
+        with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+            impl.initialize_kernel(layer)
+        layers.append(layer)
+
+    assert layers[0].dcp_rank is layers[1].dcp_rank
+
+    class TwoLayer(torch.nn.Module):
+        def __init__(self, l0, l1):
+            super().__init__()
+            self.l0 = l0
+            self.l1 = l1
+
+        def forward(self, x):
+            return x + self.l0.dcp_rank.to(x.dtype) + self.l1.dcp_rank.to(x.dtype)
+
+    seen_phs: list[str] = []
+
+    def _capture(gm, _ex):
+        seen_phs.extend(n.name for n in gm.graph.nodes if n.op == "placeholder")
+        return gm
+
+    torch._dynamo.reset()
+    torch.compile(TwoLayer(layers[0], layers[1]), backend=_capture)(torch.zeros(4))
+    rank_phs = [p for p in seen_phs if "dcp_rank" in p]
+    assert len(rank_phs) == 1, f"expected 1 shared dcp_rank placeholder, got {seen_phs}"

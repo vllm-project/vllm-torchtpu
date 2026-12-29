@@ -944,6 +944,28 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         return [128, 256]
 
 
+_SHARED_DCP_RANK_BUFFERS: dict[tuple[str, str | None, int], torch.Tensor] = {}
+
+
+def _get_shared_dcp_rank_buffer(
+    name: str, rank: int, device: torch.device | None
+) -> torch.Tensor:
+    """Return one shared read-only int32[1] rank buffer per (name, device, rank).
+
+    Sharing a single tensor object across all DCP attention layers makes
+    TorchDynamo lift one graph placeholder instead of one per layer, so XLA
+    can CSE ``rpa_metadata_schedule`` across full-attention layers while
+    preserving runtime-rank graph sharing across DCP ranks.
+    """
+    dev_key = None if device is None else str(device)
+    key = (name, dev_key, int(rank))
+    buf = _SHARED_DCP_RANK_BUFFERS.get(key)
+    if buf is None:
+        buf = torch.tensor([int(rank)], dtype=torch.int32, device=device)
+        _SHARED_DCP_RANK_BUFFERS[key] = buf
+    return buf
+
+
 class PallasAttentionBackendImpl(AttentionImpl):
     supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
         {PcpShardingPlanName.INTERLEAVED}
@@ -1696,12 +1718,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
-                rank_buf = torch.tensor(
-                    [self.dcp_rank],
-                    dtype=torch.int32,
-                    device=(
-                        layer._k_scale.device if hasattr(layer, "_k_scale") else None
-                    ),
+                rank_buf = _get_shared_dcp_rank_buffer(
+                    "dcp_rank",
+                    self.dcp_rank,
+                    layer._k_scale.device if hasattr(layer, "_k_scale") else None,
                 )
                 if hasattr(layer, "register_buffer"):
                     layer.register_buffer("dcp_rank", rank_buf, persistent=False)

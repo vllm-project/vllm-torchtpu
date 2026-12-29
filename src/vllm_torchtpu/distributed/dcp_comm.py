@@ -103,12 +103,13 @@ def cp_lse_ag_out_rs(
         return merged
 
     heads = merged.shape[1]
+    n = int(group.world_size)
     if rank_tensor is not None:
-        return (
-            merged,
-            merged_lse.reshape(merged_lse.shape[0], int(group.world_size), heads)
-            .index_select(1, rank_tensor.reshape(1).long())
-            .squeeze(1),
-        )
+        lse3 = merged_lse.reshape(merged_lse.shape[0], n, heads)
+        r = rank_tensor.reshape(1, 1)
+        local_lse = lse3[:, 0]
+        for k in range(1, n):
+            local_lse = torch.where(r == k, lse3[:, k], local_lse)
+        return merged, local_lse
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]
