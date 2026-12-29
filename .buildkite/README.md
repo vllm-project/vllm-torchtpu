@@ -597,6 +597,13 @@ exiting. No build records a `*_nightly` step and its `*_pr` twin together
 (their `if`s are opposites); if one ever did, they would share one thin row,
 with each step's own health under `by_step`.
 
+The map is one JSON object: `version` (`MAP_VERSION`, raised when the format
+changes), `commit`, `build` (the Buildkite pipeline slug, build number and
+URL), and `generations`, which maps a TPU generation (`""` for none) to PR
+step names, each with a row: `functions` (repo path to the sorted function
+names), `health` (the counts and `thin` reasons above), `healthy` and
+`recorded_as` (the recorded step keys).
+
 Nothing reads the map yet; Milestone 3's selector will. To build one from a
 build's recordings by hand, download its `diff_aware_recordings/**/*`
 artifacts into a directory and run

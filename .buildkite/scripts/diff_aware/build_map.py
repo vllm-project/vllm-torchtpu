@@ -185,8 +185,13 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
     """Add fnrec_pytest's session rows to `totals`; return how many finished
     sessions selected no test (a shard the splitter left empty), cleanly: no
     errors and exit status 0 or 5 (no tests collected), so a shard that broke
-    during collection never counts as an empty one."""
-    empty = 0
+    during collection never counts as an empty one.
+
+    `unfinished_sessions` counts, per file (one per pytest process), the
+    collected rows no session row followed, so a session row in one file can
+    never hide an unfinished session in another.
+    """
+    empty = collected = finished = 0
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
@@ -196,8 +201,10 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
             continue
         if row.get("event") == "collected":
             totals["collected_sessions"] += 1
+            collected += 1
         elif row.get("event") == "session":
             totals["sessions"] += 1
+            finished += 1
             empty += (
                 row.get("selected") == 0
                 and not row.get("errors")
@@ -206,6 +213,8 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
             for key in ("passed", "failed", "errors", "skipped"):
                 if isinstance(row.get(key), int):
                     totals[key] += row[key]
+    if collected > finished:
+        totals["unfinished_sessions"] += collected - finished
     return empty
 
 
@@ -331,7 +340,7 @@ def thin_reasons(
         )
     if health["recorder_errors"]:
         reasons.append(f"the recorder lost {health['recorder_errors']} record(s)")
-    if tests.get("collected_sessions", 0) > tests.get("sessions", 0):
+    if tests.get("unfinished_sessions"):
         reasons.append("a pytest session did not finish")
     if (tests.get("sessions") or tests.get("collected_sessions")) and not tests.get(
         "passed"

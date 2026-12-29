@@ -435,12 +435,45 @@ class BuildMapTest(unittest.TestCase):
         row = self._row({step: "passed"}, "unit_tests_general_pr")
         self.assertEqual(row["health"]["thin"], ["a pytest session did not finish"])
 
-    def test_a_process_the_recorder_could_not_start_in_is_thin(self) -> None:
-        step = "v7x_integration_a"
+    def test_a_session_row_in_one_file_does_not_hide_an_unfinished_one(self) -> None:
+        # One process wrote only a session row (collection aborted before
+        # pytest_collection_finish); another collected and never finished.
+        # Step-wide totals would match; each file is checked on its own.
+        step = "v7x_unit_tests_general_nightly"
         self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
-        self._write(step, 0, "#error\tno_tool_id\ttools=[None]\tt=1\n")
-        row = self._row({step: "passed"}, "integration_a")
-        self.assertIn("the recorder did not start in 1 file(s)", row["health"]["thin"])
+        self._write(
+            step,
+            0,
+            json.dumps({"event": "session", "selected": 2, "passed": 2}),
+            name="pytest.1.jsonl",
+        )
+        self._write(
+            step,
+            0,
+            json.dumps({"event": "collected", "selected": 2}),
+            name="pytest.2.jsonl",
+        )
+        row = self._row({step: "passed"}, "unit_tests_general_pr")
+        self.assertEqual(row["health"]["tests"]["unfinished_sessions"], 1)
+        self.assertIn("a pytest session did not finish", row["health"]["thin"])
+
+    def test_a_process_the_recorder_could_not_start_in_is_thin(self) -> None:
+        # An #error file (fnrec found no tool id), or a file with no #start
+        # header at all (fnrec opened it and died before writing one).
+        for text in (
+            "#error\tno_tool_id\ttools=[None]\tt=1\n",
+            "",
+            f"{_POD_ROOT}b.py\tg\t10\n",
+        ):
+            with self.subTest(text=text):
+                self.download = self.tmp / f"download{len(text)}"
+                step = "v7x_integration_a"
+                self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+                self._write(step, 0, text)
+                row = self._row({step: "passed"}, "integration_a")
+                self.assertIn(
+                    "the recorder did not start in 1 file(s)", row["health"]["thin"]
+                )
 
     def test_records_the_recorder_lost_are_thin(self) -> None:
         step = "v7x_integration_a"
@@ -473,6 +506,8 @@ class BuildMapTest(unittest.TestCase):
         self.assertEqual(row["health"]["recorder_errors"], 3)
 
     def test_an_error_line_in_a_started_process_is_thin(self) -> None:
+        # Defensive: fnrec writes #error only into an otherwise empty file
+        # today, but a started process that reports one is not trusted either.
         step = "v7x_integration_a"
         text = _process(functions=[(_POD_ROOT + "a.py", "f")])
         self._write(step, 0, text + "#error\tset_local_events\tt=3\n")
