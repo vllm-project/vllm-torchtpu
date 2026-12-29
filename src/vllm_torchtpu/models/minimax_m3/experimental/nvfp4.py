@@ -542,14 +542,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         moe_redundant.install(layer)
         moe_permute.install(layer)
-        if moe_tp_dense.active(layer) and self._tpu_topk_weights_float32:
-            # Its EP fallback op (moe_tp_dense.fused_moe) keeps bf16 routing
-            # weights.
-            raise NotImplementedError(
-                "MiniMax M3 TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) "
-                'do not support additional_config["tpu_moe_topk_weights_float32"].'
-            )
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
+        self.check_tp_dense_routing_weights(layer)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()
         if not self._use_adaptive_fused_moe:
@@ -696,6 +690,17 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             # Logical -> permuted physical ids; experts_start stays rank * L.
             topk_ids = moe_permute.to_physical(layer, topk_ids)
         return topk_weights, topk_ids, logical_ids
+
+    def check_tp_dense_routing_weights(self, layer) -> None:
+        """Raise when `layer` installed the TP-dense decode experts (checked
+        after moe_tp_dense.finalize, which may still turn them off) under
+        additional_config["tpu_moe_topk_weights_float32"]: their EP fallback
+        op (moe_tp_dense.fused_moe) keeps bf16 routing weights."""
+        if moe_tp_dense.active(layer) and self._tpu_topk_weights_float32:
+            raise NotImplementedError(
+                "MiniMax M3 TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) "
+                'do not support additional_config["tpu_moe_topk_weights_float32"].'
+            )
 
     def shared_in_combine_supported(self) -> bool:
         """Whether apply_monolithic takes the plain GMM path (the one

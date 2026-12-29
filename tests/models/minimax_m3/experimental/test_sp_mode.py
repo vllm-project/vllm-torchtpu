@@ -1156,6 +1156,23 @@ def test_nvfp4_shared_in_combine_off_under_f32_routing_weights(monkeypatch):
     assert not method.shared_in_combine_supported()
 
 
+def test_nvfp4_tp_dense_rejects_f32_routing_weights():
+    """TP-dense decode experts keep bf16 routing weights: a layer that
+    installed them (`_tpd_w`, set by moe_tp_dense.finalize) refuses
+    tpu_moe_topk_weights_float32; a layer without them accepts it."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.minimax_m3.experimental import nvfp4
+
+    method = object.__new__(nvfp4.VllmNvfp4MoEMethod)
+    method._tpu_topk_weights_float32 = True
+    method.check_tp_dense_routing_weights(SimpleNamespace())
+    with pytest.raises(NotImplementedError, match="tpu_moe_topk_weights_float32"):
+        method.check_tp_dense_routing_weights(SimpleNamespace(_tpd_w=object()))
+    method._tpu_topk_weights_float32 = False
+    method.check_tp_dense_routing_weights(SimpleNamespace(_tpd_w=object()))
+
+
 def test_shared_in_combine_keeps_trace_input_order(monkeypatch):
     """The warmup traces each bucket group separately and hands buckets from
     the small-bucket trace to the live (largest) one, which needs the same
