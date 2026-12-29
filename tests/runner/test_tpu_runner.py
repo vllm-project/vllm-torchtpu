@@ -5004,11 +5004,14 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_temperature_dtypes == [torch.float32] * 3
     seen_u_dtypes.clear()
 
-    # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
+    # 2. _sample_spec_verify_chunk (bonus_u and recover_u); the rejection
+    # sampler gets the staged temperatures in float32.
     seen_recover_dtypes: list[torch.dtype] = []
+    seen_verify_temperature_dtypes: list[torch.dtype] = []
 
     def fake_rejection_sampler(**kwargs):
         seen_recover_dtypes.append(kwargs["recover_u"].dtype)
+        seen_verify_temperature_dtypes.append(kwargs["temperatures"].dtype)
         return torch.zeros((2, 2), dtype=torch.int32)
 
     spec_runner = SimpleNamespace(
@@ -5049,6 +5052,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     )
     assert seen_u_dtypes == [torch.float32]
     assert seen_recover_dtypes == [torch.float32]
+    assert seen_verify_temperature_dtypes == [torch.float32]
     seen_u_dtypes.clear()
 
     # 3 & 4. sample_tokens (both non-speculative and speculative non-verify chunk)
@@ -6332,3 +6336,69 @@ def test_sampler_samples_at_float32_request_temperature():
     )
 
     assert sampled.tolist() == [[0]]
+
+
+def test_precompile_rejection_sampler_warms_float32_temperatures(monkeypatch):
+    """The non-greedy verify warmup passes its temperatures in the dtype
+    `_build_padded_sampling_params` serves them in (float32), so the first
+    sampled spec-decode step finds the warmed graph."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    sampled_temperature_dtypes: list[torch.dtype] = []
+    greedy_calls = []
+
+    def fake_rejection_sampler(**kwargs):
+        if kwargs.get("do_sampling"):
+            sampled_temperature_dtypes.append(kwargs["temperatures"].dtype)
+        else:
+            greedy_calls.append(kwargs.get("temperatures"))
+        return torch.zeros((2, 2), dtype=torch.int32)
+
+    rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
+    rejection_sampler.synthetic_mode = False
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        rejection_sampler=rejection_sampler,
+        vocab_size=16,
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        # One (padded_logits_length, padded_num_reqs) bucket, and a drafter
+        # that does not sample its drafts, so each variant runs once.
+        _spec_verify_warm_pairs=lambda: [(16, 2)],
+        drafter=None,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        spec_bonus_and_target_logits=lambda logits, bonus_idx, target_idx: (
+            torch.zeros(bonus_idx.shape[0], dtype=torch.int32),
+            logits,
+        ),
+        spec_gather_bonus_and_target_logits=lambda logits, bonus_idx, target_idx: (
+            logits,
+            logits,
+        ),
+        _topk_candidate_blocks=lambda: 0,
+    )
+
+    TPUModelRunner._precompile_rejection_sampler(runner)
+
+    served_temperatures, _, _ = TPUModelRunner._build_padded_sampling_params(
+        SimpleNamespace(
+            device=torch.device("cpu"),
+            vocab_size=16,
+            input_batch=SimpleNamespace(
+                temperature_cpu_tensor=torch.tensor([0.8], dtype=torch.float32),
+                top_k_cpu_tensor=torch.tensor([0], dtype=torch.int32),
+                top_p_cpu_tensor=torch.tensor([1.0], dtype=torch.float32),
+            ),
+            _unfenced_h2d_sources=[],
+            _registered_h2d_sources=set(),
+        ),
+        0,
+        1,
+        torch.zeros((2, 16), dtype=torch.bfloat16),
+    )
+    assert served_temperatures.dtype == torch.float32
+    assert greedy_calls == [None]
+    assert sampled_temperature_dtypes == [served_temperatures.dtype] * len(
+        random_sampler_variants(0)
+    )
