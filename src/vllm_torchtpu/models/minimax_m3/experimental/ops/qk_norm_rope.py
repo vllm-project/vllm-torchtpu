@@ -36,12 +36,24 @@ _logged: list[int] = []
 # heads, same bits. Smaller calls keep the kernel's default block.
 _LARGE_CALL_TOKENS = 6144
 _LARGE_CALL_BLOCK = 1024
+# Calls whose qkv rows take at most this many bytes (decode steps: 512 TP8
+# rows of 2688 bf16 columns are 2.6 MiB) run as one block rather than in the
+# kernel's 256-token blocks; wider calls (every head on one rank) keep them,
+# as the kernel's VMEM grows with the block. tpu7x, MiniMax M3 decode shape
+# (8 q heads, 4 KV heads, rotated e4m3 q), kernel at 288 / 352 / 448 tokens:
+# 3.60 / 3.67 / 3.77 us in 256-token blocks, 2.19 / 2.44 / 2.80 us as one block.
+_WHOLE_CALL_BYTES = 3 << 20
 
 
-def _block_kw(num_tokens: int) -> dict[str, int]:
-    """The kernel's ``block_tokens`` for a call of `num_tokens` rows
-    (qk_norm_rope_block_tokens / qk_norm_rope_large_block), if not default."""
+def _block_kw(qkv: jax.Array) -> dict[str, int]:
+    """The kernel's ``block_tokens`` for a call on rows ``qkv``
+    (qk_norm_rope_block_tokens / qk_norm_rope_large_block, else one block up
+    to `_WHOLE_CALL_BYTES`), if not default."""
+    num_tokens = qkv.shape[0]
     block = int(model_plan.value("qk_norm_rope_block_tokens"))
+    if block <= 0 and qkv.size * qkv.dtype.itemsize <= _WHOLE_CALL_BYTES:
+        # Rows are independent: same bits as any block.
+        return {"block_tokens": num_tokens}
     if (
         block <= 0
         and model_plan.value("qk_norm_rope_large_block")
@@ -110,7 +122,7 @@ def get_qk_norm_rope_op(
     kernel = _KERNELS[part]
 
     def _norm_rope(qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array):
-        kw = _block_kw(qkv.shape[0])
+        kw = _block_kw(qkv)
         num_tokens = qkv.shape[0]
         # Pre-rotated decode q feeds the DCP query all-gather, whose operand
         # is laid out head-major: the kernel writes it so, and the token-major
@@ -229,7 +241,7 @@ def get_qk_norm_rope_part_op(
             qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
         ) -> jax.Array:
             return qk_norm_rope.qk_norm_rope_q(
-                qkv, cos_sin, weight, **kw0, **_block_kw(qkv.shape[0])
+                qkv, cos_sin, weight, **kw0, **_block_kw(qkv)
             )
 
     elif part == "kv":
@@ -238,7 +250,7 @@ def get_qk_norm_rope_part_op(
             qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             return qk_norm_rope.qk_norm_rope_kv(
-                qkv, cos_sin, weight, **kw0, **_block_kw(qkv.shape[0])
+                qkv, cos_sin, weight, **kw0, **_block_kw(qkv)
             )
 
     else:

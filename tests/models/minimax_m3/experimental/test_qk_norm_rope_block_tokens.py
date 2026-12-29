@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """qk_norm_rope_block_tokens: the fused qk norm + rope kernel
-gives the same bits at any token block (interpret)."""
+gives the same bits at any token block, one block of the whole call
+included (interpret)."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -21,7 +22,9 @@ import pytest
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import qk_norm_rope as K
 
 
-@pytest.mark.parametrize("tokens,block", [(1024, 512), (1024, 1024), (1040, 512)])
+@pytest.mark.parametrize(
+    "tokens,block", [(1024, 512), (1024, 1024), (1040, 512), (288, 288), (448, 448)]
+)
 def test_blocks_bit_equal(tokens, block):
     rng = np.random.default_rng(tokens + block)
     qkv = jnp.asarray(rng.standard_normal((tokens, 12 * 128), np.float32), jnp.bfloat16)

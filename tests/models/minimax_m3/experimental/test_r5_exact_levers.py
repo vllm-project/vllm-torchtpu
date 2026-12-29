@@ -147,6 +147,23 @@ def test_qk_norm_rope_large_block_bits():
         _bits_equal(a, b)
 
 
+def test_qk_norm_rope_whole_call_block(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.experimental.ops import (
+        qk_norm_rope as ops_qk,
+    )
+
+    model_plan.pin_value("qk_norm_rope_block_tokens", "0", monkeypatch)
+    model_plan.pin_value("qk_norm_rope_large_block", "1", monkeypatch)
+    decode = jnp.zeros((448, 2688), jnp.bfloat16)  # TP8 qkv rows: one block
+    assert ops_qk._block_kw(decode) == {"block_tokens": 448}
+    wide = jnp.zeros((448, 9856), jnp.bfloat16)  # every head on one rank
+    assert ops_qk._block_kw(wide) == {}
+    chunk = jnp.zeros((ops_qk._LARGE_CALL_TOKENS + 256, 2688), jnp.bfloat16)
+    assert ops_qk._block_kw(chunk) == {"block_tokens": ops_qk._LARGE_CALL_BLOCK}
+    model_plan.pin_value("qk_norm_rope_block_tokens", "128", monkeypatch)
+    assert ops_qk._block_kw(decode) == {"block_tokens": 128}
+
+
 _HP_SCRIPT = textwrap.dedent(
     """
     import os, sys

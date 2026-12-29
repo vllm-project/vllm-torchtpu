@@ -802,8 +802,9 @@ KNOBS: dict[str, Knob] = {
     # on sublanes, rows on lanes: VPU reductions instead of cross-lane XLU
     # ones). 0 (default) keeps the row kernel. Same picks bit for bit.
     # MiniMax M3 fused qk norm + rope kernel: token block of calls with at
-    # least this many tokens (0, default: the kernel's 256). Fewer grid
-    # steps on large prefill chunks; same bits.
+    # least this many tokens (0, default: one block for calls of up to
+    # ops/qk_norm_rope.py _WHOLE_CALL_BYTES, else the kernel's 256). Fewer
+    # grid steps on large prefill chunks; same bits.
     "qk_norm_rope_block_tokens": Knob(INT, 0),
     # The DSpark draft's MXFP8 MLP linears (gate_up/down; its qkv/o_proj stay
     # bf16) follow fp8_linears and stay e4m3 with per-channel
