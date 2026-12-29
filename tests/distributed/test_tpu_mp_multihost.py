@@ -612,3 +612,100 @@ def test_the_slice_of_one_host_next_to_a_larger_one_starts_alone(
     topology.assert_not_called()
     for key in ("MASTER_ADDR", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "TPU_NUM_HOSTS"):
         assert key not in os.environ
+
+
+def test_mp_bootstrap_preserves_preset_slicebuilder_addresses(monkeypatch, bootstrap):
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES", " 10.0.0.1:18001 , 10.0.0.2:19005 "
+    )
+    config = SimpleNamespace(
+        nnodes=2,
+        node_rank=0,
+        local_world_size=1,
+        master_addr="10.0.0.1",
+        master_port=9000,
+    )
+    mp.prepare_mp_multihost_env(config)
+    assert (
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+        == "10.0.0.1:18001,10.0.0.2:19005"
+    )
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+    assert os.environ["TPU_NUM_HOSTS"] == "2"
+    assert os.environ["NODE_RANK"] == "0"
+
+
+def test_mp_bootstrap_rejects_wrong_count_preset_slicebuilder_addresses(
+    monkeypatch, bootstrap
+):
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "10.0.0.1:18001")
+    config = SimpleNamespace(
+        nnodes=2,
+        node_rank=0,
+        local_world_size=2,
+        master_addr="10.0.0.1",
+        master_port=9000,
+    )
+    with pytest.raises(ValueError, match="4 non-empty comma-separated entries"):
+        mp.prepare_mp_multihost_env(config)
+
+
+def test_mp_bootstrap_derives_when_preset_slicebuilder_is_blank(monkeypatch, bootstrap):
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "   ")
+    config = SimpleNamespace(
+        nnodes=2,
+        node_rank=0,
+        local_world_size=1,
+        master_addr="10.0.0.1",
+        master_port=9000,
+    )
+    mp.prepare_mp_multihost_env(config)
+    assert (
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "10.0.0.1:8070,10.0.0.2:8070"
+    )
+
+
+def test_dp_bootstrap_preserves_preset_slicebuilder_addresses(monkeypatch, bootstrap):
+    preset = "10.0.0.1:21000,10.0.0.1:21001,10.0.0.2:22000,10.0.0.2:22001"
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset)
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_rpc_port=9000,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=1,
+        local_world_size=1,
+    )
+    assert mp.prepare_mp_multihost_dp_env(config, 4)
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == preset
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+
+
+def test_dp_bootstrap_rejects_wrong_count_preset_slicebuilder_addresses(
+    monkeypatch, bootstrap
+):
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "10.0.0.1:21000,,10.0.0.2:1")
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_rpc_port=9000,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=1,
+        local_world_size=1,
+    )
+    with pytest.raises(ValueError, match="4 non-empty comma-separated entries"):
+        mp.prepare_mp_multihost_dp_env(config, 4)
+
+
+def test_sliced_pipeline_overrides_preset_slicebuilder_addresses(
+    monkeypatch, bootstrap
+):
+    rendezvous, _ = bootstrap
+    rendezvous.return_value = _hosts(3)
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "preset-0:1,preset-1:2")
+    mp.prepare_mp_multihost_env(_sliced_config(0, 3, 4, pp=3), _layout((2, 1), 3, 4))
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+        f"sb-{host}:{8070 + port}" for host in (0, 1) for port in range(4)
+    )

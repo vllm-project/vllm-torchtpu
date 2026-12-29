@@ -84,6 +84,7 @@ from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices, describe
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
     resolve_local_slicebuilder_host,
+    validate_preset_slicebuilder_addresses,
     validate_slicebuilder_hosts,
 )
 from vllm_torchtpu.logger import init_logger
@@ -225,7 +226,13 @@ def _slicebuilder_addresses(sb_hosts: list[str], per_host: int) -> str:
     )
 
 
-def _set_ici_env(sb_hosts: list[str], node_rank: int, local_world_size: int) -> None:
+def _set_ici_env(
+    sb_hosts: list[str],
+    node_rank: int,
+    local_world_size: int,
+    *,
+    preserve_preset_sb: bool = False,
+) -> None:
     """Describes to TorchTPU one ICI mesh over the hosts of ``sb_hosts``,
     ``local_world_size`` chips each, this host being ``node_rank`` of them."""
     # Lazy import: tpu_platform.py imports this module from inside
@@ -233,9 +240,24 @@ def _set_ici_env(sb_hosts: list[str], node_rank: int, local_world_size: int) -> 
     # the lookup ray_distributed_executor_v2.py uses for the Ray backend.
     from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
-        sb_hosts, local_world_size
+    preset_sb = (
+        (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
+        if preserve_preset_sb
+        else ""
     )
+    if preset_sb:
+        validated = validate_preset_slicebuilder_addresses(
+            preset_sb, local_world_size * len(sb_hosts), len(sb_hosts)
+        )
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = validated
+        logger.info(
+            "TPU mp multihost: preserving pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES=%s",
+            validated,
+        )
+    else:
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
+            sb_hosts, local_world_size
+        )
     os.environ["TORCH_TPU_TOPOLOGY"] = get_tpu_multihost_topology(
         local_world_size * len(sb_hosts)
     )
@@ -348,8 +370,17 @@ def prepare_mp_multihost_env(
         os.environ[_DONE_SENTINEL] = str(nnodes)
         return
 
-    # One ICI mesh over every host.
-    _set_ici_env(sb_hosts, node_rank, local_world_size)
+    # One ICI mesh over every host. Preserve a pre-set non-empty
+    # TORCH_TPU_SLICEBUILDER_ADDRESSES (e.g. launcher-assigned per-worker ports).
+    has_preset_sb = bool(
+        (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
+    )
+    _set_ici_env(
+        sb_hosts,
+        node_rank,
+        local_world_size,
+        preserve_preset_sb=has_preset_sb,
+    )
     topology = os.environ["TORCH_TPU_TOPOLOGY"]
     os.environ["TORCH_TPU_XPROF_SESSION_ID"] = xprof_session_id
     os.environ[_DONE_SENTINEL] = str(nnodes)
@@ -471,9 +502,21 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
     # for DP workers (dp_rank * world_size + rank), since data_parallel_rank
     # increases in host-major order under --data-parallel-start-rank.
     local_chip_count = local_tpu_worker_count(parallel_config)
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
-        sb_hosts, local_chip_count
-    )
+    preset_sb = (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
+    if preset_sb:
+        validated = validate_preset_slicebuilder_addresses(
+            preset_sb, local_chip_count * len(sb_hosts), len(sb_hosts)
+        )
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = validated
+        logger.info(
+            "TPU mp multihost DP: preserving pre-set "
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES=%s",
+            validated,
+        )
+    else:
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
+            sb_hosts, local_chip_count
+        )
 
     from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 
