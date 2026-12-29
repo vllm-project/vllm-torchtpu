@@ -587,19 +587,21 @@ recorder did not start in a process (an `#error` file) or lost records
 (`errors=` above 0), a pytest session was collected but never finished, or
 its pytest sessions passed no test. A pod counts only once one of its
 processes recorded a function of this repo, and a parallel job only once it
-did or its pytest session finished having selected no test: every pod writes
-`pytest.installed` when the recorder is installed, so a directory alone
-proves nothing, and pods are known only from the folders they uploaded, so a
-missing pod shows only against the other pods or jobs. A recording without
-`#end` still counts: about a quarter of a healthy step's processes are killed
-rather than exiting. No build records a `*_nightly` step and its `*_pr` twin
-together (their `if`s are opposites); if one ever did, they would share one
-thin row, with each step's own health under `by_step`.
+did or its pytest session finished cleanly (no errors, exit status 0 or 5)
+having selected no test: every pod writes `pytest.installed` when the
+recorder is installed, so a directory alone proves nothing, and pods are
+known only from the folders they uploaded, so a missing pod shows only
+against the other pods or jobs. A recording without `#end` still counts:
+about a quarter of a healthy step's processes are killed rather than
+exiting. No build records a `*_nightly` step and its `*_pr` twin together
+(their `if`s are opposites); if one ever did, they would share one thin row,
+with each step's own health under `by_step`.
 
 Nothing reads the map yet; Milestone 3's selector will. To build one from a
 build's recordings by hand, download its `diff_aware_recordings/**/*`
 artifacts into a directory and run
 `python3 .buildkite/scripts/diff_aware/build_map.py <dir> --commit <sha>
---outcomes <file>`, where the file maps each step key to its outcome
-(`{"<step key>": "passed"}`); without it every step's outcome is unknown, so
-every row is thin.
+--outcomes <file>`, where the file maps each recorded step key, generation
+prefix included, to its outcome (`{"v7x_unit_tests_general_nightly":
+"passed"}`, not the PR step name a row is listed under); without it every
+step's outcome is unknown, so every row is thin.

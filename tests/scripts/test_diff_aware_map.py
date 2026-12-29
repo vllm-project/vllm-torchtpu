@@ -16,7 +16,9 @@ diff-aware step -> code map."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
@@ -51,10 +53,11 @@ def _process(
     job: int = 0,
     jobs: int | None = None,
     end: bool = True,
-    tests_root: bool = True,
+    stat_errors: int | None = None,
     retry: int = 0,
 ) -> str:
-    """One fnrec process file as fnrec.py writes it (tab-separated)."""
+    """One fnrec process file as fnrec.py writes it (tab-separated), with a
+    running-totals `#stat` line when `stat_errors` is given."""
     header = [
         "#start",
         "pid=7",
@@ -64,14 +67,14 @@ def _process(
         f"BUILDKITE_PARALLEL_JOB={job if jobs else ''}",
         f"BUILDKITE_PARALLEL_JOB_COUNT={jobs or ''}",
     ]
-    lines = ["\t".join(header), "#pkg\tfnrec"]
-    if tests_root:
-        lines.append(f"#tests\t{_POD_TESTS}")
+    lines = ["\t".join(header), "#pkg\tfnrec", f"#tests\t{_POD_TESTS}"]
     lines.append(f"#root\t{_POD_ROOT}\tt=1")
     for filename, qualname in functions:
         lines.append(f"{filename}\t{qualname}\t10")
     lines.append("#lf\t0\t/some/file.py")
     lines.append("#ln\t0\t12")
+    if stat_errors is not None:
+        lines.append(f"#stat\troot=1\tother=0\tlines=1\terrors={stat_errors}\tt=1")
     if end:
         lines.append("#end\troot=2\tother=0\tlines=1\terrors=0\tlast_error=\tt=2")
     return "\n".join(lines) + "\n"
@@ -367,7 +370,7 @@ class BuildMapTest(unittest.TestCase):
         )
         rows = [
             {"event": "collected", "selected": 0},
-            {"event": "session", "selected": 0, "passed": 0},
+            {"event": "session", "selected": 0, "passed": 0, "exitstatus": 5},
         ]
         self._write(
             step, 1, "\n".join(json.dumps(r) for r in rows), name="pytest.2.jsonl"
@@ -375,6 +378,21 @@ class BuildMapTest(unittest.TestCase):
         row = self._row({step: "passed"}, "unit_tests_general_pr")
         self.assertEqual(row["health"]["jobs_seen"], [0, 1])
         self.assertTrue(row["healthy"], row["health"]["thin"])
+
+    def test_an_empty_session_that_broke_does_not_count_its_job(self) -> None:
+        # Selected no test because collection failed: an error, or exit 2.
+        for broken in ({"errors": 1, "exitstatus": 2}, {"errors": 0, "exitstatus": 2}):
+            with self.subTest(**broken):
+                self.download = self.tmp / f"download{broken['errors']}"
+                step = "v7x_unit_tests_general_nightly"
+                self._write(
+                    step, 0, _process(jobs=2, functions=[(_POD_ROOT + "a.py", "f")])
+                )
+                session = {"event": "session", "selected": 0, "passed": 0, **broken}
+                self._write(step, 1, json.dumps(session), name="pytest.2.jsonl")
+                row = self._row({step: "passed"}, "unit_tests_general_pr")
+                self.assertEqual(row["health"]["jobs_seen"], [0])
+                self.assertIn("parallel jobs missing: [1]", row["health"]["thin"])
 
     def test_pytest_sessions_that_never_finished_are_thin(self) -> None:
         step = "v7x_unit_tests_general_nightly"
@@ -426,6 +444,41 @@ class BuildMapTest(unittest.TestCase):
         self._write(step, 0, text)
         row = self._row({step: "passed"}, "integration_a")
         self.assertIn("the recorder lost 3 record(s)", row["health"]["thin"])
+
+    def test_records_lost_by_a_process_that_never_ended_are_thin(self) -> None:
+        # Only its running totals (#stat) tell: it was killed before #end.
+        step = "v7x_integration_a"
+        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "b.py", "g")], end=False, stat_errors=2),
+        )
+        row = self._row({step: "passed"}, "integration_a")
+        self.assertIn("the recorder lost 2 record(s)", row["health"]["thin"])
+
+    def test_lost_records_are_running_totals_not_added_up(self) -> None:
+        step = "v7x_integration_a"
+        text = _process(functions=[(_POD_ROOT + "a.py", "f")], stat_errors=2)
+        self._write(
+            step, 0, text.replace("errors=0\tlast_error", "errors=3\tlast_error")
+        )
+        row = self._row({step: "passed"}, "integration_a")
+        self.assertEqual(row["health"]["recorder_errors"], 3)
+
+    def test_an_error_line_in_a_started_process_is_thin(self) -> None:
+        step = "v7x_integration_a"
+        text = _process(functions=[(_POD_ROOT + "a.py", "f")])
+        self._write(step, 0, text + "#error\tset_local_events\tt=3\n")
+        row = self._row({step: "passed"}, "integration_a")
+        self.assertIn("the recorder did not start in 1 file(s)", row["health"]["thin"])
+
+    def test_retried_jobs_are_listed(self) -> None:
+        step = "v7x_integration_a"
+        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "g")], retry=1))
+        row = self._row({step: "passed"}, "integration_a")
+        self.assertEqual(row["health"]["retries"], [0, 1])
 
     def test_merged_rows_count_both_steps(self) -> None:
         nightly, pr = "v7x_unit_tests_general_nightly", "v7x_unit_tests_general_pr"
@@ -479,9 +532,12 @@ class BuildMapTest(unittest.TestCase):
                 cmd, 0 if ok else 1, "passed\n" if ok else "", ""
             )
 
-        self.assertEqual(
-            self.bm.agent_outcomes(["a", "b", "boom"], run=run), {"a": "passed"}
-        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            outcomes = self.bm.agent_outcomes(["a", "b", "boom"], run=run)
+        self.assertEqual(outcomes, {"a": "passed"})
+        self.assertIn("no outcome for b: buildkite-agent exited 1", stderr.getvalue())
+        self.assertIn("no outcome for boom: no agent", stderr.getvalue())
 
     def test_main_writes_the_map_or_reports_no_recordings(self) -> None:
         out = self.tmp / "map.json"

@@ -15,7 +15,7 @@
 """Build diff-aware selection's step -> code map from one build's recordings.
 
 The recording layout, the map and its health rules are described in
-.buildkite/README.md ("Building the step -> code map").
+.buildkite/README.md ("Building the step → code map").
 
     python3 build_map.py DOWNLOAD_DIR --commit SHA --outcomes-from-agent \
         --out diff_aware_map.json
@@ -183,7 +183,9 @@ def collect(
 
 def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
     """Add fnrec_pytest's session rows to `totals`; return how many finished
-    sessions selected no test (a shard the splitter left empty)."""
+    sessions selected no test (a shard the splitter left empty), cleanly: no
+    errors and exit status 0 or 5 (no tests collected), so a shard that broke
+    during collection never counts as an empty one."""
     empty = 0
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
@@ -196,7 +198,11 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
             totals["collected_sessions"] += 1
         elif row.get("event") == "session":
             totals["sessions"] += 1
-            empty += row.get("selected") == 0
+            empty += (
+                row.get("selected") == 0
+                and not row.get("errors")
+                and row.get("exitstatus") in (0, 5)
+            )
             for key in ("passed", "failed", "errors", "skipped"):
                 if isinstance(row.get(key), int):
                     totals[key] += row[key]
@@ -394,16 +400,14 @@ def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
         "tests": dict(tests),
         "files": len(functions),
         "functions": sum(len(v) for v in functions.values()),
-        "by_step": dict(zip(keys, healths, strict=True)),
+        "by_step": {key: row["health"] for key, row in recorded},
     }
     for name in ("pods", "silent_pods", "retries"):
         health[name] = sorted({v for h in healths for v in h[name]})
     for name in ("processes", "clean_exits", "recorder_errors", "recorder_failures"):
         health[name] = sum(h[name] for h in healths)
     health["thin"] = [
-        f"{key}: {reason}"
-        for key, h in zip(keys, healths, strict=True)
-        for reason in h["thin"]
+        f"{key}: {reason}" for key, row in recorded for reason in row["health"]["thin"]
     ] + [f"recorded as several steps: {keys}"]
     return {
         "functions": {p: sorted(names) for p, names in sorted(functions.items())},
@@ -449,8 +453,8 @@ def agent_outcomes(
 ) -> dict[str, str]:
     """Each step's outcome in this build, from `buildkite-agent step get`.
 
-    A step the agent cannot answer for is left out, which the map reads as
-    "outcome unknown", so the step is never skipped on.
+    A step the agent cannot answer for is left out, with a warning, which the
+    map reads as "outcome unknown", so the step is never skipped on.
     """
     outcomes = {}
     for key in step_keys:
@@ -462,11 +466,18 @@ def agent_outcomes(
                 timeout=60,
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"WARNING: no outcome for {key}: {exc}", file=sys.stderr)
             continue
         value = (proc.stdout or "").strip()
         if proc.returncode == 0 and value:
             outcomes[key] = value
+        else:
+            print(
+                f"WARNING: no outcome for {key}: buildkite-agent exited "
+                f"{proc.returncode}",
+                file=sys.stderr,
+            )
     return outcomes
 
 
