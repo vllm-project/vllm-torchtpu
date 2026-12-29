@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_GDN_SPLIT_QKVZ_PROJ: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -522,6 +523,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Split GDN's merged per-channel FP8 `in_proj_qkvz` weight at load time
+    # into independent `qkv` and `z` weights and run a single activation FP8
+    # quantization followed by two matmuls, eliminating the per-step slice
+    # copies on `mixed_qkv` and `z`. Ignored when PCP, LoRA, or RL weight sync
+    # is active, or when `in_proj_qkvz` is not a bias-free per-channel
+    # VllmFp8LinearMethodTPU layer. Once verified across all per-channel FP8
+    # GDN models and AOT export/RL weight sync, make it the default and delete
+    # the flag.
+    "TPU_GDN_SPLIT_QKVZ_PROJ": env_bool("TPU_GDN_SPLIT_QKVZ_PROJ", default=False),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

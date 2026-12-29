@@ -124,6 +124,17 @@ def infer_weight_sharding(
             return [ep_axis] + [None] * (rank - 1)
         return [None] * rank
 
+    if envs.TPU_GDN_SPLIT_QKVZ_PROJ and (
+        ".in_proj_qkvz." in weight_name
+        or weight_name.endswith(("._qkv_w", "._z_w", "._qkv_s", "._z_s"))
+    ):
+        # TODO: map load-time split GDN `_qkv_w`/`_z_w` parameters once AOT
+        # export supports split projection layouts.
+        raise NotImplementedError(
+            "The AOT export does not support load-time split GDN in_proj_qkvz; "
+            "unset TPU_GDN_SPLIT_QKVZ_PROJ to export."
+        )
+
     if tp_size <= 1:
         return [None] * rank
 
