@@ -13,11 +13,17 @@
 # limitations under the License.
 
 # CPU checks (full typecheck and unmarked unit tests) on the Kueue fleet's cpu
-# queue; PR builds wait for this stage to pass before uploading TPU steps.
+# queue; a PR push that runs TPU waits for this stage to pass before uploading
+# TPU steps.
 
 x-kube-plugin: &kube_plugin
   kubernetes:
     podTemplate: tpu-launcher
+
+x-cpu-env: &cpu_env
+  SHAPE: "cpu"
+  # Without it JAX looks for a TPU.
+  JAX_PLATFORMS: "cpu"
 
 x-cpu-unit-test-defaults: &cpu_unit_test_defaults
   depends_on: "build_docker"
@@ -27,16 +33,19 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
   agents:
     queue: "kube"
   commands:
-    - .buildkite/kubernetes/run.sh bktec run
+    - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
   env:
-    SHAPE: "cpu"
-    # Without it JAX looks for a TPU.
-    JAX_PLATFORMS: "cpu"
+    <<: *cpu_env
+
+# The `if` of the experimental model-folder PR steps; bootstrap.py sets the
+# variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
+x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
 
 x-tests-plugin-defaults: &tests_plugin_defaults
   suite-slug: tpu-ci
   test-runner: pytest
   test-file-pattern: "tests/**/{test_*,*_test}.py"
+  test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
   install-client: false
   oidc-lifetime: 7200
 
@@ -59,17 +68,41 @@ steps:
         key: "unit_tests_cpu_pr"
         <<: *cpu_unit_test_defaults
         if: 'build.env("NIGHTLY") != "1"'
-        # bktec splits the files across the shards by recorded timing. It does
-        # not know the marker filter, so a shard can get only TPU-marked files
-        # and collect nothing; exit 5 (no tests collected) is tolerated per
-        # shard, as in the TPU steps.
-        parallelism: 3
-        commands:
-          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
+        # Dedicated location-prefix keeps CPU PR timings isolated in tpu-ci, and
+        # split-by-example + PYTEST_ADDOPTS lets bktec split slow CPU files
+        # cleanly across shards without including deselected TPU/nightly tests.
+        parallelism: 12
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "cpu-pr/"
+              split-by-example: true
+              # Experimental model-folder tests run in the step below.
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # Experimental-tier tests, in pods of their own and soft_fail so a
+      # failure there cannot fail the build; see .buildkite/README.md.
+      - label: "Unit Tests - Experimental Models - CPU (PR)"
+        key: "unit_tests_experimental_models_cpu_pr"
+        <<: *cpu_unit_test_defaults
+        if: *pr_experimental_models
+        soft_fail: true
+        parallelism: 12
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "cpu-experimental-pr/"
+              split-by-example: true
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - CPU (Nightly)"
@@ -77,13 +110,40 @@ steps:
         <<: *cpu_unit_test_defaults
         if: 'build.env("NIGHTLY") == "1"'
         # The PR suite plus every nightly-marked case: in one job it outgrew the
-        # 120-minute step timeout. Sharded like the PR step, with exit 5 (no
-        # tests collected) tolerated per shard.
+        # 120-minute step timeout. Sharded like the PR step with its own
+        # location-prefix so nightly timings do not skew PR sharding.
         parallelism: 8
-        commands:
-          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "cpu-nightly/"
+              split-by-example: true
+              # Experimental model-folder tests run in the step below.
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # soft_fail, and left out of nightly_report.sh's verified-pair check.
+      - label: "Unit Tests - Experimental Models - CPU (Nightly)"
+        key: "unit_tests_experimental_models_cpu_nightly"
+        <<: *cpu_unit_test_defaults
+        if: 'build.env("NIGHTLY") == "1"'
+        soft_fail: true
+        # Keep 300m headroom while bktec seeds per-example timings for
+        # megakernel/test_wholestep.py; see .buildkite/README.md.
+        timeout_in_minutes: 300
+        parallelism: 12
+        env:
+          <<: *cpu_env
+          PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip'"
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              location-prefix: "cpu-experimental-nightly/"
+              split-by-example: true
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"

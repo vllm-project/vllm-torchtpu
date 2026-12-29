@@ -67,6 +67,7 @@ def text_vllm_config(config, parallel=None, **model):
         dtype=torch.bfloat16,
         max_model_len=64,
         quantization=None,
+        enforce_eager=False,
     )
     model_config.update(model)
     return SimpleNamespace(
