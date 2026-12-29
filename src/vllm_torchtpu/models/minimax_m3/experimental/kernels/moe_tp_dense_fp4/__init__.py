@@ -21,8 +21,7 @@ with TPU_MOE_TP_DENSE_FP4_BD2); off in the default profile.
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_tp_dense_fp4.kernel import (
     pack,
     reference,
-    tp_dense_moe,
     tp_dense_moe_packed,
 )
 
-__all__ = ["pack", "reference", "tp_dense_moe", "tp_dense_moe_packed"]
+__all__ = ["pack", "reference", "tp_dense_moe_packed"]
