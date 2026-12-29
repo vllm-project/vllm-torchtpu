@@ -9769,28 +9769,67 @@ class TPUModelRunner(GPUModelRunner):
                     out_len *= 4
 
     def _precompile_spec_boundary_copies(self) -> None:
-        """Run the boundary copies at every entries shape
-        `spec_boundary_state.plan_copies` stages, for every batch-row count
-        of the sequence lengths, so serving compiles none of their graphs.
-        All-zero entries name no copy: the null block is copied onto itself.
+        """Warm fused post-verify read-offset updates and boundary copies.
+
+        When ``TPU_FUSED_POST_VERIFY`` is enabled and ``mamba_slot_read_offsets``
+        is allocated, warms ``update_offsets_and_copy_states(..., plan=None)``
+        for every batch-row count and ``num_reqs_paddings`` width (even when
+        ``spec_boundary_state.enabled(self)`` is False, e.g. prefix caching off).
+        When boundary copies are enabled, also runs the boundary copies at every
+        entries shape ``spec_boundary_state.plan_copies`` stages so serving
+        compiles none of their graphs.
         """
-        if not spec_boundary_state.enabled(self):
-            return
-        shapes = {
-            spec_boundary_state.entries_shape(self, n)
-            for n in range(1, self.max_num_reqs + 1)
-        }
         num_rows = {self.num_reqs_max_model_len, self.num_reqs_most_model_len}
-        block_size = self._mamba_column_stride()
         spec_config = self.speculative_config
+        read_offsets_buf = getattr(self, "mamba_slot_read_offsets", None)
         use_fused = (
             envs.TPU_FUSED_POST_VERIFY
+            and read_offsets_buf is not None
             and getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
             is True
             and self.bm_pool_layout is None
             and spec_config is not None
         )
+        boundary_enabled = spec_boundary_state.enabled(self)
+        if not use_fused and not boundary_enabled:
+            return
         with self._precompile_timed("mamba boundary-state copies"):
+            if use_fused and spec_config is not None:
+                kv_cfg = getattr(self, "kv_cache_config", None)
+                if self._mamba_copy_plan:
+                    num_groups = len(self._mamba_copy_plan)
+                elif getattr(self, "_unified_kv_layout", False) and kv_cfg is not None:
+                    num_groups = sum(
+                        1
+                        for group in kv_cfg.kv_cache_groups
+                        if is_mamba_entry(group_representative_entry(group))
+                    )
+                else:
+                    num_groups = 1
+                num_groups = max(1, num_groups)
+                k = int(spec_config.num_speculative_tokens)
+                for rows in sorted(r for r in num_rows if r is not None):
+                    mamba_indices = [
+                        torch.zeros(rows, dtype=torch.int32).to(self.device)
+                        for _ in range(num_groups)
+                    ]
+                    for width in sorted(set(self.num_reqs_paddings)):
+                        next_tokens = torch.zeros((width, k + 1), dtype=torch.int32).to(
+                            self.device
+                        )
+                        if not spec_boundary_state.update_offsets_and_copy_states(
+                            self, mamba_indices, next_tokens, 1, None
+                        ):
+                            break
+                if read_offsets_buf is not None:
+                    synchronize_tensors([read_offsets_buf])
+            if not boundary_enabled:
+                return
+            shapes = {
+                spec_boundary_state.entries_shape(self, n)
+                for n in range(1, self.max_num_reqs + 1)
+            }
+            block_size = self._mamba_column_stride()
             for rows in sorted(r for r in num_rows if r is not None):
                 seq_lens = torch.zeros(rows, dtype=torch.int32).to(self.device)
                 read_offsets = torch.zeros(rows, dtype=torch.int32).to(self.device)

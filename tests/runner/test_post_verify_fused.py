@@ -100,13 +100,16 @@ def test_update_offsets_and_copy_states_matches_unfused(
     )
     assert ok is True
 
-    # Unfused reference.
-    offsets_ref = sbs._update_read_offsets_impl(
-        ro_ref,
-        torch.stack([g0, g1]),
+    # Unfused reference: production _update_mamba_slot_read_offsets.
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    offsets_ref = tr.TPUModelRunner._update_mamba_slot_read_offsets(
+        SimpleNamespace(mamba_slot_read_offsets=ro_ref),
+        [g0, g1],
         next_tokens,
-        torch.tensor(num_reqs, dtype=torch.int32),
+        num_reqs,
     )
+    assert offsets_ref is not None
     if plan is not None:
         pairs = sbs._spec_boundary_pairs_impl(
             plan.entries,
@@ -301,14 +304,19 @@ def test_precompile_spec_boundary_copies_warms_fused(
     monkeypatch.setattr(sbs, "entries_shape", lambda _r, n: (16, 9))
     monkeypatch.setattr(envs, "TPU_FUSED_POST_VERIFY", True)
 
-    fused_calls: list[tuple[int, int, tuple[int, ...], int]] = []
+    fused_calls: list[tuple[int, int, tuple[int, ...] | None, int]] = []
     copy_calls: list[tuple[int, ...]] = []
     monkeypatch.setattr(
         sbs,
         "update_offsets_and_copy_states",
         lambda _r, mi, nt, nr, plan: (
             fused_calls.append(
-                (len(mi), mi[0].shape[0], tuple(plan.entries.shape), nt.shape[0])
+                (
+                    len(mi),
+                    mi[0].shape[0],
+                    None if plan is None else tuple(plan.entries.shape),
+                    nt.shape[0],
+                )
             ),
             nt.shape[0] != 999,
         )[1],
@@ -325,6 +333,7 @@ def test_precompile_spec_boundary_copies_warms_fused(
     runner.num_reqs_most_model_len = 64
     runner.num_reqs_paddings = [16, 32, 64, 128]
     runner._mamba_column_stride = lambda: 64
+    runner.mamba_slot_read_offsets = torch.zeros(1)
     runner._mamba_copy_plan = [(0, [torch.zeros(1)]), (1, [torch.zeros(1)])]
     runner.bm_pool_layout = None
     runner.drafter = SimpleNamespace(bucketed_drafts=True)
@@ -333,13 +342,27 @@ def test_precompile_spec_boundary_copies_warms_fused(
     runner._precompile_timed = lambda _name: contextlib.nullcontext()
 
     runner._precompile_spec_boundary_copies()
+    for rows in (64, 128):
+        for width in (16, 32, 64, 128):
+            assert (2, rows, None, width) in fused_calls
     assert (2, 128, (16, 9), 64) in fused_calls
     assert (2, 128, (16, 9), 128) in fused_calls
     assert (2, 64, (16, 9), 128) in fused_calls
     assert copy_calls == []
 
+    # plan=None warmup still runs when boundary copies are disabled (e.g. APC off).
+    fused_calls.clear()
+    monkeypatch.setattr(sbs, "enabled", lambda _r: False)
+    runner._precompile_spec_boundary_copies()
+    for rows in (64, 128):
+        for width in (16, 32, 64, 128):
+            assert (2, rows, None, width) in fused_calls
+    assert all(shape is None for _, _, shape, _ in fused_calls)
+    assert copy_calls == []
+
     # Fallback warms copy_states when update_offsets_and_copy_states declines.
     fused_calls.clear()
+    monkeypatch.setattr(sbs, "enabled", lambda _r: True)
     monkeypatch.setattr(sbs, "update_offsets_and_copy_states", lambda *_a: False)
     runner._precompile_spec_boundary_copies()
     assert copy_calls == [(16, 9), (16, 9)]
