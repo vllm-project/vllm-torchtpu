@@ -332,6 +332,26 @@ def _batched_rpa_kernel_pages(
     return [128, 256]
 
 
+def _block_size_not_rounded_to_the_page(vllm_config: VllmConfig) -> int | None:
+    """The KV cache block, in tokens, of an engine that keeps its
+    ``--block-size`` whatever page ``tpu_kv_transfer`` pins: a model that is
+    not hybrid, run with ``--block-size``. The platform's
+    ``update_block_size_for_backend`` raises that block only to
+    ``get_tpu_min_page_size``. None for any other engine: a hybrid model's
+    block derivation rounds the block up to a multiple of the page, and
+    without ``--block-size`` vLLM's preferred block is a size the backend
+    supports, which is the page."""
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    if (
+        not cache_config.user_specified_block_size
+        or model_config is None
+        or model_config.is_hybrid
+    ):
+        return None
+    return max(cache_config.block_size, get_tpu_min_page_size(vllm_config))
+
+
 def _raiden_pd_producer(transfer: KVTransferConfig | None) -> bool:
     """Whether ``transfer`` runs the Raiden P/D connector as a producer, as the
     connector's worker reads it (``is_kv_producer``, so ``kv_producer`` or
@@ -361,11 +381,12 @@ def check_kv_transfer_page(
     ``backend`` (None: not checked). A malformed section raises ValueError,
     and so does a page the engine applies but cannot run, so the engine stops
     before its workers load the model: a page outside its batched-RPA kernel
-    page list, and on an engine with prefill context parallelism a page that
-    ``cp_kv_cache_interleave_size`` does not divide or, on an engine whose
-    Raiden P/D connector is a producer (``kv_producer`` or ``kv_both``), a
-    page other than that interleave size. A page
-    the engine will not apply is logged once. Only the batched-RPA backend
+    page list, a page that does not divide the ``--block-size`` of a model
+    that is not hybrid, and on an engine with prefill context parallelism a
+    page that ``cp_kv_cache_interleave_size`` does not divide or, on an
+    engine whose Raiden P/D connector is a producer (``kv_producer`` or
+    ``kv_both``), a page other than that interleave size. A page the engine
+    will not apply is logged once. Only the batched-RPA backend
     (``--attention-backend CUSTOM``) pages by the setting. An engine with
     ``--kv-offloading-size`` counts as having KV transfer: vLLM builds its KV
     transfer config only after this check, and the engine then applies the
@@ -401,6 +422,15 @@ def check_kv_transfer_page(
         raise ValueError(
             f"{setting}={page} is not a batched-RPA kernel page of this engine; "
             f"supported pages: {supported}."
+        )
+    # vLLM's select_common_block_size needs a page that divides the block;
+    # otherwise each worker raises "No common block size" after load_model().
+    block = _block_size_not_rounded_to_the_page(vllm_config)
+    if block is not None and block % page:
+        raise ValueError(
+            f"{setting}={page} does not divide this engine's KV cache block of "
+            f"{block} tokens; set --block-size to a multiple of {page}. Only "
+            "a hybrid model's block is rounded up to the page."
         )
     if pcp_size == 1:
         return

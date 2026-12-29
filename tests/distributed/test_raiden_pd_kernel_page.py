@@ -462,6 +462,56 @@ def test_malformed_setting_is_refused(section, match):
     assert kv_transfer_page_option(SimpleNamespace(additional_config={})) is None
 
 
+@pytest.mark.parametrize(
+    "hybrid,block,max_model_len,refused",
+    [
+        (False, 128, 4096, True),
+        (False, 256, 4096, False),
+        (False, 512, 4096, False),
+        # Without --block-size vLLM prefers a block the backend supports.
+        (False, None, 4096, False),
+        # The minimum page (512 tokens at 256 sequences) raises the block.
+        (False, 128, 262144, False),
+        # A hybrid block is rounded up to the page (the Qwen3.5 decode-leg
+        # block size tests in tests/models/qwen3_5).
+        (True, 128, 4096, False),
+    ],
+)
+def test_a_page_that_does_not_divide_the_block_size_is_refused(
+    monkeypatch, hybrid, block, max_model_len, refused
+):
+    """A model that is not hybrid keeps its --block-size, raised at most to
+    the minimum page, so a page that does not divide that block would leave
+    vLLM's kernel block selection with no size ("No common block size" in
+    each worker after load_model()). The startup check refuses that page;
+    every block it admits is one the selection pages at the pinned page."""
+    section = {"kernel_page_tokens": 256}
+    with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
+        config.model_config = SimpleNamespace(
+            is_hybrid=hybrid, max_model_len=max_model_len
+        )
+        config.scheduler_config.max_num_seqs = 256
+        if block is not None:
+            config.cache_config.block_size = block
+            config.cache_config.user_specified_block_size = True
+        layout = config.cache_config.get_resolved_kv_cache_layout()
+        if refused:
+            match = r"=256 does not divide this engine's KV cache block of 128"
+            with pytest.raises(ValueError, match=match):
+                attention.check_kv_transfer_page(config, layout, BATCHED)
+            with pytest.raises(ValueError, match="No common block size"):
+                select_common_block_size(block, [BATCHED])
+            return
+        attention.check_kv_transfer_page(config, layout, BATCHED)
+        if hybrid:
+            return
+        if block is None:
+            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
+        else:
+            final = max(block, attention.get_tpu_min_page_size(config))
+        assert select_common_block_size(final, [BATCHED]) == 256
+
+
 @pytest.mark.parametrize("pcp", [1, 2])
 @pytest.mark.parametrize("layout", list(attention.KV_LAYOUT_BY_VLLM_LAYOUT))
 def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout, pcp):
