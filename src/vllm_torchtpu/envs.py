@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     TORCH_TPU_TIER2_COMPILATION_CACHE: str = ""
     TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT: str = ""
     SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES: int | None = None
+    TPU_PALLAS_NARROW_TP_AG: bool = False
     SPEC_WARMUP: bool = True
     RAIDEN_DISABLE_SINGLETON_WORKER: bool = True
     RAIDEN_SHM_KEY: str = ""
@@ -1404,6 +1405,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Opt-in Pallas axis_all_gather (distinct collective_id=26) for narrow
+    # (row <= 512 B, block <= 32 KiB) 2-D TP all-gathers. Default False.
+    "TPU_PALLAS_NARROW_TP_AG": env_bool("TPU_PALLAS_NARROW_TP_AG", default=False),
 }
 
 
