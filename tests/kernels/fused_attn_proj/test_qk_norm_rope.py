@@ -127,26 +127,18 @@ def test_matches_unfused_math(num_tokens, hq, rot, cos_sin_dtype):
         for i in range(0, num_tokens, 256)
     ]
     want = [jnp.concatenate(parts) for parts in zip(*chunks, strict=True)]
-    # With f32 rows the products round, so a multiply-add the interpreted
-    # kernel contracts can land one bf16 ulp off (a few elements on XLA:CPU).
+    # With f32 rows (or bf16 cos/sin FMA contraction on XLA:CPU) the products
+    # round, so a multiply-add the interpreted kernel contracts can land one
+    # bf16 ulp off (e.g. 8 / 2M elements on CI XLA:CPU).
     for name, g, w in zip(("q", "k", "gate"), got, want, strict=True):
         assert g.shape == w.shape and g.dtype == w.dtype, name
-        if cos_sin_dtype == jnp.bfloat16:
-            np.testing.assert_array_equal(
-                np.asarray(g.astype(jnp.float32)),
-                np.asarray(w.astype(jnp.float32)),
-                err_msg=name,
-            )
-        else:
-            # FMA rounding in f32 cos/sin can differ by ~1e-8 when x1*c - x2*s
-            # cancels near zero (e.g. -7.60e-7 vs -7.75e-7).
-            np.testing.assert_allclose(
-                np.asarray(g.astype(jnp.float32)),
-                np.asarray(w.astype(jnp.float32)),
-                rtol=2.0**-7,
-                atol=1e-6,
-                err_msg=name,
-            )
+        np.testing.assert_allclose(
+            np.asarray(g.astype(jnp.float32)),
+            np.asarray(w.astype(jnp.float32)),
+            rtol=2.0**-7,
+            atol=1e-6,
+            err_msg=name,
+        )
 
 
 @pytest.mark.parametrize(
