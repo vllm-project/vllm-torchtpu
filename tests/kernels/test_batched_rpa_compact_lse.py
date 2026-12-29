@@ -169,3 +169,6 @@ def test_compact_lse_gates_cap_and_unpack(monkeypatch):
 
         with pytest.raises(ValueError, match="2097152-byte limit"):
             _run(4097, True, num_q_heads=256)
+
+        with pytest.raises(ValueError, match="compact_lse must be bool or 'auto'"):
+            _run(512, "invalid")

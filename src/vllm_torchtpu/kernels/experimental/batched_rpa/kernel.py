@@ -126,14 +126,7 @@ def calculate_and_store_out(
             off0 = q_src % num_lanes
             if cfgs.bq_sz == 1:
                 lse_out = lse_val.astype(cfgs.serve.dtype_out)
-                if kv_h == 1:
-                    lse_3d = lse_out.reshape(1, aq, num_lanes)
-                else:
-                    lse_3d = (
-                        lse_out.reshape(kv_h, 1, aq, num_lanes)
-                        .transpose(1, 0, 2, 3)
-                        .reshape(1, kv_h * aq, num_lanes)
-                    )
+                lse_3d = lse_out.reshape(1, kv_h * aq, num_lanes)
                 cols_2d = jax.lax.broadcasted_iota(jnp.int32, (kv_h * aq, num_lanes), 1)
                 mask = cols_2d == off0
 

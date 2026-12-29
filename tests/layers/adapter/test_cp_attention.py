@@ -20,6 +20,7 @@ the registry can be checked together, including reuse across layers/layouts.
 
 from types import SimpleNamespace
 
+import jax.numpy as jnp
 import pytest
 import torch
 from vllm.config import (
@@ -30,6 +31,7 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
@@ -200,3 +202,39 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
+    seen: list[object] = []
+
+    def spy_rpa(**kwargs):
+        seen.append(kwargs["compact_lse"])
+        return kwargs["queries"], kwargs["kv_cache"], jnp.zeros((1, 1))
+
+    monkeypatch.setattr(
+        cp_attention._batched_rpa_wrapper, "ragged_paged_attention", spy_rpa
+    )
+    q = jnp.zeros((1, 2, 128), dtype=jnp.bfloat16)
+    kv = jnp.zeros((1, 1, 128), dtype=jnp.bfloat16)
+    cache = jnp.zeros((1, 16, 1, 2, 128), dtype=jnp.bfloat16)
+    i32 = jnp.zeros((1,), dtype=jnp.int32)
+    for flag in (False, True):
+        monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", flag)
+        cp_attention._pallas_rpa_kernel_dcp(
+            cache,
+            q,
+            kv,
+            kv,
+            i32,
+            i32,
+            jnp.array([0, 1], dtype=jnp.int32),
+            jnp.array([1, 1, 1], dtype=jnp.int32),
+            None,
+            None,
+            None,
+            sliding_window=None,
+            cp_group_size=2,
+            cp_rank_val=0,
+            attention_scope=AttentionScope.CACHE_ONLY,
+        )
+    assert seen == [False, "auto"]

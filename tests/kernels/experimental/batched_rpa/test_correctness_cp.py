@@ -557,16 +557,17 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
 
     @parameterized.product(
         kv_layout=list(configs.KVLayout),
+        num_kv_heads=[1, 2],
         q_heads_per_kv=[3, 10],
         compact_lse=[False, True],
     )
     def test_return_lse_preserves_gqa_heads(
-        self, kv_layout, q_heads_per_kv, compact_lse
+        self, kv_layout, num_kv_heads, q_heads_per_kv, compact_lse
     ):
         """LSE writeback preserves GQA head mapping and logical output shapes.
 
-        Exercise multiple KV heads, small and non-power-of-two Q groups, and
-        unequal request lengths through both decode and prefill scheduling.
+        Exercise single and multiple KV heads, small and non-power-of-two Q
+        groups, and unequal request lengths through decode and prefill.
         """
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
@@ -574,7 +575,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         rng = np.random.default_rng(42)
         q_lens = (1, 3, 2)
         starts = np.cumsum((0, *q_lens)).astype(np.int32)
-        num_kv_heads, head_dim = 2, 128
+        head_dim = 128
         num_q_heads = num_kv_heads * q_heads_per_kv
         num_tokens = sum(q_lens)
 
@@ -664,15 +665,16 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             rtol=1e-2,
         )
 
-    def test_compact_lse_crosses_128_token_lane_boundary(self):
-        """Multi-span _stage_lse handles mid-block start and kv_h > 1 transpose."""
+    @parameterized.parameters(1, 2)
+    def test_compact_lse_crosses_128_token_lane_boundary(self, num_kv_heads):
+        """Multi-span _stage_lse handles mid-block starts for kv_h == 1 and > 1."""
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
 
         rng = np.random.default_rng(7)
         q_lens = (100, 200)
         starts = np.cumsum((0, *q_lens)).astype(np.int32)
-        num_kv_heads, q_heads_per_kv, head_dim = 2, 3, 128
+        q_heads_per_kv, head_dim = 3, 128
         num_q_heads = num_kv_heads * q_heads_per_kv
         num_tokens = sum(q_lens)
 

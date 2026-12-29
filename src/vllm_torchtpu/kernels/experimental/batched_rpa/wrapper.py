@@ -31,7 +31,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Environment-driven auto compact LSE skips decode/small buckets up to 512 tokens
+# compact_lse="auto" skips decode/small buckets up to 512 tokens
 # and falls back above 2 MiB so a single kernel-wide VMEM scratch fits budget.
 _COMPACT_LSE_AUTO_MIN_TOKENS = 512
 _COMPACT_LSE_MAX_BYTES = 2 * 1024 * 1024
