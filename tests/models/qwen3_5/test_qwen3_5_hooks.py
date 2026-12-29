@@ -203,7 +203,7 @@ def test_vllms_qwen3_5_check_still_runs():
 
 
 def test_unknown_setting_fails_at_engine_start():
-    with pytest.raises(ValueError, match="Unknown Qwen3.5 setting"):
+    with pytest.raises(ValueError, match="qwen3_5 has unknown keys"):
         _run_hook(_vllm_config(additional={"qwen3_5": {"typo": True}}))
 
 
@@ -259,7 +259,7 @@ def test_our_model_resolves_through_the_hook(restore_config_map):
 
     register_models()
     cfg = _measured_prefill_leg(additional={"qwen3_5": {"typo": True}})
-    with pytest.raises(ValueError, match="Unknown Qwen3.5 setting"):
+    with pytest.raises(ValueError, match="qwen3_5 has unknown keys"):
         VllmConfig.try_verify_and_update_config(cfg)
 
 

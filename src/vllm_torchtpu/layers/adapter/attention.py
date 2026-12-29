@@ -47,7 +47,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import config_section, envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -121,7 +121,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
-from vllm_torchtpu.platforms.additional_config_schema import parse_section
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -231,8 +230,7 @@ KV_TRANSFER_SECTION = "tpu_kv_transfer"
 
 @dataclasses.dataclass(frozen=True)
 class KvTransferSettings:
-    """The ``tpu_kv_transfer`` section, parsed by
-    ``additional_config_schema.parse_section``."""
+    """The ``tpu_kv_transfer`` section, parsed by ``config_section.parse``."""
 
     kernel_page_tokens: int | None = None
     """The batched-RPA kernel page of the engine's seq-along-lane KV cache;
@@ -252,9 +250,7 @@ def kv_transfer_page_option(vllm_config: VllmConfig) -> int | None:
     section = cast("dict[str, Any]", vllm_config.additional_config).get(
         KV_TRANSFER_SECTION
     )
-    settings = parse_section(
-        section, KvTransferSettings, section=KV_TRANSFER_SECTION, kind="KV transfer"
-    )
+    settings = config_section.parse(KvTransferSettings, KV_TRANSFER_SECTION, section)
     return settings.kernel_page_tokens
 
 

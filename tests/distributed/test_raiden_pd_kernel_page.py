@@ -446,7 +446,7 @@ def test_a_pcp_page_the_pcp_kernel_or_transfer_rejects_is_refused(
     "section,match",
     [
         (128, "must be a JSON object"),
-        ({"page": 128}, r"Unknown KV transfer setting\(s\) \['page'\]"),
+        ({"page": 128}, r"tpu_kv_transfer has unknown keys \['page'\]"),
         ({"kernel_page_tokens": True}, r"must be int \| NoneType, got bool"),
         ({"kernel_page_tokens": 0}, "must be positive, got 0"),
         ({"kernel_page_tokens": "128"}, r"must be int \| NoneType, got str"),

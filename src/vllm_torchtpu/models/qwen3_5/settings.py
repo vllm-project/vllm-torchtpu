@@ -22,7 +22,7 @@ Each setting is one field of :class:`Qwen35Settings`. A setting is added by
 the change that implements it, together with a test that its consumer honours
 it, so every accepted key changes something. ``parse`` derives the accepted
 keys and their types from the dataclass and rejects anything else
-(``additional_config_schema.parse_section``), so a typo fails at engine start
+(``config_section.parse``), so a typo fails at engine start
 instead of being ignored.
 
 The settings apply to Qwen3.5 targets only (``ARCHITECTURES``). The Qwen3.5
@@ -39,7 +39,7 @@ import dataclasses
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.platforms.additional_config_schema import parse_section
+from vllm_torchtpu import config_section
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -63,7 +63,7 @@ def parse(raw: Any) -> Qwen35Settings:
     ``None`` or an empty mapping gives the defaults. Unknown keys and values of
     the wrong type raise ``ValueError``.
     """
-    return parse_section(raw, Qwen35Settings, section=SECTION, kind="Qwen3.5")
+    return config_section.parse(Qwen35Settings, SECTION, raw)
 
 
 def is_qwen3_5(model_config: ModelConfig | None) -> bool:
