@@ -119,9 +119,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
-    # After the same-step patch, in this order: the change log wraps the epoch
-    # counters. Both leave a block pool alone until a scheduler opts it in.
-    Patch("vllm_torchtpu.core.prefix_change_log:install_epoch", _ENGINE),
+    # After the same-step patch, which it wraps; leaves a block pool alone
+    # until a scheduler opts it in.
+    # TODO(vllm-project/vllm#78577): Remove this patch once vLLM's
+    # BlockPool counts its prefix-cache changes, or reports the block hashes
+    # they touch, for a scheduler to read.
     Patch("vllm_torchtpu.core.prefix_change_log:install", _ENGINE),
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.

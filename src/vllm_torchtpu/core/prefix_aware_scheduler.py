@@ -16,15 +16,15 @@
 Promotes the waiting request with the fewest uncached prompt tokens within a
 lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
 decoders ahead of partial prefills, promotes in both waiting queues, memoises
-prefix-cache lookups across steps, packs long prompt ids and logs telemetry;
-see docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
+prefix-cache lookups across steps and logs telemetry; see
+docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
 vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
 pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
 """
 
 import time
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -36,17 +36,11 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request
 
 from vllm_torchtpu.core import prefix_change_log
-from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
 from vllm_torchtpu.core.scheduler_utils import format_counts, is_waiting_status
-
-if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 
 logger = init_logger("vllm." + __name__)
 
 _LOG_EVERY = 1000
-# New requests whose prompt has at least this many tokens ship it packed.
-_PACK_PROMPT_IDS_MIN_TOKENS = 1024
 # Telemetry counts a step of at most this many Mamba blocks of tokens, taken
 # while requests wait, as a small step.
 _SMALL_STEP_BLOCKS = 2
@@ -54,10 +48,6 @@ _SMALL_STEP_BLOCKS = 2
 # Priority tiers: lower values admit earlier.
 _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
-
-
-def _is_decoding(request: Request) -> bool:
-    return request.num_computed_tokens >= request.num_prompt_tokens > 0
 
 
 def _hit_signature(result) -> tuple:
@@ -210,22 +200,6 @@ class PrefixAwareScheduler(AsyncScheduler):
         ):
             self._step_wait_event = reason
 
-    def _maybe_pack_prompt_ids(self, out) -> None:
-        """Ship new requests' prompt ids to the workers as packed int32 (see
-        core/packed_ids.py)."""
-        if getattr(self, "_pack_ids", None) is None:
-            self._pack_ids = True
-            self._pack_ids_min = _PACK_PROMPT_IDS_MIN_TOKENS
-        if not self._pack_ids:
-            return
-        try:
-            pack_new_request_prompt_ids(out, self._pack_ids_min)
-        except Exception:
-            logger.exception(
-                "PrefixAwareScheduler: prompt-id packing failed; disabling it."
-            )
-            self._pack_ids = False
-
     def schedule(self, throttle_prefills: bool = False):
         if not self._is_kv_consumer:
             # Off a decode leg: the warmest-first admission alone.
@@ -233,8 +207,9 @@ class PrefixAwareScheduler(AsyncScheduler):
             return super().schedule(throttle_prefills)
         # Decoders first (stable): a prefill ahead of a decoder can take the
         # step's token budget, and FCFS preemption then takes a prefill first.
-        decoding = [r for r in self.running if _is_decoding(r)]
-        prefilling = [r for r in self.running if not _is_decoding(r)]
+        # A decoder is what vLLM counts as one: not in a prefill chunk.
+        decoding = [r for r in self.running if not r.is_prefill_chunk]
+        prefilling = [r for r in self.running if r.is_prefill_chunk]
         if prefilling and decoding:
             self.running[:] = decoding + prefilling
         self._step_wait_event = None
@@ -247,15 +222,13 @@ class PrefixAwareScheduler(AsyncScheduler):
             # scan (vLLM's own reorder runs only with cache_aware_window set).
             self._select_waiting_queue_for_scheduling()
             out = super().schedule(throttle_prefills)
-            if out.scheduled_new_reqs:
-                self._maybe_pack_prompt_ids(out)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
             self._record_step_telemetry(out, waiting_at_start, stop)
             now = time.monotonic()
             if now - getattr(self, "_last_sched_log_t", 0.0) >= 60.0:
                 self._last_sched_log_t = now
                 # Counted after the step.
-                num_decoding = sum(1 for r in self.running if _is_decoding(r))
+                num_decoding = sum(1 for r in self.running if not r.is_prefill_chunk)
                 logger.info(
                     "prefix-scheduler telemetry: decoding=%d prefilling=%d "
                     "sched_tokens=%d %s",
@@ -383,7 +356,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             return None
         # Without the epoch counters the epoch never moves, and a same-epoch
         # memo would be reused after the cache changed.
-        if not prefix_change_log.epoch_installed():
+        if not prefix_change_log.installed():
             return None
         return d.get(prefix_change_log.EPOCH)
 
@@ -411,50 +384,6 @@ class PrefixAwareScheduler(AsyncScheduler):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0
-
-    def _get_local_prefix_cache_hit(
-        self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple["KVCacheBlocks", int, int, bool]:
-        """Serves vLLM's admission lookup from a still-exact memo, returning what
-        ``KVCacheManager.get_computed_blocks`` would; otherwise asks vLLM.
-        """
-        connector = getattr(self, "connector", None)
-        if connector is None or not connector.supports_divergent_local_hybrid_hits:
-            kvm = self.kv_cache_manager
-            epoch = self._get_prefix_cache_epoch()
-            # The test get_computed_blocks makes before it emits events.
-            # vLLM's Request sets kv_cache_report_mode only for sampling
-            # requests, and vLLM reads it with this same default.
-            if (
-                epoch is not None
-                and not (
-                    kvm.enable_kv_cache_events
-                    and getattr(request, "kv_cache_report_mode", "incremental")
-                    == "full"
-                )
-                and kvm.prefix_cache_lookup_enabled(request)
-            ):
-                # The bound KVCacheManager.get_computed_blocks applies, and the
-                # key _prefix_warmth memoises under.
-                max_len = request.get_max_cache_hit_length(max_cache_hit_length)
-                cached = self._memo_get(request, epoch, max_len)
-                if cached is not None:
-                    computed_blocks, num_new_computed_tokens, num_uncached = cached[2]
-                    shared_prefix_boundary = (
-                        num_new_computed_tokens + num_uncached if num_uncached else 0
-                    )
-                    # Fresh lists, as a fresh lookup returns; the memo itself
-                    # must never be mutated downstream.
-                    blocks = kvm.create_kv_cache_blocks(
-                        tuple(list(b) for b in computed_blocks)
-                    )
-                    return (
-                        blocks,
-                        num_new_computed_tokens,
-                        shared_prefix_boundary,
-                        False,
-                    )
-        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
     def _rank_and_warmth(
         self, request: Request
