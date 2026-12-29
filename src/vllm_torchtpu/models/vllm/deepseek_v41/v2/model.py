@@ -1648,11 +1648,8 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         # before the KV cache is sized from what remains.
         for engram in self.model._hbm_engrams():
             engram.upload_hbm_table()
-        if envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS:
-            if self.vocab_parallel_heads is None:
-                self._build_vocab_parallel_heads()
-            else:  # A weight reload: the slices are copies.
-                self.vocab_parallel_heads.reload(self.lm_head.weight)
+        if self.vocab_parallel_heads is not None:  # A reload: the slices are copies.
+            self.vocab_parallel_heads.reload(self.lm_head.weight)
         return loaded
 
     def pair_output_projections(self) -> None:
@@ -1675,7 +1672,10 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 if isinstance(module, DeepseekV41Attention):
                     module.pair_q_projection()
 
-    def _build_vocab_parallel_heads(self) -> None:
+    def build_vocab_parallel_heads(self) -> None:
+        """TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: slice the LM head by vocabulary
+        over the EP ranks; the runner calls this once the weights are processed
+        (any load format)."""
         from vllm_torchtpu.distributed.ep_mesh import get_ep_group
 
         from . import vocab_parallel

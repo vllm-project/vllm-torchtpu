@@ -7671,22 +7671,12 @@ class TPUModelRunner(GPUModelRunner):
         return model
 
     def _init_vocab_parallel_logits(self) -> None:
-        # A multimodal wrapper computes logits with its language model's head.
-        model = (
-            self.model.get_language_model()
-            if supports_multimodal(self.model)
-            else self.model
-        )
-        self._vocab_parallel_model = (
-            model if getattr(model, "vocab_parallel_heads", None) is not None else None
-        )
-        if self._vocab_parallel_model is None:
+        self._vocab_parallel_model = None
+        if not envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS:
             return
-        if not self._dp_lockstep_enabled():
-            raise ValueError(
-                "Vocab-parallel heads need EP-DP lockstep (DP > 1 with expert "
-                "parallelism): every rank must run the head's collectives"
-            )
+        model = self._lockstep_deepseek_v41("TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS")
+        model.build_vocab_parallel_heads()
+        self._vocab_parallel_model = model
         # Every rank must take the same head each step; a greedy-only batch
         # on one rank cannot use a rank-local fused head while others shard.
         if self._fused_greedy_head is not None:
