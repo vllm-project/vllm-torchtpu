@@ -198,18 +198,34 @@ def _mirror_run_tiles(run_start, run_rows, shift):
 def _plan_kernel(
     s: PlanShape,
     me_ref,
+    ex_hbm,
+    packed_hbm,
+    counts_hbm,
+    pos_ref,
+    gather_hbm,
+    scale_hbm,
+    rows_scratch,
     ex_ref,
     packed_ref,
     counts_ref,
-    pos_ref,
     gather_ref,
     scale_ref,
-    rows_scratch,
+    sems,
 ):
     ep, E, G, K, P, PL = s.ep, s.e_total, s.g_local, s.topk, s.pairs, s.pair_lanes
     shift = pow2_shift(s.tile_m, "tile_m")
     me = me_ref[0, 0]
     first = me * G
+    # The payload is read from HBM, and the tables the expert kernel reads
+    # are written to HBM, by the kernel's own DMAs: as VMEM operands each was
+    # a copy between memory spaces of its own, waited on in series.
+    pltpu.sync_copy(ex_hbm, ex_ref)
+    out_copies = []
+
+    def write_out(vm, hbm):
+        copy = pltpu.make_async_copy(vm, hbm, sems.at[len(out_copies)])
+        copy.start()
+        out_copies.append(copy)
 
     # The payload arrives lane-dense, shard s's row as rows [s * W, s * W + W)
     # of 128 lanes; a strided load gathers each 128-pair chunk of every shard.
@@ -294,6 +310,7 @@ def _plan_kernel(
     for row, value in count_rows.items():
         counts = jnp.where(sub_c == row, value, counts)
     counts_ref[...] = counts
+    write_out(counts_ref, counts_hbm)
 
     # The visit list: experts with rows, most rows first, ties by index.
     key = _iota((G, 1), 0) - expert_rows * G  # [G, 1], all distinct
@@ -333,6 +350,7 @@ def _plan_kernel(
     packed = jnp.where(lane_g == PACKED_BASE_LANE, slab_base, packed)
     packed = jnp.where(lane_g == PACKED_VISIT_LANE, visit, packed)
     packed_ref[...] = packed
+    write_out(packed_ref, packed_hbm)
 
     # Earlier pairs with the same expert, for every pair on lanes: x @ upper.
     upper = _strict_upper(PL)
@@ -439,6 +457,10 @@ def _plan_kernel(
             bits_row = byte[2] | (byte[3] << 8) | (byte[4] << 16) | (byte[5] << 24)
             bits_row = jnp.where(live, bits_row, 0)
             scale_ref[b : b + 1, :] = pltpu.bitcast(bits_row, jnp.float32)
+    write_out(gather_ref, gather_hbm)
+    write_out(scale_ref, scale_hbm)
+    for copy in out_copies:
+        copy.wait()
 
 
 def _exact_matmul_lhs01(lhs01, b, bound):
@@ -476,18 +498,33 @@ def _build(shape: PlanShape, interpret: bool):
     s = shape
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    shapes = dict(
+        packed=((s.g_local, LANES), jnp.int32),
+        counts=((N_COUNTS, LANES), jnp.int32),
+        gather=((s.gather_rows // LANES, LANES), jnp.int32),
+        scale=((s.scale_rows, LANES), jnp.float32),
+    )
     return pl.pallas_call(
         functools.partial(_plan_kernel, s),
-        in_specs=[smem, vmem],
-        out_specs=[vmem] * 5,
+        in_specs=[smem, hbm],
+        out_specs=[hbm, hbm, vmem, hbm, hbm],
         out_shape=[
-            jax.ShapeDtypeStruct((s.g_local, LANES), jnp.int32),
-            jax.ShapeDtypeStruct((N_COUNTS, LANES), jnp.int32),
+            pltpu.HBM(*shapes["packed"]),
+            pltpu.HBM(*shapes["counts"]),
             jax.ShapeDtypeStruct((SUBLANES, s.pair_lanes), jnp.int32),
-            jax.ShapeDtypeStruct((s.gather_rows // LANES, LANES), jnp.int32),
-            jax.ShapeDtypeStruct((s.scale_rows, LANES), jnp.float32),
+            pltpu.HBM(*shapes["gather"]),
+            pltpu.HBM(*shapes["scale"]),
         ],
-        scratch_shapes=[pltpu.VMEM((s.e_total, LANES), jnp.int32)],
+        scratch_shapes=[
+            pltpu.VMEM((s.e_total, LANES), jnp.int32),
+            pltpu.VMEM((s.ep * s.width // LANES, LANES), jnp.int32),
+            pltpu.VMEM(*shapes["packed"]),
+            pltpu.VMEM(*shapes["counts"]),
+            pltpu.VMEM(*shapes["gather"]),
+            pltpu.VMEM(*shapes["scale"]),
+            pltpu.SemaphoreType.DMA((4,)),
+        ],
         interpret=interpret,
         name="moe_routing_plan",
     )
@@ -505,8 +542,9 @@ def routing_plan(exchange, rank, shape: PlanShape, *, interpret=False) -> PlanOu
     ep = s.ep
     # Both 128-lane views are the same bytes as the gathered payload and the
     # flat token gather, so neither reshape moves data.
+    payload = exchange.reshape(s.ep * s.width // LANES, LANES)
     packed, counts, pos, gather, scale = _build(s, interpret)(
-        rank, exchange.reshape(s.ep * s.width // LANES, LANES)
+        rank, pltpu.with_memory_space_constraint(payload, pltpu.HBM)
     )
 
     def table(k):

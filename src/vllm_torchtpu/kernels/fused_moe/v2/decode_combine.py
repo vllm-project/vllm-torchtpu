@@ -199,6 +199,12 @@ def decode_combine(
                 )
                 _CACHE[key] = call
     # Slot-major, the order the selector writes the weights in.
+    # Kept in HBM: XLA otherwise stages both whole buffers into VMEM ahead of
+    # the kernel, which reads only the rows the plan names.
+    arrivals, arrival_scales = (
+        pltpu.with_memory_space_constraint(a, pltpu.HBM)
+        for a in (arrivals, arrival_scales)
+    )
     return call(
         pair_table, topk_weights.astype(jnp.float32).T, arrivals, arrival_scales
     )
