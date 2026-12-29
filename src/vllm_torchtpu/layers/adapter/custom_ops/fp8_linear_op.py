@@ -31,6 +31,7 @@ import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 
+from vllm_torchtpu.kernels import gated_fp8
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,
     xla_prequantized_matmul,
@@ -55,8 +56,33 @@ def _prequantized_fp8_matmul_jax(
     )
 
 
-# The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
+# The ops, built once by `register_fp8_linear_ops` / `register_gated_fp8_ops`
+# outside torch.compile tracing.
 _ops: dict[str, Any] = {}
+_gated_ops: dict[str, Any] = {}
+
+
+def _rmsnorm_gated_fp8_quant_jax(
+    x: jax.Array,
+    z: jax.Array,
+    gamma: jax.Array,
+    eps: float = 1e-6,
+    use_sigmoid: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    x_q, x_scale = gated_fp8.fused_rmsnorm_gated_fp8_quant(
+        x, z, gamma, jnp.float8_e4m3fn, eps=eps, use_sigmoid=use_sigmoid
+    )
+    return jax.lax.bitcast_convert_type(x_q, jnp.uint8), x_scale
+
+
+def _attn_gate_fp8_quant_jax(
+    attn_out: jax.Array,
+    gate: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    x_q, x_scale = gated_fp8.fused_attn_gate_fp8_quant(
+        attn_out, gate, jnp.float8_e4m3fn
+    )
+    return jax.lax.bitcast_convert_type(x_q, jnp.uint8), x_scale
 
 
 def register_fp8_linear_ops() -> None:
@@ -135,3 +161,101 @@ def prequantized_fp8_matmul(
             f"x_q.shape[1] ({x_q.shape[1]}), got {tuple(weight.shape)}"
         )
     return _ops["matmul"](x_q, x_scale, weight, weight_scale)
+
+
+def register_gated_fp8_ops() -> None:
+    """Builds and caches fused GDN RMSNormGated + attn-gate FP8 quant ops."""
+    if _gated_ops:
+        return
+
+    gdn_norm_op = pallas.jax_op(
+        "pallas::fp8_rmsnorm_gated_quant", _rmsnorm_gated_fp8_quant_jax
+    )
+
+    def _fake_gdn_norm(
+        x: torch.Tensor,
+        z: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+        use_sigmoid: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del z, gamma, eps, use_sigmoid
+        m, h, d = x.shape
+        return (
+            x.new_empty((m, h * d), dtype=torch.uint8),
+            x.new_empty((m, 1), dtype=torch.float32),
+        )
+
+    gdn_norm_op.register_fake(_fake_gdn_norm)
+
+    attn_gate_op = pallas.jax_op(
+        "pallas::fp8_attn_gate_quant", _attn_gate_fp8_quant_jax
+    )
+
+    def _fake_attn_gate(
+        attn_out: torch.Tensor, gate: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del gate
+        return (
+            attn_out.new_empty(attn_out.shape, dtype=torch.uint8),
+            attn_out.new_empty((attn_out.shape[0], 1), dtype=torch.float32),
+        )
+
+    attn_gate_op.register_fake(_fake_attn_gate)
+    _gated_ops.update(gdn_norm=gdn_norm_op, attn_gate=attn_gate_op)
+
+
+def rmsnorm_gated_fp8_quant(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float = 1e-6,
+    use_sigmoid: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused per-head RMSNormGated + FP8 row quant -> ``(x_q_u8, x_scale)``."""
+    if (
+        x.ndim != 3
+        or x.dtype != torch.bfloat16
+        or z.shape != x.shape
+        or z.dtype != x.dtype
+    ):
+        raise ValueError(
+            "rmsnorm_gated_fp8_quant expects matching 3-D bfloat16 x, z, got "
+            f"{x.dtype} {tuple(x.shape)} and {z.dtype} {tuple(z.shape)}"
+        )
+    if (
+        gamma.ndim != 1
+        or gamma.shape[0] != x.shape[-1]
+        or gamma.dtype
+        not in (
+            torch.bfloat16,
+            torch.float32,
+        )
+    ):
+        raise ValueError(
+            "rmsnorm_gated_fp8_quant expects 1-D bfloat16/float32 gamma of "
+            f"shape ({x.shape[-1]},), got {gamma.dtype} {tuple(gamma.shape)}"
+        )
+    return _gated_ops["gdn_norm"](x, z, gamma, eps, use_sigmoid)
+
+
+def attn_gate_fp8_quant(
+    attn_out: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``attn_out * sigmoid(gate)`` + FP8 quant -> ``(x_q_u8, x_scale)``."""
+    if (
+        attn_out.ndim != 2
+        or gate.ndim != 2
+        or attn_out.dtype != torch.bfloat16
+        or attn_out.shape[-1] != gate.shape[-1]
+        # Under torch.compile, dim 0 may be a distinct SymInt across projections
+        # while trailing K is static; keep dim-0 check eager-only to avoid guards.
+        or (not torch.compiler.is_compiling() and attn_out.shape[0] != gate.shape[0])
+        or gate.dtype != attn_out.dtype
+    ):
+        raise ValueError(
+            "attn_gate_fp8_quant expects matching 2-D bfloat16 attn_out, gate, "
+            f"got {attn_out.dtype} {tuple(attn_out.shape)} and "
+            f"{gate.dtype} {tuple(gate.shape)}"
+        )
+    return _gated_ops["attn_gate"](attn_out, gate)
