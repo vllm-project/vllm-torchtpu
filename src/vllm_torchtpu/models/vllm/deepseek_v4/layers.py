@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import jax
 import torch
 import torch.nn as nn
+from torch_tpu._internal import pallas
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -45,6 +47,16 @@ def mhc_collapse_head(
     return torch.sum(pre_mix.unsqueeze(-1) * hidden_states.float(), dim=-2).to(
         hidden_states.dtype
     )
+
+
+def _isolate_jax(x: jax.Array) -> jax.Array:
+    return jax.lax.optimization_barrier(x)
+
+
+# Registered at import, not lazily: it is called inside the traced forward,
+# where Dynamo cannot follow the op's construction.
+_isolate = pallas.jax_op("pallas::deepseek_v4_isolate", _isolate_jax)
+_isolate.register_fake(lambda x: torch.empty_like(x))
 
 
 class DeepseekV4MLP(nn.Module):
@@ -93,6 +105,12 @@ class DeepseekV4MLP(nn.Module):
             get_fp8_swiglu_mlp_op(float(swiglu_limit))
         else:
             self.act_fn = SiluAndMul()
+        # A shared expert (the MoE builds it with reduce_results=False) feeds
+        # only the add of the routed output. Left fusible, XLA folds that add
+        # into the down projection, which then waits for the routed experts;
+        # isolated, the projection is free to run while the MoE layer waits
+        # on its routing all-gather.
+        self.isolate_output = not reduce_results
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self._fused_form_mismatch() is None:
@@ -104,6 +122,8 @@ class DeepseekV4MLP(nn.Module):
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
+        if self.isolate_output and x.device.type == "tpu":
+            x = _isolate(x)
         return x
 
     def _fused_form_mismatch(self) -> str | None:

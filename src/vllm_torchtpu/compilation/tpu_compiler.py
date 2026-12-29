@@ -205,6 +205,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
     "vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
+    "vllm_torchtpu/models/vllm/deepseek_v4/layers.py",
     # The PRE_SCHEDULER pass reorders the compiled MoE programs without
     # changing the traced graph, so its source has to key the executables.
     "vllm_torchtpu/compilation/moe_preprocessing.py",
