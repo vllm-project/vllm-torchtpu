@@ -766,7 +766,8 @@ class Glm5NextHyperConnection(nn.Module):
         self, residual: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(post, comb, sublayer_input)` for the streams `residual`."""
-        return self.mhc_ops.pre(residual, *self._prepared_weights())
+        weights = self._prepared_weights()
+        return self.mhc_ops.pre(residual, *weights)
 
     def post_pre(
         self,
@@ -780,9 +781,8 @@ class Glm5NextHyperConnection(nn.Module):
         Returns `(residual, post, comb, sublayer_input)`, where `residual` is
         the streams after the previous sublayer's recombine.
         """
-        return self.mhc_ops.fused(
-            sublayer_out, residual, post, comb, *self._prepared_weights()
-        )
+        weights = self._prepared_weights()
+        return self.mhc_ops.fused(sublayer_out, residual, post, comb, *weights)
 
 
 class Glm5NextDecoderLayer(nn.Module):
