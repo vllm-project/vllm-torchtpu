@@ -30,11 +30,27 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_ver
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 FP8_MAX = 448.0
-# Rows per grid step; the 1-D scale block needs a power of two >= 128. v7,
-# 1024 x 5120: 256 and 512 measured alike.
+# Rows per grid step: a power of two >= 128 (the 1-D scale block), or every
+# row in one step. v7, 1024 x 5120: 256 and 512 measured alike.
 BLOCK_ROWS = 256
 # Widest rows measured; a block's VMEM grows with the width.
 MAX_WIDTH = 5120
+# Token counts between BLOCK_ROWS and this that are not a multiple of it run
+# as one block, in FP8 row tiles (v7: 320 rows measured); fewer rows keep
+# XLA's two small passes.
+MAX_SINGLE_BLOCK_ROWS = 512
+_FP8_ROW_TILE = 32
+
+
+def block_rows(tokens: int, width: int) -> int | None:
+    """Rows per grid step of ``quantize_rows``, or None outside its envelope."""
+    if width % 128 or width > MAX_WIDTH or tokens <= 0:
+        return None
+    if tokens % BLOCK_ROWS == 0:
+        return BLOCK_ROWS
+    if BLOCK_ROWS < tokens < MAX_SINGLE_BLOCK_ROWS and tokens % _FP8_ROW_TILE == 0:
+        return tokens
+    return None
 
 
 def row_scale(maximum):
@@ -50,10 +66,7 @@ def is_supported(x: jax.Array, w: jax.Array, scale: jax.Array) -> bool:
     return (
         x.ndim == 2
         and w.ndim == 2
-        and x.shape[0] % BLOCK_ROWS == 0
-        and x.shape[0] > 0
-        and x.shape[1] % 128 == 0
-        and x.shape[1] <= MAX_WIDTH
+        and block_rows(*x.shape) is not None
         and w.shape[0] == x.shape[1]
         and scale.shape == (w.shape[1],)
         and x.dtype == jnp.bfloat16
@@ -75,18 +88,23 @@ def _quantize_kernel(x_ref, q_ref, s_ref):
 def quantize_rows(x: jax.Array, dtype=jnp.float8_e4m3fn) -> tuple[jax.Array, jax.Array]:
     """(FP8 rows, f32 row scales [T]) of ``quantize_tensor(x, dtype)``."""
     t, k = x.shape
+    rows = block_rows(t, k)
+    if rows is None:
+        raise ValueError(f"no row quantization for {x.shape}")
     return pl.pallas_call(
         _quantize_kernel,
-        grid=(t // BLOCK_ROWS,),
-        in_specs=[pl.BlockSpec((BLOCK_ROWS, k), lambda i: (i, 0))],
+        grid=(t // rows,),
+        in_specs=[pl.BlockSpec((rows, k), lambda i: (i, 0))],
         out_specs=(
-            pl.BlockSpec((BLOCK_ROWS, k), lambda i: (i, 0)),
-            pl.BlockSpec((BLOCK_ROWS,), lambda i: (i,)),
+            pl.BlockSpec((rows, k), lambda i: (i, 0)),
+            pl.BlockSpec((rows,), lambda i: (i,)),
         ),
         out_shape=(
             jax.ShapeDtypeStruct((t, k), dtype),
             jax.ShapeDtypeStruct((t,), jnp.float32),
         ),
+        # The default VMEM limit: one sized to the block (two buffers in and
+        # out and its f32 rows) measured 2.3 us slower at 1024 x 5120 (v7).
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="fp8_quantize_rows",
     )(x)

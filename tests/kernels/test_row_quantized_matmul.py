@@ -27,7 +27,15 @@ def _abstract(tokens, k=HIDDEN, n=2 * INTER):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "tokens,expected",
-    [(16, False), (288, False), (256, True), (1024, True), (2048, True)],
+    [
+        (16, False),
+        (160, False),
+        (256, True),
+        (300, False),
+        (320, True),
+        (1024, True),
+        (2048, True),
+    ],
 )
 @pytest.mark.parametrize("generation", [-1, 7])
 def test_envelope(monkeypatch, tokens, expected, generation):
@@ -55,7 +63,10 @@ def _weights(key, k, n):
 
 
 @pytest.mark.parametrize("pattern", ["random", "mixed"])
-@pytest.mark.parametrize("tokens,k,n", [(256, 5120, 4608), (1024, 2304, 5120)])
+@pytest.mark.parametrize(
+    "tokens,k,n",
+    [(256, 5120, 4608), (1024, 2304, 5120), (288, 5120, 4608), (480, 2304, 5120)],
+)
 def test_matmul_is_bitwise_equal(tokens, k, n, pattern):
     if not _on_tpu7x():
         pytest.skip("needs a tpu7x TensorCore")
@@ -73,7 +84,7 @@ def test_matmul_is_bitwise_equal(tokens, k, n, pattern):
 
 
 @pytest.mark.parametrize("pattern", ["random", "mixed"])
-@pytest.mark.parametrize("tokens", [512, 1024])
+@pytest.mark.parametrize("tokens", [320, 512, 1024])
 def test_shared_expert_is_bitwise_equal(tokens, pattern):
     if not _on_tpu7x():
         pytest.skip("needs a tpu7x TensorCore")
