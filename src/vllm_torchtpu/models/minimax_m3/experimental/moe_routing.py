@@ -20,7 +20,6 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
 from vllm_torchtpu.models.minimax_m3.experimental.router_topk import (
     rowmax_select,
-    rowmax_select_biased,
     rowmax_select_values,
 )
 
@@ -361,29 +360,17 @@ def select_experts(
 
     if e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
-        # Precedence when several router flags are on: the fused-bias kernel
-        # takes the calls it qualifies for (TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS,
-        # large prefill calls), then TPU_MOE_ROUTER_TOPK_VALUES (its kernel
-        # hands large calls to the transposed select when
-        # TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS qualifies them), then the plain
-        # top-k plus gather. Every path picks the same experts and weights.
-        fused = (
-            rowmax_select_biased(scores, e_score_correction_bias, topk)
-            if _ROUTER_TOPK == "rowmax"
-            else None
-        )
-        if fused is not None:
-            topk_weights, topk_ids = fused
+        # TPU_MOE_ROUTER_TOPK_VALUES picks and gathers in one kernel; else the
+        # plain top-k plus gather. Both pick the same experts and weights.
+        bias = e_score_correction_bias.float().view(bias_shape)
+        scores_for_choice = scores + bias
+        if _ROUTER_TOPK_VALUES and scores.dim() == 2:
+            topk_weights, topk_ids = rowmax_select_values(
+                scores_for_choice, scores, topk
+            )
         else:
-            bias = e_score_correction_bias.float().view(bias_shape)
-            scores_for_choice = scores + bias
-            if _ROUTER_TOPK_VALUES and scores.dim() == 2:
-                topk_weights, topk_ids = rowmax_select_values(
-                    scores_for_choice, scores, topk
-                )
-            else:
-                _, topk_ids = _topk(scores_for_choice, topk)
-                topk_weights = scores.gather(-1, topk_ids.long())
+            _, topk_ids = _topk(scores_for_choice, topk)
+            topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 

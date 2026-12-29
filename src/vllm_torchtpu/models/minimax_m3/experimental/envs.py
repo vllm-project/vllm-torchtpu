@@ -558,12 +558,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_REUSE_UNCHANGED_BLOCK_TABLES": env_bool(
         "TPU_REUSE_UNCHANGED_BLOCK_TABLES", default=False
     ),
-    "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS": env_int(
-        "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS", 0
-    ),
-    "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS": env_int(
-        "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS", 0
-    ),
     "TPU_SAMPLER_TOP_P_KERNEL": env_bool("TPU_SAMPLER_TOP_P_KERNEL", default=False),
     "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": env_bool(
         "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES", default=False
