@@ -382,17 +382,21 @@ def _plan_kernel(
     )
 
     # Every shard's pairs on this shard's experts: the slab row each computes
-    # on, and that row's token number and activation scale. The scatter is
-    # [values, pairs] @ [slab rows, pairs].T, one pair per slab row.
+    # on, and that row's token number and activation scale. Slab row r is
+    # lane r % 128 of block r // 128, so [r == row] factors into a one-hot of
+    # the lane, shared by every block, and a mask of the pairs in each block:
+    # the scatter is one [blocks * values, pairs] @ [lanes, pairs].T matmul per
+    # source shard, rather than a [slab rows, pairs] one-hot per shard.
     expert_g = _iota((G, PL), 0) + first
     token_sub = _iota((LANES, PL), 0)
     token_of_lane = ((_iota((1, PL), 1).astype(jnp.float32) + 0.5) * (1.0 / K)).astype(
         jnp.int32
     )
     spread = (token_sub == token_of_lane).astype(jnp.float32)  # [128, PL]
-    slab_sub = _iota((s.scatter_rows, PL), 0)
     value_sub = _iota((SUBLANES, LANES), 0)
-    gathered = jnp.zeros((SUBLANES, s.scatter_rows), jnp.int32)
+    blocks = s.scatter_rows // LANES
+    lane_shift = pow2_shift(LANES, "lanes")
+    gathered = jnp.zeros((blocks * SUBLANES, LANES), jnp.int32)
     for src in range(ep):
         hit = (pairs[src : src + 1, :] == expert_g) & valid  # [G, PL]
         earlier = jnp.dot(
@@ -412,25 +416,29 @@ def _plan_kernel(
             jnp.where(value_sub < 6, (bits >> (8 * (value_sub - 2))) & 255, 0),
         ).astype(jnp.float32)
         per_pair = jnp.dot(per_token, spread, preferred_element_type=jnp.float32)
-        onto_row = (slab_sub == row).astype(jnp.float32)  # [rows, PL]
+        onto_lane = (token_sub == (row & (LANES - 1))).astype(jnp.float32)
+        block_of = row >> lane_shift  # -1 for a pair off this shard
+        per_block = jnp.concatenate(
+            [jnp.where(block_of == b, per_pair, 0.0) for b in range(blocks)], axis=0
+        )  # [blocks * 8, PL]
         gathered = gathered + lax.dot_general(
-            per_pair,
-            onto_row,
+            per_block,
+            onto_lane,
             (((1,), (1,)), ((), ())),
             preferred_element_type=jnp.float32,
         ).astype(jnp.int32)
-    byte = [gathered[k : k + 1, :] for k in range(6)]
-    token_row = byte[0] + (byte[1] << 8)
-    slab_lane = _iota((1, s.scatter_rows), 1)
-    token_row = jnp.where(slab_lane < s.shard_stride, token_row, 0)
-    token_row = jnp.clip(token_row, 0, max(s.ep * s.t_local - 1, 0))
-    for r in range(s.gather_rows // LANES):
-        gather_ref[r : r + 1, :] = token_row[:, r * LANES : (r + 1) * LANES]
-    bits_row = byte[2] | (byte[3] << 8) | (byte[4] << 16) | (byte[5] << 24)
-    bits_row = jnp.where(slab_lane < s.shard_stride, bits_row, 0)
-    scale_row = pltpu.bitcast(bits_row, jnp.float32)
-    for r in range(s.scale_rows):
-        scale_ref[r : r + 1, :] = scale_row[:, r * LANES : (r + 1) * LANES]
+    lane = _iota((1, LANES), 1)
+    for b in range(blocks):
+        byte = [gathered[b * SUBLANES + k : b * SUBLANES + k + 1, :] for k in range(6)]
+        live = b * LANES + lane < s.shard_stride
+        if b < s.gather_rows // LANES:
+            token_row = jnp.where(live, byte[0] + (byte[1] << 8), 0)
+            token_row = jnp.clip(token_row, 0, max(s.ep * s.t_local - 1, 0))
+            gather_ref[b : b + 1, :] = token_row
+        if b < s.scale_rows:
+            bits_row = byte[2] | (byte[3] << 8) | (byte[4] << 16) | (byte[5] << 24)
+            bits_row = jnp.where(live, bits_row, 0)
+            scale_ref[b : b + 1, :] = pltpu.bitcast(bits_row, jnp.float32)
 
 
 def _exact_matmul_lhs01(lhs01, b, bound):
