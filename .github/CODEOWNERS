@@ -178,9 +178,11 @@
 # Kernels & Models: DeepSeek v4.1
 /src/vllm_torchtpu/kernels/experimental/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /src/vllm_torchtpu/layers/adapter/custom_ops/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
+/src/vllm_torchtpu/models/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /src/vllm_torchtpu/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/kernels/experimental/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/layers/adapter/custom_ops/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
+/tests/models/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 
 # Models: MiniMax M3
