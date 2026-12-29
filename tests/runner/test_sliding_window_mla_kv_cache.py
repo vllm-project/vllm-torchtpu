@@ -242,14 +242,12 @@ def test_check_kv_caches_cover_block_ids_skips_sliding_window_mla() -> None:
         cache_dtype_str="fp8",
         sliding_window=128,
     )
-    kv_config = SimpleNamespace(
-        num_blocks=4,
-        kv_cache_tensors=[KVCacheTensor(1024, ["swa.0"], 1024, 256, 0)],
-    )
+    kv_cache_tensors = [KVCacheTensor(1024, ["swa.0"], 1024, 256, 0)]
     # MLA/SWA-MLA tuple caches do not have a 1D tensor.shape[0] block axis check here.
     check_kv_caches_cover_block_ids(
-        kv_config,
         {"swa.0": (torch.zeros((1,)), torch.zeros((1,)))},
+        kv_cache_tensors,
+        4,
         lambda _: swa,
     )
 
