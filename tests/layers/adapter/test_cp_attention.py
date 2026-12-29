@@ -448,3 +448,155 @@ def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
     casts_opt, mul_opt = _export_merge(True)
     assert casts_default > 0 and mul_default == {torch.float32}
     assert casts_opt == 0 and mul_opt == {torch.bfloat16}
+
+
+def test_dcp_packed_a2a_and_gqa_rs_bf16_combined_decode_and_prefill(monkeypatch):
+    """Combining tpu_dcp_comm_packed_a2a=True and tpu_dcp_gqa_rs_bf16=True must
+    use packed A2A for T <= 512 decode and preserve bf16 weighting/reduce-scatter
+    when T > 512 prefill falls back to cp_lse_ag_out_rs."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    from vllm_torchtpu.compilation import shape_variants
+
+    stub_calls: list[
+        tuple[tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype]
+    ] = []
+    rs_dtypes: list[torch.dtype] = []
+    ag_out_rs_calls: list[tuple[int, bool, torch.dtype | None]] = []
+    weight_calls: list[tuple[int, torch.dtype | None]] = []
+
+    @torch.library.custom_op(
+        "test_dcp_comm::combined_packed_bf16_stub", mutates_args=()
+    )
+    def _packed_stub(
+        out: torch.Tensor, lse_t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stub_calls.append(
+            (tuple(out.shape), out.dtype, tuple(lse_t.shape), lse_t.dtype)
+        )
+        return torch.full_like(out[:, :4], 1.5), torch.zeros(
+            (lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device
+        )
+
+    @_packed_stub.register_fake
+    def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty(
+                (out.shape[0], 4, out.shape[2]), dtype=out.dtype, device=out.device
+            ),
+            torch.empty((lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device),
+        )
+
+    class _Group:
+        world_size = 2
+        rank_in_group = 0
+
+        def all_gather(self, tensor, dim=0):
+            return torch.cat([tensor, tensor], dim=dim)
+
+        def reduce_scatter(self, tensor, dim=0):
+            rs_dtypes.append(tensor.dtype)
+            return (2 * tensor).chunk(2, dim=dim)[0]
+
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: _Group())
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    real_packed = dcp_comm.cp_lse_packed_a2a
+    real_ag_out_rs = dcp_comm.cp_lse_ag_out_rs
+    real_weight = dcp_comm.weight_by_lse
+
+    def _spy_ag_out_rs(output, lse, group, *args, **kwargs):
+        ag_out_rs_calls.append(
+            (
+                output.shape[0],
+                kwargs.get("weight_in_out_dtype", False),
+                kwargs.get("rs_dtype"),
+            )
+        )
+        return real_ag_out_rs(output, lse, group, *args, **kwargs)
+
+    def _spy_weight(output, lse, group, *args, **kwargs):
+        weight_calls.append((output.shape[0], kwargs.get("out_dtype")))
+        return real_weight(output, lse, group, *args, **kwargs)
+
+    monkeypatch.setattr(cp_attention, "cp_lse_packed_a2a", real_packed)
+    monkeypatch.setattr(dcp_comm, "cp_lse_ag_out_rs", _spy_ag_out_rs)
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", _spy_weight)
+
+    def _cache_kernel(_kv, q_ag, *args):
+        return torch.full_like(q_ag, 1.5), torch.zeros(
+            q_ag.shape[:2], dtype=torch.bfloat16
+        )
+
+    def _new_kernel(_kv, q, *args):
+        return torch.full_like(q, 2.5), torch.zeros(q.shape[:2], dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        cp_attention, "build_dcp_kernels", lambda **_kw: (_cache_kernel, _new_kernel)
+    )
+    layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0)
+    meta = SimpleNamespace(
+        seq_lens=torch.zeros(1, dtype=torch.int32),
+        block_tables=torch.zeros(1, dtype=torch.int32),
+        query_start_loc=torch.zeros(2, dtype=torch.int32),
+        request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+    with shape_variants.warmup():
+        # 1. Decode bucket (T=64 <= 512): uses packed A2A in bfloat16.
+        q_dec = torch.ones(64, 4, 16, dtype=torch.bfloat16)
+        k_dec = torch.ones(64, 1, 16, dtype=torch.bfloat16)
+        out_dec = cp_attention.forward_with_dcp(
+            layer=layer,
+            query=q_dec,
+            key=k_dec,
+            value=k_dec,
+            kv_cache=torch.empty(1, dtype=torch.bfloat16),
+            attn_metadata=meta,
+            sliding_window=None,
+            sm_scale=0.25,
+            logits_soft_cap=None,
+            kv_cache_quantized_dtype=None,
+            dcp_world_size=2,
+            dcp_rank=0,
+            gqa_rs_bf16=True,
+            dcp_comm_packed_a2a=True,
+            packed_a2a_op=_packed_stub,
+        )
+        assert stub_calls == [((64, 8, 16), torch.bfloat16, (64, 8), torch.bfloat16)]
+        assert ag_out_rs_calls == []
+        assert rs_dtypes == []
+        assert out_dec.dtype == torch.bfloat16
+        torch.testing.assert_close(out_dec, torch.full_like(q_dec, 2.0))
+
+        # 2. Prefill bucket (T=1024 > 512): falls back to cp_lse_ag_out_rs
+        #    while preserving rs_dtype=bfloat16 and weight_in_out_dtype=True.
+        stub_calls.clear()
+        q_pre = torch.ones(1024, 4, 16, dtype=torch.bfloat16)
+        k_pre = torch.ones(1024, 1, 16, dtype=torch.bfloat16)
+        out_pre = cp_attention.forward_with_dcp(
+            layer=layer,
+            query=q_pre,
+            key=k_pre,
+            value=k_pre,
+            kv_cache=torch.empty(1, dtype=torch.bfloat16),
+            attn_metadata=meta,
+            sliding_window=None,
+            sm_scale=0.25,
+            logits_soft_cap=None,
+            kv_cache_quantized_dtype=None,
+            dcp_world_size=2,
+            dcp_rank=0,
+            gqa_rs_bf16=True,
+            dcp_comm_packed_a2a=True,
+            packed_a2a_op=_packed_stub,
+        )
+        assert stub_calls == []
+        assert ag_out_rs_calls == [(1024, True, torch.bfloat16)]
+        assert weight_calls == [(1024, torch.bfloat16)]
+        assert rs_dtypes == [torch.bfloat16]
+        assert out_pre.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            out_pre, torch.full_like(q_pre, 11.0 / 6.0), atol=1e-2, rtol=1e-2
+        )

@@ -30,6 +30,33 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 _DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
 
+# Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
+# (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
+# default: the fused kernel is not bit-identical to the unfused path.
+# TODO(#4714): flip the default on TPU v7x once measured across additional
+# dense FP8 models, or remove this key once norm-to-FP8-linear fusion paths
+# are consolidated.
+FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+
+# Sequence-parallel prefill with replicated dense weights for the Qwen3-VL
+# dense text backbone (models/qwen3_vl/sequence_parallel_prefill.py), on the
+# architectures below. Off by default: it costs (TP - 1) times each rank's
+# dense weight shard of KV cache.
+SEQUENCE_PARALLEL_PREFILL_KEY = "tpu_sequence_parallel_prefill"
+SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
+    "Qwen3VLForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
+)
+
+# The Qwen3-VL vision tower run on each TP rank's rows with every rank's
+# linear shards (models/qwen3_vl/sequence_parallel_vision.py). Off by default:
+# it costs (TP - 1) times each rank's shard of the tower's linears.
+SEQUENCE_PARALLEL_VISION_KEY = "tpu_sequence_parallel_vision"
+SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
+    *SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    "Qwen3VLMoeForConditionalGeneration",
+)
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.
@@ -61,6 +88,17 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # stays out of
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 DCP_GQA_RS_BF16_KEY = "tpu_dcp_gqa_rs_bf16"
+
+# Opt-in single-exchange packed all_to_all GQA decode merge under DCP (default
+# off; falls back to cp_lse_ag_out_rs above 512 tokens). Uses an
+# --additional-config boolean during rollout (R-6.2) with a 512-token cutoff
+# for single-exchange packed jax.lax.all_to_all pallas.jax_op over GQA
+# head_dim, kept separate from Sparse MLA's older TPU_DCP_LSE_MERGE_A2A
+# (64-token two-exchange all_to_all over kv_lora_rank in cp_mla_attention.py).
+# Changes the compiled graph, so it stays out of HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Removal condition (R-6.2): remove once packed all_to_all is validated as the
+# default GQA DCP decode merge path or superseded by a unified collective path.
+DCP_COMM_PACKED_A2A_KEY = "tpu_dcp_comm_packed_a2a"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
