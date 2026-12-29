@@ -453,8 +453,11 @@ def expand_pools_and_append_tail(
     )
     count = jnp.sum(valid, axis=1, dtype=jnp.int32)
     columns = jnp.arange(width, dtype=jnp.int32)[None, :]
-    group = jnp.minimum(columns // kpool, selected - 1)
-    pools = jnp.take_along_axis(packed, jnp.broadcast_to(group, (rows, width)), axis=1)
+    # Column c holds pool c // kpool: a static repeat, not a per-element gather.
+    # Columns past selected * kpool are never history (count <= selected).
+    pools = jnp.pad(
+        jnp.repeat(packed, kpool, axis=1), ((0, 0), (0, width - selected * kpool))
+    )
     history = pools * kpool + columns % kpool
     tail_start = visible * kpool
     tail_count = jnp.maximum(positions + 1, 0) - tail_start
