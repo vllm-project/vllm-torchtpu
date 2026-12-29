@@ -4881,6 +4881,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         if (
                             envs.TPU_SPEC_FUSED_POST_BACKBONE
+                            and spec_decode_metadata is not None
                             and self._fused_post_tally(
                                 self._fused_post_eligible(
                                     scheduler_output,
@@ -4888,6 +4889,7 @@ class TPUModelRunner(GPUModelRunner):
                                     target_num_chunks,
                                     num_reqs,
                                     self._attn_metadata_builder_ctx,
+                                    attn_metadata,
                                     row_scoped,
                                     num_tokens_padded,
                                     logits_indices.shape[0],
@@ -6163,6 +6165,7 @@ class TPUModelRunner(GPUModelRunner):
         num_chunks: int,
         num_reqs: int,
         attn_ctx: Any,
+        attn_metadata: dict,
         row_scoped: bool,
         num_tokens_padded: int,
         logits_rows: int,
@@ -6235,6 +6238,15 @@ class TPUModelRunner(GPUModelRunner):
             return "misc"
         if not drafter._fold_applies(SimpleNamespace(attn_ctx=attn_ctx)):
             return "fold"
+        # The fused program reads the folded step's query start locs, target
+        # seq_lens and request distribution off the draft layers' metadata.
+        draft_md = drafter._build_draft_layer_metadata(attn_metadata)[0]
+        if not (
+            draft_md.query_start_loc is attn_ctx.query_start_loc
+            and draft_md.seq_lens is attn_ctx.seq_lens
+            and draft_md.request_distribution is attn_ctx.request_distribution
+        ):
+            return "draft_md"
         key = (
             num_tokens_padded,
             logits_rows,
@@ -6432,19 +6444,6 @@ class TPUModelRunner(GPUModelRunner):
         aux_hidden_states, positions, draft_md_tuple = drafter.fused_context_kv_args(
             chunk
         )
-        ctx = chunk.attn_ctx
-        draft_md = draft_md_tuple[0]
-        if not (
-            draft_md.query_start_loc is ctx.query_start_loc
-            and draft_md.seq_lens is ctx.seq_lens
-            and draft_md.request_distribution is ctx.request_distribution
-        ):
-            raise RuntimeError(
-                "TPU_SPEC_FUSED_POST_BACKBONE: the draft layers' attention "
-                "metadata does not hold the chunk context's query start locs, "
-                "seq_lens and request distribution, which the fused program "
-                "reads in their place"
-            )
         block_size = drafter.block_size
         padded_len, seq_lens_buffer, draft_attn_metadata = (
             drafter.fused_draft_host_prep(chunk, block_size)
