@@ -174,6 +174,21 @@ def test_prefill_marks_are_shared_and_go_stale(tmp_path):
     a.publish_prefill(True)
     a.publish_prefill(False)
     assert not b.others_prefilling()
+    # A step with a prompt chunk and nothing more to come counts only while
+    # the other ranks schedule that same step.
+    a.publish_prefill(False, chunk=True)
+    assert b.others_prefilling() and not a.others_prefilling()
+    now[0] += dp_load_budget.ROUND_S
+    assert b.others_prefilling()
+    now[0] += 0.001
+    assert not b.others_prefilling()
+    # A chunk with more to come is a chunk of this step too, and a step
+    # without a chunk clears both marks.
+    a.publish_prefill(True)
+    assert b._rows[0, dp_load_budget._CHUNK_AT] == now[0]
+    now[0] += 0.001
+    a.publish_prefill(False)
+    assert not b.others_prefilling()
     # The marks leave the load and its level alone.
     a.publish(3, 1)
     b.publish_prefill(True)

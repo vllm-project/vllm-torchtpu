@@ -77,7 +77,10 @@ off-cadence step preempts the longest chunk still running instead.
 With ``VLLM_TPU_SRPT_PACE_JOIN``, an off-cadence step that carries another
 prompt's chunk anyway, on this rank or (by the load board) on another one,
 runs the paced chunks too: that step is a chunk step for every decode
-already, and a paced chunk adds far less to it than a step of its own.
+already, and a paced chunk adds far less to it than a step of its own. The
+board tells a rank so when another rank's prompt has more chunks to come, or
+when another rank scheduled the same step with a chunk just before it (a
+one-chunk prompt included).
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -494,20 +497,23 @@ class SrptPrefillScheduler(AsyncScheduler):
 
     def _publish_prefill(self, output: SchedulerOutput) -> None:
         """Mark on the load board whether this step carries an unpaced prompt
-        chunk whose prompt has more to come (so the next step carries one
-        too). Paced prompts' chunks do not count: two ranks' paced chunks
-        would otherwise keep each other running on every step."""
-        prefilling = False
+        chunk, and whether its prompt has more to come (so the next step
+        carries one too). Paced prompts' chunks do not count: two ranks' paced
+        chunks would otherwise keep each other running on every step."""
+        prefilling = chunk = False
         for rid, n in output.num_scheduled_tokens.items():
             r = self.requests.get(rid)
             if (
-                r is not None
-                and r.is_prefill_chunk
-                and self._remaining(r) + n <= self._pace_tokens
+                r is None
+                or r.num_computed_tokens - n >= r.num_prompt_tokens
+                or self._remaining(r) + n > self._pace_tokens
             ):
+                continue
+            chunk = True
+            if r.is_prefill_chunk:
                 prefilling = True
                 break
-        self._load_budget.publish_prefill(prefilling)
+        self._load_budget.publish_prefill(prefilling, chunk)
 
     def _prefill_room(self, scheduled: dict[str, int], decoding: list[str]) -> int:
         """Tokens one prefill chunk could get in a step after the decodes it

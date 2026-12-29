@@ -28,7 +28,9 @@ server-wide load, kept in the block with the budget level it selects, so
 every rank reads the same level. Rank 0 unlinks the block's file once every
 rank has attached; the mappings keep it alive. A rank also marks in its row
 when it last scheduled a step that carries a prompt chunk with more to come,
-so the others know the group's next step will carry prefill anyway.
+so the others know the group's next step will carry prefill anyway, and when it
+last scheduled one that carries any prompt chunk, so a rank scheduling the same
+step after it knows that step carries prefill.
 
 Levels are (load, tokens) pairs: from a smoothed load of ``load`` requests
 the step budget is ``tokens``; loads ascend, tokens need not. A level is left
@@ -74,8 +76,8 @@ TAU_S = 20.0
 HYSTERESIS = 0.75
 
 # Per-rank row words, then the state words of the block after the rows.
-_ATTACHED, _RUNNING, _WAITING, _PREFILL_AT = range(4)
-_ROW = 4
+_ATTACHED, _RUNNING, _WAITING, _PREFILL_AT, _CHUNK_AT = range(5)
+_ROW = 5
 _T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
 # A rank's prefill mark counts for this long: a rank with a chunk to come
 # schedules again within a step, so an older mark is from a rank that stopped.
@@ -83,6 +85,14 @@ _T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
 # chunk) only makes the other ranks hold paced chunks as without the mark; a
 # rank that stops with a fresh mark lets them run unpaced for at most this.
 PREFILL_MARK_S = 0.5
+# A rank's any-chunk mark counts for this long: the ranks schedule a lockstep
+# step right after the same earlier step's outputs come back, so their marks of
+# one step land close together, while steps are several ms apart (a decode-only
+# step of DeepSeek-V4.1 takes ~4.5 ms). A rank that schedules more than this
+# after another misses its mark and holds a paced chunk as without it. Assumes
+# lockstep steps much longer than this: with steps of ~2 ms or less a rank can
+# read the previous step's mark and run a paced chunk on a step of its own.
+ROUND_S = 0.002
 
 
 def smooth(ema: float, held_load: float, dt: float, tau_s: float) -> float:
@@ -136,7 +146,7 @@ class LoadBudget:
         self._rows = self._words[: _ROW * world].reshape(world, _ROW)
         self._state = self._words[_ROW * world :]
         with self._locked():
-            self._rows[rank] = (1.0, 0.0, 0.0, -math.inf)
+            self._rows[rank] = (1.0, 0.0, 0.0, -math.inf, -math.inf)
             stale = not self.now() - self._state[_T_LAST] <= 10 * tau_s
             if rank == 0 or stale:
                 self._state[:] = (-math.inf, 0.0, 0.0, -1.0)
@@ -150,15 +160,22 @@ class LoadBudget:
     def publish(self, num_running: int, num_waiting: int) -> None:
         self._rows[self.rank, _RUNNING : _WAITING + 1] = (num_running, num_waiting)
 
-    def publish_prefill(self, prefilling: bool) -> None:
+    def publish_prefill(self, prefilling: bool, chunk: bool = False) -> None:
         """Whether the step this rank just scheduled carries a prompt chunk
-        whose prompt has more chunks to come."""
-        self._rows[self.rank, _PREFILL_AT] = self.now() if prefilling else -math.inf
+        whose prompt has more chunks to come (``prefilling``), and whether it
+        carries a prompt chunk at all (``chunk``, implied by ``prefilling``)."""
+        now = self.now()
+        self._rows[self.rank, _PREFILL_AT] = now if prefilling else -math.inf
+        self._rows[self.rank, _CHUNK_AT] = now if prefilling or chunk else -math.inf
 
     def others_prefilling(self) -> bool:
-        """Whether another rank's latest step carries a prompt chunk with more
-        to come, i.e. the group's next step carries prefill anyway."""
-        fresh = self._rows[:, _PREFILL_AT] >= self.now() - PREFILL_MARK_S
+        """Whether the step this rank schedules carries another rank's prompt
+        chunk anyway: that rank's latest step carries one with more to come,
+        or it just scheduled this step with one."""
+        now = self.now()
+        fresh = (self._rows[:, _PREFILL_AT] >= now - PREFILL_MARK_S) | (
+            self._rows[:, _CHUNK_AT] >= now - ROUND_S
+        )
         return bool(fresh.sum() > fresh[self.rank])
 
     def budget(self) -> int | None:

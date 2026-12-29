@@ -823,12 +823,14 @@ class _PacingLoad(_HeldLoad):
         self.tokens = tokens
         self.others = others
         self.marks: list[bool] = []
+        self.chunks: list[bool] = []
 
     def budget(self):
         return self.tokens
 
-    def publish_prefill(self, prefilling):
+    def publish_prefill(self, prefilling, chunk=False):
         self.marks.append(prefilling)
+        self.chunks.append(prefilling or chunk)
 
     def others_prefilling(self):
         return self.others
@@ -914,6 +916,27 @@ def test_only_unpaced_chunks_with_more_to_come_mark_the_board(shared_model_confi
         scheduler.schedule(throttle_prefills=True)
     # 30 tokens in two chunks: more to come after the first one only.
     assert scheduler._load_budget.marks == [True, False, False]
+
+
+def test_every_unpaced_chunk_marks_its_step(shared_model_config):
+    scheduler, hasher = _pacing_scheduler(shared_model_config)
+    board = scheduler._load_budget
+    # Off the cadence the paced chunk is held: a decode-only step marks nothing.
+    board.chunks.clear()
+    scheduler.schedule(throttle_prefills=True)
+    assert board.chunks == [False]
+    # On the cadence the paced prompt's own chunk does not mark it either.
+    scheduler.schedule(throttle_prefills=False)
+    assert board.chunks == [False, False]
+    # A one-chunk prompt marks the step it runs on, with nothing more to come.
+    scheduler.add_request(_make_real_request("one", 12, hasher, seed=5))
+    board.marks.clear()
+    board.chunks.clear()
+    out = scheduler.schedule(throttle_prefills=True)
+    assert out.num_scheduled_tokens.get("one", 0) == 12
+    assert board.marks == [False] and board.chunks == [True]
+    scheduler.schedule(throttle_prefills=True)
+    assert board.chunks[-1] is False
 
 
 def test_pacing_runs_a_prompts_last_tokens_on_every_step(shared_model_config):
