@@ -11,31 +11,41 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PP memory accounting, KDA degree, FFN matrix count, and DSA layer-selection tests."""
+"""Onboarding audit, key-tracker, param-count, PP memory, and inspect CLI tests."""
 
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import replace as dc_replace
+from typing import TYPE_CHECKING
 
 import pytest
 
 from tests.roofline.conftest import (
+    LOCKED_FIXTURE_FILES,
     load_locked_bundle,
     load_locked_config,
     override_locked_config,
 )
 from vllm_torchtpu.roofline import (
     CHIPS,
+    INSPECT_SCHEMA,
+    ConfigAudit,
     Dtypes,
     FloorOptions,
+    KeyTracker,
     ModelGeometry,
     Parallel,
+    ParamBreakdown,
     SeqKvLayout,
     SpecShape,
+    audit_hf_config,
+    cli,
     count_layer_types,
     dtypes_from_hf_config,
     from_hf_config,
+    param_counts,
     pass_costs,
     pp_stage_layer_scale,
     spec_cycle_floor,
@@ -44,6 +54,7 @@ from vllm_torchtpu.roofline.constants import (
     BF16_BYTES,
     FP8_BYTES,
     GLU_MATMUL_COUNT,
+    INT8_BYTES,
     NON_GATED_MATMUL_COUNT,
     NVFP4_BYTES,
     UNIT_GIGA,
@@ -66,6 +77,10 @@ from vllm_torchtpu.roofline.modules import (
     resolve_mtp_dtypes,
 )
 from vllm_torchtpu.roofline.solver import is_valid_gdn_degree
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 _KDA_EXPECTED_LAYERS = 6
 _KDA_EXPECTED_GQA = 2
@@ -679,3 +694,573 @@ def test_top_level_unlisted_model_type_fails_closed() -> None:
         from_hf_config(cfg)
     with pytest.raises(UnsupportedArchitectureError, match="foo_bar"):
         resolve_model_identity(cfg)
+
+
+_UNIT_BYTE_TOL = 1e-6
+
+
+def _unit_hbm_weights(geom: ModelGeometry) -> float:
+    """Return single-rank total weight bytes at 1.0 byte per parameter."""
+    unit_dtypes = Dtypes(
+        w_dense=1.0,
+        w_expert=1.0,
+        w_aux=1.0,
+        kv=1.0,
+        state=1.0,
+        conv=1.0,
+        router=1.0,
+        lm_head=1.0,
+    )
+    return hbm_breakdown_per_core_bytes(
+        geom,
+        unit_dtypes,
+        Parallel(tp=1, pp=1, ep=1),
+        SeqKvLayout(seqs_per_dp=0, context=0),
+    ).weights
+
+
+def _assert_tier1(cfg: dict[str, object]) -> ConfigAudit:
+    """Assert audit_hf_config blocks cfg at tier1 with empty geometry and return it."""
+    audit = audit_hf_config(cfg)
+    assert audit.onboarding_tier == "tier1_config_needed"
+    assert audit.geometry is None
+    assert audit.blocking_reasons
+    return audit
+
+
+def _null_text_top_qcfg(fixture: str, qcfg: dict[str, object]) -> dict[str, object]:
+    """Clone a VLM fixture with null text quantization_config and a top override."""
+    cfg = copy.deepcopy(load_locked_config(fixture))
+    raw_text = cfg["text_config"]
+    assert isinstance(raw_text, dict)
+    cfg["text_config"] = {**raw_text, "quantization_config": None}
+    cfg["quantization_config"] = qcfg
+    return cfg
+
+
+_UNLISTED_SYNTH_CFG: dict[str, object] = {
+    "model_type": "unsupported_synthetic_arch",
+    "architectures": ["UnsupportedSyntheticForCausalLM"],
+    "hidden_size": 4096,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "vocab_size": 64000,
+    "torch_dtype": "bfloat16",
+}
+
+
+def _nested_dict(root: dict[str, object], *keys: str) -> dict[str, object]:
+    """Traverse and assert nested dict keys cleanly for static type narrowing."""
+    cur: object = root
+    for key in keys:
+        assert isinstance(cur, dict)
+        cur = cur[key]
+    assert isinstance(cur, dict)
+    return cur
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_audit_hf_config_locked_fixtures_tier0_and_param_parity(
+    fixture_name: str,
+) -> None:
+    """Verify audit_hf_config reaches tier0_ready and param_counts matches unit HBM."""
+    config = load_locked_config(fixture_name)
+    audit = audit_hf_config(config)
+    assert isinstance(audit, ConfigAudit)
+    assert audit.onboarding_tier == "tier0_ready"
+    assert audit.model_type_status == "listed"
+    assert audit.unmapped_structural_keys == ()
+    assert audit.blocking_reasons == ()
+    assert audit.geometry == from_hf_config(config)
+    assert audit.dtypes == dtypes_from_hf_config(config)
+    assert audit.geometry is not None
+    assert audit.layer_counts == count_layer_types(audit.geometry)
+    assert isinstance(audit.param_counts, ParamBreakdown)
+    assert audit.param_counts == param_counts(audit.geometry)
+    tot = audit.param_counts.total_params
+    assert abs(tot - _unit_hbm_weights(audit.geometry)) <= _UNIT_BYTE_TOL
+    assert 0.0 < audit.param_counts.active_params_per_token <= tot
+
+
+def test_inspect_zero_drift_key_tracker_flags_unmapped_structural_key() -> None:
+    """Verify KeyTracker catches unknown structural keys and isolates vision_config."""
+    sample_hidden, sample_nested = 128, 2
+    trk = KeyTracker({"hidden_size": sample_hidden, "nested": {"x": sample_nested}})
+    assert trk["hidden_size"] == sample_hidden
+    nested = trk["nested"]
+    assert isinstance(nested, KeyTracker)
+    assert nested["x"] == sample_nested
+    assert trk.consumed_keys == frozenset({"hidden_size", "nested", "nested.x"})
+
+    base_cfg = load_locked_config("glm_5_2_fp8.json")
+    clean = audit_hf_config(base_cfg)
+    assert clean.onboarding_tier == "tier0_ready"
+    assert clean.unmapped_structural_keys == ()
+
+    drifted = _assert_tier1(
+        {
+            **base_cfg,
+            "custom_sparse_router_dim": 64,
+            "ssm_cfg": {"d_state": 16},
+            "state_size": 16,
+        }
+    )
+    assert drifted.model_type_status == "listed"
+    for key in ("custom_sparse_router_dim", "ssm_cfg", "state_size"):
+        assert key in drifted.unmapped_structural_keys
+    for excluded in ("hidden_size", "kv_lora_rank", "vocab_size"):
+        assert excluded not in drifted.unmapped_structural_keys
+
+    mm_audit = audit_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    assert mm_audit.onboarding_tier == "tier0_ready"
+    assert "vision_config" in mm_audit.ignored_non_text_keys
+    assert mm_audit.unmapped_structural_keys == ()
+
+
+def test_param_counts_conservation_locked_and_overrides() -> None:
+    """Verify closed-form parameter conservation on locked Qwen3.5 and overrides."""
+
+    def _ov_params(fx: str, ov: dict[str, object]) -> ParamBreakdown:
+        """Compute param_counts after applying JSON overrides to a locked fixture."""
+        return param_counts(from_hf_config(override_locked_config(fx, ov)))
+
+    hp = param_counts(from_hf_config(load_locked_config("qwen3_5_397b_fp8.json")))
+    exp_attn = 15.0 * (4096 * (32 * 256 * 2 + 32 * 256 + 2 * 2 * 256))
+    exp_qkv_r, exp_z_r = 2 * 16 * 128 + 64 * 128, 64 * 128
+    exp_rec = 45.0 * (
+        4096 * (exp_qkv_r + exp_z_r) + exp_z_r * 4096 + 4096 * 2 * 64 + exp_qkv_r * 4
+    )
+    exp_r, exp_s, exp_rt = (
+        60.0 * 512 * 3 * 4096 * 1024,
+        60.0 * 3 * 4096 * 1024,
+        60.0 * 4096 * 512,
+    )
+    exp_emb = exp_head = float(248320 * 4096)
+    exp_mtp = 2.0 * 4096 * 4096 + exp_attn / 15.0 + (exp_r + exp_s + exp_rt) / 60.0
+    exp_tot = exp_attn + exp_rec + exp_r + exp_s + exp_rt + exp_emb + exp_head + exp_mtp
+    exp_inact = (60.0 + 1.0) * (512 - 10) * 3.0 * 4096 * 1024
+    for got, exp in (
+        (hp.attention, exp_attn),
+        (hp.linear_attention, exp_rec),
+        (hp.moe_routed_ffn, exp_r),
+        (hp.moe_shared_ffn, exp_s),
+        (hp.router, exp_rt),
+        (hp.embedding, exp_emb),
+        (hp.lm_head, exp_head),
+        (hp.mtp, exp_mtp),
+        (hp.total_params, exp_tot),
+        (hp.active_params_per_token, exp_tot - exp_inact),
+    ):
+        assert got == pytest.approx(exp)
+
+    tied = _ov_params("qwen3_5_397b_fp8.json", {"tie_word_embeddings": True})
+    assert tied.lm_head == 0.0
+    assert (hp.total_params - tied.total_params) == pytest.approx(exp_head)
+
+    two_m = _ov_params("glm_5_2_fp8.json", {"ffn_num_matrices": NON_GATED_MATMUL_COUNT})
+    three_m = param_counts(from_hf_config(load_locked_config("glm_5_2_fp8.json")))
+    ratio = NON_GATED_MATMUL_COUNT / GLU_MATMUL_COUNT
+    assert (two_m.dense_ffn / three_m.dense_ffn) == pytest.approx(ratio)
+    assert (two_m.moe_routed_ffn / three_m.moe_routed_ffn) == pytest.approx(ratio)
+
+
+def test_audit_hf_config_blocked_tier_returns_none_payload_fields() -> None:
+    """Verify blocked audit tiers emit None geometry/dtypes/counts/params."""
+    audit = _assert_tier1(
+        override_locked_config("qwen3_5_397b_fp8.json", {"unknown_structural_knob": 42})
+    )
+    assert "unknown_structural_knob" in audit.unmapped_structural_keys
+    assert audit.dtypes is None
+    assert audit.layer_counts is None
+    assert audit.param_counts is None
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_cli_inspect_locked_fixtures_text_and_json(
+    fixture_name: str,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI inspect emits tier0_ready text and JSON for locked fixtures."""
+    cfg_path = locked_config_path(fixture_name)
+    assert cli.main(["inspect", "--config", str(cfg_path)]) == 0
+    text_out = capsys.readouterr().out
+    for tok in (
+        "onboarding_tier: tier0_ready",
+        "model_type_status: listed",
+        "param_counts:",
+    ):
+        assert tok in text_out
+
+    assert cli.main(["inspect", "--config", str(cfg_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == INSPECT_SCHEMA
+    assert payload["onboarding_tier"] == "tier0_ready"
+    assert payload["model_type_status"] == "listed"
+    assert payload["param_counts"]["total_params"] > 0.0
+    assert payload["dtypes"] is not None
+
+
+def test_cli_inspect_fail_closed_tier2_blocker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CLI inspect fails closed with exit code 2 on unlisted architectures."""
+    unlisted_path = tmp_path / "unsupported_synthetic_arch.json"
+    unlisted_path.write_text(
+        json.dumps({**_UNLISTED_SYNTH_CFG, "o_lora_rank": 16}), encoding="utf-8"
+    )
+    assert cli.main(["inspect", "--config", str(unlisted_path)]) == cli.EXIT_ERROR
+    out_blocked = capsys.readouterr().out
+    assert "onboarding_tier: tier2_primitive_needed" in out_blocked
+    assert "model_type_status: unlisted_blocked" in out_blocked
+
+
+@pytest.mark.parametrize(
+    ("case_kind", "expected_fragment"),
+    [
+        ("vlm_collision", "hidden_size"),
+        ("non_mapping_quant", "quantization_config"),
+        ("unknown_quant_method", "quant_method"),
+        ("unknown_quant_key", "unexpected_quant_knob"),
+        ("unknown_mtp_key", "unknown_mtp_knob"),
+        ("unknown_sparse_attn_key", "unknown_sa_knob"),
+        ("null_text_quant_falls_back_to_top", "unsupported_top_level_v9"),
+    ],
+)
+def test_audit_hf_config_blocks_vlm_collisions_and_unknown_nested_keys(
+    case_kind: str, expected_fragment: str
+) -> None:
+    """Verify audit_hf_config catches VLM top-level collisions and nested keys."""
+    if case_kind == "vlm_collision":
+        cfg: dict[str, object] = {
+            **load_locked_config("qwen3_5_397b_fp8.json"),
+            "hidden_size": 1024,
+        }
+    elif case_kind == "null_text_quant_falls_back_to_top":
+        cfg = _null_text_top_qcfg(
+            "qwen3_5_397b_fp8.json",
+            {"quant_method": "unsupported_top_level_v9", "bits": 8},
+        )
+    else:
+        glm_base = load_locked_config("glm_5_2_fp8.json")
+        raw_q = glm_base["quantization_config"]
+        assert isinstance(raw_q, dict)
+        mutators: dict[str, tuple[str, object]] = {
+            "non_mapping_quant": ("quantization_config", ["bad_quant_list"]),
+            "unknown_quant_method": (
+                "quantization_config",
+                {"quant_method": "unsupported_future_quant_v9", "bits": 8},
+            ),
+            "unknown_quant_key": (
+                "quantization_config",
+                {**raw_q, "unexpected_quant_knob": 99},
+            ),
+            "unknown_mtp_key": ("mtp", {"unknown_mtp_knob": 7}),
+            "unknown_sparse_attn_key": ("sparse_attention", {"unknown_sa_knob": 3}),
+        }
+        key, val = mutators[case_kind]
+        cfg = {**glm_base, key: val}
+
+    audit = _assert_tier1(cfg)
+    assert expected_fragment in " ".join(
+        [*audit.unmapped_structural_keys, *audit.blocking_reasons]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("hidden_size", None),
+        ("vocab_size", 0),
+        ("num_hidden_layers", True),
+        ("sliding_window", "none"),
+        ("layer_types", "full_attention"),
+    ],
+)
+def test_inspect_cli_blocks_corrupted_structural_scalars_and_layer_types(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field_name: str,
+    bad_value: object,
+) -> None:
+    """Verify inspect CLI fails closed when core structural fields are invalid."""
+    cfg_path = tmp_path / f"bad_{field_name}.json"
+    cfg_path.write_text(
+        json.dumps({**load_locked_config("glm_5_2_fp8.json"), field_name: bad_value}),
+        encoding="utf-8",
+    )
+    assert cli.main(["inspect", "--config", str(cfg_path), "--json"]) == cli.EXIT_ERROR
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["onboarding_tier"] == "tier1_config_needed"
+    assert payload["geometry"] is None
+    assert payload["blocking_reasons"]
+
+
+_SYNTH_DIMS = (1024, 4, 8, 2, 128, 2048, 16, 2, 512, 512, 32000)
+
+
+def test_audit_catches_unmapped_config_groups_and_null_text_fallback() -> None:
+    """Verify audit flags unknown config_groups keys and null text_config fallback."""
+    nvfp4_cfg = copy.deepcopy(load_locked_config("glm_5_2_nvfp4.json"))
+    g0 = _nested_dict(nvfp4_cfg, "quantization_config", "config_groups", "group_0")
+    g0["mystery_group_knob"] = "surprise"
+    _nested_dict(g0, "weights")["mystery_scheme_knob"] = 1
+    group_audit = _assert_tier1(nvfp4_cfg)
+    assert any("mystery_group_knob" in k for k in group_audit.unmapped_structural_keys)
+    assert any("mystery_scheme_knob" in k for k in group_audit.unmapped_structural_keys)
+
+    fb_audit = _assert_tier1(
+        _null_text_top_qcfg(
+            "qwen3_5_397b_fp8.json", {"quant_method": "fp8", "mystery_top_q_key": 1}
+        )
+    )
+    assert "quantization_config.mystery_top_q_key" in fb_audit.unmapped_structural_keys
+
+
+@pytest.mark.parametrize(
+    "bad_quant_cfg",
+    [
+        {"quant_algo": "EXOTIC_UNKNOWN_ALGO"},
+        {"algo": "EXOTIC_ALGO"},
+        {"format": "unknown_quant_format"},
+        {"scheme": "unknown_quant_scheme"},
+        {"producer": {"name": "unknown_quantizer"}},
+    ],
+)
+def test_quant_config_unknown_algo_and_scheme_fail_closed(
+    bad_quant_cfg: dict[str, object],
+) -> None:
+    """Verify unknown quant_algo/format/scheme and empty indicators fail closed."""
+    cfg = {
+        **load_locked_config("glm_5_2_fp8.json"),
+        "quantization_config": bad_quant_cfg,
+    }
+    _assert_tier1(cfg)
+    with pytest.raises(ValueError, match="quant"):
+        dtypes_from_hf_config(cfg, chip=CHIPS["tpu7x"])
+
+
+@pytest.mark.parametrize(
+    ("scope_key", "field_name", "bad_value"),
+    [
+        ("qcfg", "config_groups", [1, 2]),
+        ("qcfg", "config_groups", {"g0": "not_a_dict"}),
+        ("qcfg", "modules_to_not_convert", 123),
+        ("qcfg", "ignore", {"a": 1}),
+        ("qcfg", "weight_block_size", 128),
+        ("qcfg", "weight_block_size", [0, 0]),
+        ("qcfg", "bits", [8]),
+        ("qcfg", "bits", "eight"),
+        ("qcfg", "quantization", [1, 2]),
+        ("scope", "mtp", 3),
+        ("scope", "mtp", {"num_hidden_layers": "one"}),
+        ("scope", "sparse_attention", [1, 2]),
+        ("scope", "rope_scaling", 123),
+        ("scope", "architectures", 42),
+    ],
+)
+@pytest.mark.parametrize("fixture_name", ["glm_5_2_fp8.json", "qwen3_5_397b_fp8.json"])
+def test_audit_rejects_malformed_structural_and_quant_field_types(
+    fixture_name: str, scope_key: str, field_name: str, bad_value: object
+) -> None:
+    """Verify audit_hf_config blocks malformed JSON container and scalar types."""
+    cfg = copy.deepcopy(load_locked_config(fixture_name))
+    raw_text = cfg.get("text_config")
+    scope = raw_text if isinstance(raw_text, dict) else cfg
+    if scope_key == "qcfg":
+        base_q = scope.get("quantization_config") or cfg.get("quantization_config")
+        scope["quantization_config"] = (
+            {"quant_method": "compressed-tensors", field_name: bad_value}
+            if field_name == "config_groups"
+            else {**(base_q if isinstance(base_q, dict) else {}), field_name: bad_value}
+        )
+    else:
+        scope[field_name] = bad_value
+    _assert_tier1(cfg)
+
+
+def test_param_counts_excludes_inactive_mtp_experts_when_main_has_zero_moe() -> None:
+    """Verify param_counts matches unit HBM and MTP active params without main MoE."""
+    hid, nl, nh, kvh, hd, di, ne, tk, mi, si, voc = _SYNTH_DIMS
+    geom = ModelGeometry(
+        hidden=hid,
+        num_layers=nl,
+        layer_types=("full_attention",) * nl,
+        num_heads=nh,
+        num_kv_heads=kvh,
+        head_dim=hd,
+        attn_output_gate=False,
+        linear_k_heads=0,
+        linear_v_heads=0,
+        linear_k_dim=0,
+        linear_v_dim=0,
+        conv_kernel=0,
+        num_experts=ne,
+        top_k=tk,
+        moe_inter=mi,
+        shared_inter=si,
+        vocab=voc,
+        mtp_layers=1,
+        dense_inter=di,
+        first_k_dense_replace=nl,
+        ffn_kinds=("dense",) * nl,
+    )
+    bd = param_counts(geom)
+    assert bd.total_params == pytest.approx(_unit_hbm_weights(geom))
+    inactive_mtp = float((ne - tk) * GLU_MATMUL_COUNT * hid * mi)
+    assert bd.active_params_per_token == pytest.approx(bd.total_params - inactive_mtp)
+
+
+def test_audit_hf_config_checks_sparse_attention_config() -> None:
+    """Verify audit_hf_config audits nested sparse_attention_config keys."""
+    cfg = copy.deepcopy(load_locked_config("qwen3_5_397b_fp8.json"))
+    _nested_dict(cfg, "text_config")["sparse_attention_config"] = {
+        "novel_attention_factor": 42
+    }
+    assert (
+        "sparse_attention_config.novel_attention_factor"
+        in audit_hf_config(cfg).unmapped_structural_keys
+    )
+
+    top_cfg = {
+        **load_locked_config("glm_5_2_fp8.json"),
+        "sparse_attention_config": {"novel_top_sparse_key": 7},
+    }
+    assert (
+        "sparse_attention_config.novel_top_sparse_key"
+        in audit_hf_config(top_cfg).unmapped_structural_keys
+    )
+
+
+_MTP_DENSE_INTER_4096 = 4096
+_PER_CHANNEL_GROUP_SIZE = -1
+_EIGHT_BIT_QUANT = 8
+
+
+def _assert_compound_quant_pricing(base_cfg: dict[str, object]) -> None:
+    """Assert compound quant IDs and per-channel GPTQ resolve exact dtypes."""
+    cases: tuple[tuple[dict[str, object], float, str, str, bool], ...] = (
+        (
+            {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4"},
+            NVFP4_BYTES,
+            "nvfp4",
+            "a16",
+            True,
+        ),
+        (
+            {"quant_method": "modelopt", "quant_algo": "FP8_PER_CHANNEL"},
+            FP8_BYTES,
+            "fp8",
+            "a8",
+            False,
+        ),
+        ({"quant_algo": "float8"}, FP8_BYTES, "fp8", "a8", False),
+        ({"quant_algo": "int8"}, FP8_BYTES, "int8", "a8", False),
+        ({"quant_method": "w8a8"}, INT8_BYTES, "int8", "a8", False),
+        ({"quant_method": "w8a16"}, INT8_BYTES, "int8", "a16", False),
+        (
+            {
+                "quant_method": "gptq",
+                "bits": _EIGHT_BIT_QUANT,
+                "group_size": _PER_CHANNEL_GROUP_SIZE,
+            },
+            FP8_BYTES,
+            "fp8",
+            "a16",
+            True,
+        ),
+    )
+    for qcfg, exp_bytes, exp_label, exp_act, check_tier in cases:
+        cfg = {**base_cfg, "quantization_config": qcfg}
+        dt = dtypes_from_hf_config(cfg)
+        assert dt.w_dense == pytest.approx(exp_bytes)
+        assert dt.w_expert == pytest.approx(exp_bytes)
+        assert dt.w_dense_dtype == exp_label
+        assert dt.w_expert_dtype == exp_label
+        assert dt.act == exp_act
+        if check_tier:
+            assert audit_hf_config(cfg).onboarding_tier == "tier0_ready"
+
+
+def test_dtypes_from_hf_config_compound_and_unpriced_fail_closed() -> None:
+    """Verify compound quant IDs price exact widths and unpriced schemes fail closed."""
+    base_cfg = load_locked_config("glm_5_2_fp8.json")
+    _assert_compound_quant_pricing(base_cfg)
+
+    vlm_audit = audit_hf_config(
+        _null_text_top_qcfg("qwen3_5_397b_fp8.json", {"quant_method": "fp8"})
+    )
+    assert vlm_audit.onboarding_tier == "tier0_ready"
+    assert vlm_audit.unmapped_structural_keys == ()
+
+    for bad_qcfg in (
+        {"quant_algo": "int4"},
+        {"quant_method": "w4a16"},
+        {"quant_method": "fp4"},
+        {"quant_method": "modelopt"},
+        {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"},
+        {"quantization": {"producer": {"name": "unknown"}}},
+    ):
+        bad_cfg = {**base_cfg, "quantization_config": bad_qcfg}
+        _assert_tier1(bad_cfg)
+        with pytest.raises(ValueError, match="quantization_config"):
+            dtypes_from_hf_config(bad_cfg)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("sliding_window", "none"),
+        ("o_lora_rank", "bad"),
+        ("index_topk", "bad"),
+        ("kv_lora_rank", "bad"),
+    ],
+)
+def test_audit_hf_config_malformed_scalar_returns_tier1(
+    field_name: str, bad_value: object
+) -> None:
+    """Verify malformed structural scalars block at tier1 rather than crashing."""
+    _assert_tier1({**load_locked_config("glm_5_2_fp8.json"), field_name: bad_value})
+
+
+def test_param_counts_moe_with_dense_mtp_inter_exact_active() -> None:
+    """Verify MoE model with dense mtp_inter > 0 keeps all MTP params active."""
+    dm = dc_replace(
+        from_hf_config(load_locked_config("qwen3_5_397b_fp8.json")),
+        mtp_inter=_MTP_DENSE_INTER_4096,
+    )
+    assert dm.mtp_layers == 1
+    assert dm.mtp_inter == _MTP_DENSE_INTER_4096
+    bd = param_counts(dm)
+    assert bd.total_params == pytest.approx(_unit_hbm_weights(dm))
+    n_moe_ffn, _ = dm.ffn_layer_counts()
+    assert n_moe_ffn > 0
+    inact = float(
+        n_moe_ffn
+        * (dm.num_experts - dm.top_k)
+        * dm.ffn_num_matrices
+        * dm.hidden
+        * dm.moe_inter
+    )
+    assert bd.active_params_per_token == pytest.approx(bd.total_params - inact)
+
+
+def test_audit_hf_config_unlisted_model_dry_run_unmapped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify unlisted architecture runs _dry_run_blocked_audit and reports keys."""
+    unlisted_cfg: dict[str, object] = {
+        **_UNLISTED_SYNTH_CFG,
+        "my_unknown_structural_key": 99,
+    }
+    audit = _assert_tier1(unlisted_cfg)
+    assert audit.model_type_status == "unlisted_blocked"
+    assert "my_unknown_structural_key" in audit.unmapped_structural_keys
+
+    cfg_path = tmp_path / "unlisted_dry_run.json"
+    cfg_path.write_text(json.dumps(unlisted_cfg), encoding="utf-8")
+    assert cli.main(["inspect", "--config", str(cfg_path), "--json"]) == cli.EXIT_ERROR
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["onboarding_tier"] == "tier1_config_needed"
+    assert "my_unknown_structural_key" in payload["unmapped_structural_keys"]

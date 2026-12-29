@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import re
 from pathlib import Path
 from types import MappingProxyType
@@ -587,3 +588,34 @@ def test_ffn_only_hybrid_override_excluded_from_full_attn_count() -> None:
     assert geometry.ffn_layer_counts() == (1, 1)
     assert geometry.ffn_kinds == ("none", "dense", "none", "none", "none", "moe")
     assert count_layer_types(geometry).gqa == 1
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("hidden_size", None),
+        ("hidden_size", True),
+        ("hidden_size", "4096"),
+        ("hidden_size", 0),
+        ("hidden_size", -64),
+        ("num_hidden_layers", None),
+        ("num_hidden_layers", False),
+        ("num_hidden_layers", 0),
+        ("vocab_size", None),
+        ("vocab_size", True),
+        ("vocab_size", "32000"),
+        ("vocab_size", 0),
+        ("vocab_size", -1),
+        ("layer_types", "full_attention"),
+        ("layer_types", b"full_attention"),
+    ],
+)
+def test_from_hf_config_rejects_present_invalid_structural_fields(
+    field_name: str,
+    bad_value: object,
+) -> None:
+    """Verify present-but-invalid structural dimensions and layer_types raise."""
+    mutated = copy.deepcopy(load_locked_config("glm_5_2_fp8.json"))
+    mutated[field_name] = bad_value
+    with pytest.raises((ValueError, TypeError)):
+        from_hf_config(mutated)

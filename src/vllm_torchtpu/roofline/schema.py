@@ -466,9 +466,13 @@ class CeilingRow(TypedDict):
     is_pareto: bool
     decode_topology: str
     decode_parallelism: str
+    decode_residual: str
+    decode_moe_dispatch: str
     decode_pp_layer_partition: tuple[int, ...] | None
     prefill_topology: str | None
     prefill_parallelism: str | None
+    prefill_residual: str | None
+    prefill_moe_dispatch: str | None
     prefill_pp_layer_partition: tuple[int, ...] | None
 
 
