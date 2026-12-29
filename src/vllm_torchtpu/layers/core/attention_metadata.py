@@ -264,14 +264,6 @@ class AttentionMetadataBuilderContext:
     staged_mamba_products: dict | None = None
 
 
-@dataclass(frozen=True)
-class _TableGeometryInputs:
-    """The builder-context fields `_block_table_geometry` reads."""
-
-    use_max_model_len: bool
-    mamba_ckpt_window: int
-
-
 def _gather_prefill_ckpt_ids(
     table: torch.Tensor,
     state_cols: torch.Tensor,
@@ -561,7 +553,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         return plan
 
     def _block_table_geometry(
-        self, ctx: AttentionMetadataBuilderContext | _TableGeometryInputs
+        self, use_max_model_len: bool, mamba_ckpt_window: int
     ) -> tuple[Any, int]:
         """The (block_table_obj, target_num_blocks) this group's build() uses.
 
@@ -570,7 +562,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         """
         runner = self.runner
         block_table_obj = runner.input_batch.block_table[self.kv_cache_group_id]
-        if ctx.use_max_model_len:
+        if use_max_model_len:
             target_num_blocks = block_table_obj.max_num_blocks_per_req
         else:
             assert runner.most_model_len is not None
@@ -587,7 +579,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 )
             else:
                 target_num_blocks = cdiv(runner.most_model_len, self.target_block_size)
-            if self.is_mamba_group and ctx.mamba_ckpt_window > 1:
+            if self.is_mamba_group and mamba_ckpt_window > 1:
                 # Speculative decoding: the manager appends
                 # `num_speculative_blocks` (= window - 1) checkpoint blocks
                 # after the request's positional state block, so a mamba row
@@ -598,7 +590,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 # `in_row` below silently redirects checkpoints to the null
                 # block, costing rollback accuracy with no error.
                 target_num_blocks = min(
-                    target_num_blocks + ctx.mamba_ckpt_window - 1,
+                    target_num_blocks + mamba_ckpt_window - 1,
                     block_table_obj.max_num_blocks_per_req,
                 )
         return block_table_obj, target_num_blocks
@@ -607,7 +599,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx
         target_num_reqs = common_attn_metadata.num_reqs
-        block_table_obj, target_num_blocks = self._block_table_geometry(ctx)
+        block_table_obj, target_num_blocks = self._block_table_geometry(
+            ctx.use_max_model_len, ctx.mamba_ckpt_window
+        )
 
         # `position_ids` is only used for the dummy run in dummy runs, where we
         # want to use fixed position IDs instead of copying from the CPU tensor
@@ -820,7 +814,6 @@ def block_table_walk_plan(
     the builders compact slot ids instead whenever the runner keeps a compact
     mamba slot pool. Returns None when no group participates.
     """
-    geometry_inputs = _TableGeometryInputs(use_max_model_len, mamba_ckpt_window)
     # Walk in the same order the builds will, deduping shared group ids.
     entries: list[tuple[int, Any, int]] = []
     entry_builders: list[Any] = []
@@ -833,7 +826,7 @@ def block_table_walk_plan(
                 continue
             seen.add(gid)
             block_table_obj, target_num_blocks = builder._block_table_geometry(
-                geometry_inputs
+                use_max_model_len, mamba_ckpt_window
             )
             entries.append((gid, block_table_obj, target_num_blocks))
             entry_builders.append(builder)
