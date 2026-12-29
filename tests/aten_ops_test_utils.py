@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Records the aten ops that a block of code dispatches, for tests that pin
-which ops a code path runs."""
+which ops a code path runs.
+
+Both users of RecordAtenOps override `record`: _RecordOpShapes in
+tests/spec_decode/test_eagle3.py records each op with the shapes and dtypes
+of its tensors, and _DeviceOps in tests/runner/test_vllm_v1_gpu_input_batch.py
+records only the ops that touch a tensor on one device. To record op names
+only, use RecordOps from tests/dispatch_test_utils.py.
+"""
 
 from typing import Any
 
