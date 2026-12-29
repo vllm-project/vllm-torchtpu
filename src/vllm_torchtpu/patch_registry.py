@@ -169,6 +169,10 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch(
+        "vllm_torchtpu.model_loader_patches:patch_runai_object_storage_pull_lock",
+        ("plugin_load", *_ACTIVE),
+    ),
+    Patch(
         "vllm_torchtpu.model_loader_patches:patch_default_model_loader_page_cache",
         _ACTIVE,
     ),

@@ -230,6 +230,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         for stage in get_args(reg.Stage)
     }
     assert stages["plugin_load"] == [
+        "patch_runai_object_storage_pull_lock",
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
         "install_device_ids_patch",

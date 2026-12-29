@@ -23,6 +23,7 @@ scales needed globally (``.input_scale``) remain unfiltered. See
 
 import functools
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -1555,3 +1556,61 @@ def patch_attn_out_relayout_tags() -> None:
         typing.Any, process_weights_after_loading
     )._tpu_tags_attn_out_relayout = True
     base_loader.process_weights_after_loading = process_weights_after_loading
+
+
+def patch_runai_object_storage_pull_lock() -> None:
+    """Serialize concurrent ``ObjectStorageModel.pull_files`` across processes
+    (e.g. ``--api-server-count > 1``) and skip duplicate completed pulls."""
+    from vllm.transformers_utils import runai_utils
+
+    cls = runai_utils.ObjectStorageModel
+    orig_pull = cls.pull_files
+    if getattr(orig_pull, "_tpu_pull_locked", False):
+        return
+
+    @functools.wraps(orig_pull)
+    def pull_files(
+        self,
+        model_path: str = "",
+        allow_pattern: list[str] | None = None,
+        ignore_pattern: list[str] | None = None,
+    ) -> None:
+        import filelock
+
+        os.makedirs(self.dir, exist_ok=True)
+        norm_path = model_path if model_path.endswith("/") else model_path + "/"
+        key_payload = json.dumps(
+            {
+                "model_path": norm_path,
+                "allow_pattern": (
+                    list(allow_pattern) if allow_pattern is not None else None
+                ),
+                "ignore_pattern": (
+                    list(ignore_pattern) if ignore_pattern is not None else None
+                ),
+            },
+            sort_keys=True,
+        )
+        key = hashlib.sha256(key_payload.encode()).hexdigest()[:16]
+        sentinel = os.path.join(self.dir, f".vllm_torchtpu_pull_{key}.complete")
+        lock_path = os.path.join(self.dir, ".vllm_torchtpu_pull.lock")
+        with filelock.FileLock(lock_path, mode=0o666):
+            if os.path.exists(sentinel):
+                return
+            orig_pull(
+                self,
+                model_path=model_path,
+                allow_pattern=allow_pattern,
+                ignore_pattern=ignore_pattern,
+            )
+            tmp_sentinel = f"{sentinel}.tmp.{os.getpid()}"
+            with open(tmp_sentinel, "w", encoding="utf-8") as fh:
+                fh.write(key_payload)
+            os.replace(tmp_sentinel, sentinel)
+
+    typing.cast(typing.Any, pull_files)._tpu_pull_locked = True
+    cls.pull_files = pull_files
+    logger.info(
+        "Applied TPU patch: ObjectStorageModel.pull_files serialized with "
+        "file lock and completion sentinel."
+    )
