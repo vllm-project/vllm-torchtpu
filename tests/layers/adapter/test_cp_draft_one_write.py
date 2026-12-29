@@ -248,3 +248,66 @@ def test_context_kv_cat_matches_per_layer(monkeypatch):
     for (gk, gv), (wk, wv) in zip(got, want, strict=True):
         torch.testing.assert_close(gk, wk, rtol=0, atol=0)
         torch.testing.assert_close(gv, wv, rtol=0, atol=0)
+
+
+def _pairs_reference(caches, layer_rows, pages, slots, max_runs):
+    """`write_pairs`' documented bytes, per token run (numpy, on uint8 views);
+    the runs come from the kernel's own `token_runs`."""
+    from vllm_torchtpu.kernels.paged_write_runs import token_runs
+
+    out = [np.asarray(c).view(np.uint8).copy() for c in caches]
+    rows = [np.asarray(r).view(np.uint8) for r in layer_rows]
+    runs = token_runs(jnp.asarray(pages), jnp.asarray(slots), out[0].shape[0], max_runs)
+    num_runs, run_page, run_lo, run_hi, run_tok0 = (np.asarray(x) for x in runs)
+    for r in range(int(num_runs)):
+        page, lo, hi, tok0 = run_page[r], run_lo[r], run_hi[r], run_tok0[r]
+        for c, row in zip(out, rows, strict=True):
+            for s in range(lo, hi):
+                c[page, s // 2, 2 * (s % 2) : 2 * (s % 2) + 2] = row[tok0 + s - lo]
+            if hi % 2:  # odd end: the next row (zeros past the last) fills the half
+                nxt = tok0 + hi - lo
+                c[page, hi // 2, 2:] = row[nxt] if nxt < len(row) else 0
+    return out
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_write_pairs_matches_reference(seed):
+    """Every cache byte `write_pairs` leaves equals the reference: runs starting
+    and ending at either half, crossing pages, dropped (other ranks') tokens
+    and padding, over random cache contents."""
+    rng = np.random.default_rng(seed)
+    num_pages, page_words, layers = 12, 2 * PAGE, 3
+    halves = 2 * page_words
+    pool = rng.permutation(num_pages)
+    pages, slots = [], []
+    for req, q in enumerate([8, 1, 9, 2, 17, 3, 7]):
+        start = int(rng.integers(0, halves)) if req != 2 else halves - 3
+        for j in range(q):
+            h = start + j
+            page = pool[(2 * req + h // halves) % num_pages]
+            pages.append(num_pages if req == 5 else page)  # req 5: another rank's
+            slots.append(h % halves)
+    pages += [num_pages] * 3  # padding
+    slots += [0] * 3
+    pages, slots = np.asarray(pages, np.int32), np.asarray(slots, np.int32)
+    num_tokens = len(pages)
+
+    def u8(shape):
+        b = rng.integers(0, 0x7F, size=shape, dtype=np.uint8)
+        return jnp.asarray(b.view(jnp.float8_e4m3fn))
+
+    shape = (num_pages, page_words, 4, HEAD_DIM)
+    caches = tuple(u8(shape) for _ in range(layers))
+    rows = tuple(u8((num_tokens, 2, HEAD_DIM)) for _ in range(layers))
+    max_runs = num_tokens
+    want = _pairs_reference(caches, rows, pages, slots, max_runs)
+    got = cda.write_pairs(
+        caches,
+        rows,
+        jnp.asarray(pages),
+        jnp.asarray(slots),
+        max_runs=max_runs,
+        interpret=True,
+    )
+    for g, w in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(g).view(np.uint8), w)
