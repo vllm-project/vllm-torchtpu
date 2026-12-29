@@ -846,6 +846,69 @@ class Eagle3Proposer:
                 self._mtp_fused_loop_warm = True
             return self._mtp_fused_loop(*args)
 
+    def _run_mtp_fused_loop(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        num_rejected_np: np.ndarray | None,
+        num_rejected_dev: torch.Tensor | None,
+        loop_query_start_loc: torch.Tensor,
+        loop_request_distribution: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Legacy step-1 fused loop wrapper kept for external callers/tests."""
+        attn_metadata = self._build_draft_attn_metadata(
+            chunk=chunk,
+            step_idx=1,
+            seq_lens_delta=1,
+            num_rejected_np=num_rejected_np,
+            num_rejected_dev=num_rejected_dev,
+            loop_query_start_loc=loop_query_start_loc,
+            loop_request_distribution=loop_request_distribution,
+        )
+        seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
+        if len(seq_lens_set) != 1:
+            return None
+        (seq_lens_raw,) = seq_lens_set.values()
+        seq_lens = cast(torch.Tensor, seq_lens_raw)
+        assert self._mtp_fused_loop is not None
+        self._draft_md_cache.pop(id(chunk), None)
+
+        num_tokens = input_ids.shape[0]
+        vllm_config = self._mtp_fused_loop_config or self.draft_vllm_config
+        moe_ctx = (
+            self._draft_moe_ctx()
+            if hasattr(self.runner, "num_tokens_paddings")
+            else contextlib.nullcontext()
+        )
+        suspend_padding_ctx = getattr(
+            token_padding, "suspend_padding_mask", contextlib.nullcontext
+        )()
+        with (
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                attn_metadata,
+                self.draft_vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=vllm_config
+            ),
+            moe_ctx,
+            suspend_padding_ctx,
+        ):
+            if not self._mtp_fused_loop_warm:
+                seq_lens_step1 = seq_lens.clone()
+                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+                seq_lens.copy_(seq_lens_step1)
+                self._mtp_fused_loop_warm = True
+            return cast(
+                tuple[torch.Tensor, ...],
+                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens),
+            )
+
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len

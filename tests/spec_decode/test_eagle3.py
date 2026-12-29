@@ -3932,7 +3932,9 @@ def test_propose_with_fused_loop_coexists_with_bucketed_drafts(monkeypatch, buck
         pcp_manager=None,
         most_model_len=None,
     )
-    monkeypatch.setattr(proposer, "bucketed_drafts", bucketed)
+    monkeypatch.setattr(
+        type(proposer), "bucketed_drafts", property(lambda _self: bucketed)
+    )
     monkeypatch.setattr(
         "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
     )
@@ -4063,3 +4065,69 @@ def test_draft_target_hidden_size_and_dp_dummy_width(monkeypatch):
     assert dummy.target_hidden_states.shape == (8, 12)
     assert dummy.loop_hidden.shape == (8, 12)
     assert dummy.first_pass_carry.shape == (8, 4)
+
+
+def test_run_mtp_fused_loop_compat_and_suspend_padding_mask(monkeypatch):
+    """_run_mtp_fused_loop remains callable for external callers/tests without
+    chunk.attn_ctx or runner.num_tokens_paddings and enters
+    token_padding.suspend_padding_mask when available."""
+    import contextlib
+
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_vllm_config = object()
+    proposer.runner = SimpleNamespace(
+        mesh=object(), _dp_num_tokens_across_dp=lambda n: n
+    )
+    seq_lens = torch.tensor([3, 5], dtype=torch.int32)
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "layer0": SimpleNamespace(seq_lens=seq_lens)
+    }
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_forward_context", lambda *_args, **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _fake_suspend():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    monkeypatch.setattr(
+        token_padding, "suspend_padding_mask", _fake_suspend, raising=False
+    )
+
+    def _fused_loop(input_ids, _positions, _hidden_states, sl):
+        sl.add_(1)
+        events.append("call")
+        return (input_ids,)
+
+    proposer._mtp_fused_loop = _fused_loop
+    proposer._mtp_fused_loop_warm = False
+    chunk = SimpleNamespace()
+    toks = proposer._run_mtp_fused_loop(
+        chunk=chunk,
+        input_ids=torch.zeros(4, dtype=torch.int32),
+        positions=torch.zeros(4, dtype=torch.int32),
+        hidden_states=torch.zeros((4, 2)),
+        num_rejected_np=None,
+        num_rejected_dev=None,
+        loop_query_start_loc=torch.zeros(3, dtype=torch.int32),
+        loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+    assert toks is not None
+    assert len(toks) == 1
+    assert proposer._mtp_fused_loop_warm is True
+    assert events == ["enter", "call", "call", "exit"]
+    # Warmup cloned step-1 seq_lens before repeating, then the real call bumped +1.
+    assert seq_lens.tolist() == [4, 6]
