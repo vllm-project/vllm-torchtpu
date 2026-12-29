@@ -338,37 +338,42 @@ def _kernel(
     for copy in q_copies:
         copy.start()
 
-    def list_copy(src, dst, i):
+    def list_copy(src, dst, i, sem):
         return pltpu.make_async_copy(
             src.at[plan_id, pl.ds(i * _COPY_WORDS, _COPY_WORDS)],
             dst.at[pl.ds(i * _COPY_WORDS, _COPY_WORDS)],
-            copy_sems.at[1],
+            copy_sems.at[sem],
         )
 
-    copies = []
-    for src, dst, words in (
-        (info_hbm, info_smem, num_pairs + PAIR_BLOCK),  # a block reads 16 words
-        (starts_hbm, starts_smem, num_pages + 1),
-        (page_keys_hbm, page_keys_smem, num_pages),
-        (limit_hbm, limit_smem, (chunk + 1) * num_heads // _HEAD_ALIGN),
+    # The page lists (the list walk's) on semaphore 1, then the pairs' rows
+    # and limits (the turns') on 3: the walk waits only for its own.
+    copies = {1: [], 3: []}
+    for src, dst, words, sem in (
+        (starts_hbm, starts_smem, num_pages + 1, 1),
+        (page_keys_hbm, page_keys_smem, num_pages, 1),
+        (info_hbm, info_smem, num_pairs + PAIR_BLOCK, 3),  # a block reads 16 words
+        (limit_hbm, limit_smem, (chunk + 1) * num_heads // _HEAD_ALIGN, 3),
     ):
         count = (words + _COPY_WORDS - 1) // _COPY_WORDS
 
-        def start(i, carry, src=src, dst=dst):
-            list_copy(src, dst, i).start()
+        def start(i, carry, src=src, dst=dst, sem=sem):
+            list_copy(src, dst, i, sem).start()
             return carry
 
         jax.lax.fori_loop(0, count, start, 0)
-        copies.append(count)
+        copies[sem].append(count)
 
     out_ref[...] = jnp.zeros_like(out_ref)
     sum_ref[...] = jnp.zeros_like(sum_ref)
 
-    def wait_list(i, carry):
-        list_copy(info_hbm, info_smem, 0).wait()  # the source only sizes it
-        return carry
+    def wait_lists(sem):
+        def wait(i, carry):
+            list_copy(info_hbm, info_smem, 0, sem).wait()  # the source only sizes it
+            return carry
 
-    jax.lax.fori_loop(0, sum(copies), wait_list, 0)
+        jax.lax.fori_loop(0, sum(copies[sem]), wait, 0)
+
+    wait_lists(1)
 
     row_width = kv_ring.shape[-1]
 
@@ -514,6 +519,7 @@ def _kernel(
 
     for copy in q_copies:
         copy.wait()
+    wait_lists(3)
 
     half_heads = num_heads // 2
 
@@ -1072,7 +1078,7 @@ def _pairs_call(
                 else [pltpu.VMEM((_TURN, head_dim, head_dim), jnp.bfloat16)]
             ),
             pltpu.SemaphoreType.DMA((2, _RING)),
-            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((4,)),
         ],
     )
     kernel = _kernel if prev is None else _kernel_in_place
