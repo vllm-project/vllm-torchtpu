@@ -155,15 +155,11 @@ def candidate_block_scores(
     if (
         scores.dtype == jnp.float32
         and lengths.dtype == jnp.int32
-        and any(
-            key[1:] == (rows, width, block_size)
-            for key in tuned_block_sizes.PUBLISH_BLOCK_MAX_CONFIG
-        )
         and jax.default_backend() == "tpu"
     ):
         config = tuned_block_sizes.PUBLISH_BLOCK_MAX_CONFIG.get(
             (pltpu.get_tpu_info().generation, rows, width, block_size)
-        )
+        ) or _block_max_config(rows, width, block_size)
     if config is not None:
         return _candidate_block_scores(scores, lengths, block_size, config)
     masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
@@ -180,6 +176,21 @@ def candidate_block_scores(
     return jnp.where(jnp.arange(blocks)[None, :] == last[:, None], jnp.inf, reduced)
 
 
+# 64K scores (2 MiB of FP32 for 8 rows) per step for untuned shapes.
+_BLOCK_MAX_TILE_BLOCKS = 8192
+
+
+def _block_max_config(rows, width, block_size):
+    """(rows, output blocks) per grid step for shapes without a tuned entry."""
+    lanes = pltpu.get_tpu_info().num_lanes
+    row_tile = 8
+    if rows % row_tile or block_size > lanes or block_size & (block_size - 1):
+        return None
+    blocks = pl.cdiv(width, block_size)
+    block_tile = min(_BLOCK_MAX_TILE_BLOCKS, pl.cdiv(blocks, lanes) * lanes)
+    return row_tile, block_tile
+
+
 def _candidate_block_scores(scores, lengths, block_size, config):
     rows, width = scores.shape
     row_tile, block_tile = config
@@ -187,8 +198,27 @@ def _candidate_block_scores(scores, lengths, block_size, config):
     blocks = pl.cdiv(width, block_size)
     padded_blocks = pl.cdiv(blocks, block_tile) * block_tile
     token_tile = block_tile * block_size
+    # Score tiles past a row tile's longest row hold no visible key: their
+    # reads repeat the last live tile (Pallas skips an unchanged block) and
+    # their blocks are -inf, so the cost follows the context, not the width.
+    longest = lengths.reshape(rows // row_tile, row_tile).max(axis=1)
+    live_tiles = pl.cdiv(longest, token_tile)
 
-    def kernel(length_ref, score_ref, out_ref):
+    def score_block(i, j, _, live):
+        return i, jnp.maximum(jnp.minimum(j, live[i] - 1), 0)
+
+    def kernel(length_ref, live_ref, score_ref, out_ref):
+        live = pl.program_id(1) < live_ref[pl.program_id(0)]
+
+        @pl.when(jnp.logical_not(live))
+        def empty():
+            out_ref[...] = jnp.full(out_ref.shape, -jnp.inf, out_ref.dtype)
+
+        @pl.when(live)
+        def reduce():
+            reduce_blocks(length_ref, score_ref, out_ref)
+
+    def reduce_blocks(length_ref, score_ref, out_ref):
         start = pl.program_id(1) * block_tile
         limits = jnp.stack(
             [length_ref[pl.program_id(0) * row_tile + i] for i in range(row_tile)]
@@ -216,16 +246,16 @@ def _candidate_block_scores(scores, lengths, block_size, config):
         kernel,
         out_shape=jax.ShapeDtypeStruct((rows, padded_blocks), scores.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=2,
             grid=(rows // row_tile, padded_blocks // block_tile),
-            in_specs=(pl.BlockSpec((row_tile, token_tile), lambda i, j, _: (i, j)),),
-            out_specs=pl.BlockSpec((row_tile, block_tile), lambda i, j, _: (i, j)),
+            in_specs=(pl.BlockSpec((row_tile, token_tile), score_block),),
+            out_specs=pl.BlockSpec((row_tile, block_tile), lambda i, j, *_: (i, j)),
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel")
         ),
         name="indexer_candidate_block_max",
-    )(lengths, scores)
+    )(lengths, live_tiles, scores)
     return result[:, :blocks]
 
 
