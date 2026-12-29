@@ -859,23 +859,7 @@ def test_merge_acc_dtype_preserves_existing_plan_fields() -> None:
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
-def test_bitcast_weight_same_bitwidth_and_mismatch() -> None:
-    raw = jnp.array([0, 1, -1, -8, 7], dtype=jnp.int4)
-    carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
-    recovered = moe_adapter._bitcast_weight(carrier, jnp.dtype(jnp.int4))
-    assert recovered.dtype == jnp.dtype(jnp.int4)
-    np.testing.assert_array_equal(np.asarray(recovered), np.asarray(raw))
-
-    w_u8 = jnp.zeros((2, 4), dtype=jnp.int8)
-    cast_fp8 = moe_adapter._bitcast_weight(w_u8, jnp.dtype(jnp.float8_e4m3fn))
-    assert cast_fp8.dtype == jnp.dtype(jnp.float8_e4m3fn)
-
-    with pytest.raises(ValueError, match="same bitwidth"):
-        moe_adapter._bitcast_weight(w_u8, jnp.dtype(jnp.int4))
-
-
-@pytest.mark.usefixtures("cpu_model_tests")
-def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
+def test_build_moe_wires_effective_plan_logical_dtype_and_distinct_op_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registered: list[tuple[str, Callable[..., jnp.ndarray]]] = []
@@ -969,12 +953,14 @@ def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
     _, int4_f32_fn = registered[1]
     raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
     raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
+    w1_carrier = jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn)
+    w2_carrier = jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn)
     int4_f32_fn(
         jnp.zeros((1, 2), jnp.bfloat16),
         jnp.ones((1, 1), jnp.bfloat16),
         jnp.zeros((1, 1), jnp.int32),
-        jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn),
-        jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn),
+        w1_carrier,
+        w2_carrier,
         jnp.ones((1, 1, 1, 2), jnp.float32),
         jnp.ones((1, 1, 1, 2), jnp.float32),
         jnp.zeros((1,), jnp.int32),
@@ -982,14 +968,9 @@ def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
 
     assert len(modular_calls) == 1
     call = modular_calls[0]
-    w1_passed = call["w1"]
-    w2_passed = call["w2"]
-    assert isinstance(w1_passed, jnp.ndarray)
-    assert isinstance(w2_passed, jnp.ndarray)
-    assert w1_passed.dtype == jnp.dtype(jnp.int4)
-    assert w2_passed.dtype == jnp.dtype(jnp.int4)
-    np.testing.assert_array_equal(np.asarray(w1_passed), np.asarray(raw_w1))
-    np.testing.assert_array_equal(np.asarray(w2_passed), np.asarray(raw_w2))
+    assert call["w1"] is w1_carrier
+    assert call["w2"] is w2_carrier
+    assert call["logical_weight_dtype"] == jnp.dtype(jnp.int4)
     assert call["plan"] == moe_plan_lib.RoutingMoEPlan(
         gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=jnp.dtype(jnp.float32))
     )
@@ -1013,6 +994,7 @@ def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
     unset_call = modular_calls[1]
     assert unset_call["w1"] is w1_fp8
     assert unset_call["w2"] is w2_fp8
+    assert unset_call["logical_weight_dtype"] is None
     assert unset_call["plan"] is None
 
 
@@ -1202,7 +1184,7 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
     expected = _reference_moe(
         x_cpu, topk_w_cpu, topk_ids_cpu, w1_q, w2_q, w1_scale_cpu, w2_scale_cpu
     )
-    # Measured on TPU v8i with tokamax 0.0.20.dev20261218, the same on two runs:
+    # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
     # relative L2 of 0.53% for groups of 128 and 3.7% per channel, and a worst
     # element at 0.40 and 0.52 of its tolerance. Each bound is about twice that.
     if strategy == "group":

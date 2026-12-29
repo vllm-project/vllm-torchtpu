@@ -76,17 +76,6 @@ ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
 
-def _bitcast_weight(weight: jax.Array, quant_dtype: jnp.dtype | None) -> jax.Array:
-    if quant_dtype is None or weight.dtype == quant_dtype:
-        return weight
-    if jax.dtypes.itemsize_bits(weight.dtype) != jax.dtypes.itemsize_bits(quant_dtype):
-        raise ValueError(
-            f"Weight dtype {weight.dtype} and weight_quant_dtype {quant_dtype} "
-            "must have the same bitwidth."
-        )
-    return jax.lax.bitcast_convert_type(weight, quant_dtype)
-
-
 def routing_moe_supported(owner: Any) -> bool:
     """Whether prebuild_routing_moe armed this layer's quant method."""
     return getattr(owner, ROUTING_MOE_OP_ATTR, None) is not None
@@ -141,9 +130,12 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
             out_size=out_size,
             dtype=jnp.dtype(jnp.float8_e4m3fn),
             quant=tk_spec.SubchannelQuantSpec(
-                block_size=size, is_replicated_scale=False
+                block_size=size,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             ),
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -193,8 +185,8 @@ def _moe_fn(
             x,
             topk_weights,
             topk_ids,
-            _bitcast_weight(w1, weight_quant_dtype),
-            _bitcast_weight(w2, weight_quant_dtype),
+            w1,
+            w2,
             w1_scale,
             w2_scale,
             None,
@@ -207,6 +199,7 @@ def _moe_fn(
             reduce_output=spec.reduce_output,
             plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
+            logical_weight_dtype=weight_quant_dtype,
         )
 
     return moe

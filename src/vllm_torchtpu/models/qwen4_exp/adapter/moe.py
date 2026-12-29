@@ -22,7 +22,6 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import jax
 import jax.numpy as jnp
 import torch
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
@@ -59,18 +58,6 @@ def _merge_acc_dtype(
     return dataclasses.replace(moe_plan, gmm_plan=gmm_plan)
 
 
-def _bitcast_weight(weight: jnp.ndarray, quant_dtype: jnp.dtype | None) -> jnp.ndarray:
-    """Bitcasts a same-bitwidth carrier weight to its logical ``quant_dtype``."""
-    if quant_dtype is None or weight.dtype == quant_dtype:
-        return weight
-    if jax.dtypes.itemsize_bits(weight.dtype) != jax.dtypes.itemsize_bits(quant_dtype):
-        raise ValueError(
-            f"Weight dtype {weight.dtype} and weight_quant_dtype {quant_dtype} "
-            "must have the same bitwidth."
-        )
-    return jax.lax.bitcast_convert_type(weight, quant_dtype)
-
-
 def _representative_spec(
     *,
     mesh: Mesh,
@@ -96,11 +83,15 @@ def _representative_spec(
             w1_quant = w2_quant = None
         case 3:
             dtype = jnp.dtype(jnp.float8_e4m3fn)
-            w1_quant = w2_quant = tensor_spec.BlockScaledQuantSpec(scale_rows=tp_size)
+            w1_quant = w2_quant = tensor_spec.BlockScaledQuantSpec(
+                scale_rows=tp_size, decontiguize=False
+            )
         case 4:
             dtype = jnp.dtype(jnp.float8_e4m3fn)
             w1_quant = w2_quant = tensor_spec.SubchannelQuantSpec(
-                block_size=block, is_replicated_scale=False
+                block_size=block,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             )
         case _:
             raise ValueError(
@@ -122,6 +113,7 @@ def _representative_spec(
             dtype=dtype,
             quant=quant,
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -257,8 +249,8 @@ def _build_moe_cached(
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_indices=topk_indices,
-            w1=_bitcast_weight(w1, weight_quant_dtype),
-            w2=_bitcast_weight(w2, weight_quant_dtype),
+            w1=w1,
+            w2=w2,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_bias=None,
@@ -271,6 +263,7 @@ def _build_moe_cached(
             reduce_output=spec.reduce_output,
             plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
+            logical_weight_dtype=weight_quant_dtype,
         )
 
     # Include the plan hash and sharding/scale tags so distinct ops get unique

@@ -214,9 +214,12 @@ def _resolved_gmm_plan(gmm_plan):
             out_size=out_size,
             dtype=jnp.dtype(jnp.float8_e4m3fn),
             quant=tk_spec.SubchannelQuantSpec(
-                block_size=in_size, is_replicated_scale=False
+                block_size=in_size,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             ),
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -455,17 +458,14 @@ def test_prebuild_forwards_weight_quant_and_acc_dtypes(
             assert kw[key] == value
 
 
-def test_bitcast_weight():
-    raw = jnp.array([0, 3, -5, -8, 7], dtype=jnp.int4)
-    carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
-    recovered = bridge._bitcast_weight(carrier, jnp.dtype(jnp.int4))
-    assert recovered.dtype == jnp.dtype(jnp.int4)
-    np.testing.assert_array_equal(np.asarray(recovered), np.asarray(raw))
-
-    with pytest.raises(ValueError, match="same bitwidth"):
-        bridge._bitcast_weight(
-            jnp.zeros((2, 4), dtype=jnp.float8_e4m3fn), jnp.dtype(jnp.int4)
-        )
+@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
+def test_moe_spec_is_one_tokamax_accepts(use_sp):
+    """tokamax builds the bridge's representative spec, so a change to its spec
+    fields fails here and not only on a TPU."""
+    mesh = jax.sharding.AbstractMesh((_STUB_EP,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp)
+    assert spec.use_sp is use_sp
+    assert spec.reduce_output is True
 
 
 @pytest.mark.parametrize(
@@ -473,8 +473,9 @@ def test_bitcast_weight():
     [(None, ""), (0.6, "_vmem0p6")],
     ids=["default_vmem", "vmem_0.6"],
 )
-def test_build_op_wires_plan_name_and_weight_bitcast(vmem_fraction, vmem_suffix):
-    """_build_op builds RoutingGmmPlan(acc_dtype), distinct op names, and bitcasts."""
+def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_suffix):
+    """_build_op builds RoutingGmmPlan(acc_dtype) and a distinct op name, and
+    hands the carrier weights to tokamax with their logical dtype."""
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
     captured = {}
 
@@ -548,10 +549,9 @@ def test_build_op_wires_plan_name_and_weight_bitcast(vmem_fraction, vmem_suffix)
     )
     assert len(modular_calls) == 1
     args, kwargs = modular_calls[0]
-    assert args[3].dtype == jnp.dtype(jnp.int4)
-    assert args[4].dtype == jnp.dtype(jnp.int4)
-    np.testing.assert_array_equal(np.asarray(args[3]), np.asarray(raw_w1))
-    np.testing.assert_array_equal(np.asarray(args[4]), np.asarray(raw_w2))
+    assert args[3] is w1_carrier
+    assert args[4] is w2_carrier
+    assert kwargs["logical_weight_dtype"] == jnp.dtype(jnp.int4)
     assert kwargs["plan"] == expected_plan
 
 
@@ -748,7 +748,7 @@ def test_op_body_int4_carrier_matches_a_reference(
     got = np.asarray(out, np.float32)
     np.testing.assert_array_equal(got[pad], 0.0)
     rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
-    # Measured on TPU v8i with tokamax 0.0.20.dev20261218, the same on two runs:
+    # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
     # groups of 128, 0.5% with local scatter and 2.1% with remote scatter, whose
     # rows travel as FP8; groups of 512, 4.0% to 5.1%. Each bound is about
     # twice the worst case it covers. Reading the carrier as FP4 gives over 900%.
