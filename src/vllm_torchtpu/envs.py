@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     TPU_MOE_SP_LOCAL_EXPERT_COUNTS: bool = False
     TPU_RMOE_GMM_SMALL_ROW_BUCKETS: bool = False
     TPU_RMOE_GMM_DECODE_TILE_K2: int = 0
+    TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -940,6 +941,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode tiles (tile_m < 128, intermediate_size >= 2048). Default 0.
     "TPU_RMOE_GMM_DECODE_TILE_K2": env_nonnegative_int(
         "TPU_RMOE_GMM_DECODE_TILE_K2", default=0
+    ),
+    # Under TPU_USE_ROUTING_MOE, serve each expert as this many slices of its
+    # intermediate width spread over neighbouring EP devices (1 keeps whole
+    # experts).
+    "TPU_ROUTING_MOE_EXPERT_SPLIT": env_nonnegative_int(
+        "TPU_ROUTING_MOE_EXPERT_SPLIT", default=1
     ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its

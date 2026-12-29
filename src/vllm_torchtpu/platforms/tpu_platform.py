@@ -874,6 +874,7 @@ class TpuPlatform(Platform):
         "TPU_MOE_SP_LOCAL_EXPERT_COUNTS",
         "TPU_RMOE_GMM_SMALL_ROW_BUCKETS",
         "TPU_RMOE_GMM_DECODE_TILE_K2",
+        "TPU_ROUTING_MOE_EXPERT_SPLIT",
     ]
 
     @classmethod

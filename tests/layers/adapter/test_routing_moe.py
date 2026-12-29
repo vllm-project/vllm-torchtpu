@@ -18,6 +18,10 @@ any op is built, `_build_op` is stubbed where prebuild would reach it, and the
 expert relabelling is plain Python.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -697,3 +701,180 @@ def test_moe_fn_dispatches_sp_local_counts_only_when_opted_in():
         with patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", True):
             moe(*args)
     assert calls == ["tk", "sp"]
+
+
+def test_slice_table_and_expand_split_routing():
+    order = (2, 0, 3, 1)
+    table = bridge._slice_table(order, local_experts=2, ep=4, split=2)
+    assert len(table) == 8
+    # Every kernel slot (4 ranks * 4 slots) appears once across all slices.
+    assert sorted(slot for pair in table for slot in pair) == list(range(16))
+
+    weights = jnp.asarray([[0.7, 0.3], [0.4, 0.6]], jnp.bfloat16)
+    ids = jnp.asarray([[0, 5], [7, 2]], jnp.int32)
+    exp_w, exp_ids = bridge._expand_split_routing(
+        weights, ids, order, num_w1_experts=16, ep=4, split=2
+    )
+    assert exp_w.shape == (2, 4)
+    assert exp_ids.shape == (2, 4)
+    want_w = np.asarray(
+        jnp.asarray([[0.7, 0.7, 0.3, 0.3], [0.4, 0.4, 0.6, 0.6]], jnp.bfloat16)
+    )
+    np.testing.assert_array_equal(np.asarray(exp_w), want_w)
+    want_ids = np.asarray(
+        [[*table[0], *table[5]], [*table[7], *table[2]]], dtype=np.int32
+    )
+    np.testing.assert_array_equal(np.asarray(exp_ids), want_ids)
+
+
+def test_gmm_plan_for_call_with_expert_split():
+    with (
+        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
+        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", 256),
+    ):
+        # split=2 unlocks tile_k2 at intermediate_size=1024 and caps tile_m
+        # at max(bucket, intermediate_size // 16) = 64.
+        plan = bridge._gmm_plan_for_call(
+            None,
+            num_tokens=128,
+            topk=10,
+            num_experts=512,
+            intermediate_size=1024,
+            remote_scatter=True,
+            split=2,
+        )
+    assert (plan.tile_m, plan.bucket_base, plan.tile_k2) == (64, 32, 256)
+
+
+def test_split_refusal_checks_constraints_and_supports_nvfp4():
+    assert bridge._split_refusal(_layer(), ep=4, split=1) is None
+    assert "not a slice count" in bridge._split_refusal(_layer(), ep=4, split=0)
+    assert "does not divide" in bridge._split_refusal(_layer(), ep=3, split=2)
+
+    valid_fp8 = _layer(inter=256)
+    assert bridge._split_refusal(valid_fp8, ep=4, split=2) is None
+
+    bad_inter = _layer(inter=192)
+    assert "128-column slices" in bridge._split_refusal(bad_inter, ep=4, split=2)
+
+    # NVFP4 uses w*_weight_scale instead of w*_weight_scale_inv.
+    nvfp4_layer = torch.nn.Module()
+    nvfp4_layer.w13_weight = torch.zeros(4, 16, 512, dtype=torch.uint8)
+    nvfp4_layer.w2_weight = torch.zeros(4, 256, 16, dtype=torch.uint8)
+    nvfp4_layer.w13_weight_scale = torch.ones(4, 1, 512)
+    nvfp4_layer.w2_weight_scale = torch.ones(4, 4, 16)
+    assert bridge._split_refusal(nvfp4_layer, ep=4, split=2) is None
+
+
+def test_prebuild_routing_moe_arms_and_refuses_expert_split():
+    bad = _layer(inter=192)
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", 2),
+        pytest.raises(ValueError, match="128-column slices"),
+    ):
+        _prebuild(bad)
+
+    good = _layer(inter=256)
+    seen = []
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", 2),
+        patch.object(bridge, "_split_layer_experts") as mock_split,
+    ):
+        _prebuild(good, build_op=lambda *a, **kw: seen.append((a, kw)) or "op")
+    mock_split.assert_called_once()
+    assert seen[0][1]["split"] == 2
+
+
+def test_split_experts_fn_4device_cpu_mesh_exact():
+    code = """
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from vllm_torchtpu.layers.adapter import routing_moe as bridge
+
+mesh = Mesh(np.asarray(jax.devices('cpu')[:4]), (bridge.EP_AXIS_NAME,))
+ep, local, h, inter, split = 4, 2, 16, 256, 2
+rng = np.random.default_rng(11)
+table = bridge._slice_table(None, local, ep, split)
+for dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn, jnp.uint8):
+    w13 = jnp.asarray(rng.integers(0, 100, (ep * local, h, 2 * inter)), dtype)
+    w2 = jnp.asarray(rng.integers(0, 100, (ep * local, inter, h)), dtype)
+    w13s = jnp.asarray(rng.integers(1, 50, (ep * local, 1, 2 * inter)), jnp.uint8)
+    w2s = jnp.asarray(rng.integers(1, 50, (ep * local, 4, h)), jnp.uint8)
+    sh = NamedSharding(mesh, PartitionSpec(bridge.EP_AXIS_NAME))
+    fn = jax.jit(bridge._split_experts_fn(mesh, split))
+    ow13, ow2, ow13s, ow2s = fn(
+        jax.device_put(w13, sh),
+        jax.device_put(w2, sh),
+        jax.device_put(w13s, sh),
+        jax.device_put(w2s, sh),
+        jax.device_put(jnp.arange(ep, dtype=jnp.int32), sh),
+    )
+    got_w13 = np.asarray(ow13.astype(jnp.float32))
+    got_w2 = np.asarray(ow2.astype(jnp.float32))
+    got_w13s = np.asarray(ow13s)
+    got_w2s = np.asarray(ow2s)
+    ref_w13 = np.asarray(w13.astype(jnp.float32))
+    ref_w2 = np.asarray(w2.astype(jnp.float32))
+    ref_w13s = np.asarray(w13s)
+    ref_w2s = np.asarray(w2s)
+    cols = inter // split
+    rows = inter // split
+    for g in range(ep * local):
+        for s_idx, k_slot in enumerate(table[g]):
+            np.testing.assert_array_equal(
+                got_w13[k_slot],
+                np.concatenate(
+                    [
+                        ref_w13[g, :, s_idx * cols : (s_idx + 1) * cols],
+                        ref_w13[
+                            g, :, inter + s_idx * cols : inter + (s_idx + 1) * cols
+                        ],
+                    ],
+                    axis=-1,
+                ),
+            )
+            np.testing.assert_array_equal(
+                got_w2[k_slot], ref_w2[g, s_idx * rows : (s_idx + 1) * rows]
+            )
+            np.testing.assert_array_equal(
+                got_w13s[k_slot],
+                np.concatenate(
+                    [
+                        ref_w13s[g, :, s_idx * cols : (s_idx + 1) * cols],
+                        ref_w13s[
+                            g, :, inter + s_idx * cols : inter + (s_idx + 1) * cols
+                        ],
+                    ],
+                    axis=-1,
+                ),
+            )
+            w2s_rows = w2s.shape[1] // split
+            np.testing.assert_array_equal(
+                got_w2s[k_slot],
+                ref_w2s[g, s_idx * w2s_rows : (s_idx + 1) * w2s_rows],
+            )
+"""
+    flags = [
+        f
+        for f in os.environ.get("XLA_FLAGS", "").split()
+        if not f.startswith("--xla_force_host_platform_device_count")
+    ]
+    src_dir = str(Path(bridge.__file__).resolve().parents[3])
+    repo_dir = str(Path(bridge.__file__).resolve().parents[4])
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        PYTHONPATH=src_dir,
+        XLA_FLAGS=" ".join([*flags, "--xla_force_host_platform_device_count=4"]),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]

@@ -41,6 +41,7 @@ import jax
 import jax.numpy as jnp
 import torch
 from jax import lax
+from jax.sharding import PartitionSpec
 from tokamax._src.ops.experimental.routing_moe.collective import (
     packed_gather as tk_packed_gather,
 )
@@ -122,6 +123,55 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
+def _slice_table(
+    order: tuple[int, ...] | None, local_experts: int, ep: int, split: int
+) -> list[list[int]]:
+    """Kernel expert ids of each global expert's `split` slices.
+
+    Global expert g is relabelled to mesh index m, slot j (`_relabel_table`).
+    Mesh index m is member q = m % split of group m // split; slice h of every
+    expert of the group lives on member h, at slot q * local_experts + j of
+    its split * local_experts slots (`_split_experts_fn`).
+    """
+    relabel = (
+        list(range(ep * local_experts))
+        if order is None
+        else _relabel_table(order, local_experts)
+    )
+    out = []
+    for g_idx in relabel:
+        m, j = divmod(g_idx, local_experts)
+        group, q = divmod(m, split)
+        base = group * split
+        slot = q * local_experts + j
+        out.append([(base + h) * split * local_experts + slot for h in range(split)])
+    return out
+
+
+def _expand_split_routing(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    mesh_expert_order: tuple[int, ...] | None,
+    num_w1_experts: int,
+    ep: int,
+    split: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Relabel (and when split > 1, expand) global topk_ids to kernel slots."""
+    if split > 1:
+        table = _slice_table(
+            mesh_expert_order, num_w1_experts // (ep * split), ep, split
+        )
+        topk_ids = jnp.asarray(table, jnp.int32)[topk_ids]
+        topk_weights = jnp.broadcast_to(
+            topk_weights[..., None], topk_ids.shape
+        ).reshape(topk_ids.shape[0], -1)
+        return topk_weights, topk_ids.reshape(topk_ids.shape[0], -1)
+    if mesh_expert_order is not None:
+        relabel = _relabel_table(mesh_expert_order, num_w1_experts // ep)
+        topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
+    return topk_weights, topk_ids
+
+
 def _moe_spec(mesh, activation: str, use_sp: bool):
     """tokamax's layer spec, which fixes the operands' partition specs."""
 
@@ -166,6 +216,7 @@ def _gmm_plan_for_call(
     num_experts: int,
     intermediate_size: int,
     remote_scatter: bool,
+    split: int = 1,
 ) -> Any | None:
     """Optionally attach small row buckets and decode `tile_k2` to `gmm_plan`.
 
@@ -190,12 +241,16 @@ def _gmm_plan_for_call(
     if small_buckets and rows_per_expert < 64:
         bucket = 32 if rows_per_expert < 16 else 64
         tile_m = min(2 * bucket, max(16, -(-num_tokens // 16) * 16))
+        if split > 1:
+            # Cap expert-slice tiles at intermediate_size // 16.
+            tile_m = min(tile_m, max(bucket, intermediate_size // 16))
         fields["tile_m"] = tile_m
         fields["bucket_base"] = min(bucket, tile_m)
+    measured = intermediate_size >= 2048 or (split > 1 and intermediate_size >= 1024)
     if (
         tile_k2 > 0
         and remote_scatter
-        and intermediate_size >= 2048
+        and measured
         and intermediate_size % tile_k2 == 0
         and "tile_m" in fields
         and fields["tile_m"] < 128
@@ -323,7 +378,14 @@ def _sp_routing_moe(
     )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
 
 
-def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+def _moe_fn(
+    mesh,
+    spec,
+    moe_plan,
+    mesh_expert_order: tuple[int, ...] | None,
+    *,
+    split: int = 1,
+):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs."""
     ep = mesh.shape[EP_AXIS_NAME]
@@ -340,9 +402,9 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
         w2_scale: jax.Array,
         ep_shard_idx: jax.Array,
     ) -> jax.Array:
-        if mesh_expert_order is not None:
-            relabel = _relabel_table(mesh_expert_order, w1.shape[0] // ep)
-            topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
+        topk_weights, topk_ids = _expand_split_routing(
+            topk_weights, topk_ids, mesh_expert_order, w1.shape[0], ep, split
+        )
         is_remote = bool(moe_plan is not None and moe_plan.remote_scatter)
         base_gmm = None if moe_plan is None else moe_plan.gmm_plan
         call_gmm_plan = _gmm_plan_for_call(
@@ -352,6 +414,7 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
             num_experts=w1.shape[0],
             intermediate_size=w2.shape[1],
             remote_scatter=is_remote,
+            split=split,
         )
         if call_gmm_plan is base_gmm:
             plan = moe_plan
@@ -416,6 +479,135 @@ def _moe_plan(remote_scatter: bool, vmem_fraction: float | None):
     )
 
 
+def _split_experts_fn(mesh, split: int):
+    """Turn each mesh index's whole experts into its group's slices."""
+    ep = mesh.shape[EP_AXIS_NAME]
+    sharded = PartitionSpec(EP_AXIS_NAME)
+
+    def gate_up_cols(a: jax.Array, h: int) -> jax.Array:
+        inter = a.shape[-1] // 2
+        cols = inter // split
+        return jnp.concatenate(
+            [
+                a[..., h * cols : (h + 1) * cols],
+                a[..., inter + h * cols : inter + (h + 1) * cols],
+            ],
+            axis=-1,
+        )
+
+    def rows(a: jax.Array, h: int) -> jax.Array:
+        n = a.shape[1] // split
+        return a if a.shape[1] == 1 else a[:, h * n : (h + 1) * n]
+
+    def exchange(slices: jax.Array, member: jax.Array) -> jax.Array:
+        out = jnp.zeros_like(slices)
+        for shift in range(split):
+            send = jax.lax.dynamic_index_in_dim(
+                slices, (member + shift) % split, keepdims=False
+            )
+            if shift:
+                send = jax.lax.ppermute(
+                    send,
+                    EP_AXIS_NAME,
+                    perm=[(m, m - m % split + (m + shift) % split) for m in range(ep)],
+                )
+            out = jax.lax.dynamic_update_index_in_dim(
+                out, send, (member - shift) % split, 0
+            )
+        return out.reshape(-1, *out.shape[2:])
+
+    def local(w13, w2, w13_scale, w2_scale, ep_shard_idx):
+        member = ep_shard_idx[0] % split
+
+        def slice_and_exchange(a: jax.Array, cut) -> jax.Array:
+            return exchange(jnp.stack([cut(a, h) for h in range(split)]), member)
+
+        return (
+            slice_and_exchange(w13, gate_up_cols),
+            slice_and_exchange(w2, rows),
+            slice_and_exchange(w13_scale, gate_up_cols),
+            slice_and_exchange(w2_scale, rows),
+        )
+
+    def split_experts(
+        w13: jax.Array,
+        w2: jax.Array,
+        w13_scale: jax.Array,
+        w2_scale: jax.Array,
+        ep_shard_idx: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(sharded,) * 5,
+            out_specs=(sharded,) * 4,
+            check_vma=False,
+        )(w13, w2, w13_scale, w2_scale, ep_shard_idx)
+
+    return split_experts
+
+
+@functools.cache
+def _build_split_op(mesh, split: int):
+    sharded = PartitionSpec(EP_AXIS_NAME)
+    return pallas.jax_op(
+        f"{ROUTING_MOE_OP_NAME}_split{split}_experts",
+        _split_experts_fn(mesh, split),
+        mesh=mesh,
+        input_partition_specs=(sharded,) * 5,
+        output_partition_specs=(sharded,) * 4,
+    )
+
+
+_EXPERT_SPLIT_ATTR = "_routing_moe_expert_split"
+
+
+def _layer_scales(layer):
+    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
+    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
+    if w13_scale is None or w2_scale is None:
+        return layer.w13_weight_scale, layer.w2_weight_scale
+    return w13_scale, w2_scale
+
+
+def _split_layer_experts(layer, mesh, split: int) -> None:
+    """Replace the layer's whole experts by its group's expert slices once."""
+    if getattr(layer, _EXPERT_SPLIT_ATTR, 1) != 1:
+        raise RuntimeError("the layer's experts are already served in slices")
+    op = _build_split_op(mesh, split)
+    w13_scale, w2_scale = _layer_scales(layer)
+    params = (layer.w13_weight, layer.w2_weight, w13_scale, w2_scale)
+    outs = op(*params, getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR))
+    for param, out in zip(params, outs, strict=True):
+        param.data = out
+    setattr(layer, _EXPERT_SPLIT_ATTR, split)
+
+
+def _split_refusal(layer, ep: int, split: int) -> str | None:
+    """Why the layer's experts can't be served in `split` slices, or None."""
+    if split < 1:
+        return f"TPU_ROUTING_MOE_EXPERT_SPLIT={split} is not a slice count"
+    if split == 1:
+        return None
+    w13_scale, w2_scale = _layer_scales(layer)
+    inter = layer.w2_weight.shape[1]
+    w2_blocks = w2_scale.shape[1]
+    if ep % split:
+        return f"TPU_ROUTING_MOE_EXPERT_SPLIT={split} does not divide {ep} EP ranks"
+    if (
+        inter % (128 * split)
+        or (w2_blocks > 1 and w2_blocks % split)
+        or layer.w13_weight.shape[-1] % (2 * split)
+        or w13_scale.shape[-1] % (2 * split)
+    ):
+        return (
+            f"TPU_ROUTING_MOE_EXPERT_SPLIT={split} does not cut an intermediate "
+            f"width of {inter} with {w2_blocks} w2 scale block(s) into whole "
+            "128-column slices"
+        )
+    return None
+
+
 @functools.cache
 def _build_op(
     mesh,
@@ -424,6 +616,7 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    split: int = 1,
 ):
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
@@ -438,9 +631,10 @@ def _build_op(
         if vmem_fraction is None
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
+    slices = f"_split{split}" if split > 1 else ""
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
-        _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}{slices}",
+        _moe_fn(mesh, spec, moe_plan, mesh_expert_order, split=split),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
@@ -509,6 +703,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
         )
+    split = envs.TPU_ROUTING_MOE_EXPERT_SPLIT
+    split_reason = _split_refusal(layer, ep, split)
+    if split_reason is not None:
+        raise _refusal(split_reason)
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
@@ -517,6 +715,8 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         ),
         persistent=False,
     )
+    if split > 1:
+        _split_layer_experts(layer, mesh, split)
     order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
@@ -534,6 +734,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        split=split,
     )
 
 
@@ -562,13 +763,14 @@ def routing_moe(
             is_sequence_parallel=layer.moe_config.is_sequence_parallel,
         )
     op = getattr(owner, ROUTING_MOE_OP_ATTR)
+    w13_scale, w2_scale = _layer_scales(layer)
     return op(
         hidden_states,
         topk_weights,
         topk_ids.to(torch.int32),
         layer.w13_weight,
         layer.w2_weight,
-        layer.w13_weight_scale_inv,
-        layer.w2_weight_scale_inv,
+        w13_scale,
+        w2_scale,
         getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
     )
