@@ -1140,6 +1140,22 @@ def test_shared_in_combine_gates(monkeypatch):
     assert not moe._shared_in_combine(T)
 
 
+def test_nvfp4_shared_in_combine_off_under_f32_routing_weights(monkeypatch):
+    """The shared-in-combine op keeps bf16 routing weights, so the NVFP4
+    method does not offer it under tpu_moe_topk_weights_float32."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.models.minimax_m3.experimental import nvfp4
+
+    monkeypatch.setattr(fused_moe_ep, "fused_moe_ep_supported", lambda m: False)
+    monkeypatch.setattr(nvfp4, "enable_pipelined_collective_and_compute", lambda: False)
+    method = object.__new__(nvfp4.VllmNvfp4MoEMethod)
+    method._use_adaptive_fused_moe = False
+    method._tpu_topk_weights_float32 = False
+    assert method.shared_in_combine_supported()
+    method._tpu_topk_weights_float32 = True
+    assert not method.shared_in_combine_supported()
+
+
 def test_shared_in_combine_keeps_trace_input_order(monkeypatch):
     """The warmup traces each bucket group separately and hands buckets from
     the small-bucket trace to the live (largest) one, which needs the same

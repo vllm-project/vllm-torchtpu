@@ -542,6 +542,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         moe_redundant.install(layer)
         moe_permute.install(layer)
+        if moe_tp_dense.active(layer) and self._tpu_topk_weights_float32:
+            # Its EP fallback op (moe_tp_dense.fused_moe) keeps bf16 routing
+            # weights.
+            raise NotImplementedError(
+                "MiniMax M3 TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) "
+                'do not support additional_config["tpu_moe_topk_weights_float32"].'
+            )
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()
@@ -553,7 +560,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
                 native_experts=moe_redundant.native_experts(layer),
             )
-            if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
+            # The shared-in-combine op keeps bf16 routing weights: it is off
+            # under tpu_moe_topk_weights_float32 (shared_in_combine_supported).
+            if (
+                envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE
+                and not self._tpu_topk_weights_float32
+            ):
                 prebuild_fused_moe_shared_kernel(
                     topk=layer.moe_config.experts_per_token,
                     activation=activation_str,
@@ -687,11 +699,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
     def shared_in_combine_supported(self) -> bool:
         """Whether apply_monolithic takes the plain GMM path (the one
-        apply_monolithic_shared extends) rather than a fused EP kernel."""
+        apply_monolithic_shared extends) rather than a fused EP kernel, and
+        routes with bf16 weights: the shared-in-combine op does not take
+        additional_config["tpu_moe_topk_weights_float32"]."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 
         return not (
-            self._use_adaptive_fused_moe
+            self._tpu_topk_weights_float32
+            or self._use_adaptive_fused_moe
             or fused_moe_ep_supported(self)
             or enable_pipelined_collective_and_compute()
         )
