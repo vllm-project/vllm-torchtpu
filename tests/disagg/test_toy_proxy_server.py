@@ -403,8 +403,16 @@ def test_proxy_sticky_prefill_kv_decode_and_error_release() -> None:
 def test_lifespan_starts_and_stops_poller_when_needed() -> None:
     polled = threading.Event()
 
-    def _fake_scrape(urls, label, *, timeout_s=10.0, client=None, concurrent=False):
-        del urls, timeout_s, client, concurrent
+    def _fake_scrape(
+        urls,
+        label,
+        *,
+        timeout_s=10.0,
+        client=None,
+        concurrent=False,
+        executor=None,
+    ):
+        del urls, timeout_s, client, concurrent, executor
         if label == "decode":
             polled.set()
             return [(0, {"vllm:kv_cache_usage_perc": 0.2})]

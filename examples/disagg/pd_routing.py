@@ -42,6 +42,7 @@ _MAX_STICKY_MESSAGES = 64
 _MAX_CONTENT_PARTS = 64
 
 _PROM_METRIC_NAME_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(.*)$")
+_NON_DELIM_RE = re.compile(r"[^-\n ]")
 _SUM_METRIC_TARGETS: frozenset[str] = frozenset(
     {
         "vllm:num_requests_running",
@@ -163,25 +164,33 @@ def scrape_pool_metrics(
     timeout_s: float = METRICS_SCRAPE_TIMEOUT_S,
     client: Any = None,
     concurrent: bool = False,
+    executor: concurrent_futures.Executor | None = None,
 ) -> list[tuple[int, dict[str, float]]]:
     """Synchronously scrape scalar Prometheus summaries for ``urls``."""
     if not urls:
         return []
 
+    def _collect_concurrent(
+        http_client: Any, pool: concurrent_futures.Executor
+    ) -> list[tuple[int, dict[str, float]]]:
+        futures = [
+            pool.submit(_scrape_one_endpoint, http_client, idx, url, label)
+            for idx, url in enumerate(urls)
+        ]
+        rows: list[tuple[int, dict[str, float]]] = []
+        for fut in futures:
+            item = fut.result()
+            if item is not None:
+                rows.append(item)
+        return rows
+
     def _run(http_client: Any) -> list[tuple[int, dict[str, float]]]:
         if concurrent and len(urls) > 1:
+            if executor is not None:
+                return _collect_concurrent(http_client, executor)
             max_workers = min(8, len(urls))
             with concurrent_futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [
-                    pool.submit(_scrape_one_endpoint, http_client, idx, url, label)
-                    for idx, url in enumerate(urls)
-                ]
-                rows: list[tuple[int, dict[str, float]]] = []
-                for fut in futures:
-                    item = fut.result()
-                    if item is not None:
-                        rows.append(item)
-                return rows
+                return _collect_concurrent(http_client, pool)
         rows = []
         for idx, url in enumerate(urls):
             item = _scrape_one_endpoint(http_client, idx, url, label)
@@ -222,11 +231,9 @@ def _has_non_empty_text(content: Any) -> bool:
 
 
 def _has_non_delim_text(content: Any) -> bool:
-    for chunk in _iter_content_text(content):
-        for ch in chunk:
-            if ch not in "-\n ":
-                return True
-    return False
+    return any(
+        _NON_DELIM_RE.search(chunk) is not None for chunk in _iter_content_text(content)
+    )
 
 
 def _update_hasher_text(hasher: Any, content: Any) -> None:
@@ -279,8 +286,9 @@ def extract_sticky_key(payload: Mapping[str, Any]) -> str:
                 first_user = content_to_text(msg.get("content"))
             if first_sys and first_user:
                 break
-        if any(ch not in "-\n " for ch in first_sys) or any(
-            ch not in "-\n " for ch in first_user
+        if (
+            _NON_DELIM_RE.search(first_sys) is not None
+            or _NON_DELIM_RE.search(first_user) is not None
         ):
             return f"{first_sys}\n---\n{first_user}"
     prompt = payload.get("prompt")
@@ -350,17 +358,17 @@ class PoolLoadState:
         num_decodes: int,
         *,
         stale_after_s: float = DEFAULT_LOAD_STALE_S,
-        now: float | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._stale_after_s = stale_after_s
-        init_ts = time.monotonic() if now is None else now
         n_p = max(0, num_prefills)
         n_d = max(0, num_decodes)
         self._prefill: list[dict[str, float]] = [{} for _ in range(n_p)]
         self._decode: list[dict[str, float]] = [{} for _ in range(n_d)]
-        self._prefill_updated_at: list[float] = [init_ts] * n_p
-        self._decode_updated_at: list[float] = [init_ts] * n_d
+        # Mark unscraped replicas stale (-inf) so all replicas tie equally before
+        # the first scrape and a failing replica never outranks a healthy sibling.
+        self._prefill_updated_at: list[float] = [float("-inf")] * n_p
+        self._decode_updated_at: list[float] = [float("-inf")] * n_d
 
     def update(
         self,
@@ -458,41 +466,50 @@ def start_load_poller(
     stop_ev = threading.Event()
     p_urls = tuple(prefill_urls)
     d_urls = tuple(decode_urls)
+    scrape_workers = max(1, min(8, len(p_urls) + len(d_urls)))
 
     def _poll_loop() -> None:
         with (
             httpx.Client(timeout=timeout_s, trust_env=False) as client,
-            concurrent_futures.ThreadPoolExecutor(max_workers=2) as pool,
+            concurrent_futures.ThreadPoolExecutor(max_workers=2) as coord_pool,
+            concurrent_futures.ThreadPoolExecutor(
+                max_workers=scrape_workers
+            ) as scrape_pool,
         ):
             while not stop_ev.is_set():
-                p_fut = (
-                    pool.submit(
-                        scrape_pool_metrics,
-                        p_urls,
-                        "prefill",
-                        timeout_s=timeout_s,
-                        client=client,
-                        concurrent=True,
+                try:
+                    p_fut = (
+                        coord_pool.submit(
+                            scrape_pool_metrics,
+                            p_urls,
+                            "prefill",
+                            timeout_s=timeout_s,
+                            client=client,
+                            concurrent=True,
+                            executor=scrape_pool,
+                        )
+                        if p_urls
+                        else None
                     )
-                    if p_urls
-                    else None
-                )
-                d_fut = (
-                    pool.submit(
-                        scrape_pool_metrics,
-                        d_urls,
-                        "decode",
-                        timeout_s=timeout_s,
-                        client=client,
-                        concurrent=True,
+                    d_fut = (
+                        coord_pool.submit(
+                            scrape_pool_metrics,
+                            d_urls,
+                            "decode",
+                            timeout_s=timeout_s,
+                            client=client,
+                            concurrent=True,
+                            executor=scrape_pool,
+                        )
+                        if d_urls
+                        else None
                     )
-                    if d_urls
-                    else None
-                )
-                p_rows = p_fut.result() if p_fut is not None else []
-                d_rows = d_fut.result() if d_fut is not None else []
-                if p_rows or d_rows:
-                    load_state.update_indexed(p_rows, d_rows)
+                    p_rows = p_fut.result() if p_fut is not None else []
+                    d_rows = d_fut.result() if d_fut is not None else []
+                    if p_rows or d_rows:
+                        load_state.update_indexed(p_rows, d_rows)
+                except Exception as err:
+                    logger.warning("LB /metrics poller tick failed: %s", err)
                 stop_ev.wait(poll_s)
 
     thread = threading.Thread(target=_poll_loop, daemon=True)
@@ -560,6 +577,8 @@ class KvAwareDecodeRouter:
 
             def _score(idx: int) -> tuple[int, int, int, float, int, int]:
                 is_stale, metrics = snap[idx] if idx < len(snap) else (False, {})
+                if is_stale:
+                    metrics = {}
                 kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
                 running = _finite_metric(metrics, "vllm:num_requests_running")
                 waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
@@ -623,7 +642,7 @@ class StickyPrefillRouter:
         self._idle_since: collections.OrderedDict[str, float] = (
             collections.OrderedDict()
         )
-        self._session_inflight: dict[str, int] = {}
+        self._session_inflight: dict[tuple[str, int], int] = {}
         self.active_sessions = [0] * self._num_prefills
         self.inflight = [0] * self._num_prefills
         self.dispatched = [0] * self._num_prefills
@@ -632,9 +651,9 @@ class StickyPrefillRouter:
     def _evict_key(self, key: str) -> None:
         owner = self._sticky_map.pop(key, None)
         self._idle_since.pop(key, None)
-        self._session_inflight.pop(key, None)
         if owner is not None:
-            self.active_sessions[owner] = max(0, self.active_sessions[owner] - 1)
+            if 0 <= owner < self._num_prefills:
+                self.active_sessions[owner] = max(0, self.active_sessions[owner] - 1)
             self.evicted_count += 1
 
     def _evict_expired(self, now: float) -> None:
@@ -674,15 +693,28 @@ class StickyPrefillRouter:
         dispatch_counts: Mapping[int, int] | None = None,
     ) -> int:
         """Acquire sticky prefiller index for ``key_hash`` and increment inflight."""
-        ts = time.monotonic() if now is None else now
         if self._load_state is not None:
-            snap = self._load_state.prefill_snapshot_with_freshness(now=ts)
+            snap = self._load_state.prefill_snapshot_with_freshness(now=now)
         else:
             snap = [(False, {}) for _ in range(self._num_prefills)]
 
         with self._lock:
+            ts = time.monotonic() if now is None else now
             self._evict_expired(ts)
             idx = self._sticky_map.get(key_hash)
+            if idx is not None and (
+                not (0 <= idx < self._num_prefills)
+                or (
+                    idx < len(snap)
+                    and snap[idx][0]
+                    and any(
+                        not (i < len(snap) and snap[i][0])
+                        for i in range(self._num_prefills)
+                    )
+                )
+            ):
+                self._evict_key(key_hash)
+                idx = None
             if idx is not None:
                 self._sticky_map.move_to_end(key_hash)
             else:
@@ -690,6 +722,8 @@ class StickyPrefillRouter:
 
                 def _score(i: int) -> tuple[int, int, float, int, int, int, int]:
                     is_stale, metrics = snap[i] if i < len(snap) else (False, {})
+                    if is_stale:
+                        metrics = {}
                     kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
                     waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
                     disp = (
@@ -711,8 +745,9 @@ class StickyPrefillRouter:
                 self._sticky_map[key_hash] = idx
                 self.active_sessions[idx] += 1
             self._idle_since.pop(key_hash, None)
-            self._session_inflight[key_hash] = (
-                self._session_inflight.get(key_hash, 0) + 1
+            inflight_key = (key_hash, idx)
+            self._session_inflight[inflight_key] = (
+                self._session_inflight.get(inflight_key, 0) + 1
             )
             self.inflight[idx] += 1
             self.dispatched[idx] += 1
@@ -720,14 +755,17 @@ class StickyPrefillRouter:
 
     def release(self, key_hash: str, idx: int, *, now: float | None = None) -> None:
         """Release an in-flight request slot and update session idle timestamp."""
-        ts = time.monotonic() if now is None else now
         with self._lock:
+            ts = time.monotonic() if now is None else now
             if 0 <= idx < self._num_prefills:
                 self.inflight[idx] = max(0, self.inflight[idx] - 1)
-            if key_hash in self._sticky_map:
-                rem = max(0, self._session_inflight.get(key_hash, 0) - 1)
-                self._session_inflight[key_hash] = rem
-                if rem <= 0:
+            inflight_key = (key_hash, idx)
+            rem = self._session_inflight.get(inflight_key, 0) - 1
+            if rem > 0:
+                self._session_inflight[inflight_key] = rem
+            else:
+                self._session_inflight.pop(inflight_key, None)
+                if self._sticky_map.get(key_hash) == idx:
                     self._idle_since[key_hash] = ts
                     self._idle_since.move_to_end(key_hash)
 

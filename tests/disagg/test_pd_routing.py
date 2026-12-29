@@ -16,6 +16,7 @@ import dataclasses
 import hashlib
 import logging
 import threading
+from concurrent import futures as concurrent_futures
 from unittest import mock
 
 import pytest
@@ -144,11 +145,38 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
         )
     assert len(conc_rows) == 1
     assert conc_rows[0][0] == 1
+    with (
+        concurrent_futures.ThreadPoolExecutor(max_workers=2) as pool,
+        mock.patch.object(
+            pd_routing.concurrent_futures,
+            "ThreadPoolExecutor",
+            side_effect=AssertionError("expected caller executor reuse"),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        reused_rows = pd_routing.scrape_pool_metrics(
+            ["http://[2001:db8::1]:8400", "http://[2001:db8::2]:8400"],
+            "decode",
+            client=fake_client,
+            concurrent=True,
+            executor=pool,
+        )
+    assert len(reused_rows) == 1
+    assert reused_rows[0][0] == 1
     assert pd_routing.scrape_pool_metrics([], "decode") == []
 
 
 def test_pool_load_state_update_indexed_and_freshness() -> None:
-    state = pd_routing.PoolLoadState(2, 2, stale_after_s=5.0, now=10.0)
+    state = pd_routing.PoolLoadState(2, 2, stale_after_s=5.0)
+    # Unscraped replicas start stale until the first successful scrape.
+    assert [stale for stale, _ in state.prefill_snapshot_with_freshness(now=10.0)] == [
+        True,
+        True,
+    ]
+    assert [stale for stale, _ in state.decode_snapshot_with_freshness(now=10.0)] == [
+        True,
+        True,
+    ]
     state.update(
         [{"vllm:kv_cache_usage_perc": 0.2}, {"vllm:kv_cache_usage_perc": 0.8}],
         [{"vllm:kv_cache_usage_perc": 0.1}, {"vllm:kv_cache_usage_perc": 0.5}],
@@ -176,7 +204,9 @@ def test_pool_load_state_update_indexed_and_freshness() -> None:
     assert [stale for stale, _ in d_fresh] == [False, True]
 
 
-def test_start_load_poller_updates_state_and_gates_by_consumer_need() -> None:
+def test_start_load_poller_updates_state_and_gates_by_consumer_need(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     assert (
         pd_routing.start_load_poller_if_needed(
             ["http://p0:8400", "http://p1:8400"],
@@ -218,17 +248,36 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need() -> None:
 
     polled = threading.Event()
     scraped_labels: list[str] = []
+    seen_executors: list[object] = []
+    decode_ticks = 0
 
-    def _fake_scrape(urls, label, *, timeout_s=10.0, client=None, concurrent=False):
+    def _fake_scrape(
+        urls,
+        label,
+        *,
+        timeout_s=10.0,
+        client=None,
+        concurrent=False,
+        executor=None,
+    ):
+        nonlocal decode_ticks
         del urls, timeout_s, client
         assert concurrent is True
+        assert isinstance(executor, concurrent_futures.Executor)
+        seen_executors.append(executor)
         scraped_labels.append(label)
         if label == "decode":
+            decode_ticks += 1
+            if decode_ticks == 1:
+                raise RuntimeError("transient poll failure")
             polled.set()
             return [(0, {"vllm:kv_cache_usage_perc": 0.25})]
         return [(0, {"vllm:kv_cache_usage_perc": 0.65})]
 
-    with mock.patch.object(pd_routing, "scrape_pool_metrics", side_effect=_fake_scrape):
+    with (
+        mock.patch.object(pd_routing, "scrape_pool_metrics", side_effect=_fake_scrape),
+        caplog.at_level(logging.WARNING),
+    ):
         res = pd_routing.start_load_poller_if_needed(
             ["http://p0:8400"],
             ["http://d0:9400", "http://d1:9400"],
@@ -244,13 +293,29 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need() -> None:
             stop_ev.set()
             thread.join(timeout=2.0)
     assert not thread.is_alive()
+    assert len(seen_executors) >= 2
+    assert len({id(e) for e in seen_executors}) == 1
+    assert any("poller tick failed" in rec.message for rec in caplog.records)
     assert "prefill" not in scraped_labels
     assert "decode" in scraped_labels
     assert load_state.decode_snapshot()[0] == {"vllm:kv_cache_usage_perc": 0.25}
 
 
 def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
-    state = pd_routing.PoolLoadState(1, 2, stale_after_s=5.0, now=10.0)
+    state = pd_routing.PoolLoadState(1, 2, stale_after_s=5.0)
+    router = pd_routing.KvAwareDecodeRouter(
+        2, "kv_aware", log_interval_s=0.0, load_state=state
+    )
+    # Before any scrape completes, all decoders are equally stale and balance
+    # by local inflight/dispatched; once D0 scrapes, unscraped D1 is avoided.
+    init_picks = [router.acquire(now=1.0), router.acquire(now=1.0)]
+    assert init_picks == [0, 1]
+    for idx in init_picks:
+        router.release(idx)
+    state.update_indexed([], [(0, {"vllm:kv_cache_usage_perc": 0.75})], now=2.0)
+    assert router.acquire(now=2.1) == 0
+    router.release(0)
+
     state.update(
         [{}],
         [
@@ -258,9 +323,6 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
             {"vllm:kv_cache_usage_perc": 0.12, "vllm:num_requests_running": 5},
         ],
         now=10.0,
-    )
-    router = pd_routing.KvAwareDecodeRouter(
-        2, "kv_aware", log_interval_s=0.0, load_state=state
     )
     # D1 is in a much lower 5% KV bucket (2 vs 10), so it wins despite higher
     # running count.
@@ -322,6 +384,24 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     router.release(idx_safe)
     router.release(idx_safe)
     assert router.inflight[idx_safe] == 0
+
+    # When all decoders are stale, ignore stale KV values and balance by local
+    # inflight/dispatched instead of starving the historically high-KV replica.
+    all_stale_state = pd_routing.PoolLoadState(1, 2, stale_after_s=5.0)
+    all_stale_state.update(
+        [{}],
+        [
+            {"vllm:kv_cache_usage_perc": 0.85, "vllm:num_requests_running": 8},
+            {"vllm:kv_cache_usage_perc": 0.05, "vllm:num_requests_running": 0},
+        ],
+        now=10.0,
+    )
+    all_stale_router = pd_routing.KvAwareDecodeRouter(
+        2, "kv_aware", log_interval_s=0.0, load_state=all_stale_state
+    )
+    stale_picks = [all_stale_router.acquire(now=30.0) for _ in range(4)]
+    assert stale_picks.count(0) == 2
+    assert stale_picks.count(1) == 2
 
 
 def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
@@ -400,7 +480,7 @@ def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
 
 
 def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
-    state = pd_routing.PoolLoadState(2, 1, stale_after_s=1000.0, now=100.0)
+    state = pd_routing.PoolLoadState(2, 1, stale_after_s=1000.0)
     state.update(
         [
             {"vllm:kv_cache_usage_perc": 0.75, "vllm:num_requests_waiting": 0},
@@ -462,10 +542,26 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
 
     # Stale prefiller is avoided even when healthy prefiller is above KV
     # pressure threshold.
-    stale_state = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0, now=10.0)
+    stale_state = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0)
     stale_state.update_indexed([(1, {"vllm:kv_cache_usage_perc": 0.90})], [], now=20.0)
     stale_router = pd_routing.StickyPrefillRouter(2, load_state=stale_state)
     assert stale_router.acquire("fresh_only", now=20.1) == 1
+
+    # Pool-wide staleness ignores stale KV pressure (>0.70) and balances new
+    # sessions by local inflight/active_sessions.
+    all_stale_p = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0)
+    all_stale_p.update(
+        [
+            {"vllm:kv_cache_usage_perc": 0.90, "vllm:num_requests_waiting": 10},
+            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
+        ],
+        [{}],
+        now=10.0,
+    )
+    all_stale_router = pd_routing.StickyPrefillRouter(2, load_state=all_stale_p)
+    p_picks = [all_stale_router.acquire(f"k_{i}", now=30.0) for i in range(4)]
+    assert p_picks.count(0) == 2
+    assert p_picks.count(1) == 2
 
     # route() wrapper balances new keys and preserves existing affinity.
     counts = {0: 0, 1: 0}
@@ -475,3 +571,72 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     b = simple_router.route("k_b", counts, lock)
     assert {a, b} == {0, 1}
     assert simple_router.route("k_a", counts, lock) == a
+
+
+def test_sticky_prefill_router_stale_failover_and_inflight_eviction() -> None:
+    state = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0)
+    state.update(
+        [
+            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
+            {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 0},
+        ],
+        [{}],
+        now=100.0,
+    )
+    router = pd_routing.StickyPrefillRouter(2, ttl_s=1800.0, load_state=state)
+    # Initial request pins sess_failover to P0.
+    assert router.acquire("sess_failover", now=100.0) == 0
+    router.release("sess_failover", 0, now=101.0)
+    assert router.acquire("sess_failover", now=102.0) == 0
+    router.release("sess_failover", 0, now=103.0)
+
+    # P1 stays fresh (even above KV pressure threshold) while P0 goes stale
+    # well within the 1800s sticky session TTL.
+    state.update_indexed([(1, {"vllm:kv_cache_usage_perc": 0.85})], [], now=106.0)
+    assert router.acquire("sess_failover", now=107.0) == 1
+    assert router.evicted_count == 1
+    assert router.active_sessions == [0, 1]
+    assert router.inflight == [0, 1]
+    router.release("sess_failover", 1, now=108.0)
+
+    # Re-pinned to healthy P1 even after P0 refreshes later.
+    state.update_indexed([(0, {"vllm:kv_cache_usage_perc": 0.05})], [], now=109.0)
+    assert router.acquire("sess_failover", now=109.0) == 1
+    router.release("sess_failover", 1, now=110.0)
+
+    # Concurrent stale release on P0 does not mark the new P1 session idle.
+    assert router.acquire("sess_concurrent", now=110.0) == 0
+    state.update_indexed([(1, {"vllm:kv_cache_usage_perc": 0.20})], [], now=116.0)
+    assert router.acquire("sess_concurrent", now=116.0) == 1
+    router.release("sess_concurrent", 0, now=116.5)
+    assert "sess_concurrent" not in router._idle_since
+    assert router.inflight == [0, 1]
+    assert router.active_sessions == [0, 2]
+    router.release("sess_concurrent", 1, now=117.0)
+    assert router.inflight == [0, 0]
+    assert "sess_concurrent" in router._idle_since
+
+    # When all prefillers are stale, keep existing sticky mapping without churn.
+    evicted_before = router.evicted_count
+    assert router.acquire("sess_concurrent", now=130.0) == 1
+    assert router.evicted_count == evicted_before
+    router.release("sess_concurrent", 1, now=131.0)
+
+    # Evicting an in-flight session on LRU overflow and re-acquiring the same
+    # key on the same prefiller must not mark it idle on the first release.
+    tiny_router = pd_routing.StickyPrefillRouter(1, max_entries=1, ttl_s=10.0)
+    assert tiny_router.acquire("k_busy", now=1.0) == 0
+    assert tiny_router.acquire("k_other", now=2.0) == 0
+    assert tiny_router.acquire("k_busy", now=3.0) == 0
+    tiny_router.release("k_busy", 0, now=4.0)
+    assert "k_busy" not in tiny_router._idle_since
+    tiny_router.release("k_busy", 0, now=5.0)
+    assert "k_busy" in tiny_router._idle_since
+
+    # Mismatched smaller PoolLoadState does not raise IndexError.
+    short_state = pd_routing.PoolLoadState(1, 1, stale_after_s=5.0)
+    short_router = pd_routing.StickyPrefillRouter(2, load_state=short_state)
+    short_router._sticky_map["short_key"] = 1
+    short_router.active_sessions[1] = 1
+    assert short_router.acquire("short_key", now=20.0) == 1
+    short_router.release("short_key", 1, now=20.1)
