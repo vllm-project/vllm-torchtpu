@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The GLM-5.3-Flash kpool sparse-attention indexer as one JAX op per layer.
+"""The GLM-5.3-Flash kpool sparse-attention indexer as JAX ops, two per layer.
 
-One call does, for every token of the step:
+For every token of the step, the write op does 1-2 and the select op 3-4:
 
 1. Pool completion: for rows with ``pos % 4 == 3`` the four (k, gate) rows of
    the pool come from this batch or from the tail ring of the block holding
@@ -27,7 +27,7 @@ One call does, for every token of the step:
 
 Index-K records, the ring and (for KDA blocks) the KDA conv state share the
 ``aux`` owner of the layer's pool region (see ``glm53_dsa_pool_layout``). The
-op donates ``aux`` and updates it in place. Pools never straddle a block
+write op donates ``aux`` and updates it in place. Pools never straddle a block
 (``block_size % 4 == 0``), so a pool's ring entries always live in the block
 of the token that completes it.
 """
@@ -35,10 +35,12 @@ of the token that completes it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import torch
+from jax.sharding import Mesh, PartitionSpec
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
@@ -115,53 +117,29 @@ def _split_ring_rows(rows: jax.Array) -> tuple[jax.Array, jax.Array]:
     return both[..., :half], both[..., half:]
 
 
-def glm53_dsa_indexer_core(
-    aux: jax.Array,
-    q: jax.Array,
-    k: jax.Array,
-    gate: jax.Array,
-    weights: jax.Array,
-    ape: jax.Array,
+class _StepRows(NamedTuple):
+    table: jax.Array
+    request: jax.Array
+    num_seqs: jax.Array
+    valid: jax.Array
+    pos: jax.Array
+    block: jax.Array
+
+
+def _step_rows(
+    tokens: int,
+    num_blocks: int,
     positions: jax.Array,
     seq_lens: jax.Array,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
-    *,
-    spec: Glm53DsaIndexerSpec,
-    use_kernels: bool | None = None,
-    scorer_interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """Write this step's pools and ring entries, then select token rows.
-
-    Args:
-        aux: ``[num_blocks, aux_rows, 128]`` uint32 Index-K + ring owner.
-        q: ``[T, H, 128]`` bf16 indexer queries.
-        k: ``[T, 128]`` bf16 LayerNorm'd keys.
-        gate: ``[T, 128]`` bf16 pool gate scores.
-        weights: ``[T, H]`` fp32 head gate ``H_fp32 @ wp_fp32``.
-        ape: ``[kpool, 128]`` fp32 pool position bias.
-        positions: ``[T]`` int32 token positions.
-        seq_lens: ``[S]`` int32 per-request lengths including this step.
-        block_tables: ``[S * pages_per_seq]`` int32 manager block ids.
-        query_start_loc: ``[S + 1]`` int32.
-        request_distribution: ``[3]`` int32, ``[2]`` is the request count.
-        use_kernels: Use the TPU scorer and SparseCore top-k (default: on TPU).
-
-    Returns:
-        ``(aux, rows)``; ``rows`` is ``[T, topk_width]`` int32 logical token
-        positions, prefix-packed and -1 padded. Padding rows get ``[0]``.
-    """
-    layout = spec.layout
-    kp = spec.kpool
-    if use_kernels is None:
-        use_kernels = jax.default_backend() == "tpu"
-    tokens = q.shape[0]
-    num_blocks = aux.shape[0]
+    layout: Glm53DsaPoolLayout,
+) -> _StepRows:
+    """Each row's request, validity, masked position and physical block."""
     num_seqs_cap = seq_lens.shape[0]
     pages_per_seq = block_tables.shape[0] // num_seqs_cap
     table = block_tables.reshape(num_seqs_cap, pages_per_seq)
-
     rows_idx = jnp.arange(tokens, dtype=jnp.int32)
     request = jnp.clip(
         jnp.searchsorted(query_start_loc, rows_idx, side="right").astype(jnp.int32) - 1,
@@ -174,6 +152,52 @@ def glm53_dsa_indexer_core(
     page = jnp.clip(jnp.maximum(pos, 0) // layout.block_size, 0, pages_per_seq - 1)
     block = jnp.where(valid, table[request, page], -1)
     block = jnp.where((block >= 0) & (block < num_blocks), block, -1)
+    return _StepRows(table, request, num_seqs, valid, pos, block)
+
+
+def glm53_dsa_indexer_write(
+    aux: jax.Array,
+    k: jax.Array,
+    gate: jax.Array,
+    ape: jax.Array,
+    positions: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    spec: Glm53DsaIndexerSpec,
+) -> jax.Array:
+    """Write this step's completed pools and ring entries into ``aux``.
+
+    Args:
+        aux: ``[num_blocks, aux_rows, 128]`` uint32 Index-K + ring owner.
+        k: ``[T, 128]`` bf16 LayerNorm'd keys.
+        gate: ``[T, 128]`` bf16 pool gate scores.
+        ape: ``[kpool, 128]`` fp32 pool position bias.
+        positions: ``[T]`` int32 token positions.
+        seq_lens: ``[S]`` int32 per-request lengths including this step.
+        block_tables: ``[S * pages_per_seq]`` int32 manager block ids.
+        query_start_loc: ``[S + 1]`` int32.
+        request_distribution: ``[3]`` int32, ``[2]`` is the request count.
+
+    Returns:
+        The updated ``aux``.
+    """
+    layout = spec.layout
+    kp = spec.kpool
+    num_blocks = aux.shape[0]
+    step = _step_rows(
+        k.shape[0],
+        num_blocks,
+        positions,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        layout,
+    )
+    pos, block = step.pos, step.block
 
     # 1. Pool completion, reading earlier tokens from this block's ring.
     def read_ring(slots: jax.Array, phys: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -201,21 +225,109 @@ def glm53_dsa_indexer_core(
     # The writer and the scorer take the uint32 owner as is: an s32 view of it
     # compiles to a copy of the whole pool on each side of the writer.
     banks = aux.reshape(num_blocks * layout.aux_rows, aux.shape[-1])
-    ik_layout = index_k_layout(layout, num_blocks)
-    (banks,) = write_fp8_record_words((banks,), record, words, ik_layout)
-    aux = banks.reshape(aux.shape)
+    (banks,) = write_fp8_record_words(
+        (banks,), record, words, index_k_layout(layout, num_blocks)
+    )
+    return banks.reshape(aux.shape)
 
-    # 3-4. Score the visible pools and select.
+
+def glm53_dsa_indexer_select(
+    aux: jax.Array,
+    q: jax.Array,
+    weights: jax.Array,
+    positions: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    spec: Glm53DsaIndexerSpec,
+    row_axis: str | None = None,
+    row_shards: int = 1,
+    row_index: jax.Array | None = None,
+    use_kernels: bool | None = None,
+    scorer_interpret: bool = False,
+) -> jax.Array:
+    """Score the visible pools of ``aux`` and select each row's tokens.
+
+    Args:
+        aux: ``[num_blocks, aux_rows, 128]`` uint32 owner holding this step's
+            Index-K records (after :func:`glm53_dsa_indexer_write`).
+        q: ``[T, H, 128]`` bf16 indexer queries.
+        weights: ``[T, H]`` fp32 head gate ``H_fp32 @ wp_fp32``.
+        positions, seq_lens, block_tables, query_start_loc,
+            request_distribution: As for :func:`glm53_dsa_indexer_write`.
+        row_axis: Inside ``shard_map`` over identical inputs, the mesh axis
+            whose devices each select ``1 / row_shards`` of the rows and
+            all-gather the selected pools; None selects every row here.
+        row_shards: Size of ``row_axis``.
+        row_index: ``[1]`` int32, this device's position on ``row_axis``. It
+            comes in as data: ``lax.axis_index`` lowers to ``partition-id``,
+            which torch_tpu's SPMD recompile of the module rejects.
+        use_kernels: Use the TPU scorer and SparseCore top-k (default: on TPU).
+
+    Returns:
+        ``[T, topk_width]`` int32 logical token positions, prefix-packed and -1
+        padded. Padding rows get ``[0]``.
+    """
+    layout = spec.layout
+    kp = spec.kpool
+    if use_kernels is None:
+        use_kernels = jax.default_backend() == "tpu"
+    tokens = q.shape[0]
+    num_blocks = aux.shape[0]
+    step = _step_rows(
+        tokens,
+        num_blocks,
+        positions,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        layout,
+    )
+    table, request, num_seqs, valid, pos = step[:5]
+    num_seqs_cap, pages_per_seq = table.shape
+    banks = aux.reshape(num_blocks * layout.aux_rows, aux.shape[-1])
+    ik_layout = index_k_layout(layout, num_blocks)
     lengths = jnp.where(valid, kpool.visible_pools(pos, seq_lens[request], kp), 0)
     width = spec.topk_width
-    causal = kpool.causal_token_rows(pos, width)
+    selected = spec.topk_pools
 
-    def sparse_rows() -> jax.Array:
-        q8, q_scale = kpool.quantize_query(q)
-        w = kpool.indexer_weights(weights, q_scale)
+    # This device selects rows [row_start, row_start + local); a bucket the
+    # shards do not divide is selected whole on every device.
+    sharded = row_axis is not None and row_shards > 1 and tokens % row_shards == 0
+    local = tokens // row_shards if sharded else tokens
+    row_start = jnp.int32(0)
+    if sharded:
+        assert row_index is not None, "a row-sharded select needs its row_index"
+        row_start = row_index[0].astype(jnp.int32) * local
+
+    def rows_slice(x: jax.Array, start: jax.Array, count: int) -> jax.Array:
+        return jax.lax.dynamic_slice_in_dim(x, start, count, axis=0)
+
+    def local_queries() -> tuple[jax.Array, jax.Array]:
+        """Quantized queries and weights, filled in only for this device's rows."""
+        q8, q_scale = kpool.quantize_query(rows_slice(q, row_start, local))
+        w = kpool.indexer_weights(rows_slice(weights, row_start, local), q_scale)
+        if not sharded:
+            return q8, w
+        # The scorer reads queries at their step row; other rows stay unread.
+        return (
+            jax.lax.dynamic_update_slice_in_dim(
+                jnp.zeros(q.shape, q8.dtype), q8, row_start, axis=0
+            ),
+            jax.lax.dynamic_update_slice_in_dim(
+                jnp.zeros(weights.shape, w.dtype), w, row_start, axis=0
+            ),
+        )
+
+    def sparse_packed() -> jax.Array:
+        q8, w = local_queries()
         ones = jnp.ones_like(w)
         score_width = spec.score_width(pages_per_seq)
         clipped = jnp.minimum(lengths, score_width)
+        local_pos = rows_slice(pos, row_start, local)
         if not use_kernels:
             scores = selection.paged_index_scores_reference(
                 q8,
@@ -228,8 +340,9 @@ def glm53_dsa_indexer_core(
                 q_scale=ones,
                 cache_layout=ik_layout,
             )
-            ids = selection.select_pools(scores, clipped, spec.topk_pools)
-            return kpool.expand_pools_and_append_tail(ids, pos, kpool=kp, width=width)
+            ids = selection.select_pools(scores, clipped, selected)
+            ids = rows_slice(ids, row_start, local)
+            return kpool.pack_pools(ids, local_pos, kpool=kp)
         # `fp8_paged_mqa_logits` walks `query_start_loc` until `start >= end`.
         # vLLM sets `query_start_loc[num_seqs:] = valid_end`, which is `< tokens`
         # whenever a step is padded to a compile bucket; place `[valid_end,
@@ -248,9 +361,10 @@ def glm53_dsa_indexer_core(
         scorer_table = jnp.pad(table, ((0, 1), (0, 0)), constant_values=-1)
         scorer_query_size = max(spec.query_size, 4) if tokens > 64 else spec.query_size
         use_sc = not scorer_interpret
-        chunk = max(_PREFILL_QUERY_CHUNK, -(-tokens // _PREFILL_MAX_CHUNKS))
+        chunk = max(_PREFILL_QUERY_CHUNK, -(-local // _PREFILL_MAX_CHUNKS))
         chunk = -(-chunk // 16) * 16
-        if tokens <= chunk:
+
+        def packed_rows(start: jax.Array, count: int) -> jax.Array:
             scores = fp8_paged_mqa_logits(
                 q8,
                 banks,
@@ -262,84 +376,115 @@ def glm53_dsa_indexer_core(
                 q_scale=ones,
                 query_size=scorer_query_size,
                 cache_layout=ik_layout,
-                query_start=0,
-                query_count=tokens,
+                query_start=start,
+                query_count=count,
                 fp32_head_reduce=True,
                 interpret=scorer_interpret,
             )
             ids = selection.select_pools(
-                scores, clipped, spec.topk_pools, use_sparsecore=use_sc
+                scores,
+                rows_slice(clipped, start, count),
+                selected,
+                use_sparsecore=use_sc,
             )
-            return kpool.expand_pools_and_append_tail(ids, pos, kpool=kp, width=width)
-        out = jnp.full((tokens, width), -1, jnp.int32)
-        for start in range(0, tokens, chunk):
-            q_start = jnp.int32(start)
-            if start > 0:
+            return kpool.pack_pools(ids, rows_slice(pos, start, count), kpool=kp)
+
+        if local <= chunk:
+            return packed_rows(row_start, local)
+        out = jnp.full((local, selected), kpool.PACKED_POOL_NONE, jnp.int32)
+        for begin in range(0, local, chunk):
+            q_start = row_start + begin
+            if begin > 0:
                 out, q_start = jax.lax.optimization_barrier((out, q_start))
-            cur = min(chunk, tokens - start)
-            scores = fp8_paged_mqa_logits(
-                q8,
-                banks,
-                w,
-                clipped,
-                scorer_table,
-                query_start_loc=scorer_offsets,
-                max_model_len=score_width,
-                q_scale=ones,
-                query_size=scorer_query_size,
-                cache_layout=ik_layout,
-                query_start=q_start,
-                query_count=cur,
-                fp32_head_reduce=True,
-                interpret=scorer_interpret,
-            )
-            lens = clipped[start : start + cur]
-            ids = selection.select_pools(
-                scores, lens, spec.topk_pools, use_sparsecore=use_sc
-            )
-            chunk_rows = kpool.expand_pools_and_append_tail(
-                ids,
-                pos[start : start + cur],
-                kpool=kp,
-                width=width,
-            )
-            out = out.at[start : start + cur].set(chunk_rows)
+            cur = min(chunk, local - begin)
+            out = out.at[begin : begin + cur].set(packed_rows(q_start, cur))
         return out
 
+    def causal_packed() -> jax.Array:
+        return kpool.causal_packed_pools(
+            rows_slice(pos, row_start, local), selected, kpool=kp
+        )
+
     max_len = jnp.max(jnp.where(valid, pos + 1, 0))
-    rows = jax.lax.cond(max_len <= spec.dense_len, lambda: causal, sparse_rows)
+    packed = jax.lax.cond(max_len <= spec.dense_len, causal_packed, sparse_packed)
+    if sharded:
+        packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
+    rows = kpool.expand_packed_pools(packed, pos, kpool=kp, width=width)
     # Sparse MLA needs at least one key per row; padding rows read token 0.
     first = jnp.arange(width, dtype=jnp.int32)[None, :] == 0
-    rows = jnp.where(valid[:, None], rows, jnp.where(first, 0, -1))
+    return jnp.where(valid[:, None], rows, jnp.where(first, 0, -1))
+
+
+def glm53_dsa_indexer_core(
+    aux: jax.Array,
+    q: jax.Array,
+    k: jax.Array,
+    gate: jax.Array,
+    weights: jax.Array,
+    ape: jax.Array,
+    positions: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    spec: Glm53DsaIndexerSpec,
+    use_kernels: bool | None = None,
+    scorer_interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """:func:`glm53_dsa_indexer_write` then :func:`glm53_dsa_indexer_select`.
+
+    Returns:
+        ``(aux, rows)``.
+    """
+    meta = (positions, seq_lens, block_tables, query_start_loc, request_distribution)
+    aux = glm53_dsa_indexer_write(aux, k, gate, ape, *meta, spec=spec)
+    rows = glm53_dsa_indexer_select(
+        aux,
+        q,
+        weights,
+        *meta,
+        spec=spec,
+        use_kernels=use_kernels,
+        scorer_interpret=scorer_interpret,
+    )
     return aux, rows
 
 
-def build_glm53_dsa_indexer_op(prefix: str, spec: Glm53DsaIndexerSpec):
+def build_glm53_dsa_indexer_op(
+    prefix: str, spec: Glm53DsaIndexerSpec, row_mesh: Mesh | None = None
+):
     """The torch-level indexer op of one layer; donates and updates ``aux``.
 
-    Returns ``impl(aux, q, k, gate, weights, ape, positions, seq_lens,
-    block_tables, query_start_loc, request_distribution) -> rows``.
-    """
+    Args:
+        row_mesh: A one-axis mesh over devices that all run this layer on the
+            same inputs (the TP group). Each device then scores and selects a
+            slice of the rows and the slices are all-gathered. None selects
+            every row on every device.
 
-    def core(
+    Returns ``impl(aux, q, k, gate, weights, ape, positions, seq_lens,
+    block_tables, query_start_loc, request_distribution, row_index=None) ->
+    rows``; with ``row_mesh``, ``row_index`` is this device's ``[1]`` int32
+    position on the mesh axis.
+    """
+    op_name = f"pallas::glm53_dsa_indexer_{prefix.replace('.', '_')}"
+    op_name += f"_k{spec.layout.num_speculative_tokens}_b{spec.layout.block_size}"
+
+    def write(
         aux: jax.Array,
-        q: jax.Array,
         k: jax.Array,
         gate: jax.Array,
-        weights: jax.Array,
         ape: jax.Array,
         positions: jax.Array,
         seq_lens: jax.Array,
         block_tables: jax.Array,
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        return glm53_dsa_indexer_core(
+    ) -> jax.Array:
+        return glm53_dsa_indexer_write(
             aux,
-            q,
             k,
             gate,
-            weights,
             ape,
             positions,
             seq_lens,
@@ -349,16 +494,91 @@ def build_glm53_dsa_indexer_op(prefix: str, spec: Glm53DsaIndexerSpec):
             spec=spec,
         )
 
-    op_name = f"pallas::glm53_dsa_indexer_{prefix.replace('.', '_')}"
-    op_name += f"_k{spec.layout.num_speculative_tokens}_b{spec.layout.block_size}"
-    jax_op = pallas.jax_op(op_name, core, donate_argnums=(0,))
+    write_op = pallas.jax_op(op_name, write, donate_argnums=(0,))
+    write_op.register_fake(lambda aux, *args: torch.empty_like(aux))
 
-    def _fake(aux, q, *args, **kwargs):
-        return torch.empty_like(aux), torch.empty(
-            (q.shape[0], spec.topk_width), dtype=torch.int32, device=q.device
+    def select(
+        aux: jax.Array,
+        q: jax.Array,
+        weights: jax.Array,
+        positions: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> jax.Array:
+        return glm53_dsa_indexer_select(
+            aux,
+            q,
+            weights,
+            positions,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            spec=spec,
         )
 
-    jax_op.register_fake(_fake)
+    if row_mesh is None:
+        select_op = pallas.jax_op(f"{op_name}_select", select)
+    else:
+        (axis,) = row_mesh.axis_names
+        replicated = PartitionSpec()
+        specs = (replicated,) * 8 + (PartitionSpec(axis),)
+
+        def shard_rows(*args: jax.Array) -> jax.Array:
+            *inputs, row_index = args
+            return glm53_dsa_indexer_select(
+                *inputs,
+                spec=spec,
+                row_axis=axis,
+                row_shards=row_mesh.size,
+                row_index=row_index,
+            )
+
+        select_shards = jax.shard_map(
+            shard_rows,
+            mesh=row_mesh,
+            in_specs=specs,
+            out_specs=replicated,
+            check_vma=False,
+        )
+
+        def select_sharded(
+            aux: jax.Array,
+            q: jax.Array,
+            weights: jax.Array,
+            positions: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            row_index: jax.Array,
+        ) -> jax.Array:
+            return select_shards(
+                aux,
+                q,
+                weights,
+                positions,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                row_index,
+            )
+
+        select_op = pallas.jax_op(
+            f"{op_name}_select",
+            select_sharded,
+            mesh=row_mesh,
+            input_partition_specs=specs,
+            output_partition_specs=(replicated,),
+        )
+    select_op.register_fake(
+        lambda aux, q, *args: torch.empty(
+            (q.shape[0], spec.topk_width), dtype=torch.int32, device=q.device
+        )
+    )
 
     def impl(
         aux: torch.Tensor,
@@ -372,24 +592,21 @@ def build_glm53_dsa_indexer_op(prefix: str, spec: Glm53DsaIndexerSpec):
         block_tables: torch.Tensor,
         query_start_loc: torch.Tensor,
         request_distribution: torch.Tensor,
+        row_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        new_aux, rows = jax_op(
-            aux,
-            q,
-            k,
-            gate,
-            weights,
-            ape,
+        meta = (
             positions,
             seq_lens,
             block_tables,
             query_start_loc,
             request_distribution,
         )
-        aux.copy_(new_aux)
-        return rows
+        aux.copy_(write_op(aux, k, gate, ape, *meta))
+        if row_mesh is None:
+            return select_op(aux, q, weights, *meta)
+        assert row_index is not None, "a row-sharded indexer needs its row_index"
+        return select_op(aux, q, weights, *meta, row_index)
 
-    impl.jax_core = core  # type: ignore[attr-defined]
     impl.donate_argnums = (0,)  # type: ignore[attr-defined]
     impl.op_name = op_name  # type: ignore[attr-defined]
     return impl

@@ -15,17 +15,23 @@
 
 Parameter names match the checkpoint's ``self_attn.indexer.*`` tensors:
 ``wq_b``, ``wk``, ``weights_proj``, ``k_norm.{weight,bias}``,
-``index_kpool_compress_gate`` and ``index_kpool_compress_ape``. The indexer is
-replicated across tensor parallelism.
+``index_kpool_compress_gate`` and ``index_kpool_compress_ape``. The indexer
+weights and its Index-K pool writes are replicated across tensor parallelism;
+when the TP group is the whole world, each TP rank scores and selects a slice
+of the rows and the slices are all-gathered.
 """
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from jax.sharding import Mesh
 from torch import nn
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
@@ -39,6 +45,35 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 INDEXER_LN_EPS = 1e-6
+_ROW_AXIS = "glm53_dsa_rows"
+
+
+def tp_world_mesh(axis_name: str) -> Mesh | None:
+    """A one-axis mesh over the TP group when it is the whole world (torch_tpu
+    meshes span the world, numbering positions by torch rank); None otherwise.
+    """
+    if not dist.is_initialized():
+        return None
+    return _tp_world_mesh(axis_name)
+
+
+@cache
+def _tp_world_mesh(axis_name: str) -> Mesh | None:
+    tp = get_tp_group()
+    if tp.world_size <= 1:
+        return None
+    if tuple(int(r) for r in tp.ranks) != tuple(range(dist.get_world_size())):
+        logger.info_once(
+            "TP ranks %s are not the whole world: no TP mesh for %s.",
+            tuple(tp.ranks),
+            axis_name,
+        )
+        return None
+    from torch.tpu.pallas import get_pallas_mesh
+
+    return get_pallas_mesh(axis_names=(axis_name,))
+
+
 INDEXER_CHECKPOINT_TENSORS = (
     "wq_b.weight",
     "wk.weight",
@@ -125,7 +160,19 @@ class Glm53DsaIndexer(nn.Module):
             max_model_len=max_model_len,
             query_size=layout.num_speculative_tokens + 1,
         )
-        self.indexer_op = build_glm53_dsa_indexer_op(prefix, self.spec)
+        row_mesh = tp_world_mesh(_ROW_AXIS)
+        self.indexer_op = build_glm53_dsa_indexer_op(
+            prefix, self.spec, row_mesh=row_mesh
+        )
+        # This rank's mesh position as data, so every rank runs one program.
+        self.row_index: torch.Tensor | None
+        self.register_buffer(
+            "row_index",
+            None
+            if row_mesh is None
+            else torch.tensor([dist.get_rank()], dtype=torch.int32),
+            persistent=False,
+        )
         self._wp_fp32: torch.Tensor | None = None
         logger.info_once(
             "GLM-5.3 dsa sparse indexer built: top-%d pools of %d tokens, "
@@ -202,4 +249,5 @@ class Glm53DsaIndexer(nn.Module):
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
+            self.row_index,
         )

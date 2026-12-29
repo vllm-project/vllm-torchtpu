@@ -62,17 +62,19 @@ class _Metadata:
 
 
 class _FakeIndexerOp:
-    """``pallas.jax_op`` stand-in: bumps the donated owner, returns rows."""
+    """``pallas.jax_op`` stand-in: the write op bumps the donated owner, the
+    select op returns rows."""
 
-    def __init__(self, name, fn, donate_argnums=()):
-        self.name = name
+    def __init__(self, name, fn, donate_argnums=(), **mesh_kwargs):
+        self.donates = bool(donate_argnums)
 
     def register_fake(self, fn):
         return fn
 
     def __call__(self, aux, q, *args):
-        rows = torch.zeros((q.shape[0], WIDTH), dtype=torch.int32)
-        return aux + 1, rows
+        if self.donates:
+            return aux + 1
+        return torch.zeros((q.shape[0], WIDTH), dtype=torch.int32)
 
 
 class _MlaStub(nn.Module):

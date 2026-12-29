@@ -77,7 +77,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.glm5_next.config import MLA_IMPL_DSA, glm53_mla_impl
-from vllm_torchtpu.models.vllm.glm5_next.dsa_indexer import Glm53DsaIndexer
+from vllm_torchtpu.models.vllm.glm5_next.dsa_indexer import (
+    Glm53DsaIndexer,
+    tp_world_mesh,
+)
 from vllm_torchtpu.models.vllm.glm5_next.model import (
     PACKED_MODULES_MAPPING,
     Glm5NextMLAAttention,
@@ -187,19 +190,8 @@ _MTP_VOCAB_AXIS = "glm53_mtp_tp"
 _VOCAB_OPS: dict[int, Any] = {}
 
 
-@lru_cache(maxsize=1)
 def _tp_mesh() -> Any | None:
-    tp = get_tp_group()
-    if tp.world_size <= 1:
-        return None
-    import torch.distributed as dist
-
-    world_size = int(dist.get_world_size())
-    if tuple(int(r) for r in tp.ranks) != tuple(range(world_size)):
-        return None
-    from torch.tpu.pallas import get_pallas_mesh
-
-    return get_pallas_mesh(axis_names=(_MTP_VOCAB_AXIS,))
+    return tp_world_mesh(_MTP_VOCAB_AXIS)
 
 
 @lru_cache(maxsize=2)

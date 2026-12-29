@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.glm53_dsa import kpool, selection
 from vllm_torchtpu.layers.adapter.custom_ops.glm53_dsa_indexer_op import (
     Glm53DsaIndexerSpec,
     glm53_dsa_indexer_core,
+    glm53_dsa_indexer_select,
     index_k_layout,
 )
 
@@ -373,6 +374,137 @@ def test_multi_chunk_200k_lowers_without_while_around_streaming_topk(tokens):
     assert mlir.count("call @streaming_topk") == expected_calls
     if tokens > 256:
         assert "stablehlo.optimization_barrier" in mlir
+
+
+@pytest.mark.parametrize("shards", (2, 8, 3))
+def test_row_sharded_select_matches_unsharded(shards):
+    """Each shard selects a slice of the rows and all-gathers: every shard ends
+    with the unsharded rows. 3 shards do not divide the bucket: every shard
+    selects every row."""
+    layout = _small_layout(block_size=64, num_spec=0)
+    # `topk_pools=4` sets `dense_len = 19`, so most rows take the sparse path.
+    spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 1)
+    rng = np.random.default_rng(3)
+    tokens, seqs, pages = 64, 4, 4
+    pos = np.zeros(tokens, np.int32)
+    pos[:3] = [84, 79, 75]
+    pos[3:50] = np.arange(10, 57, dtype=np.int32)
+    tables = np.full((seqs, pages), -1, np.int32)
+    tables[:4] = np.arange(1, 17, dtype=np.int32).reshape(4, 4)
+    meta = (
+        jnp.asarray(pos),
+        jnp.asarray([85, 80, 76, 57], jnp.int32),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray([0, 1, 2, 3, 50], jnp.int32),
+        jnp.asarray([3, 3, 4], jnp.int32),
+    )
+    aux, _ = glm53_dsa_indexer_core(
+        jnp.zeros((20, layout.aux_rows, 128), jnp.uint32),
+        *(
+            jnp.asarray(rng.standard_normal(shape, np.float32), jnp.bfloat16)
+            for shape in ((tokens, H, D), (tokens, D), (tokens, D))
+        ),
+        jnp.zeros((tokens, H), jnp.float32),
+        jnp.asarray(rng.standard_normal((K, D), np.float32)),
+        *meta,
+        spec=spec,
+        use_kernels=False,
+    )
+    args = (
+        aux,
+        jnp.asarray(rng.standard_normal((tokens, H, D), np.float32), jnp.bfloat16),
+        jnp.asarray(np.abs(rng.standard_normal((tokens, H), np.float32)) + 0.1),
+        *meta,
+    )
+    expected = glm53_dsa_indexer_select(*args, spec=spec, use_kernels=False)
+    # A named vmap axis stands in for the TP mesh axis of `shard_map`.
+    sharded = jax.vmap(
+        lambda index: glm53_dsa_indexer_select(
+            *args,
+            spec=spec,
+            row_axis="tp",
+            row_shards=shards,
+            row_index=index[None],
+            use_kernels=False,
+        ),
+        axis_name="tp",
+    )(jnp.arange(shards, dtype=jnp.int32))
+    for got in np.asarray(sharded):
+        np.testing.assert_array_equal(got, np.asarray(expected))
+
+
+@pytest.mark.parametrize("shards", (16,))
+def test_row_shard_pallas_scorer_matches_unsharded(shards):
+    """A shard's rows scored by the Pallas scorer at `query_start = shard *
+    rows` equal the unsharded rows, also when the shard starts inside a
+    request's query tile (query size 4, a request starting at row 3).
+    """
+    from unittest import mock
+
+    from jax._src import tpu_info as src_tpu_info
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = src_tpu_info.get_tpu_info_for_chip(src_tpu_info.ChipVersion.TPU_7X, 1)
+    layout = _small_layout(block_size=64, num_spec=3)
+    spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 4)
+    rng = np.random.default_rng(5)
+    tokens, seqs, pages = 32, 8, 4
+    pos = np.zeros(tokens, np.int32)
+    pos[0], pos[1], pos[2] = 84, 79, 75
+    pos[3:25] = np.arange(50, 72, dtype=np.int32)
+    tables = np.full((seqs, pages), -1, np.int32)
+    tables[:4] = np.arange(1, 17, dtype=np.int32).reshape(4, 4)
+    meta = (
+        jnp.asarray(pos),
+        jnp.asarray([85, 80, 76, 72, 0, 0, 0, 0], jnp.int32),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray([0, 1, 2, 3, 25, 25, 25, 25, 25], jnp.int32),
+        jnp.asarray([3, 4, 4], jnp.int32),
+    )
+    aux, _ = glm53_dsa_indexer_core(
+        jnp.zeros((40, layout.aux_rows, 128), jnp.uint32),
+        *(
+            jnp.asarray(rng.standard_normal(shape, np.float32), jnp.bfloat16)
+            for shape in ((tokens, H, D), (tokens, D), (tokens, D))
+        ),
+        jnp.zeros((tokens, H), jnp.float32),
+        jnp.asarray(rng.standard_normal((K, D), np.float32)),
+        *meta,
+        spec=spec,
+        use_kernels=False,
+    )
+    args = (
+        aux,
+        jnp.asarray(rng.standard_normal((tokens, H, D), np.float32), jnp.bfloat16),
+        jnp.asarray(np.abs(rng.standard_normal((tokens, H), np.float32)) + 0.1),
+        *meta,
+    )
+    kernel = functools.partial(
+        glm53_dsa_indexer_select,
+        spec=spec,
+        use_kernels=True,
+        scorer_interpret=True,
+    )
+    local = tokens // shards
+    with mock.patch.object(pltpu, "get_tpu_info", return_value=info):
+        expected = np.asarray(kernel(*args))
+        for shard in range(shards):
+            rows = slice(shard * local, (shard + 1) * local)
+
+            def place(packed, axis_name, axis, tiled, rows=rows):
+                # The gathered pools of the other shards stay empty here.
+                full = jnp.full((tokens, packed.shape[1]), kpool.PACKED_POOL_NONE)
+                return full.at[rows].set(packed)
+
+            with mock.patch.object(jax.lax, "all_gather", side_effect=place):
+                got = kernel(
+                    *args,
+                    row_axis="tp",
+                    row_shards=shards,
+                    row_index=jnp.asarray([shard], jnp.int32),
+                )
+            got = np.asarray(got)
+            np.testing.assert_array_equal(got[rows], expected[rows])
 
 
 def test_padded_mixed_batch_pallas_scorer_matches_reference():
