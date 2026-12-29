@@ -398,7 +398,25 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
-def test_prebuild_forwards_weight_quant_and_acc_dtypes():
+@pytest.mark.parametrize(
+    "weight_quant_dtype, acc_dtype, want",
+    [
+        (
+            "int4",
+            "float32",
+            {
+                "weight_quant_dtype": jnp.dtype(jnp.int4),
+                "acc_dtype": jnp.dtype(jnp.float32),
+            },
+        ),
+        # What FP8 layers pass: no dtype may be made up for them.
+        (None, None, {"weight_quant_dtype": None, "acc_dtype": None}),
+    ],
+    ids=["int4_float32", "unset"],
+)
+def test_prebuild_forwards_weight_quant_and_acc_dtypes(
+    weight_quant_dtype, acc_dtype, want
+):
     seen_kw = []
     layer = _layer()
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
@@ -420,17 +438,21 @@ def test_prebuild_forwards_weight_quant_and_acc_dtypes():
             bridge.prebuild_routing_moe(
                 layer,
                 activation="silu",
-                weight_quant_dtype="int4",
-                acc_dtype="float32",
+                weight_quant_dtype=weight_quant_dtype,
+                acc_dtype=acc_dtype,
             )
             == "op"
         )
-    assert seen_kw == [
-        {
-            "weight_quant_dtype": jnp.dtype(jnp.int4),
-            "acc_dtype": jnp.dtype(jnp.float32),
-        }
-    ]
+    (kw,) = seen_kw
+    assert kw.keys() == want.keys()
+    for key, value in want.items():
+        # numpy reads None as float64, so `==` can't tell an unset dtype from
+        # one made up by jnp.dtype(None).
+        if value is None:
+            assert kw[key] is None
+        else:
+            assert kw[key] is not None
+            assert kw[key] == value
 
 
 def test_bitcast_weight():

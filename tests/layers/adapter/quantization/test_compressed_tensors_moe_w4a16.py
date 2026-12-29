@@ -1160,8 +1160,10 @@ def test_tpu_use_routing_moe_rejects_fp4_requant():
     assert hasattr(layer, "w13_weight_packed")
 
 
-def test_model_selected_routing_moe_layout_rejects_fp4_requant():
-    """A layout a model selects refuses FP4 requant without naming the env knob."""
+@pytest.mark.parametrize("env_on", [False, True], ids=["env_unset", "env_set"])
+def test_model_selected_routing_moe_layout_rejects_fp4_requant(env_on):
+    """A layout a model selects refuses FP4 requant without naming the env
+    knob, also when the knob is set: unsetting it would not change the layout."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
         compressed_tensors_moe_w4a16 as w4a16_mod,
     )
@@ -1171,7 +1173,7 @@ def test_model_selected_routing_moe_layout_rejects_fp4_requant():
     )
     method.enable_routing_moe_weight_carrier()
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", False),
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
         patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
         pytest.raises(
             ValueError, match="routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE"
@@ -1183,25 +1185,40 @@ def test_model_selected_routing_moe_layout_rejects_fp4_requant():
 
 
 @pytest.mark.parametrize(
-    "env_on, subject", [(False, "routing_moe"), (True, "TPU_USE_ROUTING_MOE")]
+    "model_selected, env_on, subject",
+    [
+        (True, False, "routing_moe"),
+        (True, True, "routing_moe"),
+        (False, True, "TPU_USE_ROUTING_MOE"),
+    ],
+    ids=["model", "model_with_env_set", "env"],
 )
-def test_routing_moe_layout_warns_on_ignored_requant_block_size(env_on, subject):
-    """The routing_moe layout warns that MOE_REQUANTIZE_BLOCK_SIZE is ignored."""
+def test_routing_moe_layout_warns_on_ignored_requant_block_size(
+    model_selected, env_on, subject
+):
+    """The routing_moe layout warns that MOE_REQUANTIZE_BLOCK_SIZE is ignored,
+    and names TPU_USE_ROUTING_MOE only when the knob picked the layout."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
         compressed_tensors_moe_w4a16 as w4a16_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
-        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128, use_ep=True
     )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
     _load_routing_moe_w4_weights(layer, num_experts=2, size=256)
-    method.enable_routing_moe_weight_carrier()
+    if model_selected:
+        method.enable_routing_moe_weight_carrier()
     with (
         patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
         patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64),
+        patch.object(w4a16_mod, "prebuild_routing_moe", return_value="op") as prebuild,
         patch.object(w4a16_mod.logger, "warning_once") as warn,
     ):
         method.process_weights_after_loading(layer)
+    # Only the env knob's path builds the generic routing_moe op.
+    assert prebuild.called is not model_selected
     warn.assert_called_once()
     msg, *args = warn.call_args.args
     assert msg % tuple(args) == (

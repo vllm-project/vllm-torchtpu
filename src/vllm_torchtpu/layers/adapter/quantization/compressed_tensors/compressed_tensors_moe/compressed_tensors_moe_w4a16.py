@@ -381,12 +381,17 @@ class VllmCompressedTensorsW4A16MoEMethod(
 
         del w_raw, s_raw, w_out, s_out
 
-    def _process_routing_moe_weights(self, layer: "TpuRoutedExperts") -> str:
-        """Repacks pre-quantized INT4 weights into Tokamax routing_moe layout."""
-        # A model can pick this layout without TPU_USE_ROUTING_MOE, so the
-        # messages name the knob only when it is set.
+    def _process_routing_moe_weights(
+        self, layer: "TpuRoutedExperts", *, via_env: bool
+    ) -> str:
+        """Repacks pre-quantized INT4 weights into Tokamax routing_moe layout.
+
+        via_env says whether TPU_USE_ROUTING_MOE picked this layout. A model
+        can pick it too, whatever the knob says, so the messages name the knob
+        only when it did the picking.
+        """
         if fp4 := fp4_moe_requant.resolve_fp4_dtype(envs.MOE_REQUANTIZE_WEIGHT_DTYPE):
-            if envs.TPU_USE_ROUTING_MOE:
+            if via_env:
                 fp4_moe_requant.refuse_routing_moe(fp4[0])
             raise ValueError(
                 f"routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE={fp4[0]} "
@@ -397,7 +402,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
             logger.warning_once(
                 "%s ignores MOE_REQUANTIZE_BLOCK_SIZE=%s for pre-quantized "
                 "compressed-tensors INT4 weights.",
-                "TPU_USE_ROUTING_MOE" if envs.TPU_USE_ROUTING_MOE else "routing_moe",
+                "TPU_USE_ROUTING_MOE" if via_env else "routing_moe",
                 envs.MOE_REQUANTIZE_BLOCK_SIZE,
             )
         if not self.moe.is_act_and_mul:
@@ -471,14 +476,14 @@ class VllmCompressedTensorsW4A16MoEMethod(
         self._validate_int32_weight_carriers(layer)
 
         if self._use_routing_moe_layout:
-            self._process_routing_moe_weights(layer)
+            self._process_routing_moe_weights(layer, via_env=False)
             return
 
         if envs.TPU_USE_ROUTING_MOE:
             check_routing_moe_supported(layer)
             moe_routing.validate_linear_ep_placement(layer)
             self.enable_routing_moe_weight_carrier()
-            activation_str = self._process_routing_moe_weights(layer)
+            activation_str = self._process_routing_moe_weights(layer, via_env=True)
             setattr(
                 self,
                 ROUTING_MOE_OP_ATTR,

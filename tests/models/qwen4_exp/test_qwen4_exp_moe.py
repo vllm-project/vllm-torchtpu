@@ -993,6 +993,27 @@ def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
         gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=jnp.dtype(jnp.float32))
     )
 
+    # Unset dtypes stay unset: FP8 weights reach tokamax untouched, with its
+    # own plan. numpy reads None as float64, so these check identity.
+    _, unset_fn = registered[0]
+    w1_fp8 = jnp.zeros((1, 2, 2), jnp.float8_e4m3fn)
+    w2_fp8 = jnp.zeros((1, 2, 2), jnp.float8_e4m3fn)
+    unset_fn(
+        jnp.zeros((1, 2), jnp.bfloat16),
+        jnp.ones((1, 1), jnp.bfloat16),
+        jnp.zeros((1, 1), jnp.int32),
+        w1_fp8,
+        w2_fp8,
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.zeros((1,), jnp.int32),
+    )
+    assert len(modular_calls) == 2
+    unset_call = modular_calls[1]
+    assert unset_call["w1"] is w1_fp8
+    assert unset_call["w2"] is w2_fp8
+    assert unset_call["plan"] is None
+
 
 # ---------------------------------------------------------------------------
 # TPU kernel-vs-reference tests
