@@ -14,7 +14,8 @@
 # Provenance: copied from src/vllm_torchtpu/layers/adapter/fused_moe.py at
 # ef94379fe43ec28af878932356e91e8c4c90170e.
 # Changes: model expert counts (`native_experts`), the shared-in-combine
-# ops (`fused_moe_gmm_shared`, TP-dense variant) and `minimax_m3_` op names.
+# ops (`fused_moe_gmm_shared`, TP-dense variant) and `minimax_m3_` op names;
+# no `row_info` operand (no caller in the tier passes one).
 #   Owned by models/minimax_m3 from this copy on.
 """Torch bridge for fused MoE based on fused_moe_func in fused_moe_gmm."""
 
@@ -271,13 +272,10 @@ def _get_fused_moe_custom_op(
     use_ep: bool,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool,
-    has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     native_experts: int | None = None,
 ) -> Callable:
-    # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row-count filter) is a separate op.
     cache_key = (
         topk,
         activation,
@@ -285,7 +283,6 @@ def _get_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         topk_weights_float32,
-        has_row_info,
         return_rows,
         native_experts,
     )
@@ -315,15 +312,10 @@ def prebuild_fused_moe_kernel(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
-    has_row_info: bool = False,
     return_rows: bool = False,
     native_experts: int | None = None,
 ) -> None:
-    """Prebuild and cache fused MoE custom op outside compile-time tracing.
-
-    ``has_row_info=True`` prebuilds the op that ``fused_moe_gmm`` calls with a
-    ``row_info`` tensor.
-    """
+    """Prebuild and cache fused MoE custom op outside compile-time tracing."""
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
     _get_fused_moe_custom_op(
@@ -333,7 +325,6 @@ def prebuild_fused_moe_kernel(
         rhs_quant_dtype=rhs_quant_dtype,
         # pyrefly: ignore[bad-argument-type]
         skip_padded_tokens=skip_padded_tokens,
-        has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         native_experts=native_experts,
@@ -356,15 +347,13 @@ def fused_moe_gmm(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
-    row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     native_experts: int | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
-    With ``skip_padded_tokens`` and a ``row_info`` tensor (1-element int32,
-    the valid prefix row count), the kernel excludes padded rows by row index;
-    without ``row_info`` it drops routes whose routing weight is zero.
+    With ``skip_padded_tokens`` the kernel drops routes whose routing weight
+    is zero.
 
     ``experts_start`` is the first global expert id owned by this shard under
     linear EP placement (or ``None`` for non-EP) -- see
@@ -389,7 +378,6 @@ def fused_moe_gmm(
         rhs_quant_dtype=rhs_quant_dtype,
         # pyrefly: ignore[bad-argument-type]
         skip_padded_tokens=skip_padded_tokens,
-        has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         native_experts=native_experts,
@@ -410,7 +398,6 @@ def fused_moe_gmm(
         topk_weights,
         topk_ids,
         experts_start,
-        *(() if row_info is None else (row_info,)),
     )
 
 
