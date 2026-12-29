@@ -63,7 +63,7 @@ x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 x-v7x-only: &v7x_only '"${TPU_GENERATION:-v7x}" == "v7x"'
 
 # The heavy perf/eval steps run only when bootstrap.py sets HEAVY_PERF: the
-# suite decides (performance runs them, functional does not), else the build's
+# suite decides (performance runs them), else the build's
 # NIGHTLY (nightly and release builds and the run-full-ci label run them, the
 # light perf schedules do not). bootstrap.py substitutes the value it decided
 # before upload, since Buildkite evaluates build.env() against the build's
@@ -129,6 +129,20 @@ steps:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config qwen3-0.6b-tp1 --run-lm-eval
 
       # Heavy runs (HEAVY_PERF; see x-heavy above)
+      # Single-chip structured-output gate: no --run-lm-eval so the config's
+      # EVAL_SUITES="json_schema" runs its 100% pass-rule check.
+      - label: "Perf/Eval: Nightly qwen3-0.6b-structured-flat-json"
+        <<: *perf_step
+        if: *heavy
+        env:
+          SHAPE: *shape_single
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+          BENCHMARK_WARMUP_RUNS: "1"
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config qwen3-0.6b-structured-flat-json
+
       - label: "Perf/Eval: Nightly general suite"
         <<: *perf_step
         if: *heavy

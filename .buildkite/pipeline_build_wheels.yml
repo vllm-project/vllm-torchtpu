@@ -18,16 +18,18 @@
 # TPU and serve from it. Both of those steps take the wheels from this build's
 # artifacts. Stage 0, beside the CI image build, which the last step waits for.
 # No step of another lane depends on these steps. On a build with a second
-# stage (PR, merge queue, /ci run) the TPU lanes go up only after every stage-0
-# step passes, these included; on a one-stage build a failure here fails the
-# build and holds back no TPU step. In the vllm-torchtpu-canary-vllm pipeline
-# the LKG promotion (pipeline_promote.yml) runs after a `wait`, so it needs
-# these steps to pass too.
+# stage (a PR push that runs TPU) the TPU lanes go up only after every stage-0
+# step passes, these included. On a one-stage build (post-merge, merge queue,
+# /ci run) a failure here fails the build and holds back no TPU step; a
+# merge-queue or /ci run build that fails fast (any but the nightly suite)
+# cancels the TPU steps already running. In the vllm-torchtpu-canary-vllm
+# pipeline the LKG promotion (pipeline_promote.yml) runs after a `wait`, so it
+# needs these steps to pass too.
 #
 # The last step, the smoke test, holds one TPU chip. It is in this lane on
 # purpose, so the wheel steps stay one chain, and it is the one TPU step of
-# stage 0. It runs only on a build that runs TPU lanes (BUILD_RUNS_TPU, from
-# bootstrap.py): not on pr+cpu-only.
+# stage 0. runs_wheel_smoke_test in bootstrap.py says which builds run it
+# (RUN_WHEEL_SMOKE_TEST).
 #
 # The files stay artifacts of this build and go nowhere else. Their version,
 # 0.0.0+g<commit> (release/set_test_wheel_version.sh), is a local version,
@@ -88,9 +90,9 @@ steps:
       # (scripts/tpu_generations.py).
       - label: ":rocket: Smoke test the artifact wheels on a TPU"
         key: "smoke_test_wheels"
-        # 1 on a build that runs TPU lanes, and on an upload of this file on
-        # its own.
-        if: '"${BUILD_RUNS_TPU:-1}" == "1"'
+        # 1 where runs_wheel_smoke_test (bootstrap.py) says, and on an upload
+        # of this file on its own.
+        if: '"${RUN_WHEEL_SMOKE_TEST:-1}" == "1"'
         depends_on:
           - "check_wheels"
           - "build_docker"

@@ -17,6 +17,7 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
 from vllm_torchtpu.logger import init_logger
 
@@ -185,6 +186,8 @@ def route(
     )
     if layer.capture_fn is not None:
         layer.capture_fn(topk_ids)
+    # Routing counts: a no-op for a layer that is not counted.
+    moe_routing_counts.count(layer, topk_ids)
     return topk_weights, topk_ids
 
 

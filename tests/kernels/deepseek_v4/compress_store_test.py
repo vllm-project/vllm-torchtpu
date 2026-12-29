@@ -963,6 +963,58 @@ class CompressStoreCosSinCpuTest(jtu.JaxTestCase):
                     boundary_cos_sin[row_idx], jnp.zeros((8,), dtype=jnp.float32)
                 )
 
+    def test_prepare_boundary_batch_cos_sin_avoids_2d_scatter_and_zeros_empty(self):
+        # Empty-boundary batch (all-padding dummy run) must return all-zero
+        # cos_sin and emit only 1D scatters (a 2D mode="drop" scatter halts
+        # TPU v7x SparseCore in the full DeepSeek-V4 graph at num_tokens=512).
+        num_tokens = 16
+        positions = jnp.zeros((num_tokens,), dtype=jnp.int32)
+        token_to_req = jnp.zeros((num_tokens,), dtype=jnp.int32)
+        kv_slot_mapping = jnp.full((num_tokens,), -1, dtype=jnp.int32)
+        is_boundary = jnp.zeros((num_tokens,), dtype=jnp.bool_)
+        is_decode_token = jnp.arange(num_tokens) < 8
+        cos_sin = jnp.ones((num_tokens, 64), dtype=jnp.float32)
+
+        def fn(p, r, k, b, d, cs):
+            return compressor_v1.prepare_boundary_batch(
+                positions=p,
+                token_to_req_indices=r,
+                kv_slot_mapping=k,
+                is_boundary=b,
+                is_decode_token=d,
+                compress_ratio=4,
+                num_reqs=8,
+                rope_pack=4,
+                cos_sin=cs,
+            )
+
+        jaxpr = jax.make_jaxpr(fn)(
+            positions,
+            token_to_req,
+            kv_slot_mapping,
+            is_boundary,
+            is_decode_token,
+            cos_sin,
+        )
+        scatter_ranks = [
+            len(eqn.outvars[0].aval.shape)
+            for eqn in jaxpr.jaxpr.eqns
+            if eqn.primitive.name == "scatter"
+        ]
+        self.assertTrue(scatter_ranks)
+        self.assertTrue(all(rank == 1 for rank in scatter_ranks), scatter_ranks)
+
+        _, _, _, boundary_cos_sin = fn(
+            positions,
+            token_to_req,
+            kv_slot_mapping,
+            is_boundary,
+            is_decode_token,
+            cos_sin,
+        )
+        assert boundary_cos_sin is not None
+        self.assertArraysEqual(boundary_cos_sin, jnp.zeros_like(boundary_cos_sin))
+
     def test_compress_norm_rope_store_rejects_bad_cos_sin(self):
         cache = jnp.zeros((2, 16, 4, 128), dtype=jnp.uint8)
         positions = jnp.arange(4, dtype=jnp.int32)
