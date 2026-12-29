@@ -426,8 +426,37 @@ def _gated_quant_kernel(
     )
 
 
-def _ring_shapes(cfg: config.GDNConfig):
-    """(cfg with the ring tile, num_groups, ring scratch shapes, VMEM limit)."""
+# VMEM a ring call keeps beyond its declared buffers: Mosaic's spill slots and
+# compute intermediates of one tile.
+_RING_VMEM_HEADROOM_BYTES = 4 << 20
+
+
+def _vmem_bytes(*arrays: jax.ShapeDtypeStruct) -> int:
+    """VMEM footprint of whole arrays in (sublane, 128-lane) tiles."""
+    total = 0
+    for a in arrays:
+        itemsize = jnp.dtype(a.dtype).itemsize
+        rows, cols = (1, *a.shape)[-2:]
+        sublanes = 8 * 4 // itemsize
+        total += (
+            math.prod(a.shape[:-2])
+            * pl.cdiv(rows, sublanes)
+            * sublanes
+            * pl.cdiv(cols, 128)
+            * 128
+            * itemsize
+        )
+    return total
+
+
+def _ring_shapes(cfg: config.GDNConfig, *vmem_arrays: jax.ShapeDtypeStruct):
+    """(cfg with the ring tile, num_groups, ring scratch shapes, VMEM limit).
+
+    The VMEM limit covers the ring, `vmem_arrays` (the call's other VMEM
+    operands, outputs and scratch) and a headroom, not the whole default
+    budget: VMEM the call does not claim stays with XLA, which keeps the
+    layer's activations and prefetched weights there across the call.
+    """
     assert cfg.window_size == 1 and not cfg.is_kda
     # The step unrolls one state update per (sequence, head) of a tile.
     tile = max(1, min(cfg.seq_tile_size, cfg.DECODE_RING_UNROLL // cfg.num_v_heads))
@@ -449,6 +478,10 @@ def _ring_shapes(cfg: config.GDNConfig):
         pltpu.VMEM((num_slots, *conv_slot), cfg.dtypes.conv_state),
         pltpu.SemaphoreType.DMA((2, num_groups)),
     )
+    claimed = (
+        num_slots * slot_bytes + _vmem_bytes(*vmem_arrays) + _RING_VMEM_HEADROOM_BYTES
+    )
+    vmem_limit_bytes = min(vmem_limit_bytes, pl.cdiv(claimed, 1 << 20) << 20)
     return cfg, num_groups, scratch, vmem_limit_bytes
 
 
@@ -463,7 +496,9 @@ def batched_decode(
     cfg: config.GDNConfig,
 ):
     """Runs one decode token per sequence; returns (out, states)."""
-    cfg, num_groups, scratch, vmem_limit_bytes = _ring_shapes(cfg)
+    cfg, num_groups, scratch, vmem_limit_bytes = _ring_shapes(
+        cfg, qkv, b, a, cfg.get_out_shape(), *jax.tree.leaves(weights)
+    )
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -556,18 +591,29 @@ def batched_decode_gated_quant(
     """
     row_block = gated_quant_row_block(cfg.batch_size)
     assert gated_quant_kernel_supports(cfg.dim_size, cfg.num_v_heads, cfg.v_head_dim)
-    cfg, num_groups, scratch, vmem_limit_bytes = _ring_shapes(cfg)
     n = cfg.batch_size
-    act_cols = pltpu.VMEM(
-        (cfg.dim_size // cfg.num_lanes + 2, n, cfg.num_lanes), jnp.float32
+    out_dim = cfg.num_v_heads * cfg.v_head_dim
+    act_cols_shape = (cfg.dim_size // cfg.num_lanes + 2, n, cfg.num_lanes)
+    out_cols_shape = (cfg.num_v_heads, n, cfg.v_head_dim)
+    f32 = jnp.float32
+    cfg, num_groups, scratch, vmem_limit_bytes = _ring_shapes(
+        cfg,
+        proj,
+        ba,
+        norm_weight.reshape(1, -1),
+        *jax.tree.leaves(weights),
+        jax.ShapeDtypeStruct((n, out_dim), quant_dtype),
+        jax.ShapeDtypeStruct((n, 1), f32),
+        jax.ShapeDtypeStruct(act_cols_shape, f32),
+        jax.ShapeDtypeStruct(out_cols_shape, f32),
     )
-    out_cols = pltpu.VMEM((cfg.num_v_heads, n, cfg.v_head_dim), jnp.float32)
+    act_cols = pltpu.VMEM(act_cols_shape, f32)
+    out_cols = pltpu.VMEM(out_cols_shape, f32)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     state_spec = jax.tree.map(lambda _: hbm, states)
     num_states = len(jax.tree.leaves(states))
-    out_dim = cfg.num_v_heads * cfg.v_head_dim
     x_q, x_scale, states = pl.pallas_call(
         functools.partial(
             _gated_quant_kernel,
