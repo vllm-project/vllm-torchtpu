@@ -493,6 +493,25 @@ _verify_fused_compiled = static_shape_args_owned(
 )
 
 
+def _verify_fused_enabled(vllm_config: Any, drafter: Any) -> bool:
+    """Whether ``tpu_verify_fused`` is armed for ``drafter``.
+
+    Logs once when enabled in config but skipped because a probabilistic
+    drafter needs ``draft_probs`` from the separate verify path.
+    """
+    if not additional_config_bool(vllm_config, VERIFY_FUSED_KEY):
+        return False
+    if sampling_drafter(drafter) is not None:
+        logger.warning_once(
+            "additional_config['%s'] is enabled but disabled for probabilistic "
+            "drafter %s; falling back to the separate rejection-sampling path.",
+            VERIFY_FUSED_KEY,
+            type(drafter).__name__,
+        )
+        return False
+    return True
+
+
 def _reset_read_offsets(
     read_offsets: torch.Tensor,
     keep_dev: torch.Tensor,
@@ -6383,8 +6402,7 @@ class TPUModelRunner(GPUModelRunner):
             and not all_greedy
             and grammar_output is None
             and not processors
-            and sampling_drafter(self.drafter) is None
-            and additional_config_bool(self.vllm_config, VERIFY_FUSED_KEY)
+            and _verify_fused_enabled(self.vllm_config, self.drafter)
         ):
             return self._sample_spec_verify_fused(verify_chunk)
         else:
@@ -9213,9 +9231,7 @@ class TPUModelRunner(GPUModelRunner):
             token_inputs: tuple[torch.Tensor, ...] = ()
             warm_q: torch.Tensor | None = None
             drafter = sampling_drafter(self.drafter)
-            warm_verify_fused = drafter is None and additional_config_bool(
-                self.vllm_config, VERIFY_FUSED_KEY
-            )
+            warm_verify_fused = _verify_fused_enabled(self.vllm_config, self.drafter)
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None

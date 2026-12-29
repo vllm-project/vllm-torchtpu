@@ -393,6 +393,10 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     ``_sample_spec_verify_fused`` and uses the separate path that gathers
     ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
     from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
+    from vllm_torchtpu.runner import tpu_runner
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_runner.logger, "warning_once", warn)
 
     real_rand = torch.rand
 
@@ -442,8 +446,14 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     prob_runner._sample_spec_verify_fused.assert_not_called()
     prob_runner.drafter.gather_draft_probs.assert_called_once()
     assert prob_runner.rejection_sampler.call_args.kwargs["draft_probs"] is not None
+    warn.assert_called_once()
+    warn_msg = warn.call_args.args[0] % warn.call_args.args[1:]
+    assert VERIFY_FUSED_KEY in warn_msg
+    assert "probabilistic" in warn_msg
+    warn.reset_mock()
 
-    # Flag off on TPU with a non-probabilistic drafter: must NOT take fused verify.
+    # Flag off on TPU with a non-probabilistic drafter: must NOT take fused verify
+    # and must NOT warn.
     off_runner = _make_runner(probabilistic=False, fused=False)
     _verify(
         off_runner,
@@ -454,8 +464,14 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         all_greedy=False,
     )
     off_runner._sample_spec_verify_fused.assert_not_called()
+    assert not tpu_runner._verify_fused_enabled(
+        SimpleNamespace(additional_config={VERIFY_FUSED_KEY: False}),
+        prob_runner.drafter,
+    )
+    warn.assert_not_called()
 
-    # Non-probabilistic drafter with flag on: takes the fused verify path on TPU.
+    # Non-probabilistic drafter with flag on: takes the fused verify path on TPU
+    # without warning.
     det_runner = _make_runner(probabilistic=False)
     out = _verify(
         det_runner,
@@ -467,6 +483,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     )
     det_runner._sample_spec_verify_fused.assert_called_once()
     det_runner.drafter.gather_draft_probs.assert_not_called()
+    warn.assert_not_called()
     assert out.tolist() == [[99, 98], [97, 96]]
 
 
