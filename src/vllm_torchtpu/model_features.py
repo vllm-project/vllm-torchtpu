@@ -88,6 +88,20 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # Runner (async scheduling): warm the substitution sources the runtime
+    # parks that _precompile_substitute_placeholder_token does not cover
+    # today: an async drafter's stride-(1+K) span in int32 (its drafts'
+    # dtype) as well as int64, and, without an async drafter, a multi-chunk
+    # [rows, 1] source, padded with zero rows to a warmed row count
+    # (TPUModelRunner._pad_substitute_source).
+    # Off by default: it warms more programs at startup for every
+    # async-scheduling model, and its serve-time recompile check ran only on
+    # MiniMax M3. TODO(DRZDONG): make it the default and remove this field
+    # once a VLLM_XLA_CHECK_RECOMPILATION=1 serving run with multi-chunk async
+    # steps, with and without an async drafter, shows no serve-time compile
+    # of the substitution and no startup regression.
+    warm_parked_substitution_sources: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
