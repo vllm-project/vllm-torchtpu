@@ -23,6 +23,7 @@ import types
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     BKV_SZ,
@@ -217,7 +218,7 @@ def test_mm_ranges_reject_smem_overflow():
     validate_inputs(make_cfgs(1024, max_mm_ranges=34, batch_size=2))
     below_lane = make_cfgs(1024, max_mm_ranges=35, batch_size=2)
     with patch_tpu_7x_info():
-        num_lanes = configs.pltpu.get_tpu_info().num_lanes
+        num_lanes = pltpu.get_tpu_info().num_lanes
         assert 1 <= below_lane._raw_max_steps_ub(below_lane.mm_ranges) < num_lanes
     with pytest.raises(ValueError, match="SMEM"):
         validate_inputs(below_lane)

@@ -505,7 +505,7 @@ def sharded_ragged_paged_attention(
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
         )
-    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+    if kv_update_only and (use_hd64 or not _is_rpa_v3(rpa_func)):
         # TODO: add kv_update_only to the hd64 and batched RPA kernels.
         raise NotImplementedError(
             "kv_update_only is only implemented in the RPA v3 kernel with "
