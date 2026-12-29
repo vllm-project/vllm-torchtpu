@@ -978,15 +978,21 @@ def test_initialize_kv_cache_allocates_mamba_read_offsets_with_the_caches(
 ):
     """With speculative decoding, the Mamba read offsets come from the
     caches' allocator: created on the device and synchronized with them,
-    before binding."""
+    before binding. The unified pool has one per scheduler block, the
+    compact Mamba layout one per Mamba state slot."""
     meta_runner.speculative_config = MagicMock()
     if unified:
         meta_runner._unified_kv_layout = True
         meta_runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
         meta_runner.kv_cache_dtype = torch.bfloat16
         config = _unified_hybrid_config(meta_runner.vllm_config)
+        num_offsets = config.num_blocks
     else:
         config = _mamba_config(meta_runner.vllm_config)
+        # A slot count other than the scheduler's block count.
+        meta_runner._mamba_num_blocks = meta_runner.max_num_reqs + 1
+        num_offsets = meta_runner._mamba_num_blocks
+        assert num_offsets != config.num_blocks
     synchronize_mock.side_effect = _assert_not_bound_yet
 
     caches = _initialize_kv_cache(meta_runner, config)
@@ -994,7 +1000,7 @@ def test_initialize_kv_cache_allocates_mamba_read_offsets_with_the_caches(
     offsets = meta_runner.mamba_slot_read_offsets
     assert offsets.device.type == "meta"
     assert offsets.dtype == torch.int32
-    assert tuple(offsets.shape) == (config.num_blocks,)
+    assert tuple(offsets.shape) == (num_offsets,)
     synchronize_mock.assert_called_once()
     synchronized = synchronize_mock.call_args.args[0]
     expected = [*_cache_arrays(caches), offsets]
