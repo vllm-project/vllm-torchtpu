@@ -307,6 +307,8 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_GLUE_TRIM: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_SPEC_FUSED_POST_BACKBONE: bool = False
+    TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -2606,6 +2608,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replacing it (same executables per draft bucket). Same drafts.
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
+    ),
+    # Async DSpark/DFlash decode step with one verify chunk: the verify head,
+    # the keyed verify, the draft context-KV write, the folded draft step and
+    # the substitution glue run as ONE compiled program instead of five or
+    # six; the host prep runs before it and the host bookkeeping after it.
+    # Steps it does not cover keep today's path. Same ops and the same RNG
+    # counter advance: same tokens.
+    "TPU_SPEC_FUSED_POST_BACKBONE": env_bool(
+        "TPU_SPEC_FUSED_POST_BACKBONE", default=False
+    ),
+    # TPU_SPEC_FUSED_POST_BACKBONE only for decode steps of at most this many
+    # tokens (requests x (K + 1)); larger steps keep the unfused programs and
+    # their fused program is not warmed. 0: no cap.
+    "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", 0
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
