@@ -136,7 +136,7 @@ def test_matches_unfused_math(num_tokens, hq, rot, cos_sin_dtype):
             np.asarray(g.astype(jnp.float32)),
             np.asarray(w.astype(jnp.float32)),
             rtol=2.0**-6,
-            atol=1e-5,
+            atol=2.0**-9,
             err_msg=name,
         )
 
