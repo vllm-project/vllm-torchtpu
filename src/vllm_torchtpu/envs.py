@@ -148,8 +148,10 @@ if TYPE_CHECKING:
     TPU_GLM_DENSE_INDEXER_V2: bool = True
     TPU_GLM_DENSE_INDEXER_FUSED: bool = False
     TPU_GLM_DENSE_INDEXER_SELECTOR: str = "auto"
+    TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
+    TPU_DCP_INDEXER_A2A_MERGE_GVR: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
     TPU_STREAMIDX_SMALL_BUCKET_BKVP: int | None = None
@@ -1109,6 +1111,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("TPU_GLM_DENSE_INDEXER_SELECTOR", "auto").strip().lower()
         or "auto"
     ),
+    # Override the SparseCore top-k selector for GLM dense indexer V2 DCP decode
+    # ("auto", "block_topk", "gvr_sparsecore_topk", "fused"). "auto" keeps the
+    # default block_topk path on DCP decode.
+    "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR": lambda: (
+        os.environ.get("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "auto").strip().lower()
+        or "auto"
+    ),
     # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
         "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=0
@@ -1116,6 +1125,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),
+    # Use GVR-V2 sparsecore_topk for the rank-sharded DCP merge when
+    # TPU_DCP_INDEXER_A2A_MERGE is enabled.
+    "TPU_DCP_INDEXER_A2A_MERGE_GVR": env_bool(
+        "TPU_DCP_INDEXER_A2A_MERGE_GVR", default=False
+    ),
     # Smallest padded token bucket that takes the all-to-all merge when
     # TPU_DCP_INDEXER_A2A_MERGE is on. The bucket is static, so each compiled
     # variant picks one merge with no runtime cost.

@@ -737,7 +737,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # the KV axis DCP shards, so the same knob applies here unchanged.
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
         a2a_merge = envs.TPU_DCP_INDEXER_A2A_MERGE
+        a2a_merge_gvr = envs.TPU_DCP_INDEXER_A2A_MERGE_GVR
         a2a_min_tokens = envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS
+        decode_selector_cfg = envs.TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR
         small_bucket = (
             envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
             envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
@@ -792,6 +794,27 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size=dcp_size,
                 chunk_rows=chunk_tokens,
             ):
+                resolved_dcp_selector = "auto"
+                if decode_selector_cfg != "auto":
+                    if supports_glm52_dense_indexer(
+                        q,
+                        cache_kv,
+                        page_indices,
+                        seq_lens,
+                        k=topk,
+                        kv_layout=kv_layout,
+                        dcp_size=dcp_size,
+                        chunk_rows=chunk_tokens,
+                        selector=decode_selector_cfg,
+                    ):
+                        resolved_dcp_selector = decode_selector_cfg
+                    else:
+                        logger.warning_once(
+                            "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR=%s unsupported "
+                            "for DCP bucket tokens=%d; falling back to auto.",
+                            decode_selector_cfg,
+                            q.shape[0],
+                        )
                 local_topk = glm52_dense_indexer_dcp(
                     q,
                     weights,
@@ -805,9 +828,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     dcp_size=dcp_size,
                     interleave_size=interleave_size,
                     chunk_rows=chunk_tokens,
+                    selector=resolved_dcp_selector,
                     a2a_merge=_dcp_indexer_a2a_for_bucket(
                         q.shape[0], a2a_merge, a2a_min_tokens
                     ),
+                    a2a_merge_gvr=a2a_merge_gvr,
                     scheduling_group_slot=scheduling_group_slot,
                 )
                 return cache_kv, local_topk

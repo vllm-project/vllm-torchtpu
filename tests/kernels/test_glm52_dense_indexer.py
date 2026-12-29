@@ -1894,3 +1894,296 @@ def test_gvr_sparsecore_prefill_parity_4k_to_1m(score_width, ctx_len, slot):
             )
             np.testing.assert_array_equal(got[r, : len(expected)], expected)
             np.testing.assert_array_equal(got[r, len(expected) :], -1)
+
+
+def test_glm52_dcp2_decode_selector_dispatch_cpu(monkeypatch):
+    """CPU dispatch test for DCP2 decode gvr_sparsecore_topk and fused selectors."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fused_score_topk, "is_supported", lambda *_a, **_kw: True)
+
+    calls: dict[str, list[dict]] = {"scorer": [], "gvr": [], "fused": []}
+
+    def fake_scorer(q, cache_kv, weights, row_lengths, page_table, **kwargs):
+        calls["scorer"].append(kwargs)
+        return jnp.zeros((kwargs["query_count"], kwargs["max_model_len"]), jnp.float32)
+
+    def fake_gvr(scores, *, k, valid_lengths, exclude_neg_inf, return_values, **_kw):
+        calls["gvr"].append(
+            dict(
+                shape=scores.shape,
+                k=k,
+                exclude_neg_inf=exclude_neg_inf,
+                return_values=return_values,
+            )
+        )
+        vals = jnp.full((scores.shape[0], k), -jnp.inf, dtype=jnp.float32)
+        vals = vals.at[:, 0].set(1.5)
+        idxs = jnp.full((scores.shape[0], k), -1, dtype=jnp.int32).at[:, 0].set(3)
+        return (vals, idxs) if return_values else idxs
+
+    def fake_fused(q, *_args, **kwargs):
+        calls["fused"].append(kwargs)
+        t, k = q.shape[0], kwargs["topk"]
+        idxs = jnp.full((t, k), 5, dtype=jnp.int32)
+        sc = jnp.zeros((t, k), dtype=jnp.int32)
+        return (idxs, sc) if kwargs["return_scores"] else idxs
+
+    monkeypatch.setattr(glm52_dense, "dense_logits_v2", fake_scorer)
+    monkeypatch.setattr(gvr_sparsecore_topk, "sparsecore_topk", fake_gvr)
+    monkeypatch.setattr(fused_score_topk, "fused_score_and_block_topk", fake_fused)
+
+    T = 48
+    cache_kv = jnp.zeros((16, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
+    local_page_table = jnp.zeros((8, 64), dtype=jnp.int32)
+    q = jnp.zeros((T, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    w = jnp.ones((T, HEADS), dtype=jnp.float32)
+    sl = jnp.array([8192] * 8, dtype=jnp.int32)
+    cq = jnp.array([0, 6, 12, 18, 24, 30, 36, 42, 48], dtype=jnp.int32)
+    dist = jnp.array([0, 0, 8], dtype=jnp.int32)
+
+    assert glm52_dense.supports_glm52_dense_indexer(
+        q,
+        cache_kv,
+        local_page_table.ravel(),
+        sl,
+        k=TOPK,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+        selector="gvr_sparsecore_topk",
+    )
+    assert glm52_dense.supports_glm52_dense_indexer(
+        q,
+        cache_kv,
+        local_page_table.ravel(),
+        sl,
+        k=TOPK,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+        selector="fused",
+    )
+
+    out_gvr = glm52_dense.glm52_dense_indexer_local(
+        q,
+        w,
+        cache_kv,
+        sl,
+        local_page_table,
+        cq,
+        dist,
+        k=TOPK,
+        cp_size=2,
+        interleave_size=4,
+        selector="gvr_sparsecore_topk",
+        return_scores=True,
+    )
+    assert isinstance(out_gvr, tuple)
+    gvr_ids, gvr_scores = out_gvr
+    assert gvr_ids.dtype == jnp.int32 and gvr_scores.dtype == jnp.int32
+    assert int(gvr_ids[0, 0]) == 3
+    assert int(gvr_scores[0, 0]) == int(np.float32(1.5).view(np.int32))
+    assert int(gvr_scores[0, 1]) == int(np.float32(-np.inf).view(np.int32))
+    assert calls["scorer"][-1]["block_maxima"] == 0
+    assert calls["gvr"][-1]["return_values"] is True
+    assert calls["gvr"][-1]["exclude_neg_inf"] is True
+
+    out_fused = glm52_dense.glm52_dense_indexer_local(
+        q,
+        w,
+        cache_kv,
+        sl,
+        local_page_table,
+        cq,
+        dist,
+        k=TOPK,
+        cp_size=2,
+        interleave_size=4,
+        selector="fused",
+        return_scores=True,
+    )
+    assert isinstance(out_fused, tuple)
+    assert calls["fused"][-1]["return_scores"] is True
+    assert calls["fused"][-1]["skip_short_rows"] is False
+    assert calls["fused"][-1]["query_size"] == 6
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [48, 160])
+@pytest.mark.parametrize(
+    ("selector", "a2a_merge", "a2a_merge_gvr"),
+    [
+        ("block_topk", False, False),
+        ("gvr_sparsecore_topk", False, False),
+        ("fused", False, False),
+        ("gvr_sparsecore_topk", True, False),
+        ("gvr_sparsecore_topk", True, True),
+    ],
+)
+def test_glm52_dcp2_decode_zero_lax_cond_hlo(
+    tokens, selector, a2a_merge, a2a_merge_gvr
+):
+    """Every DCP=2 decode indexer arm must compile with zero stablehlo.case."""
+    _require_v7_sparsecore()
+    devs = jax.local_devices()
+    if len(devs) < 2:
+        pytest.skip("requires >= 2 TPU devices for DCP=2")
+    mesh = Mesh(np.array(devs[:2]), (DCP_AXIS_NAME,))
+    score_width = 524288  # 1M / 2 per DCP rank
+    pages_per_seq = score_width // PAGE_SIZE
+    num_local_pages = 8
+    cache = jax.device_put(
+        jnp.zeros((2 * num_local_pages, 33, 4, PAGE_SIZE), dtype=jnp.uint8),
+        NamedSharding(mesh, P(DCP_AXIS_NAME)),
+    )
+    rep = NamedSharding(mesh, P())
+    q = jax.device_put(
+        jnp.zeros((tokens, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn), rep
+    )
+    w = jax.device_put(jnp.ones((tokens, HEADS), dtype=jnp.float32), rep)
+    pi = jax.device_put(jnp.zeros((8 * pages_per_seq,), dtype=jnp.int32), rep)
+    sl = jax.device_put(jnp.full((8,), 90000, dtype=jnp.int32), rep)
+    cq = jax.device_put(jnp.asarray([0, tokens] + [tokens] * 7, dtype=jnp.int32), rep)
+    dist = jax.device_put(jnp.asarray([0, 0, 1], dtype=jnp.int32), rep)
+
+    hlo = (
+        jax.jit(
+            lambda q_, w_, c_, s_, p_, cq_, d_: glm52_dense.glm52_dense_indexer_dcp(
+                q_,
+                w_,
+                c_,
+                s_,
+                p_,
+                cq_,
+                d_,
+                mesh=mesh,
+                k=TOPK,
+                dcp_size=2,
+                interleave_size=4,
+                query_size=6,
+                selector=selector,
+                a2a_merge=a2a_merge,
+                a2a_merge_gvr=a2a_merge_gvr,
+                scheduling_group_slot=31,
+            )
+        )
+        .lower(q, w, cache, sl, pi, cq, dist)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.case" not in hlo
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("tokens", "score_width", "seq_lens_list"),
+    [
+        (16, 65536, [0, 512, 2047, 4096, 90000, 0, 0, 0]),
+        (32, 131072, [0, 1024, 4096, 45000, 90000, 262144, 0, 0]),
+        (48, 524288, [512, 2048, 45000, 90000, 262144, 524288, 1048576, 0]),
+        (64, 524288, [0, 1024, 90000, 262144, 524288, 1048576, 3000, 90000]),
+        (160, 524288, [512, 90000, 262144, 524288, 1048576, 0, 4096, 90000]),
+    ],
+)
+def test_glm52_dcp2_decode_exact_parity_all_arms(tokens, score_width, seq_lens_list):
+    """Verify exact DCP=2 parity across Arm D0/D1/D2/D3 on mixed decode lengths."""
+    _require_v7_sparsecore()
+    devs = jax.local_devices()
+    if len(devs) < 2:
+        pytest.skip("requires >= 2 TPU devices for DCP=2")
+    mesh = Mesh(np.array(devs[:2]), (DCP_AXIS_NAME,))
+    num_local_pages = 16
+    pages_per_seq = score_width // PAGE_SIZE
+    cache_np = _build_sal_cache(num_local_pages, seed=900 + tokens, dcp_size=2)
+    cache = jax.device_put(jnp.asarray(cache_np), NamedSharding(mesh, P(DCP_AXIS_NAME)))
+    rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(1000 + tokens)
+    q = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((tokens, HEADS, HEAD_DIM), dtype=np.float32) * 0.5,
+            dtype=jnp.float8_e4m3fn,
+        ),
+        rep,
+    )
+    w = jax.device_put(
+        jnp.asarray(rng.uniform(0.1, 4.0, size=(tokens, HEADS)).astype(np.float32)),
+        rep,
+    )
+    pt_np = rng.integers(0, num_local_pages, size=(8, pages_per_seq), dtype=np.int32)
+    pi = jax.device_put(jnp.asarray(pt_np.ravel()), rep)
+    sl = jax.device_put(jnp.asarray(seq_lens_list, dtype=jnp.int32), rep)
+    active_reqs = sum(1 for x in seq_lens_list if x > 0)
+    # Place non-zero seqs first so cu_q_lens covers active rows + padding tail.
+    reordered_sl = [x for x in seq_lens_list if x > 0] + [0] * (8 - active_reqs)
+    sl = jax.device_put(jnp.asarray(reordered_sl, dtype=jnp.int32), rep)
+    q_per_req = max(1, (tokens - 2) // max(active_reqs, 1))
+    cq_list = [0]
+    for i in range(8):
+        if i < active_reqs:
+            cq_list.append(min(tokens - 2, cq_list[-1] + q_per_req))
+        else:
+            cq_list.append(cq_list[-1])
+    cq = jax.device_put(jnp.asarray(cq_list, dtype=jnp.int32), rep)
+    dist = jax.device_put(jnp.asarray([0, 0, active_reqs], dtype=jnp.int32), rep)
+
+    def run_arm(selector, a2a_merge, a2a_merge_gvr, slot):
+        out = jax.jit(
+            lambda: glm52_dense.glm52_dense_indexer_dcp(
+                q,
+                w,
+                cache,
+                sl,
+                pi,
+                cq,
+                dist,
+                mesh=mesh,
+                k=TOPK,
+                dcp_size=2,
+                interleave_size=4,
+                query_size=6,
+                selector=selector,
+                a2a_merge=a2a_merge,
+                a2a_merge_gvr=a2a_merge_gvr,
+                scheduling_group_slot=slot,
+            )
+        )()
+        out.block_until_ready()
+        shards = [np.asarray(s.data) for s in out.addressable_shards]
+        return shards
+
+    ref_r0, ref_r1 = run_arm("block_topk", False, False, 40)
+
+    def assert_dcp_parity(r0, r1, label):
+        for r in range(tokens):
+            ref_valid0 = np.sort(ref_r0[r][ref_r0[r] >= 0])
+            ref_valid1 = np.sort(ref_r1[r][ref_r1[r] >= 0])
+            got_valid0 = np.sort(r0[r][r0[r] >= 0])
+            got_valid1 = np.sort(r1[r][r1[r] >= 0])
+            # Total winners across DCP ranks must equal min(TOPK, global_len)
+            assert len(got_valid0) + len(got_valid1) == len(ref_valid0) + len(
+                ref_valid1
+            ), f"{label} row {r}: count mismatch"
+            # Prefix-packed invariant: all valid entries precede -1s.
+            assert np.all(r0[r, : len(got_valid0)] >= 0)
+            assert np.all(r0[r, len(got_valid0) :] == -1)
+            assert np.all(r1[r, : len(got_valid1)] >= 0)
+            assert np.all(r1[r, len(got_valid1) :] == -1)
+            # No duplicates on either rank.
+            assert len(np.unique(got_valid0)) == len(got_valid0)
+            assert len(np.unique(got_valid1)) == len(got_valid1)
+            # Exact index-set parity per rank (continuous FP32 scores -> no ties).
+            np.testing.assert_array_equal(
+                got_valid0, ref_valid0, err_msg=f"{label} rank0 row {r}"
+            )
+            np.testing.assert_array_equal(
+                got_valid1, ref_valid1, err_msg=f"{label} rank1 row {r}"
+            )
+
+    for label, sel, a2a, gvr_m, slot in [
+        ("D1_gvr", "gvr_sparsecore_topk", False, False, 41),
+        ("D2_fused", "fused", False, False, 42),
+        ("D3a_gvr_a2a_legacy", "gvr_sparsecore_topk", True, False, 43),
+        ("D3b_gvr_a2a_gvr", "gvr_sparsecore_topk", True, True, 44),
+    ]:
+        r0, r1 = run_arm(sel, a2a, gvr_m, slot)
+        assert_dcp_parity(r0, r1, label)
