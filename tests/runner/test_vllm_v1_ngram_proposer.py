@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import numba
 import numpy as np
+import pytest
 import torch
 
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import (
@@ -235,6 +236,9 @@ def test_ngram_proposer():
     assert np.array_equal(result[1], np.array([]))
 
 
+_LAYER_PREFIX = "numba threading layer: "
+
+
 def _propose_and_check_torch_num_threads() -> None:
     # Differs from numba's default, the count its pool gives OpenMP.
     expected = numba.config.NUMBA_NUM_THREADS + 1
@@ -252,6 +256,7 @@ def _propose_and_check_torch_num_threads() -> None:
     )
     assert np.array_equal(result, np.array([[4, 1]]))
     assert torch.get_num_threads() == expected, torch.get_num_threads()
+    print(f"{_LAYER_PREFIX}{numba.threading_layer()}")
 
 
 def test_propose_keeps_torch_num_threads():
@@ -264,6 +269,16 @@ def test_propose_keeps_torch_num_threads():
         [sys.executable, __file__], capture_output=True, text=True, timeout=300
     )
     assert result.returncode == 0, result.stderr
+    layers = [
+        line.removeprefix(_LAYER_PREFIX)
+        for line in result.stdout.splitlines()
+        if line.startswith(_LAYER_PREFIX)
+    ]
+    assert layers, result.stdout
+    if layers[-1] != "omp":
+        # tbb and workqueue keep their own thread counts, so torch's never
+        # moves and the check above proves nothing.
+        pytest.skip(f"numba runs on the {layers[-1]} threading layer, not omp")
 
 
 if __name__ == "__main__":
