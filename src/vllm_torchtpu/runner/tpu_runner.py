@@ -11309,7 +11309,10 @@ class TPUModelRunner(GPUModelRunner):
         Select the number of logprobs actually demanded by each request on CPU.
         """
         return sampler_math.gather_logprobs_impl(
-            logits, sampled_tokens, self.model_config.max_logprobs
+            logits,
+            sampled_tokens,
+            max_logprobs=self.model_config.max_logprobs,
+            include_topk=True,
         )
 
     @helper_compile("gather_logprobs_for_token_ids")
@@ -11321,7 +11324,7 @@ class TPUModelRunner(GPUModelRunner):
         valid_mask: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather `[sampled_token, target_token_ids]` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             include_topk=False,
@@ -11339,7 +11342,7 @@ class TPUModelRunner(GPUModelRunner):
         use_custom: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather mixed top-k and `logprob_token_ids` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
