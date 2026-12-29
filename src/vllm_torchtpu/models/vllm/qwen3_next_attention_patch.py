@@ -156,10 +156,26 @@ def _project_qkv_gate(
     return q.view(-1, self.q_size), k, v, gate
 
 
-def maybe_patch_qwen3_next_qk_norm_rope(*args: object, **kwargs: object) -> None:
+_QWEN3_NEXT_MODEL_TYPES = frozenset(
+    {
+        "qwen3_next",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+    }
+)
+
+
+def maybe_patch_qwen3_next_qk_norm_rope(
+    model_config: Any = None,
+) -> bool | None:
     """Install the fused q/k norm + RoPE dispatch when TPU_FUSED_QK_NORM_ROPE=1."""
     if not envs.TPU_FUSED_QK_NORM_ROPE:
         return None
+    text_config = getattr(model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) not in _QWEN3_NEXT_MODEL_TYPES:
+        return False
     qwen3_next.Qwen3NextAttention.__init__ = _init
     qwen3_next.Qwen3NextAttention._project_qkv_gate = _project_qkv_gate
     logger.info("Applied TPU patch: Qwen3-Next fused q/k norm + RoPE + gate split.")

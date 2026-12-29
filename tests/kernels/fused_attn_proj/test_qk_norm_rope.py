@@ -35,6 +35,9 @@ THETA = 1e7
 
 @pytest.fixture(autouse=True)
 def _tpu7x_info():
+    if jax.default_backend() != "cpu":
+        yield
+        return
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     with mock.patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=info):
         yield
@@ -223,6 +226,67 @@ def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
         assert got.shape == want.shape and got.dtype == want.dtype, name
         np.testing.assert_array_equal(
             np.asarray(got.astype(jnp.float32)),
+            np.asarray(want.astype(jnp.float32)),
+            err_msg=name,
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("hq", [2, 4, 6, 8])
+@pytest.mark.parametrize("hkv", [1, 2])
+@pytest.mark.parametrize("kv_dtype", [None, "float8_e4m3fn"])
+def test_qk_norm_rope_tpu_matches_reference(hq, hkv, kv_dtype):
+    """Compile and run qk_norm_rope on TPU (interpret=False) across Hq/Hkv."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    num_tokens, d, rot = 300, 256, 64
+    scales = (0.37, 2.5)
+    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, rot)
+    if kv_dtype is not None:
+        qkv = qkv * jnp.asarray(64.0, jnp.bfloat16)
+    mult = [(w.astype(jnp.float32) + 1.0).reshape(1, d) for w in (q_w, k_w)]
+    kv_scales = jnp.asarray(scales, jnp.float32) if kv_dtype is not None else None
+
+    got = jax.jit(
+        lambda x, qw, kw, cs, s: qk_norm_rope.qk_norm_rope(
+            x,
+            qw,
+            kw,
+            cs,
+            s,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim=d,
+            gate=True,
+            eps=EPS,
+            kv_dtype=kv_dtype,
+            interpret=False,
+        )
+    )(qkv, *mult, cos_sin, kv_scales)
+
+    q_ref, k_ref, gate_ref = jax.jit(_reference, static_argnums=(4, 5, 6))(
+        qkv, q_w, k_w, cos_sin, hq, hkv, d
+    )
+    if kv_dtype is None:
+        expected = (("q", q_ref), ("k", k_ref), ("gate", gate_ref))
+    else:
+
+        def quantize(x, scale):
+            x = jnp.clip(x.astype(jnp.float32) / jnp.float32(scale), -448.0, 448.0)
+            return x.astype(jnp.float8_e4m3fn)
+
+        v = qkv[:, (2 * hq + hkv) * d :]
+        expected = (
+            ("q", q_ref),
+            ("k", quantize(k_ref, scales[0])),
+            ("v", quantize(v, scales[1])),
+            ("gate", gate_ref),
+        )
+
+    for g, (name, want) in zip(got, expected, strict=True):
+        assert g.shape == want.shape and g.dtype == want.dtype, name
+        np.testing.assert_array_equal(
+            np.asarray(g.astype(jnp.float32)),
             np.asarray(want.astype(jnp.float32)),
             err_msg=name,
         )

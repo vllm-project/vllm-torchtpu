@@ -297,6 +297,12 @@ def test_manifest_preserves_lifecycle_dependencies():
     for name in ("sequence_parallel_prefill", "sequence_parallel_vision"):
         sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
         assert sp_entry.model_config is True and sp_entry.vllm_config is True
+    qk_norm_rope_entry = next(
+        p
+        for p in reg.PATCHES
+        if p.target.endswith(":maybe_patch_qwen3_next_qk_norm_rope")
+    )
+    assert qk_norm_rope_entry.model_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
