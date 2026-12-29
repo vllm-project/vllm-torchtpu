@@ -42,7 +42,12 @@ holders() {  # PIDs other than this shell that hold /dev/vfio
 }
 free_tpu() {  # a previous server's workers can outlive their process group
   for _ in $(seq 30); do
-    pids=$(holders); [[ -z $pids ]] && return 0
+    pids=$(holders)
+    if [[ -z $pids ]]; then
+      # A killed server leaves its shared memory behind (30 GB, s241a), and it counts against the pod.
+      find /dev/shm -mindepth 1 -maxdepth 1 ! -name torch_tpu_cache -exec rm -rf {} +
+      return 0
+    fi
     kill -9 $pids 2>/dev/null; sleep 2
   done
   return 1
