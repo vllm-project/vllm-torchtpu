@@ -242,6 +242,72 @@ def spec(
     )
 
 
+# `lane_columns`: columns a one-hot dot broadcasts, and the share of those
+# blocks left to lane permutes (every `_XLU_EVERY`-th): the finish's
+# broadcasts bind the XLU alone (448 rows: 4.73 -> 3.81 us a call, anvil).
+_MXU_COLUMNS = 4
+_XLU_EVERY = 3
+# Below this many tokens the dots cost more than the permutes they replace
+# (anvil, finish us a call: 192 rows -0.03, 48 +0.36, 40 +0.71; 224 -0.22).
+_MXU_MIN_TOKENS = 224
+# Weights in [0, 1] scaled by 2^64 split into three normal bf16 parts; both
+# scalings are exact.
+_UP, _DOWN = float(2.0**64), float(2.0**-64)
+
+
+def _truncate_bf16(x: jax.Array) -> jax.Array:
+    """f32 `x` with its mantissa cut to bf16's 8 bits (toward zero), as bf16."""
+    bits = jax.lax.bitcast_convert_type(x, jnp.int32) & jnp.int32(-65536)
+    return jax.lax.bitcast_convert_type(bits, F32).astype(BF16)
+
+
+def split3(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """bf16 ``hi, mid, lo`` of normal f32 `x` (>= 0), cut by truncation: the
+    three hold disjoint bit ranges of `x`'s mantissa, so they sum to `x`
+    exactly in f32 in any order."""
+    hi = _truncate_bf16(x)
+    r1 = x - hi.astype(F32)
+    mid = _truncate_bf16(r1)
+    return hi, mid, (r1 - mid.astype(F32)).astype(BF16)
+
+
+def lane_columns(fac: jax.Array, num_tokens: int, order: list[int]):
+    """``column(c)``: f32 column `c` of ``fac [tp, n]`` (finite weights in
+    [0, 1]) broadcast along 128 lanes (``[num_tokens, 128]``), for columns
+    asked in the order `order`. Blocks of `_MXU_COLUMNS` columns come from one
+    dot of a one-hot matrix with fac split into hi + mid + lo bf16 parts by
+    truncation: the parts hold disjoint bit ranges of one 24-bit mantissa, so
+    every partial sum is exact and the MXU's f32 sum restores fac in any
+    order. Every `_XLU_EVERY`-th block comes from lane permutes, so the MXU and
+    the XLU share the work. The same bits as ``fac[:, c:c + 1]``."""
+    tp, n = fac.shape
+    hi, mid, lo = split3(fac * _UP)
+    kp = pl.cdiv(3 * n, _LANES) * _LANES
+    split = jnp.concatenate([hi, mid, lo, jnp.zeros((tp, kp - 3 * n), BF16)], axis=1)
+    width = _MXU_COLUMNS * _LANES
+    part = jax.lax.broadcasted_iota(jnp.int32, (kp, width), 0)
+    block_col = jax.lax.broadcasted_iota(jnp.int32, (kp, width), 1) // _LANES
+    index = {c: i for i, c in enumerate(order)}
+    block = {}
+
+    def column(c):
+        i = index[c]
+        first = i - i % _MXU_COLUMNS
+        if (i // _MXU_COLUMNS) % _XLU_EVERY == 0:
+            return fac[:num_tokens, c : c + 1]
+        if first not in block:
+            want = jnp.zeros_like(block_col)
+            for k, col in enumerate(order[first : first + _MXU_COLUMNS]):
+                want = jnp.where(block_col == k, col, want)
+            one = ((part < 3 * n) & (part % n == want)).astype(BF16)
+            block.clear()
+            block[first] = jnp.dot(split, one, preferred_element_type=F32)
+        k = i - first
+        return block[first][:num_tokens, k * _LANES : (k + 1) * _LANES] * _DOWN
+
+    return column
+
+
 @functools.cache
 def _call(
     num_q_heads: int,
@@ -317,11 +383,16 @@ def _call(
         fac_ref[:, :T] = weight.reshape(rows, T)
         fac = fac_ref[...].T  # [tp, rows]: a weight column per (rank, head)
         hadamard = had_ref[...]
+        if T >= _MXU_MIN_TOKENS:
+            column = lane_columns(
+                fac, T, [r * local + h for h in range(local) for r in range(num_parts)]
+            )
+        else:
+            column = lambda c: fac[:T, c : c + 1]  # noqa: E731
         for h in range(local):
             merged = None
             for r in range(num_parts):
-                col = r * local + h
-                term = part_o[r, h].astype(F32) * fac[:T, col : col + 1]
+                term = part_o[r, h].astype(F32) * column(r * local + h)
                 merged = term if merged is None else merged + term
             o = jnp.dot(merged.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D : (h + 1) * D] = (o * (1.0 / D)).astype(BF16)
@@ -336,6 +407,10 @@ def _call(
         + T * local * D * 2
         + D * D * 2
     )
+    if T >= _MXU_MIN_TOKENS:  # `lane_columns`' split, one-hot and dot block
+        kp = pl.cdiv(3 * rows, _LANES) * _LANES
+        width = _MXU_COLUMNS * _LANES
+        vmem_bytes += tp * kp * 2 + kp * width * 2 + tp * width * 4
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((T, local * D), BF16),

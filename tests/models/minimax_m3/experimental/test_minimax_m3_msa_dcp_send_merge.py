@@ -314,3 +314,39 @@ def test_tight_vmem_applies(monkeypatch):
     assert not msa_dcp_send_merge.tight_vmem_applies(16)
     assert msa_dcp_send_merge.spec("x", N, pairs=True).tight_vmem
     assert not msa_dcp_send_merge.spec("x", N, tight_vmem=False).tight_vmem
+
+
+@pytest.mark.parametrize("rows", [40, 64])
+def test_lane_columns_same_bits(rows):
+    """Every weight column comes back broadcast along the lanes with its exact
+    bits, through the one-hot dot or the lane permutes: weights 0, 1, the
+    smallest normal and random ones in between (pairs: 40 columns, raw: 64)."""
+    rng = np.random.default_rng(rows)
+    tp = 256
+    fac = np.exp(rng.uniform(-87.0, 0.0, (tp, rows))).astype(np.float32)
+    fac[0] = 0.0
+    fac[1] = 1.0
+    fac[2] = np.finfo(np.float32).tiny
+    order = [r * 8 + h for h in range(8) for r in range(rows // 8)]
+
+    def broadcast(f):
+        column = msa_dcp_send_merge.lane_columns(f, tp - 16, order)
+        return jnp.stack([column(c) * jnp.ones((1, 128), jnp.float32) for c in order])
+
+    got = np.asarray(jax.jit(broadcast)(jnp.asarray(fac)))
+    want = np.broadcast_to(fac[: tp - 16, order].T[:, :, None], got.shape)
+    np.testing.assert_array_equal(got, want)
+
+
+def test_split3_sums_back_in_any_order():
+    """The three bf16 parts of a scaled weight restore it exactly whatever
+    order the MXU adds them in (round-to-nearest parts do not: hi + lo can
+    span 25 bits when hi rounds up to a power of two)."""
+    rng = np.random.default_rng(0)
+    w = np.exp(rng.uniform(-87.0, 0.0, 200_000)).astype(np.float32)
+    w = np.concatenate([w, [0.0, 1.0, np.finfo(np.float32).tiny]]).astype(np.float32)
+    up = w * np.float32(2.0**64)
+    parts = msa_dcp_send_merge.split3(jnp.asarray(up))
+    hi, mid, lo = (np.asarray(p, np.float32) for p in parts)
+    for a, b, c in ((hi, mid, lo), (hi, lo, mid), (mid, lo, hi)):
+        np.testing.assert_array_equal((a + b) + c, up)
