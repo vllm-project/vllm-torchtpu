@@ -5300,14 +5300,33 @@ def test_precompile_timed_and_sample_tokens_share_dynamo_trace():
     assert counter.frame_count == 1
 
 
-def test_precompile_compute_selected_logits_includes_spec_verify_rows(monkeypatch):
-    """_precompile_compute_selected_logits widens row paddings for spec verify."""
-    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+@pytest.mark.parametrize(
+    ("method_name", "use_greedy_owner"),
+    [
+        ("_precompile_compute_selected_logits", False),
+        ("_precompile_compute_top_tokens", True),
+    ],
+)
+def test_precompile_selected_logits_includes_spec_verify_rows(
+    monkeypatch, method_name: str, use_greedy_owner: bool
+):
+    """Selected-logits precompile warms verify token buckets alongside req buckets."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _out: None)
 
-    monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
-
-    def _run(num_spec_tokens: int) -> list[tuple[int, int]]:
+    def _run(
+        *,
+        num_spec_tokens: int,
+        max_num_reqs: int,
+        num_reqs_paddings: list[int],
+        num_tokens_paddings: list[int],
+        mtp_prefill_only: bool = False,
+    ) -> list[tuple[int, int]]:
         seen: list[tuple[int, int]] = []
+
+        def _capture(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            seen.append((h.shape[0], idx.shape[0]))
+            return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
+
         runner = SimpleNamespace(
             model_config=SimpleNamespace(get_hidden_size=lambda: 16),
             speculative_config=(
@@ -5315,30 +5334,66 @@ def test_precompile_compute_selected_logits_includes_spec_verify_rows(monkeypatc
                 if num_spec_tokens > 0
                 else None
             ),
-            max_num_reqs=128,
-            num_reqs_paddings=[8, 16, 32, 64, 128],
-            num_tokens_paddings=[128, 512],
+            _mtp_prefill_only=mtp_prefill_only,
+            max_num_reqs=max_num_reqs,
+            num_reqs_paddings=num_reqs_paddings,
+            num_tokens_paddings=num_tokens_paddings,
             _hidden_states_dtype=torch.bfloat16,
             device=torch.device("cpu"),
             _precompile_timed=lambda _name: contextlib.nullcontext(),
-            compute_selected_logits=lambda h, idx: (
-                seen.append((h.shape[0], idx.shape[0])),
-                torch.zeros((idx.shape[0], 4), dtype=h.dtype),
-            )[1],
+            _greedy_head_owner=SimpleNamespace() if use_greedy_owner else None,
+            pcp_manager=None,
+            compute_selected_logits=_capture,
+            compute_selected_top_tokens=_capture,
         )
-        TPUModelRunner._precompile_compute_selected_logits(runner)
+        getattr(TPUModelRunner, method_name)(runner)
         return seen
 
-    seen_nospec = _run(0)
+    seen_nospec = _run(
+        num_spec_tokens=0,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+    )
     assert max(r for _, r in seen_nospec) == 128
     assert (512, 256) not in seen_nospec
     assert (512, 512) not in seen_nospec
 
-    seen_spec = _run(3)
-    assert (128, 128) in seen_spec
-    assert max(r for t, r in seen_spec if t == 128) == 128
-    assert (512, 256) in seen_spec
-    assert (512, 512) in seen_spec
+    seen_prefill_only = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+        mtp_prefill_only=True,
+    )
+    assert max(r for _, r in seen_prefill_only) == 128
+    assert (512, 512) not in seen_prefill_only
+
+    # K=2 with 128 max_num_reqs caps verify logits at 384 -> padded to 512.
+    seen_k2 = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+    )
+    assert (128, 128) in seen_k2
+    assert max(r for t, r in seen_k2 if t == 128) == 128
+    assert (512, 512) in seen_k2
+    assert (512, 256) not in seen_k2
+
+    # Non-power-of-2 max_num_reqs and token bucket (100, 384): K=2 -> 300 -> 384.
+    seen_non_pow2 = _run(
+        num_spec_tokens=2,
+        max_num_reqs=100,
+        num_reqs_paddings=[8, 16, 32, 64, 100],
+        num_tokens_paddings=[128, 384, 512],
+    )
+    assert (128, 100) in seen_non_pow2
+    assert (128, 128) in seen_non_pow2
+    assert max(r for t, r in seen_non_pow2 if t == 128) == 128
+    assert (384, 384) in seen_non_pow2
+    assert (512, 384) in seen_non_pow2
+    assert (512, 512) not in seen_non_pow2
 
 
 def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monkeypatch):
