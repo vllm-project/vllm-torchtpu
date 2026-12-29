@@ -21,6 +21,7 @@ instead of all 14 shapes sharing a single window and timing out.
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu.core import intake_gate
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 
 
@@ -31,6 +32,15 @@ class TpuMultiprocExecutor(MultiprocExecutor):
 
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
+
+    # The engine core's waits on these futures open VLLM_TPU_ENGINE_INTAKE_GATE.
+    def execute_model(self, scheduler_output, non_block=False):
+        out = super().execute_model(scheduler_output, non_block=non_block)
+        return intake_gate.watch(out) if non_block else out
+
+    def sample_tokens(self, grammar_output, non_block=False):
+        out = super().sample_tokens(grammar_output, non_block=non_block)
+        return intake_gate.watch(out) if non_block else out
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()

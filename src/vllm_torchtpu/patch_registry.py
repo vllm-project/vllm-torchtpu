@@ -164,6 +164,10 @@ PATCHES = (
         "vllm_torchtpu.core.engine_switch_interval:set_engine_switch_interval",
         ("engine_core",),
     ),
+    # No-op unless VLLM_TPU_ENGINE_INTAKE_GATE. After the switch interval (its
+    # hand-over period) and before host_trace (whose `hash` span then wraps
+    # the gated hasher).
+    Patch("vllm_torchtpu.core.intake_gate:install_engine_core", ("engine_core",)),
     # Pass-through unless VLLM_TPU_KV_LOAD_STARTS_PER_STEP or kv_max_remote_pulls.
     Patch(
         "vllm_torchtpu.core.kv_load_pacing:apply_engine_core_pacing",

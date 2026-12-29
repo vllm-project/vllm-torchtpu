@@ -226,8 +226,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_ASYNC_PARSE_ONCE",
     "TPU_HOST_ENVS_FREEZE",
     "TPU_HOST_PIECEWISE_SHAPE_CACHE",
-    # Engine-core host knobs (GIL switch interval).
+    # Engine-core host knobs (GIL switch interval, request intake gate).
     "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US",
+    "VLLM_TPU_ENGINE_INTAKE_GATE",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",

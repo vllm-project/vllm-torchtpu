@@ -444,6 +444,7 @@ if TYPE_CHECKING:
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
     TPU_SAMPLER_TOPP_LOGIT_SEARCH: bool = False
     VLLM_TPU_ENGINE_SWITCH_INTERVAL_US: int = 0
+    VLLM_TPU_ENGINE_INTAKE_GATE: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
 
 
@@ -2920,6 +2921,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default 5 ms unchanged; 500 cuts GIL contention from arriving prompts).
     "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US": env_nonnegative_int(
         "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US", 0
+    ),
+    # The engine core's input thread prepares arriving requests only while
+    # the busy loop waits for the workers (core/intake_gate.py). Exact.
+    "VLLM_TPU_ENGINE_INTAKE_GATE": env_bool(
+        "VLLM_TPU_ENGINE_INTAKE_GATE", default=False
     ),
     # The bounded one-hot MoE permute/unpermute kernels also take token counts
     # past 256 that are whole bf16 sublane tiles (multiples of 16), not only

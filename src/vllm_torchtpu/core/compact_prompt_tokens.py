@@ -36,6 +36,8 @@ the KV connectors and the scheduler read it). Off: nothing is patched.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 
 from vllm_torchtpu import envs
@@ -48,6 +50,8 @@ _ATTR = "_tpu_prompt_token_ids_np"
 # slices the engine core's busy loop can take it back within its switch
 # interval instead of waiting out the whole prompt (~28 ns per token).
 _SLICE_TOKENS = 8192
+# Called after every slice but the last; core/intake_gate.py sets it.
+between_slices: Callable[[], None] | None = None
 
 
 def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
@@ -60,6 +64,8 @@ def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
         for start in range(0, len(arr), _SLICE_TOKENS):
             stop = start + _SLICE_TOKENS
             arr[start:stop] = token_ids[start:stop]
+            if between_slices is not None and stop < len(arr):
+                between_slices()
     except (OverflowError, TypeError, ValueError):
         return None
     arr.flags.writeable = False
