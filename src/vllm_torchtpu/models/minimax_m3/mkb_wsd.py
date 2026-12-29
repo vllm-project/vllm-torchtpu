@@ -30,7 +30,9 @@ Each call computes the step's tables itself (mkb.prologue, DCP 4) from the step 
 
 Per-T form TPU_MINIMAX_M3_MK_WSD_FORM "<T>=<field>:<field>...;..." over DEFAULT_FORMS, fields: pre=<bar|nobar[+q]|->
 (ws_dcp4 stage_pre), ows=<0|1> (o_w in the attention scope), s<slots>, rc<rows> (routed row chunk, 0 = one chunk),
-ka=<knobs> (Kernel A phase layout), sc=<EP scope>, ar=<AR form>, ovl=<routed schedule knobs, "+"-joined>. Same bits for every choice (the knobs move buffers
+ka=<knobs> (Kernel A phase layout), sc=<EP scope>, ar=<AR form>, ovl=<routed schedule knobs, "+"-joined>, mb<rows> (the routed
+stream's largest row bucket, a multiple of 16: fewer bucket bodies in the stream loop, a group past it streams its expert
+once per mb rows; 0 = the plan's cap). Same bits for every choice (the knobs move buffers
 and copies only); the numerics are the per-layer dcp4 MK chain's (mkb.dcp4_layer.layers_dcp4: tests compare bitwise).
 """
 
@@ -72,6 +74,7 @@ class WsdForm:
     scope: str = EP_SCOPE  # EP routed scope (MKB_EP_SCOPE form; "+c<rows>" = stream chunk)
     ar: str = AR           # Kernel A AR form
     ovl: str = OVERLAP     # the routed region's schedule knobs (ep_routed.overlap_knobs; same bits for every set)
+    mb: int = 0            # the routed stream's largest row bucket (EpGeom.max_bucket; 0 = the plan's own cap)
 
 
 # W1 TPU (exos j-2c535444, L8, ctx 40-200k): T96 / T128 nobar+q (WSN) 288 / 308 us per layer; T192 one routed chunk +
@@ -144,6 +147,8 @@ def forms(spec: str | None = None) -> dict:
                 kw["ar"] = fld[3:]
             elif fld.startswith("ovl="):
                 kw["ovl"] = fld[4:].replace("+", ",")
+            elif fld.startswith("mb") and fld[2:].isdigit():
+                kw["mb"] = int(fld[2:])
             elif fld.startswith("rc") and fld[2:].isdigit():
                 kw["rc"] = int(fld[2:])
             elif fld.startswith("s") and fld[1:].isdigit():
@@ -271,7 +276,8 @@ def call_body(c: WsdCfg, tab=None):
             num_experts=c.num_experts, local=c.local, nq=int(qkv.shape[1]), gate_dtype=gate.dtype,
             sw_dtype=w1s[0].dtype, scale_pairs=o["s13"].dtype == I32, rank_axis=c.axis, chunk=c.chunk, slots=f.slots,
             ar=f.ar, interpret=c.interpret, scope=f.scope, row_chunk=f.rc if 0 < f.rc < t else None, ka_scope=f.ka,
-            groups=c.groups, num_moves=c.num_moves, refine=c.refine, routed_scale=c.routed_scale, eps=c.eps)
+            groups=c.groups, num_moves=c.num_moves, refine=c.refine, routed_scale=c.routed_scale, eps=c.eps,
+            max_bucket=f.mb or None)
         moves = o["moves"] if c.num_moves else jnp.zeros((int(o["w13"].shape[0]), 2), I32)
         row = lambda xs: [x.reshape(1, -1).astype(F32) for x in xs]  # noqa: E731  (small per-layer rows, f32)
         ep_ops = dict(nw=r3_arg(o["norms"]), bias=r3_arg(o["bias"]), s1=row(o["s1"]), s2=row(o["s2"]),
@@ -529,6 +535,8 @@ def form_refusals(fm: Mapping[int, WsdForm], buckets, num_moves: int) -> list[st
             out.append(f"MODE=ws ATTN_KIND=dcp4: T{b} Kernel A phase layout {f.ka!r} has o (the program holds it)")
         if b % 16:
             out.append(f"MODE=ws ATTN_KIND=dcp4: T{b} is not whole 16-row tiles (the fp4 write)")
+        if f.mb and (f.mb % 16 or f.mb > 128):
+            out.append(f"MODE=ws ATTN_KIND=dcp4: T{b} stream max bucket mb{f.mb} (a multiple of 16, at most 128)")
     return out
 
 

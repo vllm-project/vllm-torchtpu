@@ -168,6 +168,10 @@ def test_forms_and_refusals():
     assert fm[256].rc == 0 and fm[256].scope.endswith("c1024") and fm[96].pre == "nobar+q"
     assert mkb_wsd.form_refusals(fm, (96, 192), num_moves=16)  # rc96 at T192 with moves
     assert not mkb_wsd.form_refusals(fm, (96, 128, 256), num_moves=16)
+    fmb = mkb_wsd.forms("96=ovl=a+d:mb64;128=ovl=a+d:mb64")
+    assert fmb[96].mb == 64 and fmb[128].ovl == "a,d" and fmb[192].mb == 0 and mkb_wsd.WsdForm().mb == 0
+    assert not mkb_wsd.form_refusals(fmb, (96, 128, 192), num_moves=16)
+    assert mkb_wsd.form_refusals(mkb_wsd.forms("96=mb40"), (96,), num_moves=16)  # not whole 16-row tiles
     env = {"TPU_MINIMAX_M3_MK_BACKBONE": "1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE": "ws",
            "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": "dcp4", "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE": "1",
            "TPU_SHAPE_VARIANTS_STRICT_KEY": "1", "TPU_MINIMAX_M3_NORM_STACK": "1",

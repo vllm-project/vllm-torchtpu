@@ -70,7 +70,8 @@ SHARD = {"kv", "idx", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "wq", "sq"}
 
 
 @functools.lru_cache(maxsize=None)
-def _run(t, nl_total, nl, negctl=False, seed=0, pre="", listed=False, aux=(), valid=None, kw=()):
+def _run(t, nl_total, nl, negctl=False, seed=0, pre="", listed=False, aux=(), valid=None, kw=(), mb=None,
+         ovl="a,b2,d"):
     """pre: MKB_WSD_STAGE_PRE for the ws program (the caller sets the env; part of the cache key). listed: the served
     per-layer form (kv / idx / scale page lists, refswitch); aux: aux_rows (the reference residual after each of
     those layers is appended to the outputs); valid: the real row count (Kernel A's row mask, both arms); kw: extra
@@ -137,7 +138,8 @@ def _run(t, nl_total, nl, negctl=False, seed=0, pre="", listed=False, aux=(), va
             st = lambda k, f=lambda x: x: jnp.stack([f(W(k, l)) for l in range(L)])  # noqa: E731
             ep = ws_dcp4.ep_stage_dcp4(t, n=N, h=H, f=F, e=E, is2=2 * IS, num_experts=E, local=LOCAL, nq=NQ,
                                        gate_dtype=BF16, sw_dtype=E4M3, scale_pairs=False, chunk=F, slots=3,
-                                       interpret=True, scope=T.SC, row_chunk=rc if rc < t else None, ka_scope=T.KA)
+                                       interpret=True, scope=T.SC, row_chunk=rc if rc < t else None, ka_scope=T.KA,
+                                       max_bucket=mb)
             ep_ops = dict(nw=st("norm_w", lambda x: x.reshape(1, H).astype(F32)),
                           bias=st("bias", lambda x: x.reshape(1, E).astype(F32)),
                           s1=st("sh_s1", lambda x: x[0].reshape(1, -1).astype(F32)),
@@ -161,7 +163,7 @@ def _run(t, nl_total, nl, negctl=False, seed=0, pre="", listed=False, aux=(), va
                 extra = {}
             got = ws_dcp4.ws_dcp4_call(
                 plan, (sl, bt, cu), d["qkv"], d["res"], d["cos_sin"], st("qkt"), *caches, *oproj, me,
-                dr, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ovl="a,b2,d", interpret=True, negctl=negctl,
+                dr, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ovl=ovl, interpret=True, negctl=negctl,
                 aux_rows=aux, valid=valid, **dict(kw), **extra)
             if listed:
                 got = (got[0], got[1], jnp.stack(got[2]), jnp.stack(got[3]), jnp.stack(got[4]), *got[5:])
@@ -218,6 +220,19 @@ def test_ws_dcp4_listed_matches_chain(t, L, nl, pre, ows):
     a, b = _run(t, L, nl, pre=pre + str(ows), listed=True, aux=(1,), valid=t - 16,
                 kw=(("stage_pre", pre), ("ow_scoped", ows)))
     assert len(a) == len(b) == 6
+    assert np.isfinite(a[0].astype(np.float32)).all() and np.abs(a[0].astype(np.float32)).max() > 0
+    bad = _diff(a, b)
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("t,L,nl,mb,ovl", [(96, 4, 2, 64, "a,d"), (128, 4, 2, 64, "a,d"), (96, 4, 2, 16, "a,d"),
+                                            (128, 4, 2, 64, "a,h,d")])
+def test_ws_dcp4_max_bucket_matches_chain(t, L, nl, mb, ovl):
+    """WsdForm mb<rows> (EpGeom.max_bucket) with the c48 schedule ovl=a+d: fewer stream bucket bodies, groups past the
+    cap (mb16: every slab-crossing entry) split into more entries, each streaming its expert again: the same bits as
+    the default-plan chain. a,h,d (the c48 T128 form: shared expert right after the hit counts, so the stream loop gets
+    its own imem overlay region) too."""
+    a, b = _run(t, L, nl, mb=mb, ovl=ovl)
     assert np.isfinite(a[0].astype(np.float32)).all() and np.abs(a[0].astype(np.float32)).max() > 0
     bad = _diff(a, b)
     assert not bad, bad

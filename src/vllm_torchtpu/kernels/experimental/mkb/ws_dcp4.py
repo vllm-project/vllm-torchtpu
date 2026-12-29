@@ -606,10 +606,11 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
 def ep_stage_dcp4(t, *, n, h, f, e, is2, num_experts, local, nq, gate_dtype, sw_dtype, scale_pairs, rank_axis="x",
                   chunk=1536, slots=3, ar=None, interpret=False, scope=None, row_chunk=None, ka_scope=None,
                   qkvn_form=None, qkvn_late=True, groups=None, num_moves=0, refine=0, routed_scale=2.0,
-                  eps=1e-6):
+                  eps=1e-6, max_bucket=None):
     """The EpMoe of ws_dcp4_call: dcp4_layer.ep_tail's stage (skip_padded) with Kernel A's phase layout minus "o"
     (ka_scope_ws). Default no redundant experts (groups = local, num_moves 0); served rx2: groups = local + slots,
-    num_moves / refine of the layer's replica-moves table (ep_layer.ep_stage: one routed row chunk)."""
+    num_moves / refine of the layer's replica-moves table (ep_layer.ep_stage: one routed row chunk). max_bucket: the
+    routed stream's largest row bucket (EpGeom.max_bucket; None = the plan's cap), same bits."""
     if qkvn_form is None:
         qkvn_form = ep_layer.serving_qkvn_form(t, nq, h)
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
@@ -619,5 +620,5 @@ def ep_stage_dcp4(t, *, n, h, f, e, is2, num_experts, local, nq, gate_dtype, sw_
                              gate_dtype=gate_dtype,
                              sw_dtype=sw_dtype, nq=nq, qkvn_eps=1e-6, scale_pairs=scale_pairs, refine=refine,
                              skip_padded=True, hier=form, interpret=interpret, scope=scope, qkvn_late=qkvn_late,
-                             row_chunk=row_chunk,
+                             row_chunk=row_chunk, max_bucket=max_bucket,
                              ka_scope="+".join(sorted(ka_scope_ws(ka_scope, t))), qkvn_form=qkvn_form)

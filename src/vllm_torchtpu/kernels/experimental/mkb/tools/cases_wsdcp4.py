@@ -192,7 +192,8 @@ def mkb_ws_dcp4_srv(t, cfg):
     refswitch per DMA), the other weights as served-layout stacks (mkb_layout / norm stacks), the call's first layer as
     an operand (base), WSD_L layers per call (default 4), period WSD_NL. Per-T knobs: WSD_PRE (MKB_WSD_STAGE_PRE form, "<T>=<knobs>;*=<knobs>"), WSD_OWS (o_w in the
     attention scope, 0 / 1), WSD_RE (redundant slots per rank: 2 = served c48 rx2, cases.ep_moves' moves table,
-    refine 1; needs one routed row chunk), WSD_AUX (aux rows, "+"-joined layer offsets; default "0"), WSD_KA, plus
+    refine 1; needs one routed row chunk), WSD_AUX (aux rows, "+"-joined layer offsets; default "0"), WSD_KA, WSD_MB (stream
+    max row bucket, WsdForm mb), WSD_OVL (routed schedule knobs, WsdForm ovl; default a+b2+d), plus
     cases_dcp4's MKB_L_SLOTS / MKB_L_RC / MKB_L_SCOPE / MKB_L_AR."""
     L, nl, _ = _knobs()
     assert L % nl == 0 and nl % 2 == 0, (L, nl)
@@ -203,6 +204,8 @@ def mkb_ws_dcp4_srv(t, cfg):
     ows = int(K._per_t(os.environ.get("WSD_OWS", ""), t, "0"))
     re_ = int(K._per_t(os.environ.get("WSD_RE", ""), t, "0"))
     aux = tuple(int(x) for x in os.environ.get("WSD_AUX", "0").split("+") if x)
+    mb = int(K._per_t(os.environ.get("WSD_MB", ""), t, "0"))  # the stream's max row bucket (WsdForm mb)
+    ovl = K._per_t(os.environ.get("WSD_OVL", ""), t, "a,b2,d").replace("+", ",")  # routed schedule (WsdForm ovl)
     g_ = K.EP_LOCAL + re_
     ops = [by[n] for n in SHARED]
     own = ("kv", "idx", "wo", "so")
@@ -244,7 +247,7 @@ def mkb_ws_dcp4_srv(t, cfg):
             t, n=n, h=h, f=K.EP_F, e=gate.shape[1], is2=S("sh_w1").shape[2], num_experts=K.EP_E, local=K.EP_LOCAL,
             nq=K.NQ, gate_dtype=gate.dtype, sw_dtype=S("sh_w1").dtype, scale_pairs=S("s13").dtype == I32, chunk=1536,
             slots=k["slots"], ar=k["ar"], interpret=cfg.interpret, scope=k["scope"],
-            row_chunk=k["rc"] if k["rc"] < t else None, ka_scope=k["ka"],
+            row_chunk=k["rc"] if k["rc"] < t else None, ka_scope=k["ka"], max_bucket=mb or None,
             **(dict(groups=g_, num_moves=o["moves_stk"].shape[1] // 2, refine=1) if re_ else {}))
         ep_ops = dict(nw=r("norm_w"), bias=r("bias"), s1=r("sh_s1"), s2=r("sh_s2"), gate=gate, w1s=S("sh_w1"),
                       w2s=S("sh_w2"), w13=S("w13"), s13=S("s13"), w2=S("w2"), s2e=S("s2"),
@@ -256,7 +259,7 @@ def mkb_ws_dcp4_srv(t, cfg):
         for _call in range(int(os.environ.get("WSD_CALLS", "1"))):  # WSD_CALLS: the served step's repeated calls
             q2, r2, kv, idx, sc, *ax = ws_dcp4.ws_dcp4_call(
                 plan, meta, q2, r2, o["cos_sin"], S("qkt"), kv, idx, sc, wo, so, me, dr, ep_ops,
-                nxt_ops, period=period, geom=dcp4_layer.Dcp4Geom(t=t, h=h), ep=ep, ar_tab=tab, ovl="a,b2,d",
+                nxt_ops, period=period, geom=dcp4_layer.Dcp4Geom(t=t, h=h), ep=ep, ar_tab=tab, ovl=ovl,
                 interpret=cfg.interpret, aux_rows=aux, valid=jnp.int32(t), stage_pre=pre, ow_scoped=ows,
                 base=jnp.zeros((1,), I32))
         out = {"qkv": q2, "residual": r2, **({"aux": ax[0]} if ax else {})}
