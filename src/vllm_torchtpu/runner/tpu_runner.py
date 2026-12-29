@@ -262,6 +262,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    TPUModelRunnerOutput,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
@@ -4554,7 +4555,9 @@ class TPUModelRunner(GPUModelRunner):
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            with padded_embeddings(valid_rows):
+            with padded_embeddings(
+                valid_rows, upload=lambda host: stage_h2d_upload(self, host)
+            ):
                 inputs_embeds = self.model.embed_input_ids(
                     input_ids,
                     multimodal_embeddings=mm_embeds,
@@ -6918,7 +6921,7 @@ class TPUModelRunner(GPUModelRunner):
                     pooler_output.extend(out)
 
         with self._stage_timing.host_stage("output_assembly"):
-            model_runner_output = ModelRunnerOutput(
+            model_runner_output = TPUModelRunnerOutput(
                 req_ids=req_ids,
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
                 logprobs=None,  # Filled in AsyncTPUModelRunnerOutput get_output
@@ -6929,10 +6932,9 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
+                # Read by SrptPrefillScheduler.update_from_output.
+                other_rank_decoding=self._dp_step_other_decode,
             )
-            # Read by SrptPrefillScheduler.update_from_output.
-            # pyrefly: ignore[missing-attribute]
-            model_runner_output.other_rank_decoding = self._dp_step_other_decode
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -7087,8 +7089,9 @@ class TPUModelRunner(GPUModelRunner):
             self.model_adapter.bind_model(model)
         if self.lora_config is not None:
             self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
-        self._dp_vocab_logits = dp_vocab_parallel.check_layers_sharded_over_dp(
-            self.model
+        dp_vocab_layers = dp_vocab_parallel.check_layers_sharded_over_dp(self.model)
+        self._dp_vocab_logits = dp_vocab_layers and dp_vocab_parallel.shards_lm_head(
+            self.vllm_config
         )
         # Only compute_selected_logits is padded to the DP-wide row count; a
         # layout that selects the logits rows itself (context parallelism,
@@ -7179,6 +7182,23 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=torch.float32,
                         device=self.device,
                     )
+
+        # After the drafter: under speculative decoding, an embedding sharded
+        # over DP needs every engine to run each draft forward, which holds
+        # only for the drafts idle engines replay (`_dp_lockstep_sharded`).
+        if dp_vocab_layers and self.speculative_config is not None:
+            drafter = self.drafter
+            if not (
+                isinstance(drafter, (DFlashProposer, Eagle3Proposer))
+                and drafter._dp_lockstep_sharded()
+            ):
+                raise RuntimeError(
+                    "TPU_DP_VOCAB_PARALLEL: the embedding is sharded over all DP x "
+                    "TP ranks, which under speculative decoding needs a draft whose "
+                    "forwards idle DP engines replay (an EAGLE or MTP draft sharded "
+                    f"over the TP group); this {type(drafter).__name__} draft is "
+                    "not one. Unset TPU_DP_VOCAB_PARALLEL for this draft."
+                )
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
@@ -10577,7 +10597,12 @@ class TPUModelRunner(GPUModelRunner):
             # dead after the dynamo reset below — one throwaway program keeps
             # the region within budget for capture_model's full bucket ladder.
             num_tokens = min(num_tokens, self._backbone_token_paddings()[-1])
-            with self._profile_isolated_cache():
+            warmup = (
+                shape_variants.warmup()
+                if model_hooks(self).profile_in_warmup(self)
+                else contextlib.nullcontext()
+            )
+            with self._profile_isolated_cache(), warmup:
                 cc.compile_sizes = [num_tokens]
                 self._dummy_run(
                     num_tokens, self.num_reqs_max_model_len, self.max_num_blocks_per_req

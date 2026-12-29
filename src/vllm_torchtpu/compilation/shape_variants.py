@@ -45,6 +45,7 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import operator
 import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
@@ -159,6 +160,14 @@ def unsupported_reason(shape_env: Any, size: int) -> str | None:
     return None
 
 
+def _input_signature(value: Any) -> Any:
+    """One placeholder's dtype and dims, or its type if it is not a tensor."""
+    if not isinstance(value, torch.Tensor):
+        return type(value).__name__
+    dims = tuple("?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape)
+    return (str(value.dtype), dims)
+
+
 def _signature(graph: fx.GraphModule) -> tuple:
     """The submodule input list a handed-over runnable has to match.
 
@@ -166,16 +175,73 @@ def _signature(graph: fx.GraphModule) -> tuple:
     but a structural difference -- a split graph whose subgraph takes one chunk
     in one variant and two in another -- does not.
     """
+    return tuple(_input_signature(value) for value in _placeholder_values(graph))
 
-    def shape(value: Any) -> Any:
-        if not isinstance(value, torch.Tensor):
-            return type(value).__name__
-        dims = tuple(
-            "?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape
-        )
-        return (str(value.dtype), dims)
 
-    return tuple(shape(value) for value in _placeholder_values(graph))
+def _inputs(graph: fx.GraphModule) -> tuple:
+    """Every placeholder as (identity or None, signature).
+
+    A variant that uses more of the model than another -- say a weight
+    replica for a sequence-parallel bucket -- lifts more inputs, and its own
+    sizes, so the two input lists differ beyond position. What identifies an
+    input across traces is what Dynamo recorded for it: a tensor it lifted
+    (marked ``tensor_dict``) is named after its source, uniquely within the
+    graph (``L['self'].norm.weight`` -> ``l_self_modules_norm_parameters_
+    weight_``); a size is its expression in one root symbol, which the
+    trace's ShapeEnv bound to sources. A tensor with neither -- one a split
+    subgraph receives from the subgraph before it -- is identified only by its
+    position; a size with neither (unbacked, or in two symbols) is not.
+    """
+    shape_env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def entry(node: fx.Node) -> tuple:
+        value = _placeholder_value(node)
+        identity: tuple | None = None
+        if isinstance(value, torch.Tensor):
+            if "tensor_dict" in node.meta:
+                identity = ("tensor", node.name)
+        elif isinstance(value, torch.SymInt) and shape_env is not None:
+            expr = shape_env.replace(value.node.expr)
+            if len(expr.free_symbols) == 1:
+                (root,) = expr.free_symbols
+                sources = shape_env.var_to_sources.get(root, ())
+                if sources:
+                    names = frozenset(s.name for s in sources)
+                    identity = ("size", names, str(expr.subs(root, root_name)))
+        return (identity, _input_signature(value))
+
+    return tuple(entry(n) for n in graph.graph.nodes if n.op == "placeholder")
+
+
+def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
+    """Indices of the live graph's inputs that make up a handed graph's, or
+    None when the handed graph needs one the live graph does not have.
+
+    A size matches a live size of the same expression in a root bound to any
+    of the same sources: the handed trace's guards made those sources equal,
+    so any of them holds its value.
+    """
+    tensors = {key: i for i, (key, _) in enumerate(live) if key and key[0] == "tensor"}
+    sizes = [
+        (key[1:], i) for i, (key, _) in enumerate(live) if key and key[0] == "size"
+    ]
+    positional = iter([i for i, (key, _) in enumerate(live) if key is None])
+    picks = []
+    for key, signature in handed:
+        if key is None:
+            index = None if signature == "SymInt" else next(positional, None)
+        elif key[0] == "tensor":
+            index = tensors.get(key)
+        else:
+            index = next(
+                (i for (srcs, expr), i in sizes if srcs & key[1] and expr == key[2]),
+                None,
+            )
+        if index is None or live[index][1] != signature:
+            return None
+        picks.append(index)
+    return tuple(picks) if next(positional, None) is None else None
 
 
 def _symint_sources(graph: fx.GraphModule) -> tuple:
@@ -330,7 +396,8 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple, tuple]
+            tuple[str | None, str],
+            tuple[Callable[..., Any], tuple, tuple, tuple, tuple],
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -345,7 +412,7 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature, sources, exprs = found
+        runnable, signature, sources, exprs, inputs = found
         new_signature = _signature(graph)
         new_sources = _symint_sources(graph)
         if signature == new_signature and sources == new_sources:
@@ -398,6 +465,20 @@ class BucketExecutables:
                     )
 
                 return adapted
+        # A variant that uses more of the model (a sequence-parallel bucket's
+        # weight replicas) lifts more inputs: pick the handed graph's by name.
+        # Lists of one length that the checks above refused differ for real.
+        picks = (
+            _pick_inputs(inputs, _inputs(graph))
+            if len(new_signature) > len(signature)
+            else None
+        )
+        if picks is not None:
+            if len(picks) == 1:
+                (index,) = picks
+                return lambda *args: runnable(args[index])
+            pick = operator.itemgetter(*picks)
+            return lambda *args: runnable(*pick(args))
         diff = (
             f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
             if signature == new_signature
@@ -405,9 +486,10 @@ class BucketExecutables:
         )
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
-            f"inputs differ ({diff}). The "
-            "graph is split, so its subgraph boundaries move with the "
-            "specialization and a bucket cannot be handed between traces. "
+            f"inputs differ ({diff}). The live graph may take more inputs "
+            "than the handed one, but not fewer. If the graph is split, its "
+            "subgraph boundaries move with the specialization and a bucket "
+            "cannot be handed between traces. "
             "The split comes from compilation_config.splitting_ops "
             "(boundaries declared by the model's config hook or the "
             "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
@@ -426,6 +508,7 @@ class BucketExecutables:
             _signature(graph),
             _symint_sources(graph),
             _symint_exprs(graph),
+            _inputs(graph),
         )
 
     def needs_retrace(self, size: int) -> bool:
@@ -692,6 +775,8 @@ def defer(backend: Any) -> None:
     assert _deferred is not None and _session is not None
     shape_env = trace_shape_env(backend.graph)
     placeholder = _placeholder_runnable(backend.graph, backend.sym_shape_indices)
+    # RangeEntry uses slots=True in vLLM v0.35+, so store per-range modes on backend.
+    deferred_modes: dict[Any, str] = {}
     for entry in backend.range_entries.values():
         if entry.compiled:
             continue
@@ -703,16 +788,17 @@ def defer(backend: Any) -> None:
         )
         if subgraph_bucket is not None and subgraph_bucket in _deferred.accepted:
             # An earlier trace builds it; hand it over, as runnable_for does.
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
         elif size is None or unsupported_reason(shape_env, size) is None:
-            entry._tpu_deferred = "compile"
+            deferred_modes[entry.compile_range] = "compile"
             if subgraph_bucket is not None:
                 _deferred.accepted.add(subgraph_bucket)
         else:
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
             _session.refused.add(size)
         entry.runnable = placeholder(size)
         entry.compiled = True
+    backend._tpu_deferred = deferred_modes
     backend._tpu_trace = _session.traces
     # Which compiled module this trace belongs to, when the model routes
     # buckets to several (compilation/bucket_filter); None otherwise.
