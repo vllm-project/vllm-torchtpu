@@ -80,6 +80,16 @@ def _tag(eps: float) -> str:
     return float(eps).hex().replace(".", "_").replace("+", "p").replace("-", "m")
 
 
+def _after(x: jax.Array, dep: jax.Array) -> jax.Array:
+    return jax.lax.optimization_barrier((x, dep))[0]
+
+
+def after() -> Any:
+    """``(x, dep) -> x``, released only once ``dep`` exists: ``dep``'s
+    producer runs before ``x``'s consumers, which XLA may otherwise reorder."""
+    return _get("after", lambda: (_after, lambda x, dep: torch.empty_like(x)))
+
+
 def rope_rows() -> Any:
     """``(cos_sin_cache, positions) -> [T, rotary_dim]`` FP32 rows, clamped."""
     blocked = envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER
