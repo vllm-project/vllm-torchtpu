@@ -2071,7 +2071,12 @@ class KVCacheManager:
             and side_caches.index_pools
             and hasattr(kv_connector, "set_companion_kv_caches")
         ):
-            kv_connector.set_companion_kv_caches(side_caches.index_pools)
+            kv_connector.set_companion_kv_caches(
+                side_caches.index_pools,
+                owner_names=[
+                    owner.main_attn_layer_name for owner in side_caches.owners
+                ],
+            )
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no

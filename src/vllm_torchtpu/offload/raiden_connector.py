@@ -533,15 +533,22 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # before register_kv_caches so they register and fence atomically
             # with the parent KV pool.
             self._companion_kv_caches: list[torch.Tensor] = []
+            self._companion_owner_names: tuple[str, ...] | None = None
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
 
     def set_companion_kv_caches(
-        self, companion_tensors: Iterable[torch.Tensor]
+        self,
+        companion_tensors: Iterable[torch.Tensor],
+        *,
+        owner_names: Iterable[str] | None = None,
     ) -> None:
         """Bind side-tensor companion pools before `register_kv_caches`."""
         self._companion_kv_caches = list(companion_tensors)
+        self._companion_owner_names = (
+            None if owner_names is None else tuple(owner_names)
+        )
 
     # -- scheduler-side hooks ----------------------------------------------
     def reset_cache(self) -> bool | None:
@@ -656,9 +663,9 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
         companion_specs = getattr(spec, "companion_pool_specs", ())
         expected_companions = [
-            (comp.name, comp.per_kernel_page_shape, comp.dtype)
+            (comp.name, owner_name, comp.per_kernel_page_shape, comp.dtype)
             for comp in companion_specs
-            for _ in range(comp.count)
+            for owner_name in comp.owner_names
         ]
         companions = list(getattr(self, "_companion_kv_caches", ()))
         if len(companions) != len(expected_companions):
@@ -667,29 +674,43 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 f"{len(expected_companions)} companion side-tensor pools, got "
                 f"{len(companions)}"
             )
+        provided_owner_names = getattr(self, "_companion_owner_names", None)
+        if provided_owner_names is not None:
+            expected_owner_names = tuple(
+                owner_name for _, owner_name, _, _ in expected_companions
+            )
+            if provided_owner_names != expected_owner_names:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: companion side-tensor owner "
+                    f"order mismatch: expected {expected_owner_names}, got "
+                    f"{provided_owner_names}"
+                )
         if expected_companions:
             factor = getattr(spec, "device_block_size_factor", 1)
             seen_companion_ptrs: set[int] = set()
-            for idx, (comp_tensor, (comp_name, comp_shape, comp_dtype)) in enumerate(
-                zip(companions, expected_companions, strict=True)
-            ):
+            for idx, (
+                comp_tensor,
+                (comp_name, owner_name, comp_shape, comp_dtype),
+            ) in enumerate(zip(companions, expected_companions, strict=True)):
                 if comp_tensor.dtype != comp_dtype:
                     raise ValueError(
                         f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
-                        f"expected dtype {comp_dtype}, got {comp_tensor.dtype}"
+                        f"({owner_name!r}) expected dtype {comp_dtype}, got "
+                        f"{comp_tensor.dtype}"
                     )
                 if tuple(comp_tensor.shape[1:]) != comp_shape:
                     raise ValueError(
                         f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
-                        f"expected per-page shape {comp_shape}, got "
+                        f"({owner_name!r}) expected per-page shape {comp_shape}, got "
                         f"{tuple(comp_tensor.shape[1:])}"
                     )
                 expected_pages = num_blocks * factor
                 if comp_tensor.shape[0] != expected_pages:
                     raise ValueError(
                         f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
-                        f"expected {expected_pages} pages (num_blocks={num_blocks} * "
-                        f"factor={factor}), got {comp_tensor.shape[0]}"
+                        f"({owner_name!r}) expected {expected_pages} pages "
+                        f"(num_blocks={num_blocks} * factor={factor}), got "
+                        f"{comp_tensor.shape[0]}"
                     )
                 storage = comp_tensor.untyped_storage()
                 ptr = storage.data_ptr()
@@ -700,7 +721,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 ):
                     raise ValueError(
                         f"TPURaidenOffloadingConnector: companion {comp_name!r}[{idx}] "
-                        "must own a distinct backing storage"
+                        f"({owner_name!r}) must own a distinct backing storage"
                     )
                 seen_companion_ptrs.add(ptr)
                 storage_bytes = storage.nbytes()

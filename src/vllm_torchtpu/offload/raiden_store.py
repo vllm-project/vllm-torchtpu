@@ -85,7 +85,7 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1775,9 +1775,36 @@ class CompanionPoolSpec:
     """Per-kernel-page geometry of a side-tensor pool keyed on parent block IDs."""
 
     name: str
-    count: int
+    owner_names: tuple[str, ...]
     per_kernel_page_shape: tuple[int, ...]
-    dtype: Any
+    dtype_name: str
+
+    def __post_init__(self) -> None:
+        if not self.owner_names:
+            raise ValueError(
+                f"CompanionPoolSpec {self.name!r} requires at least one owner name"
+            )
+        if len(set(self.owner_names)) != len(self.owner_names):
+            raise ValueError(
+                f"CompanionPoolSpec {self.name!r} has duplicate owner names: "
+                f"{self.owner_names}"
+            )
+
+    @property
+    def count(self) -> int:
+        return len(self.owner_names)
+
+    @property
+    def dtype(self) -> Any:
+        import torch
+
+        resolved = getattr(torch, self.dtype_name, None)
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(
+                f"CompanionPoolSpec {self.name!r} has unknown torch dtype "
+                f"{self.dtype_name!r}"
+            )
+        return resolved
 
     @property
     def bytes_per_kernel_page(self) -> int:
@@ -1790,8 +1817,19 @@ class CompanionPoolSpec:
         return self.count * self.bytes_per_scheduler_block_per_companion(factor)
 
 
-# Compressed keys of a QSA index page are packed in pairs along axis 2.
-_QSA_INDEX_POOL_PACKING = 2
+CompanionPoolSpecProvider = Callable[..., tuple[CompanionPoolSpec, ...]]
+_COMPANION_POOL_SPEC_PROVIDERS: dict[str, CompanionPoolSpecProvider] = {}
+_LAZY_COMPANION_PROVIDER_MODULES: dict[str, str] = {
+    "qwen4_exp_text": "vllm_torchtpu.models.qwen4_exp.config",
+    "qwen4_moe_text": "vllm_torchtpu.models.qwen4_exp.config",
+}
+
+
+def register_companion_pool_spec_provider(
+    model_type: str, provider: CompanionPoolSpecProvider
+) -> None:
+    """Register a model-owned companion side-tensor spec provider."""
+    _COMPANION_POOL_SPEC_PROVIDERS[model_type] = provider
 
 
 def resolve_companion_pool_specs(
@@ -1802,85 +1840,28 @@ def resolve_companion_pool_specs(
     device_block_size: int,
     skip_draft_kv: bool = False,
 ) -> tuple[CompanionPoolSpec, ...]:
-    """Derives companion side-tensor pool specs from runtime model and KV config.
-
-    Every geometry dimension (layer count, expansion factor, compressed-key
-    blocks per kernel page, head dimension) comes from runtime metadata rather
-    than hardcoded constants.
-    """
-    del kv_cache_config, device_block_size
+    """Derives companion side-tensor pool specs from a model-owned provider."""
     model_config = getattr(vllm_config, "model_config", None)
     hf_text_config = getattr(model_config, "hf_text_config", None)
     if model_config is None or hf_text_config is None:
         return ()
-
-    indexer_budget = getattr(hf_text_config, "indexer_budget", None)
-    compress_ratio = getattr(hf_text_config, "indexer_compress_ratio", None)
-    index_head_dim = getattr(hf_text_config, "indexer_head_dim", None)
-    max_model_len = getattr(model_config, "max_model_len", 0)
-    if (
-        not isinstance(indexer_budget, int)
-        or isinstance(indexer_budget, bool)
-        or not isinstance(compress_ratio, int)
-        or isinstance(compress_ratio, bool)
-        or not isinstance(index_head_dim, int)
-        or isinstance(index_head_dim, bool)
-        or not isinstance(max_model_len, int)
-        or isinstance(max_model_len, bool)
-        or indexer_budget <= 0
-        or compress_ratio <= 0
-        or index_head_dim <= 0
-        or max_model_len <= indexer_budget
-    ):
+    model_type = getattr(hf_text_config, "model_type", None)
+    if not isinstance(model_type, str):
         return ()
+    provider = _COMPANION_POOL_SPEC_PROVIDERS.get(model_type)
+    if provider is None and model_type in _LAZY_COMPANION_PROVIDER_MODULES:
+        import importlib
 
-    layer_types = getattr(hf_text_config, "layer_types", None)
-    if not isinstance(layer_types, (list, tuple)):
+        importlib.import_module(_LAZY_COMPANION_PROVIDER_MODULES[model_type])
+        provider = _COMPANION_POOL_SPEC_PROVIDERS.get(model_type)
+    if provider is None:
         return ()
-    target_qsa_layers = sum(
-        1 for lt in layer_types if lt in ("indexed_attention", "full_attention")
-    )
-    if target_qsa_layers <= 0:
-        return ()
-
-    draft_qsa_layers = 0
-    spec_config = getattr(vllm_config, "speculative_config", None)
-    if (
-        spec_config is not None
-        and getattr(spec_config, "method", None) == "mtp"
-        and not skip_draft_kv
-    ):
-        draft_layers = getattr(hf_text_config, "mtp_num_hidden_layers", None)
-        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
-            draft_layers = getattr(hf_text_config, "num_nextn_predict_layers", None)
-        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
-            draft_layers = 1
-        draft_qsa_layers = int(draft_layers)
-
-    total_layers = target_qsa_layers + draft_qsa_layers
-
-    tokens_per_pair = int(compress_ratio) * _QSA_INDEX_POOL_PACKING
-    if kernel_block_size <= 0 or kernel_block_size % tokens_per_pair != 0:
-        raise ValueError(
-            "TPURaidenOffloadingConnector: QSA companion index pool requires "
-            f"kernel_block_size ({kernel_block_size}) to be a positive multiple "
-            f"of compress_ratio * {_QSA_INDEX_POOL_PACKING} ({tokens_per_pair})"
-        )
-
-    import torch
-
-    per_kernel_page_shape = (
-        kernel_block_size // tokens_per_pair,
-        _QSA_INDEX_POOL_PACKING,
-        int(index_head_dim),
-    )
-    return (
-        CompanionPoolSpec(
-            name="qsa_index_pool",
-            count=total_layers,
-            per_kernel_page_shape=per_kernel_page_shape,
-            dtype=torch.bfloat16,
-        ),
+    return provider(
+        vllm_config,
+        kv_cache_config,
+        kernel_block_size=kernel_block_size,
+        device_block_size=device_block_size,
+        skip_draft_kv=skip_draft_kv,
     )
 
 
@@ -1989,12 +1970,21 @@ def derive_offload_namespace(
         material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
     if companion_specs:
         # Side-tensor companion arrays share the parent block ID; salt the
-        # namespace with their ordered geometry so entries never collide with
-        # layouts lacking companions or using a different companion shape.
+        # namespace with ordered owner names, geometry, dtype, byte widths,
+        # and expansion factor so entries never collide across layouts.
+        factor = device_block_size // kernel_block_size
         material_fields += (
             "tpu-raiden-offload-ns7-companions",
+            factor,
             tuple(
-                (spec.name, spec.count, spec.per_kernel_page_shape, str(spec.dtype))
+                (
+                    spec.name,
+                    spec.owner_names,
+                    spec.per_kernel_page_shape,
+                    spec.dtype_name,
+                    spec.bytes_per_kernel_page,
+                    spec.total_bytes_per_scheduler_block(factor),
+                )
                 for spec in companion_specs
             ),
         )
@@ -2499,10 +2489,10 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             per_block_shape = (block_major_contract.fragment_count,) + per_block_shape
             bytes_per_kernel_block = block_major_contract.bundle_row_bytes
 
-        expected_companions: list[tuple[str, tuple[int, ...], Any]] = [
-            (spec.name, spec.per_kernel_page_shape, spec.dtype)
+        expected_companions: list[tuple[str, str, tuple[int, ...], Any]] = [
+            (spec.name, owner_name, spec.per_kernel_page_shape, spec.dtype)
             for spec in self._companion_pool_specs
-            for _ in range(spec.count)
+            for owner_name in spec.owner_names
         ]
         if expected_companions:
             assert block_major_contract is None, (
@@ -2558,7 +2548,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                 .view((num_kernel_blocks,) + per_block_shape)
             )
 
-        for kv_cache_tensor, (comp_name, comp_shape, comp_dtype) in zip(
+        for kv_cache_tensor, (comp_name, owner_name, comp_shape, comp_dtype) in zip(
             companion_kv_tensors, expected_companions, strict=True
         ):
             comp_bytes_per_kernel_block = (
@@ -2568,24 +2558,26 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             assert kv_cache_tensor.page_size_bytes == (
                 device_block_size_factor * comp_bytes_per_kernel_block
             ), (
-                f"companion {comp_name!r} canonical page size does not match "
-                f"kernel-row geometry: page={kv_cache_tensor.page_size_bytes}, "
+                f"companion {comp_name!r} ({owner_name!r}) canonical page size "
+                f"does not match kernel-row geometry: "
+                f"page={kv_cache_tensor.page_size_bytes}, "
                 f"factor={device_block_size_factor}, "
                 f"kernel_row_bytes={comp_bytes_per_kernel_block}"
             )
             int8_view = kv_cache_tensor.tensor
             storage_bytes = int8_view.numel() * int8_view.element_size()
             assert storage_bytes % comp_bytes_per_kernel_block == 0, (
-                f"companion {comp_name!r} storage must contain whole physical "
-                f"kernel blocks: storage_bytes={storage_bytes}, "
+                f"companion {comp_name!r} ({owner_name!r}) storage must contain "
+                f"whole physical kernel blocks: storage_bytes={storage_bytes}, "
                 f"bytes_per_kernel_block={comp_bytes_per_kernel_block}"
             )
             num_kernel_blocks = storage_bytes // comp_bytes_per_kernel_block
             assert num_kernel_blocks == (
                 int8_view.shape[0] * device_block_size_factor
             ), (
-                f"companion {comp_name!r} geometry does not match physical "
-                f"kernel-block geometry: canonical={int8_view.shape[0]}, "
+                f"companion {comp_name!r} ({owner_name!r}) geometry does not "
+                f"match physical kernel-block geometry: "
+                f"canonical={int8_view.shape[0]}, "
                 f"factor={device_block_size_factor}, "
                 f"kernel_blocks={num_kernel_blocks}"
             )
@@ -2895,6 +2887,62 @@ def _ensure_writable_dir(path: str) -> None:
             f"TPURaidenOffloadingConnector: storage directory {path!r} is not "
             "writable by this process"
         )
+
+
+def _is_truthy_extra_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def _is_positive_finite_bytes(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, float):
+        return math.isfinite(value) and value > 0
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped.isdigit() and int(stripped) > 0
+    return False
+
+
+def has_storage_tier_configured(extra_config: Mapping[str, Any]) -> bool:
+    """Whether a storage tier is configured via resolve_storage_config precedence."""
+    return bool(
+        _storage_setting(extra_config, _STORAGE_PATH_KEY, envs.RAIDEN_STORAGE_PATH)
+    )
+
+
+def is_local_dram_raiden_offload_config(kv_transfer: Any) -> bool:
+    """Whether `kv_transfer` configures a local host-DRAM-only Raiden offloader.
+
+    Admits only explicit `TPURaidenOffloadingConnector` with `kv_role="kv_both"`,
+    a positive finite `cpu_bytes_to_use`, `blocks_per_chunk == 1`, `skip_draft_kv`
+    off, no `global_registry_address`, and no storage tier (checked via the same
+    extra-config and `RAIDEN_STORAGE_PATH` precedence as `resolve_storage_config`).
+    """
+    if (
+        kv_transfer is None
+        or getattr(kv_transfer, "kv_connector", None) != "TPURaidenOffloadingConnector"
+        or getattr(kv_transfer, "kv_role", None) != "kv_both"
+    ):
+        return False
+    extra = getattr(kv_transfer, "kv_connector_extra_config", None) or {}
+    if not isinstance(extra, Mapping):
+        return False
+    blocks_per_chunk = extra.get("blocks_per_chunk", 1)
+    return (
+        _is_positive_finite_bytes(extra.get("cpu_bytes_to_use"))
+        and not str(extra.get("global_registry_address") or "").strip()
+        and not has_storage_tier_configured(extra)
+        and not _is_truthy_extra_flag(extra.get("skip_draft_kv"))
+        and type(blocks_per_chunk) is int
+        and blocks_per_chunk == 1
+    )
 
 
 def resolve_storage_config(
@@ -3375,6 +3423,17 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             model_name=vllm_config.model_config.model,
             pp_size=parallel.pp_size,
         )
+        if self.companion_pool_specs:
+            if self.global_registry_address:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: companion side-tensor pools "
+                    "are not supported with global_registry_address"
+                )
+            if self.storage_config is not None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: companion side-tensor pools "
+                    "are not supported with a storage tier"
+                )
 
         # Offset controller port by local data parallel (DP) rank so multiple
         # DP replicas colocated on the same host bind unique control ports.

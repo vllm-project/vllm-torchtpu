@@ -21,9 +21,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
     LookupResult,
-    OffloadKey,
     ReqContext,
 )
 
@@ -33,7 +31,6 @@ from tests.offload.test_raiden_store_offload import (
     sub_hashes,
 )
 from vllm_torchtpu.models.qwen4_exp.config import (
-    TPUQwen4ExpConfig,
     _is_supported_qwen4_raiden_offload,
     _verify_mtp_runtime,
     _verify_sparse_qsa_index_pool,
@@ -63,10 +60,11 @@ def _qwen4_vllm_config(
     kv_offloading_size: float | None = None,
     block_major: bool = False,
 ) -> SimpleNamespace:
-    layer_types = (
-        ["indexed_attention"] * num_qsa_layers + ["linear_attention"] * num_gdn_layers
-    )
+    layer_types = ["indexed_attention"] * num_qsa_layers + [
+        "linear_attention"
+    ] * num_gdn_layers
     hf_text_config = SimpleNamespace(
+        model_type="qwen4_exp_text",
         layer_types=layer_types,
         indexer_budget=indexer_budget,
         indexer_compress_ratio=compress_ratio,
@@ -155,6 +153,10 @@ def test_resolve_companion_pool_specs_folded_sfs_k3_exact_bytes():
     spec = specs[0]
     assert spec.name == "qsa_index_pool"
     assert spec.count == 13
+    assert spec.owner_names == (
+        *(f"model.layers.{i}.self_attn.attn" for i in range(12)),
+        "mtp.layers.0.self_attn.attn",
+    )
     assert spec.per_kernel_page_shape == (32, 2, 128)
     assert spec.dtype == torch.bfloat16
     assert spec.bytes_per_kernel_page == 16384
@@ -214,32 +216,52 @@ def test_derive_offload_namespace_salts_companion_geometry():
         rope_in_graph=False,
     )
     ns_none = derive_offload_namespace(**common, companion_specs=())
+    owners_k3 = tuple(f"model.layers.{i}.self_attn.attn" for i in range(12)) + (
+        "mtp.layers.0.self_attn.attn",
+    )
+    owners_k0 = owners_k3[:12]
+    owners_reordered = ("mtp.layers.0.self_attn.attn",) + owners_k3[:12]
     ns_k3 = derive_offload_namespace(
         **common,
         companion_specs=(
-            CompanionPoolSpec("qsa_index_pool", 13, (32, 2, 128), torch.bfloat16),
+            CompanionPoolSpec("qsa_index_pool", owners_k3, (32, 2, 128), "bfloat16"),
         ),
     )
     ns_k0 = derive_offload_namespace(
         **common,
         companion_specs=(
-            CompanionPoolSpec("qsa_index_pool", 12, (32, 2, 128), torch.bfloat16),
+            CompanionPoolSpec("qsa_index_pool", owners_k0, (32, 2, 128), "bfloat16"),
+        ),
+    )
+    ns_reordered = derive_offload_namespace(
+        **common,
+        companion_specs=(
+            CompanionPoolSpec(
+                "qsa_index_pool", owners_reordered, (32, 2, 128), "bfloat16"
+            ),
         ),
     )
     ns_shape = derive_offload_namespace(
         **common,
         companion_specs=(
-            CompanionPoolSpec("qsa_index_pool", 13, (64, 2, 128), torch.bfloat16),
+            CompanionPoolSpec("qsa_index_pool", owners_k3, (64, 2, 128), "bfloat16"),
         ),
     )
-    assert len({ns_none, ns_k3, ns_k0, ns_shape}) == 4
+    ns_factor = derive_offload_namespace(
+        **{**common, "device_block_size": 1024},
+        companion_specs=(
+            CompanionPoolSpec("qsa_index_pool", owners_k3, (32, 2, 128), "bfloat16"),
+        ),
+    )
+    assert len({ns_none, ns_k3, ns_k0, ns_reordered, ns_shape, ns_factor}) == 6
 
 
 def test_register_kv_caches_and_worker_companion_views_and_fence():
     num_blocks = 4
     factor = 7
     num_kernel_blocks = num_blocks * factor  # 28
-    # Small synthetic main shape (4, 1, 4, 4) uint8 = 64 B/kernel page -> 448 B/sched block
+    # Small synthetic main shape (4, 1, 4, 4) uint8 = 64 B/kernel page
+    # -> 448 B/sched block.
     main_shape = (4, 1, 4, 4)
     main_dtype = torch.uint8
     main_pools = [
@@ -253,7 +275,12 @@ def test_register_kv_caches_and_worker_companion_views_and_fence():
         torch.zeros((num_kernel_blocks, *comp_shape), dtype=comp_dtype)
         for _ in range(3)
     ]
-    comp_spec = CompanionPoolSpec("qsa_index_pool", 3, comp_shape, comp_dtype)
+    comp_owners = (
+        "model.layers.0.self_attn.attn",
+        "model.layers.1.self_attn.attn",
+        "mtp.layers.0.self_attn.attn",
+    )
+    comp_spec = CompanionPoolSpec("qsa_index_pool", comp_owners, comp_shape, "bfloat16")
 
     captured: list = []
     worker_stub = SimpleNamespace(
@@ -278,7 +305,9 @@ def test_register_kv_caches_and_worker_companion_views_and_fence():
         _companion_kv_caches=[],
         _pool_sync_tensors=[],
     )
-    TPURaidenOffloadingConnector.set_companion_kv_caches(connector, comp_pools)
+    TPURaidenOffloadingConnector.set_companion_kv_caches(
+        connector, comp_pools, owner_names=comp_owners
+    )
     TPURaidenOffloadingConnector.register_kv_caches(
         connector,
         {
@@ -340,7 +369,11 @@ def test_register_kv_caches_and_worker_companion_views_and_fence():
 def test_register_kv_caches_rejects_missing_or_mismatched_companion():
     num_blocks = 4
     factor = 7
-    comp_spec = CompanionPoolSpec("qsa_index_pool", 2, (2, 2, 4), torch.bfloat16)
+    comp_owners = (
+        "model.layers.0.self_attn.attn",
+        "mtp.layers.0.self_attn.attn",
+    )
+    comp_spec = CompanionPoolSpec("qsa_index_pool", comp_owners, (2, 2, 4), "bfloat16")
     main_pool = torch.zeros((num_blocks * factor, 4, 1, 4, 4), dtype=torch.uint8)
     worker_stub = SimpleNamespace(
         kv_cache_config=SimpleNamespace(
@@ -360,6 +393,7 @@ def test_register_kv_caches_rejects_missing_or_mismatched_companion():
         connector_worker=worker_stub,
         _vllm_config=None,
         _companion_kv_caches=[],
+        _companion_owner_names=None,
         _pool_sync_tensors=[],
     )
     # Missing one companion fails loudly instead of silently dropping it.
@@ -369,10 +403,23 @@ def test_register_kv_caches_rejects_missing_or_mismatched_companion():
     with pytest.raises(ValueError, match="expected 2 companion"):
         TPURaidenOffloadingConnector.register_kv_caches(connector, {"l0": main_pool})
 
+    # Reordered owner names fail loudly instead of silently aliasing layers.
+    TPURaidenOffloadingConnector.set_companion_kv_caches(
+        connector,
+        [
+            torch.zeros((num_blocks * factor, 2, 2, 4), dtype=torch.bfloat16)
+            for _ in range(2)
+        ],
+        owner_names=(comp_owners[1], comp_owners[0]),
+    )
+    with pytest.raises(ValueError, match="owner order mismatch"):
+        TPURaidenOffloadingConnector.register_kv_caches(connector, {"l0": main_pool})
+
     # Wrong dtype fails loudly.
     TPURaidenOffloadingConnector.set_companion_kv_caches(
         connector,
         [torch.zeros((num_blocks * factor, 2, 2, 4), dtype=torch.float32)] * 2,
+        owner_names=comp_owners,
     )
     with pytest.raises(ValueError, match="expected dtype"):
         TPURaidenOffloadingConnector.register_kv_caches(connector, {"l0": main_pool})
@@ -428,7 +475,10 @@ def test_spec_adds_companion_bytes_to_all_ranks_capacity():
             return_value=False,
         ),
         patch("vllm_torchtpu.offload.raiden_store.envs.RAIDEN_SHM_KEY", ""),
-        patch("vllm_torchtpu.offload.raiden_store.resolve_storage_config", return_value=None),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_storage_config",
+            return_value=None,
+        ),
     ):
         spec = TPURaidenStoreOffloadingSpec(offload_cfg, cfg, kv_cache_config)
 
@@ -451,7 +501,8 @@ def test_fake_store_atomic_bundle_hit_and_full_miss_on_partial_loss():
     key = b"block_4681"
     ctx = ReqContext(req_id="req1")
 
-    # Store logical block 4681 -> expands to 7 sub-hashes (4681*7 + 0..6) atomically.
+    # Store logical block 4681 -> expands to 7 sub-hashes (4681*7 + 0..6)
+    # atomically.
     prep = mgr.prepare_store([key], ctx)
     assert prep.keys_to_store == [key]
     mgr.submit_store_job(1, [key], [4681])
@@ -470,7 +521,8 @@ def test_fake_store_atomic_bundle_hit_and_full_miss_on_partial_loss():
     finished = mgr.poll_finished_jobs()
     assert len(finished) == 1 and finished[0].success
 
-    # Full bundle present -> HIT, and forced restore to a DIFFERENT physical block ID (5357) works.
+    # Full bundle present -> HIT, and forced restore to a DIFFERENT physical
+    # block ID (5357) works.
     assert mgr.lookup(key, ctx) == LookupResult.HIT
     mgr.prepare_load([key], ctx)
     mgr.submit_load_job(2, [key], [5357], "req1")
@@ -492,7 +544,8 @@ def test_fake_store_atomic_bundle_hit_and_full_miss_on_partial_loss():
 @pytest.mark.parametrize(
     ("kwargs", "allowed"),
     [
-        # Valid explicit local layer-major TPURaidenOffloadingConnector (K=3 + sparse QSA)
+        # Valid explicit local layer-major TPURaidenOffloadingConnector
+        # (K=3 + sparse QSA).
         ({}, True),
         # Valid K=0 + sparse QSA
         ({"with_mtp": False}, True),
@@ -507,13 +560,42 @@ def test_fake_store_atomic_bundle_hit_and_full_miss_on_partial_loss():
         # Non-kv_both role rejected
         ({"kv_role": "kv_producer"}, False),
         ({"kv_role": "kv_consumer"}, False),
-        # Missing/zero cpu_bytes_to_use rejected
+        # Missing/zero/bool/NaN/inf cpu_bytes_to_use rejected
         ({"extra_config": {}}, False),
         ({"extra_config": {"cpu_bytes_to_use": 0}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": True}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": False}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": float("nan")}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": float("inf")}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": float("-inf")}}, False),
+        ({"extra_config": {"cpu_bytes_to_use": "true"}}, False),
+        # Global registry and storage tiers rejected
+        (
+            {
+                "extra_config": {
+                    "cpu_bytes_to_use": 1 << 34,
+                    "global_registry_address": "10.0.0.1:5000",
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "extra_config": {
+                    "cpu_bytes_to_use": 1 << 34,
+                    "raiden_storage_path": "/tmp/raiden_kv",
+                }
+            },
+            False,
+        ),
         # skip_draft_kv rejected
         ({"extra_config": {"cpu_bytes_to_use": 1 << 34, "skip_draft_kv": True}}, False),
-        # blocks_per_chunk != 1 rejected
+        # blocks_per_chunk != 1 (including bool True == 1) rejected
         ({"extra_config": {"cpu_bytes_to_use": 1 << 34, "blocks_per_chunk": 2}}, False),
+        (
+            {"extra_config": {"cpu_bytes_to_use": 1 << 34, "blocks_per_chunk": True}},
+            False,
+        ),
         # Block-major pool rejected
         ({"block_major": True}, False),
     ],
@@ -532,6 +614,7 @@ def test_qwen4_scoped_raiden_offload_guards(
             "vllm_torchtpu.models.qwen4_exp.config.unified_block_major_enabled",
             return_value=bool(kwargs.get("block_major", False)),
         ),
+        patch("vllm_torchtpu.offload.raiden_store.envs.RAIDEN_STORAGE_PATH", ""),
     ):
         assert _is_supported_qwen4_raiden_offload(cfg) is allowed
         if allowed:
@@ -544,3 +627,150 @@ def test_qwen4_scoped_raiden_offload_guards(
             if cfg.speculative_config is not None:
                 with pytest.raises(NotImplementedError):
                     _verify_mtp_runtime(cfg, cfg.speculative_config)
+
+
+def test_qwen4_raiden_offload_guard_respects_storage_env_precedence() -> None:
+    cfg_env_only = _qwen4_vllm_config(extra_config={"cpu_bytes_to_use": 1 << 34})
+    cfg_explicit_empty = _qwen4_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 34, "raiden_storage_path": ""}
+    )
+    with (
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.config."
+            "unified_kv_layout_enabled_for_architecture",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.config.unified_block_major_enabled",
+            return_value=False,
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.envs.RAIDEN_STORAGE_PATH",
+            "/tmp/raiden_kv",
+        ),
+    ):
+        assert _is_supported_qwen4_raiden_offload(cfg_env_only) is False
+        with pytest.raises(NotImplementedError):
+            _verify_sparse_qsa_index_pool(cfg_env_only)
+        # Matches resolve_storage_config (_storage_setting): an empty extra
+        # string falls back to RAIDEN_STORAGE_PATH, so storage is still active.
+        assert _is_supported_qwen4_raiden_offload(cfg_explicit_empty) is False
+    with (
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.config."
+            "unified_kv_layout_enabled_for_architecture",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.config.unified_block_major_enabled",
+            return_value=False,
+        ),
+        patch("vllm_torchtpu.offload.raiden_store.envs.RAIDEN_STORAGE_PATH", ""),
+    ):
+        assert _is_supported_qwen4_raiden_offload(cfg_explicit_empty) is True
+
+
+def test_companion_spec_rejects_empty_or_duplicate_owners() -> None:
+    with pytest.raises(ValueError, match="at least one owner"):
+        CompanionPoolSpec("qsa_index_pool", (), (32, 2, 128), "bfloat16")
+    with pytest.raises(ValueError, match="duplicate owner"):
+        CompanionPoolSpec(
+            "qsa_index_pool",
+            ("model.layers.0.self_attn.attn", "model.layers.0.self_attn.attn"),
+            (32, 2, 128),
+            "bfloat16",
+        )
+
+
+def test_spec_rejects_global_registry_and_storage_with_companions() -> None:
+    cfg = _qwen4_vllm_config(num_qsa_layers=12, with_mtp=True)
+    main_bytes_per_rank = 11_927_552
+    comp_bytes_per_rank = 1_490_944
+    world_size = 2
+    cpu_bytes = (main_bytes_per_rank + comp_bytes_per_rank) * world_size * 4
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(is_mamba=True))],
+        kv_cache_tensors=[SimpleNamespace()] * 13,
+    )
+
+    def _make_offload_cfg(extra: dict[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(
+            cache=SimpleNamespace(blocks_per_chunk=1, tokens_per_hash=1792),
+            parallel=SimpleNamespace(
+                world_size=world_size, tp_size=2, pcp_size=1, dcp_size=1, pp_size=1
+            ),
+            groups=[SimpleNamespace(group_id=0, tokens_per_block=1792)],
+            worker_kv_bytes_per_block=main_bytes_per_rank,
+            engine_id="eng0",
+            enable_kv_cache_events=False,
+            extra_config=extra,
+        )
+
+    patches = (
+        patch("vllm_torchtpu.offload.raiden_store.is_mamba_entry", return_value=True),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.group_representative_entry",
+            side_effect=lambda g: g.kv_cache_spec,
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+            return_value=(256, (256, 1, 4, 128), torch.float8_e4m3fn, 1792),
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_block_major_contract",
+            return_value=None,
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.all_ranks_kv_bytes_per_block",
+            return_value=main_bytes_per_rank * world_size,
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_store.rope_in_graph_flag.in_graph_enabled",
+            return_value=False,
+        ),
+        patch("vllm_torchtpu.offload.raiden_store.envs.RAIDEN_SHM_KEY", ""),
+    )
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patches[3],
+        patches[4],
+        patches[5],
+        patches[6],
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_storage_config",
+            return_value=None,
+        ),
+        pytest.raises(ValueError, match="global_registry_address"),
+    ):
+        TPURaidenStoreOffloadingSpec(
+            _make_offload_cfg(
+                {
+                    "cpu_bytes_to_use": cpu_bytes,
+                    "global_registry_address": "10.0.0.1:5000",
+                }
+            ),
+            cfg,
+            kv_cache_config,
+        )
+
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patches[3],
+        patches[4],
+        patches[5],
+        patches[6],
+        patch(
+            "vllm_torchtpu.offload.raiden_store.resolve_storage_config",
+            return_value=SimpleNamespace(root_dir="/tmp/kv"),
+        ),
+        pytest.raises(ValueError, match="storage tier"),
+    ):
+        TPURaidenStoreOffloadingSpec(
+            _make_offload_cfg({"cpu_bytes_to_use": cpu_bytes}),
+            cfg,
+            kv_cache_config,
+        )

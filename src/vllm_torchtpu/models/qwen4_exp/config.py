@@ -37,12 +37,18 @@ from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload.raiden_store import (
+    CompanionPoolSpec,
+    is_local_dram_raiden_offload_config,
+    register_companion_pool_spec_provider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from transformers.configuration_utils import SubConfigSpec
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 def _verify_with_parallel_config(
@@ -82,12 +88,99 @@ def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
         )
 
 
-def _is_truthy_extra_flag(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in ("true", "1", "yes", "on")
+# Compressed keys of a QSA index page are packed in pairs along axis 2.
+_QSA_INDEX_POOL_PACKING = 2
+_QSA_LAYER_TYPES = frozenset({"indexed_attention", "full_attention"})
+
+
+def _sparse_qsa_owner_names(
+    vllm_config: VllmConfig, *, include_draft: bool = True
+) -> tuple[str, ...]:
+    """Ordered ``main_attn_layer_name`` sequence matching ``QsaSideCaches.for_runner``.
+
+    Target layers come first in ascending layer index order, followed by MTP
+    draft layers when ``include_draft`` is True. Returns empty when the model
+    runs dense QSA (``max_model_len <= indexer_budget``) or has no QSA layers.
+    """
+    model_config = vllm_config.model_config
+    text_config = cast("Qwen4ExpTextConfig", model_config.hf_text_config)
+    indexer_budget = text_config.indexer_budget
+    max_model_len = model_config.max_model_len
+    if (
+        not isinstance(indexer_budget, int)
+        or isinstance(indexer_budget, bool)
+        or not isinstance(max_model_len, int)
+        or isinstance(max_model_len, bool)
+        or indexer_budget <= 0
+        or max_model_len <= indexer_budget
+    ):
+        return ()
+
+    layer_types = text_config.layer_types or ()
+    owners = [
+        f"model.layers.{idx}.self_attn.attn"
+        for idx, layer_type in enumerate(layer_types)
+        if layer_type in _QSA_LAYER_TYPES
+    ]
+    spec_config = vllm_config.speculative_config
+    if include_draft and spec_config is not None and spec_config.method == "mtp":
+        text_dict = text_config.to_dict()
+        draft_layers = text_dict.get("mtp_num_hidden_layers")
+        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
+            draft_layers = text_dict.get("num_nextn_predict_layers")
+        if not isinstance(draft_layers, int) or isinstance(draft_layers, bool):
+            draft_layers = 1
+        owners.extend(
+            f"mtp.layers.{idx}.self_attn.attn" for idx in range(int(draft_layers))
+        )
+    return tuple(owners)
+
+
+def qwen4_exp_companion_pool_specs(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    *,
+    kernel_block_size: int,
+    device_block_size: int,
+    skip_draft_kv: bool = False,
+) -> tuple[CompanionPoolSpec, ...]:
+    """Model-owned companion spec provider for Qwen4Exp sparse QSA index pools."""
+    del kv_cache_config, device_block_size
+    owner_names = _sparse_qsa_owner_names(vllm_config, include_draft=not skip_draft_kv)
+    if not owner_names:
+        return ()
+    text_config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
+    compress_ratio = text_config.indexer_compress_ratio
+    index_head_dim = text_config.indexer_head_dim
+    if (
+        not isinstance(compress_ratio, int)
+        or isinstance(compress_ratio, bool)
+        or not isinstance(index_head_dim, int)
+        or isinstance(index_head_dim, bool)
+        or compress_ratio <= 0
+        or index_head_dim <= 0
+    ):
+        return ()
+    tokens_per_pair = compress_ratio * _QSA_INDEX_POOL_PACKING
+    if kernel_block_size <= 0 or kernel_block_size % tokens_per_pair != 0:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: QSA companion index pool requires "
+            f"kernel_block_size ({kernel_block_size}) to be a positive multiple "
+            f"of compress_ratio * {_QSA_INDEX_POOL_PACKING} ({tokens_per_pair})"
+        )
+    per_kernel_page_shape = (
+        kernel_block_size // tokens_per_pair,
+        _QSA_INDEX_POOL_PACKING,
+        index_head_dim,
+    )
+    return (
+        CompanionPoolSpec(
+            name="qsa_index_pool",
+            owner_names=owner_names,
+            per_kernel_page_shape=per_kernel_page_shape,
+            dtype_name="bfloat16",
+        ),
+    )
 
 
 def _is_supported_qwen4_raiden_offload(vllm_config: VllmConfig) -> bool:
@@ -95,39 +188,18 @@ def _is_supported_qwen4_raiden_offload(vllm_config: VllmConfig) -> bool:
 
     Rejects bare or combined --kv-offloading-size (vLLM overwrites or
     synthesizes the connector after model checks), prefill/decode
-    disaggregation, MultiConnector, skip_draft_kv, non-unit chunks, and
-    block-major pools.
+    disaggregation, MultiConnector, global_registry_address, storage tiers
+    (raiden_storage_path or RAIDEN_STORAGE_PATH), skip_draft_kv, non-unit
+    chunks, and block-major pools.
     """
-    if vllm_config.cache_config.kv_offloading_size is not None:
-        return False
-    kv_transfer = vllm_config.kv_transfer_config
-    if kv_transfer is None:
-        return False
-    if getattr(kv_transfer, "kv_connector", None) != "TPURaidenOffloadingConnector":
-        return False
-    if getattr(kv_transfer, "kv_role", None) != "kv_both":
-        return False
-    extra = getattr(kv_transfer, "kv_connector_extra_config", None) or {}
-    cpu_bytes = extra.get("cpu_bytes_to_use")
-    if not isinstance(cpu_bytes, (int, float)) or isinstance(cpu_bytes, bool):
-        try:
-            cpu_bytes = int(cpu_bytes) if cpu_bytes is not None else 0
-        except (TypeError, ValueError):
-            return False
-    if cpu_bytes <= 0:
-        return False
-    if _is_truthy_extra_flag(extra.get("skip_draft_kv")):
-        return False
-    blocks_per_chunk = extra.get("blocks_per_chunk", 1)
-    if blocks_per_chunk != 1:
-        return False
-    if not unified_kv_layout_enabled_for_architecture(
-        vllm_config.model_config.architecture
-    ):
-        return False
-    if unified_block_major_enabled(vllm_config):
-        return False
-    return True
+    return (
+        vllm_config.cache_config.kv_offloading_size is None
+        and is_local_dram_raiden_offload_config(vllm_config.kv_transfer_config)
+        and unified_kv_layout_enabled_for_architecture(
+            vllm_config.model_config.architecture
+        )
+        and not unified_block_major_enabled(vllm_config)
+    )
 
 
 def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
@@ -521,11 +593,7 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             "indexed_attention" in layer_types or is_mtp
         )
         # The MTP head is one more QSA layer (see _verify_mtp_head_shape).
-        has_sparse_qsa = (
-            text_config.indexer_budget is not None
-            and model_config.max_model_len > text_config.indexer_budget
-            and ("indexed_attention" in layer_types or is_mtp)
-        )
+        has_sparse_qsa = bool(_sparse_qsa_owner_names(vllm_config))
         if (
             has_ple or has_hybrid_kv
         ) and not unified_kv_layout_enabled_for_architecture(model_config.architecture):
@@ -559,3 +627,7 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         _verify_tokamax_qsa_hardware(vllm_config)
         _verify_parallel_config(parallel_config)
         default_qsa_online_fp8(vllm_config)
+
+
+register_companion_pool_spec_provider("qwen4_exp_text", qwen4_exp_companion_pool_specs)
+register_companion_pool_spec_provider("qwen4_moe_text", qwen4_exp_companion_pool_specs)
