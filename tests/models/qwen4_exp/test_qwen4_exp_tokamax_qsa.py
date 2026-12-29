@@ -1080,10 +1080,10 @@ def test_resolve_tokamax_qsa_cache_fullgraph_compile(
     op = _FakeTokamaxOp()
     layer = _build_layer(monkeypatch, op)
     assert layer.indexer is not None
-    index_pool = torch.zeros((3, 2, 2, 128), dtype=torch.bfloat16)
-    raw_ring = torch.zeros((5, 4, 128), dtype=torch.bfloat16)
+    index_pool = torch.ones((3, 2, 2, 128), dtype=torch.bfloat16)
+    raw_ring = torch.full((5, 4, 128), 2.0, dtype=torch.bfloat16)
     layer.indexer.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring)
-    ring_indices = torch.tensor([1, -1], dtype=torch.int32)
+    ring_indices = torch.tensor([1, 2], dtype=torch.int32)
     metadata = _step_metadata(raw_ring_indices=ring_indices)
 
     def _resolve_and_sum(md: StepAttnMetadata) -> torch.Tensor:
@@ -1102,7 +1102,79 @@ def test_resolve_tokamax_qsa_cache_fullgraph_compile(
     torch._dynamo.reset()
     compiled = torch.compile(_resolve_and_sum, backend="eager", fullgraph=True)
     md = cast("StepAttnMetadata", metadata)
-    assert torch.equal(compiled(md), _resolve_and_sum(md))
+    expected = _resolve_and_sum(md)
+    assert float(expected.item()) > 0.0
+    assert torch.equal(compiled(md), expected)
+
+
+@pytest.mark.tpu_test
+def test_tokamax_qsa_no_ring_slot_does_not_overwrite_last_slot() -> None:
+    """A dummy/padded row with raw_ring_indices == -1 must drop its ring write
+    rather than wrapping to slot num_ring_slots - 1."""
+    pytest.importorskip("torch_tpu")
+    op = load_tokamax_qsa_op()
+    if op is None:
+        pytest.skip("installed tokamax wheel predates qsa_attention")
+
+    device = torch.device("tpu")
+    num_ring_slots = 4
+    last_slot = num_ring_slots - 1
+    page_size = 16
+    ring_size = 2 * RATIO
+    main_pool = torch.zeros(
+        (4, page_size, 1, 2, 256), dtype=torch.bfloat16, device=device
+    )
+    index_pool = torch.zeros(
+        (4, page_size // RATIO // 2, 2, 128), dtype=torch.bfloat16, device=device
+    )
+    sentinel_last_slot = torch.full((ring_size, 128), 7.5, dtype=torch.bfloat16)
+    raw_ring_cpu = torch.zeros((num_ring_slots, ring_size, 128), dtype=torch.bfloat16)
+    raw_ring_cpu[last_slot] = sentinel_last_slot
+    raw_ring = raw_ring_cpu.to(device)
+
+    # Row 0: active request in slot 1 (1 token). Row 1: dummy/padded with -1.
+    q = torch.ones((2, 2, 256), dtype=torch.bfloat16, device=device)
+    k = torch.ones((2, 1, 256), dtype=torch.bfloat16, device=device)
+    v = torch.ones((2, 1, 256), dtype=torch.bfloat16, device=device)
+    index_q = torch.ones((2, 4, 128), dtype=torch.bfloat16, device=device)
+    index_k = torch.full((2, 128), 3.0, dtype=torch.bfloat16, device=device)
+    index_norm_weight = torch.ones((128,), dtype=torch.bfloat16, device=device)
+    block_tables = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    distribution = torch.tensor([2, 2, 2], dtype=torch.int32, device=device)
+    raw_ring_indices = torch.tensor([1, -1], dtype=torch.int32, device=device)
+
+    tokamax_qsa_attention(
+        op,
+        q=q,
+        k=k,
+        v=v,
+        index_q=index_q,
+        index_k=index_k,
+        main_pool=main_pool,
+        index_pool=index_pool,
+        raw_ring=raw_ring,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        block_tables=block_tables,
+        distribution=distribution,
+        index_norm_weight=index_norm_weight,
+        index_block_tables=None,
+        raw_ring_indices=raw_ring_indices,
+        statics=_STATICS,
+        k_scale=None,
+        v_scale=None,
+    )
+    updated_ring = raw_ring.cpu()
+    # Slot 1 received row 0's raw key; last_slot must be untouched by row 1 (-1).
+    assert torch.allclose(
+        updated_ring[1, 0], torch.full((128,), 3.0, dtype=torch.bfloat16)
+    )
+    assert torch.equal(updated_ring[last_slot], sentinel_last_slot)
+    zeros_slot = torch.zeros((ring_size, 128), dtype=torch.bfloat16)
+    assert torch.equal(updated_ring[0], zeros_slot)
+    assert torch.equal(updated_ring[2], zeros_slot)
 
 
 # ── Math contract: HF/qwen4_exp semantics vs tokamax's QSA math ────────────

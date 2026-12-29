@@ -283,8 +283,8 @@ class Eagle3Proposer:
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
         # Staged NO_RING_SLOT tensors for dummy draft chunks, keyed by
-        # (num_reqs, device) so dummy steps reuse one H2D-uploaded tensor.
-        self._qsa_dummy_ring_cache: dict[tuple[int, str], torch.Tensor] = {}
+        # num_reqs so dummy steps reuse one H2D-uploaded tensor.
+        self._qsa_dummy_ring_cache: dict[int, torch.Tensor] = {}
         # DSA MTP IndexShare (GLM-5.2 / DeepSeek-V3.2). Resolved in load_model.
         self._share_mtp_indices = False
         # The distinct topk_indices_buffer tensors of the draft's MTP layers.
@@ -2021,14 +2021,19 @@ class Eagle3Proposer:
             qsa_raw_ring_indices = None
         elif chunk_ctx.position_ids_override is not None:
             qsa_raw_ring_indices = self._dummy_qsa_ring_indices(kernel_num_reqs)
-        elif (
-            chunk_ctx.qsa_raw_ring_indices is not None
-            and chunk_ctx.qsa_raw_ring_indices.shape[0] == kernel_num_reqs
-        ):
-            qsa_raw_ring_indices = chunk_ctx.qsa_raw_ring_indices
         else:
-            qsa_raw_ring_indices = runner._build_qsa_raw_ring_indices(
-                chunk.start_index, num_reqs, kernel_num_reqs
+            qsa_raw_ring_indices = chunk_ctx.qsa_raw_ring_indices
+            actual_shape = (
+                None
+                if qsa_raw_ring_indices is None
+                else tuple(qsa_raw_ring_indices.shape)
+            )
+            assert (
+                qsa_raw_ring_indices is not None
+                and qsa_raw_ring_indices.shape[0] == kernel_num_reqs
+            ), (
+                "Real draft chunk missing matching qsa_raw_ring_indices "
+                f"(expected length {kernel_num_reqs}, got {actual_shape})"
             )
         saved_ctx = runner._attn_metadata_builder_ctx
         runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
@@ -2428,14 +2433,12 @@ class Eagle3Proposer:
 
     def _dummy_qsa_ring_indices(self, num_reqs: int) -> torch.Tensor:
         """Staged `NO_RING_SLOT` tensor shared across dummy draft chunks."""
-        runner = self.runner
-        key = (num_reqs, str(runner.device))
-        cached = self._qsa_dummy_ring_cache.get(key)
+        cached = self._qsa_dummy_ring_cache.get(num_reqs)
         if cached is None:
             cached = stage_h2d_upload(
-                runner, torch.full((num_reqs,), NO_RING_SLOT, dtype=torch.int32)
+                self.runner, torch.full((num_reqs,), NO_RING_SLOT, dtype=torch.int32)
             )
-            self._qsa_dummy_ring_cache[key] = cached
+            self._qsa_dummy_ring_cache[num_reqs] = cached
         return cached
 
     def _build_dp_dummy_draft(self) -> _DpDummyDraft:

@@ -46,9 +46,9 @@ class QsaCompactCache:
     When published under ``qsa_compact_cache_key(prefix)`` in the forward
     context's ``attn_metadata`` dict, overrides the runner-bound
     ``indexer.index_pool``/``indexer.raw_ring`` and
-    ``metadata.qsa_raw_ring_indices`` for that step. Without either an
-    override or runner-bound side caches, the layer keeps the plain-XLA QSA
-    path.
+    ``metadata.qsa_raw_ring_indices`` for that step. Once the main KV pool is
+    bound, runner-bound side caches are required if no override is published;
+    only unbound profiling/warmup forwards run without side caches.
 
     Attributes:
         index_pool: bfloat16 ``[num_index_pages, blocks_per_page // 2, 2,

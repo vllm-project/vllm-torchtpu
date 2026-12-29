@@ -313,12 +313,9 @@ class Qwen4ExpAttention(nn.Module):
         main_pool = self.attn.kv_cache
         if main_pool.numel() == 0:
             # Profiling/warmup before the KV cache is bound.
-            has_runner_caches = (
-                indexer.index_pool.numel() > 0 and indexer.raw_ring.numel() > 0
-            )
             return (
                 torch.zeros_like(q)
-                if (override is not None or has_runner_caches)
+                if (override is not None or _has_bound_side_caches(indexer))
                 else None
             )
         attn_metadata = get_forward_context().attn_metadata
@@ -405,6 +402,11 @@ class Qwen4ExpAttention(nn.Module):
                 raise NotImplementedError("OutProj.FUSED is wired in a follow-up PR.")
 
 
+def _has_bound_side_caches(indexer: Qwen4ExpQSA) -> bool:
+    """Whether both runner-bound compact indexer caches have been allocated."""
+    return indexer.index_pool.numel() > 0 and indexer.raw_ring.numel() > 0
+
+
 def _resolve_tokamax_qsa_cache(
     indexer: Qwen4ExpQSA,
     metadata: StepAttnMetadata,
@@ -414,11 +416,7 @@ def _resolve_tokamax_qsa_cache(
     """Compact indexer caches for tokamax QSA: override, or runner-bound."""
     if override is not None:
         return override
-    if (
-        indexer.index_pool.numel() > 0
-        and indexer.raw_ring.numel() > 0
-        and metadata.qsa_raw_ring_indices is not None
-    ):
+    if _has_bound_side_caches(indexer) and metadata.qsa_raw_ring_indices is not None:
         return QsaCompactCache(
             index_pool=indexer.index_pool,
             raw_ring=indexer.raw_ring,

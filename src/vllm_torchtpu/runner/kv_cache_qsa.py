@@ -274,7 +274,7 @@ class QsaSideCaches:
         the target's layers.
         """
         models = [runner.model]
-        if draft_model is not None and draft_model is not runner.model:
+        if draft_model is not None:
             models.append(draft_model)
         owners: list[QsaSideCacheOwner] = []
         seen: set[int] = set()
