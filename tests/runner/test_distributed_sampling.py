@@ -1912,3 +1912,164 @@ def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_
     )
     assert torch.equal(tpu_keep.cpu(), cpu_keep)
     assert torch.equal(tpu_tok.cpu(), cpu_tok)
+
+
+def _one_hot_gather(src: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
+    """Simulates TPU float torch.gather where -inf anywhere in a row yields NaN."""
+    assert dim == 1 and src.dim() == 3
+    one_hot = index[..., 0].unsqueeze(-1) == torch.arange(src.shape[1])
+    return torch.einsum("bkn,bnc->bkc", one_hot.to(src.dtype), src)
+
+
+def test_two_stage_extraction_keeps_inf_out_of_block_gather_tp32(monkeypatch):
+    """TP32 shard (248320 / 32 = 7760 columns, 7760 % 32 == 16) with vocab
+    padding stays exact and NaN-free under a gather that turns -inf into NaN."""
+    shard_vocab, num_pad = 7760, 40
+    gen = torch.Generator().manual_seed(0)
+    logits = (3 * torch.randn((4, shard_vocab), generator=gen)).to(torch.bfloat16)
+    logits = distributed_sampling_ops._mask_shard_padding(
+        logits, torch.tensor(num_pad, dtype=torch.int32)
+    )
+    float_gather = torch.gather
+
+    def gather(src, dim, index):
+        if src.is_floating_point():
+            return _one_hot_gather(src, dim, index)
+        return float_gather(src, dim, index)
+
+    monkeypatch.setattr(distributed_sampling_ops.torch, "gather", gather)
+    vals, ids = distributed_sampling_ops._extract_candidates(
+        logits, torch.tensor(0, dtype=torch.int32)
+    )
+    k = distributed_sampling_ops.CANDIDATES_PER_SHARD
+    ref_vals = torch.topk(logits.float(), k, dim=-1).values
+    assert torch.isfinite(vals.float()).all()
+    assert torch.equal(torch.sort(vals.float(), dim=-1).values, ref_vals.flip(-1))
+    assert torch.equal(logits.float().gather(1, ids.long()), vals.float())
+    assert (ids < shard_vocab - num_pad).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sample_topk_topp_packed_ag_matches_unpacked(monkeypatch, dtype):
+    """1-word packed candidate AG on 16-bit shards matches unpacked full-vocab
+    candidate extraction across positive, negative, and -inf logits."""
+    gen = torch.Generator().manual_seed(17)
+    tp_size, shard_vocab, hidden, rows = 4, 256, 8, 5
+    vocab = tp_size * shard_vocab - 19
+    # Small dyadic values make 16-bit and float32 matmuls exact for bitwise parity.
+    weight = (torch.randint(-4, 5, (vocab, hidden), generator=gen) / 4.0).to(dtype)
+    hidden_states = (torch.randint(-4, 5, (rows, hidden), generator=gen) / 4.0).to(
+        dtype
+    )
+    shards = _shards(weight, tp_size, min_shard_rows=shard_vocab)
+    owners = [_Owner(s, vocab) for s in shards]
+
+    temps = torch.tensor([[0.0], [0.7], [1.0], [1.3], [0.8]], dtype=torch.float32)
+    top_k = torch.tensor([[0], [16], [32], [64], [8]], dtype=torch.int32)
+    top_p = torch.tensor([[1.0], [0.95], [1.0], [0.8], [0.9]], dtype=torch.float32)
+    u = torch.rand(
+        (
+            rows,
+            distributed_sampling_ops.rng_width(Mode.TOPK_TOPP, tp_size, shard_vocab),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    )
+
+    packed_widths: list[int] = []
+    orig_ag = distributed_sampling_ops._gather_with_greedy
+
+    def record_ag(payload, greedy_pair, tp):
+        packed_widths.append(payload.shape[-1])
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", record_ag)
+        packed_outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+    assert all(
+        w == distributed_sampling_ops.CANDIDATES_PER_SHARD + 1 for w in packed_widths
+    )
+
+    # Compare against unpacked float32 path using the exact same logits.
+    f32_shards = _shards(weight.float(), tp_size, min_shard_rows=shard_vocab)
+    f32_owners = [_Owner(s, vocab) for s in f32_shards]
+    unpacked_widths: list[int] = []
+
+    def record_unpacked_ag(payload, greedy_pair, tp):
+        unpacked_widths.append(payload.shape[-1])
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", record_unpacked_ag)
+        unpacked_outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                f32_owners[r], hidden_states.float(), temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+    assert all(
+        w == 2 * distributed_sampling_ops.CANDIDATES_PER_SHARD for w in unpacked_widths
+    )
+    assert torch.equal(packed_outs[0], packed_outs[1])
+    assert torch.equal(packed_outs[0], unpacked_outs[0])
+    assert int(packed_outs[0].max().item()) < vocab
+
+
+@pytest.mark.parametrize(
+    "shard_vocab,use_packed",
+    [(65536, True), (65537, False)],
+    ids=["packed_65536", "fallback_65537"],
+)
+def test_sample_topk_topp_packed_ag_boundary_65536_and_fallback(
+    monkeypatch, shard_vocab: int, use_packed: bool
+):
+    """shard_vocab == 65536 uses 1-word packing; shard_vocab == 65537 falls back."""
+    gen = torch.Generator().manual_seed(23)
+    hidden, tp_size, rows = 4, 2, 2
+    orig_ag = distributed_sampling_ops._gather_with_greedy
+    expected_payload_cols = (
+        distributed_sampling_ops.CANDIDATES_PER_SHARD + 1
+        if use_packed
+        else 2 * distributed_sampling_ops.CANDIDATES_PER_SHARD
+    )
+    vocab = tp_size * shard_vocab
+    weight = torch.randn((vocab, hidden), generator=gen, dtype=torch.bfloat16)
+    hidden_states = torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16)
+    shards = _shards(weight, tp_size, min_shard_rows=shard_vocab)
+    owners = [_Owner(s, vocab) for s in shards]
+    temps = torch.full((rows, 1), 1.0, dtype=torch.float32)
+    top_k = torch.full((rows, 1), 16, dtype=torch.int32)
+    top_p = torch.full((rows, 1), 0.9, dtype=torch.float32)
+    u = torch.rand(
+        (
+            rows,
+            distributed_sampling_ops.rng_width(Mode.TOPK_TOPP, tp_size, shard_vocab),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    )
+    seen_cols: list[int] = []
+
+    def capture(payload, greedy_pair, tp):
+        seen_cols.append(payload.shape[-1])
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", capture)
+        outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+    assert seen_cols == [expected_payload_cols] * tp_size
+    assert torch.equal(outs[0], outs[1])
+    assert int(outs[0].max().item()) < vocab

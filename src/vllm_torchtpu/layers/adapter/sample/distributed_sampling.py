@@ -134,9 +134,13 @@ def _pad_to_blocks(logits: torch.Tensor, block_size: int) -> torch.Tensor:
 
 
 def _extract_candidates(
-    logits: torch.Tensor, vocab_start: torch.Tensor
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, global_token_ids)`` per shard.
+    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, token_ids)`` per shard.
+
+    When ``vocab_start`` is ``None``, returns shard-local int32 ids so callers
+    can pack 16-bit logits and local ids into one int32 word before all-gather.
 
     Direct ``torch.topk`` over a full shard (e.g. 131k columns) takes 7.7 ms on
     TPU v7x. Filtering first by block maxima of width ``_STAGE1_BLOCK`` shrinks
@@ -145,12 +149,13 @@ def _extract_candidates(
     the k-th logit).
     """
     rows, shard_vocab = logits.shape
+    offset = 0 if vocab_start is None else vocab_start
     if shard_vocab <= CANDIDATES_PER_SHARD:
         ids = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
-        return logits, ids.unsqueeze(0).expand(rows, shard_vocab) + vocab_start
+        return logits, ids.unsqueeze(0).expand(rows, shard_vocab) + offset
     if shard_vocab <= CANDIDATES_PER_SHARD * _STAGE1_BLOCK:
         vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
-        return vals, idx.to(torch.int32) + vocab_start
+        return vals, idx.to(torch.int32) + offset
 
     # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
     # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
@@ -165,11 +170,11 @@ def _extract_candidates(
     ).reshape(rows, CANDIDATES_PER_SHARD * _STAGE1_BLOCK)
     vals, local_idx = torch.topk(gathered, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
     orig_block = torch.gather(top_blocks, 1, local_idx // _STAGE1_BLOCK)
-    global_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
+    token_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
         torch.int32
-    ) + vocab_start
+    ) + offset
     vals = torch.where(vals != floor, vals, torch.full_like(vals, float("-inf")))
-    return vals, global_ids
+    return vals, token_ids
 
 
 def _select_column(table: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
@@ -243,15 +248,28 @@ def sample_topk_topp(
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
     )
-    cand_logits, cand_ids = _extract_candidates(logits, vocab_start)
+    cand_logits, cand_ids = _extract_candidates(logits, None)
     num_cands = cand_logits.shape[-1]
 
-    payload = torch.cat(
-        [cand_logits.to(torch.float32).view(torch.int32), cand_ids], dim=-1
-    )
-    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
-    all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
-    all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
+    if logits.dtype.itemsize == 2 and logits.shape[-1] <= 1 << 16:
+        # One int32 per candidate: the 16 logit bits over the 16-bit local id.
+        words = (cand_logits.view(torch.int16).to(torch.int32) << 16) | cand_ids
+        payload = torch.cat([words, vocab_start.expand(rows, 1)], dim=-1)
+        gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+        words = gathered[:, :, :num_cands]
+        bits = (words >> 16).to(torch.int16)
+        all_logits = bits.view(logits.dtype).reshape(rows, -1).to(torch.float32)
+        all_ids = (
+            (words & 0xFFFF) + gathered[:, :, num_cands : num_cands + 1]
+        ).reshape(rows, -1)
+    else:
+        payload = torch.cat(
+            [cand_logits.to(torch.float32).view(torch.int32), cand_ids + vocab_start],
+            dim=-1,
+        )
+        gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+        all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
+        all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
 
     scaled = all_logits / _safe_temperatures(temperatures)
     masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
@@ -315,12 +333,12 @@ def _pick_shard_winner(
 
     Greedy rows, and rows with no finite mass on any shard, take ``greedy``.
     """
-    all_lse = gathered[:, :, 0].view(torch.float32)
+    all_lse = gathered[:, :, 0].contiguous().view(torch.float32)
     has_mass = torch.isfinite(all_lse).any(dim=-1, keepdim=True)
     winner = torch.argmax(
         all_lse + gumbel_noise_from_uniform(u_cross), dim=-1, keepdim=True
     )
-    sampled = _select_column(gathered[:, :, 1], winner)
+    sampled = _select_column(gathered[:, :, 1].contiguous(), winner)
     return torch.where((temperatures <= SAMPLING_EPS) | ~has_mass, greedy, sampled)
 
 
@@ -411,7 +429,8 @@ def sample_by_cutoff_search(
     scaled = logits.to(torch.float32) / safe_temps
     gathered_greedy = _all_gather_per_shard(greedy_pair, tp_size)
     global_max, greedy = _global_greedy(
-        gathered_greedy[:, :, 0].view(torch.float32), gathered_greedy[:, :, 1]
+        gathered_greedy[:, :, 0].contiguous().view(torch.float32),
+        gathered_greedy[:, :, 1].contiguous(),
     )
     scaled_max = global_max / safe_temps.squeeze(-1)
     keep = _cutoff_keep_mask(logits, scaled, scaled_max, top_k, top_p)
