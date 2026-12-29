@@ -148,12 +148,20 @@ def test_get_default_block_sizes_propagates_tpu_info_error(
 
 
 @pytest.mark.parametrize(
-    ("tpu_version", "chip_version", "q_heads", "kv_heads", "head_dim"),
+    (
+        "tpu_version",
+        "chip_version",
+        "q_heads",
+        "kv_heads",
+        "head_dim",
+        "expected_bq_sz",
+        "expected_bkv_sz",
+    ),
     [
-        (5, pltpu.ChipVersion.TPU_V5E, 32, 32, 256),
-        (5, pltpu.ChipVersion.TPU_V5P, 16, 16, 256),
-        (6, pltpu.ChipVersion.TPU_V6E, 32, 32, 256),
-        (7, pltpu.ChipVersion.TPU_7X, 64, 8, 128),
+        (5, pltpu.ChipVersion.TPU_V5E, 32, 32, 256, 256, 512),
+        (5, pltpu.ChipVersion.TPU_V5P, 16, 16, 256, 256, 512),
+        (6, pltpu.ChipVersion.TPU_V6E, 32, 32, 256, 256, 512),
+        (7, pltpu.ChipVersion.TPU_7X, 64, 8, 128, 256, 1024),
     ],
 )
 @pytest.mark.parametrize("case", [rpa_v3.RpaCase.PREFILL, rpa_v3.RpaCase.MIXED])
@@ -164,6 +172,8 @@ def test_vmem_clamp_shrinks_bkv_before_collapsing_bq(
     q_heads: int,
     kv_heads: int,
     head_dim: int,
+    expected_bq_sz: int,
+    expected_bkv_sz: int,
     case: rpa_v3.RpaCase,
 ) -> None:
     """Clamping shrinks bkv_sz first when that alone meets the VMEM budget."""
@@ -191,7 +201,7 @@ def test_vmem_clamp_shrinks_bkv_before_collapsing_bq(
         jnp.bfloat16,
         jnp.bfloat16,
     )
-    assert bs["bq_sz"] > 1
+    assert (bs["bq_sz"], bs["bkv_sz"]) == (expected_bq_sz, expected_bkv_sz)
     assert est <= int(vmem_limit * rpa_v3._VMEM_CLAMP_UTILIZATION)
     assert bs["bq_sz"] % bs["bq_csz"] == 0
     assert bs["bkv_sz"] % bs["bkv_csz"] == 0

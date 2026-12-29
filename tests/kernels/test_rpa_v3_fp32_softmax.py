@@ -394,5 +394,7 @@ def test_tpu_rpa_v3_fp8_kv_scales_accuracy(q_scale: float | None) -> None:
     err = np.abs(
         np.asarray(out, dtype=np.float32) - np.asarray(ref_f32, dtype=np.float32)
     )
-    assert float(np.mean(err)) < 5e-4
-    assert float(np.max(err)) < 3e-3
+    # Measured on TPU v5e (jax 0.12.2): MAE 1.59e-4 / MaxAE 7.34e-4 (q_scale=None),
+    # MAE 1.29e-4 / MaxAE 5.29e-4 (q_scale=0.5); ~2-3x cross-gen headroom.
+    assert float(np.mean(err)) < 3e-4
+    assert float(np.max(err)) < 2e-3
