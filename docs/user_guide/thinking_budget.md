@@ -54,7 +54,7 @@ When the budget is spent, the runner forces the tokens of `reasoning_end_str` in
 - With a `reasoning_end_str` that adds a suffix after the marker, thinking counts as closed once the marker is out, even if the suffix is cut short.
 - If the budget runs out while the model is in the middle of writing a multi-token end marker, the runner completes that marker instead of starting the forced string.
 
-Reported logprobs come from the logits before the thinking-budget forcing, so a forced token carries the probability the model itself gave it.
+With `raw_*` `logprobs_mode`, reported logprobs come from the logits before the thinking-budget forcing, so a forced token carries the probability the model itself gave it; with `processed_*` modes, forcing is applied first, so reported logprobs reflect the post-forcing distribution.
 
 ## Structured outputs and `min_tokens`
 

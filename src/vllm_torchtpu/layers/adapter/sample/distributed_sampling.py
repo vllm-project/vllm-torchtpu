@@ -51,12 +51,12 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
-    MASKED_LOGIT_VALUE,
     SAMPLING_EPS,
     apply_top_k_top_p,
     gumbel_noise_from_uniform,
     monotonic_int_keys,
     quaternary_search,
+    reconstruct_processed_logits,
 )
 
 if TYPE_CHECKING:
@@ -255,9 +255,7 @@ def sample_topk_topp(
 
     scaled = all_logits / _safe_temperatures(temperatures)
     masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
-    masked = torch.where(
-        masked <= MASKED_LOGIT_VALUE, torch.full_like(masked, float("-inf")), masked
-    )
+    masked = reconstruct_processed_logits(masked, apply_topk_topp=True)
     noisy = masked + gumbel_noise_from_uniform(u[:, : all_logits.shape[-1]])
     sampled = _select_column(all_ids, torch.argmax(noisy, dim=-1, keepdim=True))
     return torch.where(temperatures <= SAMPLING_EPS, greedy, sampled)

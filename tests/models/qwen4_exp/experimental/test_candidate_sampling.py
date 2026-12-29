@@ -100,7 +100,7 @@ def _case(
     greedy_ids = logits.argmax(-1).to(torch.int32)
     draft = torch.where(torch.from_numpy(rng.random(rows) < 0.5), greedy_ids, draft)
     draft[-1] = -1
-    temps = torch.full((num_reqs, 1), temp, dtype=torch.bfloat16)
+    temps = torch.full((num_reqs, 1), temp, dtype=torch.float32)
     temps[torch.from_numpy(rng.random(num_reqs) < greedy_frac)] = 0.0
     top_k_r = torch.full((num_reqs, 1), top_k, dtype=torch.int32)
     top_p_r = torch.full((num_reqs, 1), top_p, dtype=torch.float32)
@@ -1298,6 +1298,12 @@ def test_sample_spec_verify_candidates_assembles_the_program_call(
     num_reqs, k, tp = 3, 2, 2
     rates = torch.rand(k)
     params = (torch.ones(num_reqs, 1), torch.ones(num_reqs, 1), torch.ones(1))
+    param_calls = []
+
+    def capture_params(*a):
+        param_calls.append(a)
+        return params
+
     head = types.SimpleNamespace(tp_size=tp, org_vocab_size=100)
     steps = types.SimpleNamespace(
         rejection_sampler=types.SimpleNamespace(
@@ -1306,7 +1312,7 @@ def test_sample_spec_verify_candidates_assembles_the_program_call(
         speculative_config=types.SimpleNamespace(num_speculative_tokens=k),
         _candidate_bounds=torch.tensor([0, 50], dtype=torch.int32),
         _candidate_head=head,
-        _candidate_sampling_params=lambda *a: params,
+        _candidate_sampling_params=capture_params,
         _num_reqs_tensor=lambda n: torch.tensor(n),
     )
     steps.runner = steps
@@ -1334,6 +1340,8 @@ def test_sample_spec_verify_candidates_assembles_the_program_call(
         steps, logits, md, 0, num_reqs, torch.Generator().manual_seed(0), **kwargs
     )
     assert out == "tokens"
+    assert len(param_calls) == 1
+    assert param_calls[0][3] == torch.float32
     ((kind, vocab, synth, args),) = calls
     assert (kind, vocab, synth) == (
         "plain" if fold is None else "fused",

@@ -217,9 +217,12 @@ class _DtypeSampler(_Sampler):
     def __init__(self):
         super().__init__()
         self.inputs: list[tuple[bool, tuple[torch.dtype, ...]]] = []
+        self.temp_dtypes: list[torch.dtype] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
-        if not kwargs.get("do_sampling"):
+        if kwargs.get("do_sampling"):
+            self.temp_dtypes.append(kwargs["temperatures"].dtype)
+        else:
             self.inputs.append(
                 (
                     kwargs.get("target_argmax") is not None,
@@ -245,6 +248,7 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
+    runner._hidden_states_dtype = torch.bfloat16
     runner.rejection_sampler = sampler = _DtypeSampler()
     heads = []
 
@@ -272,6 +276,8 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     top_dtypes = [d for top, d in sampler.inputs if top]
     assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
     assert set(top_dtypes) == stock_dtypes
+    assert sampler.temp_dtypes
+    assert set(sampler.temp_dtypes) == {torch.float32}
     assert heads == [
         (torch.Size([n, 1]), torch.int64, r, torch.int32, torch.int32) for n, r in PAIRS
     ]
