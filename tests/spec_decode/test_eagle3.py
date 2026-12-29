@@ -3976,7 +3976,7 @@ def test_propose_with_fused_loop_coexists_with_bucketed_drafts(monkeypatch, buck
     fake_md = SimpleNamespace(attn_metadata={})
     proposer._fused_loop_metadata = lambda *_a, **_k: fake_md
     expected = torch.arange(12, dtype=torch.int32, device=device).reshape(4, K)
-    proposer._call_mtp_fused_loop = lambda _md, _lh, _pos, _h: expected
+    proposer._call_mtp_fused_loop = lambda _md, _lh, _pos, _h, **_k: expected
 
     out = proposer.propose(
         sampled_token_ids=[[1], [2], [3]],
@@ -4131,3 +4131,175 @@ def test_run_mtp_fused_loop_compat_and_suspend_padding_mask(monkeypatch):
     assert events == ["enter", "call", "call", "exit"]
     # Warmup cloned step-1 seq_lens before repeating, then the real call bumped +1.
     assert seq_lens.tolist() == [4, 6]
+
+
+def test_loop_padding_not_wiped_by_suspend_padding_mask(monkeypatch):
+    """MTP loop steps keep mark_loop_padding intact across _run_draft_model and
+    _call_mtp_fused_loop, while step 0 and _draft_kv_shared suspend target
+    padding."""
+    import contextlib
+
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    suspend_active = False
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _fake_suspend():
+        nonlocal suspend_active
+        prev = suspend_active
+        suspend_active = True
+        events.append("suspend_enter")
+        try:
+            yield
+        finally:
+            suspend_active = prev
+            events.append("suspend_exit")
+
+    monkeypatch.setattr(
+        token_padding, "suspend_padding_mask", _fake_suspend, raising=False
+    )
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: events.append(f"mark:{valid}:{padded}"),
+    )
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_forward_context", lambda *_args, **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(e3, "stage_h2d_upload", lambda _r, t: t)
+
+    device = torch.device("cpu")
+
+    def _make_run_proposer(*, fused: bool, kv_shared: bool):
+        proposer = make_proposer(draft_tp=1, method="mtp")
+        proposer.speculative_config.num_speculative_tokens = 2
+        proposer._draft_kv_shared = kv_shared
+        proposer.draft_vllm_config = object()
+        proposer.runner = SimpleNamespace(
+            input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
+            device=device,
+            mesh=object(),
+            requests={},
+            num_tokens_paddings=[2, 4],
+            max_num_reqs=4,
+            uses_mrope=False,
+            num_reqs_max_model_len=4,
+            num_reqs_most_model_len=None,
+            _dp_lockstep_enabled=lambda: False,
+            _dp_num_tokens_across_dp=lambda n: n,
+            _mtp_prefill_only=False,
+            pcp_manager=None,
+            most_model_len=None,
+        )
+        proposer.draft_model = SimpleNamespace(
+            model=SimpleNamespace(use_aux_hidden_state=False)
+        )
+        proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+        chunk = _make_chunk(
+            input_ids=torch.zeros(2, dtype=torch.int32, device=device),
+            position_ids=torch.zeros(2, dtype=torch.int32, device=device),
+            query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+            start_index=0,
+            num_reqs=2,
+            hidden=2,
+            device=device,
+            hidden_states=torch.zeros((2, 2), device=device),
+            attn_ctx=SimpleNamespace(use_max_model_len=True),
+        )
+        proposer.draft_chunks = [chunk]
+        proposer._prepare_draft_inputs = lambda *_a, **_k: (
+            torch.zeros(2, dtype=torch.int32, device=device),
+            torch.zeros(2, dtype=torch.int32, device=device),
+            torch.tensor([0, 1, 1], dtype=torch.int64, device=device),
+            np.zeros(2, dtype=np.int32),
+        )
+        proposer._loop_bucket = lambda _n: 4
+        proposer._build_draft_attn_metadata = lambda **_k: {
+            "layer0": SimpleNamespace(seq_lens=torch.ones(2, dtype=torch.int32))
+        }
+        proposer._draft_gather_rows = lambda h, p, lh, gi: (h[:2], p[:2], lh[:2])
+        proposer._draft_propose_token = lambda lh: torch.zeros(
+            lh.shape[0], dtype=torch.int32, device=device
+        )
+
+        def _draft_call(**kw):
+            events.append(f"draft_step{kw['spec_step_idx']}:suspended={suspend_active}")
+            return (
+                torch.zeros((kw["input_ids"].shape[0], 2), device=device),
+                torch.zeros((kw["input_ids"].shape[0], 2), device=device),
+            )
+
+        proposer._draft_model_for_step = lambda _s: _draft_call
+        if fused:
+            proposer._mtp_fused_loop_config = object()
+            proposer._mtp_fused_loop_warm = True
+            proposer._fused_loop_metadata = lambda *_a, **_k: SimpleNamespace(
+                attn_metadata={},
+                seq_lens=torch.ones(2, dtype=torch.int32),
+                base_seq_lens=torch.ones(2, dtype=torch.int32),
+                num_rejected=torch.zeros(2, dtype=torch.int32),
+            )
+
+            def _fused_call(*_a):
+                events.append(f"fused_loop:suspended={suspend_active}")
+                return torch.zeros((4, 2), dtype=torch.int32, device=device)
+
+            proposer._mtp_fused_loop = _fused_call
+        return proposer
+
+    # 1. Per-step loop without _draft_kv_shared: step 0 suspends, step 1 keeps mark.
+    events.clear()
+    _make_run_proposer(fused=False, kv_shared=False).propose(
+        sampled_token_ids=[[1], [2]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert events == [
+        "suspend_enter",
+        "draft_step0:suspended=True",
+        "suspend_exit",
+        "mark:2:4",
+        "draft_step1:suspended=False",
+    ]
+
+    # 2. Fused loop without _draft_kv_shared: step 0 suspends, fused loop keeps mark.
+    events.clear()
+    _make_run_proposer(fused=True, kv_shared=False).propose(
+        sampled_token_ids=[[1], [2]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        return_device=True,
+    )
+    assert events == [
+        "suspend_enter",
+        "draft_step0:suspended=True",
+        "suspend_exit",
+        "mark:2:4",
+        "fused_loop:suspended=False",
+    ]
+
+    # 3. Fused loop with _draft_kv_shared=True skips mark_padding and suspends.
+    events.clear()
+    _make_run_proposer(fused=True, kv_shared=True).propose(
+        sampled_token_ids=[[1], [2]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        return_device=True,
+    )
+    assert events == [
+        "suspend_enter",
+        "draft_step0:suspended=True",
+        "suspend_exit",
+        "suspend_enter",
+        "fused_loop:suspended=True",
+        "suspend_exit",
+    ]

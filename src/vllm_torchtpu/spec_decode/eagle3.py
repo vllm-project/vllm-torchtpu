@@ -814,6 +814,8 @@ class Eagle3Proposer:
         last_hidden: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        keep_padding_mask: bool = False,
     ) -> torch.Tensor:
         """Run `_mtp_fused_loop` under step 1's metadata `md`; returns `[p, K]`
         int32 draft tokens."""
@@ -828,6 +830,13 @@ class Eagle3Proposer:
             md.base_seq_lens,
             md.num_rejected,
         )
+        suspend_padding_ctx = (
+            contextlib.nullcontext()
+            if keep_padding_mask
+            else getattr(
+                token_padding, "suspend_padding_mask", contextlib.nullcontext
+            )()
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -840,6 +849,7 @@ class Eagle3Proposer:
                 mesh=self.runner.mesh, vllm_config=self._mtp_fused_loop_config
             ),
             self._draft_moe_ctx(),
+            suspend_padding_ctx,
         ):
             if not self._mtp_fused_loop_warm:
                 self._mtp_fused_loop(*args)
@@ -1726,16 +1736,17 @@ class Eagle3Proposer:
 
             marked_padding: list[tuple[int, int] | None] = [None]
 
-            def mark_loop_padding(ci: int) -> None:
+            def mark_loop_padding(ci: int) -> bool:
                 """Mark the MoE padding of chunk `ci`'s loop steps.
 
                 Step 0 ran under the target's mask, whose real rows covered
                 the loop's [0, p) rows so padding rows (repeated request
                 carries) routed as real tokens. A PCP draft layout marks
                 every row real; the next target forward restores its own mask.
+                Returns whether loop padding is actively managed for this chunk.
                 """
                 if self.speculative_config.method != "mtp" or self._draft_kv_shared:
-                    return
+                    return False
                 p = padded_nr_per_chunk[ci]
                 rows = (
                     (chunks[ci].num_reqs, p)
@@ -1745,12 +1756,13 @@ class Eagle3Proposer:
                 if rows != marked_padding[0]:
                     token_padding.mark_padding_on_device(*rows)
                     marked_padding[0] = rows
+                return True
 
             def run_draft_step(ci: int, step: int) -> None:
                 """One separate draft step for chunk `ci`: a draft forward
                 and an lm-head + argmax, each its own dispatch."""
                 chunk = chunks[ci]
-                mark_loop_padding(ci)
+                has_loop_padding = mark_loop_padding(ci)
                 if self.advance_draft_positions:
                     loop_positions[ci] = loop_positions[ci] + 1
                 # Prev step's [p] tokens feed directly — already bucketed.
@@ -1767,6 +1779,7 @@ class Eagle3Proposer:
                     num_rejected_dev=rejected_dev_per_chunk[ci],
                     loop_query_start_loc=loop_qsl_per_chunk[ci],
                     loop_request_distribution=loop_reqdist_per_chunk[ci],
+                    keep_padding_mask=has_loop_padding,
                 )
                 with set_model_tag("eagle_head"):
                     draft_tokens_per_chunk[ci].append(
@@ -1776,7 +1789,7 @@ class Eagle3Proposer:
 
             if use_fused_loop:
                 for ci, chunk in enumerate(chunks):
-                    mark_loop_padding(ci)
+                    has_loop_padding = mark_loop_padding(ci)
                     md = self._fused_loop_metadata(
                         chunk,
                         num_rejected_np=rejected_np_per_chunk[ci],
@@ -1790,6 +1803,7 @@ class Eagle3Proposer:
                             last_hidden_carry_per_chunk[ci],
                             loop_positions[ci],
                             loop_hidden[ci],
+                            keep_padding_mask=has_loop_padding,
                         )
                         continue
                     with set_model_tag("eagle_head"):
@@ -2381,6 +2395,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        keep_padding_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -2398,6 +2413,7 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            keep_padding_mask=keep_padding_mask,
         )
 
     def _run_draft_model(
@@ -2407,6 +2423,7 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        keep_padding_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
@@ -2421,6 +2438,13 @@ class Eagle3Proposer:
             kwargs["spec_step_idx"] = step_idx
 
         model = self._draft_model_for_step(step_idx)
+        suspend_padding_ctx = (
+            contextlib.nullcontext()
+            if keep_padding_mask
+            else getattr(
+                token_padding, "suspend_padding_mask", contextlib.nullcontext
+            )()
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -2433,6 +2457,7 @@ class Eagle3Proposer:
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
             ),
             self._draft_moe_ctx(),
+            suspend_padding_ctx,
         ):
             if model is self._mtp_loop_model and not self._mtp_loop_model_warm:
                 # This call traces and compiles the loop-step program. Like
