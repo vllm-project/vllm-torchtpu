@@ -42,7 +42,6 @@ from jax.sharding import Mesh
 from packaging import version
 from vllm.config import (
     CUDAGraphMode,
-    ParallelConfig,
     VllmConfig,
     get_layers_from_vllm_config,
     set_current_vllm_config,
@@ -104,6 +103,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_representative_spec,
     is_mamba_entry,
 )
+from vllm_torchtpu.core.prefill_only_mtp import prefill_only_mtp
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -908,20 +908,6 @@ class TPUModelRunner(GPUModelRunner):
         assert isinstance(drafter, (DFlashProposer, Eagle3Proposer))
         return drafter
 
-    @staticmethod
-    def _prefill_only_mtp(
-        parallel_config: ParallelConfig, pcp_enabled: bool, mtp_enabled: bool
-    ) -> bool:
-        """Whether MTP runs over prefill chunks only, never verifying.
-
-        A context-parallel or pipeline-parallel producer drafts to fill the
-        draft layer's KV for a decode peer, so the decode/verify programs
-        are never compiled or warmed (`_warmup_mtp_prefill`).
-        """
-        return mtp_enabled and (
-            pcp_enabled or parallel_config.pipeline_parallel_size > 1
-        )
-
     @property
     def _is_async_drafter(self) -> bool:
         """Whether this worker runs a hidden-state drafter.
@@ -975,9 +961,7 @@ class TPUModelRunner(GPUModelRunner):
         # Stages before the last hand their hidden states to the next stage
         # instead of sampling; stages after the first take them as input.
         self._pp_is_first, self._pp_is_last = pp_rank_flags(vllm_config.parallel_config)
-        self._mtp_prefill_only = self._prefill_only_mtp(
-            vllm_config.parallel_config, self._pcp_enabled, self._mtp_enabled
-        )
+        self._mtp_prefill_only = prefill_only_mtp(vllm_config)
         pcp_manager: PcpManager | None = (
             PcpManager.from_vllm_config(vllm_config) if self._pcp_enabled else None
         )
@@ -7202,6 +7186,16 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_runner_models(self)
 
+        # Target model only (speculative drafters stay on the unfused path).
+        from vllm_torchtpu import additional_config_flags, additional_config_sections
+
+        if additional_config_flags.additional_config_bool(
+            self.vllm_config, additional_config_sections.FUSED_RMSNORM_FP8_KEY
+        ):
+            from vllm_torchtpu.models.gemma4.patch import arm_gemma4_rmsnorm_fp8
+
+            arm_gemma4_rmsnorm_fp8(self.model, self.vllm_config)
+
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
 
@@ -9370,6 +9364,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
+                    self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
                             f"MTP prefill warmup failed at P={P}; refusing to "
@@ -9588,6 +9583,7 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
+        self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
@@ -9611,6 +9607,18 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
             len(self.num_tokens_paddings),
+            time.perf_counter() - started,
+        )
+
+    def _pp_warmup_barrier(self, what: str = "hand-off warmup") -> None:
+        """Drain device work before the CPU barrier so cross-stage compile
+        skew is absorbed under the CPU timeout rather than timing out warmup."""
+        synchronize_device()
+        started = time.perf_counter()
+        utils.world_barrier(f"pipeline {what}")
+        logger.info(
+            "Pipeline %s barrier: waited %.1f s for the other stages",
+            what,
             time.perf_counter() - started,
         )
 
@@ -10519,7 +10527,12 @@ class TPUModelRunner(GPUModelRunner):
             # dead after the dynamo reset below — one throwaway program keeps
             # the region within budget for capture_model's full bucket ladder.
             num_tokens = min(num_tokens, self._backbone_token_paddings()[-1])
-            with self._profile_isolated_cache():
+            warmup = (
+                shape_variants.warmup()
+                if model_hooks(self).profile_in_warmup(self)
+                else contextlib.nullcontext()
+            )
+            with self._profile_isolated_cache(), warmup:
                 cc.compile_sizes = [num_tokens]
                 self._dummy_run(
                     num_tokens, self.num_reqs_max_model_len, self.max_num_blocks_per_req

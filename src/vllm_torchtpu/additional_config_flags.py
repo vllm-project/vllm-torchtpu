@@ -33,6 +33,20 @@ if TYPE_CHECKING:
 # The modes of DENSE_SP_HIER_RS_KEY, checked by dense_sp_hier_rs_mode.
 _DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
 
+# The architectures `tpu_sequence_parallel_prefill` supports (the key is
+# SEQUENCE_PARALLEL_PREFILL_KEY in additional_config_sections.py).
+SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
+    "Qwen3VLForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
+)
+
+# The architectures `tpu_sequence_parallel_vision` supports (the key is
+# SEQUENCE_PARALLEL_VISION_KEY in additional_config_sections.py).
+SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
+    *SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    "Qwen3VLMoeForConditionalGeneration",
+)
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

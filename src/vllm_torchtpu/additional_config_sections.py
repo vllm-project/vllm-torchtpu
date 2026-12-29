@@ -67,6 +67,15 @@ DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py
 # and telemetry/placement_hook.py.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
+# Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
+# (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
+# default: the fused kernel is not bit-identical to the unfused path.
+# TODO(#4714): flip the default on TPU v7x once measured across additional
+# dense FP8 models, or remove this key once norm-to-FP8-linear fusion paths
+# are consolidated.
+# Read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py, models/gemma4/patch.py and runner/tpu_runner.py.
+FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens, off
 # by default: read with additional_config_flags.additional_config_bool by
@@ -107,6 +116,22 @@ RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
 # additional_config_flags.routing_moe_gmm_vmem_fraction by
 # platforms/tpu_platform.py and layers/adapter/routing_moe.py.
 ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
+# Sequence-parallel prefill with replicated dense weights for the Qwen3-VL
+# dense text backbone (models/qwen3_vl/sequence_parallel_prefill.py), on the
+# architectures in additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES.
+# Off by default: it costs (TP - 1) times each rank's dense weight shard of KV
+# cache.
+# Read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py and models/qwen3_vl/ (config.py, hooks.py,
+# sequence_parallel_prefill.py).
+SEQUENCE_PARALLEL_PREFILL_KEY = "tpu_sequence_parallel_prefill"
+# The Qwen3-VL vision tower run on each TP rank's rows with every rank's
+# linear shards (models/qwen3_vl/sequence_parallel_vision.py). Off by default:
+# it costs (TP - 1) times each rank's shard of the tower's linears.
+# Read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py and models/qwen3_vl/ (config.py, hooks.py,
+# sequence_parallel_vision.py).
+SEQUENCE_PARALLEL_VISION_KEY = "tpu_sequence_parallel_vision"
 # moe_reference_parity.py
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
@@ -155,6 +180,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         DENSE_SEQUENCE_PARALLEL_KEY,
         DENSE_SP_HIER_RS_KEY,
         EMIT_PLACEMENT_KEY,
+        FUSED_RMSNORM_FP8_KEY,
         MOE_REMOTE_SCATTER_KEY,
         MOE_ROUTING_COUNTS_DIR_KEY,
         NEWREQ_BLKARR_KEY,
@@ -164,6 +190,8 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
+        SEQUENCE_PARALLEL_PREFILL_KEY,
+        SEQUENCE_PARALLEL_VISION_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
