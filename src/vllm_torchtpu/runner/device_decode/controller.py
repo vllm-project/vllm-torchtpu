@@ -353,7 +353,9 @@ class DeviceDecodeController:
             self.slots, idx_mapping, shape, self.geometry, offsets
         )
         attn_metadata = build_decode_attention_metadata(r, inputs, shape, offsets)
-        r._last_sequence_layout_plan = self._layout_plan(scheduler_output, shape)
+        # One token per request, as a stock non-PCP step records for
+        # _token_padding_update.
+        r._last_non_pcp_local_num_tokens = num_reqs
         r._collect_mamba_state_seed_copies(scheduler_output, 0, num_reqs)
         r._flush_mamba_state_seed_copies()
         r._record_input_staging_fence()
