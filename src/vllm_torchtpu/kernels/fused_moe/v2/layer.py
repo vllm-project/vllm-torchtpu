@@ -659,7 +659,8 @@ def fused_ep_moe_v2(
     block and ragged_stride default to the values this function derives;
     an explicitly passed one still has to divide tokens // ep * topk and to
     reach the no-drop bound respectively. act_fn selects the fused FFN
-    activation from the kernel's ACT_FNS and is a build-time constant.
+    activation from the kernel's ACT_FNS or situ:<beta>:<linear_beta|none>
+    and is a build-time constant.
 
     sharded_plan computes the same kernel operands from the two complementary
     1/ep slices their consumers read, plus one small expert-count all-gather.

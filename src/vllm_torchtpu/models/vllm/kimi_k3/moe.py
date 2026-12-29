@@ -99,10 +99,17 @@ class KimiMoE(LatentMoE):
         )
         self.prefill_group = prefill_group
         self.shared_group = shared_group
-        if self.shared_group is not None and not hasattr(
-            self.experts.routed_experts.quant_method, "apply_with_routing"
-        ):
-            raise ValueError("K3 SP prefill requires the native MXFP4 MoE backend")
+        if self.shared_group is not None:
+            routed = self.experts.routed_experts
+            if not hasattr(routed.quant_method, "apply_with_routing"):
+                raise ValueError("K3 SP prefill requires the native MXFP4 MoE backend")
+            # Keep non-SP decode and SP prefill shape_variants on matching
+            # lifted FX inputs by opting routed_experts out of fused EP.
+            from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+                FUSED_MOE_EP_DISABLE_ATTR,
+            )
+
+            setattr(routed, FUSED_MOE_EP_DISABLE_ATTR, True)
 
     def forward(
         self, hidden_states: torch.Tensor, sequence_parallel: bool = False
