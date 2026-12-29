@@ -926,7 +926,7 @@ def fused_conv1d_gdn_decode_gated_quant(
     meta = decode.pack_metadata(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
-        read_offsets=jnp.zeros_like(state_indices),
+        read_offsets=None,
         ckpt_indices=state_indices.reshape(-1, 1),
         end_seq=distribution[0],
     )
@@ -948,4 +948,4 @@ def fused_conv1d_gdn_decode_gated_quant(
         eps=eps,
         quant_dtype=quant_dtype,
     )
-    return states, x_q[:num_tokens], x_scale[:num_tokens]
+    return states, x_q[:num_tokens], x_scale[:num_tokens, None]

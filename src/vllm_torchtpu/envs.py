@@ -553,10 +553,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # most this many padded rows take a VMEM-resident Pallas call. 0 (default)
     # keeps the unfused path.
     "TPU_QK_NORM_ROPE_MAX_ROWS": env_nonnegative_int("TPU_QK_NORM_ROPE_MAX_ROWS", 0),
-    # In decode-only buckets, run GDN's gated RMSNorm and out_proj's FP8
+    # With TPU_DECODE_ONLY_BUCKETS, run GDN's gated RMSNorm and out_proj's FP8
     # activation quantization inside the decode kernel, which then reads qkv,
     # z, b and a straight from the input projections (kernels/gdn/v3/decode.py
-    # `batched_decode_gated_quant`). Set 0 to run them as separate ops.
+    # `batched_decode_gated_quant`). Set 0 to run them as separate ops. An
+    # opt-out while the fused path is verified on Qwen3.5 only; delete it once
+    # the other GDN models (Qwen3-Next, Qwen3.8) run it too.
     "TPU_GDN_DECODE_GATED_QUANT": env_bool("TPU_GDN_DECODE_GATED_QUANT", default=True),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of

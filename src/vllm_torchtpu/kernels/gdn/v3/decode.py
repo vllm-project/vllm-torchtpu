@@ -40,14 +40,15 @@ _NUM_ROWS = 5
 def pack_metadata(
     seq_lens: jax.Array,
     query_start_loc: jax.Array,
-    read_offsets: jax.Array,
+    read_offsets: jax.Array | None,
     ckpt_indices: jax.Array,
     end_seq: jax.Array,
 ) -> jax.Array:
     """[num_seqs, then one `max_seqs`-long row per field above].
 
     `ckpt_indices` holds each sequence's state block (`state_indices` when
-    there is no speculative decoding).
+    there is no speculative decoding). Sequences read checkpoint
+    `read_offsets`, or the first one when it is None (no XLA gather).
     """
     max_seqs = seq_lens.size
     all_seqs = jnp.arange(max_seqs)
@@ -55,7 +56,11 @@ def pack_metadata(
     valid = all_seqs < end_seq
     rows = [None] * _NUM_ROWS
     # Same blocks as `_GranuleStateRef._ckpt_state_idx` with one checkpoint.
-    rows[_READ_IDX] = ckpt_indices[all_seqs, read_offsets]
+    rows[_READ_IDX] = (
+        ckpt_indices[:, 0]
+        if read_offsets is None
+        else ckpt_indices[all_seqs, read_offsets]
+    )
     rows[_WRITE_IDX] = ckpt_indices[:, 0]
     rows[_ROW] = query_start_loc[:-1]
     rows[_R_SIZE] = jnp.where(valid, query_lens, 0)
@@ -327,7 +332,7 @@ def _gated_quant_kernel(
     weights_ref: memory_ref.WeightRefs,
     norm_weight_ref,  # [1, d_v] f32
     xq_ref,  # [N, n_v * d_v] fp8
-    xs_ref,  # [N, 1] f32
+    xs_ref,  # [N] f32
     states_out_ref,
     rec_slots,
     conv_slots,
@@ -403,7 +408,7 @@ def _gated_quant_kernel(
             # quantize_tensor: f32 scale, f32 quotient.
             scale = amax / dtype_max
             scale = jnp.where(scale == 0, 1.0, scale)
-            xs_ref[rows] = scale
+            xs_ref[rows] = scale.reshape(row_block)
             for h, y in enumerate(normed):
                 q = jnp.clip(y.astype(jnp.float32) / scale, -dtype_max, dtype_max)
                 xq_ref[rows, pl.ds(h * cfg.v_head_dim, cfg.v_head_dim)] = q.astype(
@@ -426,8 +431,8 @@ def _gated_quant_kernel(
     )
 
 
-# VMEM a ring call keeps beyond its declared buffers: Mosaic's spill slots and
-# compute intermediates of one tile.
+# VMEM a ring call keeps beyond its declared buffers, besides two copies of
+# one tile's f32 states: Mosaic's spill slots and small intermediates.
 _RING_VMEM_HEADROOM_BYTES = 4 << 20
 
 
@@ -478,8 +483,12 @@ def _ring_shapes(cfg: config.GDNConfig, *vmem_arrays: jax.ShapeDtypeStruct):
         pltpu.VMEM((num_slots, *conv_slot), cfg.dtypes.conv_state),
         pltpu.SemaphoreType.DMA((2, num_groups)),
     )
+    tile_states = cfg.seq_tile_size * math.prod(rec_slot) * 4 * packing
     claimed = (
-        num_slots * slot_bytes + _vmem_bytes(*vmem_arrays) + _RING_VMEM_HEADROOM_BYTES
+        num_slots * slot_bytes
+        + _vmem_bytes(*vmem_arrays)
+        + 2 * tile_states
+        + _RING_VMEM_HEADROOM_BYTES
     )
     vmem_limit_bytes = min(vmem_limit_bytes, pl.cdiv(claimed, 1 << 20) << 20)
     return cfg, num_groups, scratch, vmem_limit_bytes
@@ -584,7 +593,7 @@ def batched_decode_gated_quant(
         norm_weight: [d_v] f32, the gated RMSNorm's weight (per value head).
 
     Returns:
-        (x_q [N, n_v * d_v] quant_dtype, x_scale [N, 1] f32, states), with
+        (x_q [N, n_v * d_v] quant_dtype, x_scale [N] f32, states), with
         x_q * x_scale the per-row quantization of
         `(rms_norm(out) * norm_weight * silu(z)).astype(act_out)` as
         `quantize_tensor` computes it.
@@ -603,7 +612,7 @@ def batched_decode_gated_quant(
         norm_weight.reshape(1, -1),
         *jax.tree.leaves(weights),
         jax.ShapeDtypeStruct((n, out_dim), quant_dtype),
-        jax.ShapeDtypeStruct((n, 1), f32),
+        jax.ShapeDtypeStruct((n,), f32),
         jax.ShapeDtypeStruct(act_cols_shape, f32),
         jax.ShapeDtypeStruct(out_cols_shape, f32),
     )
@@ -624,7 +633,7 @@ def batched_decode_gated_quant(
         ),
         out_shape=(
             jax.ShapeDtypeStruct((n, out_dim), quant_dtype),
-            jax.ShapeDtypeStruct((n, 1), jnp.float32),
+            jax.ShapeDtypeStruct((n,), jnp.float32),
             states,
         ),
         in_specs=(

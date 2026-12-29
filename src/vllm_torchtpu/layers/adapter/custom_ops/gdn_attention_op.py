@@ -972,6 +972,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         vllm_config = get_vllm_model_wrapper_context().vllm_config
         return (
             envs.TPU_GDN_DECODE_GATED_QUANT
+            # Only decode-only buckets run the fused kernel; without them the
+            # op would only move the norm and quant into it.
+            and envs.TPU_DECODE_ONLY_BUCKETS
             # LoRA wraps out_proj after loading; the fused path would skip it.
             and (vllm_config is None or vllm_config.lora_config is None)
             and not self._pcp_streaming_enabled()
