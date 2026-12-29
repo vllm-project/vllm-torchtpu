@@ -1,0 +1,93 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stricter Ruff rules scoped to core qwen4_exp tests.
+# Extends the repo root pyproject.toml so formatting stays aligned.
+#
+# Subteam-owned test directories (experimental/, alibaba/) should carry a
+# 1-line ruff.toml (`extend = "../../../../pyproject.toml"`) when created so
+# they inherit root Ruff checks cleanly.
+extend = "../../../pyproject.toml"
+
+[lint]
+extend-select = [
+    "A",      # flake8-builtins
+    "ANN",    # flake8-annotations
+    "ARG",    # flake8-unused-arguments
+    "B905",   # zip() without explicit strict=
+    "BLE",    # flake8-blind-except
+    "C4",     # flake8-comprehensions
+    "C90",    # mccabe complexity
+    "ERA",    # commented-out code
+    "FBT",    # boolean trap arguments
+    "FURB",   # refurb
+    "ICN",    # flake8-import-conventions
+    "LOG",    # flake8-logging
+    "N",      # pep8-naming
+    "NPY",    # numpy rules
+    "PERF",   # perflint
+    "PGH",    # forbid blanket # type: ignore and # noqa
+    "PIE",    # flake8-pie
+    "PL",     # pylint checks
+    "PT",     # flake8-pytest-style
+    "PTH",    # flake8-use-pathlib
+    "PYI",    # flake8-pyi
+    "RET",    # flake8-return
+    "RUF",    # ruff-specific rules
+    "S102",   # forbid exec()
+    "S301",   # forbid pickle deserialization
+    "S307",   # forbid eval()
+    "S602",   # forbid subprocess(..., shell=True)
+    "T10",    # flake8-debugger
+    "TC",     # flake8-type-checking
+    "TID252", # forbid relative imports
+    "TRY",    # exception-handling hygiene
+    "W605",   # invalid escape sequences
+]
+
+# Preserves root print exemption (T20) and relaxes rules that are noisy in
+# pytest files (parametrized bools, magic values, fixture arg counts).
+ignore = [
+    "B007",    # loop control variable not used in the body
+    "UP032",   # .format() that could be an f-string
+    "C408",    # dict(name=val) is readable for named kwargs and test configs
+    "FBT001",  # pytest.mark.parametrize passes bools by parameter name
+    "FBT002",  # default bool flags on test helpers are not public API traps
+    "N812",    # PyTorch convention uses `import torch.nn.functional as F`
+    "PLR0913", # too many arguments (pytest fixtures and parametrize)
+    "PLR2004", # magic values are expected in test inputs and assertions
+    "T20",     # tests and CLI linters may print
+    "TRY003",  # inline exception messages
+]
+
+[lint.flake8-tidy-imports.banned-api]
+"vllm_torchtpu.models.qwen4_exp.experimental".msg = "Core qwen4_exp tests must not import experimental/."
+"vllm_torchtpu.models.qwen4_exp.alibaba".msg = "Core qwen4_exp tests must not import alibaba/."
+"unittest.mock.MagicMock".msg = "Avoid MagicMock in qwen4_exp tests (R-8.7); use SimpleNamespace or typed stand-ins."
+
+[lint.mccabe]
+max-complexity = 12
+
+[lint.isort]
+# Nested ruff.toml resolves `src` relative to its own folder; declare the
+# repo package explicitly so import grouping stays identical to root ruff.
+known-first-party = ["vllm_torchtpu"]
+
+[lint.pylint]
+max-branches = 12
+max-statements = 60
+
+[lint.per-file-ignores]
+# Replaces root's per-file-ignores so TID251 stays active while T20 stays off.
+"*.py" = ["T20"]

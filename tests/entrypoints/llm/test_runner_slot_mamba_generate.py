@@ -81,6 +81,9 @@ def _generate(monkeypatch, skip_blocks: str):
             use_tqdm=False,
         )
     finally:
+        # Wait for the engine process to exit: the next engine in this session
+        # needs the chip, and `del llm` alone does not wait for it.
+        llm.llm_engine.engine_core.shutdown()
         del llm
         cleanup_dist_env_and_memory()
     tokens = [list(output.outputs[0].token_ids) for output in outputs]

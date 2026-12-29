@@ -16,7 +16,7 @@
 import pytest
 import torch
 
-from tests.aten_ops_test_utils import RecordAtenOps
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.utils import fresh_buffer
 
 FLOAT8_DTYPES = [
@@ -51,7 +51,7 @@ def test_fresh_buffer_float8_never_adds():
     The input is a transposed view, like the FP8 linear weight in `fp8.py`."""
     w = torch.randn(8, 4).to(torch.float8_e4m3fn)
     x = w.to("tpu").t()
-    with RecordAtenOps() as rec:
+    with RecordOps() as rec:
         out = fresh_buffer(x)
     assert "aten.add" not in rec.ops, rec.ops
     assert out.shape == (4, 8)

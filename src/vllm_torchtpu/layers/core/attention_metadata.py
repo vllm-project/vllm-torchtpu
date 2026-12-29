@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -27,34 +28,73 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 
-from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
+from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheGroupEntry,
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_num_speculative_blocks,
+    group_max_num_blocks_per_req,
+    group_representative_entry,
+    is_uniform_type_spec,
 )
+from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 
 
 def attention_block_table_width(
     block_table: Any,
-    spec: KVCacheSpec,
+    group: KVCacheGroupEntry,
     vllm_config: Any,
     model_len: int | None = None,
 ) -> int:
     """Match allocated, rank-local kernel page ordinals, including block splits."""
     if model_len is None:
         return block_table.max_num_blocks_per_req
-    pages = spec.max_num_blocks_per_req(vllm_config, model_len)
+    pages = group_max_num_blocks_per_req(group, vllm_config, model_len)
     return min(
         pages * getattr(block_table, "blocks_per_kv_block", 1),
         block_table.max_num_blocks_per_req,
     )
+
+
+@dataclass(frozen=True)
+class HostScheduleSnapshot:
+    """Immutable host-side scheduling tuples for host-side planning.
+
+    Carried on `AttentionMetadata.host_schedule` and excluded from JAX pytree
+    leaves via `drop_fields`. Intended strictly for host code running outside
+    Dynamo/XLA-compiled forwards (reading per-step tuples inside compiled code
+    would specialize on batch values and trigger recompilation) and before any
+    JAX pytree flatten/unflatten boundary.
+    """
+
+    # Cumulative query token offsets in the flattened batch; length
+    # `target_num_reqs + 1`, with padding slots repeating the last end offset.
+    query_start_loc: tuple[int, ...]
+    # Total sequence lengths after this step (`num_computed + scheduled`);
+    # length `target_num_reqs`, zero-padded for inactive slots. Under
+    # `async_scheduling` with speculative decoding, holds the optimistic host
+    # `seq_lens_np` prior to device-side rejected-token subtraction.
+    seq_lens: tuple[int, ...]
+    # Original prompt lengths (excluding generated tokens); length
+    # `target_num_reqs`, zero-padded for inactive slots.
+    prompt_lens: tuple[int, ...]
+    # 0-based token positions where SWA bounded replay starts (0 when inactive);
+    # length `target_num_reqs`, zero-padded for inactive slots.
+    replay_starts: tuple[int, ...]
+
+    @classmethod
+    def zeros(cls, num_reqs: int) -> HostScheduleSnapshot:
+        """Return an all-zero snapshot representing 0 active requests."""
+        zeros = (0,) * num_reqs
+        return cls(
+            query_start_loc=(0,) * (num_reqs + 1),
+            seq_lens=zeros,
+            prompt_lens=zeros,
+            replay_starts=zeros,
+        )
 
 
 @functools.partial(
@@ -74,11 +114,9 @@ def attention_block_table_width(
         "pcp_metadata",
     ],
     meta_fields=[
-        "sequence_layout_kind",
-        "sequence_layout_protocol",
-        "sequence_layout_version",
+        "use_pcp_streaming",
     ],
-    drop_fields=["query_start_loc_cpu", "seq_lens_cpu"],
+    drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
 )
 @dataclass
 class AttentionMetadata:
@@ -132,12 +170,16 @@ class AttentionMetadata:
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
-    sequence_layout_kind: str = SequenceLayoutKind.ALL.value
-    sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
-    sequence_layout_version: int = 1
+    use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
+    # Host-side scheduling snapshot on non-PCP steps and idle
+    # dp_lockstep non-PCP dummy runs (all-zero) for HostScheduleModel;
+    # init=False so dataclasses.replace() (e.g. Eagle3 draft loops) resets it
+    # to None instead of copying a stale target snapshot, and drop_fields
+    # excludes it across JAX pytree flatten/unflatten.
+    host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
 
 
 @dataclass
@@ -149,7 +191,8 @@ class AttentionMetadataBuilderContext:
     the parent runner (seq_lens / query_start_loc) live in TPU's own _cpu
     staging tensors, not parent's CpuGpuBuffers) or that have no
     `CommonAttentionMetadata` equivalent (num_reqs, use_max_model_len,
-    start_index, request_distribution, position_ids_override) live here.
+    start_index, request_distribution, position_ids_override, host_schedule)
+    live here.
     """
 
     num_reqs: int
@@ -159,6 +202,7 @@ class AttentionMetadataBuilderContext:
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
     position_ids_override: torch.Tensor | None = None
+    host_schedule: HostScheduleSnapshot | None = None
     # Compact-mamba per-request recurrent-slot ids (device int32, length =
     # target_num_reqs). Only the mamba group's builder reads it; None when the
     # model has no mamba layers. See AttentionMetadata.mamba_state_indices.
@@ -180,9 +224,7 @@ class AttentionMetadataBuilderContext:
     # read-offset scatter can address every group's state block (groups
     # allocate distinct blocks, unlike the compact pool's shared slots).
     unified_mamba_state_indices: list[torch.Tensor] | None = None
-    sequence_layout_descriptor: SequenceLayoutDescriptor = (
-        DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
+    use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
     # ckpt_in_row). Valid only because every context is constructed fresh
@@ -287,7 +329,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -326,9 +368,12 @@ def _staged_walk_products_compiled(
 # compact Mamba slot indices in `_build_mamba_state_indices`). With MTP /
 # speculative decoding (`num_speculative_tokens` up to ~5), one decode step runs
 # 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
-# walks (16 buffers). Because draft walks run after the step's input-staging
-# fence is recorded, two consecutive decode steps can hold buffers in flight or
-# in the free list at once (~32 buffers); 64 gives a 2x generous upper bound.
+# walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
+# `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
+# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
+# per step. Because draft walks run after the step's input-staging fence is
+# recorded, two consecutive decode steps can hold buffers in flight or in the
+# free list at once (~38 buffers); 64 still provides comfortable headroom.
 #
 # TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
 # tracking, and recycling pool into a dedicated standalone class/module in a
@@ -369,6 +414,32 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
     return host.to(runner.device, non_blocking=True)
+
+
+def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Keep `host` alive until the runner's next input-staging fence has been
+    synchronized, for a host tensor that code outside the runner may upload
+    with `non_blocking=True` (see `stage_h2d_upload`)."""
+    runner._unfenced_h2d_sources.append((host, _noop_release))
+
+
+# Host tensors that their owner keeps alive and never rewrites, keyed by `id()`.
+_persistent_h2d_sources: weakref.WeakValueDictionary[int, torch.Tensor] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def persistent_h2d_source(host: torch.Tensor) -> torch.Tensor:
+    """Returns `host`, registered as a tensor its owner keeps alive and never
+    rewrites, so code that did not create it may upload it with
+    `non_blocking=True` (see `is_persistent_h2d_source`)."""
+    _persistent_h2d_sources[id(host)] = host
+    return host
+
+
+def is_persistent_h2d_source(host: torch.Tensor) -> bool:
+    """Whether `host` was registered by `persistent_h2d_source`."""
+    return _persistent_h2d_sources.get(id(host)) is host
 
 
 def zeros_h2d_source(
@@ -427,9 +498,12 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         # Store num_speculative_blocks for groups declaring prefill checkpoints
         # (None otherwise) so _gather_prefill_ckpt_ids knows how many trailing
         # speculative columns to scan for relocated blocks.
+        kv_group = runner.kv_cache_config.kv_cache_groups[kv_cache_group_id]
+        kv_entry = group_representative_entry(kv_group)
         self.prefill_ckpt_spec_blocks: int | None = (
-            kv_cache_spec.num_speculative_blocks
-            if self.is_mamba_group and kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            get_mamba_num_speculative_blocks(kv_entry)
+            if self.is_mamba_group
+            and get_mamba_num_prefill_checkpoint_blocks(kv_entry) > 0
             else None
         )
         self.has_prefill_ckpt_blocks = self.prefill_ckpt_spec_blocks is not None
@@ -496,13 +570,14 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         else:
             assert runner.most_model_len is not None
             spec = self.kv_cache_spec
-            first_spec = (
-                spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
-            )
+            first_spec = spec.first_spec if is_uniform_type_spec(spec) else spec
             if isinstance(first_spec, AttentionSpec):
+                kv_group = runner.kv_cache_config.kv_cache_groups[
+                    self.kv_cache_group_id
+                ]
                 target_num_blocks = attention_block_table_width(
                     block_table_obj,
-                    self.kv_cache_spec,
+                    kv_group,
                     self.vllm_config,
                     runner.most_model_len,
                 )
@@ -548,9 +623,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 else runner.position_ids
             )
         elif ctx.position_ids_override is not None:
-            block_tables_dev = torch.zeros(
-                (target_num_reqs * target_num_blocks,), dtype=torch.int32
-            ).to(runner.device)
+            block_tables_dev = stage_h2d_upload(
+                runner, zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+            )
             input_positions = ctx.position_ids_override
         else:
             # Per-call buffer: a later chunk or draft walk must not overwrite a
@@ -558,7 +633,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
             block_tables = flat.view(target_num_reqs, target_num_blocks)
             # Head-tail PCP layers read block tables inside pcp_metadata.
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
             if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
                 source_block_tables = block_table_obj.get_cpu_tensor()
@@ -666,7 +741,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             )
         )
 
-        return AttentionMetadata(
+        metadata = AttentionMetadata(
             input_positions=input_positions,
             block_tables=block_tables_dev,
             seq_lens=ctx.seq_lens,
@@ -679,10 +754,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             pcp_metadata=pcp_metadata,
             mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
             mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
+        metadata.host_schedule = ctx.host_schedule
+        return metadata
 
 
 def stage_block_table_uploads(
