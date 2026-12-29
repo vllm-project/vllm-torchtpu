@@ -987,7 +987,7 @@ def _fold_stage_all(num_tokens: int, mcap: int) -> bool:
     (2 x MCAP f32 rows of K1 hold 4 x MCAP bf16 tokens), free until the first
     entry. Up to two MCAP-token blocks the blocked gather already hides under
     the weight chunks in flight; past that, its per-block one-hot products
-    and merges are exposed (kernel bench: T 352-448, -1.2..-2.8 us/call)."""
+    and merges are exposed."""
     return 2 * mcap < num_tokens <= 4 * mcap
 
 
@@ -1006,7 +1006,9 @@ def _fold_stage_copies(fold: _Fold, sem):
     ]
 
 
-def _fold_gather_staged(fold: _Fold, sem, chunk: int, w_lo=0, first_ahead=False) -> None:
+def _fold_gather_staged(
+    fold: _Fold, sem, chunk: int, w_lo=0, first_ahead=False
+) -> None:
     """_fold_gather with every token in fold.stage_ref at once: one one-hot
     product per (slot block, k-slice) over all tokens, written once, instead
     of one per token block merged into the earlier blocks' rows (the same
@@ -1023,7 +1025,8 @@ def _fold_gather_staged(fold: _Fold, sem, chunk: int, w_lo=0, first_ahead=False)
             cp.start()
 
     _when(
-        not first_ahead if isinstance(first_ahead, bool) else jnp.logical_not(first_ahead),
+        not first_ahead if isinstance(first_ahead, bool)
+        else jnp.logical_not(first_ahead),
         start,
     )
     for cp in copies:
@@ -1032,11 +1035,13 @@ def _fold_gather_staged(fold: _Fold, sem, chunk: int, w_lo=0, first_ahead=False)
     # too, as their one-hot columns are 0 (0 * NaN == NaN would reach every row).
     parts = [(h, min(half, tp - h * half)) for h in range(pl.cdiv(tp, half))]
     for h, rows in parts:
-        for i in range(c1):
-            v = stage[h, 0:rows, pl.ds(i * chunk, chunk)]
-            stage[h, 0:rows, pl.ds(i * chunk, chunk)] = jnp.where(
+        def sanitize(c0, h=h, rows=rows):
+            v = stage[h, 0:rows, pl.ds(c0, chunk)]
+            stage[h, 0:rows, pl.ds(c0, chunk)] = jnp.where(
                 v * 0 == 0, v, jnp.zeros_like(v)
             )
+
+        _col_steps(c1, chunk, sanitize, fold.compact >= 2)
     rev = fold.rev_ref[...]
 
     def block(b, carry):
