@@ -95,6 +95,24 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def sparse_mla_decode_split_kwargs(num_tokens: int) -> dict[str, int | None]:
+    """Kernel kwargs that split a step of 17..32 tokens into 16-token chunks.
+
+    A step of more than one and at most two attention batches (the decode
+    bucket at 32 running requests) is one chunk by default, so its SparseCore
+    KV gather and its attention run back to back.
+    As two one-batch chunks the second chunk's gather runs under the first
+    chunk's attention. Both chunks keep the full batch (a small chunk otherwise
+    walks one token per grid step). `TPU_SPARSE_MLA_CHUNK_TOKENS` wins.
+    """
+    batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
+    if envs.TPU_SPARSE_MLA_CHUNK_TOKENS is not None or not (
+        batch < num_tokens <= 2 * batch
+    ):
+        return {}
+    return {"gather_and_attention_chunk_size": batch, "small_chunk_batch_size": None}
+
+
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
     if not envs.TPU_MLA_SPARSE_SPLIT_Q:
@@ -1289,6 +1307,7 @@ def sparse_mla_nope_attention(
             k_scale=dequant_scale,
             cache_layout=nope_spec.layout.value,
             **chunk_kwargs,
+            **sparse_mla_decode_split_kwargs(ql_nope.shape[0]),
         )
         return output[..., :lkv_dim], kv_cache_nope
 

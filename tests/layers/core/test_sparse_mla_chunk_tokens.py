@@ -54,3 +54,26 @@ def test_partial_kernel_batch_is_rejected(monkeypatch, value):
 
     with pytest.raises(ValueError, match="multiple of"):
         attention_interface.sparse_mla_chunk_kwargs()
+
+
+@pytest.mark.parametrize("tokens", [17, 32])
+def test_two_batch_steps_split_into_batch_chunks(monkeypatch, tokens):
+    monkeypatch.delenv(ENV, raising=False)
+
+    assert attention_interface.sparse_mla_decode_split_kwargs(tokens) == {
+        "gather_and_attention_chunk_size": 16,
+        "small_chunk_batch_size": None,
+    }
+
+
+@pytest.mark.parametrize("tokens", [1, 16, 33, 8192])
+def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
+    monkeypatch.delenv(ENV, raising=False)
+
+    assert attention_interface.sparse_mla_decode_split_kwargs(tokens) == {}
+
+
+def test_chunk_env_wins_over_the_split(monkeypatch):
+    monkeypatch.setenv(ENV, "64")
+
+    assert attention_interface.sparse_mla_decode_split_kwargs(32) == {}
