@@ -132,9 +132,9 @@ def shifted_post_pre_rms(
         ``early_prep`` builds tile 0's gate coefficients while the first
         activation tiles are still in flight instead of after they land.
         ``fused_gates`` computes the next gates inside the kernel instead of a
-        second ``pallas_call``; with the next call in ``GateInputMode.HBM``
-        they reach it through HBM, so they do not have to come back into VMEM
-        ahead of it (bitwise identical to the separate gate kernel).
+        second ``pallas_call``; the next call in ``GateInputMode.HBM`` DMAs
+        them in from wherever XLA placed them (bitwise identical to the
+        separate gate kernel).
         ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
         so XLA can hand over a producer's VMEM output instead of evicting it
         to HBM right before the call (an exposed copy at decode sizes).

@@ -22,11 +22,12 @@ _VMEM_OUTPUT_MAX_TOKENS = 64
 # The routed-row quantizer reads the value (the MoE input) only in whole blocks
 # of this many rows (push_fused_moe/rowquant.BLOCK_ROWS), and the fused shared
 # expert only at 512/1024 rows: at those sizes it is handed on in their row
-# tiles. Elsewhere no Pallas reader needs them, and a measured variant that
-# also re-tiled the 320-row draft seam slowed its router dot (twin j-ff6c5f5f).
+# tiles. Apart from the decode sizes below, a measured variant that also
+# re-tiled the 320-row draft seam slowed its router dot (twin j-ff6c5f5f).
 _PREFILL_ROW_BLOCK = 256
 # Decode steps (16 or 32 rows a rank) run the one-kernel shared expert, a
-# Pallas reader of the value: handed on in its row tiles too.
+# Pallas reader of the value: handed on in its row tiles too. The size stands
+# in for "decode with the one-kernel shared expert".
 _DECODE_ROW_TILED = (16, 32)
 
 
