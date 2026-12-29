@@ -20,6 +20,22 @@ prefix-cache lookups across steps and logs telemetry; see
 docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
 vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
 pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
+
+Cached means resident in HBM or, with ``--additional-config
+'{"paw_connector_warmth": true}'`` and a KV connector that implements
+`ExternalPrefixProbe` (host offload), also loadable from the connector's tier:
+a host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
+Off by default: host tokens still need new HBM blocks, so with the key unset
+requests rank by HBM warmth only, as before. The key becomes the default (and
+goes away) once an on/off A/B at high KV usage on a host-offload config shows
+a p90 E2EL and TPS gain.
+Only the top-level connector (`self.connector`) is checked for the probe: a
+probing connector wrapped in `MultiConnector` / `TPUMultiConnector` (the P/D
+stack with offload in docs/user_guide/disaggregated_serving.md) is not found,
+and requests then rank by HBM warmth only.
+TODO(https://github.com/vllm-project/vllm/issues/72040): with the probe as a
+`KVConnectorBase_V1` method, a multi-connector can answer for its children, so
+this limit goes away together with `ExternalPrefixProbe`.
 """
 
 import time
@@ -35,7 +51,12 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_torchtpu.additional_config_flags import (
+    PAW_CONNECTOR_WARMTH_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.core import prefix_change_log
+from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
 
 logger = init_logger("vllm." + __name__)
 
@@ -47,6 +68,11 @@ _SMALL_STEP_BLOCKS = 2
 # Priority tiers: lower values admit earlier.
 _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
+
+# Connector probes are cached per request and refreshed after this many
+# scheduler steps (`Scheduler.current_step`): the host tier changes slowly, and
+# the window is re-scored every step.
+_EXTERNAL_PROBE_REFRESH_STEPS = 8
 
 
 def _hit_signature(result) -> tuple:
@@ -78,6 +104,10 @@ class PrefixAwareScheduler(AsyncScheduler):
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
 
+    # Class-level defaults so partially constructed instances (tests) work.
+    _paw_probe: ExternalPrefixProbe | None = None
+    _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._paw_n = 0
@@ -95,12 +125,23 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._memo_xstep = False
         if self._is_kv_consumer:
             self._enable_memo_xstep()
+        connector_warmth = additional_config_bool(
+            self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
+        )
+        connector = self.connector
+        self._paw_probe = (
+            connector
+            if connector_warmth and isinstance(connector, ExternalPrefixProbe)
+            else None
+        )
+        self._paw_external_cache = {}
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
-            "memo_xstep=%s)",
+            "connector warmth=%s, memo_xstep=%s)",
             self.WINDOW,
             self._is_kv_consumer,
+            self._paw_probe is not None,
             self._memo_xstep,
         )
 
@@ -384,11 +425,14 @@ class PrefixAwareScheduler(AsyncScheduler):
             return request.num_computed_tokens
         epoch = self._get_prefix_cache_epoch()
         try:
-            # A memo reuse can recompute the lookup to verify it.
+            # A memo reuse can recompute the lookup to verify it. The memo
+            # holds the local hit only: the change log sees the block pool,
+            # not the connector's tier, so the connector's estimate is added
+            # below on every call, memo reuse included.
             cached = self._memo_get(request, epoch, max_hit)
-            if cached is not None:
-                return cached[3]
-            return self._memo_compute(request, epoch, max_hit)[3]
+            if cached is None:
+                cached = self._memo_compute(request, epoch, max_hit)
+            local = cached[3]
         except Exception:
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True
@@ -396,6 +440,41 @@ class PrefixAwareScheduler(AsyncScheduler):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0
+        return local + self._external_warmth(request, local)
+
+    def _external_warmth(self, request: Request, local: int) -> int:
+        """Prompt tokens past `local` the KV connector could load (0 if none).
+
+        Bounded like the local hit by the request's cache hit limit; a request
+        with a limit reads no external KV at all (vLLM's
+        `skip_reading_external_kv`)."""
+        probe = self._paw_probe
+        if probe is None or request.skip_reading_external_kv:
+            return 0
+        cache = self._paw_external_cache
+        if cache is None:
+            cache = self._paw_external_cache = {}
+        num_hashes = len(request.block_hashes)
+        cached = cache.get(request.request_id)
+        if (
+            cached is not None
+            and cached[0] == local
+            and cached[1] == num_hashes
+            and self.current_step - cached[3] < _EXTERNAL_PROBE_REFRESH_STEPS
+        ):
+            return cached[2]
+        try:
+            external = int(probe.peek_external_prefix_tokens(request, local))
+        except Exception:
+            logger.exception(
+                "PrefixAwareScheduler: connector warmth probe failed; "
+                "ranking by local warmth only."
+            )
+            self._paw_probe = None
+            return 0
+        external = max(0, min(external, request.get_max_cache_hit_length() - local))
+        cache[request.request_id] = (local, num_hashes, external, self.current_step)
+        return external
 
     def _rank_and_warmth(
         self, request: Request
@@ -425,6 +504,11 @@ class PrefixAwareScheduler(AsyncScheduler):
         head = window[0]
         scored = [(self._rank_and_warmth(r), r) for r in window]
         (best_rank, best_warmth), best = min(scored, key=lambda t: t[0][0])
+        cache = self._paw_external_cache
+        if cache and len(cache) > 4 * self.WINDOW:
+            live = {r.request_id for r in window}
+            for req_id in [k for k in cache if k not in live]:
+                del cache[req_id]
 
         if best is not head and best_rank < scored[0][0][0]:
             # Only FCFS reaches here (see the early return above).

@@ -49,6 +49,17 @@ def normalize_ip(addr: str) -> str:
         return addr.strip()
 
 
+def is_loopback_address(addr: str) -> bool:
+    """Return True if ``addr`` is a loopback IP literal or loopback hostname."""
+    normalized = normalize_ip(addr)
+    if normalized.rstrip(".").lower() in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 def lws_pod_hostname(leader_address: str, worker_index: int) -> str:
     """Derive the DNS name for ``worker_index`` in an LWS replica group."""
     leader_pod, sep, service_domain = leader_address.partition(".")
@@ -107,14 +118,19 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
     """Return a stdlib-only probe closure pickled by value for remote Ray nodes.
 
     Returns ``(lws_worker_index, local_sb_host)`` without importing ``vllm``,
-    ``vllm_torchtpu``, ``torch``, or ``libtpu`` on remote probe workers. Given
-    ``verify_host`` (the driver's slicebuilder host), first raises
-    ``ValueError`` unless this node resolves it to a non-loopback address,
-    retrying for up to ``_PEER_RESOLVE_TIMEOUT_S``.
+    ``vllm_torchtpu``, ``torch``, or ``libtpu`` on remote probe workers. When
+    ``resolve_sb_host`` is False, returns ``(lws_worker_index, None)`` without
+    any DNS lookups or driver-host verification. Given ``verify_host`` (the
+    driver's slicebuilder host), first raises ``ValueError`` unless this node
+    resolves it to a non-loopback address, retrying for up to
+    ``_PEER_RESOLVE_TIMEOUT_S``.
     """
 
     def _probe(
-        ip: str, leader_address: str, verify_host: str | None = None
+        ip: str,
+        leader_address: str,
+        verify_host: str | None = None,
+        resolve_sb_host: bool = True,
     ) -> tuple[int | None, str | None]:
         import ipaddress as _ipaddress
         import os as _os
@@ -136,6 +152,9 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
                     worker_idx = parsed
             except ValueError:
                 worker_idx = None
+
+        if not resolve_sb_host:
+            return worker_idx, None
 
         def _norm(addr: str) -> str:
             raw = addr.strip().strip("[]").split("%", 1)[0]
@@ -192,6 +211,19 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
                 if _resolves(candidate):
                     return worker_idx, candidate
 
+        # TPU_WORKER_HOSTNAMES lists every host's peer-resolvable name in host
+        # order; prefer this host's entry over its local FQDN, which may only
+        # resolve on this host.
+        hostnames = _os.getenv("TPU_WORKER_HOSTNAMES", "").split(",")
+        try:
+            worker_id = int((_os.getenv("TPU_WORKER_ID") or "").strip())
+        except ValueError:
+            worker_id = -1
+        if 0 <= worker_id < len(hostnames):
+            candidate = hostnames[worker_id].strip()
+            if candidate and _resolves(candidate):
+                return worker_idx, candidate
+
         for candidate in (_socket.getfqdn(), _socket.gethostname()):
             if _resolves(candidate):
                 return worker_idx, candidate
@@ -215,8 +247,9 @@ def resolve_local_slicebuilder_host(local_ip: str) -> str:
 
     IPv4 literals pass through unchanged. IPv6 literals are replaced by a
     forward-resolvable, non-loopback hostname known to this host (LWS pod DNS
-    from ``LWS_LEADER_ADDRESS`` + ``LWS_WORKER_INDEX``, local FQDN/hostname, or
-    reverse DNS PTR).
+    from ``LWS_LEADER_ADDRESS`` + ``LWS_WORKER_INDEX``, this host's
+    ``TPU_WORKER_HOSTNAMES`` entry at ``TPU_WORKER_ID``, local FQDN/hostname,
+    or reverse DNS PTR).
     """
     if ":" not in local_ip:
         return local_ip
@@ -234,7 +267,8 @@ def resolve_local_slicebuilder_host(local_ip: str) -> str:
     raise RuntimeError(
         f"Failed to resolve local IPv6 slicebuilder host for {local_ip!r} to a "
         "forward-resolvable, non-loopback DNS hostname via LWS_LEADER_ADDRESS "
-        f"({leader_address!r}), local hostname/FQDN, or reverse DNS."
+        f"({leader_address!r}), TPU_WORKER_HOSTNAMES[TPU_WORKER_ID], local "
+        "hostname/FQDN, or reverse DNS."
     )
 
 
