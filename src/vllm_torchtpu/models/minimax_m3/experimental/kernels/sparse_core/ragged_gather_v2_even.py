@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/kernels/sparse_core/ragged_gather_v2.py
+# at ebc82546ff2b9d987e1facb410bbde14e9c06b65.
+# Changes: rows split evenly over all vector subcores (16-row sub-chunks, one
+# contiguous run per subcore), a 32-column unpack step and a VMEM admission
+# check. Owned by models/minimax_m3 from this copy on.
 """SparseCore ragged row gather with rows split evenly over all subcores
 (16-row sub-chunks, one contiguous run per subcore, 32 columns unpacked a
 step). fused_moe_gmm takes it under TPU_SC_RAGGED_GATHER_EVEN_SPLIT;
