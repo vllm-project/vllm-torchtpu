@@ -1619,6 +1619,132 @@ def test_should_skip_replay_window_rows_in_compressor_and_indexer_writes(
     assert not torch.all(idx_raw[1, 1, :64] == sentinel)
 
 
+def test_should_use_cache_latent_and_cache_positions_overrides_in_indexer_forward(
+    cpu_dist_ctx: None,
+    cpu_cache_ops: list[bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cache_latent/cache_positions drive produce_k, not forward_q."""
+    del cpu_dist_ctx, cpu_cache_ops
+    vcfg = _make_dsv41_vllm_config(
+        block_size=16, max_model_len=256, index_n_heads=4, index_topk=4
+    )
+    monkeypatch.setattr(
+        DeepseekV41Indexer, "kv_rope_op", staticmethod(_cpu_trailing_rope)
+    )
+    with set_current_vllm_config(vcfg):
+        idx_cache = IndexerCache(
+            INDEX_HEAD_DIM,
+            torch.bfloat16,
+            "model.layers.20.attn.indexer.k_cache",
+            vcfg.cache_config,
+            compress_ratio=1,
+        )
+        indexer = DeepseekV41Indexer(
+            vllm_config=vcfg,
+            config=vcfg.model_config.hf_config,
+            hidden_size=HIDDEN_SIZE,
+            q_lora_rank=Q_LORA_RANK,
+            quant_config=None,
+            cache_config=vcfg.cache_config,
+            topk_indices_buffer=None,
+            compress_ratio=1,
+            prefix="model.layers.20.attn.indexer",
+            owns_k=True,
+            k_cache=idx_cache,
+            main_head_dim=MAIN_HEAD_DIM,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(rope_lib, "_ROPE_DICT", {})
+            rotary = upstream_attn.build_deepseek_v4_rope(
+                vcfg.model_config.hf_config,
+                head_dim=MAIN_HEAD_DIM,
+                rope_head_dim=ROPE_HEAD_DIM,
+                max_position_embeddings=32,
+                compress_ratio=1,
+            )
+    _init_module_bf16(indexer, 37)
+    cos_sin_cpu = _cos_sin_table_cpu(rotary)
+
+    sentinel = 777
+    idx_raw = torch.full((2, 8, ROW_WORDS), sentinel, dtype=torch.int32)
+    idx_cache.bind_kv_cache(
+        idx_raw,
+        raw_cache=idx_raw,
+        layout=((2, 16, INDEX_HEAD_DIM), torch.bfloat16, 8 * ROW_BYTES, 0),
+    )
+    assert idx_cache.paged_cache_rows is not None
+
+    gen = torch.Generator().manual_seed(77)
+    qr = torch.randn((2, Q_LORA_RANK), generator=gen, dtype=torch.bfloat16) * 0.25
+    weights = torch.tensor(
+        [[1.0, 1.5, 2.0, 0.5], [0.75, 1.25, 1.75, 2.25]], dtype=torch.bfloat16
+    )
+    positions = torch.tensor([1, 2], dtype=torch.int32)
+    cache_positions = torch.tensor([5, 6], dtype=torch.int32)
+    latent = torch.randn((2, MAIN_HEAD_DIM), generator=gen, dtype=torch.bfloat16) * 0.25
+    cache_latent = (
+        torch.randn((2, MAIN_HEAD_DIM), generator=gen, dtype=torch.bfloat16) * 0.25
+        + 1.5
+    )
+
+    meta = _make_attn_meta(
+        block_tables=torch.tensor([[1]], dtype=torch.int32),
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+    )
+    with override_forward_context(
+        _forward_ctx({"model.layers.20.attn.indexer.k_cache": meta})
+    ):
+        q_split, q_scale, _ = indexer(
+            qr,
+            latent,
+            weights,
+            positions,
+            rotary,
+            cache_latent=cache_latent,
+            cache_positions=cache_positions,
+        )
+
+    # Query positions [1, 2] must remain untouched sentinel rows in block 1,
+    # while cache_positions [5, 6] receive the written index-K rows.
+    assert torch.all(idx_raw[1, 0, 64:] == sentinel)
+    assert torch.all(idx_raw[1, 1, :64] == sentinel)
+    assert not torch.all(idx_raw[1, 2, 64:] == sentinel)
+    assert not torch.all(idx_raw[1, 3, :64] == sentinel)
+
+    stored_k = idx_cache.paged_cache_rows[
+        torch.ones(2, dtype=torch.int32), cache_positions
+    ]
+    k_pre_cache, _ = indexer.wk(cache_latent)
+    expected_k = _cpu_trailing_rope(
+        indexer.k_norm(k_pre_cache), cos_sin_cpu[cache_positions.long()]
+    )
+    k_pre_latent, _ = indexer.wk(latent)
+    wrong_k_latent = _cpu_trailing_rope(
+        indexer.k_norm(k_pre_latent), cos_sin_cpu[cache_positions.long()]
+    )
+    wrong_k_pos = _cpu_trailing_rope(
+        indexer.k_norm(k_pre_cache), cos_sin_cpu[positions.long()]
+    )
+    assert torch.equal(stored_k, expected_k)
+    assert not torch.allclose(stored_k, wrong_k_latent, atol=1e-2)
+    assert not torch.allclose(stored_k, wrong_k_pos, atol=1e-2)
+
+    # forward_q must rotate queries with positions [1, 2], not cache_positions [5, 6].
+    assert q_split is not None and q_scale is None
+    q_pre, _ = indexer.wq_b(qr)
+    q_heads = q_pre.view(-1, indexer.n_head, indexer.head_dim)
+    q_rot_pos = _cpu_trailing_rope(q_heads, cos_sin_cpu[positions.long()])
+    expected_q = torch.cat((q_rot_pos[..., 0::2], q_rot_pos[..., 1::2]), dim=-1)
+    q_rot_cache_pos = _cpu_trailing_rope(q_heads, cos_sin_cpu[cache_positions.long()])
+    wrong_q = torch.cat(
+        (q_rot_cache_pos[..., 0::2], q_rot_cache_pos[..., 1::2]), dim=-1
+    )
+    assert torch.equal(q_split, expected_q)
+    assert not torch.allclose(q_split, wrong_q, atol=1e-2)
+
+
 def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
     cpu_dist_ctx: None,
     cpu_cache_ops: list[bool],
@@ -1709,7 +1835,7 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
                     state_content_bytes=640,
                 )
             )
-        cand_buf = torch.full((16, 4), -1, dtype=torch.int32)
+        cand_buf = torch.full((16, 2), -1, dtype=torch.int32)
         topk_buf = torch.full((16, 4), -1, dtype=torch.int32)
         indexer_l2 = DeepseekV41Indexer(
             vllm_config=vcfg,
@@ -1875,8 +2001,8 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         )
 
         # Ratio-1 producer `indexer_l20` populates `idx_l20` (12 keys -> blocks
-        # 0, 1, 2) and writes block-max candidates to `cand_buf` for ratio-1
-        # consumer `indexer_l24` without truncating keys 8..11.
+        # 0, 1, 2) and writes the top-2 block-max candidates (8 keys < 12) to
+        # `cand_buf` so ratio-1 consumer `indexer_l24` must drop one block.
         lat20 = comp_l20(comp_l20.project(hidden), positions)
         comp_l20.insert_cache(lat20, positions, rotary)
         q20, _, w20 = indexer_l20(q_lora, lat20, weights, positions, rotary)
@@ -1886,25 +2012,34 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
         assert topk_l20[11].tolist() == _independent_row11_topk(
             indexer_l20, lat20, ratio=1
         )
-        assert sorted(b for b in cand_buf[11].tolist() if b >= 0) == [0, 1, 2]
+        cand11 = cand_buf[11].tolist()
+        assert len(set(cand11)) == 2 and all(0 <= b < 3 for b in cand11)
+        assert 2 in cand11
 
         q24, _, w24 = indexer_l24(q_lora, None, weights, positions, rotary)
         assert q24 is not None and w24 is not None
         topk_l24 = indexer_l24.indexer_op(hidden, (q24, None), positions, w24)
         cand_keys_row11 = [
-            bid * 4 + off
-            for bid in cand_buf[11].tolist()
-            if bid >= 0
-            for off in range(4)
+            bid * 4 + off for bid in cand11 if bid >= 0 for off in range(4)
         ]
-        assert topk_l24.shape == (num_tokens, 4)
-        assert topk_l24[11].tolist() == _independent_row11_topk(
+        assert len(cand_keys_row11) == 8
+        restricted_top4 = _independent_row11_topk(
             indexer_l24,
             lat20,
             ratio=1,
             allowed_keys=cand_keys_row11,
             k_owner=indexer_l20,
         )
+        unrestricted_top4 = _independent_row11_topk(
+            indexer_l24,
+            lat20,
+            ratio=1,
+            allowed_keys=None,
+            k_owner=indexer_l20,
+        )
+        assert set(restricted_top4) != set(unrestricted_top4)
+        assert topk_l24.shape == (num_tokens, 4)
+        assert topk_l24[11].tolist() == restricted_top4
 
 
 def test_should_keep_null_block_zero_when_builder_clamps_ring_and_runner_zeroes(
@@ -2076,6 +2211,7 @@ def test_should_keep_null_block_zero_when_builder_clamps_ring_and_runner_zeroes(
 @pytest.mark.tpu_test
 def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import torch_tpu  # noqa: F401 -- TPU-only test
 
@@ -2152,7 +2288,7 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
                     state_content_bytes=640,
                 )
             )
-        cand_buf = torch.full((16, 4), -1, dtype=torch.int32, device=dev)
+        cand_buf = torch.full((16, 2), -1, dtype=torch.int32, device=dev)
         topk_buf = torch.full((16, 4), -1, dtype=torch.int32, device=dev)
         indexer_l2 = DeepseekV41Indexer(
             vllm_config=vcfg,
@@ -2202,13 +2338,15 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
             candidate_block_size=4,
             candidate_write=False,
         )
-        rotary = upstream_attn.build_deepseek_v4_rope(
-            vcfg.model_config.hf_config,
-            head_dim=MAIN_HEAD_DIM,
-            rope_head_dim=ROPE_HEAD_DIM,
-            max_position_embeddings=256,
-            compress_ratio=1,
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(rope_lib, "_ROPE_DICT", {})
+            rotary = upstream_attn.build_deepseek_v4_rope(
+                vcfg.model_config.hf_config,
+                head_dim=MAIN_HEAD_DIM,
+                rope_head_dim=ROPE_HEAD_DIM,
+                max_position_embeddings=256,
+                compress_ratio=1,
+            )
     for seed_i, mod in enumerate(
         (comp_l2, comp_l20, indexer_l2, indexer_l20, indexer_l24), start=51
     ):
@@ -2447,19 +2585,28 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     assert tk2_cpu[13, 0].item() == 0
 
     cand11 = cand_buf.cpu()[11].tolist()
-    assert sorted(b for b in cand11 if b >= 0) == [0, 1, 2]
+    assert len(set(cand11)) == 2 and all(0 <= b < 3 for b in cand11)
+    assert 2 in cand11
     assert cand_buf.cpu()[13, 0].item() == 0
 
-    # Consumer `indexer_l24` scores all 12 ratio-1 candidate keys expanded from
-    # `cand11` (blocks 0, 1, 2 -> keys 0..11) without truncating keys 8..11.
+    # Consumer `indexer_l24` scores only the 8 keys expanded from `cand11`
+    # (tail block 2 plus the winning block of {0, 1}), excluding 4 keys so
+    # ignoring `candidate_indices` yields an out-of-candidate, higher-scoring
+    # unrestricted top-4 and fails both assertions below.
     allowed24 = [bid * 4 + off for bid in cand11 if bid >= 0 for off in range(4)]
+    assert len(allowed24) == 8
+    unres_top24 = torch.topk(scores_l24_row11, k=4)
+    ref_top24 = torch.topk(scores_l24_row11[allowed24], k=4)
+    ref_bot24 = torch.topk(scores_l24_row11[allowed24], k=4, largest=False)
+    assert set(unres_top24.indices.tolist()) - set(allowed24)
+    assert not torch.isclose(
+        unres_top24.values.sum(), ref_top24.values.sum(), atol=1e-3, rtol=2e-2
+    )
     sel24 = tk24_cpu[11].tolist()
     assert len(set(sel24)) == 4 and all(idx in allowed24 for idx in sel24)
-    ref_top24 = torch.topk(scores_l24_row11[allowed24], k=4).values
-    ref_bot24 = torch.topk(scores_l24_row11[allowed24], k=4, largest=False).values
-    assert float(ref_top24.sum() - ref_bot24.sum()) > 1e-2
+    assert float(ref_top24.values.sum() - ref_bot24.values.sum()) > 1e-2
     assert torch.isclose(
-        scores_l24_row11[sel24].sum(), ref_top24.sum(), atol=1e-3, rtol=2e-2
+        scores_l24_row11[sel24].sum(), ref_top24.values.sum(), atol=1e-3, rtol=2e-2
     )
 
     for raw_root in runner.kv_cache_raw_tensors:
