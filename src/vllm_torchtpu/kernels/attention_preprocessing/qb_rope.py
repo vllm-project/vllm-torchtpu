@@ -39,10 +39,10 @@ _ROW_ALIGN = 32
 
 
 def _qb_rope_kernel(
-    qr_ref,
+    qr_hbm,
     weight_hbm,
-    scale_ref,
-    rope_rows_ref,
+    scale_hbm,
+    rope_hbm,
     *refs,
     head_dim,
     tb,
@@ -52,6 +52,7 @@ def _qb_rope_kernel(
     token_offset,
     aliased,
     last_rows,
+    last_input_rows,
 ):
     if aliased:
         refs = refs[1:]  # the aliased input is read and written as the output
@@ -66,6 +67,10 @@ def _qb_rope_kernel(
         sems,
         weight_ref,
         weight_sems,
+        qr_ref,
+        rope_ref,
+        scale_ref,
+        input_sems,
     ) = refs
     window, tile = pl.program_id(0), pl.program_id(1)
     windows, tiles = pl.num_programs(0), pl.num_programs(1)
@@ -89,11 +94,60 @@ def _qb_rope_kernel(
             weight_sems.at[w % 2, pair],
         )
 
+    def row_copies(t, slot, size=tb):
+        """Tile ``t``'s first ``size`` qr and RoPE rows into input slot ``slot``."""
+        rows = pl.ds(pl.multiple_of(token_offset + t * tb, _ROW_ALIGN), size)
+        return (
+            pltpu.make_async_copy(
+                qr_hbm.at[rows], qr_ref.at[slot, pl.ds(0, size)], input_sems.at[0, slot]
+            ),
+            pltpu.make_async_copy(
+                rope_hbm.at[rows],
+                rope_ref.at[slot, pl.ds(0, size)],
+                input_sems.at[1, slot],
+            ),
+        )
+
+    ragged = last_input_rows != tb
+
+    def row_dma(t, slot, action):
+        """Start or wait tile t's row copies (unpadded inputs end in the last tile)."""
+        if not ragged:
+            for c in row_copies(t, slot):
+                getattr(c, action)()
+            return
+        is_last = t == tiles - 1
+
+        @pl.when(is_last)
+        def _():
+            for c in row_copies(t, slot, last_input_rows):
+                getattr(c, action)()
+
+        @pl.when(jnp.logical_not(is_last))
+        def _():
+            for c in row_copies(t, slot):
+                getattr(c, action)()
+
+    def real_rows(values, start):
+        """Zero the rows of ``values`` (tile rows from ``start``) past the input."""
+        if not ragged:
+            return values
+        limit = jnp.where(tile == tiles - 1, last_input_rows, tb)
+        row = start + jax.lax.broadcasted_iota(jnp.int32, values.shape, 0)
+        return jnp.where(row < limit, values, jnp.zeros_like(values))
+
+    scale_copy = pltpu.make_async_copy(scale_hbm, scale_ref, input_sems.at[2, 0])
+
+    # Every input is copied by hand, so the weights start streaming at kernel
+    # entry rather than after a pipeline prologue that waits for the row inputs.
     # Weights stream per head pair on their own DMA priority, so row loads and
     # output copies (priority 0) never queue behind them. Window 0 is issued
     # up front; window w+1 is issued pair by pair during window w's first tile.
     @pl.when(step == 0)
     def prologue():
+        row_dma(0, 0, "start")
+        scale_copy.start()
+
         def issue(pair, _):
             weight_copy(0, pair).start(priority=1)
 
@@ -101,16 +155,24 @@ def _qb_rope_kernel(
 
     @pl.when(window == 0)
     def prepare_rows():
+        slot = tile % 2
+
+        @pl.when(tile + 1 < tiles)
+        def _():
+            row_dma(tile + 1, 1 - slot, "start")
+
+        row_dma(tile, slot, "wait")
+
         def quantize_fragment(fragment, _):
             start = pl.multiple_of(fragment * quant_fragment, quant_fragment)
             rows = pl.ds(start, quant_fragment)
             cached = pl.ds(token_start + start, quant_fragment)
-            encoded, scale = _quantize_rows(qr_ref[rows, :])
+            encoded, scale = _quantize_rows(real_rows(qr_ref[slot, rows, :], start))
             encoded_ref[cached, :] = encoded
             row_scale_ref[cached, :] = scale
 
         jax.lax.fori_loop(0, tb // quant_fragment, quantize_fragment, None)
-        cos_lanes, sin_lanes = rope_gather.coefficients(rope_rows_ref[...])
+        cos_lanes, sin_lanes = rope_gather.coefficients(real_rows(rope_ref[slot], 0))
         coeff_ref[0, pl.ds(token_start, tb), :] = cos_lanes
         coeff_ref[1, pl.ds(token_start, tb), :] = sin_lanes
 
@@ -214,6 +276,10 @@ def _qb_rope_kernel(
             dma(g, "start")
 
     first = step * pairs  # global index of this step's pair 0
+
+    @pl.when(step == 0)
+    def _():
+        scale_copy.wait()
 
     # Prologue: pair 0's matmul beside the previous step's last (odd) pair.
     reclaim(first - 1)
@@ -342,23 +408,9 @@ def _segment_call(
     tokens, rank = qr.shape
     heads = weight.shape[1] // head_dim
     tb, hb = config.token_block, config.head_block
-    tiles, first_tile = segment // tb, offset // tb
-    last_tile = first_tile + tiles - 1
+    tiles = segment // tb
     rotary_dim = rope_rows.shape[1]
-
-    # Row inputs are only read in the first window; keep their block index
-    # fixed afterwards so the pipeline does not fetch them again.
-    def rows(h, t, *_):
-        return (jnp.where(h == 0, first_tile + t, last_tile), 0)
-
-    once = pl.Buffered(buffer_count=1)
-    in_specs = [
-        pl.BlockSpec((tb, rank), rows),
-        pl.BlockSpec(memory_space=pltpu.HBM),  # streamed per head pair
-        # The previous step's last pair may belong to the previous window.
-        pl.BlockSpec(weight_scale.shape, lambda h, t, *_: (0,), once),
-        pl.BlockSpec((tb, rotary_dim), rows),
-    ]
+    in_specs = [pl.BlockSpec(memory_space=pltpu.HBM)] * 4
     operands = [qr, weight, weight_scale, rope_rows]
     aliases = {}
     if out is not None:
@@ -380,9 +432,15 @@ def _segment_call(
             pltpu.SemaphoreType.DMA((config.output_slots,)),
             pltpu.VMEM((2, hb // 2, rank, 2 * head_dim), weight.dtype),
             pltpu.SemaphoreType.DMA((2, hb // 2)),
+            pltpu.VMEM((2, tb, rank), qr.dtype),
+            pltpu.VMEM((2, tb, rotary_dim), rope_rows.dtype),
+            # The previous step's last pair may belong to the previous window.
+            pltpu.VMEM(weight_scale.shape, weight_scale.dtype),
+            pltpu.SemaphoreType.DMA((3, 2)),
         ),
     )
     last_rows = min(tb, out_tokens - (offset + segment - tb))
+    last_input_rows = min(tb, tokens - (offset + segment - tb))
     kernel = functools.partial(
         _qb_rope_kernel,
         head_dim=head_dim,
@@ -393,6 +451,7 @@ def _segment_call(
         token_offset=offset,
         aliased=out is not None,
         last_rows=last_rows,
+        last_input_rows=last_input_rows,
     )
     return pl.pallas_call(
         kernel,
@@ -423,8 +482,9 @@ def fused_qb_rope(
     layout with one FP32 scale per column. ``rope_rows`` is the per-step
     ``[tokens, rotary_dim]`` FP32 ``rope_gather.gather_rows`` of the model's
     packed cos/sin cache. Token counts that are not a multiple of 32 are
-    zero-padded internally; ``exact_rows`` writes only the real rows instead of
-    slicing a padded result (same values, one copy fewer).
+    zero-padded internally (in VMEM when a multiple of 8, else by an XLA pad);
+    ``exact_rows`` writes only the real rows instead of slicing a padded result
+    (same values, one copy fewer).
     """
     _check_projection_shapes(qr, weight, weight_scale)
     if head_dim <= 0 or weight.shape[1] % head_dim or head_dim % _LANE:
@@ -433,7 +493,8 @@ def fused_qb_rope(
     rope_gather.check_rope_rows(rope_rows, tokens, head_dim)
     heads = weight.shape[1] // head_dim
     padded = -(-tokens // _ROW_ALIGN) * _ROW_ALIGN
-    if padded != tokens:
+    # Row copies move whole (8, 128) tiles; otherwise pad rows are zeroed in VMEM.
+    if tokens % 8:
         qr = jnp.pad(qr, ((0, padded - tokens), (0, 0)))
         rope_rows = jnp.pad(rope_rows, ((0, padded - tokens), (0, 0)))
     if config is None:

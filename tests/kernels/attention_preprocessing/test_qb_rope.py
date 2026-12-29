@@ -193,3 +193,58 @@ def test_exact_rows_is_bitwise_the_sliced_result(tokens, token_block):
     np.testing.assert_array_equal(
         np.asarray(exact).view(np.uint16), np.asarray(sliced).view(np.uint16)
     )
+
+
+def _shapes(tokens):
+    return (
+        jax.ShapeDtypeStruct((tokens, 1280), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1280, 32768), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((32768,), jnp.float32),
+        jax.ShapeDtypeStruct((tokens, 64), jnp.float32),
+    )
+
+
+def _uses(jaxpr, primitive):
+    """Whether ``jaxpr`` or a jaxpr nested in its equations applies ``primitive``."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive is primitive:
+            return True
+        for param in eqn.params.values():
+            inner = getattr(param, "jaxpr", param)
+            if hasattr(inner, "eqns") and _uses(inner, primitive):
+                return True
+    return False
+
+
+@pytest.mark.parametrize(("tokens", "pads"), [(16, False), (104, False), (100, True)])
+def test_whole_row_tiles_are_not_padded_by_xla(tokens, pads):
+    exact = functools.partial(qb_rope.fused_qb_rope, exact_rows=True)
+    assert _uses(jax.make_jaxpr(exact)(*_shapes(tokens)).jaxpr, jax.lax.pad_p) == pads
+
+
+@pytest.mark.parametrize(("tokens", "token_block"), [(8, None), (16, None), (104, 32)])
+def test_unpadded_rows_are_bitwise_the_padded_call(tokens, token_block):
+    """Rows past the input are zeroed in VMEM, exactly as an XLA pad would."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires a TPU backend")
+    positions = np.arange(tokens) + 3000
+    qr, weight, scale, rows = _inputs(tokens, 64, positions)
+    config = None
+    if token_block is not None:  # several tiles; the input ends inside the last
+        config = qb_rope.QBRopeConfig(
+            token_block=token_block,
+            head_block=8,
+            output_slots=2,
+            quant_fragment=32,
+        )
+    pad = ((0, -(-tokens // 32) * 32 - tokens), (0, 0))
+    run = functools.partial(qb_rope.fused_qb_rope, config=config)
+    padded = jax.jit(run)(jnp.pad(qr, pad), weight, scale, jnp.pad(rows, pad))
+    for exact_rows in (False, True):
+        got = jax.jit(functools.partial(run, exact_rows=exact_rows))(
+            qr, weight, scale, rows
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.uint16),
+            np.asarray(padded[:tokens]).view(np.uint16),
+        )
