@@ -86,8 +86,10 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # serializes them).
 # A turn fills and drains its MXU pipeline once: at 16 query heads, 24 blocks
 # a turn ran 5-8% under 12 and 32 another 3% under 24; with the leaner
-# per-row work below, 48 ran 0.3-2.6% under 32 (64: no better than 48).
-_TURN = 48
+# per-row work below, 48 ran 0.3-2.6% under 32. With one padded tail a chunk
+# (`_kernel.pad`), 72 ran 1.0% under 48 on TP1 PP8 prefill calls (4 KV heads
+# x 8192 tokens; 64: 0.7-0.8%, 80: 0.5-0.8%).
+_TURN = 72
 # Turns ahead that a block's page copy starts: one turn left the copies'
 # latency exposed (two turns ahead: -12% a call; three: no better).
 _AHEAD = 2
