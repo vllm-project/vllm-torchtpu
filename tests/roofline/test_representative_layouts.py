@@ -139,6 +139,7 @@ def test_representative_public_layouts_survive_with_valid_floors(
             max_chips=int(case["max_chips"]),
             topologies=(topology,),
             include_pairs=False,
+            compute_crossovers=False,
         ),
     )
     for expected in case["expected_layouts"]:
