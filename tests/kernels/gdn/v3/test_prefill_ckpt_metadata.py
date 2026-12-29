@@ -323,6 +323,18 @@ def _state_kwargs(states):
         # Manager blocks of a bf16 pool in the compact (packing, lanes) layout.
         pool = jnp.zeros((NUM_MGR, SPLIT * KBS) + PAYLOAD + (LANES,), jnp.bfloat16)
         return dict(states=pool, conv_dtype=jnp.float32, recurrent_dtype=jnp.float32)
+    if states == "paged":
+        # One uint32 page per state and block, each state from row 0.
+        conv_rows = (KERNEL_SIZE - 1) * DIM // 128
+        rec_rows = N_V * D_K * D_V // 128
+        return dict(
+            states=(
+                jnp.zeros((NUM_MGR, conv_rows, 128), jnp.uint32),
+                jnp.zeros((NUM_MGR, rec_rows, 128), jnp.uint32),
+            ),
+            conv_dtype=jnp.float32,
+            recurrent_dtype=jnp.float32,
+        )
     assert states == "dense"
     return dict(
         states=(
@@ -333,7 +345,7 @@ def _state_kwargs(states):
 
 
 @pytest.mark.usefixtures("static_tpu_info")
-@pytest.mark.parametrize("states", ["pool", "dense"])
+@pytest.mark.parametrize("states", ["pool", "paged", "dense"])
 def test_export_adds_one_dma_per_state_region(states):
     def trace(**extra):
         return str(
@@ -360,3 +372,12 @@ def test_offsets_need_indices():
             **_state_kwargs("pool"),
             prefill_ckpt_offsets=_ckpt_kwargs()["prefill_ckpt_offsets"],
         )
+
+
+@pytest.mark.usefixtures("static_tpu_info")
+def test_paged_state_must_fit_its_page():
+    kwargs = _state_kwargs("paged")
+    conv, rec = kwargs["states"]
+    kwargs["states"] = (conv, rec[:, :-1])
+    with pytest.raises(ValueError, match="cannot hold"):
+        wrapper.fused_conv1d_gdn(**_kernel_kwargs(), **kwargs)

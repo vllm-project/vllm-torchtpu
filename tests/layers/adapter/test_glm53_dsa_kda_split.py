@@ -251,3 +251,101 @@ def test_split_op_is_a_separate_program_that_donates_both_owners(monkeypatch):
         "pallas::kimi_pooled_kda_fused_model_layers_0_self_attn_conv_float32_window4"
     )
     assert built[name] == (4,)
+
+
+def test_uint32_owners_go_to_the_kernel_in_place(monkeypatch):
+    """On a decode step, uint32 owners holding each state from row 0 skip the
+    gather: the fused kernel gets the owners themselves, with the request's own
+    block ids."""
+    heads, dim = 2, ROW_WORDS
+    seen = {}
+
+    def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
+        seen.update(paged)
+
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+            seen["conv"], seen["rec"], seen["state_indices"] = conv, rec, rest[5]
+            out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
+            return out, conv + 1, rec + 2
+
+        return core
+
+    def no_gather(*args, **kwargs):
+        raise AssertionError("uint32 owners must not be gathered")
+
+    monkeypatch.setattr(kda, "_build_fused_core", fake_core)
+    monkeypatch.setattr(kda.pool_adapters, "gather_region", no_gather)
+    monkeypatch.setattr(kda.pool_adapters, "scatter_region", no_gather)
+    num_blocks, lens, blocks = 6, [1, 1], [5, 2]
+    main = jnp.zeros((num_blocks, heads * dim, ROW_WORDS), jnp.uint32)
+    aux = jnp.zeros((num_blocks, (TAPS - 1) * 3 * heads * dim // ROW_WORDS, ROW_WORDS))
+    aux = aux.astype(jnp.uint32)
+    tokens = sum(lens)
+    state = jnp.asarray(blocks, jnp.int32)
+    out, new_main, new_aux = kda._pooled_kda_core(
+        jnp.zeros((tokens, 3 * heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        main,
+        jnp.zeros((TAPS, 3, heads, dim), jnp.float32),
+        jnp.zeros((heads,), jnp.float32),
+        jnp.zeros((heads * dim,), jnp.float32),
+        jnp.zeros((dim,), jnp.float32),
+        jnp.asarray(np.concatenate([[0], np.cumsum(lens)]), jnp.int32),
+        state,
+        jnp.asarray(lens, jnp.int32),
+        jnp.asarray([2, 2, 2], jnp.int32),
+        lower_bound=None,
+        eps=1e-6,
+        pool_block_tokens=main.shape[1],
+        conv_pool=aux,
+    )
+    assert seen["paged_state_shape"] == (heads, dim, dim)
+    assert seen["paged_state_dtypes"] == (jnp.float32, jnp.float32)
+    assert seen["conv"] is aux and seen["rec"] is main
+    assert seen["state_indices"] is state
+    assert out.shape == (tokens, heads, dim)
+    np.testing.assert_array_equal(np.asarray(new_main), np.asarray(main + 2))
+    np.testing.assert_array_equal(np.asarray(new_aux), np.asarray(aux + 1))
+
+
+def test_uint32_owners_are_gathered_when_tokens_exceed_requests(monkeypatch):
+    heads, dim = 2, ROW_WORDS
+    seen = {}
+
+    def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
+        seen.update(paged)
+        return _fake_fused_core(lower_bound, eps, num_spec_tokens)
+
+    def gather(*args, **kwargs):
+        seen["gathered"] = True
+        return _gather_region(*args, **kwargs)
+
+    monkeypatch.setattr(kda, "_build_fused_core", fake_core)
+    monkeypatch.setattr(kda.pool_adapters, "gather_region", gather)
+    monkeypatch.setattr(kda.pool_adapters, "scatter_region", _scatter_region)
+    lens, blocks = [1, 4], [5, 2]
+    main = jnp.zeros((6, heads * dim, ROW_WORDS), jnp.uint32)
+    aux = jnp.zeros((6, (TAPS - 1) * 3 * heads * dim // ROW_WORDS, ROW_WORDS))
+    tokens = sum(lens)
+    kda._pooled_kda_core(
+        jnp.zeros((tokens, 3 * heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        main,
+        jnp.zeros((TAPS, 3, heads, dim), jnp.float32),
+        jnp.zeros((heads,), jnp.float32),
+        jnp.zeros((heads * dim,), jnp.float32),
+        jnp.zeros((dim,), jnp.float32),
+        jnp.asarray(np.concatenate([[0], np.cumsum(lens)]), jnp.int32),
+        jnp.asarray(blocks, jnp.int32),
+        jnp.asarray(lens, jnp.int32),
+        jnp.asarray([1, 1, 2], jnp.int32),
+        lower_bound=None,
+        eps=1e-6,
+        pool_block_tokens=main.shape[1],
+        conv_pool=aux.astype(jnp.uint32),
+    )
+    assert seen.get("gathered") and "paged_state_shape" not in seen
