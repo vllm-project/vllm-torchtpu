@@ -589,7 +589,7 @@ class TestMoEForwardPrecisionBranches:
                 mock_pipelined,
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.fp8.token_padding.zero_routing_weights_for_padding",
+                "vllm_torchtpu.layers.adapter.token_padding.zero_routing_weights_for_padding",
                 mock_zero_padding,
             ),
             patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True),

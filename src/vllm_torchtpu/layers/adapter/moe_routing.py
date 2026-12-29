@@ -17,6 +17,7 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
 from vllm_torchtpu.logger import init_logger
 
@@ -185,6 +186,36 @@ def route(
     )
     if layer.capture_fn is not None:
         layer.capture_fn(topk_ids)
+    return topk_weights, topk_ids
+
+
+def route_for_gmm(
+    layer,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    topk_weights_float32: bool,
+    is_local_tensor: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`route`, then (under TPU_MOE_SKIP_PADDED_TOKENS) zero the padding rows'
+    route weights: the routing the FP8 GMM path and the fused MoE decode
+    kernel's decode steps take. `route` is the quantization-independent
+    decision every TPU MoE method shares (simulation override ->
+    custom_routing_function -> select_experts), so the routing-simulation hook
+    lives in one place."""
+    topk_weights, topk_ids = route(
+        layer,
+        hidden_states,
+        router_logits,
+        topk_weights_float32=topk_weights_float32,
+    )
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+            topk_ids,
+            topk_weights,
+            is_local_tensor=is_local_tensor,
+            is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+        )
     return topk_weights, topk_ids
 
 

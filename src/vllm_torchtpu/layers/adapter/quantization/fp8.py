@@ -87,7 +87,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_op,
@@ -1230,29 +1230,19 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
-        # Step 1: Routing
-        # Quantization-independent routing decision (simulation override ->
-        # custom_routing_function -> select_experts); shared across all TPU MoE
-        # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(
-            layer,
-            x,
-            router_logits,
-            topk_weights_float32=self._tpu_topk_weights_float32,
-        )
-
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
         # reason, the fused EP kernel, returned above.)
         owns_collectives = moe_owns_collectives()
 
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-            topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
-                topk_ids,
-                topk_weights,
-                is_local_tensor=owns_collectives,
-                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
-            )
+        # Step 1: Routing
+        topk_weights, topk_ids = moe_routing.route_for_gmm(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+            is_local_tensor=owns_collectives,
+        )
 
         # Step 2: EP global->local remap happens inside fused_moe_gmm via an
         # elementwise subtract from `experts_start` (scalar).
