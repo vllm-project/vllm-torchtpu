@@ -999,21 +999,15 @@ class HybridStateRetention:
                     states.append(blocks[-1])
         return states, hit
 
-    def _probe_own_states_with_full(
-        self, request: Request
-    ) -> tuple[list[KVCacheBlock], int, tuple[KVCacheBlock, ...], int]:
-        """Probe both the full Mamba block boundary (``tail.full``) and the
-        fine partial-tail boundary (up to the safe prompt), plus any tracked
-        CoW partial-tail blocks, returning ``(states, hit, full_blocks,
-        full_hit)``: ``full_hit`` is the token count of ``full_blocks``'
-        boundary (0 without one)."""
-        return self._probe_own(request)[:4]
-
     def _probe_own(
         self, request: Request
     ) -> tuple[list[KVCacheBlock], int, tuple[KVCacheBlock, ...], int, int]:
-        """:meth:`_probe_own_states_with_full`'s result, plus the deepest
-        state it took at or below the safe prompt (0 without one)."""
+        """Probe both the full Mamba block boundary (``tail.full``) and the
+        fine partial-tail boundary (up to the safe prompt), plus any tracked
+        CoW partial-tail blocks, returning ``(states, hit, full_blocks,
+        full_hit, safe_hit)``: ``full_hit`` is the token count of
+        ``full_blocks``' boundary (0 without one), and ``safe_hit`` that of
+        the deepest state taken at or below the safe prompt (0 without one)."""
         raw_prompt = request.num_prompt_tokens
         if raw_prompt <= 0:
             return [], 0, (), 0, 0
@@ -1092,10 +1086,6 @@ class HybridStateRetention:
         if not full_blocks:
             full_hit = 0
         return states, hit, tuple(full_blocks), full_hit, safe_hit
-
-    def _probe_own_states(self, request: Request) -> tuple[list[KVCacheBlock], int]:
-        states, hit, _, _ = self._probe_own_states_with_full(request)
-        return states, hit
 
     def _tracked_past_the_safe_prompt(self, request: Request) -> set[int]:
         """The ids of this turn's tracked blocks keyed past the safe prompt:

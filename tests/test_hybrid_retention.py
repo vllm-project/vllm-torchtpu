@@ -1576,7 +1576,7 @@ def test_fork_checkpoint_is_not_taken_as_this_turns_boundary():
     pool.cached[(1920 // HB - 1, 1)] = fork
     pool.free_block_queue.q.append(fork)
     assert not r._is_own_boundary(req, 1920)
-    assert r._probe_own_states(req) == ([], 0)
+    assert r._probe_own(req)[:2] == ([], 0)
     snap = r.snapshot_attention_blocks(req)
     _scheduler_free(pool, attn)
     r.on_request_freed(req, snap)
@@ -1903,13 +1903,15 @@ def test_a_tracked_state_past_the_safe_prompt_counts_only_without_a_safe_one(
         mgr.new_step_starts()
     past = SimpleNamespace(is_null=False, block_hash="past the safe prompt")
     ret._tracked_blocks.setdefault("t0", {})[(1, 288)] = (past, 288)
-    states, hit, full_blocks, full_hit = ret._probe_own_states_with_full(req)
+    states, hit, full_blocks, full_hit, safe_hit = ret._probe_own(req)
     if prefilled:
         assert all(b is not past for b in states)
         assert tail.fork < hit <= tail.eff, (hit, tail)
         assert full_hit <= tail.eff, (full_hit, tail)
+        assert safe_hit == hit
     else:
         assert states == [past] and hit == 288
+        assert safe_hit == 0
         assert full_blocks == () and full_hit == 0
 
 
@@ -1929,10 +1931,12 @@ def _past_the_safe_prompt_pinned():
     full_state = Block(302, block_hash=("s_full", 2560 // HB - 1))
     fine_state = Block(303, block_hash=("s_fine", 3072 // HB - 1))
 
-    def land():
+    def land(fine=True):
         pool.cached[(2560 // HB - 1, 1)] = full_state
-        pool.cached[(3072 // HB - 1, 1)] = fine_state
-        pool.free_block_queue.q.extend([full_state, fine_state])
+        pool.free_block_queue.q.append(full_state)
+        if fine:
+            pool.cached[(3072 // HB - 1, 1)] = fine_state
+            pool.free_block_queue.q.append(fine_state)
 
     return r, pool, req, attn, past, (full_state, fine_state), land
 
@@ -1960,14 +1964,18 @@ def test_a_pin_past_the_safe_prompt_goes_when_the_safe_state_lands():
     assert entry.boundary_idx == 3072 // HB - 1
 
 
-def test_freeing_drops_a_pin_past_the_safe_prompt_for_the_safe_state():
+@pytest.mark.parametrize("fine", [True, False], ids=["full_and_fine", "full_only"])
+def test_freeing_drops_a_pin_past_the_safe_prompt_for_the_safe_state(fine):
     """When the safe states land after the last pin, the free path drops the
-    pin past the safe prompt and its hit."""
+    pin past the safe prompt and its hit. With the full state alone, the
+    per-turn cap of two blocks would keep the pin, so only the free path's
+    filter leaves it out."""
     r, pool, req, attn, past, safe, land = _past_the_safe_prompt_pinned()
-    land()
+    land(fine)
     entry = _retained_after_free(r, pool, req, attn)
-    assert entry.blocks == list(safe) and entry.hit == 3072
-    assert entry.boundary_idx == 3072 // HB - 1
+    kept, hit = (list(safe), 3072) if fine else ([safe[0]], 2560)
+    assert entry.blocks == kept and entry.hit == hit
+    assert entry.boundary_idx == hit // HB - 1
     assert past.ref_cnt == 0
 
 
