@@ -27,7 +27,6 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
-from vllm_torchtpu.core.packed_ids import PackedPromptIds
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwareScheduler,
     is_waiting_status,
@@ -296,7 +295,7 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
     r1 = _make_request("r1", num_tokens=1000, arrival_time=now - 10)
     r2 = _make_request("r2", num_tokens=1000, arrival_time=now - 5)
     s = _make_scheduler([r1, r2], {"r1": 128, "r2": 640})
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    monkeypatch.setattr(prefix_change_log, "installed", lambda: True)
 
     class DummyBlockPool:
         def __init__(self):
@@ -305,20 +304,10 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
 
     pool = DummyBlockPool()
     s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-    s.connector = None
 
     q = s._select_waiting_queue_for_scheduling()
     assert q is not None
     assert [r.request_id for r in q] == ["r2", "r1"]
-    assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
-
-    # _get_local_prefix_cache_hit on the promoted request reuses _paw_hit_cache
-    blocks, num_local, boundary, diverged = s._get_local_prefix_cache_hit(r2)
-    assert num_local == 640
-    assert diverged is False
     assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 2
 
     # Repeated scheduling step with unchanged epoch does not re-invoke coordinator
@@ -342,11 +331,18 @@ def test_waiting_statuses_are_vllms_waiting_and_preempted():
         is_waiting_status(SimpleNamespace())
 
 
-def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNamespace:
+def _running_request(
+    request_id: str, prompt: int, computed: int, num_tokens: int | None = None
+) -> SimpleNamespace:
+    """A running request after its last scheduled chunk; ``num_tokens``
+    (prompt plus outputs) defaults to the prompt."""
+    num_tokens = prompt if num_tokens is None else num_tokens
     return SimpleNamespace(
         request_id=request_id,
         num_prompt_tokens=prompt,
         num_computed_tokens=computed,
+        # As vLLM's Scheduler._update_after_schedule sets it (no placeholders).
+        is_prefill_chunk=computed < num_tokens,
     )
 
 
@@ -413,6 +409,20 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     assert seen["args"] == ((True,), {})
 
 
+def test_a_resumed_request_replaying_its_outputs_is_not_a_decoder(monkeypatch):
+    """A preempted request resumes from 0 computed tokens and recomputes its
+    prompt and then its earlier outputs. Past the prompt it is still in a
+    prefill chunk, so it stays behind the decoders, as vLLM counts it."""
+    running = [
+        _running_request("resumed", prompt=500, computed=550, num_tokens=600),
+        _running_request("d1", prompt=500, computed=501, num_tokens=501),
+    ]
+    assert running[0].num_computed_tokens >= running[0].num_prompt_tokens
+    s, seen = _make_step_scheduler(running, monkeypatch)
+    s.schedule()
+    assert seen["order"] == ["d1", "resumed"]
+
+
 @pytest.mark.parametrize(
     "running",
     [
@@ -439,37 +449,6 @@ def test_no_step_token_cap_with_many_decoders(monkeypatch):
     assert s.max_num_scheduled_tokens == 8192
 
 
-def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
-    """On a kv_consumer, schedule() packs the prompt ids of the step's new
-    requests from 1024 tokens on (and their prefill ids, the same list in
-    vLLM 0.34), and leaves shorter prompts as lists."""
-
-    def text_request(num_tokens):
-        prompt = list(range(num_tokens))
-        return SimpleNamespace(
-            prompt_token_ids=prompt,
-            prefill_token_ids=prompt,
-            mm_features=None,
-            prompt_embeds=None,
-            prompt_is_token_ids=None,
-            sampling_params=SimpleNamespace(
-                thinking_token_budget=None, prompt_logprobs=None, extra_args=None
-            ),
-        )
-
-    s, _ = _make_step_scheduler([], monkeypatch)
-    long_req, short_req = text_request(4096), text_request(100)
-    out = _step_output(scheduled_new_reqs=[long_req, short_req])
-    monkeypatch.setattr(
-        AsyncScheduler, "schedule", lambda self, *a, **k: out, raising=False
-    )
-    assert s.schedule() is out
-    assert isinstance(long_req.prompt_token_ids, PackedPromptIds)
-    assert long_req.prefill_token_ids is long_req.prompt_token_ids
-    assert long_req.prompt_token_ids.tolist() == list(range(4096))
-    assert type(short_req.prompt_token_ids) is list
-
-
 def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     """A decode-leg step that admits the only waiting request, from
     ``kv_holding_waiting``, counts as a step with requests waiting, and the
@@ -485,6 +464,7 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     s._last_sched_log_t = float("-inf")
     loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
     loading.num_prompt_tokens = 4000
+    loading.is_prefill_chunk = True
     s.kv_holding_waiting.add_request(loading)
     out = _step_output(total_num_scheduled_tokens=96)
 
@@ -527,14 +507,11 @@ def test_a_step_with_requests_only_in_async_kv_waiting_is_waiting(monkeypatch):
     assert s._tm["small_steps_waiting"] == 1
 
 
-@pytest.mark.parametrize(
-    "field", ["scheduled_new_reqs", "preempted_req_ids", "total_num_scheduled_tokens"]
-)
+@pytest.mark.parametrize("field", ["preempted_req_ids", "total_num_scheduled_tokens"])
 def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, field):
-    """schedule() reads the step's new requests, preempted ids and scheduled
-    tokens from vLLM's SchedulerOutput directly, so a renamed field raises
-    instead of silently turning off packing or the ``preempted`` and
-    ``budget`` stops."""
+    """schedule() reads the step's preempted ids and scheduled tokens from
+    vLLM's SchedulerOutput directly, so a renamed field raises instead of
+    silently turning off the ``preempted`` and ``budget`` stops."""
     assert field in {f.name for f in dataclasses.fields(SchedulerOutput)}
     s, seen = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
     s.max_num_active_reqs = 32
@@ -688,118 +665,6 @@ def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
     assert s._step_wait_event is None
 
 
-def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
-    """vLLM 0.34 passes ``max_cache_hit_length`` (an aux-output connector's
-    bound); the override must take it, pass it on, and never reuse a memo
-    computed for a different bound."""
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        seen.append(max_cache_hit_length)
-        return "blocks", 7, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    r = _make_request("r", num_tokens=1000)
-    s = _make_scheduler([r], {"r": 640})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    # A memo for the default bound (num_tokens - 1) exists ...
-    assert s._prefix_warmth(r) == 640
-    # ... so the default lookup reuses it without calling the base ...
-    assert s._get_local_prefix_cache_hit(r)[1] == 640
-    assert seen == []
-    # ... but a lookup with another bound goes to the base with that bound.
-    assert s._get_local_prefix_cache_hit(r, 500)[1] == 7
-    assert seen == [500]
-
-
-def test_the_memo_skips_full_kv_event_reports_and_reads_the_event_switch(
-    monkeypatch,
-):
-    """With KV-cache events on, a request in ``full`` report mode goes to
-    vLLM's lookup, which emits its events. A request without the field (vLLM
-    sets it only for sampling requests, and reads it with the default
-    ``incremental``) reuses the memo. ``enable_kv_cache_events`` is read
-    directly, so a renamed field raises instead of serving the memo."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        seen.append(request.request_id)
-        return "blocks", 7, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    full = _make_request("full")
-    full.kv_cache_report_mode = "full"
-    pooling = _make_request("pooling")
-    s = _make_scheduler([full, pooling], {"full": 640, "pooling": 640})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = True
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    assert s._prefix_warmth(full) == 640
-    assert s._prefix_warmth(pooling) == 640
-    assert s._get_local_prefix_cache_hit(full)[1] == 7
-    assert s._get_local_prefix_cache_hit(pooling)[1] == 640
-    assert seen == ["full"]
-    del s.kv_cache_manager.enable_kv_cache_events
-    with pytest.raises(AttributeError):
-        s._get_local_prefix_cache_hit(pooling)
-
-
-def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
-    """vLLM 0.34 bounds a request's prefix cache hit by its
-    ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
-    first scored row). The memoised warmth lookup takes that bound, and the
-    admission lookup never returns a longer hit from the memo. The admission
-    lookup bounds the hit as ``get_computed_blocks`` does, so every bound at
-    or above the limit reuses the warmth memo, and a tighter bound goes to
-    vLLM's lookup."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    seen = []
-
-    def base_hit(self, request, max_cache_hit_length=None):
-        # vLLM's own lookup applies the request's limit.
-        seen.append(max_cache_hit_length)
-        hit = request.get_max_cache_hit_length(max_cache_hit_length)
-        return "blocks", hit, 0, False
-
-    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
-    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
-    r = _make_request("r", num_tokens=1000, prefix_cache_hit_limit=100)
-    s = _make_scheduler([r], {"r": 900})
-    s.connector = None
-    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
-    s.kv_cache_manager.block_pool = pool
-    s.kv_cache_manager.enable_kv_cache_events = False
-    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
-    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
-
-    assert s._prefix_warmth(r) == 100
-    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
-        r.block_hashes, 100
-    )
-    for bound in (None, 100, 500, 5000):
-        assert s._get_local_prefix_cache_hit(r, bound)[1] == 100
-    # Every one of them came from the memo.
-    assert seen == []
-    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once()
-    assert s._get_local_prefix_cache_hit(r, 50)[1] == 50
-    assert seen == [50]
-
-
 def _init_with(monkeypatch, kv_transfer_config, calls=None, additional_config=None):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(
@@ -834,7 +699,6 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer, pr
     def fail():
         raise AssertionError("the scheduler must not install patches")
 
-    monkeypatch.setattr(prefix_change_log, "install_epoch", fail)
     monkeypatch.setattr(prefix_change_log, "install", fail)
     calls = []
     section = {"tpu_scheduler": {"promote_warmest": promote}}
@@ -845,8 +709,7 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer, pr
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
 def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, role):
-    """No decoders first, only the first non-empty waiting queue promoted and
-    no packed prompt ids."""
+    """No decoders first, and only the first non-empty waiting queue promoted."""
     s = _init_with(monkeypatch, _kv_transfer_config(role))
     now = time.time()
     queued = [
@@ -871,17 +734,7 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
         _running_request("p1", prompt=10_000, computed=640),
         _running_request("d1", prompt=500, computed=501),
     ]
-    prompt = list(range(4096))
-    new_req = SimpleNamespace(
-        prompt_token_ids=prompt,
-        mm_features=None,
-        prompt_embeds=None,
-        prompt_is_token_ids=None,
-        sampling_params=SimpleNamespace(
-            thinking_token_budget=None, prompt_logprobs=None, extra_args=None
-        ),
-    )
-    out = SimpleNamespace(scheduled_new_reqs=[new_req])
+    out = SimpleNamespace()
     seen = {}
 
     def fake_schedule(self, *args, **kwargs):
@@ -893,4 +746,3 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
     assert seen["running"] == ["p1", "d1"]
     assert [r.request_id for r in s.kv_holding_waiting] == ["hold_warm", "hold_cold"]
     assert [r.request_id for r in s.waiting] == ["cold", "warm"]
-    assert new_req.prompt_token_ids is prompt

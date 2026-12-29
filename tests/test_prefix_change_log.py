@@ -15,13 +15,11 @@
 
 Importing the scheduler must leave vLLM's block pool, KV cache manager and
 scheduler exactly as main's same-step patch left them. The patch registry
-installs the epoch counters and then the change log, both after the same-step
-patch, and each entry is idempotent. Neither installs before the same-step
-patch.
+installs the epoch counters and the change log in one idempotent entry, after
+the same-step patch; it does not install before the same-step patch.
 """
 
 import dataclasses
-import functools
 import inspect
 import subprocess
 import sys
@@ -61,31 +59,25 @@ _SCRIPT = textwrap.dedent(
     from vllm_torchtpu.core import prefix_change_log
 
     assert methods() == upstream, "importing the scheduler patched vLLM"
-    # Both layers wait for the same-step patch, which must sit inside them.
-    assert prefix_change_log.install_epoch() is False, "epoch before same-step"
-    assert prefix_change_log.install() is False, "change log before same-step"
-    assert not prefix_change_log.epoch_installed()
+    # The entry waits for the same-step patch, which must sit inside it.
+    assert prefix_change_log.install() is False, "installed before same-step"
+    assert not prefix_change_log.installed()
     assert methods() == upstream
 
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
     before = methods()
-    assert not prefix_change_log.epoch_installed()
-    assert prefix_change_log.install() is False, "change log without epoch counters"
-    assert methods() == before
+    assert not prefix_change_log.installed()
 
     targets = [
         p.target
         for p in patch_registry.PATCHES
         if p.target.startswith("vllm_torchtpu.core.prefix_change_log:")
     ]
-    assert targets == [
-        "vllm_torchtpu.core.prefix_change_log:install_epoch",
-        "vllm_torchtpu.core.prefix_change_log:install",
-    ], targets
+    assert targets == ["vllm_torchtpu.core.prefix_change_log:install"], targets
     for target in targets:
         assert patch_registry._invoke(target) is None, target
     after = methods()
-    assert prefix_change_log.epoch_installed() and prefix_change_log.installed()
+    assert prefix_change_log.installed()
     assert after[3] is before[3] and after[5] is before[5]
     assert all(a is not b for a, b in zip(after[:3], before[:3]))
     assert after[4] is not before[4]
@@ -126,34 +118,12 @@ def _put_back_upstream(monkeypatch):
     return lambda: [getattr(owner, name) for owner, name in methods]
 
 
-def test_the_epoch_counters_wait_for_the_same_step_patch(monkeypatch):
+def test_the_entry_waits_for_the_same_step_patch(monkeypatch):
     methods = _put_back_upstream(monkeypatch)
     upstream = methods()
-    assert prefix_change_log.install_epoch() is False
-    assert not prefix_change_log.epoch_installed()
-    assert methods() == upstream
-
-
-def test_the_change_log_waits_for_the_same_step_patch(monkeypatch):
-    """Even over epoch counters, the change log does not install while the
-    same-step patch is missing."""
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-
-    methods = _put_back_upstream(monkeypatch)
-    for owner, name in (
-        (BlockPool, "_insert_block_hash"),
-        (BlockPool, "_remove_cached_block_hashes"),
-        (BlockPool, "reset_prefix_cache"),
-        (KVCacheManager, "new_step_starts"),
-    ):
-        counted = functools.wraps(getattr(owner, name))(lambda *a, **k: None)
-        setattr(counted, prefix_change_log._EPOCH_MARK, True)
-        monkeypatch.setattr(owner, name, counted)
-    marked = methods()
     assert prefix_change_log.install() is False
     assert not prefix_change_log.installed()
-    assert methods() == marked
+    assert methods() == upstream
 
 
 def test_the_unwritten_clear_logs_vllms_block_hash():
