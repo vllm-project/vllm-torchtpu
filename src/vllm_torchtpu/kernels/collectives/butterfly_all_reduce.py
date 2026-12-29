@@ -23,7 +23,7 @@ fewest round trips, at more bytes, which is the right trade while a step's
 latency outweighs its transfer. Mesh indices 2i and 2i + 1 should be the two
 TensorCores of one chip, so the first exchange takes the die-to-die link.
 
-Two variants move fewer bytes, with the same adds in the same order:
+Three variants take less time, with the same adds in the same order:
 - Live rows: only the rows up to the call's live-row count go on the wire when
   it fits a bucket of m / 4 or m / 2 rows (`fold_rows`); they are refolded
   lane-dense to [m, h * b / m] first, and rows from the bucket on come out 0,
@@ -32,16 +32,21 @@ Two variants move fewer bytes, with the same adds in the same order:
   (a reduce-scatter), each core trades its half of the pair's sum with the
   other chip, and the pair exchanges the reduced halves back. The cross-chip
   step carries half the bytes for one more die-to-die step.
+- Direct (n = 4 only, up to `DIRECT_MAX_BYTES`): one exchange with every
+  peer at once, for one round of latency at three times the bytes, which wins
+  when the partial is small (the live rows of a decode step).
 
-The barrier semaphore gets one signal from each partner and from this rank at
+The barrier semaphore gets one signal from each rank the call writes to (its
+butterfly partners; every rank for the direct form) and from this rank at
 entry, and is waited for all of them before the first remote copy, so every
-partner's receive buffers are live. A partner can only signal its next call's
-entry after it received this rank's data of the current one, which this rank
-sends after its own wait, so signals never cross calls. The same holds against
-the other kernels on collective id 0 in one program (the barrier semaphore is
-the id's): the result depends on every rank, so once a rank has it, every rank
-has passed this call's barrier. Every copy is waited before exit, so every
-semaphore ends at 0.
+peer's receive buffers are live. Every rank takes the same form, so it
+signals the ranks that wait for it. A rank can only signal
+its next call's entry after it received this rank's data of the current one,
+which this rank sends after its own wait, so signals never cross calls. The
+same holds against the other kernels on collective id 0 in one program (the
+barrier semaphore is the id's): the result depends on every rank, so once a
+rank has it, every rank has passed this call's barrier. Every copy is waited
+before exit, so every semaphore ends at 0.
 """
 
 import functools
@@ -60,6 +65,9 @@ _MESH = pl.DeviceIdType.MESH
 # 8.3-8.5 vs 9.4-10.5 at 256 KiB, 6.5-6.6 vs 6.9-7.1 at 128 KiB (inside the
 # run-to-run spread), behind at 64 KiB.
 PAIR_MIN_BYTES = 256 * 1024
+# Measured likewise (2 chips x 2 cores): the direct form 3.8 vs the butterfly's
+# 4.9 at 16 KiB, and 5.9-6.1 vs 5.5-5.7 at 64 KiB; 32 KiB is unmeasured.
+DIRECT_MAX_BYTES = 16 * 1024
 # Live-row buckets, as fractions of the padded rows.
 _FOLD_FRACTIONS = (4, 2)
 
@@ -94,6 +102,10 @@ def bucket_rows(m: int, h: int, lanes: int, live: int) -> int:
 
 def _pairs(n: int, m: int, w: int, lanes: int) -> bool:
     return n == 4 and m * w * 2 >= PAIR_MIN_BYTES and (w // 2) % lanes == 0
+
+
+def _direct(n: int, m: int, w: int) -> bool:
+    return n == 4 and m * w * 2 <= DIRECT_MAX_BYTES
 
 
 def _remote(src, dst, send_sem, recv_sem, peer):
@@ -156,6 +168,34 @@ def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners):
         copy.wait_send()
 
 
+def _direct_exchange(src, res, w, slots, send_sem, recv_sem, me, n):
+    """src [m, w] -> res, n = 4: one exchange with every peer (slot i holds
+    rank i's partial), then the butterfly's adds: the two pair sums rounded to
+    bf16, then their sum, so the result is bit-identical to it."""
+    cols = pl.ds(0, w)
+    sends = [
+        _remote(
+            src,
+            slots.at[me, :, cols],
+            send_sem.at[k - 1],
+            recv_sem.at[0],
+            lax.bitwise_xor(me, k),
+        )
+        for k in range(1, n)
+    ]
+    slots[me, :, cols] = src[...]
+    # DMA semaphores count bytes: one wait the size of n - 1 slots covers the
+    # peers' copies (slot me is written locally).
+    _wait_recv(slots.at[pl.ds(0, n - 1), :, cols], recv_sem.at[0])
+    pairs = [
+        (slots[i, :, cols].astype(F32) + slots[i + 1, :, cols].astype(F32)).astype(BF16)
+        for i in (0, 2)
+    ]
+    res[...] = (pairs[0].astype(F32) + pairs[1].astype(F32)).astype(res.dtype)
+    for copy in sends:
+        copy.wait_send()
+
+
 def _kernel(
     live_ref,
     x_ref,
@@ -164,23 +204,37 @@ def _kernel(
     part,
     send_sem,
     recv_sem,
-    *stage,
+    *extra,
     axis,
     n,
     lanes,
     folds,
+    direct,
 ):
     m, h = x_ref.shape
     steps = n.bit_length() - 1
     me = lax.axis_index(axis)
     partners = [lax.bitwise_xor(me, 1 << s) for s in range(steps)]
+    stage = extra[0] if folds else None
+    slots = extra[-1] if direct else None
     barrier = pltpu.get_barrier_semaphore()
-    for d in (me, *partners):
-        pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
 
-    def reduce(src, res, w):
-        pl.semaphore_wait(barrier, steps + 1)
-        if _pairs(n, m, w, lanes):
+    def enter(w):
+        """Signal the ranks a call of width w writes to; returns its count."""
+        peers = (
+            [jnp.int32(d) for d in range(n)]
+            if direct and _direct(n, m, w)
+            else [me, *partners]
+        )
+        for d in peers:
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        return len(peers)
+
+    def reduce(src, res, w, signals):
+        pl.semaphore_wait(barrier, signals)
+        if direct and _direct(n, m, w):
+            _direct_exchange(src, res, w, slots, send_sem, recv_sem, me, n)
+        elif _pairs(n, m, w, lanes):
             _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners)
         else:
             _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
@@ -188,10 +242,11 @@ def _kernel(
     def folded(b):
         # Row r's column block j (width w) travels as row j * b + r.
         w = h * b // m
-        slab, res = stage[0].at[0, :, pl.ds(0, w)], stage[0].at[1, :, pl.ds(0, w)]
+        signals = enter(w)
+        slab, res = stage.at[0, :, pl.ds(0, w)], stage.at[1, :, pl.ds(0, w)]
         for j in range(m // b):
             slab[j * b : (j + 1) * b, :] = x_ref[:b, j * w : (j + 1) * w]
-        reduce(slab, res, w)
+        reduce(slab, res, w, signals)
         out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
         for j in range(m // b):
             out_ref[:b, j * w : (j + 1) * w] = res[j * b : (j + 1) * b, :]
@@ -202,7 +257,10 @@ def _kernel(
         pick = live <= b if lo is None else (live > lo) & (live <= b)
         pl.when(pick)(functools.partial(folded, b))
         lo = b
-    full = functools.partial(reduce, x_ref, out_ref, h)
+
+    def full():
+        reduce(x_ref, out_ref, h, enter(h))
+
     if lo is None:
         full()
     else:
@@ -230,10 +288,17 @@ def all_reduce_call(
     if folds:
         # the folded slab and its sum
         scratch.append(pltpu.VMEM((2, m, h), BF16))
+    widths = [w for w in (h, *(h * b // m for b in folds)) if _direct(n, m, w)]
+    if widths:
+        # one slot per rank for the direct form
+        scratch.append(pltpu.VMEM((n, m, max(widths)), BF16))
     # in, out, the scratch buffers and two f32 temporaries
     tiles = 2 + steps + max(steps - 1, 1) + (2 if folds else 0) + 4
+    tiles += n * max(widths, default=0) / h
     return pl.pallas_call(
-        functools.partial(_kernel, axis=axis, n=n, lanes=lanes, folds=folds),
+        functools.partial(
+            _kernel, axis=axis, n=n, lanes=lanes, folds=folds, direct=bool(widths)
+        ),
         out_shape=jax.ShapeDtypeStruct((m, h), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -242,7 +307,7 @@ def all_reduce_call(
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=2 * tile * tiles,
+            vmem_limit_bytes=int(2 * tile * tiles),
             collective_id=COLLECTIVE_ID,
         ),
         name=f"butterfly_all_reduce-m_{m}-h_{h}-n_{n}",

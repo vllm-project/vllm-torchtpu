@@ -37,8 +37,11 @@ from vllm_torchtpu.kernels.collectives import butterfly_all_reduce as bf
 LANES = 128
 MAX_DEVICES = 8
 # (ranks, rows, hidden, live rows): every live-row bucket and either side of
-# it, the full path, and the pair form (4 ranks, 256 KiB at 64 x 2048).
+# it, the full path, the pair form (4 ranks, 256 KiB at 64 x 2048) and the
+# direct form (4 ranks, up to 16 KiB: 16 x 2048 with 4 live rows, 16 x 512).
 CASES = [
+    (4, 16, 512, 16),
+    (4, 16, 512, 4),
     (4, 16, 2048, 16),
     (4, 16, 2048, 4),
     (4, 16, 2048, 5),
