@@ -2457,6 +2457,7 @@ class Eagle3Proposer:
         from vllm_torchtpu.compilation import shape_variants
 
         draft_hidden = self._draft_hidden_size()
+        target_hidden = self._draft_target_hidden_size()
         dtype = runner._hidden_states_dtype
         device = runner.device
 
@@ -2476,9 +2477,11 @@ class Eagle3Proposer:
                 dtype=torch.int32,
                 device=device,
             )
-            last_hidden, hidden = (
-                torch.zeros((num_tokens, draft_hidden), dtype=dtype, device=device)
-                for _ in range(2)
+            last_hidden = torch.zeros(
+                (num_tokens, draft_hidden), dtype=dtype, device=device
+            )
+            hidden = torch.zeros(
+                (num_tokens, target_hidden), dtype=dtype, device=device
             )
             out = self._call_mtp_fused_loop(md, last_hidden, positions, hidden)
             synchronize_tensors(out)
@@ -2516,6 +2519,12 @@ class Eagle3Proposer:
                 self.speculative_config.draft_model_config.hf_text_config.hidden_size
             )
         return hidden_size
+
+    def _draft_target_hidden_size(self) -> int:
+        """Width of draft step 0's target hidden input and of the loop carry."""
+        assert self.draft_model is not None
+        width = getattr(self.draft_model, "target_hidden_size", None)
+        return int(width) if width is not None else self._draft_hidden_size()
 
     def _draft_uses_aux_hidden_state(self) -> bool:
         """Whether this draft checkpoint feeds combine_hidden_states the
@@ -2716,7 +2725,7 @@ class Eagle3Proposer:
             else token_positions
         )
         target_hidden_states = torch.zeros(
-            (bucket, self._draft_hidden_size()),
+            (bucket, self._draft_target_hidden_size()),
             dtype=runner._hidden_states_dtype,
             device=runner.device,
         )
@@ -2803,7 +2812,7 @@ class Eagle3Proposer:
                 device=runner.device,
             ),
             loop_hidden=torch.zeros(
-                (p, draft_hidden), dtype=dtype, device=runner.device
+                (p, self._draft_target_hidden_size()), dtype=dtype, device=runner.device
             ),
             # Loop-step metadata mirrors propose()'s per-chunk loop tensors.
             loop_query_start_loc=stage_h2d_upload(

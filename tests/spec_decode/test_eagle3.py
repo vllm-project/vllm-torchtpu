@@ -4011,6 +4011,7 @@ def test_precompile_mtp_fused_loop_uses_distinct_hidden_inputs(monkeypatch):
         _precompile_timed=lambda _name: contextlib.nullcontext(),
     )
     proposer._draft_hidden_size = lambda: 4
+    proposer._draft_target_hidden_size = lambda: 8
     proposer._build_dp_dummy_draft = lambda n: SimpleNamespace(
         chunk=object(),
         loop_query_start_loc=torch.zeros(n + 1, dtype=torch.int32),
@@ -4019,7 +4020,7 @@ def test_precompile_mtp_fused_loop_uses_distinct_hidden_inputs(monkeypatch):
     proposer._fused_loop_metadata = lambda *_a, **_k: object()
     seen = []
     proposer._call_mtp_fused_loop = lambda _md, lh, pos, h: (
-        seen.append((lh.shape[0], pos.shape[0], lh is not h)) or torch.zeros(1)
+        seen.append((lh.shape, pos.shape[0], h.shape, lh is not h)) or torch.zeros(1)
     )
     monkeypatch.setattr(
         "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda _x: None
@@ -4030,4 +4031,35 @@ def test_precompile_mtp_fused_loop_uses_distinct_hidden_inputs(monkeypatch):
     )
     proposer._precompile_mtp_fused_loop()
     assert proposer._mtp_fused_loop_warm is True
-    assert seen == [(8, 8, True), (16, 16, True)]
+    assert seen == [
+        ((8, 4), 8, (8, 8), True),
+        ((16, 4), 16, (16, 8), True),
+    ]
+
+
+def test_draft_target_hidden_size_and_dp_dummy_width(monkeypatch):
+    """Multi-stream drafts expose target_hidden_size != hidden_size; dummy
+    builder uses target_hidden_size for target_hidden_states and loop_hidden
+    while keeping first_pass_carry at _draft_hidden_size()."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=4),
+        target_hidden_size=12,
+    )
+    assert proposer._draft_hidden_size() == 4
+    assert proposer._draft_target_hidden_size() == 12
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_reqs_max_model_len=4,
+        uses_mrope=False,
+        _hidden_states_dtype=torch.bfloat16,
+        pcp_manager=None,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
+    )
+    proposer._loop_bucket = lambda _n: 8
+    dummy = proposer._build_dp_dummy_draft(bucket=8)
+    assert dummy.target_hidden_states.shape == (8, 12)
+    assert dummy.loop_hidden.shape == (8, 12)
+    assert dummy.first_pass_carry.shape == (8, 4)
