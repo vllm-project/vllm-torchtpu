@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
+    TPU_DRAFT_ATTEND_MERGE: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
     TPU_DSPARK_DRAFT_AR_QKV: bool = True
     TPU_DSPARK_CONTEXT_RH_GATHER: bool = True
@@ -970,6 +971,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": env_bool(
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
+    # With TPU_DRAFT_DCP_PAIR_MERGE_BLOCK armed: the head pair's query
+    # all-gather, the draft attention kernel and the folded pair merge as one
+    # Pallas call per draft layer (`cp_draft_attention.attend_merge_block`),
+    # bit-identical to the three ops. Armed once the KV cache is bound, after a
+    # bitwise self-test that raises if the outputs differ.
+    "TPU_DRAFT_ATTEND_MERGE": env_bool("TPU_DRAFT_ATTEND_MERGE", default=False),
     # MiniMax DSpark draft layers: the attention all-reduce, residual add,
     # post-attention RMSNorm and dense MLP in one Pallas call whose MLP
     # weights stream in during the all-reduce (models/minimax_m3/
