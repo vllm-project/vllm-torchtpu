@@ -274,6 +274,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 ## 7. Sampling & Logits
 
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_SHARDED_GREEDY_VERIFY` | `False` | Opt-in fused vocab-sharded greedy speculative verification (`runner/sharded_greedy_verify.py`). Defers LM head projection during `execute_model` and runs `index_select`, shard-local logits, out-of-vocab/shared `min_tokens` masking, `[rows, 2]` TP all-gather, and greedy rejection sampling in one `@helper_compile("sharded_greedy_verify_fused")` graph, falling back to full logits when ineligible. |
+
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects

@@ -163,7 +163,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    _greedy_rejection_sample,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     SAMPLING_EPS,
@@ -205,6 +208,7 @@ from vllm_torchtpu.runner import (
     mm_encoder_rows,
     prompt_logprobs,
     routed_experts,
+    sharded_greedy_verify,
     spec_boundary_state,
     spec_seed_rows,
     thinking_budget_tracker,
@@ -305,7 +309,7 @@ if TYPE_CHECKING:
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
-    logits_list: list[torch.Tensor]
+    logits_list: list[torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs]
     pooler_output_list: list[Any]
     num_reqs_list: list[int]
     spec_decode_metadata_list: list["SpecDecodeMetadata | None"]
@@ -672,6 +676,31 @@ def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
     ) or runner._repetition_penalty.active(runner.input_batch)
 
 
+def _step_reads_full_logits(runner: Any, *, masks_min_tokens: bool = False) -> bool:
+    """True when an active request's min_tokens, penalties, thinking budget or
+    trace replay reads the full logits, which shard-local sampling skips.
+    ``masks_min_tokens``: the caller masks min_tokens' stop tokens on the full
+    path's logits itself, so min_tokens does not count."""
+    return (
+        (
+            not masks_min_tokens
+            and runner._min_tokens.any_in(runner.input_batch.req_id_to_index)
+        )
+        or runner._repetition_penalty.active(runner.input_batch)
+        or bool(
+            runner._thinking_budget
+            and any(
+                req_id in runner._thinking_budget.requests
+                for req_id in runner.input_batch.req_id_to_index
+            )
+        )
+        or (
+            runner._trace_replay is not None
+            and runner._trace_replay.active_in(runner.input_batch.req_id_to_index)
+        )
+    )
+
+
 def _compute_num_reqs_in_chunk(
     runner: Any,
     start_index: int,
@@ -894,6 +923,9 @@ class TPUModelRunner(GPUModelRunner):
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _min_tokens_shared_stop_where: bool = False
+    _sharded_greedy_verify_head: (
+        sharded_greedy_verify.ShardedGreedyVerifyHead | None
+    ) = None
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
@@ -1420,6 +1452,10 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Set at load when TPU_SHARDED_GREEDY_VERIFY arms vocab-sharded greedy verify.
+        self._sharded_greedy_verify_head: (
+            sharded_greedy_verify.ShardedGreedyVerifyHead | None
+        ) = None
         # Opt-in shared-stop-set min_tokens mask fused into greedy spec verify.
         self._init_min_tokens_shared_stop_where(vllm_config)
 
@@ -5027,7 +5063,9 @@ class TPUModelRunner(GPUModelRunner):
 
         start_index = 0
         chunk_index = 0
-        logits_list = []
+        logits_list: list[
+            torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs
+        ] = []
         pooler_output_list = []
         num_reqs_list = []
         spec_decode_metadata_list = []
@@ -5343,6 +5381,30 @@ class TPUModelRunner(GPUModelRunner):
                                 cur_start_idx=start_index,
                                 cur_end_idx=end_index,
                             )
+                        if (
+                            logits is None
+                            and spec_decode_metadata is not None
+                            and getattr(self, "_sharded_greedy_verify_head", None)
+                            is not None
+                            and sharded_greedy_verify.step_eligible(
+                                self,
+                                reads_full_logits=_step_reads_full_logits(
+                                    self, masks_min_tokens=True
+                                ),
+                                has_prompt_logprobs=bool(self.num_prompt_logprobs),
+                            )
+                        ):
+                            if hidden_states.shape[0] == logits_indices.shape[0]:
+                                logits = sharded_greedy_verify.GreedyVocabShardInputs(
+                                    hidden_states, logits_indices
+                                )
+                            else:
+                                logits = sharded_greedy_verify.GreedyVocabShardInputs(
+                                    self.select_sample_hidden_states(
+                                        hidden_states, logits_indices
+                                    ),
+                                    None,
+                                )
                         if logits is None:
                             logits = self._logits_at_dp_vocab_rows(
                                 hidden_states, logits_indices
@@ -6137,7 +6199,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _sample_spec_verify_chunk(
         self,
-        logits: torch.Tensor,
+        logits: torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs,
         md: SpecDecodeMetadata,
         grammar_output: "GrammarOutput | None",
         scheduler_output: "SchedulerOutput",
@@ -6164,6 +6226,30 @@ class TPUModelRunner(GPUModelRunner):
         (mamba_indices, num_reqs, draft_chunk) for that hook; with it the hook
         may return (tokens, read_offsets).
         """
+        if isinstance(logits, sharded_greedy_verify.GreedyVocabShardInputs):
+            next_tokens, dense_logits, precomputed_table = (
+                sharded_greedy_verify.sample_chunk_or_fallback(
+                    self,
+                    logits,
+                    md,
+                    cur_start_idx=cur_start_idx,
+                    cur_end_idx=cur_end_idx,
+                    all_greedy=all_greedy,
+                    grammar_output=grammar_output,
+                    processors=processors,
+                    min_toks=min_toks,
+                    sampling_generator=sampling_generator,
+                )
+            )
+            if next_tokens is not None:
+                return next_tokens
+            assert dense_logits is not None
+            logits = dense_logits
+            if precomputed_table is not None and grammar_output is None:
+                logits = min_tokens_mask.apply_stop_table(
+                    self, logits, *precomputed_table
+                )
+                min_toks = None
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
         owned = model_hooks(self).sample_verify_chunk(
             self,
@@ -6560,6 +6646,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
+                        assert isinstance(logits, torch.Tensor)
                         # Raw verify logits, one row per draft slot and bonus
                         # slot; each row paired with the token its slot chose.
                         row_tokens = self.spec_logprob_row_tokens(
@@ -6587,6 +6674,7 @@ class TPUModelRunner(GPUModelRunner):
                             )
                         )
                 else:
+                    assert isinstance(logits, torch.Tensor)
                     selected, logprob_logits = self._sample_plain_chunk(
                         logits,
                         cur_start_idx=cur_start_idx,
@@ -6650,6 +6738,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Non-spec step (prefill / plain decode): reset the mamba
                 # read offsets so the next step resumes from the group base.
                 self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                assert isinstance(logits, torch.Tensor)
                 selected_token_ids, logprob_logits = self._sample_plain_chunk(
                     logits,
                     cur_start_idx=cur_start_idx,
@@ -7177,6 +7266,8 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+            if envs.TPU_SHARDED_GREEDY_VERIFY:
+                self._sharded_greedy_verify_head = sharded_greedy_verify.resolve(self)
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -9084,6 +9175,8 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
+        if getattr(self, "_sharded_greedy_verify_head", None) is not None:
+            sharded_greedy_verify.precompile_verify(self)
 
     def _precompile_top_token_verify_sweep(self) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at
@@ -9162,6 +9255,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             self._precompile_compute_logits_from_hidden_states()
         self._precompile_compute_top_tokens()
+        if getattr(self, "_sharded_greedy_verify_head", None) is not None:
+            sharded_greedy_verify.precompile_local_logits(self)
         self._precompile_distributed_sampling()
         self._precompile_structured_decoding()
         self._precompile_min_tokens_mask()
@@ -11268,6 +11363,62 @@ class TPUModelRunner(GPUModelRunner):
         if self._greedy_head_owner is None:
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
+
+    @helper_compile("sharded_greedy_verify_fused")
+    def sharded_greedy_verify_fused(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor | None,
+        vocab_start: torch.Tensor,
+        active_rows: torch.Tensor,
+        stop_ids: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        accept_u: torch.Tensor | None,
+        synthetic_conditional_rates: torch.Tensor | None,
+        synthetic_mode: bool,
+    ) -> torch.Tensor:
+        if self._sharded_greedy_verify_head is None:
+            raise RuntimeError("sharded greedy verify requires a resolved LM head")
+        head = self._sharded_greedy_verify_head
+        selected = (
+            torch.index_select(hidden_states, 0, logits_indices)
+            if logits_indices is not None
+            else hidden_states
+        )
+        local = sharded_greedy_verify.local_logits(head, selected)
+        tokens = sharded_greedy_verify.masked_shard_argmax_tokens(
+            local,
+            vocab_start,
+            active_rows,
+            stop_ids,
+            vocab_size=head.vocab_size,
+            tp_size=head.tp_size,
+            shard_width=head.shard_width,
+        )
+        bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices).view(-1)
+        target_argmax = (
+            torch.index_select(tokens, 0, target_logits_indices)
+            .view(-1)
+            .to(torch.int32)
+        )
+        return _greedy_rejection_sample(
+            draft_token_ids,
+            target_argmax,
+            num_draft_tokens,
+            bonus_token_ids,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            accept_u,
+            synthetic_conditional_rates,
+            synthetic_mode,
+        )
 
     @helper_compile("spec_bonus_and_target_logits")
     def spec_bonus_and_target_logits(
