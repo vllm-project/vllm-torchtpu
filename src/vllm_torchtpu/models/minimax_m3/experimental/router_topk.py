@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/layers/adapter/router_topk.py at
+# ef94379fe43ec28af878932356e91e8c4c90170e.
+# Changes: imports the model's kernel copy; adds the values op
+# (`rowmax_select_values`).
+#   Owned by models/minimax_m3 from this copy on.
 """Torch bridge for the sort-free MoE router top-k.
 
 On TPU the selection runs as the Pallas kernel in ``kernels/router_topk.py``,

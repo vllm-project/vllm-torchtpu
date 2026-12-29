@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/layers/adapter/quantization/nvfp4.py at
+# ef94379fe43ec28af878932356e91e8c4c90170e.
+# Changes: the MiniMax redundant-expert, static-permutation and TP-dense
+# decode hooks, the shared-in-combine path and the tier's `envs`.
+#   Owned by models/minimax_m3 from this copy on.
 """NVFP4 (ModelOpt FP4) quantization support for TPU.
 
 Loads NVIDIA ModelOpt NVFP4 checkpoints (packed E2M1 weights + per-16-block

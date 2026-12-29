@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/layers/adapter/moe_routing.py at
+# ef94379fe43ec28af878932356e91e8c4c90170e.
+# Changes: reads the tier's `envs`; the sort-free router top-k with its values
+# kernel (`rowmax_select_values`, TPU_MOE_ROUTER_TOPK_VALUES).
+#   Owned by models/minimax_m3 from this copy on.
 """Routing helpers for TPU local MoE kernels."""
 
 import torch

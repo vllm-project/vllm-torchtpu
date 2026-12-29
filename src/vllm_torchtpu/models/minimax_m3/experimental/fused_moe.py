@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/layers/adapter/fused_moe.py at
+# ef94379fe43ec28af878932356e91e8c4c90170e.
+# Changes: model expert counts (`native_experts`), the shared-in-combine
+# ops (`fused_moe_gmm_shared`, TP-dense variant) and `minimax_m3_` op names.
+#   Owned by models/minimax_m3 from this copy on.
 """Torch bridge for fused MoE based on fused_moe_func in fused_moe_gmm."""
 
 import enum
