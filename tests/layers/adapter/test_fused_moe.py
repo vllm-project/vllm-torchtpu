@@ -348,3 +348,330 @@ def test_adapter_ep_row_mask_through_custom_op_matches_stock(
         topk=4,
         experts_start_val=experts_start_val,
     )
+
+
+def test_gmm_wrapper_forwards_rhs_global_scale_to_gmm_v2():
+    """gmm_wrapper passes rhs_global_scale to gmm_v2 and keeps W4A16 for fp4."""
+    from unittest.mock import patch
+
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm_mod
+
+    lhs = jnp.zeros((4, 64), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((2, 64, 32), dtype=jnp.float4_e2m1fn)
+    rhs_scale = jnp.zeros((2, 4, 32), dtype=jnp.uint8)
+    rhs_global = jnp.ones((2, 1, 32), dtype=jnp.float32)
+    group_sizes = jnp.array([2, 2], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    with patch.object(gmm_mod, "gmm_v2", return_value=lhs) as mock_v2:
+        gmm_mod.gmm_wrapper(
+            lhs=lhs,
+            rhs=rhs,
+            rhs_scale=rhs_scale,
+            rhs_bias=None,
+            group_sizes=group_sizes,
+            group_offset=group_offset,
+            rhs_global_scale=rhs_global,
+        )
+
+    mock_v2.assert_called_once()
+    kwargs = mock_v2.call_args.kwargs
+    assert kwargs["rhs_global_scale"] is rhs_global
+    assert kwargs["maybe_quantize_lhs"] is False
+
+
+def test_fused_moe_func_preserves_compact_u8_3d_scales_and_expands_fp32_3d():
+    """fused_moe_func keeps 3D uint8 compact scales intact while expanding 3D fp32."""
+    import inspect
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm_mod
+
+    x = jnp.zeros((4, 64), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((2, 64, 32), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((2, 16, 64), dtype=jnp.float4_e2m1fn)
+    w1_u8 = jnp.zeros((2, 4, 32), dtype=jnp.uint8)
+    w2_u8 = jnp.zeros((2, 1, 64), dtype=jnp.uint8)
+    w1_gs = jnp.ones((2, 1, 32), dtype=jnp.float32)
+    w2_gs = jnp.ones((2, 1, 64), dtype=jnp.float32)
+    topk_w = jnp.full((4, 1), 1.0, dtype=jnp.float32)
+    topk_ids = jnp.zeros((4, 1), dtype=jnp.int32)
+    sig = inspect.signature(gmm_mod.moe_gmm)
+
+    with (
+        jax.disable_jit(),
+        patch.object(gmm_mod, "moe_gmm", return_value=x) as mock_moe,
+    ):
+        gmm_mod.fused_moe_func(
+            x,
+            w1,
+            w2,
+            w1_u8,
+            w2_u8,
+            None,
+            None,
+            topk_w,
+            topk_ids,
+            None,
+            topk=1,
+            activation="swigluoai",
+            use_ep=False,
+            use_sparse_core=False,
+            w1_global_scale=w1_gs,
+            w2_global_scale=w2_gs,
+        )
+        bound = sig.bind(*mock_moe.call_args.args, **mock_moe.call_args.kwargs)
+        bound.apply_defaults()
+        assert bound.arguments["w1_scale"].shape == (2, 4, 32)
+        assert bound.arguments["w1_scale"].dtype == jnp.uint8
+        assert bound.arguments["w2_scale"].shape == (2, 1, 64)
+        assert bound.arguments["w2_scale"].dtype == jnp.uint8
+        assert bound.arguments["w1_global_scale"].shape == (2, 1, 32)
+        assert bound.arguments["w1_global_scale"].dtype == jnp.float32
+        assert bound.arguments["w2_global_scale"].shape == (2, 1, 64)
+        assert bound.arguments["w2_global_scale"].dtype == jnp.float32
+
+    w1_f32 = jnp.ones((2, 4, 32), dtype=jnp.float32)
+    w2_f32 = jnp.ones((2, 1, 64), dtype=jnp.float32)
+    with (
+        jax.disable_jit(),
+        patch.object(gmm_mod, "moe_gmm", return_value=x) as mock_moe,
+    ):
+        gmm_mod.fused_moe_func(
+            x,
+            w1,
+            w2,
+            w1_f32,
+            w2_f32,
+            None,
+            None,
+            topk_w,
+            topk_ids,
+            None,
+            topk=1,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=False,
+        )
+        bound = sig.bind(*mock_moe.call_args.args, **mock_moe.call_args.kwargs)
+        bound.apply_defaults()
+        assert bound.arguments["w1_scale"].shape == (2, 4, 1, 32)
+        assert bound.arguments["w2_scale"].shape == (2, 1, 1, 64)
+        assert bound.arguments["w1_global_scale"] is None
+        assert bound.arguments["w2_global_scale"] is None
+
+
+def test_prebuild_fused_moe_kernel_isolates_has_global_scale_cache_key():
+    """has_global_scale=True and False must register distinct ops and cache entries."""
+    from unittest.mock import MagicMock, patch
+
+    registered_names: list[str] = []
+
+    def _fake_jax_op(name, fn):
+        registered_names.append(name)
+        return MagicMock(name=name)
+
+    with (
+        patch.dict(fused_moe._fused_moe_kernel_cache, {}, clear=True),
+        patch.object(fused_moe.pallas, "jax_op", side_effect=_fake_jax_op),
+    ):
+        fused_moe.prebuild_fused_moe_kernel(
+            topk=4, activation="swigluoai", use_ep=True, has_global_scale=False
+        )
+        fused_moe.prebuild_fused_moe_kernel(
+            topk=4, activation="swigluoai", use_ep=True, has_global_scale=True
+        )
+        assert len(fused_moe._fused_moe_kernel_cache) == 2
+        assert len(registered_names) == 2
+        assert registered_names[0].startswith("pallas::fused_moe_kernel_")
+        assert registered_names[1].startswith("pallas::fused_moe_global_scale_")
+
+
+def test_fused_moe_func_rejects_return_rows_with_global_scales():
+    """return_rows=True must fail fast when compact global scales are passed."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm_mod
+
+    x = jnp.zeros((4, 64), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((2, 64, 32), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((2, 16, 64), dtype=jnp.float4_e2m1fn)
+    w1_u8 = jnp.zeros((2, 4, 32), dtype=jnp.uint8)
+    w2_u8 = jnp.zeros((2, 1, 64), dtype=jnp.uint8)
+    w1_gs = jnp.ones((2, 1, 32), dtype=jnp.float32)
+    w2_gs = jnp.ones((2, 1, 64), dtype=jnp.float32)
+    topk_w = jnp.full((4, 1), 1.0, dtype=jnp.float32)
+    topk_ids = jnp.zeros((4, 1), dtype=jnp.int32)
+
+    with pytest.raises(NotImplementedError, match="return_rows"):
+        gmm_mod.fused_moe_func(
+            x,
+            w1,
+            w2,
+            w1_u8,
+            w2_u8,
+            None,
+            None,
+            topk_w,
+            topk_ids,
+            None,
+            topk=1,
+            activation="swigluoai",
+            use_ep=False,
+            use_sparse_core=False,
+            return_rows=True,
+            w1_global_scale=w1_gs,
+            w2_global_scale=w2_gs,
+        )
+
+
+@pytest.mark.parametrize("with_row_info", [False, True])
+def test_fused_moe_gmm_global_scale_binds_operands(with_row_info):
+    """fused_moe_gmm passes row_info before global scales to fused_moe_func."""
+    import inspect
+    from unittest.mock import MagicMock, patch
+
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm_mod
+
+    def _capture_jax_op(name, fn):
+        return MagicMock(name=name, side_effect=fn)
+
+    x = jnp.zeros((4, 64), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((2, 64, 32), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((2, 16, 64), dtype=jnp.float4_e2m1fn)
+    w1_u8 = jnp.zeros((2, 4, 32), dtype=jnp.uint8)
+    w2_u8 = jnp.zeros((2, 1, 64), dtype=jnp.uint8)
+    w1_gs = jnp.full((2, 1, 32), 1.5, dtype=jnp.float32)
+    w2_gs = jnp.full((2, 1, 64), 0.75, dtype=jnp.float32)
+    topk_w = jnp.full((4, 1), 1.0, dtype=jnp.float32)
+    topk_ids = jnp.zeros((4, 1), dtype=jnp.int32)
+    experts_start = jnp.array(0, dtype=jnp.int32)
+    row_info = jnp.zeros((4,), dtype=jnp.bool_) if with_row_info else None
+
+    sig = inspect.signature(gmm_mod.moe_gmm)
+    with (
+        jax.disable_jit(),
+        patch.dict(fused_moe._fused_moe_kernel_cache, {}, clear=True),
+        patch.object(fused_moe.pallas, "jax_op", side_effect=_capture_jax_op),
+        patch.object(gmm_mod, "moe_gmm", return_value=x) as mock_moe,
+        patch.object(
+            gmm_mod,
+            "prepare_routed_gmm_inputs",
+            return_value=(
+                x,
+                jnp.array([4, 0], dtype=jnp.int32),
+                jnp.arange(4, dtype=jnp.int32),
+                jnp.ones((4,), dtype=jnp.float32),
+                jnp.ones((4,), dtype=jnp.bool_),
+                jnp.arange(4, dtype=jnp.int32),
+            ),
+        ) as mock_permute,
+    ):
+        fused_moe.fused_moe_gmm(
+            hidden_states=x,  # type: ignore[arg-type]
+            w1=w1,  # type: ignore[arg-type]
+            w2=w2,  # type: ignore[arg-type]
+            w1_scale=w1_u8,  # type: ignore[arg-type]
+            w2_scale=w2_u8,  # type: ignore[arg-type]
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=topk_w,  # type: ignore[arg-type]
+            topk_ids=topk_ids,  # type: ignore[arg-type]
+            experts_start=experts_start,  # type: ignore[arg-type]
+            topk=1,
+            activation="swigluoai",
+            row_info=row_info,  # type: ignore[arg-type]
+            w1_global_scale=w1_gs,  # type: ignore[arg-type]
+            w2_global_scale=w2_gs,  # type: ignore[arg-type]
+        )
+        mock_permute.assert_called_once()
+        got_row_info = mock_permute.call_args.kwargs["row_info"]
+        if with_row_info:
+            assert (
+                got_row_info is not None
+                and got_row_info.shape == (4,)
+                and got_row_info.dtype == jnp.bool_
+            )
+        else:
+            assert got_row_info is None
+        mock_moe.assert_called_once()
+        bound = sig.bind(*mock_moe.call_args.args, **mock_moe.call_args.kwargs)
+        bound.apply_defaults()
+        assert bound.arguments["w1_scale"].dtype == jnp.uint8
+        assert bound.arguments["w2_scale"].dtype == jnp.uint8
+        assert bound.arguments["w1_global_scale"].shape == (2, 1, 32)
+        assert bound.arguments["w2_global_scale"].shape == (2, 1, 64)
+        assert (
+            bound.arguments["w1_global_scale"].dtype == jnp.float32
+            and bound.arguments["w2_global_scale"].dtype == jnp.float32
+        )
+
+
+@pytest.mark.parametrize("pass_w1,pass_w2", [(True, False), (False, True)])
+def test_fused_moe_gmm_rejects_partial_global_scales(pass_w1: bool, pass_w2: bool):
+    """Passing only one of w1_global_scale / w2_global_scale must fail fast."""
+    dummy = torch.zeros(1)
+    with pytest.raises(ValueError, match="w1_global_scale and w2_global_scale"):
+        fused_moe.fused_moe_gmm(
+            hidden_states=dummy,
+            w1=dummy,
+            w2=dummy,
+            w1_scale=dummy,
+            w2_scale=dummy,
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=dummy,
+            topk_ids=dummy,
+            experts_start=None,
+            topk=1,
+            activation="swigluoai",
+            w1_global_scale=dummy if pass_w1 else None,
+            w2_global_scale=dummy if pass_w2 else None,
+        )
+
+
+@pytest.mark.parametrize("missing", ["w1", "w2"])
+def test_fused_moe_func_rejects_compact_u8_scale_without_global_scale(missing: str):
+    """3D uint8 compact block scales must fail fast when global scale is omitted."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm_mod
+
+    x = jnp.zeros((4, 64), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((2, 64, 32), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((2, 16, 64), dtype=jnp.float4_e2m1fn)
+    w1_u8 = jnp.zeros((2, 4, 32), dtype=jnp.uint8)
+    w2_u8 = jnp.zeros((2, 1, 64), dtype=jnp.uint8)
+    w1_gs = None if missing == "w1" else jnp.ones((2, 1, 32), dtype=jnp.float32)
+    w2_gs = None if missing == "w2" else jnp.ones((2, 1, 64), dtype=jnp.float32)
+    topk_w = jnp.full((4, 1), 1.0, dtype=jnp.float32)
+    topk_ids = jnp.zeros((4, 1), dtype=jnp.int32)
+
+    with pytest.raises(ValueError, match=f"{missing}_scale"):
+        gmm_mod.fused_moe_func(
+            x,
+            w1,
+            w2,
+            w1_u8,
+            w2_u8,
+            None,
+            None,
+            topk_w,
+            topk_ids,
+            None,
+            None,
+            w1_gs,
+            w2_gs,
+            topk=1,
+            activation="swigluoai",
+            use_ep=False,
+            use_sparse_core=False,
+        )

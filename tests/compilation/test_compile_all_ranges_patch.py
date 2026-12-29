@@ -91,6 +91,8 @@ def _compile(
     disable_cache=False,
     error=None,
     cached=False,
+    vllm_config=None,
+    run_ids=None,
 ):
     """(range end, peer wait in seconds) per compile, in order. A given
     `error` is raised by the first compile. With `cached`, every range is in
@@ -104,6 +106,8 @@ def _compile(
         calls.append(
             (compile_range.end, getattr(tpu_compiler._peer_wait, "timeout_s", 0.0))
         )
+        if run_ids is not None:
+            run_ids.append(getattr(tpu_compiler._peer_wait, "run_id", None))
         if error is not None:
             raise error
         return lambda *a: a
@@ -121,7 +125,7 @@ def _compile(
     # In vLLM's order: smallest range first.
     backend = SimpleNamespace(
         graph=_GRAPH,
-        vllm_config=None,
+        vllm_config=vllm_config,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
             for s in SIZES
@@ -162,6 +166,23 @@ def test_other_ranges_wait_for_their_owner(compile_all_ranges, monkeypatch):
     assert calls == [(4096, 0.0)] + [
         (end, 600.0) for end in [32, 64, 128, 256, 512, 1024, 2048, 16]
     ]
+
+
+def test_static_peer_wait_forwards_run_id(compile_all_ranges, monkeypatch):
+    monkeypatch.delenv("TPU_PRECOMPILE_PEER_WAIT_S", raising=False)
+    run_ids: list[str | None] = []
+    calls = _compile(
+        compile_all_ranges,
+        monkeypatch,
+        0,
+        vllm_config=SimpleNamespace(additional_config={"_peer_replay_run_id": "abc"}),
+        run_ids=run_ids,
+    )
+    assert len(run_ids) == len(calls) > 1
+    owned_ids = [rid for (_, wait), rid in zip(calls, run_ids) if wait == 0.0]
+    waited_ids = [rid for (_, wait), rid in zip(calls, run_ids) if wait > 0.0]
+    assert owned_ids == [None]
+    assert waited_ids and set(waited_ids) == {"abc"}
 
 
 @pytest.mark.parametrize("value, wait", [("1800", 1800.0), ("0", 0.0)])
@@ -349,15 +370,19 @@ def _compile_deferred(
         for subgraph_idx in range(num_subgraphs):
             sizes = SIZES if routed is None else routed[trace_idx][1]
             entries = {}
+            deferred = {}
             for s in sizes:
-                entry = piecewise_backend.RangeEntry(compile_range=Range(s, s))
-                entry._tpu_deferred = "compile" if s in group else "hand_over"
-                entries[Range(s, s)] = entry
+                compile_range = Range(s, s)
+                entries[compile_range] = piecewise_backend.RangeEntry(
+                    compile_range=compile_range
+                )
+                deferred[compile_range] = "compile" if s in group else "hand_over"
             backends.append(
                 SimpleNamespace(
                     graph=_GRAPH if graphs is None else graphs[trace_idx],
                     vllm_config=None,
                     range_entries=entries,
+                    _tpu_deferred=deferred,
                     _tpu_trace=trace_idx,
                     _tpu_serves=None if routed is None else routed[trace_idx][0],
                     vllm_backend=SimpleNamespace(
@@ -785,13 +810,11 @@ def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
     b0 = _make_backend(r0, graph0, 0, [64])
     b1 = _make_backend(r1, graph0, 0, [64])
 
-    # Pre-seed args on range_entries so compile_entry can pass example_inputs.
-    b0.range_entries[Range(64, 64)].args = [torch.zeros(64, 4)]
-    b1.range_entries[Range(64, 64)].args = [torch.zeros(64, 4)]
-
     def _compile_entry(b, e):
         re_fn = b.vllm_backend.compiler_manager.compile(
-            b.graph, e.args, compile_range=e.compile_range
+            b.graph,
+            [torch.zeros(e.compile_range.start, 4)],
+            compile_range=e.compile_range,
         )
         e.runnable = re_fn
         e.compiled = True
@@ -848,10 +871,8 @@ def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
     b_sg1 = _make_backend(r0, graph1, 1, [32])
     e0 = b_sg0.range_entries[Range(32, 32)]
     e1 = b_sg1.range_entries[Range(32, 32)]
-    e0.args = [torch.zeros(32, 4)]
-    e1.args = [torch.zeros(32, 4)]
-    e0._tpu_deferred = "compile"
-    e1._tpu_deferred = "compile"
+    b_sg0._tpu_deferred = {Range(32, 32): "compile"}
+    b_sg1._tpu_deferred = {Range(32, 32): "compile"}
     assert shape_variants._deferred_compiler is not None
     shape_variants._deferred_compiler([b_sg0, b_sg1])
     assert len(compiled_by_rank) == 2
