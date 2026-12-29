@@ -975,6 +975,16 @@ def test_transformers_backend_mapper_and_tp_aware_rmsnorm() -> None:
     with pytest.raises(NotImplementedError, match="Conflicting prefix inversion"):
         generate_manifest(m_conflict)
 
+    # Non-pattern objects with a `.pattern` attribute fail closed.
+    m_fake_pat = Qwen2ForCausalLM()
+    m_fake_pat.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_regex={
+            SimpleNamespace(pattern=r"^model\.(.+\.)*(lm_head.+)"): r"\2"
+        }
+    )
+    with pytest.raises(NotImplementedError, match="orig_to_new_regex"):
+        generate_manifest(m_fake_pat)
+
 
 def test_transformers_legacy_orig_to_new_renaming(
     monkeypatch: pytest.MonkeyPatch,

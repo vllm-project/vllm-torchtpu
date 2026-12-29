@@ -570,11 +570,18 @@ def _validate_and_invert_orig_to_new_regex(
         raise NotImplementedError(
             "hf_to_vllm_mapper.orig_to_new_regex must be a mapping."
         )
+    try:
+        # vLLM's WeightsMapper compiles orig_to_new_regex with the `regex` package.
+        import regex
+
+        pattern_types: tuple[type[Any], ...] = (re.Pattern, regex.Pattern)
+    except ImportError:
+        pattern_types = (re.Pattern,)
     base_model = getattr(model, "model", None)
     bmp = getattr(base_model, "base_model_prefix", None)
     inv_prefixes: list[tuple[str, str]] = []
     for raw_pat, repl in regex_map.items():
-        pat_str = raw_pat.pattern if isinstance(raw_pat, re.Pattern) else raw_pat
+        pat_str = raw_pat.pattern if isinstance(raw_pat, pattern_types) else raw_pat
         if not isinstance(pat_str, str) or not isinstance(repl, str):
             raise NotImplementedError(
                 "hf_to_vllm_mapper.orig_to_new_regex entry "
