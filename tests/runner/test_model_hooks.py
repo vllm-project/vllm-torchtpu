@@ -641,6 +641,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         _initialize_pallas_kernels=lambda: events.append("kernels"),
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
+        _arm_narrow_tp_all_gather=lambda: events.append("narrow_tp_ag"),
         _update_num_xla_graphs=lambda case: events.append(case),
     )
     TPUModelRunner.load_model(runner)
@@ -654,6 +655,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         ("routing_counts", counting),
         "all_reduce",
         "hier_rs",
+        "narrow_tp_ag",
         "load_model",
         "on_load",
     ]
