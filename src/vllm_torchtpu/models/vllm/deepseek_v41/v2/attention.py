@@ -2077,12 +2077,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         """[1, 1] i32: this rank's EP mesh index, the chip-pair ops' ``rank``
         (one word: the kernels take it by value and look the chip-mate up in
         ``csa2_adapter.chip_pair_table``)."""
-        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
-
-        table = csa2_adapter.chip_pair_table()  # raises without an EP mesh
-        rank = ep_mesh_index()
-        if rank is None or not 0 <= rank < len(table):
-            raise ValueError(f"EP rank {rank} is not in a chip pair")
+        rank = csa2_adapter.chip_pair_rank()
         return torch.tensor([[rank]], dtype=torch.int32, device=weight.device)
 
     def _stage_oproj_head(self) -> None:

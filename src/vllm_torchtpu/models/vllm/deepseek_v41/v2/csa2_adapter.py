@@ -694,26 +694,26 @@ def chip_pair_table() -> tuple[tuple[int, int], ...]:
     """(the chip-mate's EP mesh index, the rank's half) of every EP mesh
     index: the static table ``build_project_out_pairs`` selects a rank's
     entry from."""
-    from ..common.chip_groups import ep_mesh_and_chip_groups
+    from ..common.chip_groups import ep_mesh_and_chip_groups, pair_table
 
     _, groups = ep_mesh_and_chip_groups()
-    table = {}
-    for group in groups:
-        if len(group) != 2:
-            raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
-        for half, rank in enumerate(group):
-            table[rank] = (group[1 - half], half)
-    return tuple(table[rank] for rank in range(len(table)))
+    return pair_table(groups)
 
 
-def chip_pair_ids() -> tuple[int, int]:
-    """This rank's ``chip_pair_table`` entry."""
+def chip_pair_rank() -> int:
+    """This rank's EP mesh index, the chip-pair ops' ``rank``."""
     from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
     table = chip_pair_table()  # raises without an EP mesh
     rank = ep_mesh_index()
-    assert rank is not None
-    return table[rank]
+    if rank is None or not 0 <= rank < len(table):
+        raise ValueError(f"EP rank {rank} is not in a chip pair")
+    return rank
+
+
+def chip_pair_ids() -> tuple[int, int]:
+    """This rank's ``chip_pair_table`` entry."""
+    return chip_pair_table()[chip_pair_rank()]
 
 
 # One op for every layer and token bucket; never evicted, or a rebuilt op

@@ -16,7 +16,10 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
-from vllm_torchtpu.models.vllm.deepseek_v41.common.chip_groups import chip_groups
+from vllm_torchtpu.models.vllm.deepseek_v41.common.chip_groups import (
+    chip_groups,
+    pair_table,
+)
 from vllm_torchtpu.models.vllm.deepseek_v41.v2 import csa2_adapter
 
 WORLD = 8
@@ -40,11 +43,8 @@ def test_pairs_match_replicated(rows, staged):
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
     mesh = Mesh(np.array(devices), ("d",))
-    groups = chip_groups(devices)
-    ids = np.zeros((WORLD, 2), np.int32)
-    for group in groups:
-        for half, rank in enumerate(group):
-            ids[rank] = (group[1 - half], half)
+    pairs = pair_table(chip_groups(devices))
+    ids = np.asarray(pairs, np.int32)
     keys = jax.random.split(jax.random.PRNGKey(rows), 5)
     x = jax.random.normal(keys[0], (WORLD * rows, 64, 512)).astype(jnp.bfloat16)
     x = x.at[3].set(0)  # a padded row
@@ -78,7 +78,6 @@ def test_pairs_match_replicated(rows, staged):
         )
 
     heads = pair_heads(ids[:, 1])
-    pairs = tuple((int(mate), int(half)) for mate, half in ids)
     rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
     paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
     if staged:

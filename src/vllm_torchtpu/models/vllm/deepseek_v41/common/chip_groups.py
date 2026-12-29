@@ -24,6 +24,18 @@ def chip_groups(devices) -> Groups:
     return groups
 
 
+def pair_table(groups: Groups) -> tuple[tuple[int, int], ...]:
+    """(the chip-mate's mesh index, the rank's half) of every mesh index in
+    ``groups``, which must all be pairs."""
+    table = {}
+    for group in groups:
+        if len(group) != 2:
+            raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
+        for half, rank in enumerate(group):
+            table[rank] = (group[1 - half], half)
+    return tuple(table[rank] for rank in range(len(table)))
+
+
 @cache
 def ep_mesh_and_chip_groups():
     """The EP mesh and ``chip_groups`` of its devices."""
