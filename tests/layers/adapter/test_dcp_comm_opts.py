@@ -339,7 +339,7 @@ def test_packed_a2a_no_lazy_forward_registration(monkeypatch) -> None:
     assert out.shape == (8, 4, 256)
     assert lse.shape == (8, 4)
 
-    # Missing prebuilt_op falls back cleanly instead of registering lazily.
+    # Missing prebuilt_op falls back cleanly and forwards rs_dtype.
     g_fb = _FakeDcpGroup(
         2,
         0,
@@ -351,8 +351,9 @@ def test_packed_a2a_no_lazy_forward_registration(monkeypatch) -> None:
         torch.zeros(4, 8, dtype=torch.float32),
         g_fb,
         prebuilt_op=None,
+        rs_dtype=torch.bfloat16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
+    assert g_fb.rs_dtypes == [torch.bfloat16]
 
 
 def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
@@ -438,7 +439,7 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
         assert shape_variants.unsupported_reason(large_env, 8192) is None
         assert shape_variants.unsupported_reason(large_env, 64) is not None
 
-    # 4. Eagerly, max_tokens still gates dispatch cleanly.
+    # 4. Eagerly, max_tokens still gates dispatch cleanly and forwards rs_dtype.
     g_fb = _make_group()
     dcp_comm.cp_lse_packed_a2a(
         torch.zeros(4, 8, 256, dtype=torch.bfloat16),
@@ -448,8 +449,9 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
             AssertionError("should fallback")
         ),
         max_tokens=2,
+        rs_dtype=torch.bfloat16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
+    assert g_fb.rs_dtypes == [torch.bfloat16]
 
 
 def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs() -> None:
@@ -467,8 +469,9 @@ def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs() -> None:
             AssertionError("should fallback")
         ),
         max_tokens=512,
+        rs_dtype=torch.float16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
+    assert g_fb.rs_dtypes == [torch.float16]
 
 
 def _make_forward_with_dcp_harness(
