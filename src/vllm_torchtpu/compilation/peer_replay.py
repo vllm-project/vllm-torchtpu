@@ -44,6 +44,13 @@ def _prune_old_claims(claims_root: str) -> None:
                         shutil.rmtree(entry.path, ignore_errors=True)
 
 
+def _prune_once(claims_root: str) -> None:
+    """Prune stale claim runs under `claims_root` at most once per process."""
+    if claims_root not in _pruned_claims_roots:
+        _pruned_claims_roots.add(claims_root)
+        _prune_old_claims(claims_root)
+
+
 def _build_claim_dirs(
     pairs: list[tuple[Any, Any]],
 ) -> tuple[dict[int, str], dict[int, str]] | None:
@@ -78,9 +85,7 @@ def _build_claim_dirs(
         cache_hash_dir, rank_dir, prefix = parsed
         own_rank_dirs[bid] = rank_dir
         claims_root = os.path.join(cache_hash_dir, "peer_claims")
-        if claims_root not in _pruned_claims_roots:
-            _pruned_claims_roots.add(claims_root)
-            _prune_old_claims(claims_root)
+        _prune_once(claims_root)
         cdir = os.path.join(
             claims_root,
             run_id,

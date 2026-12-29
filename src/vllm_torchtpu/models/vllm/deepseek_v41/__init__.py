@@ -13,6 +13,25 @@
 # limitations under the License.
 """DeepSeek-V4.1 model modules for TPU."""
 
+from .cache import (
+    ROPE_COMPANION_DIVISOR,
+    ROPE_WORDS,
+    ROW_BYTES,
+    ROW_WORDS,
+    WORD_BYTES,
+    DsV41CacheMixin,
+    PagedCacheRows,
+    RawCachePool,
+    write_cache,
+)
+from .ced import (
+    DecoderReplayPlan,
+    build_decoder_inverse_rows,
+    plan_decoder_replay,
+    prefix_replay_enabled,
+    scatter_decoder_outputs,
+    sync_decoder_replay_plan,
+)
 from .engram import (
     Engram,
     NgramHashState,
@@ -20,11 +39,28 @@ from .engram import (
     TpuDPSharedEngramStorage,
     dequant_fp8_rows,
 )
+from .moe import DeepseekV41MoE
 
 __all__ = [
+    "ROPE_COMPANION_DIVISOR",
+    "ROPE_WORDS",
+    "ROW_BYTES",
+    "ROW_WORDS",
+    "WORD_BYTES",
+    "DecoderReplayPlan",
+    "DeepseekV41MoE",
+    "DsV41CacheMixin",
     "Engram",
     "NgramHashState",
+    "PagedCacheRows",
     "ParallelEngramEmbedding",
+    "RawCachePool",
     "TpuDPSharedEngramStorage",
+    "build_decoder_inverse_rows",
     "dequant_fp8_rows",
+    "plan_decoder_replay",
+    "prefix_replay_enabled",
+    "scatter_decoder_outputs",
+    "sync_decoder_replay_plan",
+    "write_cache",
 ]
