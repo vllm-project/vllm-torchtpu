@@ -16,6 +16,9 @@ _post_pre_rms_op = None
 # Decode-size seams take x and the gates wherever their producers left them:
 # at these sizes an eviction to HBM right before the call is not hidden.
 _VMEM_SEAM_MAX_TOKENS = 128
+# Up to this many tokens the seam writes its residual and value in place into
+# VMEM outputs. At 128 rows a 5.2 MB VMEM residual output measured slower.
+_VMEM_OUTPUT_MAX_TOKENS = 64
 # The routed-row quantizer reads the value (the MoE input) only in whole blocks
 # of this many rows (push_fused_moe/rowquant.BLOCK_ROWS), and the fused shared
 # expert only at 512/1024 rows: at those sizes it is handed on in their row
@@ -117,6 +120,7 @@ def _post_pre_rms_jax(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         unpinned_seam_inputs=flat.shape[0] <= _VMEM_SEAM_MAX_TOKENS,
+        vmem_outputs=flat.shape[0] <= _VMEM_OUTPUT_MAX_TOKENS,
         **_gate_layout(),
     )
     if tokens % _PREFILL_ROW_BLOCK and tokens not in _DECODE_ROW_TILED:

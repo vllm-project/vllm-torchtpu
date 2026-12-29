@@ -174,6 +174,22 @@ def test_unpinned_seam_inputs_are_bitwise_identical(tokens):
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
+@pytest.mark.parametrize("tokens", [16, 32, 48, 64])
+def test_vmem_outputs_are_bitwise_identical(tokens):
+    # 64 rows run as two 32-row tiles, so each tile writes its own rows.
+    unpinned = {**_FUSED, "unpinned_seam_inputs": True}
+    args = _inputs(tokens)
+    ref = jax.jit(lambda *a: _layers(unpinned, *a))(*args)
+    got = jax.jit(lambda *a: _layers({**unpinned, "vmem_outputs": True}, *a))(*args)
+    for r, g in zip(ref, got, strict=True):
+        assert r.shape == g.shape and r.dtype == g.dtype
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(r).view(np.uint8),
+            np.ascontiguousarray(g).view(np.uint8),
+        )
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
 def test_one_gate_block_matches_the_wide_form_bitwise():
     # Gate columns are independent: a 128-column block (one vreg per comb
     # entry) must equal the same columns of a 256-column [M,M,N] block.

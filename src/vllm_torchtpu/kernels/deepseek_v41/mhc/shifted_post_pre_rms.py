@@ -112,6 +112,7 @@ def shifted_post_pre_rms(
     unpadded_gates: bool = False,
     early_prep: bool = False,
     fused_gates: bool = False,
+    vmem_outputs: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
@@ -137,6 +138,10 @@ def shifted_post_pre_rms(
         ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
         so XLA can hand over a producer's VMEM output instead of evicting it
         to HBM right before the call (an exposed copy at decode sizes).
+        ``vmem_outputs`` writes the residual and value in place into VMEM
+        outputs instead of DMAing them out of scratch, so the call does not
+        end waiting on those copies (decode sizes, where XLA keeps both
+        outputs in VMEM regardless).
     """
     t, d = x.shape
     token_tile = _token_tile(t)
@@ -204,9 +209,7 @@ def shifted_post_pre_rms(
         mh,
         sh,
         gate_outputs,
-        output_y,
-        output_v,
-        output_sems,
+        output_scratch,
         input_x,
         input_residual,
         input_sems,
@@ -223,6 +226,8 @@ def shifted_post_pre_rms(
         gate_sems,
         gate_wide,
     ):
+        if not vmem_outputs:
+            output_y, output_v, output_sems = output_scratch
         if gate_input_mode == GateInputMode.HBM:
             por, cr, pr = gate_scratch
             copy_pairs = [(poh, por), (ch, cr), (ph, pr), (wh, wr)]
@@ -357,6 +362,13 @@ def shifted_post_pre_rms(
         def output_copies(tile_index):
             return tuple(output_copy(tile_index, component) for component in range(2))
 
+        def drain_outputs():
+            if vmem_outputs:
+                return
+            for index in range(num_tiles - output_buffers, num_tiles):
+                for copy in output_copies(index):
+                    copy.wait()
+
         def run_tile(tile_index, xr, rr, yr, vr):
             previous_projected = projection_buf[...]
 
@@ -440,7 +452,7 @@ def shifted_post_pre_rms(
                 def wait_weight():
                     weight_copies[0].wait()
 
-            if early_output:
+            if early_output and not vmem_outputs:
                 # Unchunked, behind the weight read: started earlier, these
                 # writes share the DMA queue with it and delay the projection.
                 # Chunked, here (before the first chunk wait) measured best.
@@ -478,7 +490,7 @@ def shifted_post_pre_rms(
         def body(tile_index, unused):
             for copy in input_copies(tile_index):
                 copy.wait()
-            if num_tiles > output_buffers:
+            if num_tiles > output_buffers and not vmem_outputs:
 
                 @pl.when(tile_index >= output_buffers)
                 def wait_output_slot():
@@ -486,15 +498,14 @@ def shifted_post_pre_rms(
                         copy.wait()
 
             slot = tile_index % input_buffers
-            output_slot = tile_index % output_buffers
-            run_tile(
-                tile_index,
-                input_x.at[slot],
-                input_residual.at[slot],
-                output_y.at[output_slot],
-                output_v.at[output_slot],
-            )
-            if not early_output:
+            if vmem_outputs:
+                rows = pl.ds(tile_index * tile, tile)
+                yr, vr = yh.at[rows, :], vh.at[rows, :]
+            else:
+                output_slot = tile_index % output_buffers
+                yr, vr = output_y.at[output_slot], output_v.at[output_slot]
+            run_tile(tile_index, input_x.at[slot], input_residual.at[slot], yr, vr)
+            if not early_output and not vmem_outputs:
                 for copy in output_copies(tile_index):
                     copy.start()
             if num_tiles > input_buffers:
@@ -516,9 +527,7 @@ def shifted_post_pre_rms(
         jax.lax.fori_loop(0, num_tiles, body, None)
         store_projection(projection_buf[...], num_tiles - 1)
         if not fused_gates:
-            for index in range(num_tiles - output_buffers, num_tiles):
-                for copy in output_copies(index):
-                    copy.wait()
+            drain_outputs()
             return
         block = _gate_block(gate_tokens)
         scale_value, base_value = (
@@ -536,9 +545,7 @@ def shifted_post_pre_rms(
                 output[..., pl.ds(start, min(block, gate_width))] = value[
                     ..., : min(block, gate_width)
                 ]
-        for index in range(num_tiles - output_buffers, num_tiles):
-            for copy in output_copies(index):
-                copy.wait()
+        drain_outputs()
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -606,14 +613,20 @@ def shifted_post_pre_rms(
         in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
         + [tuple(hbm for _ in param_args)],
-        out_specs=[hbm, hbm] + [vmem] * len(logit_outputs) + gate_out_specs,
+        out_specs=[vmem if vmem_outputs else hbm] * 2
+        + [vmem] * len(logit_outputs)
+        + gate_out_specs,
         out_shape=[jax.ShapeDtypeStruct((t, k), flat.dtype) for k in (width, d)]
         + logit_outputs
         + gate_out_shapes,
         scratch_shapes=[
-            pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
-            pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
-            pltpu.SemaphoreType.DMA((output_buffers, 2)),
+            ()
+            if vmem_outputs
+            else (
+                pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
+                pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((output_buffers, 2)),
+            ),
             pltpu.VMEM((input_buffers, tile, d), jnp.bfloat16),
             pltpu.VMEM((input_buffers, tile, width), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((input_buffers, 2)),
