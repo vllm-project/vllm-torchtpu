@@ -392,8 +392,9 @@ class VllmCompressorStateCache(CompressorStateCache):
             raise ValueError(
                 f"DeepSeek-V4 compressor state cache {self.prefix!r}: block size "
                 f"{kv_cache_block_size} is not a multiple of the compress ratio "
-                f"{self.compress_ratio}: a prefix hit could land mid-run, whose "
-                "earlier state run-local (rebuilt-by-replay) caches do not store; "
+                f"{self.compress_ratio}: a prefix hit could land mid-run, and "
+                "run-local (rebuilt-by-replay) state caches do not keep the "
+                "state from before the hit; "
                 f"set --block-size to a multiple of {self.compress_ratio}"
             )
         # `_build_compressor_op` bakes `block_size` in as the kernel's

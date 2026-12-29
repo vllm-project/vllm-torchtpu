@@ -162,6 +162,19 @@ def test_layer_entry_construction_and_predicates():
     assert kcc.is_circular_buffer_entry(ring)
     assert not kcc.is_full_attention_entry(ring)
 
+    chunked = _managers.ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.bfloat16,
+        ),
+        attention_chunk_size=64,
+    )
+    assert kcc.get_attention_chunk_size(chunked) == 64
+    assert kcc.get_attention_chunk_size(fa) is None
+    assert not kcc.is_exact_full_attention_entry(chunked)
+
 
 def test_group_max_num_blocks_per_req_dispatches_layer_config():
     ring = _managers.CircularBufferManager.layer_config(
@@ -329,6 +342,25 @@ def test_runner_slot_mamba_dual_api():
 
 
 def test_can_layers_share_block_table_wraps_mamba_and_mixed_entries():
+    fa = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    swa = kcc.make_sliding_window_entry(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    bare_fa = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    assert kcc.can_layers_share_block_table({}) is False
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": fa}) is True
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": swa}) is False
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": bare_fa}) is True
+    assert kcc.can_layers_share_block_table({"l0": bare_fa, "l1": bare_fa}) is True
+
     mamba_a = MambaSpec(
         shapes=((4, 16), (4, 16, 16)),
         dtypes=(torch.float32, torch.float32),

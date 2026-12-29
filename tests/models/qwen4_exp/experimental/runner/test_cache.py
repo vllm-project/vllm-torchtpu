@@ -382,3 +382,76 @@ def test_gdn_planner_matches_existing_adapter(monkeypatch, tp, ssm_dtype):
     assert spec.dtypes[1] == (
         torch.float32 if ssm_dtype == "float32" else torch.bfloat16
     )
+
+
+def test_experimental_gdn_get_kv_cache_config_localizes_for_pcp(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+    from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops.gdn_attention_op import (
+        VllmGatedDeltaNetAttention,
+    )
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    t = q4exp_text_config()
+
+    def _make_vcfg(pcp_size: int):
+        return NS(
+            model_config=NS(
+                dtype=torch.bfloat16,
+                architecture="Qwen4ExpForCausalLM",
+                max_model_len=8192,
+                hf_text_config=t,
+            ),
+            cache_config=NS(
+                block_size=16,
+                mamba_block_size=4096,
+                mamba_page_size_padded=None,
+                mamba_cache_dtype="bfloat16",
+                mamba_ssm_cache_dtype="float32",
+                enable_prefix_caching=False,
+                use_kda_recoverssm=False,
+                use_replayssm=False,
+            ),
+            parallel_config=NS(
+                tensor_parallel_size=1,
+                prefill_context_parallel_size=pcp_size,
+                cp_kv_cache_interleave_size=16,
+                data_parallel_size=1,
+            ),
+            compilation_config=NS(static_forward_context={}),
+            speculative_config=None,
+            num_speculative_tokens=0,
+        )
+
+    vcfg_pcp1 = _make_vcfg(pcp_size=1)
+    vcfg_pcp8 = _make_vcfg(pcp_size=8)
+
+    layer = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.model_config = vcfg_pcp1.model_config
+    layer.cache_config = vcfg_pcp1.cache_config
+    layer.tp_size = 1
+    layer.num_spec = 0
+    layer.num_k_heads = t.linear_num_key_heads
+    layer.num_v_heads = t.linear_num_value_heads
+    layer.head_k_dim = t.linear_key_head_dim
+    layer.head_v_dim = t.linear_value_head_dim
+    layer.conv_kernel_size = t.linear_conv_kernel_dim
+    layer.tp_head_geometry = derive_gdn_head_geometry(
+        layer.num_k_heads, layer.num_v_heads, parallel_size=1
+    )
+
+    full_cfg = layer.get_kv_cache_config(vcfg_pcp1)
+    local_cfg = layer.get_kv_cache_config(vcfg_pcp8)
+
+    assert isinstance(full_cfg, KVCacheLayerConfig)
+    assert isinstance(local_cfg, KVCacheLayerConfig)
+    assert local_cfg.manager_config == full_cfg.manager_config
+    assert isinstance(full_cfg.spec, MambaSpec)
+    assert isinstance(local_cfg.spec, MambaSpec)
+    assert local_cfg.spec.shapes[0][:-1] == full_cfg.spec.shapes[0][:-1]
+    assert local_cfg.spec.shapes[0][-1] == full_cfg.spec.shapes[0][-1] // 8
+    assert local_cfg.spec.shapes[1][0] == full_cfg.spec.shapes[1][0] // 8
+    assert local_cfg.spec.shapes[1][1:] == full_cfg.spec.shapes[1][1:]
+    assert local_cfg.spec.page_size_bytes == full_cfg.spec.page_size_bytes // 8

@@ -527,6 +527,7 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
             raise NotImplementedError(
                 "TPU Engram does not support packed FP4 embeddings."
             )
+        # Upstream DPSharedEngramStorage methods read packed_fp4 and row_bytes.
         self.packed_fp4 = False
         self.row_bytes = dim
         # TODO: we could add a new flag for TPU to keep only the first

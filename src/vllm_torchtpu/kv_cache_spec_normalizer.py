@@ -167,9 +167,9 @@ def packed_attention_block_sizes(
     named: dict[str, KVCacheLayerEntry] = {str(i): s for i, s in enumerate(specs)}
     if can_layers_share_block_table(named):
         return None
-    # vLLM v0.35's `unify_kv_cache_spec_page_size` accepts
-    # `dict[str, KVCacheLayerConfig]`; narrow from `KVCacheLayerEntry` for
-    # static type checking.
+    # vLLM v0.35's `unify_kv_cache_spec_page_size` expects
+    # `dict[str, KVCacheLayerConfig]`; bypass the invariant dict value type
+    # for static type checking.
     unified = unify_kv_cache_spec_page_size(cast(Any, named))
     block_sizes: dict[int, int] = {}
     unified_specs: list[KVCacheSpec] = []

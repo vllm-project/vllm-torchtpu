@@ -1698,8 +1698,9 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                 f"prefix_match_unit={hash_block_size} must divide the DCP "
                 f"manager block size {self.block_size}."
             )
-        # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
-        # must still cover the multi-module prefill lookahead.
+        # On v0.34 (without KVCacheLayerConfig), EAGLE/MTP drops one hash unit
+        # (not a whole block) from each hit; it must still cover the
+        # multi-module prefill lookahead.
         if (
             not HAS_KV_CACHE_LAYER_CONFIG
             and self.drop_eagle_group_ids

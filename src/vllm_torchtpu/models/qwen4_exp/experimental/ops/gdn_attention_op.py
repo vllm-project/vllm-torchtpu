@@ -47,6 +47,10 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.core.kv_cache_compat import (
+    replace_layer_spec,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.distributed.pcp import (
     get_or_create_pcp_mesh,
     get_pcp_rank,
@@ -701,16 +705,17 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         config = super().get_kv_cache_config(vllm_config)
         if config is None:
             return None
-        assert isinstance(config.spec, MambaSpec)
-        spec = _localize_gdn_mamba_spec_for_pcp(
-            config.spec,
+        spec = unwrap_layer_spec(config)
+        assert isinstance(spec, MambaSpec)
+        localized = _localize_gdn_mamba_spec_for_pcp(
+            spec,
             _get_pcp_size(vllm_config),
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
             num_v_heads=self.tp_head_geometry.local_num_v_heads,
             d_k=self.head_k_dim,
             d_v=self.head_v_dim,
         )
-        return dataclasses.replace(config, spec=spec)
+        return cast(KVCacheLayerConfig, replace_layer_spec(config, localized))
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()

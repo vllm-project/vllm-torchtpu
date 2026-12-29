@@ -72,6 +72,7 @@ from .raiden_test_utils import (
     dsv4_materialization,
     glm_named_kv_caches,
 )
+from .raiden_test_utils import uniform_type_group as _kv_cache_group
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     LoadMeta,
@@ -107,12 +108,6 @@ _MISSING = object()
 def _with_overrides(params: dict[str, Any], overrides: dict[str, Any]):
     params = {**params, **overrides}
     return {key: value for key, value in params.items() if value is not _MISSING}
-
-
-def _kv_cache_group(
-    layer_names: list[str], layer_config: KVCacheLayerConfig
-) -> KVCacheGroup:
-    return KVCacheGroup.from_layers({name: layer_config for name in layer_names})
 
 
 def _fa_layer_config(**kwargs: Any) -> KVCacheLayerConfig:
