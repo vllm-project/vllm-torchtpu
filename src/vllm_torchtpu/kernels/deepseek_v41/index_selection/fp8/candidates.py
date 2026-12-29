@@ -603,8 +603,14 @@ def canonical_candidate_blocks(
 def _canonical_candidate_blocks_ref(
     candidates, table, block, width, cache_pages, page_size
 ):
-    """Reference partition into three sorted segments on host XLA."""
+    """Partition each pair into three sorted segments with two XLA sorts.
+
+    The first sort finds who lists each block, the second orders the union by
+    (segment, ID); no union slot is compared with every candidate.
+    """
     rows, queries, per_query = candidates.shape
+    if queries != 2:
+        raise ValueError("Candidate unions pair exactly two queries")
     blocks = pl.cdiv(width, block)
     flat = candidates.reshape(rows, queries * per_query)
     physical_block_ids = resolve_candidate_blocks(
@@ -620,14 +626,28 @@ def _canonical_candidate_blocks_ref(
         (physical_block_ids.reshape(*flat.shape, parts) >= 0) | ~needed, axis=-1
     )
     valid &= (flat >= 0) & (flat < blocks)
-    candidate_block_ids = jnp.sort(jnp.where(valid, flat, blocks), axis=-1)
-    unique = jnp.diff(candidate_block_ids, axis=-1, prepend=-1) != 0
-    candidate_block_ids = jnp.sort(
-        jnp.where(unique, candidate_block_ids, blocks), axis=-1
+    # Sorting (ID, query) keys puts a block's query-0 listings right before
+    # its query-1 listings, so neighbours alone tell who lists it, repeats
+    # included. Each block keeps one representative: its first query-1 key,
+    # else its last query-0 key.
+    second = jnp.arange(flat.shape[1]) >= per_query
+    keys = jnp.sort(jnp.where(valid, flat * 2 + second, 2 * blocks), axis=-1)
+    previous = jnp.pad(keys[:, :-1], ((0, 0), (1, 0)), constant_values=-1)
+    following = jnp.pad(keys[:, 1:], ((0, 0), (0, 1)), constant_values=-1)
+    listed_second = (keys & 1) == 1
+    first_second = listed_second & (previous != keys)
+    only_first = ~listed_second & (following != keys) & (following != keys + 1)
+    # Segments A-only, shared, B-only; repeats and invalid IDs sort last.
+    category = jnp.where(
+        first_second, jnp.where(previous == keys - 1, 1, 2), jnp.where(only_first, 0, 3)
     )
-    candidate_block_ids = jnp.where(
-        candidate_block_ids < blocks, candidate_block_ids, -1
-    )
+    ids = keys >> 1
+    category = jnp.where(ids < blocks, category, 3)
+    shift = max(1, blocks.bit_length())
+    if 3 << shift > jnp.iinfo(jnp.int32).max:
+        raise ValueError("Candidate block IDs leave no room for the segment key")
+    keys = jnp.sort((category << shift) | ids, axis=-1)
+    candidate_block_ids = jnp.where(keys >> shift < 3, keys & ((1 << shift) - 1), -1)
     physical_block_ids = resolve_candidate_blocks(
         candidate_block_ids,
         table,
@@ -635,25 +655,10 @@ def _canonical_candidate_blocks_ref(
         cache_pages=cache_pages,
         page_size=page_size,
     )
-    # Pack per-query ownership: bit q set when query q lists the union block.
-    owners = jnp.zeros_like(candidate_block_ids)
-    for query in range(queries):
-        present = (
-            (candidate_block_ids[:, :, None] == candidates[:, query, None, :])
-            & (candidates[:, query, None, :] >= 0)
-        ).any(axis=-1)
-        owners = owners | (present.astype(jnp.int32) << query)
-    owners = jnp.where(candidate_block_ids >= 0, owners, 0)
-    category = jnp.where(
-        owners == 1, 0, jnp.where(owners == 3, 1, jnp.where(owners == 2, 2, 3))
+    counts = jnp.stack(
+        [(keys >> shift == segment).sum(axis=1) for segment in range(3)], axis=1
     )
-    order = jnp.argsort(category, axis=1, stable=True)
-    candidate_block_ids = jnp.take_along_axis(candidate_block_ids, order, axis=1)
-    physical_block_ids = jnp.take_along_axis(
-        physical_block_ids.reshape(rows, -1, parts), order[..., None], axis=1
-    ).reshape(rows, -1)
-    counts = jnp.stack([(owners == flag).sum(axis=1) for flag in (1, 3, 2)], axis=1)
-    return candidate_block_ids, physical_block_ids, counts
+    return candidate_block_ids, physical_block_ids, counts.astype(jnp.int32)
 
 
 def _resolve_blocks_sc(blocks, table, block, cache_pages, page_size):
