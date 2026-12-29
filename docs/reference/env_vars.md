@@ -79,7 +79,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
 | `TPU_DCP_MLA_TOPK_CAP` | `0` | Caps top-k selection per Decode Context Parallel (`DCP`) rank in Sparse MLA (`0` disables cap). |
 | `TPU_GREEDY_TOP_TOKENS` | `False` | Opt-in. Steps whose requests are all greedy, with no logprobs, structured outputs, request below `min_tokens`, or `repetition_penalty`, take the vocabulary-parallel argmax (`LogitsProcessor.get_top_tokens`) instead of gathering the full logits. Model load fails with `NotImplementedError` when no module holds an `lm_head` and a `logits_processor` with `get_top_tokens`, when the logit scale is not positive, when `compute_logits` does more than one `logits_processor(lm_head, hidden_states, lm_head.bias)` call returned unchanged (for example `Gemma4ForConditionalGeneration` with `suppress_tokens`), or under expert-parallel data parallelism with a tensor-parallel LM head. |
-| `TPU_DP_VOCAB_PARALLEL` | `False` | Opt-in. Shards the input embedding and lm_head over every DP x TP rank (the EP group) instead of each DP engine's TP group, cutting their HBM per device by DP x. Needs DP with expert parallelism; ignored, with a warning, under pipeline or context parallelism, speculative decoding, LoRA, pooling or multimodal models, or `TPU_GREEDY_TOP_TOKENS`. |
+| `TPU_DP_VOCAB_PARALLEL` | `False` | Opt-in. Shards the input embedding and lm_head over every DP x TP rank (the EP group) instead of each DP engine's TP group, cutting their HBM per device by DP x. Needs DP with expert parallelism. Under speculative decoding it shards only the embedding, and only with an EAGLE or MTP draft sharded over the TP group (TP > 1) and untied embeddings: the lm_head stays on the TP group there, since a verify step's logits batch exceeds the request bucket its collectives are padded to. Ignored, with a warning, under pipeline or context parallelism, other speculative decoding, LoRA, pooling models, multimodal inputs (`--language-model-only` runs qualify), or `TPU_GREEDY_TOP_TOKENS`. |
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
@@ -222,9 +222,13 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### In-graph RoPE
 
-`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
+`--additional-config '{"tpu_rope_in_graph": false}'` opts out of in-graph RoPE (default `true`, which computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table). Earlier versions default to `false`. A non-bool value fails at startup.
 
-The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
+On the default path, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
+
+TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`. Adding it invalidates every compile cache built before this change (including ones with an explicit `"tpu_rope_in_graph": true`); afterwards, an omitted key and an explicit `true` share one cache.
+
+The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore use the same value, and the Raiden layout fingerprint includes the switch so prefill and decode peers must be upgraded together. The Raiden offload namespace is salted when in-graph RoPE is on, so instances that share a global registry or a storage tier never load pages stored in the other mode; offload caches written with the table are not reused after the default changes.
 
 ---
 
