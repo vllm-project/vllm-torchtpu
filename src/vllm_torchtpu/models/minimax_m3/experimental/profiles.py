@@ -2298,7 +2298,9 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #   - picks1024: from 1024 query rows the flat stream picks the decode
 #     candidates from its VMEM scores as their tiles complete, beside its
 #     matmuls, instead of a separate candidates call (bit-exact), except at
-#     1280 rows (320 tokens: nopicks1280).
+#     1280 rows (320 tokens: nopicks1280);
+#   - per-layer kernels of up to 8192 bundles inlined at 192-224 and 288-448
+#     tokens (xla_dedup_min_bundles; code placement only, same bits).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2313,6 +2315,13 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         "dcp_send_merge_pair_early": "32-32;48-48;64-512",
         "dcp_send_merge_pair_send_first": "288-512",
         "dcp_send_merge_order_select": "16-16;32-32;192-224;288-512",
+        # Kernels of up to 8192 bundles inlined per layer at 192-224 and
+        # 288-448 tokens (the compiler's default there called one shared
+        # copy, whose code load landed in the short ops ahead of the block
+        # scores): code placement only, same bits.
+        "xla_dedup_min_bundles": (
+            D_DECODE_V12["xla_dedup_min_bundles"] + ";192-224:8192;288-448:8192"
+        ),
     },
 )
 PROFILES["agentx-disagg-decode-s18c2-dk-lc"] = _derive(
