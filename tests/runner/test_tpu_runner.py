@@ -127,6 +127,18 @@ def test_dflash_proposes_only_at_prompt_boundary_or_decode(
     assert TPUModelRunner._needs_draft_proposals(runner, output) is needed
 
 
+@contextlib.contextmanager
+def _gloo_dp_reduce():
+    """DP ranks on several hosts: the step reduce is gloo's all-reduce."""
+    from vllm_torchtpu.distributed import host_allreduce
+
+    with (
+        patch.object(host_allreduce, "_SITE_REDUCERS", {}),
+        patch.object(host_allreduce, "usable", return_value=False),
+    ):
+        yield
+
+
 @pytest.mark.parametrize("peer_needs_draft", [False, True])
 def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft):
     runner = SimpleNamespace(
@@ -144,6 +156,7 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
 
     with (
         patch("vllm.distributed.parallel_state.get_dp_group") as group,
+        _gloo_dp_reduce(),
         patch.object(torch.distributed, "all_reduce", side_effect=reduce) as collective,
     ):
         group.return_value.cpu_group = "cpu-group"
@@ -179,6 +192,7 @@ def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
 
     with (
         patch("vllm.distributed.parallel_state.get_dp_group") as group,
+        _gloo_dp_reduce(),
         patch.object(torch.distributed, "all_reduce", side_effect=reduce),
     ):
         group.return_value.cpu_group = "cpu-group"
