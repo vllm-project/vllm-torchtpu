@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
+    TPU_SPEC_FUSED_POST_BACKBONE_CHECK: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -2623,6 +2624,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # their fused program is not warmed. 0: no cap.
     "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS": env_nonnegative_int(
         "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", 0
+    ),
+    # Debug: after each fused post-backbone program, run today's programs on
+    # the step's inputs and RNG counter and log the running count of differing
+    # verify tokens, substitution sources, rejected counts and counters (host
+    # syncs every step; step times are not representative).
+    "TPU_SPEC_FUSED_POST_BACKBONE_CHECK": env_bool(
+        "TPU_SPEC_FUSED_POST_BACKBONE_CHECK", default=False
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.

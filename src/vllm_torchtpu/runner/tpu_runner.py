@@ -6386,7 +6386,7 @@ class TPUModelRunner(GPUModelRunner):
         context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
         # The folded draft step's query start locs, target seq_lens and
         # request distribution are the draft layers' metadata tensors (the
-        # step's chunk context's, `_fused_post_launch` checks): passing the
+        # step's chunk context's, `_fused_post_reject` checks): passing the
         # context's tensors as well would hand the program one tensor twice,
         # which the warmed program is not keyed on.
         draft_md = draft_md_tuple[0]
@@ -6490,6 +6490,106 @@ class TPUModelRunner(GPUModelRunner):
         self._synthetic_rng_counter = counter
         return out, src, num_rejected
 
+    def _fused_post_check(
+        self,
+        state: ExecuteModelState,
+        counter: torch.Tensor,
+        out: torch.Tensor,
+        src: torch.Tensor,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        """TPU_SPEC_FUSED_POST_BACKBONE_CHECK: today's programs (verify head,
+        keyed verify, context-KV write, folded draft step, substitution glue)
+        on the step's inputs and the RNG ``counter`` the fused program took;
+        logs the running count of values that differ from the fused
+        program's. Rewrites the draft KV the fused program wrote, with the
+        same values when they agree."""
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            spec_substitution_glue,
+        )
+
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        head = state.fused_post
+        md = state.spec_decode_metadata_list[0]
+        assert head is not None and md is not None
+        assert md.draft_token_ids is not None
+        num_reqs = state.num_reqs_list[0]
+        chunk = state.draft_chunks[0]
+        drafter = self._async_drafter
+        assert isinstance(drafter, DFlashProposer)
+        rows = md.draft_token_ids.shape[0]
+        if head.row_scoped:
+            target_logits, bonus_logits = self.compute_verify_logit_rows(
+                head.hidden_states,
+                head.logits_indices,
+                md.target_logits_indices,
+                md.bonus_logits_indices,
+                head.row_shards,
+            )
+        else:
+            logits = self.compute_selected_logits(
+                head.hidden_states, head.logits_indices, head.row_shards
+            )
+            bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
+                logits, md.bonus_logits_indices, md.target_logits_indices
+            )
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            0, num_reqs, md.draft_lengths.shape[0], bonus_logits.dtype, self.device
+        )
+        ref_out, ref_counter = random_rejection_sample_keyed(
+            md.draft_token_ids,
+            target_logits,
+            bonus_logits,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.speculative_config.num_speculative_tokens,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            counter,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.rejection_sampler.synthetic_mode,
+            *self._fused_post_variant(num_reqs),
+            *self._fused_post_row_split(rows, head.row_scoped),
+        )
+        drafter._update_draft_kv_cache_from_target(chunk)
+        drafts, _ = drafter._folded_draft_step(
+            chunk, ref_out, md.draft_lengths, drafter.block_size
+        )
+        ref_src, ref_rejected = spec_substitution_glue(
+            ref_out,
+            drafts,
+            md.draft_lengths,
+            md.draft_lengths.shape[0],
+            None,
+            self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens),
+            self._spec_glue_rejected_len(),
+        )
+        pairs = (
+            (out, ref_out),
+            (src, ref_src),
+            (num_rejected, ref_rejected),
+            (self._synthetic_rng_counter, ref_counter),
+        )
+        stats = getattr(self, "_fused_post_check_stats", None)
+        if stats is None:
+            stats = self._fused_post_check_stats = [0] * (2 + len(pairs))
+        stats[0] += 1
+        stats[1] += out.numel()
+        for i, (got, want) in enumerate(pairs):
+            stats[2 + i] += int((got.cpu() != want.cpu()).sum())
+        if stats[0] <= 3 or stats[0] % 200 == 0:
+            logger.info(
+                "TPU_SPEC_FUSED_POST_BACKBONE_CHECK: steps=%d tokens=%d differing "
+                "tokens=%d source=%d rejected=%d counter=%d (last rows=%d, row "
+                "scoped=%s)",
+                *stats,
+                rows,
+                head.row_scoped,
+            )
+
     def _fused_post_logits_now(self, state: ExecuteModelState) -> None:
         """A step execute_model left to the fused program that sample_tokens
         cannot take (grammar, min_tokens): the verify head now, as
@@ -6528,7 +6628,10 @@ class TPUModelRunner(GPUModelRunner):
         md = state.spec_decode_metadata_list[0]
         assert md is not None
         chunk_num_reqs = state.num_reqs_list[0]
+        counter = self._get_synthetic_rng_counter()
         out, src, spec_num_rejected = self._fused_post_launch(state)
+        if envs.TPU_SPEC_FUSED_POST_BACKBONE_CHECK:
+            self._fused_post_check(state, counter, out, src, spec_num_rejected)
         self._update_num_xla_graphs("spec_step")
 
         discard_sampled_tokens_req_indices = []
