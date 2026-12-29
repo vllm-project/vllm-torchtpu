@@ -1,0 +1,477 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import dataclasses
+import hashlib
+import logging
+import threading
+from unittest import mock
+
+import pytest
+
+from examples.disagg import pd_routing
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeResponse:
+    status_code: int
+    text: str
+
+
+def _sample_prom(
+    *,
+    running: float,
+    waiting: float,
+    kv_perc: float,
+    prefix_hits: float,
+    prefix_queries: float,
+    preemptions: float,
+) -> str:
+    return "\n".join(
+        [
+            f'vllm:num_requests_running{{engine="0"}} {running}',
+            f'vllm:num_requests_waiting{{engine="0"}} {waiting}',
+            f'vllm:kv_cache_usage_perc{{engine="0"}} {kv_perc}',
+            f'vllm:prefix_cache_hits_total{{engine="0"}} {prefix_hits}',
+            f'vllm:prefix_cache_queries_total{{engine="0"}} {prefix_queries}',
+            f'vllm:num_preemptions_total{{engine="0"}} {preemptions}',
+            "",
+        ]
+    )
+
+
+def test_parse_prom_scalars_means_kv_and_filters_non_finite() -> None:
+    text = "\n".join(
+        [
+            "# HELP vllm:kv_cache_usage_perc KV cache usage.",
+            "# TYPE vllm:kv_cache_usage_perc gauge",
+            'vllm:kv_cache_usage_perc{engine="0",tag="a}b\\"c"} 0.4',
+            'vllm:kv_cache_usage_perc{engine="1",tag="c}d"} 0.6',
+            'vllm:kv_cache_usage_perc{engine="2"} NaN',
+            'vllm:num_requests_running{engine="0"} 3',
+            'vllm:num_requests_running{engine="1"} 5',
+            'vllm:num_requests_running{engine="2"} +Inf',
+            'vllm:num_requests_waiting{engine="0"} -Inf',
+            'vllm:num_preemptions_total{engine="0"} 1e308',
+            'vllm:num_preemptions_total{engine="1"} 1e308',
+            'vllm:malformed{unclosed="1" 99',
+            "vllm:unreadable value_not_a_float",
+        ]
+    )
+    row = pd_routing.parse_prom_scalars(text)
+    assert row["vllm:kv_cache_usage_perc"] == pytest.approx(0.5)
+    assert row["vllm:num_requests_running"] == pytest.approx(8.0)
+    assert "vllm:num_requests_waiting" not in row
+    assert "vllm:num_preemptions_total" not in row
+
+
+def test_finite_metric_sanitizes_and_clamps() -> None:
+    metrics: dict[str, float] = {
+        "ok": 0.42,
+        "high": 1.75,
+        "neg": -3.0,
+        "nan": float("nan"),
+        "inf": float("inf"),
+    }
+    assert pd_routing._finite_metric(metrics, "missing") == 0.0
+    assert pd_routing._finite_metric(metrics, "ok", hi=1.0) == pytest.approx(0.42)
+    assert pd_routing._finite_metric(metrics, "high", hi=1.0) == pytest.approx(1.0)
+    assert pd_routing._finite_metric(metrics, "neg") == 0.0
+    assert pd_routing._finite_metric(metrics, "nan") == 0.0
+    assert pd_routing._finite_metric(metrics, "inf") == 0.0
+    assert pd_routing._finite_metric({"bad": "nope"}, "bad") == 0.0  # type: ignore[arg-type]
+
+
+def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sample = _sample_prom(
+        running=2,
+        waiting=0,
+        kv_perc=0.5,
+        prefix_hits=10,
+        prefix_queries=20,
+        preemptions=0,
+    )
+
+    class _FakeSyncClient:
+        def __enter__(self) -> "_FakeSyncClient":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def get(self, url: str) -> _FakeResponse:
+            if "db8::1" in url:
+                return _FakeResponse(status_code=503, text="")
+            return _FakeResponse(status_code=200, text=sample)
+
+    with (
+        mock.patch.object(
+            pd_routing.httpx, "Client", return_value=_FakeSyncClient()
+        ) as mock_cls,
+        caplog.at_level(logging.WARNING),
+    ):
+        rows = pd_routing.scrape_pool_metrics(
+            ["http://[2001:db8::1]:8400", "http://[2001:db8::2]:8400"],
+            "prefill",
+            timeout_s=2.0,
+        )
+    mock_cls.assert_called_once_with(timeout=2.0, trust_env=False)
+    assert len(rows) == 1
+    idx, metrics = rows[0]
+    assert idx == 1
+    assert metrics["hit_rate_pct"] == pytest.approx(50.0)
+
+    fake_client = _FakeSyncClient()
+    with caplog.at_level(logging.WARNING):
+        conc_rows = pd_routing.scrape_pool_metrics(
+            ["http://[2001:db8::1]:8400", "http://[2001:db8::2]:8400"],
+            "decode",
+            client=fake_client,
+            concurrent=True,
+        )
+    assert len(conc_rows) == 1
+    assert conc_rows[0][0] == 1
+    assert pd_routing.scrape_pool_metrics([], "decode") == []
+
+
+def test_pool_load_state_update_indexed_and_freshness() -> None:
+    state = pd_routing.PoolLoadState(2, 2, stale_after_s=5.0, now=10.0)
+    state.update(
+        [{"vllm:kv_cache_usage_perc": 0.2}, {"vllm:kv_cache_usage_perc": 0.8}],
+        [{"vllm:kv_cache_usage_perc": 0.1}, {"vllm:kv_cache_usage_perc": 0.5}],
+        now=10.0,
+    )
+    # Length-mismatched full update is ignored while indexed update refreshes
+    # only the scraped replica.
+    state.update([{"vllm:kv_cache_usage_perc": 0.99}], [], now=12.0)
+    state.update_indexed(
+        [(1, {"vllm:kv_cache_usage_perc": 0.35})],
+        [(0, {"vllm:kv_cache_usage_perc": 0.45}), (99, {"ignored": 1.0})],
+        now=14.0,
+    )
+    assert state.prefill_snapshot() == [
+        {"vllm:kv_cache_usage_perc": 0.2},
+        {"vllm:kv_cache_usage_perc": 0.35},
+    ]
+    assert state.decode_snapshot() == [
+        {"vllm:kv_cache_usage_perc": 0.45},
+        {"vllm:kv_cache_usage_perc": 0.5},
+    ]
+    p_fresh = state.prefill_snapshot_with_freshness(now=16.0)
+    d_fresh = state.decode_snapshot_with_freshness(now=16.0)
+    assert [stale for stale, _ in p_fresh] == [True, False]
+    assert [stale for stale, _ in d_fresh] == [False, True]
+
+
+def test_start_load_poller_updates_state_and_gates_by_consumer_need() -> None:
+    assert (
+        pd_routing.start_load_poller_if_needed(
+            ["http://p0:8400", "http://p1:8400"],
+            ["http://d0:9400", "http://d1:9400"],
+            prefill_routing="round_robin",
+            decode_routing="least_loaded",
+            poll_s=1.0,
+        )
+        is None
+    )
+    assert (
+        pd_routing.start_load_poller_if_needed(
+            ["http://p0:8400"],
+            ["http://d0:9400"],
+            prefill_routing="sticky",
+            decode_routing="kv_aware",
+            poll_s=1.0,
+        )
+        is None
+    )
+    assert (
+        pd_routing.start_load_poller_if_needed(
+            ["http://p0:8400", "http://p1:8400"],
+            ["http://d0:9400", "http://d1:9400"],
+            prefill_routing="sticky",
+            decode_routing="kv_aware",
+            poll_s=0.0,
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError, match="poll_s"):
+        pd_routing.start_load_poller(
+            ["http://p0:8400"],
+            [],
+            pd_routing.PoolLoadState(1, 0),
+            poll_s=0.0,
+        )
+
+    polled = threading.Event()
+    scraped_labels: list[str] = []
+
+    def _fake_scrape(urls, label, *, timeout_s=10.0, client=None, concurrent=False):
+        del urls, timeout_s, client
+        assert concurrent is True
+        scraped_labels.append(label)
+        if label == "decode":
+            polled.set()
+            return [(0, {"vllm:kv_cache_usage_perc": 0.25})]
+        return [(0, {"vllm:kv_cache_usage_perc": 0.65})]
+
+    with mock.patch.object(pd_routing, "scrape_pool_metrics", side_effect=_fake_scrape):
+        res = pd_routing.start_load_poller_if_needed(
+            ["http://p0:8400"],
+            ["http://d0:9400", "http://d1:9400"],
+            prefill_routing="round_robin",
+            decode_routing="kv_aware",
+            poll_s=0.05,
+        )
+        assert res is not None
+        load_state, stop_ev, thread = res
+        try:
+            assert polled.wait(timeout=2.0)
+        finally:
+            stop_ev.set()
+            thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert "prefill" not in scraped_labels
+    assert "decode" in scraped_labels
+    assert load_state.decode_snapshot()[0] == {"vllm:kv_cache_usage_perc": 0.25}
+
+
+def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
+    state = pd_routing.PoolLoadState(1, 2, stale_after_s=5.0, now=10.0)
+    state.update(
+        [{}],
+        [
+            {"vllm:kv_cache_usage_perc": 0.52, "vllm:num_requests_running": 1},
+            {"vllm:kv_cache_usage_perc": 0.12, "vllm:num_requests_running": 5},
+        ],
+        now=10.0,
+    )
+    router = pd_routing.KvAwareDecodeRouter(
+        2, "kv_aware", log_interval_s=0.0, load_state=state
+    )
+    # D1 is in a much lower 5% KV bucket (2 vs 10), so it wins despite higher
+    # running count.
+    assert router.acquire(now=11.0) == 1
+
+    # Equal KV bucket: instant inflight breaks ties without herding.
+    state.update(
+        [{}],
+        [
+            {"vllm:kv_cache_usage_perc": 0.21, "vllm:num_requests_running": 2},
+            {"vllm:kv_cache_usage_perc": 0.24, "vllm:num_requests_running": 2},
+        ],
+        now=11.0,
+    )
+    assert router.acquire(now=11.5) == 0
+    assert router.inflight == [1, 1]
+    router.release(1)
+    router.release(0)
+    assert router.inflight == [0, 0]
+
+    # Burst across a 5% KV bucket boundary (0.19 vs 0.20) spreads via
+    # 0.02 * pending inflight instead of herding 100% onto D1.
+    state.update(
+        [{}],
+        [
+            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_running": 0},
+            {"vllm:kv_cache_usage_perc": 0.19, "vllm:num_requests_running": 0},
+        ],
+        now=12.0,
+    )
+    burst = [router.acquire(now=12.1) for _ in range(4)]
+    assert burst.count(0) == 2
+    assert burst.count(1) == 2
+    for idx in burst:
+        router.release(idx)
+
+    # Stale replica with empty/low KV is deprioritized behind healthy replica.
+    state.update_indexed([], [(0, {"vllm:kv_cache_usage_perc": 0.80})], now=20.0)
+    assert router.acquire(now=20.1) == 0
+    router.release(0)
+
+    # Non-finite / overflowable / negative metrics do not crash routing.
+    state.update(
+        [{}],
+        [
+            {
+                "vllm:kv_cache_usage_perc": 1e308,
+                "vllm:num_requests_running": float("nan"),
+            },
+            {
+                "vllm:kv_cache_usage_perc": float("nan"),
+                "vllm:num_requests_running": -5.0,
+            },
+        ],
+        now=21.0,
+    )
+    idx_safe = router.acquire(now=21.1)
+    assert idx_safe == 1
+    router.release(idx_safe)
+    router.release(idx_safe)
+    assert router.inflight[idx_safe] == 0
+
+
+def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
+    key_t1 = pd_routing.extract_sticky_key(
+        {
+            "messages": [
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": [{"type": "text", "text": "turn 1"}]},
+            ]
+        }
+    )
+    key_t2 = pd_routing.extract_sticky_key(
+        {
+            "messages": [
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "resp 1"},
+                {"role": "user", "content": "turn 2"},
+            ]
+        }
+    )
+    assert key_t1 == key_t2
+
+    capped = pd_routing.content_to_text(
+        [{"type": "text", "text": "x" * 5000}] * 10, max_chars=128
+    )
+    assert len(capped) == 128
+    assert (
+        pd_routing.content_to_text(
+            [
+                {"type": "image_url", "nested": {"big": [1, 2, 3]}},
+                {"type": "text", "text": "ok"},
+            ]
+        )
+        == "ok"
+    )
+    assert pd_routing.content_to_text({"nested": 1}) == ""
+    assert (
+        pd_routing.extract_sticky_key({"prompt": "completion prompt"})
+        == "completion prompt"
+    )
+
+    # Scanning stops at _MAX_STICKY_MESSAGES so late user messages are bounded.
+    long_msgs = [{"role": "assistant", "content": "a"}] * 100 + [
+        {"role": "user", "content": "late"}
+    ]
+    assert pd_routing.extract_sticky_key({"messages": long_msgs}) == ""
+
+    # Long prompts spanning multiple 64 KiB streaming chunks match exact SHA-256.
+    long_sys = "S" * 70000
+    long_user = "U" * 70000
+    long_payload = {
+        "messages": [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": long_user},
+        ]
+    }
+    expected_digest = hashlib.sha256(
+        pd_routing.extract_sticky_key(long_payload).encode("utf-8")
+    ).hexdigest()
+    assert pd_routing.hash_sticky_key(long_payload) == expected_digest
+    assert (
+        pd_routing.hash_sticky_key({"prompt": "completion prompt"})
+        == hashlib.sha256(b"completion prompt").hexdigest()
+    )
+    assert (
+        pd_routing.hash_sticky_key({"messages": [{"role": "user", "content": "---"}]})
+        is None
+    )
+    assert pd_routing.hash_sticky_key({}) is None
+
+    # Lone UTF-16 surrogates hash cleanly via errors='replace'.
+    surrogate_hash = pd_routing.hash_sticky_key({"prompt": "prefix-\ud800-suffix"})
+    assert surrogate_hash is not None
+    assert len(surrogate_hash) == 64
+
+
+def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
+    state = pd_routing.PoolLoadState(2, 1, stale_after_s=1000.0, now=100.0)
+    state.update(
+        [
+            {"vllm:kv_cache_usage_perc": 0.75, "vllm:num_requests_waiting": 0},
+            {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 2},
+        ],
+        [{}],
+        now=100.0,
+    )
+    router = pd_routing.StickyPrefillRouter(
+        2, max_entries=2, ttl_s=10.0, load_state=state
+    )
+    # P0 is above 0.70 KV pressure threshold, so new session picks P1.
+    assert router.acquire("sess_a", now=100.0) == 1
+    # Existing session stays sticky to P1 even if P0 cools down.
+    state.update(
+        [
+            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
+            {"vllm:kv_cache_usage_perc": 0.80, "vllm:num_requests_waiting": 5},
+        ],
+        [{}],
+        now=101.0,
+    )
+    assert router.acquire("sess_a", now=101.0) == 1
+    assert router.stats_snapshot() == ([0, 1], [0, 2], 0)
+
+    router.release("sess_a", 1, now=102.0)
+    # Still 1 in-flight request on sess_a: TTL does NOT evict active sessions.
+    assert router.acquire("sess_b", now=200.0) == 0
+    assert router.stats_snapshot() == ([1, 1], [1, 1], 0)
+
+    # Release both; after TTL passes, idle sessions are evicted on next acquire.
+    router.release("sess_a", 1, now=201.0)
+    router.release("sess_b", 0, now=201.0)
+    state.update(
+        [
+            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 3},
+            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 0},
+        ],
+        [{}],
+        now=250.0,
+    )
+    assert router.acquire("sess_c", now=250.0) == 1
+    assert router.stats_snapshot() == ([0, 1], [0, 1], 2)
+
+    # LRU prefers evicting an idle session over an in-flight session.
+    assert router.acquire("sess_d", now=251.0) == 1
+    router.release("sess_d", 1, now=251.0)
+    _ = router.acquire("sess_e", now=252.0)
+    assert "sess_c" in router._sticky_map
+    assert "sess_d" not in router._sticky_map
+    assert router.evicted_count == 3
+
+    # ttl_s=0 disables TTL expiration completely.
+    no_ttl_router = pd_routing.StickyPrefillRouter(2, max_entries=4, ttl_s=0.0)
+    idx0 = no_ttl_router.acquire("old_key", now=0.0)
+    no_ttl_router.release("old_key", idx0, now=0.0)
+    assert no_ttl_router.acquire("old_key", now=1e9) == idx0
+    assert no_ttl_router.evicted_count == 0
+
+    # Stale prefiller is avoided even when healthy prefiller is above KV
+    # pressure threshold.
+    stale_state = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0, now=10.0)
+    stale_state.update_indexed([(1, {"vllm:kv_cache_usage_perc": 0.90})], [], now=20.0)
+    stale_router = pd_routing.StickyPrefillRouter(2, load_state=stale_state)
+    assert stale_router.acquire("fresh_only", now=20.1) == 1
+
+    # route() wrapper balances new keys and preserves existing affinity.
+    counts = {0: 0, 1: 0}
+    lock = threading.Lock()
+    simple_router = pd_routing.StickyPrefillRouter(2, max_entries=4)
+    a = simple_router.route("k_a", counts, lock)
+    b = simple_router.route("k_b", counts, lock)
+    assert {a, b} == {0, 1}
+    assert simple_router.route("k_a", counts, lock) == a

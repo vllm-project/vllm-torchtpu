@@ -15,13 +15,18 @@
 import argparse
 import asyncio
 import codecs
+import importlib.util
 import itertools
 import logging
+import math
 import os
+import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -31,6 +36,32 @@ from starlette.background import BackgroundTask
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
+
+
+def _load_pd_routing() -> Any:
+    try:
+        import pd_routing  # type: ignore[import-not-found]
+
+        return pd_routing
+    except ImportError:
+        pass
+    try:
+        from examples.disagg import pd_routing  # type: ignore[no-redef]
+
+        return pd_routing
+    except ImportError:
+        pass
+    path = Path(__file__).resolve().with_name("pd_routing.py")
+    spec = importlib.util.spec_from_file_location("pd_routing", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load pd_routing from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("pd_routing", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+pd_routing = _load_pd_routing()
 
 
 class _ProxyLatencyTracker:
@@ -84,19 +115,42 @@ class _DecodeRouter:
     """Picks a decode instance once a request's prefill returns.
 
     round_robin cycles through the instances. least_loaded picks the one with
-    the fewest requests in flight through this proxy, ties round robin. The
-    counts change only on the event loop, so no lock is needed.
+    the fewest requests in flight through this proxy, ties round robin.
+    kv_aware delegates to ``pd_routing.KvAwareDecodeRouter``, balancing 5% KV
+    cache buckets, unscraped pending inflight requests, and replica freshness.
     """
 
-    def __init__(self, num_decodes: int, policy: str, log_interval_s: float):
+    def __init__(
+        self,
+        num_decodes: int,
+        policy: str,
+        log_interval_s: float,
+        load_state: Any = None,
+    ):
         self.policy = policy
-        self.inflight = [0] * num_decodes
-        self.dispatched = [0] * num_decodes
+        self._kv_router: Any = (
+            pd_routing.KvAwareDecodeRouter(
+                num_decodes,
+                policy,
+                log_interval_s,
+                load_state=load_state,
+            )
+            if policy == "kv_aware"
+            else None
+        )
+        if self._kv_router is not None:
+            self.inflight = self._kv_router.inflight
+            self.dispatched = self._kv_router.dispatched
+        else:
+            self.inflight = [0] * num_decodes
+            self.dispatched = [0] * num_decodes
         self._cycle = itertools.cycle(range(num_decodes))
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
 
     def acquire(self) -> int:
+        if self._kv_router is not None:
+            return self._kv_router.acquire()
         if self.policy == "least_loaded":
             low = min(self.inflight)
             # Some index holds the minimum, so this stops within one lap.
@@ -112,6 +166,9 @@ class _DecodeRouter:
         return idx
 
     def release(self, idx: int) -> None:
+        if self._kv_router is not None:
+            self._kv_router.release(idx)
+            return
         self.inflight[idx] -= 1
 
     def _maybe_log(self) -> None:
@@ -345,35 +402,77 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    # Initialize round-robin iterators
+    # Initialize routers and optional background /metrics poller
     app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill_clients)))
+    prefill_urls = [
+        f"http://{entry['host']}:{entry['port']}" for entry in app.state.prefill_clients
+    ]
+    decode_urls = [
+        f"http://{entry['host']}:{entry['port']}" for entry in app.state.decode_clients
+    ]
+    prefill_routing = getattr(global_args, "prefill_routing", "round_robin")
+    lb_poll_s = getattr(global_args, "lb_metrics_poll_s", 1.0)
+    sticky_ttl_s = getattr(
+        global_args,
+        "sticky_session_ttl_s",
+        pd_routing.DEFAULT_STICKY_SESSION_TTL_S,
+    )
+    poller_info = pd_routing.start_load_poller_if_needed(
+        prefill_urls,
+        decode_urls,
+        prefill_routing=prefill_routing,
+        decode_routing=global_args.decode_routing,
+        poll_s=lb_poll_s,
+    )
+    load_state = poller_info[0] if poller_info is not None else None
+    poll_stop = poller_info[1] if poller_info is not None else None
+    poll_thread = poller_info[2] if poller_info is not None else None
+
+    app.state.load_state = load_state
+    app.state.prefill_routing = prefill_routing
     app.state.decode_router = _DecodeRouter(
         len(app.state.decode_clients),
         global_args.decode_routing,
         _proxy_latency_interval(),
+        load_state=load_state,
+    )
+    app.state.prefill_router = (
+        pd_routing.StickyPrefillRouter(
+            len(app.state.prefill_clients),
+            ttl_s=sticky_ttl_s,
+            load_state=load_state,
+        )
+        if prefill_routing == "sticky" and len(app.state.prefill_clients) > 1
+        else None
     )
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
         f"and {len(app.state.decode_clients)} decode clients "
-        f"(decode routing: {global_args.decode_routing})."
+        f"(prefill routing: {prefill_routing}, "
+        f"decode routing: {global_args.decode_routing})."
     )
 
-    yield
+    try:
+        yield
+    finally:
+        if poll_stop is not None:
+            poll_stop.set()
+        if poll_thread is not None:
+            poll_thread.join(timeout=3.0)
+        # Shutdown: Close all clients
+        for client_info in app.state.prefill_clients:
+            await client_info["client"].aclose()
 
-    # Shutdown: Close all clients
-    for client_info in app.state.prefill_clients:
-        await client_info["client"].aclose()
-
-    for client_info in app.state.decode_clients:
-        await client_info["client"].aclose()
+        for client_info in app.state.decode_clients:
+            await client_info["client"].aclose()
 
 
 # Update FastAPI app initialization to use lifespan
 app = FastAPI(lifespan=lifespan)
 
 
-def parse_args():
+def parse_args(argv: Sequence[str] | None = None):
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--port", type=int, default=8000)
@@ -400,13 +499,37 @@ def parse_args():
     )
     parser.add_argument(
         "--decode-routing",
-        choices=["round_robin", "least_loaded"],
+        choices=["round_robin", "least_loaded", "kv_aware"],
         default=os.getenv("PROXY_DECODE_ROUTING", "round_robin"),
         help="How a request picks its decode instance once prefill returns: "
-        "round_robin, or least_loaded (fewest requests in flight here).",
+        "round_robin, least_loaded (fewest requests in flight here), or "
+        "kv_aware (live /metrics KV cache buckets + pending inflight).",
+    )
+    parser.add_argument(
+        "--prefill-routing",
+        choices=["round_robin", "sticky"],
+        default="round_robin",
+        help="How a request picks its prefill instance: round_robin, or "
+        "sticky (conversation-prefix hash affinity with KV/queue-aware "
+        "placement).",
+    )
+    parser.add_argument(
+        "--lb-metrics-poll-s",
+        type=float,
+        default=1.0,
+        help="Seconds between background /metrics scrapes driving kv_aware "
+        "decode and sticky prefill routing (0 disables live polling).",
+    )
+    parser.add_argument(
+        "--sticky-session-ttl-s",
+        type=float,
+        default=pd_routing.DEFAULT_STICKY_SESSION_TTL_S,
+        help="Idle seconds after which an inactive sticky prefill session "
+        "entry is evicted so its active-session count is released "
+        "(0 disables TTL).",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     # Validate and pair hosts with ports
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -416,6 +539,18 @@ def parse_args():
 
     if len(args.decoder_hosts) != len(args.decoder_ports):
         raise ValueError("Number of decoder hosts must match number of decoder ports")
+
+    if not math.isfinite(args.lb_metrics_poll_s) or args.lb_metrics_poll_s < 0.0:
+        raise ValueError(
+            f"--lb-metrics-poll-s must be finite and >= 0, got "
+            f"{args.lb_metrics_poll_s!r}"
+        )
+
+    if not math.isfinite(args.sticky_session_ttl_s) or args.sticky_session_ttl_s < 0.0:
+        raise ValueError(
+            f"--sticky-session-ttl-s must be finite and >= 0, got "
+            f"{args.sticky_session_ttl_s!r}"
+        )
 
     # Create tuples of (host, port) for each service type
     args.prefiller_instances = list(zip(args.prefiller_hosts, args.prefiller_ports))
@@ -458,8 +593,9 @@ async def send_request_to_prefill(
     req_data["max_tokens"] = 1
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
-    if "stream_options" in req_data:
-        del req_data["stream_options"]
+    req_data.pop("stream_options", None)
+    # vLLM rejects min_tokens > max_tokens on prefill (where max_tokens=1).
+    req_data.pop("min_tokens", None)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
@@ -573,27 +709,49 @@ async def _handle_completions(api: str, request: Request):
             flush=True,
         )
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
-        render_endpoint = _render_endpoint_for_api(api)
-        if render_endpoint is not None:
-            render_response = await render_completion_prompt(
-                prefill_client_info, render_endpoint, req_data, request_id, forwarded
-            )
-            req_data = _replace_prompt_with_rendered_token_ids(
-                req_data, render_response.json()
-            )
+        # Get the prefill client via sticky routing (when enabled) or round-robin
+        prefill_router = getattr(request.app.state, "prefill_router", None)
+        sticky_key: str | None = None
+        prefill_idx: int | None = None
+        if prefill_router is not None:
+            sticky_key = pd_routing.hash_sticky_key(req_data)
+        if prefill_router is not None and sticky_key is not None:
+            prefill_idx = prefill_router.acquire(sticky_key)
+            prefill_client_info = request.app.state.prefill_clients[prefill_idx]
+        else:
+            prefill_client_info = get_next_client(request.app, "prefill")
 
-        # Send request to prefill service
-        t_prefill_send = time.time()
-        t_prefill_send_perf = time.perf_counter()
-        print(
-            f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
-            flush=True,
-        )
-        response = await send_request_to_prefill(
-            prefill_client_info, api, req_data, request_id, forwarded
-        )
+        try:
+            render_endpoint = _render_endpoint_for_api(api)
+            if render_endpoint is not None:
+                render_response = await render_completion_prompt(
+                    prefill_client_info,
+                    render_endpoint,
+                    req_data,
+                    request_id,
+                    forwarded,
+                )
+                req_data = _replace_prompt_with_rendered_token_ids(
+                    req_data, render_response.json()
+                )
+
+            # Send request to prefill service
+            t_prefill_send = time.time()
+            t_prefill_send_perf = time.perf_counter()
+            print(
+                f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
+                flush=True,
+            )
+            response = await send_request_to_prefill(
+                prefill_client_info, api, req_data, request_id, forwarded
+            )
+        finally:
+            if (
+                prefill_router is not None
+                and sticky_key is not None
+                and prefill_idx is not None
+            ):
+                prefill_router.release(sticky_key, prefill_idx)
         t_prefill_recv = time.time()
         t_prefill_recv_perf = time.perf_counter()
         prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
@@ -719,14 +877,22 @@ async def models():
 async def healthcheck():
     """Simple endpoint to check if the server is running."""
     router = app.state.decode_router
-    return {
+    prefill_router = getattr(app.state, "prefill_router", None)
+    payload: dict[str, Any] = {
         "status": "ok",
         "prefill_instances": len(app.state.prefill_clients),
         "decode_instances": len(app.state.decode_clients),
+        "prefill_routing": getattr(app.state, "prefill_routing", "round_robin"),
         "decode_routing": router.policy,
-        "decode_inflight": router.inflight,
-        "decode_dispatched": router.dispatched,
+        "decode_inflight": list(router.inflight),
+        "decode_dispatched": list(router.dispatched),
     }
+    if prefill_router is not None:
+        active_sessions, p_inflight, evicted = prefill_router.stats_snapshot()
+        payload["prefill_active_sessions"] = active_sessions
+        payload["prefill_inflight"] = p_inflight
+        payload["prefill_evicted_sessions"] = evicted
+    return payload
 
 
 if __name__ == "__main__":
