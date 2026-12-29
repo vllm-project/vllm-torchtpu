@@ -1095,8 +1095,20 @@ class TpuCompilerAdaptor(CompilerInterface):
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
             )
+            # Write-then-rename: a crash or a full disk partway through
+            # pickling a 400 MB entry would otherwise leave a truncated file
+            # that the next run reads back as a corrupt artifact.
+            # Write and rename the artifact before updating its `.fp` sidecar
+            # so a polling peer overwriting a colliding key never sees the new
+            # fingerprint paired with the old artifact.
+            # The temp name is unique per attempt, like _link_artifact's: two
+            # writers of the same path (e.g. pods sharing a cache root, which
+            # can share a PID) must not interleave into one temp file.
+            with open(tmp_path, "wb") as f:
+                pickle.dump(payload, f)
+            os.replace(tmp_path, path)
             if fingerprint is not None:
-                fp_tmp = f"{path}{_FP_SUFFIX}.{os.getpid()}.tmp"
+                fp_tmp = f"{path}{_FP_SUFFIX}.{uuid.uuid4().hex}.tmp"
                 try:
                     with open(fp_tmp, "w") as f:
                         f.write(fingerprint)
@@ -1107,17 +1119,6 @@ class TpuCompilerAdaptor(CompilerInterface):
             else:
                 with contextlib.suppress(OSError):
                     os.remove(path + _FP_SUFFIX)
-            # Write-then-rename: a crash or a full disk partway through
-            # pickling a 400 MB entry would otherwise leave a truncated file
-            # that the next run reads back as a corrupt artifact.
-            # Write the .fp sidecar before moving `path` into place so any
-            # peer discovering `path` already sees its sidecar.
-            # The temp name is unique per attempt, like _link_artifact's: two
-            # writers of the same path (e.g. pods sharing a cache root, which
-            # can share a PID) must not interleave into one temp file.
-            with open(tmp_path, "wb") as f:
-                pickle.dump(payload, f)
-            os.replace(tmp_path, path)
             logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
             return True
         except Exception as e:

@@ -469,19 +469,6 @@ def link_artifact(src: str, dst: str) -> bool:
             if os.path.samefile(src, dst):
                 return True
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        src_fp = src + FP_SUFFIX
-        if os.path.exists(src_fp):
-            dst_fp = dst + FP_SUFFIX
-            fp_tmp = f"{dst_fp}.{os.getpid()}.tmp"
-            try:
-                try:
-                    os.link(src_fp, fp_tmp)
-                except OSError:
-                    shutil.copyfile(src_fp, fp_tmp)
-                os.replace(fp_tmp, dst_fp)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.remove(fp_tmp)
         try:
             os.link(src, tmp)
         except OSError:
@@ -490,6 +477,21 @@ def link_artifact(src: str, dst: str) -> bool:
         # rename(2) leaves both names when they are one file already.
         with contextlib.suppress(OSError):
             os.remove(tmp)
+        src_fp = src + FP_SUFFIX
+        if os.path.exists(src_fp):
+            dst_fp = dst + FP_SUFFIX
+            fp_tmp = f"{dst_fp}.{uuid.uuid4().hex}.tmp"
+            try:
+                try:
+                    os.link(src_fp, fp_tmp)
+                except OSError:
+                    shutil.copyfile(src_fp, fp_tmp)
+                os.replace(fp_tmp, dst_fp)
+                with contextlib.suppress(OSError):
+                    os.remove(fp_tmp)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.remove(fp_tmp)
         return True
     except Exception as e:
         logger.warning("[TpuCompilerAdaptor] Could not link %s to %s: %s", src, dst, e)

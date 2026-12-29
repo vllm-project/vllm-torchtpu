@@ -1937,7 +1937,7 @@ class TestTpuCompilerCache:
     def test_peer_replay_sidecar_ordering_and_missing_or_stale_fp(
         self, tmp_path, monkeypatch
     ):
-        """Sidecar `.fp` is written/linked before the artifact, removed when
+        """Sidecar `.fp` is written/linked after the artifact, removed when
         fingerprint is None, and missing `.fp` skips unpickling."""
         import os
         import pickle
@@ -1960,12 +1960,12 @@ class TestTpuCompilerCache:
 
         monkeypatch.setattr(os, "replace", spy_replace)
         compile(r0, graph=graph)
-        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+        assert order == ["artifact_bucket", "artifact_bucket.fp"]
 
         order.clear()
         with tpu_compiler.wait_for_peer_artifact(0.0):
             compile(r1, graph=graph)
-        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+        assert order == ["artifact_bucket", "artifact_bucket.fp"]
         assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
         # Removing .fp causes a fresh peer to skip the artifact without unpickling.
@@ -2086,11 +2086,13 @@ class TestTpuCompilerCache:
     ):
         """When a peer's main path already holds a colliding variant, both
         claims-scheduler (`allowed_dirs`) and static-scheduler owner waits keep
-        polling until the matching `peer_fp/` link appears; and a failed main
-        link does not publish a colliding `save_path` into `peer_fp/`."""
+        polling until the matching `peer_fp/` link appears; `_save_handle` does
+        not advertise a new `.fp` before the artifact is replaced; and a failed
+        main link does not publish a colliding `save_path` into `peer_fp/`."""
+        import copy
         import logging
+        import pickle
         import threading
-        import time
 
         import torch
 
@@ -2103,12 +2105,25 @@ class TestTpuCompilerCache:
         graph_b = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
         graph_c = torch.fx.symbolic_trace(lambda x: x * 5 + 2)
 
+        def _fp(g):
+            wrapped, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(g))
+            return tpu_compiler._graph_fingerprint(wrapped)
+
         # r0 owns the main path with colliding graph_a, then compiles graph_b
-        # asynchronously while r1 waits under allowed_dirs={"rank_0_0"}.
+        # asynchronously once r1 enters the poll loop under allowed_dirs.
         compile(r0, graph=graph_a)
+        r1_polled = threading.Event()
+        orig_r1_peer_paths = r1._peer_paths
+
+        def spy_r1_peer_paths(key, allowed_dirs=None):
+            res = orig_r1_peer_paths(key, allowed_dirs=allowed_dirs)
+            r1_polled.set()
+            return res
+
+        monkeypatch.setattr(r1, "_peer_paths", spy_r1_peer_paths)
 
         def publish_b():
-            time.sleep(0.05)
+            assert r1_polled.wait(timeout=5.0)
             compile(r0, graph=graph_b)
 
         t = threading.Thread(target=publish_b)
@@ -2126,23 +2141,26 @@ class TestTpuCompilerCache:
         assert compiled == [0, 0]
         assert "Ignoring artifact" not in caplog.text
 
-        # Static-scheduler owner wait: r0 already holds colliding graph_a at its
-        # main path, while r0 claims (key, fp_c) and writes graph_c async.
-        import copy
-
+        # Static-scheduler owner wait: r0 and r1 already hold colliding graph_b at
+        # their main paths, while r0 claims (key, fp_c) and writes graph_c async
+        # once r2 enters the static claim/owner wait.
         key = "artifact_bucket"
-        wrapped_c, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_c))
-        fp_c = tpu_compiler._graph_fingerprint(wrapped_c)
+        fp_c = _fp(graph_c)
         assert r0.cache_dir is not None
         owner_dir = peer_artifacts.parse_cache_dir(r0.cache_dir)[1]
         assert r0._claim(key, fp_c, "run_collision") == os.path.join(r0.cache_dir, key)
-        # Trigger peer_failed_other for subgroup_a so r2 enters owner wait.
-        fp_other = "deadbeef"
-        assert r1.cache_dir is not None
-        peer_artifacts.mark_failed(r1.cache_dir, key, fp_other)
+        r2_polled = threading.Event()
+        orig_r2_claim = r2._claim
+
+        def spy_r2_claim(k, fp, run_id):
+            res = orig_r2_claim(k, fp, run_id)
+            r2_polled.set()
+            return res
+
+        monkeypatch.setattr(r2, "_claim", spy_r2_claim)
 
         def publish_c():
-            time.sleep(0.05)
+            assert r2_polled.wait(timeout=5.0)
             compile(r0, graph=graph_c)
 
         t2 = threading.Thread(target=publish_c)
@@ -2156,13 +2174,31 @@ class TestTpuCompilerCache:
         assert fn_c() == "entry-from-rank-0"
         assert compiled == [0, 0, 0]
 
+        # _save_handle must keep the previous `.fp` until pickle.dump + os.replace
+        # completes so polling peers never see a new `.fp` with the old binary.
+        main_path = os.path.join(r0.cache_dir, key)
+        fp_during_dump: list[str] = []
+        orig_dump = pickle.dump
+
+        def spy_dump(obj, file_obj, *args, **kwargs):
+            with open(main_path + peer_artifacts.FP_SUFFIX) as f:
+                fp_during_dump.append(f.read().strip())
+            return orig_dump(obj, file_obj, *args, **kwargs)
+
+        with (
+            monkeypatch.context() as mp,
+            tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}),
+        ):
+            mp.setattr(pickle, "dump", spy_dump)
+            compile(r0, graph=graph_a)
+        assert fp_during_dump == [fp_c]
+        with open(main_path + peer_artifacts.FP_SUFFIX) as f:
+            assert f.read().strip() == _fp(graph_a)
+
         # Failed _link_artifact(peer_path, save_path) must not poison peer_fp.
         compile(r2, graph=graph_a)
         monkeypatch.setattr(r2, "_link_artifact", lambda src, dst: False)
-        wrapped_b, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_b))
-        peer_fp_b = peer_artifacts.peer_fp_path(
-            r2.cache_dir, key, tpu_compiler._graph_fingerprint(wrapped_b)
-        )
+        peer_fp_b = peer_artifacts.peer_fp_path(r2.cache_dir, key, _fp(graph_b))
         assert peer_fp_b is not None and not os.path.exists(peer_fp_b)
         with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
             _, handle_fail = compile(r2, graph=graph_b)
