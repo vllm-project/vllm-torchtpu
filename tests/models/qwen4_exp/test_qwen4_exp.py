@@ -26,26 +26,52 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-from vllm.config import CompilationMode, ModelConfig
+from vllm.config import (
+    CompilationMode,
+    DeviceConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+    is_kv_cache_spec_uniform,
+)
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    HiddenStateCacheSpec,
+    KVCacheSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
+from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
+from vllm_torchtpu.models.qwen4_exp import mtp as qwen4_mtp
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 from vllm_torchtpu.models.qwen4_exp.distributed import (
     sequence_parallel as qwen4_sp,
@@ -69,7 +95,7 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from collections.abc import Iterator
 
 HIDDEN = 16
 HC = 4
@@ -123,7 +149,17 @@ def test_qwen4_exp_is_registered(arch: str) -> None:
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
         register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
+        model_cls = ModelRegistry.models[arch].load_model_cls()
+        assert model_cls is Qwen4ExpForCausalLM
+        assert supports_kv_cache_grouping(model_cls)
+        model_info, _ = ModelRegistry.inspect_model_cls(
+            [arch],
+            cast(
+                "ModelConfig",
+                SimpleNamespace(hf_config=SimpleNamespace(), model_impl="auto"),
+            ),
+        )
+        assert model_info.supports_kv_cache_grouping
         assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
         assert arch in QWEN_GDN_ARCHITECTURES
     finally:
@@ -137,12 +173,21 @@ def test_qwen4_exp_is_registered(arch: str) -> None:
             MODELS_CONFIG_MAP[arch] = previous_config
 
 
+_CHECKPOINT = "qwen/qwen4-exp"
+
+
 def _vllm_config_for_checks(
     text_config: Qwen4ExpTextConfig,
     *,
+    architecture: str = "Qwen4ExpForCausalLM",
+    model: str = _CHECKPOINT,
+    model_weights: str = "",
+    quantization: str | None = None,
     max_model_len: int = 2048,
     speculative_config: object | None = None,
+    kv_transfer_config: object | None = None,
     tensor_parallel_size: int = 1,
+    enable_expert_parallel: bool = False,
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     enable_hc_sp: bool = False,
@@ -152,19 +197,22 @@ def _vllm_config_for_checks(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            architecture="Qwen4ExpForCausalLM",
+            architecture=architecture,
+            model=model,
+            model_weights=model_weights,
+            quantization=quantization,
             hf_config=text_config,
             hf_text_config=text_config,
             multimodal_config=None,
             max_model_len=max_model_len,
             is_hybrid=True,
-            quantization=None,
         ),
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             ubatch_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            enable_expert_parallel=enable_expert_parallel,
             pipeline_parallel_size=pipeline_parallel_size,
             data_parallel_size=data_parallel_size,
             enable_hc_sp=enable_hc_sp,
@@ -174,6 +222,7 @@ def _vllm_config_for_checks(
         ),
         speculative_config=speculative_config,
         additional_config={},
+        kv_transfer_config=kv_transfer_config,
     )
 
 
@@ -221,8 +270,8 @@ def test_config_rejects_unknown_layer_type() -> None:
     [
         (
             {},
-            {"speculative_config": SimpleNamespace(method="mtp")},
-            "speculative decoding",
+            {"speculative_config": SimpleNamespace(method="ngram")},
+            "only with method='mtp'",
         ),
         ({}, {"pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
         ({}, {"data_parallel_size": 2}, "data parallelism"),
@@ -230,7 +279,7 @@ def test_config_rejects_unknown_layer_type() -> None:
         ({}, {"prefill_context_parallel_size": 2}, "context parallelism"),
         ({}, {"decode_context_parallel_size": 2}, "context parallelism"),
     ],
-    ids=["mtp", "pp", "dp", "sp_moe", "pcp", "dcp"],
+    ids=["ngram", "pp", "dp", "sp_moe", "pcp", "dcp"],
 )
 def test_config_rejects_unsupported_features(
     text_overrides: dict[str, object],
@@ -312,39 +361,288 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
         model_config.verify_with_parallel_config(bad_parallel)
 
 
+# The MTP fields of the released Qwen3.8-Flash-Next config.json.
+_MTP_HEAD: dict[str, object] = dict(
+    mtp_num_hidden_layers=1,
+    mtp_use_dedicated_embeddings=False,
+    mtp={
+        "hybrid": True,
+        "layer_types": ["full_attention"],
+        "mtp_use_hidden_state_from_layer": None,
+        "num_hidden_layers": 1,
+        "rope_theta": 10000000,
+    },
+    rope_parameters={
+        "rope_type": "default",
+        "rope_theta": 10000000,
+        "partial_rotary_factor": 0.25,
+    },
+)
+
+
+def _mtp_spec_config(
+    *,
+    draft_architecture: str = "Qwen4ExpMTP",
+    draft_tp: int | None = 1,
+    draft_quantization: str | None = None,
+    index_share: bool = False,
+    draft_model: str = _CHECKPOINT,
+    draft_model_weights: str = "",
+) -> SimpleNamespace:
+    """Fields of SpeculativeConfig read by the Qwen4Exp MTP checks and model."""
+    return SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=3,
+        draft_tensor_parallel_size=draft_tp,
+        draft_model_config=SimpleNamespace(
+            architecture=draft_architecture,
+            model=draft_model,
+            model_weights=draft_model_weights,
+            quantization=draft_quantization,
+            hf_config=_text_config(index_share_for_mtp_iteration=index_share),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("text_overrides", "spec_overrides"),
+    [
+        (_MTP_HEAD, {}),
+        ({"mtp_num_hidden_layers": 1}, {}),
+        # vLLM's own name for the layer count.
+        ({"mtp_num_hidden_layers": None, "num_nextn_predict_layers": 1}, {}),
+        # An unset draft TP means the target's.
+        (_MTP_HEAD, {"draft_tp": None}),
+    ],
+    ids=["released_fields", "layer_count_only", "nextn_layer_count", "unset_draft_tp"],
+)
+def test_config_accepts_the_checkpoint_mtp_head(
+    text_overrides: dict[str, object], spec_overrides: dict[str, object]
+) -> None:
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**text_overrides),
+        speculative_config=_mtp_spec_config(**spec_overrides),
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
+    """Streamed checkpoints match on model_weights when local model paths differ."""
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_MTP_HEAD),
+        model="/cache/target",
+        model_weights="gs://bucket/qwen4-exp",
+        speculative_config=_mtp_spec_config(
+            draft_model="/cache/draft", draft_model_weights="gs://bucket/qwen4-exp"
+        ),
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("text_overrides", "spec_overrides", "config_overrides", "match"),
+    [
+        ({"mtp_num_hidden_layers": 2}, {}, {}, "one MTP layer"),
+        ({"mtp_num_hidden_layers": None}, {}, {}, "one MTP layer"),
+        (
+            {"mtp_use_dedicated_embeddings": True},
+            {},
+            {},
+            "mtp_use_dedicated_embeddings",
+        ),
+        ({"mtp": {"layer_types": ["linear_attention"]}}, {}, {}, "one QSA MTP layer"),
+        ({"mtp": {"layer_types": []}}, {}, {}, "one QSA MTP layer"),
+        (
+            {"mtp": {"layer_types": ["full_attention"] * 2}},
+            {},
+            {},
+            "one QSA MTP layer",
+        ),
+        (
+            {"mtp": {"mtp_use_hidden_state_from_layer": 1}},
+            {},
+            {},
+            "last layer's state",
+        ),
+        ({"mtp": {"rope_theta": 10000}}, {}, {}, "rope_theta"),
+        (
+            {},
+            {"draft_tp": 1},
+            {"tensor_parallel_size": 2},
+            "draft_tensor_parallel_size",
+        ),
+        # Checked before the fields only a Qwen4Exp draft config has.
+        (
+            {},
+            {"draft_model": "qwen/another", "index_share": True},
+            {},
+            "target's checkpoint",
+        ),
+        ({}, {"draft_quantization": "fp8"}, {}, "quantization"),
+        ({}, {"index_share": True}, {}, "index_share_for_mtp_iteration"),
+        # Rejected with every data-parallel Qwen4Exp config, MTP or not.
+        (
+            {},
+            {},
+            {"data_parallel_size": 2, "enable_expert_parallel": True},
+            "data parallelism",
+        ),
+        (
+            {},
+            {"draft_tp": 2},
+            {"tensor_parallel_size": 2, "enable_hc_sp": True},
+            "enable-hc-sp",
+        ),
+        ({}, {}, {"kv_transfer_config": object()}, "KV transfer"),
+        (
+            {},
+            {"draft_architecture": "Qwen4MoeForCausalLM"},
+            {"architecture": "Qwen4MoeForCausalLM"},
+            "Qwen4ExpMTP",
+        ),
+        (
+            {},
+            {"draft_architecture": "Qwen4ExpForCausalLM"},
+            {},
+            "Qwen4ExpMTP",
+        ),
+    ],
+    ids=[
+        "two_layers",
+        "no_layer_count",
+        "dedicated_embeddings",
+        "gdn_layer",
+        "no_layer_type",
+        "two_layer_types",
+        "hidden_state_from_layer",
+        "rope_theta",
+        "draft_tp",
+        "another_checkpoint",
+        "draft_quantization",
+        "index_share",
+        "dp_ep_lockstep",
+        "hc_sp",
+        "kv_transfer",
+        "qwen4_moe_draft_arch",
+        "non_mtp_draft_arch",
+    ],
+)
+def test_config_rejects_unsupported_mtp(
+    text_overrides: dict[str, object],
+    spec_overrides: dict[str, object],
+    config_overrides: dict[str, object],
+    match: str,
+) -> None:
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**{**_MTP_HEAD, **text_overrides}),
+        speculative_config=_mtp_spec_config(**spec_overrides),
+        **config_overrides,
+    )
+    with pytest.raises(NotImplementedError, match=match):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
 def test_config_accepts_ple_on_a_gdn_layer() -> None:
     text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
     TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
 
 
-def test_config_rejects_ple_without_the_unified_pool(
+@pytest.mark.parametrize(
+    ("text_overrides", "speculative_config"),
+    [
+        (
+            {
+                "ple_layer_ids": [1],
+                "eos_token_id": 3,
+                "layer_types": ["linear_attention"] * 2,
+            },
+            None,
+        ),
+        ({"ple_layer_ids": []}, None),
+        (
+            {**_MTP_HEAD, "ple_layer_ids": [], "layer_types": ["linear_attention"] * 2},
+            _mtp_spec_config(),
+        ),
+    ],
+    ids=["ple", "hybrid_without_ple", "mtp_hybrid_without_ple"],
+)
+def test_config_rejects_ple_or_hybrid_without_the_unified_pool(
     monkeypatch: pytest.MonkeyPatch,
+    text_overrides: dict[str, object],
+    speculative_config: object | None,
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
     )
-    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
+    text_config = _text_config(**text_overrides)
     with pytest.raises(NotImplementedError, match="unified KV pool"):
-        TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
+        TPUQwen4ExpConfig.verify_and_update_config(
+            _vllm_config_for_checks(text_config, speculative_config=speculative_config)
+        )
 
 
 @pytest.mark.parametrize(
-    ("text_overrides", "max_model_len"),
-    [({"ple_layer_ids": [1], "eos_token_id": 3}, 2048), (_QSA, 4096)],
-    ids=["ple", "sparse_qsa"],
+    "layer_types",
+    [["linear_attention"] * 2, ["full_attention"] * 2],
+    ids=["linear_only", "attention_only"],
+)
+def test_config_accepts_non_hybrid_non_ple_without_the_unified_pool(
+    monkeypatch: pytest.MonkeyPatch, layer_types: list[str]
+) -> None:
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
+    )
+    text_config = _text_config(ple_layer_ids=[], layer_types=layer_types)
+    TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
+
+
+@pytest.mark.parametrize(
+    ("text_overrides", "max_model_len", "speculative_config"),
+    [
+        ({"ple_layer_ids": [1], "eos_token_id": 3}, 2048, None),
+        (_QSA, 4096, None),
+        # The target has no QSA layer; the MTP head is one.
+        (
+            {**_QSA, **_MTP_HEAD, "layer_types": ["linear_attention"] * 2},
+            4096,
+            _mtp_spec_config(),
+        ),
+    ],
+    ids=["ple", "sparse_qsa", "sparse_qsa_mtp_head"],
 )
 def test_config_rejects_block_major_pool(
     monkeypatch: pytest.MonkeyPatch,
     text_overrides: dict[str, object],
     max_model_len: int,
+    speculative_config: object | None,
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
     )
     vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), max_model_len=max_model_len
+        _text_config(**text_overrides),
+        max_model_len=max_model_len,
+        speculative_config=speculative_config,
     )
     with pytest.raises(NotImplementedError, match="block-major"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_reports_the_method_before_the_block_major_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an MTP head adds a QSA layer, so another method gets its own error."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
+    )
+    speculative_config = _mtp_spec_config()
+    speculative_config.method = "ngram"
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**{**_QSA, **_MTP_HEAD, "layer_types": ["linear_attention"] * 2}),
+        max_model_len=4096,
+        speculative_config=speculative_config,
+    )
+    with pytest.raises(NotImplementedError, match="method='mtp'"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
@@ -406,6 +704,7 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _model_vllm_config(
     text_config: Qwen4ExpTextConfig,
+    speculative_config: object | None = None,
     *,
     enable_hc_sp: bool = False,
     additional_config: dict[str, object] | None = None,
@@ -415,6 +714,7 @@ def _model_vllm_config(
         cache_config=SimpleNamespace(block_size=16),
         parallel_config=SimpleNamespace(enable_hc_sp=enable_hc_sp),
         quant_config=None,
+        speculative_config=speculative_config,
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
         ),
@@ -422,9 +722,9 @@ def _model_vllm_config(
     )
 
 
-def _randomize_hc_norms(model: nn.Module) -> None:
+def _randomize_norms(model: nn.Module, *, match: str = "norm") -> None:
     for name, param in model.named_parameters():
-        if name.endswith("hc_norm.weight"):
+        if match in name:
             with torch.no_grad():
                 param.normal_(0.0, 0.1)
 
@@ -456,7 +756,7 @@ def test_model_matches_hyper_connection_reference() -> None:
     model = qwen4_model.Qwen4ExpModel(
         vllm_config=_model_vllm_config(_text_config()), prefix="model"
     )
-    _randomize_hc_norms(model)
+    _randomize_norms(model, match="hc_norm.weight")
     input_ids = torch.tensor([1, 5, 7, 30, 2])
     positions = torch.arange(input_ids.numel())
 
@@ -1466,7 +1766,7 @@ def test_model_sequence_parallel_matches_replicated(
         vllm_config=_model_vllm_config(text_config, enable_hc_sp=False),
         prefix="model",
     )
-    _randomize_hc_norms(ref_model)
+    _randomize_norms(ref_model, match="hc_norm.weight")
 
     rank_state = threading.local()
     monkeypatch.setattr(
@@ -1546,3 +1846,698 @@ def test_mamba_state_shape_has_a_conv_row_per_speculative_token(num_spec: int) -
         (3 + num_spec, 40),
         (3, 8, 8),
     )
+
+
+# ---------------------------------------------------------------------------
+# MTP draft model
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def fake_mtp_sublayers(
+    fake_sublayers: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    del fake_sublayers
+    _set_tp(monkeypatch, 0, 1)
+    monkeypatch.setattr(qwen4_mtp, "VocabParallelEmbedding", _FakeEmbedding)
+    monkeypatch.setattr(qwen4_mtp, "ParallelLMHead", _FakeLMHead)
+    monkeypatch.setattr(qwen4_mtp, "LogitsProcessor", lambda _vocab_size: None)
+    # The draft's real linear layers read the current config. A CPU device
+    # config keeps these tests off torch's TPU device type, which a host
+    # without chips does not register.
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(config):
+        yield
+
+
+def _ref_gemma_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+    return x * (1.0 + norm.weight)
+
+
+def test_mtp_is_registered() -> None:
+    arch = "Qwen4ExpMTP"
+    previous_model = ModelRegistry.models.get(arch)
+    try:
+        register_layers()
+        assert ModelRegistry.models[arch].load_model_cls() is qwen4_mtp.Qwen4ExpMTP
+    finally:
+        if previous_model is None:
+            ModelRegistry.models.pop(arch, None)
+        else:
+            ModelRegistry.models[arch] = previous_model
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+def test_target_returns_its_streams_as_the_aux_state_only_under_mtp() -> None:
+    torch.manual_seed(0)
+    text_config = _text_config()
+    plain = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config), prefix="model"
+    )
+    serving_mtp = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config, _mtp_spec_config()),
+        prefix="model",
+    )
+    _randomize_norms(plain)
+    serving_mtp.load_state_dict(plain.state_dict())
+    input_ids = torch.tensor([1, 5, 7, 30, 2])
+    positions = torch.arange(input_ids.numel())
+
+    with torch.no_grad():
+        expected = plain(input_ids, positions)
+        mixed, (streams,) = serving_mtp(input_ids, positions)
+        remixed, _ = _ref_mix(serving_mtp.hyper_connection_mixer, streams)
+
+    assert isinstance(expected, torch.Tensor)
+    torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
+    # The aux state is the residual the final mix reduces to `mixed`.
+    assert streams.shape == (input_ids.numel(), HC * HIDDEN)
+    torch.testing.assert_close(remixed, mixed, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "tolerance"),
+    # In bfloat16 the fusion's fp32 add is a real upcast and downcast, and the
+    # reference below rounds every step to bfloat16.
+    [(torch.float32, 1e-5), (torch.bfloat16, 3e-2)],
+    ids=["float32", "bfloat16"],
+)
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_matches_reference_math(dtype: torch.dtype, tolerance: float) -> None:
+    torch.manual_seed(0)
+    # ple_layer_ids names the target's first layer. The draft's one layer has
+    # index 0 too, and must stay a QSA layer without PLE.
+    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
+    draft = qwen4_mtp.Qwen4ExpMTP(
+        vllm_config=_model_vllm_config(text_config, _mtp_spec_config())
+    )
+    _randomize_norms(draft)
+    head = draft.model
+    with torch.no_grad():
+        head.fc_embedding.weight.normal_(0.0, 0.1)
+        head.fc_hidden.weight.normal_(0.0, 0.1)
+    draft.to(dtype)
+    layer = head.layers[0]
+    input_ids = torch.tensor([1, 5, 7])
+    positions = torch.arange(input_ids.numel())
+    target_streams = torch.randn(input_ids.numel(), HC * HIDDEN).to(dtype)
+
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 2, 2], dtype=torch.int32)
+    )
+    forward_context = create_forward_context(
+        {layer.self_attn.attn.layer_name: metadata},
+        SimpleNamespace(  # pyright: ignore[reportArgumentType]
+            compilation_config=SimpleNamespace(
+                fast_moe_cold_start=False, static_forward_context={}
+            )
+        ),
+    )
+    with torch.no_grad():
+        with override_forward_context(forward_context):
+            mixed, streams = draft(
+                input_ids, positions, target_streams, spec_step_idx=2
+            )
+        from_embeddings = draft(
+            None,
+            positions,
+            target_streams,
+            inputs_embeds=draft.embed_input_ids(input_ids),
+        )
+
+        embedding = (
+            _ref_gemma_norm(head.pre_fc_norm_embedding, head.embed_tokens(input_ids))
+            @ head.fc_embedding.weight.T
+        )
+        hyper = (
+            _ref_gemma_norm(head.pre_fc_norm_hidden, target_streams).unflatten(
+                -1, (HC, HIDDEN)
+            )
+            @ head.fc_hidden.weight.T
+        )
+        hyper = (hyper + embedding.unsqueeze(-2)).flatten(-2)
+        for hc, block in (
+            (layer.attn_hyper_connection, layer.self_attn),
+            (layer.mlp_hyper_connection, layer.mlp),
+        ):
+            block_input, normed = _ref_mix(hc, hyper)
+            hyper = _ref_combine(hc, hyper, normed, torch.tanh(block.proj(block_input)))
+        expected_mixed, _ = _ref_mix(head.hyper_connection_mixer, hyper)
+
+    assert mixed.dtype == streams.dtype == dtype
+    torch.testing.assert_close(streams, hyper, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(mixed, expected_mixed, rtol=tolerance, atol=tolerance)
+    for actual, expected in zip(from_embeddings, (mixed, streams), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert layer.self_attn.calls[0]["positions"] is positions
+    assert layer.mlp.calls[0]["num_valid_tokens"].tolist() == [2]
+    assert layer.mlp.calls[1]["num_valid_tokens"] is None
+    assert draft.uses_target_aux_hidden_states is True
+    # The compile-cache folder the plugin's compile_prefix patch gives it.
+    assert draft.prefix == "mtp"
+
+
+class _PackedAttention(_FakeSublayer):
+    """With the packed projection of Qwen4ExpAttention."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.qkv_proj = vllm_linear.QKVParallelLinear(HIDDEN, 8, 2, 1, bias=False)
+
+
+class _PackedMoe(_FakeSublayer):
+    """With the packed shared-expert projection of the MoE block."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.shared_expert = nn.Module()
+        self.shared_expert.gate_up_proj = vllm_linear.MergedColumnParallelLinear(
+            HIDDEN, [8, 8], bias=False
+        )
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_loads_only_the_mtp_subtree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(0)
+    monkeypatch.setattr(qwen4_model, "Qwen4ExpAttention", _PackedAttention)
+    monkeypatch.setattr(qwen4_model, "Qwen4ExpSparseMoeBlock", _PackedMoe)
+    vllm_config = _model_vllm_config(_text_config(), _mtp_spec_config())
+    draft = qwen4_mtp.Qwen4ExpMTP(vllm_config=vllm_config)
+    assert draft.quant_config is vllm_config.quant_config
+    # Register a storage-aliased weight_scale / weight_scale_inv pair (matching
+    # VllmFp8LinearMethodTPU) so load_weights proves storage deduplication.
+    scale_inv = nn.Parameter(torch.ones(2, 2))
+    scale_alias = nn.Parameter(scale_inv.data)
+    draft.model.fc_hidden.register_parameter("weight_scale_inv", scale_inv)
+    draft.model.fc_hidden.register_parameter("weight_scale", scale_alias)
+    attention = "layers.0.self_attn"
+    shared_expert = "layers.0.mlp.shared_expert"
+    q, k, v, gate, up = (torch.randn(rows, HIDDEN) for rows in (16, 8, 8, 8, 8))
+    packed = {
+        f"{attention}.qkv_proj.weight": torch.cat([q, k, v]),
+        f"{shared_expert}.gate_up_proj.weight": torch.cat([gate, up]),
+    }
+    head_weights = {
+        name: torch.randn_like(param)
+        for name, param in draft.model.named_parameters()
+        if not name.startswith("embed_tokens.")
+        and name not in packed
+        and name != "fc_hidden.weight_scale"
+    }
+    mtp_weights = {
+        **{
+            (
+                f"model.language_model.mtp.{name}"
+                if name == "fc_hidden.weight_scale_inv"
+                else f"mtp.{name}"
+            ): weight
+            for name, weight in head_weights.items()
+        },
+        f"mtp.{attention}.q_proj.weight": q,
+        f"mtp.{attention}.k_proj.weight": k,
+        f"mtp.{attention}.v_proj.weight": v,
+        f"mtp.{shared_expert}.gate_proj.weight": gate,
+        f"mtp.{shared_expert}.up_proj.weight": up,
+        # Dense attention does not use the QSA indexer, and use_combine=False
+        # omits block_inject_weight on the final mixer.
+        "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": torch.randn(4, 4),
+        "mtp.hyper_connection_mixer.block_inject_weight": torch.randn(4, 4),
+    }
+    head_weights |= packed
+    # The target's tensors: the proposer shares its embeddings and LM head
+    # with the draft, and the loader skips the rest without reading it.
+    target_names = (
+        "lm_head.weight",
+        f"{_LM}.embed_tokens.weight",
+        f"{_LM}.layers.1.self_attn.q_proj.weight",
+        f"{_LM}.hyper_connection_mixer.hc_norm.weight",
+    )
+    assert all(draft.is_unused_checkpoint_weight(name) for name in target_names)
+    assert not any(draft.is_unused_checkpoint_weight(name) for name in mtp_weights)
+    # At most one wrapper prefix is stripped.
+    assert draft.is_unused_checkpoint_weight(
+        "language_model.model.mtp.fc_hidden.weight"
+    )
+
+    loaded = draft.load_weights(iter(mtp_weights.items()))
+
+    assert loaded == {f"model.{name}" for name in head_weights}
+    params = dict(draft.model.named_parameters())
+    for name, weight in head_weights.items():
+        torch.testing.assert_close(params[name], weight)
+
+    with pytest.raises(ValueError, match="no mtp"):
+        draft.load_weights(
+            iter({name: torch.randn(4, 4) for name in target_names}.items())
+        )
+
+    partial_weights = {
+        name: weight
+        for name, weight in mtp_weights.items()
+        if name != "mtp.fc_hidden.weight"
+    }
+    with pytest.raises(ValueError, match=r"model\.fc_hidden\.weight"):
+        draft.load_weights(iter(partial_weights.items()))
+
+
+def test_mtp_parameter_storage_key_distinguishes_zero_data_ptr_tensors() -> None:
+    """Unmaterialized meta tensors have data_ptr()==0 yet distinct storages."""
+    first = nn.Parameter(torch.empty((4, 4), device="meta"))
+    second = nn.Parameter(torch.empty((4, 4), device="meta"))
+    alias = nn.Parameter(first.data)
+    assert first.untyped_storage().data_ptr() == 0
+    assert second.untyped_storage().data_ptr() == 0
+    assert qwen4_mtp._parameter_storage_key(first) == qwen4_mtp._parameter_storage_key(
+        alias
+    )
+    assert qwen4_mtp._parameter_storage_key(first) != qwen4_mtp._parameter_storage_key(
+        second
+    )
+
+
+# The mtp. entries of the released Qwen3.8-Flash-Next quantization ignore list.
+_MTP_NOT_CONVERTED = [
+    "mtp.fc_embedding",
+    "mtp.fc_hidden",
+    "mtp.hyper_connection_mixer.input_mix_weight_down",
+    "mtp.hyper_connection_mixer.input_mix_weight_up",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up",
+    "mtp.layers.0.mlp.gate",
+    "mtp.layers.0.mlp.shared_expert.down_proj",
+    "mtp.layers.0.mlp.shared_expert.gate_proj",
+    "mtp.layers.0.mlp.shared_expert.up_proj",
+    "mtp.layers.0.mlp.shared_expert_gate",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj",
+    "mtp.layers.0.self_attn.k_proj",
+    "mtp.layers.0.self_attn.o_proj",
+    "mtp.layers.0.self_attn.q_proj",
+    "mtp.layers.0.self_attn.v_proj",
+]
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_keeps_the_checkpoint_quantization_ignore_list() -> None:
+    """Released mtp. ignore-list layers stay unquantized while experts quantize."""
+    quant_config = VllmFp8Config.from_config(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": _MTP_NOT_CONVERTED,
+        }
+    )
+    configure_quant_config(quant_config, Qwen4ExpForCausalLM)
+    configure_quant_config(quant_config, qwen4_mtp.Qwen4ExpMTP)
+    vllm_config = _model_vllm_config(_text_config(), _mtp_spec_config())
+    vllm_config.quant_config = quant_config
+    draft = qwen4_mtp.Qwen4ExpMTP(vllm_config=vllm_config)
+    assert draft.quant_config is quant_config
+
+    def skipped(prefix: str) -> bool:
+        return is_layer_skipped(
+            prefix,
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+
+    head = draft.model
+    for linear in (head.fc_embedding, head.fc_hidden):
+        assert isinstance(linear.quant_method, UnquantizedLinearMethod)
+    # The sublayers build their linears under the prefix the draft gives them.
+    layer = head.layers[0]
+    attention = layer.self_attn.kwargs["prefix"]
+    mlp = layer.mlp.kwargs["prefix"]
+    for prefix in (
+        f"{attention}.qkv_proj",
+        f"{attention}.o_proj",
+        f"{attention}.indexer.index_qk_proj",
+        f"{mlp}.gate",
+        f"{mlp}.shared_expert.gate_up_proj",
+        f"{mlp}.shared_expert.down_proj",
+        f"{mlp}.shared_expert_gate",
+    ):
+        assert skipped(prefix), prefix
+    assert not skipped(f"{mlp}.experts")
+
+
+def _kv_grouping_vllm_config(
+    *,
+    max_model_len: int = 262144,
+    num_spec: int = 3,
+    disable_hybrid: bool = False,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+) -> VllmConfig:
+    return cast(
+        "VllmConfig",
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len,
+                supports_kv_cache_grouping=supports_kv_cache_grouping(
+                    Qwen4ExpForCausalLM
+                ),
+                architectures=["Qwen4ExpForCausalLM"],
+                registry=SimpleNamespace(
+                    resolve_model_cls=lambda *_args: (
+                        Qwen4ExpForCausalLM,
+                        "Qwen4ExpForCausalLM",
+                    )
+                ),
+            ),
+            cache_config=SimpleNamespace(
+                mamba_cache_mode="align",
+                prefix_cache_retention_interval=0,
+                enable_prefix_caching=True,
+                num_gpu_blocks_override=None,
+                get_resolved_kv_cache_layout=lambda: layout,
+            ),
+            scheduler_config=SimpleNamespace(
+                disable_hybrid_kv_cache_manager=disable_hybrid,
+            ),
+            attention_config=SimpleNamespace(hisparse_config=None),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+            ),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+        ),
+    )
+
+
+def _hybrid_kv_specs(
+    *,
+    num_mamba: int,
+    num_attn: int,
+    block_size: int,
+    page_size_padded: int | None,
+    num_spec: int,
+    num_prefill_ckpts: int = 1,
+    num_draft_attn: int = 0,
+) -> dict[str, KVCacheSpec]:
+    mamba_spec = MambaSpec(
+        shapes=((1, 1),),
+        dtypes=(torch.bfloat16,),
+        block_size=block_size,
+        mamba_type="mamba2",
+        mamba_cache_mode="align",
+        page_size_padded=page_size_padded,
+        num_speculative_blocks=num_spec,
+        num_prefill_checkpoint_blocks=num_prefill_ckpts,
+    )
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+    )
+    draft_attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+        is_draft=True,
+    )
+    num_target_attn = num_attn - num_draft_attn
+    return {
+        **{f"model.layers.{i}.linear_attn": mamba_spec for i in range(num_mamba)},
+        **{f"model.layers.{i}.self_attn": attn_spec for i in range(num_target_attn)},
+        **{f"mtp.layers.{i}.self_attn": draft_attn_spec for i in range(num_draft_attn)},
+    }
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC],
+    ids=["lbnhc", "blnhc"],
+)
+def test_kv_cache_grouping_recovers_capacity_at_k3(layout: KVCacheLayout) -> None:
+    """At K=3 (37 Mamba + 26 FullAttn), grouping avoids padding FullAttn to 37."""
+    assert supports_kv_cache_grouping(Qwen4ExpForCausalLM)
+    vllm_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, layout=layout
+    )
+    specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    pool_bytes = 17179869184
+
+    default_groups = get_kv_cache_groups(vllm_config, dict(specs))
+    default_cfg = get_kv_cache_config_from_groups(
+        vllm_config, default_groups, pool_bytes
+    )
+    default_tokens, _ = get_kv_cache_capacity(vllm_config, default_cfg)
+    assert [len(group.layer_names) for group in default_groups] == [37, 26]
+    assert default_cfg.num_blocks == 506
+    assert default_tokens == 443628
+
+    # Exercise vLLM's own builder dispatch into SupportsKVCacheGrouping.
+    model_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(
+        vllm_config, dict(specs)
+    )
+    model_cfg = get_kv_cache_config_from_groups(vllm_config, model_groups, pool_bytes)
+    model_tokens, _ = get_kv_cache_capacity(vllm_config, model_cfg)
+    assert [len(group.layer_names) for group in model_groups] == [19, 18, 26]
+    assert sorted(
+        name for group in model_groups for name in group.layer_names
+    ) == sorted(specs)
+    assert len(set(layer_to_pool_index(model_cfg).values())) == 26
+    assert model_cfg.num_blocks == 720
+    assert model_tokens == 618831
+
+
+def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
+    """K=0 and short-context regimes keep default groups; attention stays unsplit."""
+    k0_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=0)
+    k0_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=24,
+        block_size=832,
+        page_size_padded=851968,
+        num_spec=0,
+        num_prefill_ckpts=1,
+    )
+    k0_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(k0_config, dict(k0_specs))
+    assert k0_groups == get_kv_cache_groups(k0_config, dict(k0_specs))
+    k0_cfg = get_kv_cache_config_from_groups(k0_config, k0_groups, 17179869184)
+    k0_tokens, _ = get_kv_cache_capacity(k0_config, k0_cfg)
+    assert k0_cfg.num_blocks == 840
+    assert k0_tokens == 683853
+
+    # On the released 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
+    # 6 mamba blocks/req), group_size=37 (407 layer-blocks) beats 26 (442).
+    short_config = _kv_grouping_vllm_config(max_model_len=4096, num_spec=3)
+    short_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    short_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        short_config, dict(short_specs)
+    )
+    assert [len(group.layer_names) for group in short_groups] == [37, 26]
+
+    # When attention outnumbers Mamba, QSA still requires one unsplit attention
+    # group so attn and index_cache share a block table.
+    attn_heavy_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    attn_heavy_specs = _hybrid_kv_specs(
+        num_mamba=2,
+        num_attn=6,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    attn_heavy_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        attn_heavy_config, dict(attn_heavy_specs)
+    )
+    assert [len(group.layer_names) for group in attn_heavy_groups] == [2, 6]
+
+    # Exact cost tie: 3 Mamba + 2 attention at max_model_len=5376 (6 blocks/req
+    # each) gives 36 layer-blocks for both group_size=3 and group_size=2; ties
+    # break toward the larger group size (fewer groups).
+    tie_config = _kv_grouping_vllm_config(max_model_len=5376, num_spec=3)
+    tie_specs = _hybrid_kv_specs(
+        num_mamba=3,
+        num_attn=2,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    tie_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(tie_config, dict(tie_specs))
+    assert [len(group.layer_names) for group in tie_groups] == [3, 2]
+
+
+def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty, hidden-state, uniform, disabled, and unequal-page specs delegate."""
+    base_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    k3_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(k3_config, {}) == (
+        get_kv_cache_groups(k3_config, {})
+    )
+
+    hidden_state_specs: dict[str, KVCacheSpec] = {
+        **base_specs,
+        "hidden_state": HiddenStateCacheSpec(
+            block_size=896,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+    }
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(hidden_state_specs)
+    ) == get_kv_cache_groups(k3_config, dict(hidden_state_specs))
+
+    uniform_specs = {
+        name: spec
+        for name, spec in base_specs.items()
+        if isinstance(spec, FullAttentionSpec)
+    }
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(uniform_specs)
+    ) == get_kv_cache_groups(k3_config, dict(uniform_specs))
+
+    # Distinct same-type attention geometries with the same padded page size
+    # bypass is_kv_cache_spec_uniform and must hit UniformTypeKVCacheSpecs.
+    uniform_type_specs: dict[str, KVCacheSpec] = {
+        "model.layers.0.self_attn": FullAttentionSpec(
+            block_size=896,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+        "model.layers.1.self_attn": FullAttentionSpec(
+            block_size=896,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=917504,
+        ),
+    }
+    assert not is_kv_cache_spec_uniform(uniform_type_specs)
+    assert UniformTypeKVCacheSpecs.from_specs(uniform_type_specs) is not None
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(uniform_type_specs)
+    ) == get_kv_cache_groups(k3_config, dict(uniform_type_specs))
+
+    # With the hybrid manager off, vLLM cannot promote Mamba and attention specs
+    # to one type; match the TPU runtime behavior without leaking global patches.
+    original_promote = kv_cache_planning._promote_local_kv_cache_specs
+
+    def _promote_without_raising(
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> dict[str, KVCacheSpec]:
+        try:
+            return original_promote(kv_cache_spec)
+        except ValueError:
+            return kv_cache_spec
+
+    monkeypatch.setattr(
+        kv_cache_planning,
+        "_promote_local_kv_cache_specs",
+        _promote_without_raising,
+    )
+    disabled_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, disable_hybrid=True
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        disabled_config, dict(base_specs)
+    ) == get_kv_cache_groups(disabled_config, dict(base_specs))
+
+    unequal_page_size_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=None,
+        num_spec=3,
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(unequal_page_size_specs)
+    ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))
+
+
+def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
+    """QSA addresses a layer's index cache through its main cache's block table."""
+    config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    mamba_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=0,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    main_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
+    shared_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"{layer}.attn": main_spec for layer in qsa_layers},
+        **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
+    }
+    groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
+    assert [len(group.layer_names) for group in groups] == [19, 18, 26]
+
+    # A second FullAttentionSpec with the same padded page would give the index
+    # caches a group, and so a block table, of their own.
+    index_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    split_spec: dict[str, KVCacheSpec] = {
+        **shared_spec,
+        **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
+    }
+    with pytest.raises(ValueError, match="different KV cache groups"):
+        Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
+
+    # Unrelated attention layers with different same-page specs may occupy
+    # separate FullAttentionSpec groups without triggering the QSA pair guard.
+    unrelated_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
+        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},
+    }
+    unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        config, dict(unrelated_spec)
+    )
+    assert [len(group.layer_names) for group in unrelated_groups] == [
+        13,
+        12,
+        12,
+        13,
+        12,
+    ]
