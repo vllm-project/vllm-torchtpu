@@ -1913,6 +1913,64 @@ def test_a_tracked_state_past_the_safe_prompt_counts_only_without_a_safe_one(
         assert full_blocks == () and full_hit == 0
 
 
+def _past_the_safe_prompt_pinned():
+    """A 3201-token prompt (safe prompt 3197, full boundary 2560, fine 3072)
+    whose only state is a tracked block at 3200, as an internal prefill
+    checkpoint past the safe prompt would be (seeded: vLLM keys it, retention
+    only records it), pinned before the safe states land. Also returns the
+    two safe states and a function that lands them."""
+    r, pool, req, attn, _, other = _setup(prompt=3201, osl=200, bs=640)
+    pool.cached.clear()
+    past = Block(400, block_hash=("past", 0))
+    pool.free_block_queue.q = [other, past]
+    r._tracked_blocks["r"] = {(1, 3200): (past, 3200)}
+    r.pin_running([req])
+    assert r._pinned["r"] == ([past], 3200) and past.ref_cnt == 1
+    full_state = Block(302, block_hash=("s_full", 2560 // HB - 1))
+    fine_state = Block(303, block_hash=("s_fine", 3072 // HB - 1))
+
+    def land():
+        pool.cached[(2560 // HB - 1, 1)] = full_state
+        pool.cached[(3072 // HB - 1, 1)] = fine_state
+        pool.free_block_queue.q.extend([full_state, fine_state])
+
+    return r, pool, req, attn, past, (full_state, fine_state), land
+
+
+def _retained_after_free(r, pool, req, attn):
+    snap = r.snapshot_attention_blocks(req)
+    _scheduler_free(pool, attn)
+    r.on_request_freed(req, snap)
+    (entry,) = r._conv_lru.values()
+    return entry
+
+
+def test_a_pin_past_the_safe_prompt_goes_when_the_safe_state_lands():
+    """The pin waits for the safe states; the probe that finds them drops
+    the pin past the safe prompt and its hit, so the turn keeps only the
+    safe states."""
+    r, pool, req, attn, past, safe, land = _past_the_safe_prompt_pinned()
+    assert "r" in r._pending_partial
+    land()
+    r.pin_running([req])
+    assert r._pinned["r"] == (list(safe), 3072)
+    assert past.ref_cnt == 0 and "r" not in r._pending_partial
+    entry = _retained_after_free(r, pool, req, attn)
+    assert entry.blocks == list(safe) and entry.hit == 3072
+    assert entry.boundary_idx == 3072 // HB - 1
+
+
+def test_freeing_drops_a_pin_past_the_safe_prompt_for_the_safe_state():
+    """When the safe states land after the last pin, the free path drops the
+    pin past the safe prompt and its hit."""
+    r, pool, req, attn, past, safe, land = _past_the_safe_prompt_pinned()
+    land()
+    entry = _retained_after_free(r, pool, req, attn)
+    assert entry.blocks == list(safe) and entry.hit == 3072
+    assert entry.boundary_idx == 3072 // HB - 1
+    assert past.ref_cnt == 0
+
+
 # 128: the chunk after the junction ends a block later; 512: it starts at the
 # junction (``cur_spb == start``) and runs to the fork checkpoint.
 @pytest.mark.parametrize("budget", [128, 512], ids=["one_block", "to_fork"])

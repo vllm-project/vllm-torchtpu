@@ -1007,13 +1007,20 @@ class HybridStateRetention:
         CoW partial-tail blocks, returning ``(states, hit, full_blocks,
         full_hit)``: ``full_hit`` is the token count of ``full_blocks``'
         boundary (0 without one)."""
+        return self._probe_own(request)[:4]
+
+    def _probe_own(
+        self, request: Request
+    ) -> tuple[list[KVCacheBlock], int, tuple[KVCacheBlock, ...], int, int]:
+        """:meth:`_probe_own_states_with_full`'s result, plus the deepest
+        state it took at or below the safe prompt (0 without one)."""
         raw_prompt = request.num_prompt_tokens
         if raw_prompt <= 0:
-            return [], 0, (), 0
+            return [], 0, (), 0, 0
         tail = self.prompt_tail(raw_prompt)
         target_len = tail.eff
         if target_len <= 0:
-            return [], 0, (), 0
+            return [], 0, (), 0, 0
         bs = self._mamba_block_size()
 
         states: list[KVCacheBlock] = []
@@ -1084,11 +1091,21 @@ class HybridStateRetention:
             full_blocks = [b for b in full_blocks if id(b) in keep_ids]
         if not full_blocks:
             full_hit = 0
-        return states, hit, tuple(full_blocks), full_hit
+        return states, hit, tuple(full_blocks), full_hit, safe_hit
 
     def _probe_own_states(self, request: Request) -> tuple[list[KVCacheBlock], int]:
         states, hit, _, _ = self._probe_own_states_with_full(request)
         return states, hit
+
+    def _tracked_past_the_safe_prompt(self, request: Request) -> set[int]:
+        """The ids of this turn's tracked blocks keyed past the safe prompt:
+        step 3 of :meth:`_probe_own` takes one only while the turn has no
+        state at or below the safe prompt."""
+        tracked = self._tracked_blocks.get(request.request_id)
+        if not tracked:
+            return set()
+        eff = self.prompt_tail(request.num_prompt_tokens).eff
+        return {id(b) for b, n in tracked.values() if n > eff}
 
     def _probe_fork_states(self, request: Request) -> tuple[list[KVCacheBlock], int]:
         """Probe the pre-final full block (``tail.fork``) or explicit
@@ -1611,13 +1628,25 @@ class HybridStateRetention:
             prompt = request.num_prompt_tokens
             if prompt <= 0 or request.num_computed_tokens < prompt:
                 continue
-            states, hit = self._probe_own_states(request)
+            states, hit, _, _, safe_hit = self._probe_own(request)
             if not states or not self._is_own_boundary(request, hit):
                 self._count_miss(rid)
                 continue
 
             cur_pinned, cur_hit = self._pinned.get(rid, ([], 0))
             cur_pinned = list(cur_pinned)
+            # A block past the safe prompt that an earlier probe pinned, before
+            # this turn's safe state landed, goes once the safe state is here,
+            # with the hit it gave.
+            past = self._tracked_past_the_safe_prompt(request)
+            if safe_hit and any(id(b) in past for b in cur_pinned):
+                self.block_pool.free_blocks([b for b in cur_pinned if id(b) in past])
+                cur_pinned = [b for b in cur_pinned if id(b) not in past]
+                cur_hit = 0
+                if cur_pinned:
+                    self._pinned[rid] = (cur_pinned, cur_hit)
+                else:
+                    del self._pinned[rid]
             cur_ids = {id(b) for b in cur_pinned}
             n_prev = len(cur_pinned)
             to_touch: list[KVCacheBlock] = []
@@ -1685,10 +1714,11 @@ class HybridStateRetention:
                         cur_ids.update(id(b) for b in fork_touch)
 
             tail = self.prompt_tail(prompt)
+            # A state past the safe prompt alone does not end the wait.
             expects_partial = (
                 tail.full >= bs
                 and tail.fine > tail.full
-                and max(cur_hit, hit) < tail.fine
+                and (max(cur_hit, hit) < tail.fine or (bool(past) and not safe_hit))
             )
             if still_unreleased or expects_partial:
                 decoded = request.num_computed_tokens - prompt
@@ -1745,9 +1775,10 @@ class HybridStateRetention:
         pinned = self._pinned.pop(rid, None)
         fork_pinned = self._fork_pinned.pop(rid, None)
         junction_pinned = self._junction_pinned.pop(rid, None)
-        probed_states, probed_hit, full_blocks, full_hit = (
-            self._probe_own_states_with_full(request)
+        probed_states, probed_hit, full_blocks, full_hit, safe_hit = self._probe_own(
+            request
         )
+        past = self._tracked_past_the_safe_prompt(request)
         fork_states, fork_hit = self._probe_fork_states(request)
         junction_states, junction_hit = self._probe_lookup_junction(request)
         self._lookup_junction.pop(rid, None)
@@ -1768,6 +1799,11 @@ class HybridStateRetention:
             states, hit = list(pinned[0]), pinned[1]
             # Release pinned blocks first so hashed blocks are appended to MRU.
             self.block_pool.free_blocks(states)
+            # As in pin_running: a pin past the safe prompt, with its hit, is
+            # dropped when this turn has a safe state.
+            if safe_hit and any(id(b) in past for b in states):
+                states = [b for b in states if id(b) not in past]
+                hit = 0
             pinned_ids = {id(b) for b in states}
             if probed_states and self._is_own_boundary(request, probed_hit):
                 for block in probed_states:
