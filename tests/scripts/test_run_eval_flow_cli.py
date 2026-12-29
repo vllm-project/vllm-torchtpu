@@ -68,7 +68,6 @@ _COPIED_DIRS = (
     "datasets",
     "schema",
     "loads",
-    "evals",
 )
 _JSON_SCHEMA_PASS_RULE = "baselines/eval/json_schema.pass_rule.baseline.json"
 
@@ -179,6 +178,16 @@ class _Flow:
         self._bench_dir = self._repo / "scripts" / "vllm" / "benchmarking"
         self._configs_dir = self._bench_dir / "configs"
         self._configs_dir.mkdir(parents=True)
+        self._evals_dir = (
+            self._repo
+            / "src"
+            / "vllm_torchtpu"
+            / "models"
+            / "fixture_model"
+            / "validation"
+            / "evals"
+        )
+        self._evals_dir.mkdir(parents=True)
         (self._bench_dir / "baselines" / "eval").mkdir(parents=True)
         (self._bench_dir / "baselines" / "perf").mkdir(parents=True)
         for name in _COPIED_DIRS:
@@ -2503,9 +2512,7 @@ def _seed_eval_manifest_fixture(
                 "    tolerance: 0.05",
             ]
         )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
-        "\n".join(lines) + "\n"
-    )
+    (flow._evals_dir / f"{config_name}.yaml").write_text("\n".join(lines) + "\n")
     flow.results_dir.mkdir(parents=True, exist_ok=True)
     fixture_dir = flow._tmp_path / "fixture_outputs"
     fixture_dir.mkdir(exist_ok=True)
@@ -2899,7 +2906,7 @@ def test_eval_manifest_clears_stale_results_and_writes_error_on_suite_failure(fl
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+    (flow._evals_dir / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
         f"engine: {config_name}\n"
@@ -2987,7 +2994,7 @@ def test_eval_manifest_passes_evalscope_and_json_schema_params(flow):
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+    (flow._evals_dir / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
         f"engine: {config_name}\n"
@@ -3040,7 +3047,7 @@ def test_eval_manifest_resolve_failure_clears_stale_pass(flow):
 
     # Unparseable manifest: stale PASS is deleted and no file is written.
     stale_gate.write_text(json.dumps({"verdict": "PASS"}))
-    (flow._bench_dir / "evals" / f"{eval_id}.yaml").write_text(":::not valid yaml\n")
+    (flow._evals_dir / f"{eval_id}.yaml").write_text(":::not valid yaml\n")
     proc_broken = _run_eval_manifest(
         flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
@@ -3194,7 +3201,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     # 2b. Invalid YAML manifest in default results dir deletes stale gate without
     # writing a new file (since the manifest cannot be parsed).
     bad_eval_id = "early-stale-invalid"
-    (flow._bench_dir / "evals" / f"{bad_eval_id}.yaml").write_text(":\n  - [bad\n")
+    (flow._evals_dir / f"{bad_eval_id}.yaml").write_text(":\n  - [bad\n")
     bad_default_dir = artifacts_dir / bad_eval_id
     bad_default_dir.mkdir(parents=True)
     stale_bad = bad_default_dir / "gate_result.json"
@@ -3291,7 +3298,7 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{eval_id}.yaml").write_text(
+    (flow._evals_dir / f"{eval_id}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {eval_id}\n"
         "engine: env-isolation\n"

@@ -339,7 +339,9 @@ the approval there.
 
 GitHub Actions (`.github/workflows/baseline-freeze.yml`) runs
 `check_baseline_updates.py` on pull requests and merge groups to check every
-added, modified, deleted, or renamed `baselines/**/*.baseline.json` file. Run
+added, modified, deleted, or renamed `*.baseline.json` file (both under
+`scripts/vllm/benchmarking/baselines/` and co-located under
+`validation/baselines/`). Run
 it locally against `origin/main` before pushing:
 
 ```bash
@@ -643,8 +645,14 @@ In manifest `--eval` mode:
 - Outputs under `--results-dir`: per-cell serving benchmark files
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`),
   `config.json`, `gate_check.md`, and the schema-validated `gate_result.json`
-  (`PASS`, `FAIL`, `NEUTRAL`, or `ERROR` on unexpected exit, hardware mismatch,
-  unreadable chip, or load parameter mismatch). If the manifest itself cannot
+  (`PASS`, `FAIL`, or `ERROR` on unexpected exit, hardware mismatch,
+  unreadable chip, zero required checks, or load parameter mismatch). Eval
+  manifests live co-located under
+  `src/vllm_torchtpu/models/<model>/validation/evals/` (and
+  `src/vllm_torchtpu/models/vllm/<model>/validation/evals/` or
+  `scripts/vllm/benchmarking/upstream/<family>/validation/evals/`), require at
+  least one `required` check, and cap tolerances at `0.03` (accuracy), `0.20`
+  (perf), and `0.0` (`json_schema`). If the manifest itself cannot
   be parsed, any stale `gate_result.json` is removed, the script exits
   non-zero without writing a file, and external runners must treat a missing
   `gate_result.json` as `ERROR`. Manifest mode skips writing legacy per-check

@@ -16,11 +16,14 @@
 
 Enforces the evaluation contract declared in `.eval-contract.yaml`:
 - Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
-- Validates `loads/*.yaml`, `evals/*.yaml`, and `gate_result.json` against the
-  JSON Schemas under `schema/`.
+- Validates `loads/*.yaml`, co-located `<root>/<model>/validation/evals/*.yaml`
+  and `upstream/<family>/validation/evals/*.yaml`, and `gate_result.json`
+  against the JSON Schemas under `schema/`.
 - Enforces a single source of truth: every referenced engine exists under
-  `configs/<id>.sh`, every referenced load and golden file exists, and every
-  golden's `_meta` block matches the manifest and the load's parameters.
+  `configs/<id>.sh`, every referenced load and golden file exists, every
+  golden's `_meta` block matches the manifest and the load's parameters, and no
+  stray `validation/{evals,engines,baselines}/` files exist outside declared
+  roots.
 - Rejects cloud-storage and internal-only URI literals inside public manifests.
 
 Usage:
@@ -34,6 +37,8 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -132,8 +137,27 @@ KNOWN_SUITE_RUNNERS: dict[str, str] = {
     **SUPPORTED_FLOW_SUITES,
     "agentx": "agentx",
 }
-VALID_GATES = frozenset({"required", "advisory", "off"})
-VALID_VERDICTS = frozenset({"PASS", "FAIL", "NEUTRAL", "ERROR"})
+VALID_GATES = frozenset({"required", "off"})
+VALID_VERDICTS = frozenset({"PASS", "FAIL", "ERROR"})
+MAX_ACCURACY_TOLERANCE = 0.03
+MAX_PERF_TOLERANCE = 0.20
+VALIDATION_MANAGED_SUBDIRS = frozenset({"evals", "engines", "baselines"})
+_WALK_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "benchmark_runs",
+        "build",
+        "dist",
+        "node_modules",
+        "venv",
+    }
+)
 VALID_CHECK_STATUSES = frozenset(
     {"PASS", "FAIL", "SKIP", "MISSING_RESULT", "MISSING_GOLDEN"}
 )
@@ -204,7 +228,9 @@ class ContractPaths:
 
     repo_root: Path
     manifest_root: Path
-    evals_dir: Path
+    model_roots: tuple[Path, ...]
+    model_validation_subdir: str
+    upstream_root: Path
     loads_dir: Path
     legacy_configs_dir: Path
     baselines_dir: Path
@@ -213,6 +239,15 @@ class ContractPaths:
     comparator: Path
     validator: Path
     gate_result_file: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ValidationIndex:
+    """Multi-root index of declared validation directories and eval manifests."""
+
+    validation_dirs: tuple[Path, ...]
+    eval_paths: dict[str, Path]
+    duplicate_eval_errors: tuple[str, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -354,10 +389,15 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
     """Load `.eval-contract.yaml` or fall back to canonical benchmarking paths."""
     root = (repo_root or find_repo_root()).resolve()
     contract_file = root / ".eval-contract.yaml"
-    defaults = {
+    defaults: dict[str, Any] = {
         "schema_version": 1,
         "manifest_root": "scripts/vllm/benchmarking",
-        "evals_dir": "scripts/vllm/benchmarking/evals",
+        "model_roots": [
+            "src/vllm_torchtpu/models",
+            "src/vllm_torchtpu/models/vllm",
+        ],
+        "model_validation_subdir": "validation",
+        "upstream_root": "scripts/vllm/benchmarking/upstream",
         "loads_dir": "scripts/vllm/benchmarking/loads",
         "legacy_configs_dir": "scripts/vllm/benchmarking/configs",
         "baselines_dir": "scripts/vllm/benchmarking/baselines",
@@ -381,6 +421,36 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
     else:
         merged = defaults
 
+    raw_model_roots = merged["model_roots"]
+    if (
+        not isinstance(raw_model_roots, list)
+        or not raw_model_roots
+        or not all(isinstance(item, str) for item in raw_model_roots)
+    ):
+        raise ValueError("model_roots must be a non-empty list of POSIX relative paths")
+    resolved_model_roots: list[Path] = []
+    seen_model_roots: set[Path] = set()
+    for item in raw_model_roots:
+        resolved = _safe_rel_path(root, item, label="model_roots")
+        if resolved in seen_model_roots:
+            raise ValueError(f"duplicate entry in model_roots: {item!r}")
+        seen_model_roots.add(resolved)
+        resolved_model_roots.append(resolved)
+
+    val_subdir = merged["model_validation_subdir"]
+    if (
+        not isinstance(val_subdir, str)
+        or not val_subdir
+        or "/" in val_subdir
+        or "\\" in val_subdir
+        or val_subdir in (".", "..")
+        or not SAFE_ID_RE.match(val_subdir)
+    ):
+        raise ValueError(
+            f"model_validation_subdir must be a plain directory name, "
+            f"got {val_subdir!r}"
+        )
+
     gate_file = merged["gate_result_file"]
     if not isinstance(gate_file, str) or not gate_file or "/" in gate_file:
         raise ValueError(
@@ -392,7 +462,11 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         manifest_root=_safe_rel_path(
             root, str(merged["manifest_root"]), label="manifest_root"
         ),
-        evals_dir=_safe_rel_path(root, str(merged["evals_dir"]), label="evals_dir"),
+        model_roots=tuple(resolved_model_roots),
+        model_validation_subdir=val_subdir,
+        upstream_root=_safe_rel_path(
+            root, str(merged["upstream_root"]), label="upstream_root"
+        ),
         loads_dir=_safe_rel_path(root, str(merged["loads_dir"]), label="loads_dir"),
         legacy_configs_dir=_safe_rel_path(
             root, str(merged["legacy_configs_dir"]), label="legacy_configs_dir"
@@ -410,6 +484,144 @@ def load_contract(repo_root: Path | None = None) -> ContractPaths:
         validator=_safe_rel_path(root, str(merged["validator"]), label="validator"),
         gate_result_file=gate_file,
     )
+
+
+def is_declared_validation_dir(vdir: Path, contract: ContractPaths) -> bool:
+    """Return True iff `vdir` is a declared model or upstream validation dir."""
+    resolved = vdir.resolve()
+    if resolved.name != contract.model_validation_subdir:
+        return False
+    scope_dir = resolved.parent
+    model_root_set = frozenset(r.resolve() for r in contract.model_roots)
+    upstream_resolved = contract.upstream_root.resolve()
+    if scope_dir in model_root_set or scope_dir == upstream_resolved:
+        return False
+    parent = scope_dir.parent
+    return parent in model_root_set or parent == upstream_resolved
+
+
+def iter_declared_validation_dirs(contract: ContractPaths) -> tuple[Path, ...]:
+    """Discover all declared model and upstream validation directories."""
+    model_root_set = frozenset(r.resolve() for r in contract.model_roots)
+    upstream_resolved = contract.upstream_root.resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    for root in (*contract.model_roots, upstream_resolved):
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name in _WALK_SKIP_DIRS:
+                continue
+            child_resolved = child.resolve()
+            if child_resolved in model_root_set or child_resolved == upstream_resolved:
+                continue
+            vdir = (child_resolved / contract.model_validation_subdir).resolve()
+            if (
+                vdir.is_dir()
+                and vdir not in seen
+                and is_declared_validation_dir(vdir, contract)
+            ):
+                seen.add(vdir)
+                found.append(vdir)
+    return tuple(found)
+
+
+def manifest_validation_dir(
+    manifest_path: Path, contract: ContractPaths
+) -> Path | None:
+    """Return the declared validation directory containing `manifest_path`, or None."""
+    resolved = manifest_path.resolve()
+    if resolved.parent.name != "evals":
+        return None
+    vdir = resolved.parent.parent
+    if is_declared_validation_dir(vdir, contract):
+        return vdir
+    return None
+
+
+def build_validation_index(contract: ContractPaths) -> ValidationIndex:
+    """Build the multi-root bare-ID index of declared eval manifests."""
+    vdirs = iter_declared_validation_dirs(contract)
+    eval_sources: dict[str, list[Path]] = {}
+    for vdir in vdirs:
+        evals_dir = vdir / "evals"
+        if not evals_dir.is_dir():
+            continue
+        for path in sorted(evals_dir.glob("*.yaml")):
+            if not path.is_file():
+                continue
+            eval_sources.setdefault(path.stem, []).append(path.resolve())
+
+    eval_paths: dict[str, Path] = {}
+    dup_errors: list[str] = []
+    for eval_id, paths in sorted(eval_sources.items()):
+        if len(paths) > 1:
+            rels = ", ".join(
+                _display_rel_path(path, contract.repo_root) for path in paths
+            )
+            dup_errors.append(
+                f"duplicate eval id {eval_id!r} found across roots: {rels}"
+            )
+        else:
+            eval_paths[eval_id] = paths[0]
+
+    return ValidationIndex(
+        validation_dirs=vdirs,
+        eval_paths=eval_paths,
+        duplicate_eval_errors=tuple(dup_errors),
+    )
+
+
+def find_undeclared_validation_files(contract: ContractPaths) -> list[str]:
+    """Return errors for validation/{evals,engines,baselines}/ outside roots."""
+    errors: list[str] = []
+    repo_root = contract.repo_root.resolve()
+    val_name = contract.model_validation_subdir
+
+    legacy_evals = (contract.manifest_root / "evals").resolve()
+    if legacy_evals.is_dir():
+        for path in sorted(legacy_evals.rglob("*")):
+            if path.is_file():
+                errors.append(
+                    f"{_display_rel_path(path, repo_root)}: legacy central "
+                    f"evals directory is removed; move under a declared "
+                    f"<root>/<model>/{val_name}/evals/ directory"
+                )
+
+    for dirpath_str, dirnames, _filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _WALK_SKIP_DIRS and not d.endswith(".egg-info")
+        )
+        dirpath = Path(dirpath_str)
+        if dirpath.name != val_name:
+            continue
+        declared = is_declared_validation_dir(dirpath, contract)
+        for sub in sorted(VALIDATION_MANAGED_SUBDIRS):
+            sub_dir = dirpath / sub
+            if not sub_dir.is_dir():
+                continue
+            if not declared:
+                for path in sorted(sub_dir.rglob("*")):
+                    if path.is_file():
+                        errors.append(
+                            f"{_display_rel_path(path, repo_root)}: file under "
+                            f"'{val_name}/{sub}/' is outside declared "
+                            "model_roots and upstream_root"
+                        )
+            elif sub == "evals":
+                for path in sorted(sub_dir.rglob("*")):
+                    if not path.is_file():
+                        continue
+                    if path.parent != sub_dir or path.suffix != ".yaml":
+                        errors.append(
+                            f"{_display_rel_path(path, repo_root)}: eval "
+                            f"manifests under '{val_name}/evals/' must be "
+                            "direct '*.yaml' files"
+                        )
+    return errors
 
 
 def _validate_with_jsonschema(
@@ -499,15 +711,29 @@ def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
 def validate_check_tolerance(
     load_spec: LoadSpec, check: EvalCheckSpec, *, label: str
 ) -> None:
-    """Enforce runner-specific tolerance constraints on one manifest check."""
-    if (
-        load_spec.runner == "json_schema"
-        and check.tolerance is not None
-        and check.tolerance != 0.0
-    ):
+    """Enforce runner- and kind-specific tolerance caps on one manifest check."""
+    if check.tolerance is None:
+        return
+    if not math.isfinite(check.tolerance) or check.tolerance < 0.0:
         raise ValueError(
-            f"{label}: check {check.load!r} uses runner 'json_schema' and "
-            f"requires tolerance 0.0, got {check.tolerance}"
+            f"{label}: check {check.load!r} has invalid tolerance {check.tolerance!r}"
+        )
+    if load_spec.runner == "json_schema":
+        if check.tolerance != 0.0:
+            raise ValueError(
+                f"{label}: check {check.load!r} uses runner 'json_schema' and "
+                f"requires tolerance 0.0, got {check.tolerance}"
+            )
+        return
+    if load_spec.kind == "accuracy" and check.tolerance > MAX_ACCURACY_TOLERANCE:
+        raise ValueError(
+            f"{label}: check {check.load!r} accuracy tolerance "
+            f"{check.tolerance} exceeds maximum {MAX_ACCURACY_TOLERANCE}"
+        )
+    if load_spec.kind == "perf" and check.tolerance > MAX_PERF_TOLERANCE:
+        raise ValueError(
+            f"{label}: check {check.load!r} perf tolerance "
+            f"{check.tolerance} exceeds maximum {MAX_PERF_TOLERANCE}"
         )
 
 
@@ -573,6 +799,7 @@ def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
     if not isinstance(checks, list) or not checks:
         raise ValueError(f"{path}: checks must be a non-empty list")
     check_allowed = {"load", "golden", "gate", "tolerance"}
+    has_required = False
     for idx, check in enumerate(checks):
         if not isinstance(check, dict):
             raise ValueError(f"{path}: checks[{idx}] must be a mapping")
@@ -592,14 +819,29 @@ def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
         golden = check.get("golden")
         if golden is not None and not isinstance(golden, str):
             raise ValueError(f"{path}: checks[{idx}].golden must be a string or null")
+        if gate == "required":
+            has_required = True
+            if not isinstance(golden, str) or not golden.strip():
+                raise ValueError(
+                    f"{path}: checks[{idx}] with gate='required' must specify "
+                    "a non-empty golden baseline path"
+                )
         tol = check.get("tolerance")
         if tol is not None:
-            if isinstance(tol, bool) or not isinstance(tol, (int, float)):
+            if (
+                isinstance(tol, bool)
+                or not isinstance(tol, (int, float))
+                or not math.isfinite(tol)
+            ):
                 raise ValueError(f"{path}: checks[{idx}].tolerance must be a number")
             if tol < 0.0 or tol > 1.0:
                 raise ValueError(
                     f"{path}: checks[{idx}].tolerance must be in [0.0, 1.0]"
                 )
+    if not has_required:
+        raise ValueError(
+            f"{path}: checks must include at least one check with gate='required'"
+        )
 
 
 def load_load_spec(
@@ -694,6 +936,13 @@ def validate_gate_result(
     checks = payload.get("checks")
     if not isinstance(checks, list):
         raise ValueError("gate_result.checks must be a list")
+    if payload.get("verdict") != "ERROR" and not any(
+        isinstance(check, dict) and check.get("gate") == "required" for check in checks
+    ):
+        raise ValueError(
+            "gate_result with non-ERROR verdict must include at least one "
+            "required check"
+        )
     for idx, check in enumerate(checks):
         if check.get("status") not in VALID_CHECK_STATUSES:
             raise ValueError(
@@ -731,18 +980,45 @@ def validate_gate_result(
 
 def resolve_eval_path(eval_ref: str, contract: ContractPaths) -> Path:
     """Resolve an eval ID (`qwen3.5-35b-fp8-tp4-ep`) or path to its YAML file."""
+    index = build_validation_index(contract)
     candidate = Path(eval_ref)
-    if candidate.is_file():
-        return candidate.resolve()
-    rel_candidate = contract.repo_root / eval_ref
-    if rel_candidate.is_file():
-        return rel_candidate.resolve()
+    matched: Path | None = None
+    if candidate.is_absolute() and candidate.is_file():
+        matched = candidate.resolve()
+    else:
+        rel_candidate = contract.repo_root / eval_ref
+        if rel_candidate.is_file():
+            matched = rel_candidate.resolve()
+        elif candidate.is_file():
+            matched = candidate.resolve()
+
+    if matched is not None:
+        if manifest_validation_dir(matched, contract) is None:
+            raise ValueError(
+                f"evaluation manifest "
+                f"{_display_rel_path(matched, contract.repo_root)!r} must live "
+                f"under a declared <root>/<model>/"
+                f"{contract.model_validation_subdir}/evals/ directory"
+            )
+        for err in index.duplicate_eval_errors:
+            if f"duplicate eval id {matched.stem!r}" in err:
+                raise ValueError(err)
+        return matched
+
     if SAFE_ID_RE.match(eval_ref):
-        by_id = contract.evals_dir / f"{eval_ref}.yaml"
-        if by_id.is_file():
-            return by_id.resolve()
+        for err in index.duplicate_eval_errors:
+            if f"duplicate eval id {eval_ref!r}" in err:
+                raise ValueError(err)
+        by_id = index.eval_paths.get(eval_ref)
+        if by_id is not None:
+            return by_id
+
+    searched = ", ".join(
+        _display_rel_path(root, contract.repo_root)
+        for root in (*contract.model_roots, contract.upstream_root)
+    )
     raise ValueError(
-        f"evaluation manifest {eval_ref!r} not found under {contract.evals_dir}"
+        f"evaluation manifest {eval_ref!r} not found under declared roots ({searched})"
     )
 
 
@@ -824,18 +1100,33 @@ def _display_rel_path(path: Path, repo_root: Path) -> str:
         return path.name
 
 
+def allowed_golden_roots(
+    contract: ContractPaths, manifest: EvalManifest
+) -> tuple[Path, ...]:
+    """Return allowed golden roots for `manifest`: model-local + canonical."""
+    roots: list[Path] = [contract.baselines_dir.resolve()]
+    vdir = manifest_validation_dir(manifest.path, contract)
+    if vdir is not None:
+        roots.insert(0, (vdir / "baselines").resolve())
+    return tuple(roots)
+
+
 def resolve_golden_path(
     contract: ContractPaths, manifest: EvalManifest, golden: str
 ) -> Path:
-    """Resolve a manifest's golden path, which the freeze check must also see."""
+    """Resolve a manifest's golden path under its model-local or canonical root."""
     manifest_label = _display_rel_path(manifest.path, contract.repo_root)
     golden_path = _safe_rel_path(
         contract.repo_root, golden, label=f"{manifest_label}: golden"
     )
-    if not golden_path.is_relative_to(contract.baselines_dir):
+    allowed_roots = allowed_golden_roots(contract, manifest)
+    if not any(golden_path.is_relative_to(root) for root in allowed_roots):
+        allowed_labels = ", ".join(
+            _display_rel_path(root, contract.repo_root) for root in allowed_roots
+        )
         raise ValueError(
-            f"{manifest_label}: golden {golden!r} must live under "
-            f"{contract.baselines_dir.relative_to(contract.repo_root)}"
+            f"{manifest_label}: golden {golden!r} must live under one of: "
+            f"{allowed_labels}"
         )
     if not golden_path.name.endswith(BASELINE_SUFFIX):
         raise ValueError(
@@ -932,76 +1223,77 @@ def validate_repo(
             except ValueError as exc:
                 errors.append(str(exc))
 
-    if contract.evals_dir.is_dir():
-        for path in sorted(contract.evals_dir.glob("*.yaml")):
-            try:
-                manifest = load_eval_manifest(
-                    path,
-                    schemas_dir=contract.schemas_dir,
-                    require_jsonschema=require_jsonschema,
+    errors.extend(find_undeclared_validation_files(contract))
+    index = build_validation_index(contract)
+    errors.extend(index.duplicate_eval_errors)
+
+    manifest_files: list[Path] = []
+    for vdir in index.validation_dirs:
+        evals_dir = vdir / "evals"
+        if evals_dir.is_dir():
+            manifest_files.extend(
+                p for p in sorted(evals_dir.glob("*.yaml")) if p.is_file()
+            )
+
+    for path in manifest_files:
+        try:
+            manifest = load_eval_manifest(
+                path,
+                schemas_dir=contract.schemas_dir,
+                require_jsonschema=require_jsonschema,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
+            errors.append(
+                f"{path}: engine {manifest.engine!r} not found in "
+                f"{contract.legacy_configs_dir}"
+            )
+
+        active_suites: set[str] = set()
+        has_active_perf = False
+        for check in manifest.checks:
+            if check.load not in loads:
+                errors.append(
+                    f"{path}: load {check.load!r} not found under {contract.loads_dir}"
                 )
+                continue
+            try:
+                validate_check_tolerance(loads[check.load], check, label=str(path))
+                validate_active_flow_check(loads[check.load], check, label=str(path))
             except ValueError as exc:
                 errors.append(str(exc))
-                continue
-
-            if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
-                errors.append(
-                    f"{path}: engine {manifest.engine!r} not found in "
-                    f"{contract.legacy_configs_dir}"
-                )
-
-            active_suites: set[str] = set()
-            has_active_perf = False
-            for check in manifest.checks:
-                if check.load not in loads:
+            if check.gate != "off":
+                if loads[check.load].kind == "perf":
+                    has_active_perf = True
+                suite_name = loads[check.load].suite
+                if suite_name in active_suites:
                     errors.append(
-                        f"{path}: load {check.load!r} not found under "
-                        f"{contract.loads_dir}"
+                        f"{path}: multiple active checks target suite {suite_name!r}"
                     )
-                    continue
-                else:
-                    try:
-                        validate_check_tolerance(
-                            loads[check.load], check, label=str(path)
-                        )
-                        validate_active_flow_check(
-                            loads[check.load], check, label=str(path)
-                        )
-                    except ValueError as exc:
-                        errors.append(str(exc))
-                    if check.gate != "off":
-                        if loads[check.load].kind == "perf":
-                            has_active_perf = True
-                        suite_name = loads[check.load].suite
-                        if suite_name in active_suites:
-                            errors.append(
-                                f"{path}: multiple active checks target suite "
-                                f"{suite_name!r}"
-                            )
-                        active_suites.add(suite_name)
-                if check.gate in ("required", "advisory") and not check.golden:
-                    errors.append(
-                        f"{path}: check {check.load!r} with gate={check.gate!r} "
-                        "must specify a golden baseline path"
-                    )
-                if check.golden is not None:
-                    try:
-                        golden_path = resolve_golden_path(
-                            contract, manifest, check.golden
-                        )
-                        if not golden_path.is_file():
-                            raise ValueError(
-                                f"{path}: golden file not found: {check.golden}"
-                            )
-                        _validate_golden_meta(golden_path, manifest, loads[check.load])
-                    except ValueError as exc:
-                        errors.append(str(exc))
-
-            if has_active_perf and manifest.accelerator is None:
+                active_suites.add(suite_name)
+            if check.gate == "required" and not check.golden:
                 errors.append(
-                    f"{path}: manifest with active perf check(s) must specify "
-                    "'accelerator'"
+                    f"{path}: check {check.load!r} with gate='required' "
+                    "must specify a golden baseline path"
                 )
+            if check.golden is not None:
+                try:
+                    golden_path = resolve_golden_path(contract, manifest, check.golden)
+                    if not golden_path.is_file():
+                        raise ValueError(
+                            f"{path}: golden file not found: {check.golden}"
+                        )
+                    _validate_golden_meta(golden_path, manifest, loads[check.load])
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+        if has_active_perf and manifest.accelerator is None:
+            errors.append(
+                f"{path}: manifest with active perf check(s) must specify 'accelerator'"
+            )
 
     return errors
 
