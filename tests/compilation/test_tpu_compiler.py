@@ -2226,6 +2226,10 @@ class TestTpuCompilerCache:
         graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
         _, handle = compile(a, graph)
         assert handle[1] == os.path.join(a.cache_dir, handle[0])
+        # `compile` runs the bucket from the artifact it just saved, which
+        # counts as a replay; count only what `load` does from here on.
+        compiled.clear()
+        replayed.clear()
 
         shutil.move(str(tmp_path / "a"), str(tmp_path / "b"))
         moved = TpuCompilerAdaptor()
@@ -2244,7 +2248,7 @@ class TestTpuCompilerCache:
         )
         fn = moved.load(handle, graph, [], 0, Range(start=1, end=4096))
 
-        assert compiled == [0]
+        assert compiled == []
         assert replayed == ["entry-from-rank-0"]
         assert fn() == "entry-from-rank-0"
         assert not (tmp_path / "a").exists()
@@ -2267,8 +2271,8 @@ class TestTpuCompilerCache:
 
         moved.load(handle, graph, [], 0, Range(start=1, end=4096))
 
-        assert compiled == [0, 0]
-        assert replayed == []
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0"]
         with open(artifact, "rb") as f:
             assert pickle.load(f).entry == "entry-from-rank-0"
         assert not (tmp_path / "a").exists()
