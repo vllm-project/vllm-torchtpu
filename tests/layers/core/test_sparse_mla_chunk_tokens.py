@@ -60,20 +60,30 @@ def test_partial_kernel_batch_is_rejected(monkeypatch, value):
 def test_two_batch_steps_split_into_batch_chunks(monkeypatch, tokens):
     monkeypatch.delenv(ENV, raising=False)
 
-    assert attention_interface.sparse_mla_decode_split_kwargs(tokens) == {
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {
         "gather_and_attention_chunk_size": 16,
         "small_chunk_batch_size": None,
     }
 
 
-@pytest.mark.parametrize("tokens", [1, 16, 33, 8192])
+@pytest.mark.parametrize("tokens", [2048, 8192])
+def test_large_steps_use_large_chunks(monkeypatch, tokens):
+    monkeypatch.delenv(ENV, raising=False)
+
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {
+        "gather_and_attention_chunk_size": 256
+    }
+
+
+@pytest.mark.parametrize("tokens", [1, 16, 33, 2047])
 def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
     monkeypatch.delenv(ENV, raising=False)
 
-    assert attention_interface.sparse_mla_decode_split_kwargs(tokens) == {}
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {}
 
 
-def test_chunk_env_wins_over_the_split(monkeypatch):
+@pytest.mark.parametrize("tokens", [32, 8192])
+def test_chunk_env_wins(monkeypatch, tokens):
     monkeypatch.setenv(ENV, "64")
 
-    assert attention_interface.sparse_mla_decode_split_kwargs(32) == {}
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {}

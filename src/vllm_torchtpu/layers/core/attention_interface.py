@@ -95,22 +95,37 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
-def sparse_mla_decode_split_kwargs(num_tokens: int) -> dict[str, int | None]:
-    """Kernel kwargs that split a step of 17..32 tokens into 16-token chunks.
+# Gather + attention chunk of large NoPE steps: fewer, larger SparseCore gathers
+# amortize each call's launch and glue. Bounded by the gather buffer, chunk x
+# top-k x 512 B per chunk in flight (285 MB at 256 x 2176): a deployment that
+# pins its KV pool size (skipping the memory profile) leaves room for them.
+SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS = 256
+# Steps of at least this many tokens use the large chunk.
+SPARSE_MLA_NOPE_LARGE_STEP_TOKENS = 8 * SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS
 
-    A step of more than one and at most two attention batches (the decode
-    bucket at 32 running requests) is one chunk by default, so its SparseCore
-    KV gather and its attention run back to back.
-    As two one-batch chunks the second chunk's gather runs under the first
-    chunk's attention. Both chunks keep the full batch (a small chunk otherwise
-    walks one token per grid step). `TPU_SPARSE_MLA_CHUNK_TOKENS` wins.
+
+def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | None]:
+    """Chunking of a NoPE-only sparse MLA step of `num_tokens` tokens.
+
+    A step of 17..32 tokens (the decode bucket at 32 running requests) is one
+    chunk by default, so its SparseCore KV gather and its attention run back
+    to back; as two 16-token chunks the second chunk's gather runs under the
+    first chunk's attention. Both keep the full 16-row attention batch (a
+    small chunk otherwise walks one token per grid step). Steps of at least
+    `SPARSE_MLA_NOPE_LARGE_STEP_TOKENS` use `SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS`.
+    `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both.
     """
-    batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
-    if envs.TPU_SPARSE_MLA_CHUNK_TOKENS is not None or not (
-        batch < num_tokens <= 2 * batch
-    ):
+    if envs.TPU_SPARSE_MLA_CHUNK_TOKENS is not None:
         return {}
-    return {"gather_and_attention_chunk_size": batch, "small_chunk_batch_size": None}
+    batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
+    if batch < num_tokens <= 2 * batch:
+        return {
+            "gather_and_attention_chunk_size": batch,
+            "small_chunk_batch_size": None,
+        }
+    if num_tokens >= SPARSE_MLA_NOPE_LARGE_STEP_TOKENS:
+        return {"gather_and_attention_chunk_size": SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS}
+    return {}
 
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
@@ -1307,7 +1322,7 @@ def sparse_mla_nope_attention(
             k_scale=dequant_scale,
             cache_layout=nope_spec.layout.value,
             **chunk_kwargs,
-            **sparse_mla_decode_split_kwargs(ql_nope.shape[0]),
+            **sparse_mla_nope_chunk_kwargs(ql_nope.shape[0]),
         )
         return output[..., :lkv_dim], kv_cache_nope
 
