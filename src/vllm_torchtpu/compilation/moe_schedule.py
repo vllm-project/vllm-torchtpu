@@ -406,7 +406,9 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 kernels.append(kernel)
                 layers.append((kernel, native[1], native[2]))
                 activation, metadata_start = native[0], native[1]
-                for node, core_id in ((activation, 1), (metadata_start, 0)):
+                # The metadata gather is on the critical path to the plan;
+                # the indexer's SparseCore top-k shares SC0, so it takes SC1.
+                for node, core_id in ((activation, 0), (metadata_start, 1)):
                     if _pin_sparse_core(node, core_id):
                         comp_changed = changed = True
                 # Router edges first: a multi-SC completion that turns out to

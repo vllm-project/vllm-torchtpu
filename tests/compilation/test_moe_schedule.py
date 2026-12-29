@@ -241,7 +241,7 @@ def test_native_plan_kernel_submits_activation_before_routing():
     def cores(id):
         return json.loads(by_id[id].backend_config)["sparse_core_config"]["core_ids"]
 
-    assert cores(2) == ["1"] and cores(5) == ["0"]
+    assert cores(2) == ["0"] and cores(5) == ["1"]
     # Only the routing chain's first op waits on the activation submission.
     assert 2 in by_id[4].control_predecessor_ids
     for kept in (21, 22, 23, 40, 41, 42):
