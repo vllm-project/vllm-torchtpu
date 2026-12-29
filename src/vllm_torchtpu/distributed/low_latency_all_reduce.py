@@ -21,9 +21,15 @@ all-reduces on it from the smallest compiled bucket the kernel fits up to
 `MAX_KERNEL_STEP_BYTES` / log2(n) bytes per rank, and leaves the others to
 vLLM's all-reduce. The choice is a guard on the token
 count, which the backbone warmup traces each side of
-(compilation/shape_variants.py); the op takes no operand but the tensor (the
-kernel reads its rank from the mesh), so the traces have the same inputs. A
-model opts in through
+(compilation/shape_variants.py); the kernel reads its rank from the mesh, so
+the traces have the same inputs. With TPU_MOE_SKIP_PADDED_TOKENS the op also
+takes the token-padding mask, which the MoE layers read in every trace, and
+moves only the rows up to the step's live ones (the kernel's live-row
+buckets): padded rows past the bucket come out 0. The traces must also read
+the mask in the same order, so this op then takes every bucket, with no
+guard, and runs XLA's all-reduce inside it for the buckets the kernel does
+not serve: with the mask, the prefill all-reduces of the backbone also run
+in this op (psum) instead of vLLM's all-reduce. A model opts in through
 `SupportsModelAllReduce`; `TPU_LOW_LATENCY_ALL_REDUCE=0` keeps XLA's
 all-reduce for every call.
 
@@ -36,6 +42,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import NamedSharding
@@ -48,6 +55,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
 from vllm_torchtpu.kernels.collectives import butterfly_all_reduce as butterfly
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -65,7 +73,8 @@ SELFTEST_TIMEOUT_S = 300
 # 2 ranks still favour the kernel 1.8x at 512 KiB.
 MAX_KERNEL_STEP_BYTES = 512 * 1024
 
-# One jax_op per mesh: torch_tpu registers each name once.
+# One jax_op per (mesh, takes the padding mask, kernel token counts): torch_tpu
+# registers each name once.
 _OPS: dict[Any, Any] = {}
 
 
@@ -107,37 +116,86 @@ def _kernel_rows(vllm_config: VllmConfig, n: int, hidden: int) -> list[int] | st
     return served
 
 
-def _get_op(mesh: Any) -> Any:
-    """The op over `mesh`. torch_tpu exports a program per input shape, so the
-    kernel's geometry is static in each."""
-    op = _OPS.get(mesh)
+def _get_op(mesh: Any, masked: bool, rows: tuple[int, ...]) -> Any:
+    """The op over `mesh`: op(x) or, `masked`, op(x, padding_mask) with the
+    replicated bool padding mask of the step's rows (True: padding). It runs
+    the kernel at the token counts in `rows` and XLA's all-reduce at any
+    other. torch_tpu exports a program per input shape, so the kernel's
+    geometry, and the choice, are static in each."""
+    key = (mesh, masked, rows)
+    op = _OPS.get(key)
     if op is not None:
         return op
     axis = mesh.axis_names[0]
     n = int(mesh.size)
+    lanes = pltpu.get_tpu_info().num_lanes
 
-    def body(x):
-        return butterfly.all_reduce_call(axis, n, *x.shape)(x)
+    def body(x, *mask):
+        # Per rank: x is this rank's [m, h] partial.
+        m, h = x.shape
+        if m not in rows:
+            return jax.lax.psum(x, axis)
+        if mask:
+            live = (m - jnp.sum(mask[0][:m].astype(jnp.int32))).reshape(1)
+        else:
+            live = jnp.full((1,), m, jnp.int32)
+        call = butterfly.all_reduce_call(axis, n, m, h, lanes, live_rows=masked)
+        return call(live, x)
 
+    specs = (P(axis), P()) if masked else (P(axis),)
     sharded = jax.shard_map(
-        body, mesh=mesh, in_specs=P(axis), out_specs=P(axis), check_vma=False
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
     )
 
     # torch_tpu reads the operand types from these annotations.
     def fn(x: jax.Array) -> jax.Array:
         return sharded(jax.device_put(x, NamedSharding(mesh, P(axis))))
 
+    def masked_fn(x: jax.Array, mask: jax.Array) -> jax.Array:
+        return sharded(
+            jax.device_put(x, NamedSharding(mesh, P(axis))),
+            jax.device_put(mask, NamedSharding(mesh, P())),
+        )
+
     op = pallas.jax_op(
         OP_NAME + (f"_{len(_OPS)}" if _OPS else ""),
-        fn,
+        masked_fn if masked else fn,
         mesh=mesh,
-        input_partition_specs=(P(axis),),
+        input_partition_specs=specs,
         output_partition_specs=P(axis),
     )
     # vLLM traces with a dynamic token dimension; rows in == rows out.
-    op.register_fake(lambda x: torch.empty_like(x))
-    _OPS[mesh] = op
+    op.register_fake(lambda x, *mask: torch.empty_like(x))
+    _OPS[key] = op
     return op
+
+
+def _moe_reads_padding_mask(model: torch.nn.Module) -> bool:
+    """Whether every trace of the model reads the token-padding mask anyway,
+    so an op that takes it at every all-reduce lifts it at the same point in
+    every trace (shape_variants refuses traces whose inputs differ).
+
+    With TPU_MOE_SKIP_PADDED_TOKENS every path of the FP8 MoE method reads it
+    (the fused decode and EP kernels, moe_tp_decode, the GMM path) except
+    routing_moe and the adaptive fused EP kernel, both chosen at weight load,
+    before this runs. (What keeps the traces aligned is the op reading the
+    mask at its own first call in every trace; this check keeps the mask an
+    input of every trace at all.)
+    """
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+    from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
+
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS or token_padding._padding_state is None:
+        return False
+    methods = [m._quant_method for m in model.modules() if isinstance(m, MoERunner)]
+    return bool(methods) and all(
+        isinstance(qm, VllmFp8MoEMethodTPU)
+        and not routing_moe_supported(qm)
+        and not getattr(qm, "_use_adaptive_fused_moe", False)
+        for qm in methods
+    )
 
 
 def _gather(obj) -> list:
@@ -159,6 +217,9 @@ class LowLatencyAllReduce:
         # The largest compiled bucket under the served ones, if any.
         self._below: int | None = None
         self._hidden = 0
+        # Whether the op takes the token-padding mask (its rows go by the
+        # live ones).
+        self._masked = False
 
     def setup(
         self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
@@ -180,42 +241,73 @@ class LowLatencyAllReduce:
         if indices != list(range(n)):
             # The kernel addresses its partners by mesh index.
             raise RuntimeError(f"low-latency all-reduce: mesh indices {indices}")
-        self._op = _get_op(mesh)
+        self._masked = _moe_reads_padding_mask(model)
         self._rows = tuple(rows)
+        self._op = _get_op(mesh, self._masked, self._rows)
         sizes = vllm_config.compilation_config.compile_sizes or []
         self._below = max((int(m) for m in sizes if int(m) < rows[0]), default=None)
         self._hidden = hidden
-        failures = self._selftest(mesh_index, device)
+        failures = self._selftest(mesh_index, device, sizes)
         seen = _gather(failures)
         if any(seen):
             raise RuntimeError(
                 "low-latency all-reduce: the self-test failed (per rank, failing "
-                f"token counts): {seen}"
+                f"(token, live row) counts): {seen}"
             )
         logger.info(
             "Low-latency all-reduce serves the TP all-reduces of %s tokens "
-            "(hidden %d, %d ranks, mesh index %d).",
+            "(hidden %d, %d ranks, mesh index %d, %s).",
             rows,
             hidden,
             n,
             mesh_index,
+            "live rows from the padding mask" if self._masked else "every row",
         )
         return tuple(int(r) for r in parallel_state.get_tp_group().ranks)
 
-    def _selftest(self, mesh_index: int, device) -> list[int]:
+    def _selftest(
+        self, mesh_index: int, device, sizes: Sequence[int]
+    ) -> list[tuple[int, int]]:
         """Run the op on partials whose sums are exact in bf16 at every served
-        token count; returns this rank's failing counts. Collective: every
-        rank makes the same calls. A wrong mesh hangs instead."""
+        token count and, with the padding mask, at live-row counts on either
+        side of each live-row bucket, and at the next compiled size up, which
+        the masked op reduces with XLA's all-reduce; returns this rank's failing
+        (tokens, live) pairs. Collective: every rank makes the same calls. A
+        wrong mesh hangs instead."""
         n = parallel_state.get_tp_group().world_size
+        lanes = pltpu.get_tpu_info().num_lanes
+        counts = list(self._rows)
+        above = [int(m) for m in sizes if int(m) > self._rows[-1]]
+        if self._masked and above:
+            counts.append(min(above))
         failures = []
         faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
         try:
-            for m in self._rows:
+            for m in counts:
                 x = butterfly.selftest_inputs(n, m, self._hidden)
                 mine = torch.from_numpy(x[mesh_index]).to(torch.bfloat16).to(device)
-                out = self._op(mine).to(torch.float32).cpu().numpy()
-                if not butterfly.selftest_ok(x, out):
-                    failures.append(m)
+                lives = {m}
+                if self._masked and m in self._rows:
+                    for b in butterfly.fold_rows(m, self._hidden, lanes):
+                        lives |= {1, b, b + 1}
+                for live in sorted(lives):
+                    args = [mine]
+                    if self._masked:
+                        # As TokenPaddingState writes it: padding on [live, m).
+                        mask_len = (
+                            token_padding._padding_state.local_padding_mask.shape[0]
+                        )
+                        mask = torch.zeros(mask_len, dtype=torch.bool)
+                        mask[live:m] = True
+                        args.append(mask.to(device))
+                    out = self._op(*args).to(torch.float32).cpu().numpy()
+                    rows = (
+                        butterfly.bucket_rows(m, self._hidden, lanes, live)
+                        if m in self._rows
+                        else m
+                    )
+                    if not butterfly.selftest_ok(x, out, rows):
+                        failures.append((m, live))
         finally:
             faulthandler.cancel_dump_traceback_later()
         return failures
@@ -228,6 +320,9 @@ class LowLatencyAllReduce:
             return None
         if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] != self._hidden:
             return None
+        if self._masked:
+            # Every bucket, so every trace first reads the mask here (_get_op).
+            return self._op(x, token_padding._padding_state.local_padding_mask)
         # Every compiled bucket in (below, rows[-1]] is served (setup). The
         # bounds are buckets on either side, so a trace serving one bucket
         # does not pin the token count to a constant.

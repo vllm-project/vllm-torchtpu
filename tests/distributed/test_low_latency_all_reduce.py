@@ -105,8 +105,8 @@ class _Op:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, x):
-        self.calls.append(tuple(x.shape))
+    def __call__(self, x, *mask):
+        self.calls.append((tuple(x.shape), *mask))
         return x
 
 
@@ -126,7 +126,18 @@ def installed(monkeypatch):
 def test_decode_sized_hidden_state_takes_the_kernel(installed, rows):
     x = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
     assert installed.all_reduce((0, 1, 2, 3), x) is x
-    assert installed._op.calls == [(rows, HIDDEN)]
+    assert installed._op.calls == [((rows, HIDDEN),)]
+
+
+@pytest.mark.parametrize("rows", [8, 16, 128])
+def test_with_the_padding_mask_the_op_takes_every_bucket(installed, monkeypatch, rows):
+    # Every trace then reads the mask at its first all-reduce, in the same order.
+    state = SimpleNamespace(local_padding_mask=torch.zeros(8192, dtype=torch.bool))
+    monkeypatch.setattr(llar.token_padding, "_padding_state", state)
+    installed._masked = True
+    x = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
+    assert installed.all_reduce((0, 1, 2, 3), x) is x
+    assert installed._op.calls == [((rows, HIDDEN), state.local_padding_mask)]
 
 
 @pytest.mark.parametrize(
@@ -222,5 +233,5 @@ def test_butterfly_selftest_catches_a_missing_rank(n):
     x = llar.butterfly.selftest_inputs(n, 16, 256)
     # Every partial sum of the butterfly is an integer exact in bf16.
     assert np.abs(x).sum(0).max() <= 256
-    assert llar.butterfly.selftest_ok(x, x.sum(0))
-    assert not llar.butterfly.selftest_ok(x, x[1:].sum(0))
+    assert llar.butterfly.selftest_ok(x, x.sum(0), 16)
+    assert not llar.butterfly.selftest_ok(x, x[1:].sum(0), 16)

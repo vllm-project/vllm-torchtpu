@@ -23,6 +23,12 @@ fewest round trips, at more bytes, which is the right trade while a step's
 latency outweighs its transfer. Mesh indices 2i and 2i + 1 should be the two
 TensorCores of one chip, so the first exchange takes the die-to-die link.
 
+Live rows: only the rows up to the call's live-row count go on the wire when
+it fits a bucket of m / 4 or m / 2 rows (`fold_rows`), with the same adds in
+the same order; they are refolded lane-dense to [m, h * b / m] first, and rows
+from the bucket on come out 0, the zero-tail contract of moe_tp_decode's
+all-reduce too.
+
 The barrier semaphore gets one signal from each partner and from this rank at
 entry, and is waited for all of them before the first remote copy, so every
 partner's receive buffers are live. A partner can only signal its next call's
@@ -46,6 +52,8 @@ from jax.experimental.pallas import tpu as pltpu
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
 _MESH = pl.DeviceIdType.MESH
+# Live-row buckets, as fractions of the padded rows.
+_FOLD_FRACTIONS = (4, 2)
 
 
 def supported(n: int, m: int, h: int, info) -> bool:
@@ -61,58 +69,135 @@ def supported(n: int, m: int, h: int, info) -> bool:
     )
 
 
-def _kernel(x_ref, out_ref, recv, part, send_sem, recv_sem, *, axis: str, n: int):
+def fold_rows(m: int, h: int, lanes: int) -> tuple[int, ...]:
+    """The live-row buckets b, ascending, whose rows refold to whole lanes of
+    an [m, h * b / m] slab (b even: bf16 packs row pairs)."""
+    return tuple(
+        m // f
+        for f in _FOLD_FRACTIONS
+        if m % f == 0 and (m // f) % 2 == 0 and (h * (m // f) // m) % lanes == 0
+    )
+
+
+def bucket_rows(m: int, h: int, lanes: int, live: int) -> int:
+    """The rows a call with `live` live rows reduces; the rest come out 0."""
+    return next((b for b in fold_rows(m, h, lanes) if live <= b), m)
+
+
+def _remote(src, dst, send_sem, recv_sem, peer):
+    copy = pltpu.make_async_remote_copy(
+        src, dst, send_sem, recv_sem, device_id=(peer,), device_id_type=_MESH
+    )
+    copy.start()
+    return copy
+
+
+def _wait_recv(ref, sem) -> None:
+    pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+
+def _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners):
+    """src [m, w] -> res: the sum over every rank, one exchange per partner."""
+    steps = len(partners)
+    cols = pl.ds(0, w)
+    sends = []
+    for s, peer in enumerate(partners):
+        dst = recv.at[s, :, cols]
+        sends.append(_remote(src, dst, send_sem.at[s], recv_sem.at[s], peer))
+        _wait_recv(dst, recv_sem.at[s])
+        total = (src[...].astype(F32) + dst[...].astype(F32)).astype(BF16)
+        if s + 1 < steps:
+            part[s, :, cols] = total
+            src = part.at[s, :, cols]
+        else:
+            res[...] = total.astype(res.dtype)
+    for copy in sends:
+        copy.wait_send()
+
+
+def _kernel(
+    live_ref,
+    x_ref,
+    out_ref,
+    recv,
+    part,
+    send_sem,
+    recv_sem,
+    *stage,
+    axis,
+    n,
+    folds,
+):
+    m, h = x_ref.shape
     steps = n.bit_length() - 1
     me = lax.axis_index(axis)
     partners = [lax.bitwise_xor(me, 1 << s) for s in range(steps)]
     barrier = pltpu.get_barrier_semaphore()
     for d in (me, *partners):
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-    pl.semaphore_wait(barrier, steps + 1)
-    sends = []
-    src = x_ref
-    for s, peer in enumerate(partners):
-        copy = pltpu.make_async_remote_copy(
-            src,
-            recv.at[s],
-            send_sem.at[s],
-            recv_sem.at[s],
-            device_id=(peer,),
-            device_id_type=_MESH,
-        )
-        copy.start()
-        sends.append(copy)
-        pltpu.make_async_copy(recv.at[s], recv.at[s], recv_sem.at[s]).wait_recv()
-        total = (src[...].astype(F32) + recv[s].astype(F32)).astype(BF16)
-        if s + 1 < steps:
-            part[s] = total
-            src = part.at[s]
-        else:
-            out_ref[...] = total.astype(out_ref.dtype)
-    for copy in sends:
-        copy.wait_send()
+
+    def reduce(src, res, w):
+        pl.semaphore_wait(barrier, steps + 1)
+        _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
+
+    def folded(b):
+        # Row r's column block j (width w) travels as row j * b + r.
+        w = h * b // m
+        slab, res = stage[0].at[0, :, pl.ds(0, w)], stage[0].at[1, :, pl.ds(0, w)]
+        for j in range(m // b):
+            slab[j * b : (j + 1) * b, :] = x_ref[:b, j * w : (j + 1) * w]
+        reduce(slab, res, w)
+        out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+        for j in range(m // b):
+            out_ref[:b, j * w : (j + 1) * w] = res[j * b : (j + 1) * b, :]
+
+    live = live_ref[0]
+    lo = None
+    for b in folds:
+        pick = live <= b if lo is None else (live > lo) & (live <= b)
+        pl.when(pick)(functools.partial(folded, b))
+        lo = b
+    full = functools.partial(reduce, x_ref, out_ref, h)
+    if lo is None:
+        full()
+    else:
+        pl.when(live > lo)(full)
 
 
-def all_reduce_call(axis: str, n: int, m: int, h: int):
-    """pallas_call(x bf16 [m, h]) -> x summed over the n ranks of mesh axis
-    `axis`; call under shard_map over that axis. Check `supported` first."""
+def all_reduce_call(
+    axis: str, n: int, m: int, h: int, lanes: int, *, live_rows: bool = True
+):
+    """pallas_call(live int32 [1], x bf16 [m, h]) -> x summed over the n ranks
+    of mesh axis `axis` on rows [0, bucket_rows(m, h, lanes, live)), 0 below;
+    call under shard_map over that axis with `live` the same on every rank.
+    Without `live_rows` it ignores `live` and reduces every row. Check
+    `supported` first."""
     steps = n.bit_length() - 1
     tile = m * h * 2
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    scratch = [
+        pltpu.VMEM((steps, m, h), BF16),
+        pltpu.VMEM((max(steps - 1, 1), m, h), BF16),
+        pltpu.SemaphoreType.DMA((steps,)),
+        pltpu.SemaphoreType.DMA((steps,)),
+    ]
+    folds = fold_rows(m, h, lanes) if live_rows else ()
+    if folds:
+        # the folded slab and its sum
+        scratch.append(pltpu.VMEM((2, m, h), BF16))
+    # in, out, the scratch buffers and two f32 temporaries
+    tiles = 2 + steps + max(steps - 1, 1) + (2 if folds else 0) + 4
     return pl.pallas_call(
-        functools.partial(_kernel, axis=axis, n=n),
+        functools.partial(_kernel, axis=axis, n=n, folds=folds),
         out_shape=jax.ShapeDtypeStruct((m, h), BF16),
-        in_specs=[vmem],
-        out_specs=vmem,
-        scratch_shapes=[
-            pltpu.VMEM((steps, m, h), BF16),
-            pltpu.VMEM((max(steps - 1, 1), m, h), BF16),
-            pltpu.SemaphoreType.DMA((steps,)),
-            pltpu.SemaphoreType.DMA((steps,)),
-        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
         compiler_params=pltpu.CompilerParams(
-            # in, out, the step buffers and two f32 temporaries, twice over
-            vmem_limit_bytes=2 * tile * (2 * steps + 5),
+            vmem_limit_bytes=2 * tile * tiles,
             collective_id=COLLECTIVE_ID,
         ),
         name=f"butterfly_all_reduce-m_{m}-h_{h}-n_{n}",
@@ -128,6 +213,9 @@ def selftest_inputs(n: int, m: int, h: int) -> np.ndarray:
     return (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(np.float32)
 
 
-def selftest_ok(x: np.ndarray, out) -> bool:
-    """One rank's check of an all-reduce of selftest_inputs."""
-    return bool(np.array_equal(np.asarray(out, np.float32), x.sum(0)))
+def selftest_ok(x: np.ndarray, out, rows: int) -> bool:
+    """One rank's check of an all-reduce of selftest_inputs that reduces
+    rows [0, rows)."""
+    want = x.sum(0)
+    want[rows:] = 0
+    return bool(np.array_equal(np.asarray(out, np.float32), want))
