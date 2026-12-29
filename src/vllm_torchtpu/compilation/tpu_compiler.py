@@ -1113,9 +1113,17 @@ class TpuCompilerAdaptor(CompilerInterface):
                     with open(fp_tmp, "w") as f:
                         f.write(fingerprint)
                     os.replace(fp_tmp, path + _FP_SUFFIX)
-                except OSError:
+                except OSError as e:
+                    logger.warning(
+                        "[TpuCompilerAdaptor] Failed to write fingerprint "
+                        "sidecar %s: %s",
+                        path + _FP_SUFFIX,
+                        e,
+                    )
                     with contextlib.suppress(OSError):
                         os.remove(fp_tmp)
+                    with contextlib.suppress(OSError):
+                        os.remove(path + _FP_SUFFIX)
             else:
                 with contextlib.suppress(OSError):
                     os.remove(path + _FP_SUFFIX)
@@ -1392,8 +1400,12 @@ class TpuCompilerAdaptor(CompilerInterface):
                     handle is not None
                     and peer_fp_path is not None
                     and peer_path != peer_fp_path
+                    and fingerprint is not None
+                    and save_path is not None
+                    and peer_artifacts.peer_fingerprint_matches(
+                        save_path, fingerprint, warn=False
+                    )
                 ):
-                    assert save_path is not None
                     peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
         if compiled_fn is None:
@@ -1427,7 +1439,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             if saved and store_path is not None:
                 assert save_path is not None
                 self._link_artifact(save_path, store_path)
-            if saved and peer_fp_path is not None:
+            fp_ready = (
+                saved
+                and save_path is not None
+                and fingerprint is not None
+                and peer_artifacts.peer_fingerprint_matches(
+                    save_path, fingerprint, warn=False
+                )
+            )
+            if peer_fp_path is not None and fp_ready:
                 assert save_path is not None
                 peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
@@ -1437,7 +1457,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
                 assert self.cache_dir is not None
-                if handle is None:
+                if handle is None or not fp_ready:
                     peer_artifacts.mark_failed(self.cache_dir, key, fingerprint)
                 else:
                     peer_artifacts.clear_failed(self.cache_dir, key)

@@ -391,13 +391,14 @@ def replay_from_peer(
                 if peer_fingerprint_matches(p, fingerprint, warn=False)
             ]
         else:
-            # Wait for `.fp` only on paths written during this run; pre-existing
+            # Wait for `.fp` only on paths created or linked during this run
+            # (`st_ctime` updates on `os.link`, unlike `st_mtime`); pre-existing
             # paths without `.fp` fall through to `_claim` instead of timing out.
             def _ready_or_stale(p: str) -> bool:
                 if os.path.exists(p + FP_SUFFIX):
                     return True
                 with contextlib.suppress(OSError):
-                    return os.path.getmtime(p) < PROCESS_START
+                    return os.stat(p).st_ctime < PROCESS_START
                 return False
 
             cur_paths = [p for p in cur_paths if _ready_or_stale(p)]
@@ -500,9 +501,16 @@ def link_artifact(src: str, dst: str) -> bool:
                 os.replace(fp_tmp, dst_fp)
                 with contextlib.suppress(OSError):
                     os.remove(fp_tmp)
-            except OSError:
+            except OSError as e:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Failed to link fingerprint sidecar %s: %s",
+                    dst_fp,
+                    e,
+                )
                 with contextlib.suppress(OSError):
                     os.remove(fp_tmp)
+                with contextlib.suppress(OSError):
+                    os.remove(dst_fp)
         return True
     except Exception as e:
         logger.warning("[TpuCompilerAdaptor] Could not link %s to %s: %s", src, dst, e)

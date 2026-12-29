@@ -2206,8 +2206,10 @@ class TestTpuCompilerCache:
         """Under the static scheduler (`allowed_dirs=None`):
         1. If a fresh peer main path exists before its `.fp` sidecar is written,
            the waiter keeps polling rather than falling back to `_claim`.
-        2. If a peer main path without `.fp` predates `PROCESS_START`, the
-           waiter falls back to `_claim` immediately without timing out."""
+        2. A hard-linked store artifact whose `st_mtime < PROCESS_START` but
+           `st_ctime > PROCESS_START` still polls until `.fp` lands.
+        3. If a peer main path without `.fp` has `st_ctime < PROCESS_START`, the
+           waiter falls back to `_claim` immediately without sleeping."""
         import shutil
 
         import torch
@@ -2233,7 +2235,7 @@ class TestTpuCompilerCache:
 
         # Case 1: fresh main path missing `.fp` -> poll until `.fp` lands.
         monkeypatch.setattr(
-            peer_artifacts, "PROCESS_START", os.path.getmtime(main_path) - 10
+            peer_artifacts, "PROCESS_START", os.stat(main_path).st_ctime - 10
         )
         sleep_calls: list[float] = []
         claim_calls: list[tuple[object, ...]] = []
@@ -2262,23 +2264,107 @@ class TestTpuCompilerCache:
         assert claim_calls == []
         assert len(sleep_calls) == 1
 
-        # Case 2: pre-existing main path older than PROCESS_START without `.fp`
-        # -> claim immediately without polling until timeout.
+        # Case 2: hard-linked store entry carrying old `st_mtime < PROCESS_START`
+        # but fresh `st_ctime > PROCESS_START` -> still polls until `.fp` lands.
+        store_file = str(tmp_path / "store_artifact")
+        shutil.copyfile(main_path, store_file)
+        old_mtime = peer_artifacts.PROCESS_START - 3600
+        os.utime(store_file, (old_mtime, old_mtime))
         os.remove(fp_path)
         shutil.rmtree(peer_fp_dir, ignore_errors=True)
         shutil.rmtree(r1.cache_dir, ignore_errors=True)
         os.makedirs(r1.cache_dir, exist_ok=True)
-        legacy_mtime = peer_artifacts.PROCESS_START - 60
-        os.utime(main_path, (legacy_mtime, legacy_mtime))
+        os.link(store_file, main_path + ".linktmp")
+        os.replace(main_path + ".linktmp", main_path)
+        monkeypatch.setattr(
+            peer_artifacts, "PROCESS_START", os.stat(main_path).st_ctime - 10
+        )
+        assert (
+            os.path.getmtime(main_path)
+            < peer_artifacts.PROCESS_START
+            < os.stat(main_path).st_ctime
+        )
         sleep_calls.clear()
+        write_on_sleep[0] = True
+
+        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_store_link_gap"):
+            fn_store, _ = compile(r1, graph=graph_a)
+
+        assert fn_store() == "entry-from-rank-0"
+        assert compiled == [0]
+        assert claim_calls == []
+        assert len(sleep_calls) == 1
+
+        # Case 3: pre-existing main path with `st_ctime < PROCESS_START` and no `.fp`
+        # -> claim immediately without sleeping until timeout.
+        os.remove(fp_path)
+        shutil.rmtree(peer_fp_dir, ignore_errors=True)
+        shutil.rmtree(r1.cache_dir, ignore_errors=True)
+        os.makedirs(r1.cache_dir, exist_ok=True)
+        monkeypatch.setattr(
+            peer_artifacts, "PROCESS_START", os.stat(main_path).st_ctime + 60
+        )
+
+        def fail_sleep(secs: float) -> None:
+            raise AssertionError("must not sleep on pre-existing artifact without .fp")
+
+        monkeypatch.setattr(peer_artifacts.time, "sleep", fail_sleep)
 
         with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_legacy_no_fp"):
             fn2, _ = compile(r1, graph=graph_a)
 
-        assert sleep_calls == []
         assert len(claim_calls) == 1
         assert compiled == [0, 1]
         assert fn2() == "entry-from-rank-1"
+
+    def test_save_handle_fp_write_error_marks_failed_and_skips_peer_fp(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """If `.fp` write/replace fails with OSError after saving the binary,
+        `_save_handle` logs a warning and removes any stale `.fp`, while
+        keeping `handle` valid for this rank and calling `mark_failed` without
+        linking a stale `peer_fp/` entry."""
+        import copy
+        import logging
+
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+
+        (r0,), compile, _, _ = self._peer_compilers(tmp_path, monkeypatch, n=1)
+        graph_a = torch.fx.symbolic_trace(lambda x: x + 1)
+        graph_b = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
+        compile(r0, graph=graph_a)
+
+        assert r0.cache_dir is not None
+        key = "artifact_bucket"
+        main_path = os.path.join(r0.cache_dir, key)
+        fp_path = main_path + peer_artifacts.FP_SUFFIX
+        wrapped_b, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_b))
+        fp_b = tpu_compiler._graph_fingerprint(wrapped_b)
+        peer_fp_b = peer_artifacts.peer_fp_path(r0.cache_dir, key, fp_b)
+        assert peer_fp_b is not None
+
+        orig_replace = os.replace
+
+        def fail_fp_replace(src, dst):
+            if os.fspath(dst) == fp_path:
+                raise OSError("disk full")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_fp_replace)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            _, handle = compile(r0, graph=graph_b)
+
+        assert handle is not None
+        assert "Failed to write fingerprint sidecar" in caplog.text
+        assert not os.path.exists(fp_path)
+        assert not os.path.exists(peer_fp_b)
+        failed_marker = main_path + peer_artifacts.FAILED_SUFFIX
+        assert os.path.exists(failed_marker)
+        with open(failed_marker) as f:
+            assert f.read() == fp_b
 
     @pytest.mark.parametrize("peer_replay", ["1", None])
     def test_load_refuses_another_ranks_rank_dependent_artifact(
