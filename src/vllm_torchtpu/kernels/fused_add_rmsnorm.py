@@ -54,7 +54,12 @@ def supports(rows: int, hidden: int, max_rows: int) -> bool:
     return rows <= max_rows and row_quant.supports(rows, hidden)
 
 
-def _kernel(x_ref, r_ref, w_ref, y_ref, s_ref, *quant_refs, eps, block):
+def _kernel(x_ref, r_ref, w_ref, *refs, eps, block, write_y):
+    if write_y:
+        y_ref, s_ref, *quant_refs = refs
+    else:
+        # The normed rows only feed the quantization: a VMEM scratch.
+        s_ref, *quant_refs, y_ref = refs
     rows, hidden = x_ref.shape
     chunks = row_quant.lane_chunks(hidden, block)
     for r0 in range(0, rows, block):
@@ -76,20 +81,28 @@ def _kernel(x_ref, r_ref, w_ref, y_ref, s_ref, *quant_refs, eps, block):
             row_quant.quantize_rows_in_kernel(y_ref, rs, chunks, *quant_refs)
 
 
-def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
+def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret, write_y):
     rows, hidden = x.shape
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    out_shape = [jax.ShapeDtypeStruct((rows, hidden), x.dtype)] * 2
-    if quant_dtype is not None:
+    rows_shape = jax.ShapeDtypeStruct((rows, hidden), x.dtype)
+    out_shape = [rows_shape] * (2 if write_y else 1)
+    quant = quant_dtype is not None
+    if quant:
         out_shape += [
             jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
             jax.ShapeDtypeStruct((1, rows), jnp.float32),
         ]
     outs = pl.pallas_call(
-        functools.partial(_kernel, eps=float(eps), block=row_quant.row_block(rows)),
+        functools.partial(
+            _kernel,
+            eps=float(eps),
+            block=row_quant.row_block(rows),
+            write_y=write_y,
+        ),
         out_shape=out_shape,
         in_specs=[vmem] * 3,
         out_specs=[vmem] * len(out_shape),
+        scratch_shapes=[] if write_y else [pltpu.VMEM((rows, hidden), x.dtype)],
         name="fused_add_rmsnorm" if quant_dtype is None else "fused_add_rmsnorm_fp8",
         # The operands are XLA's VMEM buffers; the scoped limit covers the
         # kernel's intermediates (at most 1.6x the input's bytes on tpu7x at
@@ -100,10 +113,10 @@ def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
         ),
         interpret=interpret,
     )(x, residual, weight.reshape(1, hidden).astype(jnp.float32))
-    if quant_dtype is None:
+    if not quant:
         return tuple(outs)
-    y, s, q, scale = outs
-    return y, s, q, scale.reshape(rows, 1)
+    *ys, q, scale = outs
+    return *ys, q, scale.reshape(rows, 1)
 
 
 def _check_operands(x, residual, weight):
@@ -131,7 +144,7 @@ def fused_add_rms_norm(
     bf16 = _check_operands(x, residual, weight)
     if not (bf16 and supports(rows, hidden, max_rows)):
         return reference(x, residual, weight, eps)
-    return _pallas_add_rms_norm(x, residual, weight, eps, None, interpret)
+    return _pallas_add_rms_norm(x, residual, weight, eps, None, interpret, True)
 
 
 def fused_add_rms_norm_fp8(
@@ -142,14 +155,20 @@ def fused_add_rms_norm_fp8(
     quant_dtype: jnp.dtype,
     *,
     max_rows: int,
+    write_y: bool = True,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, ...]:
     """`fused_add_rms_norm` plus the normed rows quantized per row with
-    `quantize_tensor`: ``(normed, new_residual, q [T, H], scale [T, 1] f32)``.
-    Other steps run `reference` and `quantize_tensor` in XLA."""
+    `quantize_tensor`: ``(normed, new_residual, q [T, H], scale [T, 1] f32)``,
+    without ``normed`` when not ``write_y`` (a result nobody reads still costs
+    the call its write to HBM). Other steps run `reference` and
+    `quantize_tensor` in XLA."""
     rows, hidden = x.shape
     bf16 = _check_operands(x, residual, weight)
     if not (bf16 and supports(rows, hidden, max_rows)):
         y, s = reference(x, residual, weight, eps)
-        return y, s, *quantize_tensor(y, quant_dtype)
-    return _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret)
+        ys = (y, s) if write_y else (s,)
+        return *ys, *quantize_tensor(y, quant_dtype)
+    return _pallas_add_rms_norm(
+        x, residual, weight, eps, quant_dtype, interpret, write_y
+    )

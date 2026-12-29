@@ -115,3 +115,26 @@ def test_fp8_variant_quantizes_its_normed_rows(t, max_rows):
     np.testing.assert_array_equal(_bits(q), _bits(q_ref))
     np.testing.assert_array_equal(_bits(scale), _bits(scale_ref))
     assert float(scale[1, 0]) == 1.0
+
+
+@pytest.mark.parametrize("t,max_rows", [(16, 64), (64, 64), (24, 64)])
+def test_fp8_variant_without_normed_rows(t, max_rows):
+    """`write_y=False` returns the residual, rows and scales of the full
+    variant bit for bit, on the Pallas and the XLA path alike."""
+    x, r, w = _inputs(t, t, 2048)
+    full = kernel.fused_add_rms_norm_fp8(
+        x, r, w, _EPS, jnp.float8_e4m3fn, max_rows=max_rows, interpret=True
+    )
+    part = kernel.fused_add_rms_norm_fp8(
+        x,
+        r,
+        w,
+        _EPS,
+        jnp.float8_e4m3fn,
+        max_rows=max_rows,
+        write_y=False,
+        interpret=True,
+    )
+    assert len(part) == 3
+    for got, want in zip(part, full[1:]):
+        np.testing.assert_array_equal(_bits(got), _bits(want))

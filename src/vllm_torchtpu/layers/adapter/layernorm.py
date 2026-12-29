@@ -108,11 +108,13 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
                     eps, envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS
                 )
             if envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS:
-                self.fused_add_fp8_op = (
-                    fused_add_rmsnorm_op.build_fused_add_rmsnorm_fp8_op(
-                        eps, envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS
+                # Keyed by write_y: the op without the normed rows.
+                self.fused_add_fp8_op = {
+                    write_y: fused_add_rmsnorm_op.build_fused_add_rmsnorm_fp8_op(
+                        eps, envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS, write_y
                     )
-                )
+                    for write_y in (False, True)
+                }
 
     def forward_native(
         self,
@@ -160,7 +162,7 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
                 return None, self(x), x
             return None, *self(x, residual)
         shape = x.shape
-        y, residual, q, scale = self.fused_add_fp8_op(
+        *ys, residual, q, scale = self.fused_add_fp8_op[write_y](
             x.reshape(-1, shape[-1]),
             residual.reshape(-1, shape[-1]),
             self._get_f32_weight(),
@@ -174,7 +176,7 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
             orig_shape=shape,
             quant_key=key,
         )
-        return qa, y.view(shape) if write_y else None, residual.view(shape)
+        return qa, ys[0].view(shape) if write_y else None, residual.view(shape)
 
 
 @CustomOp.register_oot(name="RMSNormGated")
