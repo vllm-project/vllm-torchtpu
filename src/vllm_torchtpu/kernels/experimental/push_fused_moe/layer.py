@@ -197,6 +197,15 @@ def decode_step_rows(rows, *, singleton, decode_combine):
 FUSED_PAIR_TABLES_MAX_PAIRS = 2 * 128
 
 
+def arrival_rows(pairs, e_total, tight=False):
+    """Rows of a shard's arrival buffer: its routed pairs plus each expert
+    run's padding to a ROWBLK multiple. Only experts that receive rows pad, so
+    at most min(pairs, e_total) runs do; `tight` sizes the buffer by that
+    (a VMEM buffer), else by every expert padding (the HBM one)."""
+    runs = min(pairs, e_total) if tight else e_total
+    return align_up(pairs + (ROWBLK - 1) * runs, ROWBLK)
+
+
 def _exchange_layout(t_local, topk, e_total, quantized):
     """(scale offset, count offset, width) of the flat routing payload: v2's
     layout with the width padded to EXCHANGE_WIDTH_ALIGN."""
@@ -229,6 +238,7 @@ def _combine_arrivals_fs(
     fold=None,
     routes=None,
     tables=None,
+    vmem_arrivals=False,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
@@ -245,7 +255,11 @@ def _combine_arrivals_fs(
     With `fold`, the decode combine takes fold's keep as `routes`.
     `tables`: the decode combine's packed table (the fused push
     kernel's: arrival rows, sublanes, lanes), in place of `pos` and
-    `mirror_pos`."""
+    `mirror_pos`; or the tables the push kernel hands in SMEM
+    (combine_smem): (that table, weights, keep flags), in place of those,
+    `topk_weights` and the keep flags.
+    `vmem_arrivals`: with such tables, `arrivals` and `arrival_scales` are
+    the push kernel's VMEM outputs, read in place by the combine."""
     t_local, topk = topk_weights.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -268,6 +282,8 @@ def _combine_arrivals_fs(
             out_dtype=out_dtype,
             out_scale=None if fold is None else fold[2],
             packed=tables is not None,
+            smem_tables=isinstance(tables, tuple),
+            vmem_arrivals=vmem_arrivals,
         )
         if fold is not None:
             # The kernel zeroes the tokens that do not route: fold's keep.
@@ -956,6 +972,8 @@ def fused_ep_moe_push(
     done_dispatches = done_starts_gate_half and bool(push_kernel.DONE_DISPATCHES)
     early_rows = done_dispatches and bool(push_kernel.EARLY_FIRST_ROWS)
     stages_down = done_starts_gate_half and bool(push_kernel.DONE_STAGES_SHARED_DOWN)
+    combine_smem = bool(fused_pairs and push_kernel.COMBINE_TABLES_IN_SMEM)
+    vmem_arrivals = combine_smem and bool(push_kernel.COMBINE_ARRIVALS_IN_VMEM)
 
     def expert_kernel(fused, tables_in_hbm=False, shared_down=None, w1_prefetch=False):
         return build_push_moe_kernel(
@@ -999,6 +1017,8 @@ def fused_ep_moe_push(
             w1_prefetch=w1_prefetch,
             handed_dispatch=w1_prefetch and done_dispatches,
             early_first_rows=w1_prefetch and done_dispatches and early_rows,
+            combine_smem=combine_smem and fused,
+            vmem_arrivals=vmem_arrivals and fused,
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1535,7 +1555,7 @@ def fused_ep_moe_push(
             kernel_tables = tuple(
                 t.T for t in (*block_tables[:3], block_tables[5], row_tables[0])
             )
-        recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+        recv_rows = arrival_rows(t_local * topk, e_total, vmem_arrivals and fused)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
         arrivals, arrival_scales, *combine_tables = kfn(
@@ -1559,6 +1579,9 @@ def fused_ep_moe_push(
             pair_inputs=pair_inputs,
             shared_down_inputs=(
                 None if shared_down is None else (*shared_out, *shared_down)
+            ),
+            combine_inputs=(
+                (topk_weights, row_routes) if fused and combine_smem else None
             ),
         )
         if shared_down is not None:
@@ -1637,7 +1660,15 @@ def fused_ep_moe_push(
             decode=decode_combine,
             fold=fold,
             routes=row_routes.reshape(-1),
-            tables=combine_tables[0] if combine_tables else None,
+            # The packed table, or (combine_smem) the three handed in SMEM.
+            tables=(
+                None
+                if not combine_tables
+                else tuple(combine_tables)
+                if combine_smem
+                else combine_tables[0]
+            ),
+            vmem_arrivals=vmem_arrivals and bool(combine_tables),
         )
         if fold is None:
             combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
@@ -1687,7 +1718,7 @@ def fused_ep_moe_push(
         tables, pair_operands, q_sorted, slab, *shared_out = lax.optimization_barrier(
             (tables, pair_operands, q_sorted, dispatch[0]) + shared_out
         )
-        recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+        recv_rows = arrival_rows(t_local * topk, e_total, vmem_arrivals)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
         kernel = expert_kernel(True, True, w1_prefetch=w1_prefetched is not None)
@@ -1711,6 +1742,7 @@ def fused_ep_moe_push(
             slab=slab,
             pair_inputs=pair_operands + (dispatch[1],),
             w1_prefetched=w1_prefetched,
+            combine_inputs=(topk_weights, row_routes) if combine_smem else None,
         )
         return combine_out(
             arrivals,
@@ -2138,6 +2170,8 @@ def fused_ep_moe_push(
         done_dispatches,
         early_rows,
         stages_down,
+        combine_smem,
+        vmem_arrivals,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

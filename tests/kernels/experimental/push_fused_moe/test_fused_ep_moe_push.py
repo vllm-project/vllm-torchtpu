@@ -766,7 +766,7 @@ def test_exchange_done_in_the_shared_gate_up_is_bit_exact(
     # The handover applies where the halves are split, and only there.
     for handover, tag in arms.items():
         compiled = run.lower(x, gating, True, True, handover).compile().as_text()
-        built = re.search(re.escape(tag) + r"[./]", compiled) is not None
+        built = re.search(re.escape(tag) + r"(_cs)?(_va)?[./]", compiled) is not None
         assert built == (logical is not None)
 
 
@@ -1595,6 +1595,68 @@ def test_served_dims_staged_shared_down_is_bit_exact(busy, rows, monkeypatch):
     for staged in (False, True):
         compiled = run.lower(x, gating, weights, staged).compile().as_text()
         assert ("fp8_down_resident" in compiled) == staged
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize(
+    "busy,live",
+    [(1, 6), (3, 6), (EP, 6), (EP, None)],
+    ids=["one_busy", "three_busy", "all_busy", "all_rows"],
+)
+def test_served_dims_combine_tables_in_smem_are_bit_exact(
+    busy, live, rows, monkeypatch
+):
+    """At the served decode layer the expert kernel handing the decode
+    combine its packed table, routing weights and keep flags in SMEM
+    (kernel.COMBINE_TABLES_IN_SMEM), with the arrivals in HBM or in VMEM
+    (kernel.COMBINE_ARRIVALS_IN_VMEM), gives the layer's output bit for bit,
+    the bucket's padding rows (keep 0) included. `live` None routes every row
+    of the bucket, which fills the arrival buffer to near its tight bound
+    (one ROWBLK pad per receiving expert)."""
+    from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as pk
+
+    g_local, topk = 48, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 141, e_total=e_total)
+    tokens = EP * rows
+    x, _ = _inputs(mesh, 142, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=tokens)
+    rng = np.random.default_rng(143)
+    g = np.full((tokens, e_total), -np.inf, np.float32)
+    live = rows if live is None else live
+    for r in range(EP - busy, EP):
+        g[r * rows : r * rows + live] = rng.normal(0, 1, (live, e_total))
+    gating = jax.device_put(g, NamedSharding(mesh, P(AXIS)))
+    common = dict(
+        topk=topk, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, onehot_scale_slab=True, light_prepush=2,
+        single_barrier=True, split_exchange=True, fused_pair_tables=True,
+        pair_kernel=True, exchange_done_in_shared=True, decode_combine=True,
+        shared_expert=_shared_expert_weights(mesh, 144), shared_limit=10.0,
+        shared_output_scale=1.5, shared_chip_pairs=mesh_chip_groups(mesh),
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+    )  # fmt: skip
+
+    def layer(x, gating, weights, smem, vmem):
+        # Read when the layer is traced.
+        monkeypatch.setattr(pk, "COMBINE_TABLES_IN_SMEM", smem)
+        monkeypatch.setattr(pk, "COMBINE_ARRIVALS_IN_VMEM", vmem)
+        return fused_ep_moe_push(x, *weights, gating, **common)
+
+    run = jax.jit(layer, static_argnums=(3, 4), compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, weights, False, False))
+    for vmem in (False, True):
+        got = np.asarray(run(x, gating, weights, True, vmem))
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+        compiled = run.lower(x, gating, weights, True, vmem).compile().as_text()
+        tag = "_pk_sm" + ("_va" if vmem else "")
+        assert re.search(f"moe_combine_decode_t{rows}_k6_add{tag}[./]", compiled)
 
 
 @pytest.mark.parametrize("sc_prepush,dispatch_ahead", [(2, 1), (2, 25), (1, 25)])

@@ -142,6 +142,13 @@ EARLY_FIRST_ROWS = True
 # VMEM past itself leave XLA no room to stage that weight in the full decode
 # program.
 DONE_STAGES_SHARED_DOWN = True
+# Where the expert kernel builds the decode combine's packed table (pair_tables),
+# it hands it, the routing weights and the routed-token flags to the combine in
+# SMEM (build option combine_smem), so the combine scalar-prefetches nothing.
+COMBINE_TABLES_IN_SMEM = True
+# With them, the arrival rows and their scale mirror land in VMEM outputs of the
+# expert kernel (build option vmem_arrivals) that the combine reads in place.
+COMBINE_ARRIVALS_IN_VMEM = True
 
 
 def splits_gate_up(weight_format, inter, logical_intermediate_size):
@@ -355,6 +362,8 @@ def _build_push_moe_kernel(
     w1_prefetch=False,
     handed_dispatch=False,
     early_first_rows=False,
+    combine_smem=False,
+    vmem_arrivals=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -475,6 +484,14 @@ def _build_push_moe_kernel(
     `early_first_rows`, with `handed_dispatch`: visit 0's rows, which came
     with that window, are loaded while the scale slab is built, and only
     their scale window after it.
+    `combine_smem`, with `pair_tables`: the packed combine table is an SMEM
+    output, followed by two more, the routing weights [t_local * topk] f32
+    and the routed-token flags [t_local] i32 that the call takes as
+    `combine_inputs` (in VMEM) and copies through: the decode combine's
+    scalar-indexed operands, handed to it in SMEM (smem_tables).
+    `vmem_arrivals`, with `combine_smem`: the arrival rows and their scale
+    mirror are VMEM outputs, which every result transport writes (the peers'
+    remote copies included) and the decode combine reads in place.
     """
     if dispatch_ahead < 1:
         raise ValueError(
@@ -530,6 +547,10 @@ def _build_push_moe_kernel(
     split_gate_up = splits_gate_up(weight_format, inter, logical_intermediate_size)
     if early_first_rows and not handed_dispatch:
         raise ValueError("early_first_rows comes with handed_dispatch")
+    if combine_smem and pair_tables is None:
+        raise ValueError("combine_smem comes with pair_tables")
+    if vmem_arrivals and not combine_smem:
+        raise ValueError("vmem_arrivals comes with combine_smem")
     if handed_dispatch and not w1_prefetch:
         raise ValueError("handed_dispatch comes with w1_prefetch")
     if w1_prefetch and not (tables_in_hbm and split_gate_up):
@@ -1017,6 +1038,11 @@ def _build_push_moe_kernel(
         if shared_down is not None:
             # (hq, hs, w2, s2): the shared expert's intermediate and down weight.
             sd_hbm = [next(it) for _ in range(4)]
+        if combine_smem:
+            # The combine's routing weights [t_local * topk] and routed-token
+            # flags [t_local], in VMEM (where XLA builds them), copied through
+            # to its SMEM operands.
+            cw_in = [next(it) for _ in range(2)]
         recv_hbm = next(it)
         rscl_hbm = next(it)
         # A `push_from_vmem` build writes neither of these: they stay operands
@@ -1031,6 +1057,7 @@ def _build_push_moe_kernel(
             # The decode combine's tables (_build_combine_decode_kernel's
             # packed form): rows 0-2 = arrival row, mirror sublane, lane.
             ctab_o = next(it)
+            cw_o = [next(it) for _ in range(2)] if combine_smem else []
         if shared_down is not None:
             sd_out = next(it)
         if w1_prefetch:
@@ -1092,6 +1119,7 @@ def _build_push_moe_kernel(
             slab_vm = next(it)
             ctab_vm = next(it)
             pt_sem = next(it)
+            cw_sem = next(it) if combine_smem else None
         if tables_in_hbm:
             tab_src = iter(tab_hbm) if w1_prefetch else it
             visit_sm, counts_sm = (next(tab_src) for _ in tab_first)
@@ -1239,6 +1267,14 @@ def _build_push_moe_kernel(
             # Behind the first weight copies on the wire.
             for c in pt_copies():
                 c.start()
+        # Waited only after the visits, on a semaphore of their own.
+        cw_copies = (
+            [pltpu.make_async_copy(src, dst, cw_sem) for src, dst in zip(cw_in, cw_o)]
+            if combine_smem
+            else []
+        )
+        for c in cw_copies:
+            c.start()
 
         def dispatch_issue(lo_v, hi_v):
             """Push the (dest, expert) segments of visit positions [lo_v,
@@ -2414,13 +2450,16 @@ def _build_push_moe_kernel(
             for f, field in enumerate(fields):
                 for c in range(field.shape[0]):
                     ctab_vm[pl.ds((f * field.shape[0] + c) * 128, 128)] = field[c, :]
-            # Straight to HBM, where the combine's scalar prefetch reads it
-            # (a VMEM output is staged by XLA in a synchronous copy instead).
+            # To HBM, where the combine's scalar prefetch reads it (a VMEM
+            # output is staged by XLA in a synchronous copy instead), or to
+            # the SMEM output the combine takes as it is (combine_smem).
             ctab_copy = pltpu.make_async_copy(ctab_vm, ctab_o, pt_sem)
             ctab_copy.start()
         drain_transport()
         if fused_tables:
             ctab_copy.wait()
+        for c in cw_copies:
+            c.wait()
         if tail_barrier:
             _all_pairs_barrier(ep)
 
@@ -2450,6 +2489,15 @@ def _build_push_moe_kernel(
     )
     w1_operand_bytes = (
         host.array_vmem_bytes(*w1_slots, pltpu.get_tpu_info()) if w1_prefetch else 0
+    )
+    # With combine_smem the combine's weights and keep flags are VMEM operands.
+    cw_operand_bytes = (
+        sum(
+            host.array_vmem_bytes((n,), dtype, pltpu.get_tpu_info())
+            for n, dtype in ((pt_t * pt_k, jnp.float32), (pt_t, jnp.int32))
+        )
+        if combine_smem
+        else 0
     )
     scratch = (
         [
@@ -2523,6 +2571,8 @@ def _build_push_moe_kernel(
             pltpu.VMEM((ctab_words,), jnp.int32),  # ctab_vm
             pltpu.SemaphoreType.DMA,  # pt_sem
         ]
+        if combine_smem:
+            scratch.append(pltpu.SemaphoreType.DMA)  # cw_sem
     n_tab_inputs = 0
     if tables_in_hbm:
         tab_shapes = tab_first + tab_rest
@@ -2570,12 +2620,21 @@ def _build_push_moe_kernel(
         # contrib and cscl are sized for the no-drop worst case.
         contrib_rows = ragged_rows_alloc
         wire = form.wire_dtype
-        out_shape = [
-            jax.ShapeDtypeStruct((recv_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
-            jax.ShapeDtypeStruct(
+        arrival_shapes = (
+            ((recv_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
+            (
                 (host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m), tile_m),
                 jnp.float32,
             ),
+        )
+        arrivals_bytes = (
+            sum(host.array_vmem_bytes(*a, pltpu.get_tpu_info()) for a in arrival_shapes)
+            if vmem_arrivals
+            else 0
+        )
+        arrival_struct = pltpu.VMEM if vmem_arrivals else jax.ShapeDtypeStruct
+        out_shape = [
+            *(arrival_struct(*a) for a in arrival_shapes),
             jax.ShapeDtypeStruct((contrib_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
             jax.ShapeDtypeStruct(
                 (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m),
@@ -2585,8 +2644,15 @@ def _build_push_moe_kernel(
                 (ragged_rows_alloc, lane_blocks, HIDDEN_LANE_BLOCK), form.act_dtype
             ),
         ]
-        out_specs = [hbm] * len(out_shape)
-        if fused_tables:
+        out_specs = [vmem if vmem_arrivals else hbm] * 2 + [hbm] * (len(out_shape) - 2)
+        if fused_tables and combine_smem:
+            out_shape += [
+                pltpu.SMEM((ctab_words,), jnp.int32),
+                pltpu.SMEM((pt_t * pt_k,), jnp.float32),
+                pltpu.SMEM((pt_t,), jnp.int32),
+            ]
+            out_specs += [smem] * 3
+        elif fused_tables:
             out_shape += [jax.ShapeDtypeStruct((ctab_words,), jnp.int32)]
             out_specs += [hbm]
         if shared_down is not None:
@@ -2626,6 +2692,8 @@ def _build_push_moe_kernel(
             f"{'_w1p' if w1_prefetch else ''}"
             f"{'_hd' if handed_dispatch else ''}"
             f"{'_er' if early_first_rows else ''}"
+            f"{'_cs' if combine_smem else ''}"
+            f"{'_va' if vmem_arrivals else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(
@@ -2637,7 +2705,8 @@ def _build_push_moe_kernel(
                 + [hbm] * (n_tables_after - n_tab_inputs)
                 + [sem] * fused_tables
                 + ([vmem, sem, sem] if w1_prefetch else [])
-                + [sem] * handed_dispatch,
+                + [sem] * handed_dispatch
+                + [vmem] * (2 * combine_smem),
                 out_specs=out_specs,
                 scratch_shapes=tuple(scratch),
                 grid=(),
@@ -2665,7 +2734,10 @@ def _build_push_moe_kernel(
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
                 # The gate/up slots, an operand here, sit in VMEM beside it.
-                vmem_limit_bytes=host.vmem_limit() - w1_operand_bytes,
+                vmem_limit_bytes=host.vmem_limit()
+                - w1_operand_bytes
+                - cw_operand_bytes
+                - arrivals_bytes,
                 # Bounds checks cost time and change no computed value; so do
                 # the exit checks of its ~70 DMA semaphores, a serial run of
                 # flag reads after the body on every call.
@@ -2697,6 +2769,7 @@ def _build_push_moe_kernel(
         pair_inputs=None,
         shared_down_inputs=None,
         w1_prefetched=None,
+        combine_inputs=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
@@ -2741,6 +2814,8 @@ def _build_push_moe_kernel(
             raise ValueError("shared_down_inputs come with a shared_down build")
         if w1_prefetch != (w1_prefetched is not None):
             raise ValueError("w1_prefetched comes with a w1_prefetch build")
+        if combine_smem != (combine_inputs is not None):
+            raise ValueError("combine_inputs come with a combine_smem build")
         for operand, present, what in (
             (act_scales, has_act_scale and not fused_tables, "activation row scale"),
             (w1s, has_scales, "gate/up weight scale table"),
@@ -2808,6 +2883,16 @@ def _build_push_moe_kernel(
                 )
             ),
             *(w1_prefetched or ()),
+            *(
+                ()
+                if combine_inputs is None
+                else (
+                    pltpu.with_memory_space_constraint(
+                        a.reshape(-1).astype(t), pltpu.VMEM
+                    )
+                    for a, t in zip(combine_inputs, (jnp.float32, jnp.int32))
+                )
+            ),
         )
         if w1_prefetch:
             res = res[:-1]  # the gate/up slots, dead past the call
@@ -3241,6 +3326,8 @@ def _build_combine_decode_kernel(
     out_dtype,
     out_scale=None,
     packed=False,
+    smem_tables=False,
+    vmem_arrivals=False,
 ):
     """out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]], for a
     decode step's few tokens.
@@ -3262,7 +3349,21 @@ def _build_combine_decode_kernel(
 
     `packed`: pos, sub and lane arrive as one table (the fused push kernel's,
     combine_table_words), one scalar prefetch for the three.
+
+    `smem_tables`, with `packed`: the packed table, the weights and the keep
+    flags are SMEM operands (the push kernel's combine_smem outputs) rather
+    than scalar prefetches, so nothing is copied before the body.
+
+    `vmem_arrivals`, with `smem_tables`: the arrival rows and their scale
+    mirror are VMEM operands (the push kernel's vmem_arrivals outputs) read in
+    place: no DMA at all, so nothing the call does waits behind another
+    transfer on the HBM queues (XLA starts the next layer's weight prefetch
+    beside the combine).
     """
+    if smem_tables and not packed:
+        raise ValueError("smem_tables comes with packed")
+    if vmem_arrivals and not smem_tables:
+        raise ValueError("vmem_arrivals comes with smem_tables")
     n = t_local * topk
     field_words = combine_table_words(t_local, topk) // 3
     gt = COMBINE_GROUP
@@ -3271,13 +3372,16 @@ def _build_combine_decode_kernel(
 
     def kernel(*refs):
         if packed:
-            tab_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
+            tab_sm, tw_sm, keep_sm, scales_ref, arr_ref, *refs = refs
             pos_sm, sub_sm, lane_sm = (
                 _TableSlice(tab_sm, f * field_words) for f in range(3)
             )
         else:
-            pos_sm, sub_sm, lane_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
-        if fold:
+            pos_sm, sub_sm, lane_sm, tw_sm, keep_sm, scales_ref, arr_ref, *refs = refs
+        if vmem_arrivals:
+            add_ref = refs.pop(0) if fold else None
+            out_ref, tile_vm, kept_sm, pad_sm = refs
+        elif fold:
             add_ref, out_ref, rows_vm, scl_sm, tile_vm, kept_sm, pad_sm, sems = refs
         else:
             out_ref, rows_vm, scl_sm, tile_vm, kept_sm, pad_sm, sems = refs
@@ -3295,10 +3399,10 @@ def _build_combine_decode_kernel(
                 j = i * topk + k
                 # Alternate queues by slot, as the pipelined combine does.
                 pltpu.make_async_copy(
-                    arr_hbm.at[pos_sm[j]], rows_vm.at[k * t_local + i], sems.at[0]
+                    arr_ref.at[pos_sm[j]], rows_vm.at[k * t_local + i], sems.at[0]
                 ).start(priority=k % 2)
                 pltpu.make_async_copy(
-                    scales_hbm.at[pl.ds(sub_sm[j], 1)],
+                    scales_ref.at[pl.ds(sub_sm[j], 1)],
                     scl_sm.at[pl.ds(j, 1)],
                     sems.at[1],
                 ).start()
@@ -3321,18 +3425,34 @@ def _build_combine_decode_kernel(
         # issues every token's scalar work, and a guarded reduce body adds
         # its branches to every routed token.
         kept = lax.fori_loop(0, t_local, compact, jnp.int32(0))
-        lax.fori_loop(0, kept, start, jnp.int32(0))
-        # The kept count, waited as a sum of static powers of two.
-        for b in reversed(range(t_local.bit_length())):
-            pl.when((kept & (1 << b)) != 0)(functools.partial(wait_tokens, 1 << b))
+        if not vmem_arrivals:
+            lax.fori_loop(0, kept, start, jnp.int32(0))
+            # The kept count, waited as a sum of static powers of two.
+            for b in reversed(range(t_local.bit_length())):
+                pl.when((kept & (1 << b)) != 0)(functools.partial(wait_tokens, 1 << b))
+        lane_ids = lax.broadcasted_iota(jnp.int32, (1, mirror_lanes), 1)
+
+        def coefficient(j):
+            if not vmem_arrivals:
+                return scl_sm[j, lane_sm[j]] * tw_sm[j]
+            # The pair's scale out of its mirror sublane: the one lane kept,
+            # the rest -inf, so the max is that scale exactly.
+            sub = scales_ref[pl.ds(sub_sm[j], 1), :]
+            scale = jnp.max(
+                jnp.where(lane_ids == lane_sm[j], sub, -jnp.inf), axis=1, keepdims=True
+            )
+            return scale * tw_sm[j]
+
+        def row(i, k):
+            if vmem_arrivals:
+                return arr_ref[pos_sm[i * topk + k]]
+            return rows_vm[k * t_local + i]
 
         def reduce_token(c, carry):
             i = kept_sm[c]
             acc = None
             for k in range(topk):
-                j = i * topk + k
-                c_val = scl_sm[j, lane_sm[j]] * tw_sm[j]
-                term = rows_vm[k * t_local + i].astype(jnp.float32) * c_val
+                term = row(i, k).astype(jnp.float32) * coefficient(i * topk + k)
                 acc = term if acc is None else acc + term
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
             return carry
@@ -3349,23 +3469,36 @@ def _build_combine_decode_kernel(
                 rows = fold_scaled_add(rows, add_ref[pl.ds(g * gt, gt)], out_scale)
             out_ref[pl.ds(g * gt, gt)] = rows
 
-    rows_bytes = n * lane_blocks * HIDDEN_LANE_BLOCK * jnp.dtype(wire_dtype).itemsize
+    arrivals_space = pltpu.MemorySpace.VMEM if vmem_arrivals else pltpu.MemorySpace.HBM
+    rows_bytes = (
+        0
+        if vmem_arrivals
+        else n * lane_blocks * HIDDEN_LANE_BLOCK * jnp.dtype(wire_dtype).itemsize
+    )
     tile_bytes = t_local * hidden * jnp.dtype(out_dtype).itemsize
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3 if packed else 5,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2
+            num_scalar_prefetch=0 if smem_tables else 3 if packed else 5,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.SMEM)]
+            * (3 * smem_tables)
+            + [pl.BlockSpec(memory_space=arrivals_space)] * 2
             + [pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)] * fold,
             out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
             scratch_shapes=(
-                pltpu.VMEM((n, lane_blocks, HIDDEN_LANE_BLOCK), wire_dtype),
-                pltpu.SMEM((n, mirror_lanes), jnp.float32),
+                ()
+                if vmem_arrivals
+                else (
+                    pltpu.VMEM((n, lane_blocks, HIDDEN_LANE_BLOCK), wire_dtype),
+                    pltpu.SMEM((n, mirror_lanes), jnp.float32),
+                )
+            )
+            + (
                 pltpu.VMEM((t_local, lane_blocks, HIDDEN_LANE_BLOCK), out_dtype),
                 pltpu.SMEM((t_local,), jnp.int32),
                 pltpu.SMEM((t_local,), jnp.int32),
-                pltpu.SemaphoreType.DMA((2,)),
-            ),
+            )
+            + (() if vmem_arrivals else (pltpu.SemaphoreType.DMA((2,)),)),
             grid=(),
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
@@ -3378,11 +3511,28 @@ def _build_combine_decode_kernel(
         ),
         name=f"moe_combine_decode_t{t_local}_k{topk}"
         + ("_add" if fold else "")
-        + ("_pk" if packed else ""),
+        + ("_pk" if packed else "")
+        + ("_sm" if smem_tables else "")
+        + ("_va" if vmem_arrivals else ""),
     )
 
     # One jit around the call: the HBM pins below are only for the pallas_call
     # to read, and an eager shard_map would hand them to other primitives.
+    @jax.jit
+    def smem_call(tables, arrival_scales, arrivals, *addend):
+        return call(
+            *tables,
+            *(
+                (arrival_scales, arrivals)
+                if vmem_arrivals
+                else (
+                    pltpu.with_memory_space_constraint(arrival_scales, pltpu.HBM),
+                    pltpu.with_memory_space_constraint(arrivals, pltpu.HBM),
+                )
+            ),
+            *addend,
+        )
+
     @jax.jit
     def pinned_call(*args):
         n_tab = 1 if packed else 3
@@ -3408,11 +3558,20 @@ def _build_combine_decode_kernel(
     def fn(
         arrivals, arrival_scales, scl, topk_weights, pos, keep, addend=None, tables=None
     ):
-        """`tables`: a packed build's table in place of `pos` and `scl`."""
+        """`tables`: a packed build's table in place of `pos` and `scl`; an
+        smem_tables build's (table, weights, keep), in place of `pos`, `scl`,
+        `topk_weights` and `keep`."""
         if fold != (addend is not None):
             raise ValueError("the addend goes with out_scale, and only with it")
         if packed != (tables is not None):
             raise ValueError("a packed build takes the packed tables, and only it")
+        if smem_tables:
+            return smem_call(
+                tuple(tables),
+                arrival_scales.astype(jnp.float32),
+                arrivals,
+                *(() if addend is None else (addend,)),
+            )
         if packed:
             idx = (tables,)
         else:
