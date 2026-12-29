@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import vllm.model_executor.layers.vocab_parallel_embedding as vpe
 
@@ -31,7 +32,7 @@ _BOUNDS = (
 
 
 def test_int32_shard_bounds_mask_int32_ids_as_int64_bounds_do():
-    """The patch registers shard bounds as int32 buffers and keeps ids int32."""
+    """get_masked_input_and_mask produces matching int32 output with int32 bounds."""
     vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
     indices = SimpleNamespace(
         org_vocab_start_index=7760,
@@ -64,48 +65,34 @@ def test_int32_shard_bounds_mask_int32_ids_as_int64_bounds_do():
     ]
 
 
-def test_patched_embedding_registers_int32_shard_bounds():
+def test_patched_embedding_registers_int32_shard_bounds(monkeypatch):
     vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
-
-    class _DummyEmbed(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.shard_indices = SimpleNamespace(
-                org_vocab_start_index=0,
-                org_vocab_end_index=31040,
-                num_org_vocab_padding=0,
-                added_vocab_start_index=248320,
-                added_vocab_end_index=248320,
-            )
-
-    mod = _DummyEmbed()
+    shard_indices = SimpleNamespace(
+        org_vocab_start_index=0,
+        org_vocab_end_index=31040,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=248320,
+        added_vocab_end_index=248320,
+    )
     fake_self = torch.nn.Module()
-    fake_self.shard_indices = mod.shard_indices
-    with patch.object(vpe, "VocabParallelEmbedding", vpe.VocabParallelEmbedding):
-        orig_cls_init = vpe.VocabParallelEmbedding.__init__
-        orig_flag = getattr(
-            vpe.VocabParallelEmbedding, "_tpu_vocab_parallel_embedding_patch", False
-        )
-        try:
-            delattr(vpe.VocabParallelEmbedding, "_tpu_vocab_parallel_embedding_patch")
-            vpe.VocabParallelEmbedding.__init__ = lambda self, *a, **kw: setattr(
-                self, "shard_indices", mod.shard_indices
-            )
-            vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
-            vpe.VocabParallelEmbedding.__init__(fake_self)
-        finally:
-            vpe.VocabParallelEmbedding.__init__ = orig_cls_init
-            if orig_flag:
-                vpe.VocabParallelEmbedding._tpu_vocab_parallel_embedding_patch = (
-                    orig_flag
-                )
+    monkeypatch.setattr(
+        vpe.VocabParallelEmbedding,
+        "__init__",
+        lambda self, *a, **kw: setattr(self, "shard_indices", shard_indices),
+    )
+    monkeypatch.delattr(
+        vpe.VocabParallelEmbedding, "_tpu_vocab_parallel_embedding_patch"
+    )
+    vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
+    vpe.VocabParallelEmbedding.__init__(fake_self)
     for name in _BOUNDS:
         buf = getattr(fake_self, name)
         assert buf.dtype == torch.int32, f"{name} has dtype {buf.dtype}"
         assert name not in fake_self.state_dict()
 
 
-def test_patched_embedding_honors_reduce_results_false():
+@pytest.mark.parametrize("reduce_results", [False, True])
+def test_patched_embedding_honors_reduce_results(reduce_results: bool):
     vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
     indices = SimpleNamespace(
         org_vocab_start_index=0,
@@ -122,7 +109,7 @@ def test_patched_embedding_honors_reduce_results_false():
 
     embed = torch.nn.Module()
     embed.tp_size = 2
-    embed.reduce_results = False
+    embed.reduce_results = reduce_results
     embed.weight = weight
     embed.shard_indices = indices
     embed.quant_method = _FakeQM()
@@ -132,11 +119,20 @@ def test_patched_embedding_honors_reduce_results_false():
         )
 
     ids = torch.tensor([1, 5], dtype=torch.int32)
+    reduced_sentinel = torch.full((2, 3), 99.0)
     with patch(
         "vllm.distributed.tensor_model_parallel_all_reduce",
-        side_effect=AssertionError("all_reduce should not be called"),
-    ):
+        return_value=reduced_sentinel,
+    ) as all_reduce:
         out = vpe.VocabParallelEmbedding.forward(embed, ids)
     assert out.shape == (2, 3)
-    assert torch.equal(out[0], weight[1])
-    assert torch.equal(out[1], torch.zeros(3))
+    if reduce_results:
+        all_reduce.assert_called_once()
+        arg = all_reduce.call_args.args[0]
+        assert torch.equal(arg[0], weight[1])
+        assert torch.equal(arg[1], torch.zeros(3))
+        assert out is reduced_sentinel
+    else:
+        all_reduce.assert_not_called()
+        assert torch.equal(out[0], weight[1])
+        assert torch.equal(out[1], torch.zeros(3))
