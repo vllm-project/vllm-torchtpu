@@ -198,7 +198,6 @@ def test_verify_and_clear_fullgraph_compile_and_fast_dispatch(
         req_counts = [n for n in (0, 1, 3, width) if n <= next_tokens_rows]
         for idx, num_reqs in enumerate(req_counts):
             got_table = torch.full((num_blocks,), 9, dtype=torch.int32)
-            ref_table = got_table.clone()
             groups_call = tuple(g.clone() for g in base_groups)
             num_reqs_t = mamba_read_offsets.get_num_reqs_scalar(
                 cache, num_reqs, got_table.device, got_table.dtype
@@ -206,11 +205,15 @@ def test_verify_and_clear_fullgraph_compile_and_fast_dispatch(
             got_offsets = compiled_verify(
                 got_table, next_tokens, num_reqs_t, groups_call
             )
-            ref_offsets = mamba_read_offsets._update_read_offsets_verify_impl(
-                ref_table, next_tokens, num_reqs_t, groups_call
-            )
-            assert torch.equal(got_offsets, ref_offsets)
-            assert torch.equal(got_table, ref_table)
+            expected_offsets = torch.zeros(width, dtype=torch.int32)
+            for row in range(num_reqs):
+                expected_offsets[row] = max(int(num_valid[row].item()) - 1, 0)
+            expected_table = torch.full((num_blocks,), 9, dtype=torch.int32)
+            for group in base_groups:
+                for row in range(width):
+                    expected_table[int(group[row].item())] = expected_offsets[row]
+            assert torch.equal(got_offsets, expected_offsets)
+            assert torch.equal(got_table, expected_table)
             entry_count = fast_dispatch._entry_count(
                 mamba_read_offsets._update_read_offsets_verify_impl.__code__
             )
@@ -220,16 +223,17 @@ def test_verify_and_clear_fullgraph_compile_and_fast_dispatch(
 
         # Clear path: first call populates cache, second hits direct dispatch.
         clr_fast, clr_slow = fast_dispatch._STATS[:]
+        expected_clear_offsets = torch.zeros(width, dtype=torch.int32)
+        expected_clear_table = torch.full((num_blocks,), 7, dtype=torch.int32)
+        for group in base_groups:
+            for slot in group.tolist():
+                expected_clear_table[slot] = 0
         for idx in range(2):
             got_table = torch.full((num_blocks,), 7, dtype=torch.int32)
-            ref_table = got_table.clone()
             groups_call = tuple(g.clone() for g in base_groups)
             got_clr = compiled_clear(got_table, groups_call)
-            ref_clr = mamba_read_offsets._clear_read_offsets_impl(
-                ref_table, groups_call
-            )
-            assert torch.equal(got_clr, ref_clr)
-            assert torch.equal(got_table, ref_table)
+            assert torch.equal(got_clr, expected_clear_offsets)
+            assert torch.equal(got_table, expected_clear_table)
             assert fast_dispatch._STATS[1] - clr_slow == 1
             assert fast_dispatch._STATS[0] - clr_fast == idx
     finally:
@@ -242,8 +246,8 @@ def test_verify_and_clear_fullgraph_compile_and_fast_dispatch(
 def test_verify_and_clear_compiled_on_tpu_matches_reference(
     num_groups: int, next_tokens_rows: int
 ) -> None:
-    """Compiled verify and clear programs match eager on physical TPU across
-    short, exact, and wide next_tokens shapes."""
+    """Compiled verify and clear programs match independent expected values on
+    physical TPU across short, exact, and wide next_tokens shapes."""
     import torch_tpu  # noqa: F401
 
     width = 8
@@ -260,33 +264,34 @@ def test_verify_and_clear_compiled_on_tpu_matches_reference(
         cols < num_valid.unsqueeze(1), 7, INVALID_TOKEN_ID
     ).to(torch.int32)
     next_tokens_tpu = next_tokens_cpu.to(device)
-    cache_cpu: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
     cache_tpu: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
 
     for num_reqs in [n for n in (0, 1, 3, width) if n <= next_tokens_rows]:
         tpu_table = torch.full((num_blocks,), 9, dtype=torch.int32, device=device)
-        cpu_table = torch.full((num_blocks,), 9, dtype=torch.int32)
         num_reqs_tpu = mamba_read_offsets.get_num_reqs_scalar(
             cache_tpu, num_reqs, device, torch.int32
-        )
-        num_reqs_cpu = mamba_read_offsets.get_num_reqs_scalar(
-            cache_cpu, num_reqs, torch.device("cpu"), torch.int32
         )
         got_off = mamba_read_offsets._update_read_offsets_verify_compiled(
             tpu_table, next_tokens_tpu, num_reqs_tpu, groups_tpu
         )
-        ref_off = mamba_read_offsets._update_read_offsets_verify_impl(
-            cpu_table, next_tokens_cpu, num_reqs_cpu, groups_cpu
-        )
-        assert torch.equal(got_off.cpu(), ref_off)
-        assert torch.equal(tpu_table.cpu(), cpu_table)
+        expected_off = torch.zeros(width, dtype=torch.int32)
+        for row in range(num_reqs):
+            expected_off[row] = max(int(num_valid[row].item()) - 1, 0)
+        expected_table = torch.full((num_blocks,), 9, dtype=torch.int32)
+        for group in groups_cpu:
+            for row in range(width):
+                expected_table[int(group[row].item())] = expected_off[row]
+        assert torch.equal(got_off.cpu(), expected_off)
+        assert torch.equal(tpu_table.cpu(), expected_table)
 
     tpu_table = torch.full((num_blocks,), 7, dtype=torch.int32, device=device)
-    cpu_table = torch.full((num_blocks,), 7, dtype=torch.int32)
     got_clr = mamba_read_offsets._clear_read_offsets_compiled(tpu_table, groups_tpu)
-    ref_clr = mamba_read_offsets._clear_read_offsets_impl(cpu_table, groups_cpu)
-    assert torch.equal(got_clr.cpu(), ref_clr)
-    assert torch.equal(tpu_table.cpu(), cpu_table)
+    expected_clr_table = torch.full((num_blocks,), 7, dtype=torch.int32)
+    for group in groups_cpu:
+        for slot in group.tolist():
+            expected_clr_table[slot] = 0
+    assert torch.equal(got_clr.cpu(), torch.zeros(width, dtype=torch.int32))
+    assert torch.equal(tpu_table.cpu(), expected_clr_table)
 
 
 @pytest.mark.parametrize(
@@ -343,7 +348,7 @@ def test_precompile_updates_warms_all_shapes_and_distinct_groups(
                 for flag in mamba_flags
             ]
         ],
-        num_reqs_max_model_len=8,
+        num_reqs_max_model_len=12,
         num_reqs_most_model_len=16,
         num_reqs_paddings=[8, 16],
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
@@ -356,10 +361,11 @@ def test_precompile_updates_warms_all_shapes_and_distinct_groups(
         assert verified == []
         assert runner._read_offset_num_reqs == {}
         return
-    assert cleared == [(expected_groups, 8), (expected_groups, 16)]
+    assert cleared == [(expected_groups, 12), (expected_groups, 16)]
     assert verified == [
-        (expected_groups, 8, (8, 4)),
-        (expected_groups, 8, (16, 4)),
+        (expected_groups, 12, (8, 4)),
+        (expected_groups, 12, (12, 4)),
+        (expected_groups, 12, (16, 4)),
         (expected_groups, 16, (8, 4)),
         (expected_groups, 16, (16, 4)),
     ]
@@ -403,40 +409,3 @@ def test_precompile_updates_skips_inactive_stages(
     attrs.update(overrides)
     mamba_read_offsets.precompile_updates(SimpleNamespace(**attrs))
     assert called == []
-
-
-def test_precompile_updates_without_spec_warms_clear_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cleared: list[int] = []
-    verified: list[int] = []
-    monkeypatch.setattr(
-        mamba_read_offsets,
-        "_clear_read_offsets_compiled",
-        lambda _off, groups: cleared.append(groups[0].shape[0]),
-    )
-    monkeypatch.setattr(
-        mamba_read_offsets,
-        "_update_read_offsets_verify_compiled",
-        lambda *a: verified.append(1),
-    )
-    monkeypatch.setattr(mamba_read_offsets, "synchronize_tensors", lambda *_a: None)
-
-    runner = SimpleNamespace(
-        is_pooling_model=False,
-        _pp_is_last=True,
-        mamba_slot_read_offsets=torch.zeros(16, dtype=torch.int32),
-        _read_offset_num_reqs={},
-        _unified_kv_layout=False,
-        _has_mamba_state=True,
-        attn_groups=[],
-        num_reqs_max_model_len=8,
-        num_reqs_most_model_len=None,
-        num_reqs_paddings=[8],
-        speculative_config=None,
-        _precompile_timed=lambda _label: nullcontext(),
-    )
-    mamba_read_offsets.precompile_updates(runner)
-    assert cleared == [8]
-    assert verified == []
-    assert runner._read_offset_num_reqs == {}

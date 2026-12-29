@@ -24,7 +24,7 @@ runtime allocations or Dynamo recompilations.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -143,7 +143,7 @@ def update(
     return fn(read_offsets, next_tokens, num_reqs_t, groups)
 
 
-def precompile_updates(runner: Any) -> None:
+def precompile_updates(runner: TPUModelRunner) -> None:
     """Warm compiled read-offset clear and verify programs at every serving shape.
 
     Non-async drafters, `VLLM_TPU_SPEC_WARMUP=0`, and long-context batches
@@ -180,39 +180,35 @@ def precompile_updates(runner: Any) -> None:
     )
     if not widths:
         return
-    k_plus_1 = (
-        runner.speculative_config.num_speculative_tokens + 1
-        if runner.speculative_config is not None
-        else 0
-    )
+    # mamba_slot_read_offsets is only allocated when spec decode is enabled.
+    assert runner.speculative_config is not None
+    k_plus_1 = runner.speculative_config.num_speculative_tokens + 1
     with runner._precompile_timed("mamba read-offset updates"):
-        if k_plus_1 > 0:
-            for count in range(widths[-1] + 1):
-                get_num_reqs_scalar(
-                    runner._read_offset_num_reqs,
-                    count,
-                    offsets.device,
-                    offsets.dtype,
-                )
+        for count in range(widths[-1] + 1):
+            get_num_reqs_scalar(
+                runner._read_offset_num_reqs,
+                count,
+                offsets.device,
+                offsets.dtype,
+            )
         for width in widths:
             groups = tuple(
                 torch.zeros(width, dtype=torch.int32).to(offsets.device)
                 for _ in range(num_groups)
             )
             _clear_read_offsets_compiled(offsets, groups)
-            if k_plus_1 > 0:
-                num_reqs_t = get_num_reqs_scalar(
-                    runner._read_offset_num_reqs,
-                    0,
-                    offsets.device,
-                    offsets.dtype,
+            num_reqs_t = get_num_reqs_scalar(
+                runner._read_offset_num_reqs,
+                0,
+                offsets.device,
+                offsets.dtype,
+            )
+            nt_rows_set = sorted(set(runner.num_reqs_paddings) | {width})
+            for nt_rows in nt_rows_set:
+                next_tokens = torch.zeros((nt_rows, k_plus_1), dtype=torch.int32).to(
+                    offsets.device
                 )
-                nt_rows_set = sorted(set(runner.num_reqs_paddings) | {width})
-                for nt_rows in nt_rows_set:
-                    next_tokens = torch.zeros(
-                        (nt_rows, k_plus_1), dtype=torch.int32
-                    ).to(offsets.device)
-                    _update_read_offsets_verify_compiled(
-                        offsets, next_tokens, num_reqs_t, groups
-                    )
+                _update_read_offsets_verify_compiled(
+                    offsets, next_tokens, num_reqs_t, groups
+                )
         synchronize_tensors(offsets)

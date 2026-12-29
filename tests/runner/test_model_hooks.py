@@ -320,6 +320,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
     calls = hooks.calls
     assert calls[:2] == ["buckets", "before_capture"]
     assert calls[-1] == "after_warmup"
+    assert "_precompile_mamba_read_offset_updates" in calls
     assert calls.count(("precompile", False)) == 1
     assert ("precompile", True) not in calls
     at = calls.index(("precompile", False))
