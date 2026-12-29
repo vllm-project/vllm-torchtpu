@@ -94,7 +94,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     send_completion_enabled,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
-    _destination_dcp_size,
+    destination_dcp_size,
     is_kimi_architecture,
     raiden_dsv4_admission_topology,
     raiden_qwen35_admission_topology,
@@ -643,7 +643,7 @@ def _raiden_dst_shards() -> int:
 
 def _raiden_dst_dcp_size(vllm_config: VllmConfig) -> int:
     """Destination geometry needed before the producer publishes its spans."""
-    degree = _destination_dcp_size(vllm_config)
+    degree = destination_dcp_size(vllm_config)
     if degree <= 0 or _raiden_dst_shards() % degree:
         raise ValueError("destination DCP size must divide destination TP size")
     return degree

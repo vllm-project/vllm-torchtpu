@@ -390,6 +390,7 @@ def test_dcp_producer_registers_owned_blocks_and_spans(monkeypatch, tokens):
         expected_blocks = math.ceil(owned_kps / 3)
         assert reg["block_ids"] == ids[:expected_blocks]
         fa = [s for s in reg["pool_spans"] if s.tag == "fa"]
+        assert bool(fa) == (owned_kps > 0)
         for r in fa:
             for s in r.spans:
                 local_page = s.dst_offset_bytes // (2 * 256 * 128)
@@ -437,16 +438,84 @@ def test_dcp_producer_registration_rejects_bad_configs(monkeypatch):
         expiration_time=1e20,
     )
 
-    # Token-major layout rejects src_dcp_size > 1.
+    # Token-major layout rejects src_dcp_size > 1 even when tp_size=1 and
+    # dst_shards=1 (so the check cannot rely on the older tp_size != 1 guard).
     monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: False)
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "1")
+    monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "1")
+    worker.tp_size = 1
     with pytest.raises(ValueError, match="seq-along-lane FA layout"):
         worker._register_stage3_request_blocks(valid_meta)
+    worker.tp_size = 8
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+    monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
 
     # Non-contiguous DCP rank rejects mismatch against tp_rank % dcp_size.
     monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: True)
     monkeypatch.setattr("vllm_torchtpu.distributed.dcp.get_dcp_rank", lambda: 1)
     with pytest.raises(ValueError, match="tp_rank % src_dcp_size"):
         worker._register_stage3_request_blocks(valid_meta)
+
+
+def test_raiden_qwen35_admission_topology_multi_connector_dcp(monkeypatch):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        destination_dcp_size,
+        raiden_qwen35_admission_topology,
+    )
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation._raiden_seq_on_lane_layout",
+        lambda: True,
+    )
+
+    def _cfg(connectors):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                tensor_parallel_size=8,
+                data_parallel_size=1,
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=2,
+            ),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="TPUMultiConnector",
+                kv_connector_extra_config={"connectors": connectors},
+            ),
+        )
+
+    matching = _cfg(
+        [
+            {
+                "kv_connector": "TPURaidenConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 2
+                },
+            },
+            {"kv_connector": "TPURaidenOffloadingConnector"},
+        ]
+    )
+    assert destination_dcp_size(matching) == 2
+    assert (
+        raiden_qwen35_admission_topology(matching, is_producer=True)
+        == "tp8dcp2_prefill"
+    )
+
+    mismatch = _cfg(
+        [
+            {
+                "kv_connector": "TPURaidenConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 4
+                },
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="requires matching destination DCP size"):
+        raiden_qwen35_admission_topology(mismatch, is_producer=True)
+
+    missing = _cfg([{"kv_connector": "TPURaidenConnector"}])
+    with pytest.raises(ValueError, match="requires matching destination DCP size"):
+        raiden_qwen35_admission_topology(missing, is_producer=True)
 
 
 @pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
