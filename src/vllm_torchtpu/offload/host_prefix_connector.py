@@ -569,6 +569,13 @@ class TPUHostPrefixWorker:
         self._storages = resolve_block_outer_storages(
             raw_tensors, spans, self.kv_cache_config.num_blocks, self.host_block_bytes
         )
+        self._prefix_cacheable_bytes = sum(hi - lo for _, lo, hi in spans.values())
+        # Nothing transfers before serving, and compilation needs the memory:
+        # with the pool pinned first, both peaks add up (3,072-token prefill
+        # steps went over a 900Gi pod with a 420 GiB pool).
+        runner.after_warmup.append(self._pin_host_pool)
+
+    def _pin_host_pool(self) -> None:
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
         from vllm_torchtpu.utils import synchronize_tensors
@@ -599,7 +606,7 @@ class TPUHostPrefixWorker:
             block_bytes,
             self.num_cpu_blocks * block_bytes / 2**30,
             time.monotonic() - started,
-            sum(hi - lo for _, lo, hi in spans.values()),
+            self._prefix_cacheable_bytes,
             [
                 (
                     tuple(s.tensor.shape),
@@ -723,7 +730,7 @@ class TPUHostPrefixWorker:
 
     def _issue(self, transfer: _Transfer) -> None:
         transfer.issued = time.monotonic()
-        for storage, manager in zip(self._storages, self._managers):
+        for storage, manager in zip(self._storages, self._managers, strict=True):
             device, host, sizes = storage.ranges(
                 transfer.gpu_blocks, transfer.cpu_blocks
             )

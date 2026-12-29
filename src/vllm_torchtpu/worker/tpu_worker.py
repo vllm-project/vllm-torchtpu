@@ -825,6 +825,8 @@ class TPUWorker(WorkerBase):
         CacheArtifactManager.clear()
         gc_policy.arm_after_warmup()
         _release_free_host_heap()
+        for callback in self.model_runner.after_warmup:
+            callback()
         self._log_device_memory("after compile_or_warm_up_model")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 

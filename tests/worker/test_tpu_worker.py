@@ -403,8 +403,12 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
     def capture_model():
         warmup_threads.append(torch.get_num_threads())
 
+    after = []
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model),
+        model_runner=SimpleNamespace(
+            capture_model=capture_model,
+            after_warmup=[lambda: after.append(len(warmup_threads))],
+        ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=object() if speculative else None,
         _log_device_memory=lambda stage: None,
@@ -414,6 +418,7 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         torch.set_num_threads(2)
         result = TPUWorker.compile_or_warm_up_model(worker)
         assert warmup_threads == [runtime_threads if speculative else 2]
+        assert after == [1]  # once, with the warm-up done
         assert torch.get_num_threads() == runtime_threads
         assert result.language_model == worker.compilation_config.compilation_time
         assert result.encoder == 0.0

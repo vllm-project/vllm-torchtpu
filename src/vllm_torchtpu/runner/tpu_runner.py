@@ -1119,6 +1119,8 @@ class TPUModelRunner(GPUModelRunner):
         # Results whose requests all left the batch, until those requests
         # return or finish.
         self._owed_async_results: list[AsyncPreResults] = []
+        # Run by the worker once the warm-up's host memory is released.
+        self.after_warmup: list[Callable[[], None]] = []
         self._min_tokens = min_tokens_mask.MinTokensTracker()
         # 1 on TP rank 0, else 0; built lazily on first use by
         # _sync_replicated_drafts_across_tp (needs the TP group initialized).
