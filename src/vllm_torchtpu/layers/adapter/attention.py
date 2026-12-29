@@ -223,6 +223,15 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
     VllmKVCacheLayout.BLHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
 }
 
+
+def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
+    """Return whether `layout` selects the `SEQ_ALONG_LANE` KV page layout."""
+    return (
+        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
+        is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+
+
 # The --additional-config section that pins a KV-transfer engine's batched-RPA
 # kernel page (see kv_transfer_kernel_page).
 KV_TRANSFER_SECTION = "tpu_kv_transfer"
@@ -301,10 +310,7 @@ def _kv_transfer_page_unused_reason(
     ``kv_transfer_kernel_page``)."""
     if not _has_kv_transfer(vllm_config):
         return "the engine has no kv_transfer_config and no --kv-offloading-size"
-    if (
-        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
-        is not batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
-    ):
+    if not is_seq_along_lane_vllm_layout(layout):
         return (
             f"the {layout.name} KV cache layout is not seq-along-lane, so its "
             "pages are not part of the transferred bytes"
@@ -317,9 +323,11 @@ def _batched_rpa_kernel_pages(
 ) -> list[int | MultipleOf]:
     """The kernel pages the batched-RPA kernel runs for a KV cache in
     ``layout`` on an engine with ``pcp_size`` prefill context parallel ranks:
-    PCP streaming of the seq-along-lane LBHNC cache runs pages up to 4096
-    tokens."""
-    if layout is VllmKVCacheLayout.LBHNC and pcp_size > 1:
+    PCP streaming of a seq-along-lane cache runs pages up to 4096 tokens.
+    ``get_supported_kernel_block_sizes`` and ``check_kv_transfer_page`` both
+    read this list, so the page list and the startup check share one
+    condition."""
+    if is_seq_along_lane_vllm_layout(layout) and pcp_size > 1:
         return [128, 256, 512, 1024, 2048, 4096]
     return [128, 256]
 

@@ -462,6 +462,32 @@ def test_malformed_setting_is_refused(section, match):
     assert kv_transfer_page_option(SimpleNamespace(additional_config={})) is None
 
 
+@pytest.mark.parametrize("pcp", [1, 2])
+@pytest.mark.parametrize("layout", list(attention.KV_LAYOUT_BY_VLLM_LAYOUT))
+def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout, pcp):
+    """The batched-RPA page list and the kernel page setting key on one
+    condition, a seq-along-lane layout (LBHNC or the block-major BLHNC): on
+    a PCP engine such a layout lists PCP streaming's pages up to 4096, and
+    the setting applies to it. Any other layout lists 128 and 256, as does
+    an engine without PCP."""
+    seq_along_lane = (
+        attention.KV_LAYOUT_BY_VLLM_LAYOUT[layout]
+        is attention.batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+    assert attention.is_seq_along_lane_vllm_layout(layout) is seq_along_lane
+
+    pages = attention._batched_rpa_kernel_pages(layout, pcp)
+    if seq_along_lane and pcp > 1:
+        assert pages == [128, 256, 512, 1024, 2048, 4096]
+    else:
+        assert pages == [128, 256]
+    transfer = SimpleNamespace(
+        kv_transfer_config=Mock(), cache_config=SimpleNamespace(kv_offloading_size=None)
+    )
+    reason = attention._kv_transfer_page_unused_reason(transfer, layout)
+    assert (reason is None) is seq_along_lane
+
+
 @pytest.mark.parametrize("page", [512, 4096, 8192])
 def test_pcp_engine_honours_a_page_only_its_list_has(monkeypatch, page):
     """A PCP engine's page list goes up to 4096 tokens: the startup check
