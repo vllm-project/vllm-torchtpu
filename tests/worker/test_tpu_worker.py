@@ -30,6 +30,7 @@ from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig, get_current_vllm_config
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
@@ -37,6 +38,9 @@ import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedLinearMethod,
+)
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -1584,6 +1588,49 @@ def test_reload_weights_runs_the_runner_reload_under_the_vllm_config():
     )
     TPUWorker.reload_weights(worker, weights_path="/ckpt")
     assert calls == [({"weights_path": "/ckpt"}, config)]
+
+
+class _ReloadableModel(torch.nn.Module):
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        for name, tensor in weights:
+            params[name].weight_loader(params[name], tensor)
+        return set(params)
+
+
+def test_runner_reload_weights_reloads_the_model_in_place():
+    """vLLM's in-place reload through the runner, on a weight the TPU linear
+    method has flipped, then a reset of the state built from the old weights."""
+    method = VllmUnquantizedLinearMethod()
+    model = _ReloadableModel()
+    model.proj = torch.nn.Module()
+    model.proj.weight = torch.nn.Parameter(torch.randn(32, 16), requires_grad=False)
+    model.proj.quant_method = method
+    record_metadata_for_reloading(model)
+    method.process_weights_after_loading(model.proj)
+    live = model.proj.weight
+    resets = []
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(quantization=None),
+            load_config=None,
+            lora_config=None,
+        ),
+        get_model=lambda: model,
+        reset_lora_state=lambda: resets.append("lora"),
+        reset_encoder_cache=lambda: resets.append("encoder"),
+        reset_mm_cache=lambda: resets.append("mm"),
+    )
+    new_weight = torch.randn(32, 16)
+
+    TPUModelRunner.reload_weights(
+        runner, weights_iterator=[("proj.weight", new_weight)]
+    )
+
+    assert model.proj.weight is live
+    x = torch.randn(4, 16)
+    torch.testing.assert_close(method.apply(model.proj, x), x @ new_weight.T)
+    assert resets == ["lora", "encoder", "mm"]
 
 
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])

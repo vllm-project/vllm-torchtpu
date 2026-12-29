@@ -24,7 +24,7 @@ import itertools
 import math
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -7299,6 +7299,29 @@ class TPUModelRunner(GPUModelRunner):
         prebuild_hier_reduce_scatter(
             draft_model=spec is not None and spec.method != "ngram"
         )
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reloads the weights in place, for TPUWorker.reload_weights. The
+        body of vLLM v0.33.0's GPUModelRunner.reload_weights, which the copy
+        in runner/vllm_v1 does not keep: vLLM's in-place reload, then a reset
+        of the LoRA, encoder and multimodal state built from the old weights."""
+        from vllm.model_executor.model_loader.reload import inplace
+
+        inplace.reload_weights(
+            self.vllm_config,
+            self.get_model(),
+            weights_iterator=weights_iterator,
+            weights_path=weights_path,
+            is_checkpoint_format=is_checkpoint_format,
+        )
+        self.reset_lora_state()
+        self.reset_encoder_cache()
+        self.reset_mm_cache()
 
     def load_lora_model(
         self,
