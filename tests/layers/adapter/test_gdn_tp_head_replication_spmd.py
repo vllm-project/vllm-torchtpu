@@ -33,8 +33,8 @@ import torch
 from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
 
+from tests.kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
 from vllm_torchtpu.kernels.gdn.v3.config import GDNConfig
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.gdn_attention import run_jax_gdn_attention_pooled_local
@@ -159,7 +159,7 @@ def _load_weights(
             )
     layer.A_log.weight_loader(layer.A_log, a_log)
     layer.dt_bias.weight_loader(layer.dt_bias, dt_bias)
-    layer.process_weights_after_loading(torch.bfloat16)
+    layer.process_weights_after_loading()
     params = dict(
         qkvz=proj.weight,
         conv=layer.conv1d.weight,

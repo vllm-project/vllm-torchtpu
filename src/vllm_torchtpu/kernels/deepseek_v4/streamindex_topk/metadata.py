@@ -116,7 +116,7 @@ def generate_max_steps(
 ) -> int:
     """Calculates upper bound on max_steps based on TPU SMEM capacity."""
     fixed_bytes = (
-        num_seqs  # seq_lens (int32 per seq)
+        num_seqs  # headroom for one more int32-per-seq scalar array
         + (num_seqs + 1)  # cu_q_lens (int32 prefix sum array)
         + (num_seqs * max_pages_per_seq)  # page_indices block table (int32 per page)
         + 11  # num_steps and other scalar inputs

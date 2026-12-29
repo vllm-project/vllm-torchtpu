@@ -30,6 +30,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     replica_wire_rows,
 )
 
+pytestmark = pytest.mark.nightly
+
 
 @pytest.mark.parametrize("groups", [None, tuple((i,) for i in range(8))])
 @pytest.mark.parametrize("rows", [1, 7, 17, 257])

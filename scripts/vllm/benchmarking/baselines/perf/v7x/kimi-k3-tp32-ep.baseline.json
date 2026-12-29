@@ -1,0 +1,19 @@
+{
+  "_source": {
+    "description": "Values from this config with the Kimi-K3 TP32 MLA tiles of PR #2808, on a 16-chip v7x slice with real weights (median TTFT 1538 -> 1016 ms, TPOT 19.37 -> 19.31 ms against main on the same slice; main there matches CI build 1003, https://buildkite.com/vllm/vllm-torchtpu-ci/builds/1003, within 2.3%). TPOT still carries the pooled KDA cost from PR #561 (issue #991); previous_values keep the pre-#561 numbers for when the pooled path is optimized.",
+    "previous_values": {
+      "median_tpot_ms": 18.9536309547045,
+      "median_ttft_ms": 995.1696610078216,
+      "output_token_throughput": 50.22148122390681,
+      "total_token_throughput": 451.9933310151613
+    }
+  },
+  "isl8192_osl1024_c1": {
+    "completed": 64,
+    "median_tpot_ms": 19.31,
+    "median_ttft_ms": 1016.5,
+    "num_prompts": 64,
+    "output_token_throughput": 49.29,
+    "total_token_throughput": 443.6
+  }
+}
