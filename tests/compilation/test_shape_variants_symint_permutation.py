@@ -325,3 +325,56 @@ def test_bucket_plan_forwards_kept_symint_and_binds_dropped_derived_symint():
     # Pass runtime n=12 != bucket size 16 to prove `n` is forwarded from args
     # while the dropped `n // 4` is bound to 16 // 4 == 4.
     assert torch.equal(adapted(x, 12), first(x, 12, 4))
+
+
+def test_duplicate_identical_symint_sources_permute_cleanly():
+    def _dup_graph(order: tuple[str, ...]) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        root = env.create_symbol(4, _size_source("hidden_states"))
+        meta = {
+            "x": mode.from_tensor(torch.zeros(4, 8)),
+            "w": mode.from_tensor(torch.zeros(8, 8)),
+            "n1": env.create_symintnode(root, hint=4),
+            "n2": env.create_symintnode(root, hint=4),
+        }
+        g = fx.Graph()
+        nodes = {}
+        for name in order:
+            nodes[name] = g.placeholder(name)
+            nodes[name].meta["example_value"] = meta[name]
+        out = g.call_function(
+            torch.add,
+            (
+                g.call_function(
+                    torch.mul,
+                    (
+                        g.call_function(torch.matmul, (nodes["x"], nodes["w"])),
+                        nodes["n1"],
+                    ),
+                ),
+                nodes["n2"],
+            ),
+        )
+        g.output(out)
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    # Two SymInts from the same root source shifted before `x` in trace B.
+    first = _dup_graph(("x", "n1", "w", "n2"))
+    second = _dup_graph(("n1", "n2", "x", "w"))
+    adopted = _handed(first, second)
+    assert adopted is not None
+
+    x, w = torch.randn(4, 8), torch.randn(8, 8)
+    assert torch.equal(adopted(3, 3, x, w), first(x, 3, w, 3))
+
+
+def test_duplicate_symint_source_count_mismatch_still_refuses():
+    old_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
+    old_srcs = (None, ("a", "root"), ("b", "root"))
+    new_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
+    new_srcs = (None, ("a", "root"), ("a", "root"))
+    assert (
+        shape_variants.symint_permutation((old_sig, old_srcs), (new_sig, new_srcs))
+        is None
+    )

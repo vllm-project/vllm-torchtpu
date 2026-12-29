@@ -14,7 +14,7 @@
 
 import contextlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -37,6 +37,10 @@ class TokenPaddingState:
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
     retain_host: Callable[[torch.Tensor], None] | None = None
+    # `update_on_device`'s uploaded mask per (valid, padded) pair.
+    _device_masks: dict[tuple[int, int], torch.Tensor] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @classmethod
     def create(
@@ -73,6 +77,20 @@ class TokenPaddingState:
             self.retain_host(host)
         self.local_padding_mask.copy_(host, non_blocking=True)
 
+    def update_on_device(
+        self, local_valid_tokens: int, local_padded_tokens: int
+    ) -> None:
+        """`update`, copied on the device from a mask uploaded once per
+        (valid, padded) pair: no host transfer, so it queues behind the
+        forwards still reading the current mask instead of waiting for them."""
+        key = (local_valid_tokens, local_padded_tokens)
+        cached = self._device_masks.get(key)
+        if cached is None:
+            mask = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+            mask[local_valid_tokens:local_padded_tokens] = True
+            cached = self._device_masks[key] = mask.to(self.local_padding_mask.device)
+        self.local_padding_mask.copy_(cached)
+
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
 
@@ -104,6 +122,11 @@ class _RowSubsetPadding:
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         self._base.update(local_valid_tokens, local_padded_tokens)
+
+    def update_on_device(
+        self, local_valid_tokens: int, local_padded_tokens: int
+    ) -> None:
+        self._base.update_on_device(local_valid_tokens, local_padded_tokens)
 
 
 @contextlib.contextmanager
@@ -142,6 +165,14 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """
     if _padding_state is not None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
+
+
+def mark_padding_on_device(num_valid_tokens: int, num_padded_tokens: int) -> None:
+    """`mark_padding` by a device copy (`TokenPaddingState.update_on_device`),
+    for a forward dispatched while earlier ones that read the mask may still
+    be queued."""
+    if _padding_state is not None:
+        _padding_state.update_on_device(num_valid_tokens, num_padded_tokens)
 
 
 def _local_padding_mask(

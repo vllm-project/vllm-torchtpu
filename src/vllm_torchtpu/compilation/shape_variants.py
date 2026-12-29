@@ -47,6 +47,7 @@ from __future__ import annotations
 import contextlib
 import operator
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -282,20 +283,23 @@ def symint_permutation(
     old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
     new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
     keys = [old_srcs[i] for i in old_ints]
-    new_by_key = {new_srcs[i]: i for i in new_ints}
+    new_keys = [new_srcs[i] for i in new_ints]
     if (
         any(key is None for key in keys)
-        or None in new_by_key
-        or len(set(keys)) != len(keys)
-        or len(new_by_key) != len(new_ints)
-        or set(keys) != set(new_by_key)
+        or any(key is None for key in new_keys)
+        or Counter(keys) != Counter(new_keys)
     ):
         return None
+    # Duplicate keys share the same (root_source, expr_str) and therefore the
+    # same runtime integer, so matching them in order preserves every arg.
+    new_by_key: dict[Any, list[int]] = {}
+    for i in new_ints:
+        new_by_key.setdefault(new_srcs[i], []).append(i)
     perm = [0] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         perm[o] = n
     for o in old_ints:
-        perm[o] = new_by_key[old_srcs[o]]
+        perm[o] = new_by_key[old_srcs[o]].pop(0)
     return perm
 
 
@@ -479,11 +483,7 @@ class BucketExecutables:
                 return lambda *args: runnable(args[index])
             pick = operator.itemgetter(*picks)
             return lambda *args: runnable(*pick(args))
-        diff = (
-            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
-            if signature == new_signature
-            else f"{signature} vs {new_signature}"
-        )
+        diff = f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
             f"inputs differ ({diff}). The live graph may take more inputs "

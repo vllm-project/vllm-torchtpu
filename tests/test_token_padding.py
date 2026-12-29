@@ -623,3 +623,20 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
         assert mask.tolist() == [False, True, True, True, False, False, True, True]
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_update_on_device_matches_update():
+    """The device copy writes what the host update writes and reuses one upload
+    per (valid, padded) pair."""
+    host = TokenPaddingState.create(16, "cpu")
+    dev = TokenPaddingState.create(16, "cpu")
+    for valid, padded in [(3, 8), (11, 16), (3, 8), (0, 4)]:
+        host.update(valid, padded)
+        dev.update_on_device(valid, padded)
+        assert torch.equal(dev.local_padding_mask, host.local_padding_mask)
+    assert len(dev._device_masks) == 3
+
+
+def test_mark_padding_on_device_without_state_is_a_noop():
+    token_padding.set_padding_state(None)
+    token_padding.mark_padding_on_device(1, 4)
