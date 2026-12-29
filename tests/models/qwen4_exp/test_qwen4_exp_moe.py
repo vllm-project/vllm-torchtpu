@@ -41,6 +41,7 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
     VllmCompressedTensorsW4A16MoEMethod,
+    _repack_int4_to_fp4_carrier,
 )
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
@@ -1130,6 +1131,117 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
         w2=w2_cpu.to(device),
         w1_scale=None if w1_scale_cpu is None else w1_scale_cpu.to(device),
         w2_scale=None if w2_scale_cpu is None else w2_scale_cpu.to(device),
+    )
+    actual = out.cpu().float()
+    rel_l2 = (actual - expected).norm() / expected.norm()
+    assert rel_l2 < max_rel_l2
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+
+def _quantize_4d_int4(
+    weight: torch.Tensor, group_size: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes [E, K, N] float32 weights into INT4 with 4D [E, B, 1, N] scales."""
+    e, k, n = weight.shape
+    gs = k if group_size is None else group_size
+    blocked = weight.view(e, k // gs, gs, n)
+    scale = (blocked.abs().amax(dim=2, keepdim=True) / 7.0).clamp(min=1e-12)
+    q = torch.round(blocked / scale).clamp(-8, 7).to(torch.int8).view(e, k, n)
+    return q, scale.to(torch.float32)
+
+
+def _int4_checkpoint_words(q: torch.Tensor) -> torch.Tensor:
+    """Packs [E, K, N] INT4 into the [E, N, K / 8] int32 words the loader repacks."""
+    nibbles = q.transpose(1, 2).to(torch.int32) & 0xF
+    e, n, k = nibbles.shape
+    nibbles = nibbles.reshape(e, n, k // 8, 8)
+    words = torch.zeros(e, n, k // 8, dtype=torch.int32)
+    for i in range(8):
+        words |= nibbles[..., i] << (4 * i)
+    return words
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("strategy", "group_size"),
+    [("group", 128), ("channel", None)],
+    ids=["group_128", "per_channel"],
+)
+def test_build_moe_tpu_int4_carrier_matches_reference(
+    strategy: str, group_size: int | None
+) -> None:
+    """INT4 experts in the float4 carrier match a float32 reference.
+
+    The compressed-tensors loader repacks the checkpoint words on the TPU, and
+    build_moe takes its dtypes from the quant method. With groups of 128
+    inputs tokamax dequantizes the weights; with one scale per output channel
+    it quantizes the activations to FP8 instead, hence the FP8 modes' bounds.
+    """
+    torch.default_generator.manual_seed(0)
+    num_tokens, hidden, intermediate = 17, 256, 256
+    num_experts, topk = 8, 2
+
+    x_cpu = torch.randn(num_tokens, hidden, dtype=torch.bfloat16) * 0.5
+    scores = torch.randn(num_tokens, num_experts).softmax(dim=-1)
+    topk_w_cpu, topk_ids_cpu = torch.topk(scores, k=topk, dim=-1)
+    topk_w_cpu = (topk_w_cpu / topk_w_cpu.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    topk_ids_cpu = topk_ids_cpu.to(torch.int32)
+
+    w1_q, w1_scale_cpu = _quantize_4d_int4(
+        torch.randn(num_experts, hidden, 2 * intermediate) * 0.1, group_size
+    )
+    w2_q, w2_scale_cpu = _quantize_4d_int4(
+        torch.randn(num_experts, intermediate, hidden) * 0.1, group_size
+    )
+    expected = _reference_moe(
+        x_cpu, topk_w_cpu, topk_ids_cpu, w1_q, w2_q, w1_scale_cpu, w2_scale_cpu
+    )
+    if strategy == "group":
+        rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1e-2
+    else:
+        rtol, atol, max_rel_l2 = 1e-1, 1e-1, 5e-2
+
+    method = VllmCompressedTensorsW4A16MoEMethod(
+        SimpleNamespace(
+            num_bits=4,
+            strategy=strategy,
+            symmetric=True,
+            actorder=None,
+            group_size=group_size,
+        ),
+        None,
+        SimpleNamespace(),
+    )
+    method.enable_routing_moe_weight_carrier()
+
+    device = torch.device("tpu")
+    w1 = _repack_int4_to_fp4_carrier(_int4_checkpoint_words(w1_q), device)
+    w2 = _repack_int4_to_fp4_carrier(_int4_checkpoint_words(w2_q), device)
+    assert w1.dtype == torch.float4_e2m1fn_x2
+    assert w1.shape == (num_experts, hidden, intermediate)
+
+    mesh = jax.sharding.Mesh(np.array([jax.devices()[0]]), ("ep",))
+    moe_fn, reduce_output = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis=None,
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=False,
+        scale_ndim=method.routing_moe_scale_ndim,
+        moe_plan=None,
+        weight_quant_dtype=method.routing_moe_weight_quant_dtype,
+        acc_dtype=method.routing_moe_acc_dtype,
+    )
+    assert reduce_output is True
+
+    out = moe_fn(
+        hidden_states=x_cpu.to(device),
+        topk_weights=topk_w_cpu.to(device),
+        topk_ids=topk_ids_cpu.to(device),
+        w1=w1,
+        w2=w2,
+        w1_scale=w1_scale_cpu.to(device),
+        w2_scale=w2_scale_cpu.to(device),
     )
     actual = out.cpu().float()
     rel_l2 = (actual - expected).norm() / expected.norm()

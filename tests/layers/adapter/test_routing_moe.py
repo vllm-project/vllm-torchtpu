@@ -669,3 +669,81 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def _quantize_int4(w, group):
+    """INT4 [E, K, N] with one scale per `group` inputs of an output channel,
+    [E, K / group, 1, N]."""
+    e, k, n = w.shape
+    blocks = w.reshape(e, k // group, group, n)
+    amax = np.maximum(np.abs(blocks).max(axis=2, keepdims=True), 1e-12)
+    scale = (amax / 7.0).astype(np.float32)
+    q = np.rint(blocks / scale).clip(-8, 7).astype(np.int8).reshape(e, k, n)
+    return q, scale
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("group", [128, 512], ids=["group_128", "group_512"])
+@pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
+@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
+def test_op_body_int4_carrier_matches_a_reference(
+    two_devices, use_sp, remote_scatter, group
+):
+    """INT4 experts in the float4 carrier the compressed-tensors loader hands
+    the op, which reads them back as INT4, against a float32 reference with
+    the same INT4 weights, on a 2-device EP mesh. With groups of 128 inputs
+    the kernel dequantizes the weights; with groups of 512 it quantizes the
+    activations to FP8 instead, so the bound is wider. Half of the rows are
+    padded and accumulation is float32, as the quant method asks for."""
+    ep, local, hidden, inter, topk, rows = 2, 4, 1024, 512, 2, 16
+    rng = np.random.default_rng(0)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_scale = _quantize_int4(w1, group)
+    w2_q, w2_scale = _quantize_int4(w2, group)
+    tokens = ep * rows if use_sp else rows
+    x = np.asarray(rng.standard_normal((tokens, hidden)) * 0.5, jnp.bfloat16)
+    gating = rng.standard_normal((tokens, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+    pad = np.arange(tokens) < tokens // 2
+    weights[pad] = 0.0
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp)
+
+    def put(a, spec):
+        return jax.device_put(a, NamedSharding(mesh, spec))
+
+    def carrier(q):
+        # The float4 array whose bits are q's two's-complement nibbles.
+        return (q.astype(np.uint8) & 0xF).view(jnp.float4_e2m1fn)
+
+    moe_plan = bridge._moe_plan(remote_scatter, None, jnp.dtype(jnp.float32))
+    moe = bridge._moe_fn(mesh, spec, moe_plan, None, jnp.dtype(jnp.int4))
+    out = jax.jit(moe)(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        put(carrier(w1_q), spec.w1_pspec),
+        put(carrier(w2_q), spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+
+    def dequant(q, scale):
+        e, k, n = q.shape
+        blocks = q.reshape(e, k // group, group, n).astype(np.float32)
+        return (blocks * scale).reshape(e, k, n)
+
+    want = _reference_moe(
+        x.astype(np.float32),
+        weights,
+        ids,
+        dequant(w1_q, w1_scale),
+        dequant(w2_q, w2_scale),
+    )
+    got = np.asarray(out, np.float32)
+    np.testing.assert_array_equal(got[pad], 0.0)
+    rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
+    assert rel_l2 < (3e-2 if group == 128 else 8e-2)
