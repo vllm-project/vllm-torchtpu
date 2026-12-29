@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the per-chunk sampling helpers of ``TPUModelRunner``."""
 
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -652,6 +653,7 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
         ),
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _sampling_param_uploads=OrderedDict(),
     )
 
     params = TPUModelRunner._build_padded_sampling_params(

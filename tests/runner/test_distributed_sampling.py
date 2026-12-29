@@ -1608,6 +1608,7 @@ def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
     runner = object.__new__(TPUModelRunner)
     runner.input_batch = ib
     runner.vocab_size = _SEARCH_VOCAB
+    runner._sampling_param_uploads = OrderedDict()
     runner.device = torch.device("cpu")
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
