@@ -128,6 +128,8 @@ def plan_kernel_fits(shape: PlanShape) -> bool:
         and shape.count_at - shape.scale_at == align_up(shape.t_local, LANES)
         and shape.t_local <= LANES
         and shape.scatter_rows <= MAX_SLAB_ROWS
+        and shape.width % LANES == 0
+        and shape.gather_rows % LANES == 0
         and shape.pairs + (ROWBLK - 1) < 2**16 // shape.ep
     )
 
@@ -209,7 +211,12 @@ def _plan_kernel(
     me = me_ref[0, 0]
     first = me * G
 
-    pairs = ex_ref[:, 0:PL]  # [ep, PL]: shard s's pairs on row s
+    # The payload arrives lane-dense, shard s's row as rows [s * W, s * W + W)
+    # of 128 lanes; a strided load gathers each 128-pair chunk of every shard.
+    W = s.width // LANES
+    pairs = jnp.concatenate(
+        [ex_ref[pl.ds(c, ep, stride=W), :] for c in range(PL // LANES)], axis=1
+    )  # [ep, PL]: shard s's pairs on row s
     valid = _iota((1, PL), 1) < P
 
     # Rows per (expert, token shard): the gathered count table, transposed.
@@ -397,7 +404,8 @@ def _plan_kernel(
         row = jnp.where(on_me, row, -1)  # [1, PL]
         # Per token (lanes): its number in bytes 0-1, its scale bits in 2-5.
         token = src * s.t_local + _iota((SUBLANES, LANES), 1)
-        bits = ex_ref[src : src + 1, s.scale_at : s.scale_at + LANES]
+        bits_at = src * W + s.scale_at // LANES
+        bits = ex_ref[bits_at : bits_at + 1, :]
         per_token = jnp.where(
             value_sub < 2,
             (token >> (8 * value_sub)) & 255,
@@ -416,7 +424,8 @@ def _plan_kernel(
     slab_lane = _iota((1, s.scatter_rows), 1)
     token_row = jnp.where(slab_lane < s.shard_stride, token_row, 0)
     token_row = jnp.clip(token_row, 0, max(s.ep * s.t_local - 1, 0))
-    gather_ref[...] = token_row[:, : s.gather_rows]
+    for r in range(s.gather_rows // LANES):
+        gather_ref[r : r + 1, :] = token_row[:, r * LANES : (r + 1) * LANES]
     bits_row = byte[2] | (byte[3] << 8) | (byte[4] << 16) | (byte[5] << 24)
     bits_row = jnp.where(slab_lane < s.shard_stride, bits_row, 0)
     scale_row = pltpu.bitcast(bits_row, jnp.float32)
@@ -467,7 +476,7 @@ def _build(shape: PlanShape, interpret: bool):
             jax.ShapeDtypeStruct((s.g_local, LANES), jnp.int32),
             jax.ShapeDtypeStruct((N_COUNTS, LANES), jnp.int32),
             jax.ShapeDtypeStruct((SUBLANES, s.pair_lanes), jnp.int32),
-            jax.ShapeDtypeStruct((1, s.gather_rows), jnp.int32),
+            jax.ShapeDtypeStruct((s.gather_rows // LANES, LANES), jnp.int32),
             jax.ShapeDtypeStruct((s.scale_rows, LANES), jnp.float32),
         ],
         scratch_shapes=[pltpu.VMEM((s.e_total, LANES), jnp.int32)],
@@ -486,7 +495,11 @@ def routing_plan(exchange, rank, shape: PlanShape, *, interpret=False) -> PlanOu
     """
     s = shape
     ep = s.ep
-    packed, counts, pos, gather, scale = _build(s, interpret)(rank, exchange)
+    # Both 128-lane views are the same bytes as the gathered payload and the
+    # flat token gather, so neither reshape moves data.
+    packed, counts, pos, gather, scale = _build(s, interpret)(
+        rank, exchange.reshape(s.ep * s.width // LANES, LANES)
+    )
 
     def table(k):
         return packed[:, k * ep : (k + 1) * ep]
