@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS: the fused qk norm + rope kernel
-gives the same bits at any token block (interpret)."""
+"""The fused qk norm + rope kernel gives the same bits at any token block
+(interpret)."""
 
 import jax.numpy as jnp
 import numpy as np

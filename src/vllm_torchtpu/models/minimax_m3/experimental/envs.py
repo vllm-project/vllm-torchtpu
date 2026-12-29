@@ -437,9 +437,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", default=False
     ),
     "TPU_MINIMAX_M3_PT16": env_bool("TPU_MINIMAX_M3_PT16", default=False),
-    "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS": env_int(
-        "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS", 0
-    ),
     "TPU_MINIMAX_M3_SHARED_IN_COMBINE": env_bool(
         "TPU_MINIMAX_M3_SHARED_IN_COMBINE", default=False
     ),
