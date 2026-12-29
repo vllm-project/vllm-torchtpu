@@ -2053,39 +2053,6 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     )
 
 
-_DENSE_VOCAB_EMBED_OP = None
-
-
-def _get_dense_vocab_embed_op():
-    """Return cached ``pallas::dense_vocab_embed`` op with dense compute attr.
-
-    Stamps ``_xla_compute_type="dense"`` on ``stablehlo.gather`` so sharded
-    vocabulary embeddings (for example ``TPU_MTP_SHARDED_COLLECTIVES=1`` with
-    ``reduce_results=False`` feeding a downstream reduce-scatter) stay on
-    TensorCore.
-    """
-    global _DENSE_VOCAB_EMBED_OP
-    if _DENSE_VOCAB_EMBED_OP is not None:
-        return _DENSE_VOCAB_EMBED_OP
-    import jax
-    import jax.numpy as jnp
-    from jax.experimental import xla_metadata
-    from torch.tpu import pallas
-
-    def _dense_vocab_embed(weight: jax.Array, indices: jax.Array) -> jax.Array:
-        with xla_metadata.set_xla_metadata(_xla_compute_type="dense"):
-            return jnp.take(weight, indices, axis=0, mode="clip")
-
-    op = pallas.jax_op("pallas::dense_vocab_embed", _dense_vocab_embed)
-
-    def _fake(weight, indices):
-        return weight.new_empty((*indices.shape, weight.shape[1]))
-
-    op.register_fake(_fake)
-    _DENSE_VOCAB_EMBED_OP = op
-    return op
-
-
 def _patch_vllm_vocab_parallel_embedding() -> None:
     """Register shard index bounds as module buffers in VocabParallelEmbedding.
 
@@ -2207,7 +2174,9 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        dense_embed_op = _DENSE_VOCAB_EMBED_OP
+        from vllm_torchtpu.layers.adapter.custom_ops import dense_vocab_embed_op
+
+        dense_embed_op = dense_vocab_embed_op._DENSE_VOCAB_EMBED_OP
         if (
             self.tp_size > 1
             and not self.reduce_results

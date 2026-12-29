@@ -389,6 +389,7 @@ def test_vocab_parallel_embedding_dense_embed_and_reduce_results(monkeypatch):
     )
 
     import vllm_torchtpu
+    from vllm_torchtpu.layers.adapter.custom_ops import dense_vocab_embed_op
 
     vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
 
@@ -398,7 +399,7 @@ def test_vocab_parallel_embedding_dense_embed_and_reduce_results(monkeypatch):
         calls.append((weight.shape, tuple(flat_ids.shape), flat_ids.dtype))
         return weight[flat_ids]
 
-    monkeypatch.setattr(vllm_torchtpu, "_DENSE_VOCAB_EMBED_OP", fake_dense_op)
+    monkeypatch.setattr(dense_vocab_embed_op, "_DENSE_VOCAB_EMBED_OP", fake_dense_op)
 
     class FakeTPUWeight(torch.Tensor):
         pass
@@ -457,3 +458,99 @@ def test_shape_variants_use_session_isolated():
         assert shape_variants.aot_cache_tag() == "trace1"
     assert not shape_variants.in_warmup()
     assert shape_variants.aot_cache_tag() is None
+
+
+def test_maybe_configure_mtp_sharded_layers_reads_text_config_hidden_size(
+    monkeypatch,
+):
+    """MoE wrapper configs expose hidden_size via get_text_config(), not top level."""
+    from types import SimpleNamespace
+
+    import vllm_torchtpu.models.vllm.qwen3_5_mtp as ours
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", True)
+
+    recorded: list[int | None] = []
+    monkeypatch.setattr(
+        ours.qwen3_5_patch,
+        "configure_sharded_residual_layers",
+        lambda layers, vllm_config, *, hidden_size=None: recorded.append(hidden_size),
+    )
+
+    moe_cfg = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=4096),
+        get_text_config=lambda: SimpleNamespace(hidden_size=4096),
+    )
+    ours._maybe_configure_mtp_sharded_layers(
+        SimpleNamespace(
+            model=SimpleNamespace(layers=[], embed_tokens=SimpleNamespace(tp_size=8)),
+            config=moe_cfg,
+        ),
+        SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=8)),
+    )
+    assert recorded == [4096]
+
+
+def test_mtp_inputs_embeds_fallback_allgathers_sharded_residual(monkeypatch):
+    """inputs_embeds fallback still all-gathers sharded layer outputs."""
+    from types import SimpleNamespace
+
+    import torch
+    from vllm.model_executor.models import qwen3_5_mtp as upstream
+
+    import vllm_torchtpu.models.vllm.qwen3_5_mtp as ours
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import shape_variants
+
+    monkeypatch.setattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", True)
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    monkeypatch.setattr(
+        ours,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+    )
+
+    tp, t, h = 2, 8, 4
+    gathered: list[tuple[tuple[int, ...], int]] = []
+    monkeypatch.setattr(
+        ours,
+        "all_gather_sharded_stream",
+        lambda x, aux, n: (
+            gathered.append((tuple(x.shape), n)),
+            (torch.cat([x, x], dim=0)[:n], []),
+        )[1],
+    )
+
+    class Layer:
+        use_attn_reduce_scatter_for_moe = False
+        uses_sharded_residual = True
+        fp8_overlap_min_tokens = 4
+        mlp = SimpleNamespace(tp_size=tp)
+
+        def __call__(self, *, positions, hidden_states, residual, **kwargs):
+            return hidden_states[: t // tp], hidden_states[: t // tp]
+
+    predictor = SimpleNamespace(
+        embed_tokens=SimpleNamespace(tp_size=tp, parallel_group=object()),
+        embed_input_ids=lambda ids: None,
+        pre_fc_norm_embedding=lambda x: x,
+        pre_fc_norm_hidden=lambda x: x,
+        fc=lambda x: x[:, :h],
+        num_mtp_layers=1,
+        layers=[Layer()],
+        norm=lambda h_, r_: (h_, None),
+    )
+    out = upstream.Qwen3_5MultiTokenPredictor.forward(
+        predictor,
+        input_ids=None,
+        positions=torch.arange(t),
+        hidden_states=torch.ones(t, h),
+        inputs_embeds=torch.ones(t, h),
+    )
+    assert gathered == [((t // tp, h), t)]
+    assert out.shape == (t, h)

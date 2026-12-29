@@ -221,6 +221,8 @@ class Eagle3Proposer:
       sharded across the TP group.
     """
 
+    _draft_sv_session: Any = None
+
     def __init__(
         self,
         runner: TPUModelRunner,

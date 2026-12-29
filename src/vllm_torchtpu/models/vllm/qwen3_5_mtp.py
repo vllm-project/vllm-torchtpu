@@ -58,14 +58,21 @@ def _maybe_configure_mtp_sharded_layers(draft: Any, vllm_config: Any) -> None:
         )
         return
     layers = list(getattr(draft.model, "layers", ()))
+    hidden_size = (
+        draft.config.get_text_config().hidden_size
+        if hasattr(draft.config, "get_text_config")
+        else draft.config.hidden_size
+    )
     min_tokens = qwen3_5_patch.configure_sharded_residual_layers(
-        layers, vllm_config, hidden_size=draft.config.hidden_size
+        layers, vllm_config, hidden_size=hidden_size
     )
     if min_tokens is not None:
         if getattr(torch, "tpu", None) is not None and hasattr(torch.tpu, "pallas"):
-            from vllm_torchtpu import _get_dense_vocab_embed_op
+            from vllm_torchtpu.layers.adapter.custom_ops.dense_vocab_embed_op import (
+                get_dense_vocab_embed_op,
+            )
 
-            _get_dense_vocab_embed_op()
+            get_dense_vocab_embed_op()
         logger.info(
             "Qwen3.5 MTP sharded collectives enabled on %d layer(s) (min_tokens=%d).",
             len(layers),
@@ -236,6 +243,13 @@ def _predictor_forward(
     if mtp_layer.use_attn_reduce_scatter_for_moe:
         hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
         hidden_states = hidden_states[: positions.shape[-1]]
+    elif (
+        envs.TPU_MTP_SHARDED_COLLECTIVES
+        and 1 < embed_tp < 32
+        and bool(getattr(mtp_layer, "uses_sharded_residual", False))
+        and qwen3_5_patch._is_sharded_residual_active(cast(Any, mtp_layer), num_tokens)
+    ):
+        hidden_states = all_gather_sharded_stream(hidden_states, [], num_tokens)[0]
     return hidden_states
 
 
