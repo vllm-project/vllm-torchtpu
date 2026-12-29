@@ -24,7 +24,11 @@ import torch
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED, LinearBase
+from vllm.model_executor.layers.linear import (
+    WEIGHT_LOADER_V2_SUPPORTED,
+    LinearBase,
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.quantization import get_quantization_config
 
 from vllm_torchtpu.layers.adapter import linear_common
@@ -60,6 +64,8 @@ PACKED_MODULES = {
     "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
     "in_proj_ba": ["in_proj_b", "in_proj_a"],
 }
+
+pytestmark = pytest.mark.usefixtures("tensor_parallel_group")
 
 
 def _nvfp4(group_size: int, algo: str = "NVFP4") -> dict:
@@ -109,24 +115,6 @@ def _linear(input_size: int = 64, output_size: int = 32) -> LinearBase:
     layer.input_size = input_size
     layer.output_size = output_size
     return layer
-
-
-@pytest.fixture(autouse=True)
-def tensor_parallel_group(monkeypatch):
-    from vllm.distributed import parallel_state
-
-    group = SimpleNamespace(rank_in_group=0, world_size=1)
-    monkeypatch.setattr(parallel_state, "_TP", group)
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
-    monkeypatch.setattr(
-        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(
-        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 0)
-    return group
 
 
 class _FakeRoutedExperts(RoutedExperts):
@@ -758,34 +746,36 @@ class TestForwardPass:
                 f"{prefix}.up_proj": _nvfp4(group_size, "W4A16_NVFP4"),
             }
         )
-        layer = _linear(input_size=k, output_size=2 * n)
-        method = cfg.get_quant_method(layer, f"{prefix}.gate_up_proj")
-        assert isinstance(method, VllmNvfp4LinearMethod)
         with torch.device(device):
-            method.create_weights(
-                layer,
-                input_size_per_partition=k,
-                output_partition_sizes=[n, n],
+            layer = MergedColumnParallelLinear(
                 input_size=k,
-                output_size=2 * n,
+                output_sizes=[n, n],
+                bias=False,
+                quant_config=cfg,
                 params_dtype=torch.bfloat16,
-                weight_loader=_noop_weight_loader,
+                prefix=f"{prefix}.gate_up_proj",
             )
+        method = layer.quant_method
+        assert isinstance(method, VllmNvfp4LinearMethod)
 
-        # ModelOpt shares one global scale across the shards of a fused layer.
+        # The two shards are quantized separately, so their global scales
+        # differ. Each is loaded through upstream weight_loader_v2 with its
+        # merged-column shard index, as the model loader does.
         gen = torch.Generator().manual_seed(13)
-        global_scale = 0.03
+        global_scales = [0.03, 0.05]
         shards = [
-            _random_nvfp4_weight(gen, n, k, group_size, global_scale) for _ in range(2)
+            _random_nvfp4_weight(gen, n, k, group_size, scale)
+            for scale in global_scales
         ]
-        layer.weight.data.copy_(torch.cat([w for w, _, _ in shards]).to(device))
-        layer.weight_scale.data.copy_(torch.cat([s for _, s, _ in shards]).to(device))
-        layer.weight_scale_2.data.fill_(global_scale)
+        for shard_id, ((w, s, _), scale) in enumerate(zip(shards, global_scales)):
+            layer.weight.weight_loader(layer.weight, w, shard_id)
+            layer.weight_scale.weight_loader(layer.weight_scale, s, shard_id)
+            layer.weight_scale_2.weight_loader(
+                layer.weight_scale_2, torch.tensor(scale), shard_id
+            )
         # Only the NVFP4 shard has an input_scale in the checkpoint, so the
         # W4A16_NVFP4 shard's entry is never loaded.
-        input_scale = layer.input_scale.data.cpu()
-        input_scale[0] = 1.0
-        layer.input_scale.data.copy_(input_scale.to(device))
+        layer.input_scale.weight_loader(layer.input_scale, torch.tensor(1.0), 0)
         method.process_weights_after_loading(layer)
         assert not hasattr(layer, "input_scale")
         assert not hasattr(layer, "weight_scale_2")

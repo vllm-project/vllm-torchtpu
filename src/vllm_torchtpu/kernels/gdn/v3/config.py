@@ -65,6 +65,10 @@ class GDNConfig:
     # KDA only, and must be negative. Selects the bounded gate form over the
     # unbounded one; see `fused_conv1d_gdn` for the two and their validation.
     gate_lower_bound: float | None = None
+    # KDA only. Multiplies the delta-rule step size: beta = beta_scale *
+    # sigmoid(b). 1.0 keeps beta in [0, 1]; OLMo 3.5's KDA trains with
+    # allow_neg_eigval, i.e. 2.0 and beta in [0, 2).
+    beta_scale: float = 1.0
     num_buffers: int = 2
     # Max tokens per speculative verify window (= num_speculative_tokens + 1),
     # which is also the number of state checkpoints kept per sequence. The
@@ -78,6 +82,19 @@ class GDNConfig:
     window_size: int = 1
     # Indicate the use of unified pool.
     is_shared: bool = False
+    # Number of vector lanes on the target TPU (128 on current chips).
+    num_lanes: int = 128
+    # Column width of the target TPU matrix unit (MXU).
+    mxu_column_size: int = 256
+
+    @property
+    def pair_v_heads(self) -> bool:
+        """Whether chunked state matmuls pair sibling V heads along MXU columns."""
+        return (
+            self.v_per_kq_head % 2 == 0
+            and self.v_head_dim % self.num_lanes == 0
+            and 2 * self.v_head_dim <= self.mxu_column_size
+        )
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -198,6 +215,8 @@ class GDNConfig:
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
+        if self.is_kda and self.beta_scale != 1.0:
+            suffix += "_beta_scaled"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
