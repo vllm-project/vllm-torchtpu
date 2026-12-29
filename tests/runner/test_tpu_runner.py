@@ -5105,9 +5105,7 @@ def _distributed_noise_runner():
 
     return SimpleNamespace(
         _distributed_sampling_owner=object(),
-        get_pcp_planner=lambda: SimpleNamespace(
-            uses_selected_logits_hidden_states=True
-        ),
+        pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
         model_config=SimpleNamespace(get_hidden_size=lambda: 16),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,
@@ -5119,19 +5117,21 @@ def _distributed_noise_runner():
         ),
         sample_distributed_topk_topp=tokens,
         sample_distributed_pure_temp=tokens,
-        select_mixed_distributed_tokens=lambda top_k, topk_tokens, pure: topk_tokens,
+        sample_distributed_cutoff_search=tokens,
     )
 
 
 def _sample_distributed_noise(runner, generator):
-    TPUModelRunner._sample_distributed(
-        runner,
-        torch.zeros((2, 16), dtype=torch.bfloat16),
-        tpu_runner.distributed_sampling_ops.DistributedSamplingMode.MIXED,
-        0,
-        2,
-        generator,
-    )
+    """One serving step in each vocab-parallel sampling mode."""
+    for mode in tpu_runner.distributed_sampling_ops.DistributedSamplingMode:
+        TPUModelRunner._sample_distributed(
+            runner,
+            torch.zeros((2, 16), dtype=torch.bfloat16),
+            mode,
+            0,
+            2,
+            generator,
+        )
 
 
 @pytest.mark.parametrize(
@@ -5158,8 +5158,10 @@ def test_sampler_precompile_draws_noise_as_serving_does(
     precompile draws it the same way, from its own generator: the first
     sampled step of a bucket finds its program, and the serving generator is
     left where it starts. Holds for the sampler on gathered logits and for the
-    vocab-parallel one, which draws its top-k/top-p and pure-temperature noise
-    separately."""
+    vocab-parallel one, whose top-k/top-p, pure-temperature and cutoff-search
+    steps each draw their own noise. A serving step draws once, and the
+    precompile draws each kind once per bucket, so the test compares the kinds
+    of draw: the op, shape, dtype and arguments other than the generator."""
     draws = []
 
     def recording(draw):
@@ -5170,11 +5172,16 @@ def test_sampler_precompile_draws_noise_as_serving_does(
 
         return recorded
 
-    def without_generator(draws):
-        return [
-            (name, shape, dtype, {k: v for k, v in kwargs.items() if k != "generator"})
+    def kinds(draws):
+        return {
+            (
+                name,
+                shape,
+                dtype,
+                tuple(sorted((k, v) for k, v in kwargs.items() if k != "generator")),
+            )
             for name, shape, dtype, kwargs in draws
-        ]
+        }
 
     monkeypatch.setattr(torch, "rand", recording(torch.rand))
     monkeypatch.setattr(torch, "rand_like", recording(torch.rand_like))
@@ -5200,7 +5207,7 @@ def test_sampler_precompile_draws_noise_as_serving_does(
     draws.clear()
     serve(runner, serving)
     assert all(kwargs.get("generator") is serving for _, _, _, kwargs in draws)
-    assert without_generator(draws) == without_generator(warm_draws)
+    assert kinds(draws) == kinds(warm_draws)
 
 
 # The test below runs on the chip in a spawned child, and spawns_tpu_workers

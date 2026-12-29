@@ -8428,6 +8428,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, search_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 # top_k=None and top_k=tensor compile to separate graphs.
                 for search_top_k in (None, dummy_top_k):
