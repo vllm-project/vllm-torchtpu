@@ -671,7 +671,9 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         torch.set_num_threads(previous_threads)
 
 
-def test_warmup_freezes_heap_and_reports_compilation_time():
+def test_warmup_freezes_heap_and_reports_compilation_time(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "numa")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_EXCLUDE_CPUS", "0-15;112-127")
     capture_model = MagicMock()
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=capture_model),
@@ -685,13 +687,14 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
         patch(
             "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"
         ) as gc_debug,
-        patch("vllm_torchtpu.worker.tpu_worker.cpu_pinning.apply"),
+        patch("vllm_torchtpu.worker.tpu_worker.cpu_pinning.apply") as pin_apply,
     ):
         result = TPUWorker.compile_or_warm_up_model(worker)
     capture_model.assert_called_once_with()
     drop.assert_called_once_with()
     freeze.assert_called_once_with()
     gc_debug.assert_called_once_with()
+    pin_apply.assert_called_once_with("numa", 0, exclude_cpus="0-15;112-127")
     assert result.language_model == worker.compilation_config.compilation_time
     assert result.encoder == 0.0
 

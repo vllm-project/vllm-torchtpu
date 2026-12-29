@@ -9893,8 +9893,15 @@ class TPURaidenConnectorWorker:
         if stage3_enabled:
             manager_kwargs.update(
                 listener_port=0,
+                # Send workers (pooled TCP sockets) per peer. Streams per push
+                # still come from the registered transfer_parallelism.
                 parallelism=(
-                    self._raiden_transfer_parallelism() if self.is_producer else 1
+                    max(
+                        self._raiden_transfer_parallelism(),
+                        int(tpu_envs.TPU_RAIDEN_STAGE3_SOCKETS_PER_PEER),
+                    )
+                    if self.is_producer
+                    else 1
                 ),
             )
             if _reshard_store_mode():

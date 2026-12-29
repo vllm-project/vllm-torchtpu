@@ -7376,6 +7376,48 @@ def test_store_mode_peer_rank_waits_past_30s_for_dispatch_controller_ready():
         worker._construct_raiden_transfer_engine([storage], num_slots=1)
 
 
+@pytest.mark.parametrize(
+    ("is_producer", "sockets_per_peer", "expected_parallelism"),
+    [
+        (True, 0, 8),
+        (True, 4, 8),
+        (True, 16, 16),
+        (False, 16, 1),
+    ],
+)
+def test_stage3_sockets_per_peer_scales_producer_parallelism_only(
+    is_producer: bool,
+    sockets_per_peer: int,
+    expected_parallelism: int,
+):
+    worker = _make_raiden_worker(tp_rank=2, tp_size=8, is_producer=is_producer)
+    engine = MagicMock(
+        transfer_address="10.0.0.1:27002",
+        listener_address="10.0.0.1:27003",
+    )
+    worker._new_raiden_manager = MagicMock(return_value=engine)
+    storage = MagicMock()
+
+    with (
+        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_STAGE3_SOCKETS_PER_PEER",
+            sockets_per_peer,
+            create=True,
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "controller", create=True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "", create=True),
+        patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=12.0),
+    ):
+        assert worker._raiden_transfer_parallelism() == 8
+        result = worker._construct_raiden_transfer_engine([storage], num_slots=1)
+
+    assert result is engine
+    call_kwargs = worker._new_raiden_manager.call_args.kwargs
+    assert call_kwargs["parallelism"] == expected_parallelism
+
+
 # ---------------------------------------------------------------------------
 # Block-major unified pool
 # ---------------------------------------------------------------------------

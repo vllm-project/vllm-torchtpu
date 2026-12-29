@@ -303,6 +303,7 @@ if TYPE_CHECKING:
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     VLLM_TPU_CPU_PIN: str = "off"
+    VLLM_TPU_CPU_PIN_EXCLUDE_CPUS: str = ""
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DSPARK_MARKOV_KERNEL_LANES: bool = False
@@ -366,6 +367,7 @@ if TYPE_CHECKING:
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
+    TPU_RAIDEN_STAGE3_SOCKETS_PER_PEER: int = 0
     TPU_RAIDEN_INLINE_LOAD: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
@@ -2612,6 +2614,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CPU_PIN": env_with_choices(
         "VLLM_TPU_CPU_PIN", "off", ["off", "numa", "core"]
     ),
+    # Comma- or semicolon-separated CPU IDs or lo-hi ranges (e.g.
+    # "0-15;112-127") to exclude from VLLM_TPU_CPU_PIN worker and engine CPU
+    # masks (e.g. NIC IRQ cores). Empty (default) keeps every CPU on the
+    # chip's NUMA node.
+    "VLLM_TPU_CPU_PIN_EXCLUDE_CPUS": lambda: os.getenv(
+        "VLLM_TPU_CPU_PIN_EXCLUDE_CPUS", ""
+    ).strip(),
     # Async scheduling: get_output() leaves the wait on a step's sampled-token
     # copy to the runner thread, which waits on the same copy in the next step
     # (runner/tpu_runner_async_output.TokenCopyHandoff). Same outputs.
@@ -2913,6 +2922,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Concurrent pool-reshard transfers to provision bounded host staging for.
     "TPU_RAIDEN_POOL_STAGING_LEASES": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
+    ),
+    # Stage-3 producer: pooled TCP sockets per destination peer rank.
+    # 0 (default) keeps TPU_RAIDEN_TRANSFER_PARALLELISM sockets per peer;
+    # values below TPU_RAIDEN_TRANSFER_PARALLELISM clamp up to it. Effective
+    # workers per producer rank remain capped by TPU_RAIDEN_MAX_SOCKET_WORKERS
+    # (default 64) divided across active destination peers.
+    "TPU_RAIDEN_STAGE3_SOCKETS_PER_PEER": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_SOCKETS_PER_PEER", 0
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),

@@ -35,6 +35,7 @@ keep every CPU.
 
 import glob
 import os
+import re
 import threading
 import time
 
@@ -61,6 +62,56 @@ def parse_cpulist(text: str) -> list[int]:
         elif part:
             cpus.append(int(part))
     return cpus
+
+
+def parse_exclude_cpulist(text: str) -> set[int]:
+    """Parse a user-supplied CPU exclusion list such as ``0-15,112-127`` or
+    ``0-15;112-127``.
+
+    Raises ``ValueError`` on negative, reversed, or non-integer entries.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return set()
+    excluded: set[int] = set()
+    for raw_part in re.split(r"[,;]", stripped):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"Empty entry in CPU exclusion list: {text!r}")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+                raise ValueError(f"Invalid CPU range {part!r} in {text!r}")
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if lo < 0 or hi < lo:
+                raise ValueError(f"Invalid CPU range {part!r} in {text!r}")
+            excluded.update(range(lo, hi + 1))
+        else:
+            cpu = int(part)
+            if cpu < 0:
+                raise ValueError(f"Negative CPU id {cpu} in {text!r}")
+            excluded.add(cpu)
+    return excluded
+
+
+def _usable_cores(
+    cores: list[tuple[int, ...]],
+    slots: int,
+    excluded: set[int],
+) -> list[tuple[int, ...]]:
+    """Drop physical cores overlapping ``excluded`` if enough remain for ``slots``."""
+    if not excluded:
+        return cores
+    kept = [core for core in cores if not any(cpu in excluded for cpu in core)]
+    if len(kept) >= slots:
+        return kept
+    logger.warning(
+        "CPU pin: exclude_cpus leaves %d physical cores for %d step slots; "
+        "keeping unfiltered cores",
+        len(kept),
+        slots,
+    )
+    return cores
 
 
 def _group_devices(group: str) -> list[tuple[int, str]]:
@@ -125,12 +176,18 @@ def _workers_per_node() -> dict[int, list[tuple[int, str]]]:
     return per_node
 
 
-def all_step_cpus(per_node: dict[int, list[tuple[int, str]]]) -> set[int]:
+def all_step_cpus(
+    per_node: dict[int, list[tuple[int, str]]],
+    excluded: set[int] | None = None,
+) -> set[int]:
     """Every CPU, SMT siblings included, of every node's step cores."""
+    excl = excluded or set()
     return {
         cpu
         for node, devices in per_node.items()
-        for core in step_cores(physical_cores(node), len(devices))
+        for core in step_cores(
+            _usable_cores(physical_cores(node), len(devices), excl), len(devices)
+        )
         for cpu in core
     }
 
@@ -192,10 +249,11 @@ def _start_repin_watcher(step_tid: int, others: set[int]) -> None:
     ).start()
 
 
-def apply(mode: str, rank: int) -> None:
+def apply(mode: str, rank: int, exclude_cpus: str = "") -> None:
     """Pin the calling worker (its step thread calls this) per ``mode``."""
     if mode == "off":
         return
+    excluded = parse_exclude_cpulist(exclude_cpus)
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if len(mine) != 1 or nodes == {-1}:
@@ -207,28 +265,67 @@ def apply(mode: str, rank: int) -> None:
     cores = physical_cores(node)
     node_cpus = {cpu for core in cores for cpu in core} & os.sched_getaffinity(0)
     if mode == "numa":
-        n = _pin_threads("self", node_cpus)
-        logger.info(
-            "CPU pin: rank %d mode numa node %d: %d threads -> cpus %s",
-            rank,
-            node,
-            n,
-            sorted(node_cpus),
-        )
+        target_cpus = node_cpus - excluded if excluded else node_cpus
+        if excluded and not target_cpus:
+            logger.warning(
+                "CPU pin: rank %d node %d exclude_cpus=%r leaves no allowed "
+                "CPUs; keeping full node cpuset",
+                rank,
+                node,
+                exclude_cpus,
+            )
+            target_cpus = node_cpus
+        n = _pin_threads("self", target_cpus)
+        engine = []
+        if excluded and rank == 0:
+            engine_cpus = set(range(os.cpu_count() or 1)) - excluded
+            engine = [
+                (pid, _pin_threads(pid, engine_cpus)) for pid in _engine_processes()
+            ]
+        if engine:
+            logger.info(
+                "CPU pin: rank %d mode numa node %d: %d threads -> cpus %s; "
+                "engine processes (pid, threads) %s",
+                rank,
+                node,
+                n,
+                sorted(target_cpus),
+                engine,
+            )
+        else:
+            logger.info(
+                "CPU pin: rank %d mode numa node %d: %d threads -> cpus %s",
+                rank,
+                node,
+                n,
+                sorted(target_cpus),
+            )
         return
     assert mode == "core", mode
     per_node = _workers_per_node()
     slot = per_node[node].index(mine[0])
-    step_cpu = step_cores(cores, len(per_node[node]))[slot][0]
-    reserved = all_step_cpus(per_node)
-    others = node_cpus - reserved
+    usable = _usable_cores(cores, len(per_node[node]), excluded)
+    step_cpu = step_cores(usable, len(per_node[node]))[slot][0]
+    reserved = all_step_cpus(per_node, excluded)
+    base_others = node_cpus - reserved
+    others = (base_others - excluded) if excluded else base_others
+    if excluded and not others:
+        logger.warning(
+            "CPU pin: rank %d mode core node %d exclude_cpus=%r leaves no "
+            "other CPUs; keeping unfiltered node remainder",
+            rank,
+            node,
+            exclude_cpus,
+        )
+        others = base_others
     n = _pin_threads("self", others)
     step_tid = threading.get_native_id()
     os.sched_setaffinity(0, {step_cpu})
     _start_repin_watcher(step_tid, others)
     engine = []
     if slot == 0 and node == min(per_node):
-        rest = set(range(os.cpu_count() or 1)) - reserved
+        base_rest = set(range(os.cpu_count() or 1)) - reserved
+        rest = (base_rest - excluded) if excluded else base_rest
         engine = [(pid, _pin_threads(pid, rest)) for pid in _engine_processes()]
     logger.info(
         "CPU pin: rank %d mode core node %d slot %d: step thread %d -> cpu %d; "

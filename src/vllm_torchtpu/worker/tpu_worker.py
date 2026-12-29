@@ -1009,7 +1009,11 @@ class TPUWorker(WorkerBase):
             # --numa-bind already placed the worker; keep that.
             logger.info("VLLM_TPU_CPU_PIN skipped: --numa-bind is set")
         else:
-            cpu_pinning.apply(envs.VLLM_TPU_CPU_PIN, self.rank)
+            cpu_pinning.apply(
+                envs.VLLM_TPU_CPU_PIN,
+                self.rank,
+                exclude_cpus=envs.VLLM_TPU_CPU_PIN_EXCLUDE_CPUS,
+            )
         if heap_report:
             host_heap_report.report("released", self.rank)
             if heap_report >= 4:
