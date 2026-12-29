@@ -60,6 +60,12 @@ def test_eligible_rejects():
     assert S.eligible(lhs, w1, w2, s1, s2, "silu", 384, 512) == "chunk rows"
     bad = jax.ShapeDtypeStruct((4, 512, 1024), jnp.bfloat16)
     assert S.eligible(lhs, bad, w2, s1, s2, "silu", 256, 512) == "rhs not fp4"
+    # f (1024) > k1 (512): h would not fit x_ref's k1 // chunk_rows slices.
+    w1 = jax.ShapeDtypeStruct((4, 512, 2048), fp4)
+    w2 = jax.ShapeDtypeStruct((4, 1024, 2048), fp4)
+    s1 = jax.ShapeDtypeStruct((4, 4, 1, 2048), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((4, 8, 1, 2048), jnp.float32)
+    assert S.eligible(lhs, w1, w2, s1, s2, "silu", 256, 512) == "f > k1"
 
 
 def _reference(lhs, w1, s1, w2, s2, gs, act):

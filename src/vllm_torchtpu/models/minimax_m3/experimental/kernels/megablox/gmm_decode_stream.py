@@ -112,6 +112,8 @@ def eligible(
         return "size_m"
     if k1w != k1 or g2 != g or n1 != 2 * f or n2 != n1:
         return "shapes"
+    if f > k1:  # h shares x_ref's k1 // chunk_rows slices with the lhs
+        return "f > k1"
     if k1 % chunk_rows or f % chunk_rows:
         return "chunk rows"
     if rhs1_scale.shape != (g, k1 // _QB, 1, n1) or rhs2_scale.shape != (
