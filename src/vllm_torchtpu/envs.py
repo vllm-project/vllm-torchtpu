@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
+    TPU_MTP_SHARDED_COLLECTIVES: bool = False
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
@@ -469,6 +470,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoints and long-context evaluations.
     "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": env_bool(
         "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", default=False
+    ),
+    # Opt-in sharded-residual collectives across Qwen3.5 MTP step-0 prefill
+    # (requires TPU_ATTN_MOE_OVERLAP=1 and TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=1).
+    "TPU_MTP_SHARDED_COLLECTIVES": env_bool(
+        "TPU_MTP_SHARDED_COLLECTIVES", default=False
     ),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),

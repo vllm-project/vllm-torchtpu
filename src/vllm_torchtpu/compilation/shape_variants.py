@@ -539,6 +539,18 @@ def warmup() -> Iterator[BucketExecutables]:
         _session = None
 
 
+@contextlib.contextmanager
+def use_session(session: BucketExecutables) -> Iterator[BucketExecutables]:
+    """Temporarily activate an existing :class:`BucketExecutables` session."""
+    global _session
+    assert _session is None, "nested shape-specialization warmups"
+    _session = session
+    try:
+        yield session
+    finally:
+        _session = None
+
+
 def in_warmup() -> bool:
     """Whether execution is currently inside a :func:`warmup` scope."""
     return _session is not None

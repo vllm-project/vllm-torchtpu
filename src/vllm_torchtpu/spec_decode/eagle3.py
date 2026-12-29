@@ -261,6 +261,11 @@ class Eagle3Proposer:
         )
         self.draft_model = None
         self.draft_vllm_config: VllmConfig
+        self._draft_sv_session: Any = None
+        if envs.TPU_MTP_SHARDED_COLLECTIVES and self.speculative_config.method == "mtp":
+            from vllm_torchtpu.compilation import shape_variants
+
+            self._draft_sv_session = shape_variants.BucketExecutables()
         # Attention-layer names belonging to the draft model. Populated in
         # load_model by diffing the global attention-layer registry before
         # vs after the draft model loads.
@@ -2216,7 +2221,25 @@ class Eagle3Proposer:
                 # only reads the top-k table.
                 model(**kwargs)
                 self._mtp_loop_model_warm = True
-            out = model(**kwargs)
+            draft_model = self.draft_model
+            if (
+                self._draft_sv_session is not None
+                and draft_model is not None
+                and model is draft_model
+            ):
+                from vllm_torchtpu.compilation import shape_variants
+
+                if not shape_variants.in_warmup():
+                    with shape_variants.use_session(self._draft_sv_session):
+                        if self._draft_sv_session.needs_retrace(num_tokens):
+                            shape_variants.retrace(
+                                model, self.draft_vllm_config, num_tokens
+                            )
+                        out = draft_model(**kwargs)
+                else:
+                    out = draft_model(**kwargs)
+            else:
+                out = model(**kwargs)
 
         return self._unwrap_model_out(out)
 
