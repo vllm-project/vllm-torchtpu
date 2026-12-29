@@ -118,6 +118,27 @@ N_PREFETCH = (
 N_PACKED_PREFETCH = 1 + N_COUNT_TABLES + N_RANK_TABLES
 
 
+class _ColumnRangesCopy:
+    """A copy of some column ranges of a 2-D ref, one descriptor per range on
+    one semaphore; started and waited together like a single copy."""
+
+    def __init__(self, src, dst, sem, columns):
+        self.copies = [
+            pltpu.make_async_copy(
+                src.at[:, pl.ds(start, size)], dst.at[:, pl.ds(start, size)], sem
+            )
+            for start, size in columns
+        ]
+
+    def start(self, priority=0):
+        for copy in self.copies:
+            copy.start(priority=priority)
+
+    def wait(self):
+        for copy in self.copies:
+            copy.wait()
+
+
 class _PackedTable:
     """One [G, ep] table of the plan kernel's packed output, read table[g, d]."""
 
@@ -1122,6 +1143,14 @@ def _build_fused_ep_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if rhs_packed4 and trim_gate_up_padding:
+                # The gate and up halves' padded column tails are never read.
+                return _ColumnRangesCopy(
+                    w1_hbm.at[expert],
+                    w1_vm.at[slot],
+                    w1_sems.at[slot],
+                    ((0, effective_inter), (inter, effective_inter)),
+                )
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
