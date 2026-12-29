@@ -37,6 +37,7 @@ import torch
 import vllm_torchtpu.megakernel.adapter.weight_collector as wc_mod
 import vllm_torchtpu.megakernel.adapter.weight_source as ws_mod
 import vllm_torchtpu.megakernel.core as mk
+from tests.dispatch_test_utils import RecordOps
 from tests.megakernel.core.megakernel_fakes import TINY_TILES
 from vllm_torchtpu.megakernel.adapter.weight_collector import (
     apply_tp_moe_flags,
@@ -333,9 +334,13 @@ def test_own_and_stack_allocate_base_buffers() -> None:
     assert torch.equal(owned_lead, lead_param)
 
     # Verify the TPU materialization branch (`force_tpu_op=True`): float8 uses
-    # a bfloat16 round-trip keeping every non-NaN code exact; non-float8 uses `+ 0`.
+    # a bfloat16 round-trip keeping every non-NaN code exact (dispatches
+    # `aten._to_copy`, never `aten.add`); non-float8 uses `+ 0` (`aten.add`).
     fp8_codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn)
-    fp8_fresh = _fresh_buffer(fp8_codes, force_tpu_op=True)
+    with RecordOps() as rec_fp8:
+        fp8_fresh = _fresh_buffer(fp8_codes, force_tpu_op=True)
+    assert "aten._to_copy" in rec_fp8.ops, rec_fp8.ops
+    assert "aten.add" not in rec_fp8.ops, rec_fp8.ops
     nan_mask = torch.isnan(fp8_codes.float())
     assert fp8_fresh.dtype == torch.float8_e4m3fn
     assert torch.equal(
@@ -343,14 +348,128 @@ def test_own_and_stack_allocate_base_buffers() -> None:
     )
     assert torch.isnan(fp8_fresh.float()[nan_mask]).all()
 
-    bf16_fresh = _fresh_buffer(base.to(torch.bfloat16)[:2], force_tpu_op=True)
+    bf16_slice = base.to(torch.bfloat16)[:2]
+    with RecordOps() as rec_bf16:
+        bf16_fresh = _fresh_buffer(bf16_slice, force_tpu_op=True)
+    assert "aten.add" in rec_bf16.ops, rec_bf16.ops
     assert bf16_fresh.dtype == torch.bfloat16
-    assert torch.equal(bf16_fresh, base.to(torch.bfloat16)[:2])
+    assert torch.equal(bf16_fresh, bf16_slice)
 
     stacked = _stack([sliced, sliced])
     assert not stacked._is_view()
     assert stacked.storage_offset() == 0
     assert stacked.shape == (2, 2, 4)
+
+
+def test_buffer_helpers_match_utils_and_owned_args() -> None:
+    """Inlined `_FLOAT8_DTYPES`, `_is_owned_buffer`, and `_fresh_buffer` stay
+    in sync with `utils.py` and `compilation/owned_args.py` (including the
+    torch_tpu issue #7425 removal TODO)."""
+    pkg_root = Path(ws_mod.__file__).parents[2]
+    utils_path = pkg_root / "utils.py"
+    owned_args_path = pkg_root / "compilation" / "owned_args.py"
+    ws_path = Path(ws_mod.__file__)
+
+    utils_src = utils_path.read_text(encoding="utf-8")
+    owned_src = owned_args_path.read_text(encoding="utf-8")
+    ws_src = ws_path.read_text(encoding="utf-8")
+
+    utils_tree = ast.parse(utils_src, filename=str(utils_path))
+    owned_tree = ast.parse(owned_src, filename=str(owned_args_path))
+    ws_tree = ast.parse(ws_src, filename=str(ws_path))
+
+    # 1. `_FLOAT8_DTYPES` matches `vllm_torchtpu.utils._FLOAT8_DTYPES`.
+    utils_fp8_names: set[str] | None = None
+    for node in utils_tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "_FLOAT8_DTYPES"
+            and isinstance(node.value, ast.Call)
+            and len(node.value.args) == 1
+            and isinstance(node.value.args[0], ast.Set)
+        ):
+            utils_fp8_names = {
+                elt.attr
+                for elt in node.value.args[0].elts
+                if isinstance(elt, ast.Attribute)
+                and isinstance(elt.value, ast.Name)
+                and elt.value.id == "torch"
+            }
+    assert utils_fp8_names is not None
+    utils_fp8_dtypes = frozenset(getattr(torch, name) for name in utils_fp8_names)
+    assert utils_fp8_dtypes == ws_mod._FLOAT8_DTYPES
+
+    # 2. Both copies and `owned_args.py` carry the torch_tpu #7425 removal TODO,
+    # and `owned_args.py` lists `weight_source` in its TODO.
+    issue_url = "https://github.com/google-pytorch/torch_tpu/issues/7425"
+
+    def _find_fn(tree: ast.Module, name: str) -> ast.FunctionDef:
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return node
+        raise AssertionError(f"Function {name!r} not found")
+
+    utils_fresh_fn = _find_fn(utils_tree, "fresh_buffer")
+    ws_fresh_fn = _find_fn(ws_tree, "_fresh_buffer")
+    owned_fn = _find_fn(owned_tree, "is_owned")
+
+    assert issue_url in (ast.get_docstring(utils_fresh_fn) or "")
+    assert issue_url in (ast.get_docstring(ws_fresh_fn) or "")
+    owned_doc = ast.get_docstring(owned_tree) or ""
+    assert issue_url in owned_doc
+    assert "weight_source" in owned_doc
+
+    # 3. TPU materialization branch inside `_fresh_buffer` matches `utils.fresh_buffer`.
+    def _find_fp8_branch(fn: ast.FunctionDef) -> ast.If:
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Compare)
+                and len(node.test.comparators) == 1
+                and isinstance(node.test.comparators[0], ast.Name)
+                and node.test.comparators[0].id == "_FLOAT8_DTYPES"
+            ):
+                return node
+        raise AssertionError(f"Missing `_FLOAT8_DTYPES` branch in {fn.name}")
+
+    assert ast.dump(_find_fp8_branch(ws_fresh_fn)) == ast.dump(
+        _find_fp8_branch(utils_fresh_fn)
+    )
+
+    # 4. `_is_owned_buffer` matches `owned_args.is_owned` behaviorally across
+    # owned tensors, views, slices, and Parameters wrapping slices.
+    owned_ns: dict[str, Any] = {"torch": torch}
+    exec(
+        compile(
+            ast.Module(body=[owned_fn], type_ignores=[]), str(owned_args_path), "exec"
+        ),
+        owned_ns,
+    )
+    orig_is_owned = owned_ns["is_owned"]
+
+    base = torch.arange(24, dtype=torch.bfloat16).reshape(3, 2, 4)
+    samples = [
+        base,
+        _param(base),
+        base[:2],
+        base[1:],
+        base.transpose(1, 2),
+        base.view(3, 8),
+        _param(base[:2]),
+        _param(base[:2].clone()),
+        _fp8(2, 3, 4),
+        _param(_fp8(2, 3, 4)),
+        _fp8(3, 3, 4)[:2],
+        _fp8(2, 12).view(2, 3, 4),
+        _param(_fp8(3, 3, 4)[:2]),
+        torch.randint(1, 120, (3, 3, 4), dtype=torch.uint8)[:2].view(
+            torch.float8_e4m3fn
+        ),
+    ]
+    for sample in samples:
+        assert ws_mod._is_owned_buffer(sample) == orig_is_owned(sample)
 
 
 def test_weight_flipped_attr_matches_linear_common() -> None:
@@ -1013,20 +1132,29 @@ def test_read_layer_ecopy_all_sources_and_protocol() -> None:
 @pytest.mark.parametrize("shape", [(8,), (1, 2, 4), (2, 4, 1), (2, 2, 4)])
 def test_expert_alias_requires_per_channel_scale(shape: tuple[int, ...]) -> None:
     with pytest.raises(ValueError, match="per-channel"):
-        _resolve_expert(_fp8(2, 3, 4), torch.ones(shape))
+        _resolve_expert(_param(_fp8(2, 3, 4)), torch.ones(shape))
 
 
 @pytest.mark.parametrize(
     ("weight", "message"),
     [
-        (_fp8(3, 3, 4)[1:], "offset"),
-        (_fp8(2, 4, 3).transpose(1, 2), "contiguous"),
-        (torch.ones(2, 3, 4), "dtype"),
+        (_param(_fp8(3, 3, 4)[1:]), "offset"),
+        (_param(_fp8(2, 4, 3).transpose(1, 2)), "contiguous"),
+        (_fp8(3, 3, 4)[:2], "owned base buffer"),
+        (_fp8(2, 12).view(2, 3, 4), "owned base buffer"),
+        (
+            torch.randint(1, 120, (3, 3, 4), dtype=torch.uint8)[:2].view(
+                torch.float8_e4m3fn
+            ),
+            "owned base buffer",
+        ),
+        (_param(_fp8(3, 3, 4)[:2]), "owned base buffer"),
+        (_param(torch.ones(2, 3, 4)), "dtype"),
     ],
 )
 def test_expert_alias_rejects_implicit_copy(weight: torch.Tensor, message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        _resolve_expert(_param(weight), torch.ones(2, 4))
+        _resolve_expert(weight, torch.ones(2, 4))
 
 
 def test_load_vllm_weights_validation_errors() -> None:
@@ -1052,8 +1180,8 @@ def test_load_vllm_weights_validation_errors() -> None:
     # 3. Wrong expert EW (unpadded ER=64 when EW=68) raises ValueError on stack_e=False.
     bb_ew = _synth_backbone(g, ex, fused_mlp=True)
     ew_experts = bb_ew.layers[0].mlp.experts
-    ew_experts.w13_weight = _param(ew_experts.w13_weight[:64].contiguous())
-    ew_experts.w13_weight_scale = _param(ew_experts.w13_weight_scale[:64].contiguous())
+    ew_experts.w13_weight = _param(ew_experts.w13_weight[:64].clone())
+    ew_experts.w13_weight_scale = _param(ew_experts.w13_weight_scale[:64].clone())
     with pytest.raises(ValueError, match="Layer 0 weight 'e13' has shape"):
         load_vllm_weights(SynthHybridVLLM, bb_ew, ex, g=g, tp_rank=0)
 
@@ -1371,9 +1499,19 @@ def test_weight_source_and_collector_have_no_vllm_imports() -> None:
                         assert name.startswith(allowed_prefixes), (
                             f"{path.name} has disallowed import {name!r}"
                         )
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            elif isinstance(node, ast.ImportFrom):
                 mod_name = node.module or ""
-                if mod_name.startswith("vllm"):
-                    assert mod_name.startswith(allowed_prefixes), (
-                        f"{path.name} has disallowed from-import {mod_name!r}"
+                if node.level == 0:
+                    if mod_name.startswith("vllm"):
+                        assert mod_name.startswith(allowed_prefixes), (
+                            f"{path.name} has disallowed from-import {mod_name!r}"
+                        )
+                elif node.level == 2:
+                    assert mod_name.split(".")[0] in ("core", "adapter"), (
+                        f"{path.name} has disallowed relative import ..{mod_name}"
+                    )
+                elif node.level > 2:
+                    raise AssertionError(
+                        f"{path.name} has relative import escaping megakernel: "
+                        f"{'.' * node.level}{mod_name}"
                     )
