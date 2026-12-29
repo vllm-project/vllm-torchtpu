@@ -190,7 +190,7 @@ def _reach(seeds: list[int], edges: dict[int, list[int]]) -> set[int]:
 
 def _fill_metadata_waits(
     by_id: dict[int, Any],
-    layers: list[tuple[Any, Any, Any]],
+    layers: list[tuple[Any, Any, Any, list[int]]],
     kernels: list[Any],
     positions: dict[int, int],
 ) -> bool:
@@ -200,9 +200,11 @@ def _fill_metadata_waits(
     work that never reads it (in decode, the shared expert's gate/up, the next
     sublayer's mHC mixing and the local half of the routing plan) waits until
     after it. Candidates follow the previous MoE kernel, so later layers'
-    position-only work stays put. Work after this kernel or after any
-    completion, and inputs of submissions that do not depend on this layer,
-    keep their place; the first layer of a graph has no bound and is skipped.
+    position-only work stays put; a layer's own MoE inputs (``sources``, given
+    for native layers) also seed candidates, which covers the first layer of a
+    graph. Work after this kernel or after any completion, and inputs of
+    submissions that do not depend on this layer, keep their place; a first
+    layer without sources has no bound and is skipped.
     """
     inputs = {
         n: [*node.operand_ids, *node.control_predecessor_ids]
@@ -213,13 +215,15 @@ def _fill_metadata_waits(
         for d in deps:
             users[d].append(n)
     changed = False
-    for kernel, metadata_start, metadata_done in layers:
+    for kernel, metadata_start, metadata_done, sources in layers:
         # Recomputed per layer: earlier layers' edges are part of the graph.
         needed = _reach([metadata_start.id], inputs)
         earlier = [k for k in kernels if k.id in needed]
-        if not earlier:
+        seeds = list(sources)
+        if earlier:
+            seeds.append(max(earlier, key=lambda k: positions[k.id]).id)
+        if not seeds:
             continue
-        previous = max(earlier, key=lambda k: positions[k.id])
         after = _reach(
             [kernel.id]
             + [
@@ -241,7 +245,7 @@ def _fill_metadata_waits(
         )
         fillers = [
             n
-            for n in _reach([previous.id], users)
+            for n in _reach(seeds, users)
             if n not in needed
             and n not in after
             and n not in feeding
@@ -382,7 +386,8 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
         priorities: dict[int, int] = {}
         comp_changed = False
         kernels: list[Any] = []
-        layers: list[tuple[Any, Any, Any]] = []
+        # (kernel, metadata start, metadata done, filler seeds of the layer)
+        layers: list[tuple[Any, Any, Any, list[int]]] = []
 
         def edge(before: Any, after: Any, by_id=by_id) -> bool:
             nonlocal comp_changed, changed
@@ -404,17 +409,29 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 if native is None:
                     continue
                 kernels.append(kernel)
-                layers.append((kernel, native[1], native[2]))
                 activation, metadata_start = native[0], native[1]
+                roots = _router_roots(activation, metadata_start, by_id)
+                activation_deps = _ancestors(activation, by_id)
+                moe_inputs = sorted(
+                    {
+                        p
+                        for root in roots
+                        for p in root.operand_ids
+                        if p in activation_deps
+                        and by_id[p].opcode not in ("parameter", "constant")
+                    }
+                )
+                layers.append((kernel, metadata_start, native[2], moe_inputs))
                 # The metadata gather is on the critical path to the plan;
-                # the indexer's SparseCore top-k shares SC0, so it takes SC1.
+                # DeepSeek-V4.1's indexer runs its SparseCore top-k on SC0, so
+                # the metadata gather takes SC1 (symmetric for other models).
                 for node, core_id in ((activation, 0), (metadata_start, 1)):
                     if _pin_sparse_core(node, core_id):
                         comp_changed = changed = True
                 # Router edges first: a multi-SC completion that turns out to
                 # be this layer's own metadata gather is then refused as a
                 # cycle rather than refusing the router edges.
-                for node in _router_roots(activation, metadata_start, by_id):
+                for node in roots:
                     edge(activation, node)
                 activation_deps = _ancestors(activation, by_id)
                 for done in multicore_done:
@@ -442,7 +459,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             metadata_start = by_id[metadata_done.operand_ids[0]]
             if metadata_start.opcode not in ("async-start", "async-update"):
                 continue
-            layers.append((kernel, metadata_start, metadata_done))
+            layers.append((kernel, metadata_start, metadata_done, []))
             scatter = _nearest(
                 by_id[kernel.operand_ids[10]],
                 by_id,

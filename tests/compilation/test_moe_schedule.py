@@ -270,3 +270,34 @@ def test_native_layer_without_activation_gather_is_left_alone():
         n.metadata.op_name = marker
     comp.root_id = 9
     assert rewrite_moe_schedule(module.SerializeToString()) is None
+
+
+@pytest.mark.cpu_test
+def test_first_native_layer_fills_its_metadata_wait_from_its_input():
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands=(), marker=""):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+
+    node(1, "parameter")
+    node(21, "custom-call", [1], "post_pre_rms")  # no MoE kernel before it
+    node(4, "fusion", [21], "gate")
+    node(5, "async-start", [4], "all_gather")
+    node(6, "async-done", [5], "all_gather")
+    node(40, "fusion", [21], "rowquant")
+    node(2, "async-start", [40], "all_gather")
+    node(3, "async-done", [2], "all_gather")
+    node(30, "fusion", [21], "shared_gate_up")
+    node(7, "custom-call", [6], "moe_routing_plan/pallas_call")
+    node(9, "custom-call", [7, 7, 1, 7, 3, 7, 1, 1, 1, 1], "fused_ep_moe_v2_fp4w_t")
+    node(14, "tuple", [9, 30])
+    comp.root_id = 14
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    by_id = {n.id: n for n in Module.FromString(rewritten).computations[0].instructions}
+    assert 5 in by_id[30].control_predecessor_ids
+    assert 30 in by_id[6].control_predecessor_ids
+    assert 5 not in by_id[40].control_predecessor_ids
