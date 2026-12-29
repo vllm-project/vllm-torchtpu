@@ -364,6 +364,7 @@ def _build_push_moe_kernel(
     early_first_rows=False,
     combine_smem=False,
     vmem_arrivals=False,
+    payload_in_vmem=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -492,6 +493,9 @@ def _build_push_moe_kernel(
     `vmem_arrivals`, with `combine_smem`: the arrival rows and their scale
     mirror are VMEM outputs, which every result transport writes (the peers'
     remote copies included) and the decode combine reads in place.
+    `payload_in_vmem`, with `pair_tables`: the exchanged payload (the pair
+    tables' first operand) is a VMEM operand, where a `route` exchange start
+    lands it.
     """
     if dispatch_ahead < 1:
         raise ValueError(
@@ -551,6 +555,8 @@ def _build_push_moe_kernel(
         raise ValueError("combine_smem comes with pair_tables")
     if vmem_arrivals and not combine_smem:
         raise ValueError("vmem_arrivals comes with combine_smem")
+    if payload_in_vmem and pair_tables is None:
+        raise ValueError("payload_in_vmem comes with pair_tables")
     if handed_dispatch and not w1_prefetch:
         raise ValueError("handed_dispatch comes with w1_prefetch")
     if w1_prefetch and not (tables_in_hbm and split_gate_up):
@@ -2605,8 +2611,15 @@ def _build_push_moe_kernel(
     # The tables and the operands after them (in_specs below).
     n_tables_after = n_tab_inputs + len(pt_shapes) + 4 * (shared_down is not None)
 
-    def make_call(recv_rows):
-        """The pallas_call for this build, at this arrival-buffer height."""
+    def make_call(recv_rows, payload_shape=None):
+        """The pallas_call for this build, at this arrival-buffer height
+        (and, with payload_in_vmem, the exchanged payload's shape)."""
+        # With payload_in_vmem the exchanged payload, whole, is a VMEM operand.
+        payload_bytes = (
+            host.array_vmem_bytes(payload_shape, jnp.int32, pltpu.get_tpu_info())
+            if payload_in_vmem
+            else 0
+        )
         # A caller value, so it refuses rather than asserts: under `python
         # -O` a non-multiple truncates in the two divisions below and the
         # arrival buffer comes out short by up to ROWBLK - 1 rows, while the
@@ -2694,6 +2707,7 @@ def _build_push_moe_kernel(
             f"{'_er' if early_first_rows else ''}"
             f"{'_cs' if combine_smem else ''}"
             f"{'_va' if vmem_arrivals else ''}"
+            f"{'_pv' if payload_in_vmem else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(
@@ -2702,7 +2716,9 @@ def _build_push_moe_kernel(
                 num_scalar_prefetch=n_prefetch_call,
                 in_specs=[hbm] * (n_inputs - n_tables_after)
                 + [smem if w1_prefetch else hbm] * n_tab_inputs
-                + [hbm] * (n_tables_after - n_tab_inputs)
+                + [vmem if payload_in_vmem else hbm]
+                * min(1, n_tables_after - n_tab_inputs)
+                + [hbm] * (n_tables_after - n_tab_inputs - 1)
                 + [sem] * fused_tables
                 + ([vmem, sem, sem] if w1_prefetch else [])
                 + [sem] * handed_dispatch
@@ -2737,7 +2753,8 @@ def _build_push_moe_kernel(
                 vmem_limit_bytes=host.vmem_limit()
                 - w1_operand_bytes
                 - cw_operand_bytes
-                - arrivals_bytes,
+                - arrivals_bytes
+                - payload_bytes,
                 # Bounds checks cost time and change no computed value; so do
                 # the exit checks of its ~70 DMA semaphores, a serial run of
                 # flag reads after the body on every call.
@@ -2845,7 +2862,9 @@ def _build_push_moe_kernel(
             (w1s.astype(jnp.float32), w2s.astype(jnp.float32)) if has_scales else ()
         )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
-        call = make_call(recv_rows)
+        call = make_call(
+            recv_rows, tuple(pair_inputs[0].shape) if payload_in_vmem else None
+        )
         if tables_in_hbm:
             prefetched = (rank.astype(jnp.int32),)
         else:
@@ -2872,7 +2891,11 @@ def _build_push_moe_kernel(
                 else ()
             ),
             *(tables if tables_in_hbm else ()),
-            *(() if pair_inputs is None else _pair_operands(*pair_inputs[:-1])),
+            *(
+                ()
+                if pair_inputs is None
+                else _pair_operands(*pair_inputs[:-1], in_vmem=payload_in_vmem)
+            ),
             *(() if pair_inputs is None else (pair_inputs[-1],)),
             *(
                 ()
@@ -2920,9 +2943,14 @@ def _build_push_moe_kernel(
     return fn
 
 
-def _pair_operands(payload, recv_base, mirror_base, run_base, moved=None):
+def _pair_operands(
+    payload, recv_base, mirror_base, run_base, moved=None, in_vmem=False
+):
     """The pair tables' operands, the bases lane-tiled as the exchange
-    tables kernel emits them for this build (plan_kernel's padded_plan)."""
+    tables kernel emits them for this build (plan_kernel's padded_plan);
+    `in_vmem`: the payload kept in VMEM (payload_in_vmem)."""
+    if in_vmem:
+        payload = pltpu.with_memory_space_constraint(payload, pltpu.VMEM)
     ops = [payload, recv_base, mirror_base, run_base]
     if moved is not None:
         ops.append(moved.reshape(1, 128))

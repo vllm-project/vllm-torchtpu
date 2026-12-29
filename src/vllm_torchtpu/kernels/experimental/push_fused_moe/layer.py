@@ -42,6 +42,9 @@ import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as push_kernel
+from vllm_torchtpu.kernels.experimental.push_fused_moe import (
+    plan_kernel as push_plan_kernel,
+)
 from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     build_routing_tables_sharded,
     local_sort_activations,
@@ -974,8 +977,17 @@ def fused_ep_moe_push(
     stages_down = done_starts_gate_half and bool(push_kernel.DONE_STAGES_SHARED_DOWN)
     combine_smem = bool(fused_pairs and push_kernel.COMBINE_TABLES_IN_SMEM)
     vmem_arrivals = combine_smem and bool(push_kernel.COMBINE_ARRIVALS_IN_VMEM)
+    # Where the exchange's done runs in the chip-pair shared gate_up (below),
+    # its start also builds the routing payload and row order.
+    route_knob = bool(local_route and push_plan_kernel.ROUTE_IN_EXCHANGE_START)
 
-    def expert_kernel(fused, tables_in_hbm=False, shared_down=None, w1_prefetch=False):
+    def expert_kernel(
+        fused,
+        tables_in_hbm=False,
+        shared_down=None,
+        w1_prefetch=False,
+        payload_in_vmem=False,
+    ):
         return build_push_moe_kernel(
             g_local=g_local,
             capacity=capacity,
@@ -1019,6 +1031,7 @@ def fused_ep_moe_push(
             early_first_rows=w1_prefetch and done_dispatches and early_rows,
             combine_smem=combine_smem and fused,
             vmem_arrivals=vmem_arrivals and fused,
+            payload_in_vmem=payload_in_vmem,
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1090,8 +1103,12 @@ def fused_ep_moe_push(
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return gate_l, hash_l, q_l, row_scale_l, None
 
-    def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
-        """v2's: top-k, router weights, and this shard's routing payload."""
+    def select_local(
+        gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l, route=False
+    ):
+        """v2's: top-k, router weights, and this shard's routing payload;
+        with `route` (the exchange start builds the payload), the payload is
+        (pairs, row-scale bits) and there is no early sort."""
         me = rank_l[0, 0]
         if row_bias:
             score_bias_l = token_layout.split(score_bias_l, me)
@@ -1172,7 +1189,9 @@ def fused_ep_moe_push(
             )
         )
         early_sort = None
-        if local_route:
+        if route:
+            packed = (pairs, scale_bits_l)
+        elif local_route:
             packed, tok, seg_start = build_local_route(
                 pairs, scale_bits_l, topk=topk, e_total=e_total, layout=layout
             )
@@ -1721,7 +1740,14 @@ def fused_ep_moe_push(
         recv_rows = arrival_rows(t_local * topk, e_total, vmem_arrivals)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-        kernel = expert_kernel(True, True, w1_prefetch=w1_prefetched is not None)
+        # Only the done-in-shared path comes here: the exchange start built
+        # the payload (route_knob) and the peers' payloads landed in VMEM.
+        kernel = expert_kernel(
+            True,
+            True,
+            w1_prefetch=w1_prefetched is not None,
+            payload_in_vmem=route_knob,
+        )
         arrivals, arrival_scales, *combine_tables = kernel(
             tables,
             None,
@@ -1819,6 +1845,16 @@ def fused_ep_moe_push(
             and shared_down_tuning(*x_l.shape, shared_l[2].shape[0]) is not None
             else None
         )
+        # The exchange start builds the routing payload (route_knob) on the
+        # path whose done runs in the chip-pair shared gate_up.
+        route_in_start = bool(
+            route_knob
+            and fused_pairs
+            and split_shared
+            and pair_shared
+            and exchange_done_in_shared
+            and expert_load_l is None
+        )
         (
             topk_weights,
             packed,
@@ -1828,7 +1864,13 @@ def fused_ep_moe_push(
             local_ranks,
             early_sort,
         ) = select_local(
-            gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
+            gate_l,
+            hash_l,
+            score_bias_l,
+            row_scale_l,
+            expert_slot_l,
+            rank_l,
+            route=route_in_start,
         )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
@@ -1855,7 +1897,10 @@ def fused_ep_moe_push(
         dispatch = None
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
-            if wide_pairs:
+            if route_in_start:
+                # The exchange start sorts the rows itself.
+                tok = seg_start = None
+            elif wide_pairs:
                 # The row map: build_local_ranks' scatter form of `tok`.
                 _, seg_start, tok, _ = local_ranks
             elif early_sort is not None:
@@ -1872,7 +1917,7 @@ def fused_ep_moe_push(
             table_kw = dict(
                 ep=ep,
                 width=layout[-1],
-                n_rows=tok.shape[0],
+                n_rows=t_local * topk if route_in_start else tok.shape[0],
                 count_at=layout[1],
                 e_total=e_total,
                 n_pre=0 if fused else n_pre,
@@ -1903,8 +1948,16 @@ def fused_ep_moe_push(
                         if fused
                         else None
                     ),
+                    route=(
+                        (topk, t_local, e_total, layout, packed[1] is not None)
+                        if route_in_start
+                        else None
+                    ),
                 )
-                handle = start(packed, rank_l[0, 0], q_l, tok)
+                if route_in_start:
+                    handle = start(*packed, rank_l[0, 0], q_l)
+                else:
+                    handle = start(packed, rank_l[0, 0], q_l, tok)
                 dispatch = handle[1] if fused else None
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
@@ -1933,6 +1986,7 @@ def fused_ep_moe_push(
                             copy_cost=large_copy_cost,
                             w1_prefetch=w1_prefetch,
                             staged_down=w2 if stage else None,
+                            x_in_vmem=route_in_start,
                         )
                         shared_in, side_out = gate_up(
                             shared_in, w13, s13, limit=shared_limit, side=side
@@ -2172,6 +2226,7 @@ def fused_ep_moe_push(
         stages_down,
         combine_smem,
         vmem_arrivals,
+        route_knob,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

@@ -50,16 +50,18 @@ _CACHE = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def _double_barrier(ep, me, single=False):
+def _double_barrier(ep, me, single=False, while_signalled=None):
     """Every peer signals every peer, twice. The second phase guards the
     barrier semaphore against a peer that races into the next call and
     signals it while this shard still waits in this one. `single` drops it:
     a peer leaves an exchange only once every peer's row has landed, and a
     peer pushes only after its own wait has returned, so no signal of the
-    next call can reach a shard still waiting in this one."""
+    next call can reach a shard still waiting in this one.
+    `while_signalled()`, if given, runs between this shard's first signals
+    and its first wait: work its peers need not wait for."""
     barrier_sem = pltpu.get_barrier_semaphore()
 
-    def sig(sem):
+    def sig(sem, work=None):
         def one(i, c):
             pl.semaphore_signal(
                 sem,
@@ -70,9 +72,11 @@ def _double_barrier(ep, me, single=False):
             return c
 
         lax.fori_loop(0, ep, one, jnp.int32(0))
+        if work is not None:
+            work()
         pl.semaphore_wait(sem, ep)
 
-    sig(barrier_sem)
+    sig(barrier_sem, while_signalled)
     if single:
         return
 
@@ -160,11 +164,13 @@ def _exchange_start(
     lsem,
     while_in_flight,
     single_barrier=False,
+    while_signalled=None,
 ):
     """_exchange up to its waits: barrier, this shard's row into row `me`
     of every output, then `while_in_flight`. Every copy is left in flight on
-    the three semaphores; _exchange_wait retires them."""
-    _double_barrier(ep, me, single=single_barrier)
+    the three semaphores; _exchange_wait retires them. `while_signalled`:
+    as _double_barrier's (x_hbm may be written there)."""
+    _double_barrier(ep, me, single=single_barrier, while_signalled=while_signalled)
     mine = out_hbm.at[pl.ds(me, 1)]
     pltpu.make_async_copy(x_hbm, mine, lsem).start()
 

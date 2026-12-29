@@ -766,7 +766,9 @@ def test_exchange_done_in_the_shared_gate_up_is_bit_exact(
     # The handover applies where the halves are split, and only there.
     for handover, tag in arms.items():
         compiled = run.lower(x, gating, True, True, handover).compile().as_text()
-        built = re.search(re.escape(tag) + r"(_cs)?(_va)?[./]", compiled) is not None
+        built = (
+            re.search(re.escape(tag) + r"(_cs)?(_va)?(_pv)?[./]", compiled) is not None
+        )
         assert built == (logical is not None)
 
 
@@ -1609,12 +1611,15 @@ def test_served_dims_combine_tables_in_smem_are_bit_exact(
     """At the served decode layer the expert kernel handing the decode
     combine its packed table, routing weights and keep flags in SMEM
     (kernel.COMBINE_TABLES_IN_SMEM), with the arrivals in HBM or in VMEM
-    (kernel.COMBINE_ARRIVALS_IN_VMEM), gives the layer's output bit for bit,
-    the bucket's padding rows (keep 0) included. `live` None routes every row
+    (kernel.COMBINE_ARRIVALS_IN_VMEM), and the routing exchange's start
+    building the routing payload itself (plan_kernel.ROUTE_IN_EXCHANGE_START)
+    give the layer's output bit for bit, the bucket's padding rows (keep 0)
+    included. `live` None routes every row
     of the bucket, which fills the arrival buffer to near its tight bound
     (one ROWBLK pad per receiving expert)."""
     from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
     from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as pk
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel
 
     g_local, topk = 48, 6
     mesh = _mesh()
@@ -1642,21 +1647,24 @@ def test_served_dims_combine_tables_in_smem_are_bit_exact(
         logical_intermediate_size=SERVED_LOGICAL_INTER,
     )  # fmt: skip
 
-    def layer(x, gating, weights, smem, vmem):
+    def layer(x, gating, weights, smem, vmem, route):
         # Read when the layer is traced.
         monkeypatch.setattr(pk, "COMBINE_TABLES_IN_SMEM", smem)
         monkeypatch.setattr(pk, "COMBINE_ARRIVALS_IN_VMEM", vmem)
+        monkeypatch.setattr(plan_kernel, "ROUTE_IN_EXCHANGE_START", route)
         return fused_ep_moe_push(x, *weights, gating, **common)
 
-    run = jax.jit(layer, static_argnums=(3, 4), compiler_options=_AS_SERVED)
-    want = np.asarray(run(x, gating, weights, False, False))
-    for vmem in (False, True):
-        got = np.asarray(run(x, gating, weights, True, vmem))
+    run = jax.jit(layer, static_argnums=(3, 4, 5), compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, weights, False, False, False))
+    for knobs in [(True, False, False), (True, True, False), (False, False, True)]:
+        got = np.asarray(run(x, gating, weights, *knobs))
         assert np.isfinite(got.astype(np.float32)).all()
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
-        compiled = run.lower(x, gating, weights, True, vmem).compile().as_text()
-        tag = "_pk_sm" + ("_va" if vmem else "")
+        compiled = run.lower(x, gating, weights, *knobs).compile().as_text()
+        smem, vmem, route = knobs
+        tag = ("_pk_sm" if smem else "_pk") + ("_va" if vmem else "")
         assert re.search(f"moe_combine_decode_t{rows}_k6_add{tag}[./]", compiled)
+        assert ("_start_rt_ds" in compiled) == route
 
 
 @pytest.mark.parametrize("sc_prepush,dispatch_ahead", [(2, 1), (2, 25), (1, 25)])

@@ -1063,6 +1063,7 @@ def _build_exchange_rows_tables_split(
     dispatch_slab=None,
     payload_pair_rows=1,
     copy_cost=False,
+    route=None,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = count_rows(count_at, ep, g)[1]
@@ -1104,6 +1105,49 @@ def _build_exchange_rows_tables_split(
             lsem,
             row_copies,
             single_barrier=single_barrier,
+        )
+
+    def routed_start_kernel(rank_sm, *refs):
+        # start_kernel with build_local_route's work in it: the payload is
+        # built into the x output (VMEM, live until done) and the row order
+        # into SMEM while this shard waits on its peers' barrier signals.
+        r_topk, r_t_local, r_e_total, r_layout, r_bits = route
+        n_in = 3 if r_bits else 2
+        (pairs_vm, *bits), src_hbm = refs[: n_in - 1], refs[n_in - 1]
+        x_vm, out_hbm, dst_hbm, sems, *rest = refs[n_in:]
+        idx_sm, isem, packed_vm, tok_vm, seg_vm = rest[-5:]
+        send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
+        idx_copy = pltpu.make_async_copy(tok_vm.at[0], idx_sm, isem)
+
+        def route_payload():
+            _local_route_kernel(
+                pairs_vm, bits[0] if bits else None, packed_vm, tok_vm, seg_vm,
+                n=n_rows, topk=r_topk, t_local=r_t_local, e_total=r_e_total,
+                layout=r_layout,
+            )  # fmt: skip
+            idx_copy.start()
+            p_rows = packed_vm.shape[0]
+            x_vm[0, pl.ds(0, p_rows), :] = packed_vm[...]
+            if p_rows < slab_rows:
+                x_vm[0, pl.ds(p_rows, slab_rows - p_rows), :] = jnp.zeros(
+                    (slab_rows - p_rows, LANES), jnp.int32
+                )
+
+        def row_copies():
+            idx_copy.wait()
+            _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows)
+
+        tx._exchange_start(
+            ep,
+            rank_sm[0],
+            x_vm,
+            out_hbm,
+            send_sem,
+            recv_sem,
+            lsem,
+            row_copies,
+            single_barrier=single_barrier,
+            while_signalled=route_payload,
         )
 
     def done_kernel(rank_sm, x_hbm, src_hbm, out_in, dst_in, sems, seg3_vm, *rest):
@@ -1183,6 +1227,61 @@ def _build_exchange_rows_tables_split(
         )(r, idx, slab, rows)
         return (r, slab, out, gathered, sems), tuple(dispatch)
 
+    def routed_start(pairs, scale_bits, rank, rows):
+        """start(packed, rank, rows, idx) of build_local_route(pairs,
+        scale_bits, ...)'s packed and tok, built in the same call."""
+        r_topk, r_t_local, r_e_total, r_layout, r_bits = route
+        if (scale_bits is not None) != r_bits:
+            raise ValueError("scale_bits come with a route built for them")
+        lanes = _align(n_rows, LANES)
+        args = [
+            jnp.pad(
+                pairs.astype(jnp.int32), (0, lanes - n_rows), constant_values=r_e_total
+            ).reshape(1, lanes)
+        ]
+        if r_bits:
+            bits = scale_bits.astype(jnp.int32)
+            args.append(
+                jnp.pad(bits, (0, _align(r_t_local, LANES) - r_t_local)).reshape(1, -1)
+            )
+        r = jnp.asarray(rank).astype(jnp.int32).reshape(-1)[:1]
+        vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+        x_slab, out, gathered, sems, *dispatch = pl.pallas_call(
+            routed_start_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=[vmem] * len(args) + [tx._HBM],
+                out_specs=(vmem, vmem, tx._HBM, _SEM)
+                + ((tx._HBM, _SEM) if dispatch_shapes else ()),
+                scratch_shapes=(
+                    pltpu.SMEM((lanes,), jnp.int32),
+                    pltpu.SemaphoreType.DMA,
+                    pltpu.VMEM((r_layout[2] // LANES, LANES), jnp.int32),
+                    pltpu.VMEM((1, lanes), jnp.int32),
+                    pltpu.VMEM((1, _align(r_e_total, LANES)), jnp.int32),
+                ),
+                grid=(),
+            ),
+            out_shape=(
+                pltpu.VMEM((1, slab_rows, LANES), jnp.int32),
+                pltpu.VMEM((ep, slab_rows, LANES), jnp.int32),
+                jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
+                pltpu.SemaphoreType.DMA((_N_SPLIT_SEMS,)),
+            )
+            + dispatch_shapes,
+            compiler_params=tx._compiler_params(),
+            name=_exchange_name(
+                ep,
+                width,
+                n_rows,
+                light_prepush,
+                single_barrier,
+                "_start_rt" + ("_ds" if dispatch_shapes else ""),
+                scatter_rows,
+            ),
+        )(r, *args, rows)
+        return (r, x_slab, out, gathered, sems), tuple(dispatch)
+
     def done(handle, rows, seg_start_local):
         (r, slab, out, gathered, sems), _ = handle
         vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
@@ -1236,6 +1335,17 @@ def _build_exchange_rows_tables_split(
             + moved
         )
 
+    if route is not None:
+        if scatter_rows or dispatch_slab is None:
+            raise ValueError("route serves the fused decode exchange (dispatch_slab)")
+
+        def routed_done(handle, rows, seg_start_local):
+            raise ValueError(
+                "a routed start's handle holds VMEM buffers: only "
+                "exchange_done_side(x_in_vmem=True) takes it"
+            )
+
+        return routed_start, routed_done
     return start, done
 
 
@@ -1255,6 +1365,7 @@ def build_exchange_rows_tables_split(
     dispatch_slab=None,
     payload_pair_rows=1,
     copy_cost=False,
+    route=None,
 ):
     """build_exchange_rows_tables' kernel as two calls, so independent work
     can run while its rows are in flight: start(packed, rank, rows, idx) ->
@@ -1274,7 +1385,14 @@ def build_exchange_rows_tables_split(
     (`_table_out_shapes`' padded_plan), as the expert kernel reads them.
     Neither is touched here: allocated before the exchange barrier, they are
     live on every shard a peer can reach after it, so the expert kernel may
-    push rows (and signal their semaphores) before its own barrier."""
+    push rows (and signal their semaphores) before its own barrier.
+    `route` = (topk, t_local, e_total, layout, has scale bits), with
+    `dispatch_slab`: start is routed_start(pairs, scale_bits, rank, rows),
+    which builds build_local_route's payload and row order itself while it
+    waits on the barrier, the payload into a VMEM buffer the handle holds;
+    the peers' payloads land in VMEM too (exchange_done_side reads both
+    there: x_in_vmem; the expert kernel copies its pair rows from there:
+    payload_in_vmem)."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
@@ -1293,7 +1411,16 @@ def build_exchange_rows_tables_split(
         None if dispatch_slab is None else tuple(dispatch_slab),
         int(payload_pair_rows),
         bool(copy_cost),
+        None
+        if route is None
+        else (int(route[0]), int(route[1]), int(route[2]))
+        + (tuple(int(v) for v in route[3]), bool(route[4])),
     )
+
+
+# build_exchange_rows_tables_split's start builds the routing payload and row
+# order itself where the expert kernel builds the pair tables (`route`).
+ROUTE_IN_EXCHANGE_START = True
 
 
 # pair_tables_values builds the scale slab with each source's pairs on lanes
@@ -1337,7 +1464,7 @@ def down_fits_slots(slots, w2):
 
 def exchange_done_side(
     handle, rows, *, ep, count_at, e_total, tile_m, light_prepush=0, replicas=0,
-    copy_cost=False, w1_prefetch=None, staged_down=None,
+    copy_cost=False, w1_prefetch=None, staged_down=None, x_in_vmem=False,
 ):  # fmt: skip
     """build_exchange_rows_tables_split's done call (with `dispatch_slab`) as
     work for the chip-pair shared gate_up kernel to run while it waits on its
@@ -1360,7 +1487,9 @@ def exchange_done_side(
     pair kernel's entry into slot 1 of those slots, which the expert kernel
     fills only once it runs (shared_expert.fp8_down_resident reads it there);
     unpack returns its semaphore, last. Holding the slots in VMEM leaves no
-    room for a VMEM copy of its own in the full decode program."""
+    room for a VMEM copy of its own in the full decode program.
+    `x_in_vmem`: the handle's payload and exchanged rows are the VMEM buffers
+    of a `route` start; the counts are read in place."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
@@ -1371,6 +1500,7 @@ def exchange_done_side(
     plan = _table_out_shapes(ep, g, padded_plan=True)[-3:]
     tables = first + rest + plan + _moved_out_shapes(replicas)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     kw = dict(
         count_at=count_at - r_lo * LANES,
         ep=ep,
@@ -1430,11 +1560,19 @@ def exchange_done_side(
         cnt_vm, r3_vm, *stage, csem, tsem = scratch[: len(scratch) - handover]
         send_sem, recv_sem, lsem, gsem = (ins[4].at[i] for i in range(_N_SPLIT_SEMS))
         tx._exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
-        cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
-        cp.start()
+        if not x_in_vmem:
+            cp = pltpu.make_async_copy(
+                out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem
+            )
+            cp.start()
         yield
-        cp.wait()
-        t, flags = exchange_tables_values(me, cnt_vm[...], None, r3_vm, **kw)
+        if x_in_vmem:
+            # The exchanged counts are read where the peers wrote them.
+            cnt = out_hbm[:, pl.ds(r_lo, n_cnt), :]
+        else:
+            cp.wait()
+            cnt = cnt_vm[...]
+        t, flags = exchange_tables_values(me, cnt, None, r3_vm, **kw)
         store_kernel_tables(
             t,
             stage[:n_first],
@@ -1517,16 +1655,35 @@ def exchange_done_side(
     staged_in = (pin(staged_down),) if staged else ()
     staged_out = (pltpu.SemaphoreType.DMA,) if staged else ()
     side = shared_expert.PairSideWork(
-        operands=(pin(x_slab), pin(rows), out, gathered, sems) + pre_in + staged_in,
-        in_specs=(hbm,) * 4 + (_SEM,) + pre_spec + (hbm,) * staged,
+        operands=(
+            pltpu.with_memory_space_constraint(x_slab, pltpu.VMEM)
+            if x_in_vmem
+            else pin(x_slab),
+            pin(rows),
+            pltpu.with_memory_space_constraint(out, pltpu.VMEM) if x_in_vmem else out,
+            gathered,
+            sems,
+        )
+        + pre_in
+        + staged_in,
+        in_specs=(vmem if x_in_vmem else hbm,)
+        + (hbm,)
+        + (vmem if x_in_vmem else hbm,)
+        + (hbm,)
+        + (_SEM,)
+        + pre_spec
+        + (hbm,) * staged,
         out_shape=(
-            jax.ShapeDtypeStruct(out.shape, out.dtype),
+            (pltpu.VMEM if x_in_vmem else jax.ShapeDtypeStruct)(out.shape, out.dtype),
             jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
         )
         + tuple(tab_out)
         + pre_out
         + staged_out,
-        out_specs=(hbm, hbm) + tuple(tab_spec) + pre_out_spec + (_SEM,) * staged,
+        out_specs=(vmem if x_in_vmem else hbm, hbm)
+        + tuple(tab_spec)
+        + pre_out_spec
+        + (_SEM,) * staged,
         scratch=(
             pltpu.VMEM((ep, n_cnt, LANES), jnp.int32),
             pltpu.VMEM((ep, ep, LANES), jnp.int32),
