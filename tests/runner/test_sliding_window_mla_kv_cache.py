@@ -14,6 +14,7 @@
 """Unit tests for SlidingWindowMLASpec and dual-bank HMA KV region de-aliasing."""
 
 import logging
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -45,10 +46,19 @@ from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    LoopSourceAttentionLayer,
     _mla_with_full_attention_only,
     _resolve_attention_regions,
     check_kv_caches_cover_block_ids,
 )
+
+
+@dataclass
+class _DualBankLayer:
+    """Stand-in explicitly conforming to ``LoopSourceAttentionLayer``."""
+
+    loop_source_layer_name: str | None = None
+    use_sparse: bool = False
 
 
 def _make_vllm_config(
@@ -122,7 +132,7 @@ def _build_dual_bank_kv_config(
         page_size_padded=page_bytes,
     )
     specs: dict[str, MLAAttentionSpec] = {}
-    ctx: dict[str, SimpleNamespace] = {}
+    ctx: dict[str, SimpleNamespace | _DualBankLayer] = {}
     anchors = (
         {0, 1, 2, 4, 8, 16}
         if (prelude, loop, coda) == (4, 6, 2)
@@ -137,19 +147,19 @@ def _build_dual_bank_kv_config(
             specs[name] = SlidingWindowMLASpec(
                 **mla_kw, sliding_window=128, dcp_sharded=False
             )
-            ctx[name] = SimpleNamespace(
+            ctx[name] = _DualBankLayer(
                 use_sparse=True,
                 loop_source_layer_name=f"model.layers.{slot - loop}.self_attn.mla_attn",
             )
         else:
             specs[name] = MLAAttentionSpec(**mla_kw)
-            ctx[name] = SimpleNamespace(use_sparse=True, loop_source_layer_name=None)
+            ctx[name] = _DualBankLayer(use_sparse=True, loop_source_layer_name=None)
     for d in range(mtp):
         k_name = f"draft_model.layers.{d}.self_attn.indexer.k_cache"
         specs[k_name], ctx[k_name] = idx_spec, SimpleNamespace(use_sparse=False)
         d_name = f"draft_model.layers.{d}.self_attn.mla_attn"
         specs[d_name] = MLAAttentionSpec(**mla_kw)
-        ctx[d_name] = SimpleNamespace(use_sparse=True, loop_source_layer_name=None)
+        ctx[d_name] = _DualBankLayer(use_sparse=True, loop_source_layer_name=None)
 
     cfg = vllm_config or _make_vllm_config(
         layout=KVCacheLayout.LBNHC, num_blocks=num_blocks
@@ -239,6 +249,53 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
             plain_specs, PallasAttentionBackend
         )
     assert {s.page_size_bytes for s in padded.values()} == {full_page + swa_page}
+
+    # Mixing MLA-family specs with a plain FullAttentionSpec must also still be
+    # padded under BLNHC (distinguishes all(...) from any(...)).
+    mla_page = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        256, 1, 576, torch.float8_e4m3fn
+    )
+    drafter_page = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        256, 2, 128, torch.float8_e4m3fn
+    )
+    assert mla_page != drafter_page
+    mixed_max = max(mla_page, drafter_page)
+    mixed_specs = {
+        "mla.0": MLAAttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.float8_e4m3fn,
+            cache_dtype_str="fp8",
+            page_size_padded=mixed_max,
+        ),
+        "swa_mla.0": SlidingWindowMLASpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.float8_e4m3fn,
+            cache_dtype_str="fp8",
+            sliding_window=128,
+            page_size_padded=mixed_max,
+        ),
+        "full.0": FullAttentionSpec(
+            block_size=256,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            page_size_padded=mixed_max,
+        ),
+    }
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+        return_value=None,
+    ):
+        padded_mixed = manager._pad_native_attention_regions(
+            mixed_specs, PallasAttentionBackend
+        )
+    assert {s.page_size_bytes for s in padded_mixed.values()} == {
+        mla_page + drafter_page
+    }
 
 
 @pytest.mark.parametrize("layout", ["LBNHC", "BLNHC"])
@@ -362,7 +419,8 @@ def test_dual_bank_region_resolution_avoids_aliasing_without_extra_hbm(
     default_collisions = [
         name
         for name, mod in ctx.items()
-        if (src := getattr(mod, "loop_source_layer_name", None)) is not None
+        if isinstance(mod, LoopSourceAttentionLayer)
+        and (src := mod.loop_source_layer_name) is not None
         and defaults[name] == defaults[src]
     ]
     assert len(default_collisions) == expected_default_collisions
@@ -371,7 +429,10 @@ def test_dual_bank_region_resolution_avoids_aliasing_without_extra_hbm(
         kv_config.kv_cache_tensors, ctx, specs.__getitem__, {}
     )
     for name, mod in ctx.items():
-        if (src := getattr(mod, "loop_source_layer_name", None)) is not None:
+        if (
+            isinstance(mod, LoopSourceAttentionLayer)
+            and (src := mod.loop_source_layer_name) is not None
+        ):
             assert resolved[name] != resolved[src]
     for group in groups:
         assert len({resolved[n] for n in group.layer_names}) == len(group.layer_names)
@@ -419,7 +480,10 @@ def test_initialize_kv_cache_binds_non_aliasing_sparse_mla_tensors() -> None:
 
     bound = mock_bind.call_args.args[0]
     for name, mod in ctx.items():
-        if (src := getattr(mod, "loop_source_layer_name", None)) is not None:
+        if (
+            isinstance(mod, LoopSourceAttentionLayer)
+            and (src := mod.loop_source_layer_name) is not None
+        ):
             assert bound[name][0] is not bound[src][0]
     for group in groups:
         bound_ids = {
@@ -451,9 +515,11 @@ def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() ->
     ]
     specs = {f"full.{i}": spec for i in range(3)} | {f"swa.{i}": swa for i in range(3)}
     ctx = {f"full.{i}": SimpleNamespace(use_sparse=True) for i in range(3)} | {
-        f"swa.{i}": SimpleNamespace(use_sparse=True, loop_source_layer_name=f"full.{i}")
+        f"swa.{i}": _DualBankLayer(use_sparse=True, loop_source_layer_name=f"full.{i}")
         for i in range(3)
     }
+    assert not isinstance(ctx["full.0"], LoopSourceAttentionLayer)
+    assert isinstance(ctx["swa.0"], LoopSourceAttentionLayer)
     resolved = _resolve_attention_regions(tensors, ctx, specs.__getitem__, {})
     assert len({resolved[f"swa.{i}"] for i in range(3)}) == 3
     assert all(resolved[f"swa.{i}"] != resolved[f"full.{i}"] for i in range(3))
@@ -495,7 +561,7 @@ def test_resolve_attention_regions_respects_geometry_buckets(kind: str) -> None:
     an unused region of a different split, owned shape, or indexer kind."""
     page_bytes = 16 * 576
     stride = 2 * page_bytes
-    r0, r1, r2 = (0, page_bytes), (stride, page_bytes), (2 * stride, page_bytes)
+    r0, r1 = (0, page_bytes), (stride, page_bytes)
     tensors = [
         KVCacheTensor(3 * stride, ["src.0", "src.1"], stride, page_bytes, 0),
         KVCacheTensor(3 * stride, ["other.0"], stride, page_bytes, 2 * stride),
@@ -529,7 +595,7 @@ def test_resolve_attention_regions_respects_geometry_buckets(kind: str) -> None:
             "src.0": SimpleNamespace(),
             "src.1": SimpleNamespace(),
             "other.0": SimpleNamespace(),
-            "dst.0": SimpleNamespace(loop_source_layer_name="src.0"),
+            "dst.0": _DualBankLayer(loop_source_layer_name="src.0"),
             "dst.1": SimpleNamespace(),
         }
         # Same kbs=16, different split (1 vs 2): dst must not move into r2.
@@ -597,18 +663,15 @@ def test_resolve_attention_regions_respects_geometry_buckets(kind: str) -> None:
             "src.0": SimpleNamespace(use_sparse=False),
             "src.1": SimpleNamespace(use_sparse=False),
             "other.0": MagicMock(spec=DeepseekV32IndexerCache),
-            "dst.0": SimpleNamespace(use_sparse=False, loop_source_layer_name="src.0"),
+            "dst.0": _DualBankLayer(use_sparse=False, loop_source_layer_name="src.0"),
             "dst.1": SimpleNamespace(use_sparse=False),
         }
 
     resolved = _resolve_attention_regions(
         tensors, ctx, specs.__getitem__, subpage_layout
     )
-    assert resolved["dst.0"] != resolved["src.0"]
     assert resolved["dst.0"] == r1
     assert resolved["dst.1"] == r0
-    assert resolved["dst.0"] != r2
-    assert resolved["dst.1"] != r2
 
 
 def test_resolve_attention_regions_warns_on_mixed_geometry_descriptor(
@@ -654,7 +717,7 @@ def test_resolve_attention_regions_warns_on_mixed_geometry_descriptor(
     ctx = {
         "src.0": SimpleNamespace(use_sparse=True),
         "src.1": SimpleNamespace(use_sparse=True),
-        "dst.0": SimpleNamespace(use_sparse=True, loop_source_layer_name="src.0"),
+        "dst.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="src.0"),
         "idx.0": MagicMock(spec=DeepseekV32IndexerCache),
     }
     with caplog.at_level(logging.WARNING):

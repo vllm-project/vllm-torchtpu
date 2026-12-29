@@ -258,6 +258,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     mock_mla.num_kv_heads = 1
     mock_mla.head_size = 576
     mock_mla.use_sparse = True
+    mock_mla.sliding_window = None
     with (
         patch.object(
             TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
@@ -1512,6 +1513,7 @@ class TestKVCacheManager:
         mock_mla = MagicMock(spec=MLAAttention)
         mock_mla.num_kv_heads = 1
         mock_mla.head_size = 576
+        mock_mla.sliding_window = None
         layers = {"mla_0": mock_mla}
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -2221,6 +2223,7 @@ class TestKVCacheManager:
     ):
         mla = MagicMock(spec=MLAAttention)
         mla.head_size = 576
+        mla.sliding_window = None
         layers = {
             "target.mla": mla,
             "draft.attn": _attention_layer_mock(num_kv_heads=8, head_size=128),
@@ -2300,6 +2303,7 @@ class TestKVCacheManager:
             mla = MagicMock(spec=MLAAttention)
             mla.head_size = 576
             mla.use_sparse = False
+            mla.sliding_window = None
             mla.get_attn_backend.return_value = PallasMLAttentionBackend
             layers[f"target.mla.{i}"] = mla
         drafter = _attention_layer_mock(num_kv_heads=8, head_size=128)

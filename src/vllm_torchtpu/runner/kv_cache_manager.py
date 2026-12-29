@@ -23,7 +23,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -233,7 +233,7 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
         bool(mla)
         and bool(attention)
         and all(m.sliding_window is None for m in attention)
-        and all(getattr(m, "sliding_window", None) is None for m in mla)
+        and all(m.sliding_window is None for m in mla)
         and not any(
             isinstance(m, MambaBase) or is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m)
             for m in layers.values()
@@ -418,6 +418,20 @@ def _assign_non_colliding_regions(
     return {layer: region for region, layer in region_owner.items()}
 
 
+@runtime_checkable
+class LoopSourceAttentionLayer(Protocol):
+    """Attention layer that reads a separate source layer's KV cache while
+    writing its own KV cache in the same step (dual-bank loop attention).
+
+    ``loop_source_layer_name`` names the ``static_forward_context`` key of the
+    source layer whose physical KV region must not alias this layer's region,
+    or ``None`` when the layer has no external loop source.
+    """
+
+    @property
+    def loop_source_layer_name(self) -> str | None: ...
+
+
 def _resolve_attention_regions(
     kv_cache_tensors: Sequence[KVCacheTensor],
     static_forward_context: Mapping[str, Any],
@@ -464,8 +478,10 @@ def _resolve_attention_regions(
     conflicts_by_layer: dict[str, list[str]] = {}
     for layer_name in default_region:
         module = static_forward_context.get(layer_name)
-        source_name = getattr(module, "loop_source_layer_name", None)
-        if isinstance(source_name, str) and source_name in default_region:
+        if not isinstance(module, LoopSourceAttentionLayer):
+            continue
+        source_name = module.loop_source_layer_name
+        if source_name is not None and source_name in default_region:
             source_by_layer[layer_name] = source_name
             conflicts_by_layer.setdefault(layer_name, []).append(source_name)
             conflicts_by_layer.setdefault(source_name, []).append(layer_name)
@@ -905,7 +921,7 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
-                mla_sliding_window = getattr(attn_module, "sliding_window", None)
+                mla_sliding_window = attn_module.sliding_window
                 mla_dcp_sharded = getattr(attn_module, "dcp_sharded", True)
                 sparse_page_size = (
                     None
