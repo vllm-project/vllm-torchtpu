@@ -74,6 +74,7 @@ from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    _nixl_kv_views,
     check_kv_caches_cover_block_ids,
     copy_kv_blocks,
     sparse_mla_page_size_bytes,
@@ -4423,3 +4424,85 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"
     )
+
+
+def _attention_layer(num_kv_heads: int, head_size: int) -> Attention:
+    layer = MagicMock(spec=Attention)
+    layer.num_kv_heads = num_kv_heads
+    layer.head_size = head_size
+    return layer
+
+
+_RPA_ONLY, _UNPADDED = "5-D ragged paged attention", "unpadded KV pages"
+
+
+@pytest.mark.parametrize(
+    "cache, layers, match",
+    [
+        pytest.param(
+            torch.zeros(3, 4, 8), {"l0": _attention_layer(2, 8)}, _RPA_ONLY, id="not-5d"
+        ),
+        pytest.param(
+            (torch.zeros(3, 4), torch.zeros(3, 4)),
+            {"l0": _attention_layer(2, 8)},
+            _RPA_ONLY,
+            id="not-a-tensor",
+        ),
+        pytest.param(torch.zeros(3, 4, 2, 2, 8), {}, _RPA_ONLY, id="not-attention"),
+        pytest.param(
+            torch.zeros(3, 2, 4, 2, 2, 8)[:, 0],
+            {"l0": _attention_layer(2, 8)},
+            "shared KV bundle",
+            id="block-major-bundle-slice",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            {"l0": _attention_layer(1, 8)},
+            _UNPADDED,
+            id="heads-padded-to-packing",
+        ),
+        pytest.param(
+            torch.zeros(3, 4, 2, 2, 8),
+            {"l0": _attention_layer(2, 4)},
+            _UNPADDED,
+            id="head-dim-padded",
+        ),
+    ],
+)
+def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers, match):
+    with pytest.raises(NotImplementedError, match=match):
+        _nixl_kv_views({"l0": cache}, layers)
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "TPURaidenConnector"])
+def test_register_kv_connector_gives_only_nixl_head_major_views(
+    monkeypatch, kv_connector
+):
+    # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
+    cache = torch.randn(3, 4, 2, 2, 8)
+    connector = MagicMock(spec=["register_kv_caches", "set_host_xfer_buffer_ops"])
+    module = "vllm_torchtpu.runner.kv_cache_manager"
+    monkeypatch.setattr(f"{module}.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(f"{module}.get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(
+        f"{module}.get_layers_from_vllm_config",
+        lambda vllm_config, layer_type: {"l0": _attention_layer(2, 8)},
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector=kv_connector)
+        )
+    )
+
+    assert manager._register_kv_connector({"l0": cache})
+
+    (registered,) = connector.register_kv_caches.call_args.args
+    connector.set_host_xfer_buffer_ops.assert_called_once_with(copy_kv_blocks)
+    if kv_connector == "NixlConnector":
+        view = registered["l0"]
+        assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
+        view[1].fill_(5.0)
+        assert (cache[1] == 5.0).all()
+    else:
+        assert registered["l0"] is cache

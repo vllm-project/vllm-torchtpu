@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
@@ -108,6 +109,20 @@ else:
     SamplingType = None
 
 logger = init_logger(__name__)
+
+
+def _cache_and_physical_order(view: torch.Tensor) -> tuple[torch.Tensor, list[int]]:
+    """The cache tensor behind a connector's view, and the view's dims in memory order.
+
+    NIXL wants KV as logical (blocks, heads, tokens, 2 * head_dim) while the RPA
+    cache stores (blocks, tokens, heads, 2 * head_dim); the connector gets a
+    permuted view, and the block copies translate between the two orders.
+    """
+    cache = view if view._base is None else view._base
+    order = sorted(range(view.dim()), key=lambda d: (-view.stride(d), d))
+    assert order[0] == 0, f"blocks must be outermost, got strides {view.stride()}"
+    return cache, order
+
 
 # Every map below is keyed on the number of devices in the slice, which is
 # what world_size counts and what the slice builder sizes its worker address
@@ -1223,6 +1238,54 @@ class TpuPlatform(Platform):
             raise ValueError(message)
         logger.warning(message)
 
+    @staticmethod
+    def _check_nixl_config(vllm_config: VllmConfig, layout: "KVCacheLayout") -> None:
+        """Reject NixlConnector settings its host staging does not handle."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        assert vllm_config.kv_transfer_config is not None
+        # enable_permute_local_kv is allowed. With an LBNHC cache it only makes
+        # NIXL allocate a head-major (LBHNC) host buffer instead of a token-major
+        # one, and the block copies follow whichever strides the buffer has.
+        buffer_device = vllm_config.kv_transfer_config.kv_buffer_device
+        if buffer_device != "cpu":
+            raise NotImplementedError(
+                "NixlConnector on TPU stages KV through host memory, but "
+                f"kv_buffer_device is {buffer_device!r}. Set "
+                '"kv_buffer_device": "cpu" in --kv-transfer-config.'
+            )
+        # NixlConnector asks for LBHNC, which a backend that supports it adopts.
+        # TPU's LBHNC pages are SEQ_ALONG_LANE, not the token-major pages the
+        # runner views head-major for NIXL.
+        if layout is not KVCacheLayout.LBNHC:
+            raise NotImplementedError(
+                "NixlConnector on TPU needs the LBNHC KV cache layout, but it "
+                f"resolved to {layout.name}. Set VLLM_KV_CACHE_LAYOUT=NHD and "
+                "leave VLLM_TPU_BLOCK_MAJOR_KV unset."
+            )
+        # The CUSTOM backend reports LBNHC even with block-major KV, so the layout
+        # check above does not catch it.
+        if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+            raise NotImplementedError(
+                "NixlConnector on TPU needs per-layer KV caches, but "
+                "VLLM_TPU_BLOCK_MAJOR_KV=1 makes them slices of one shared bundle. "
+                "Unset VLLM_TPU_BLOCK_MAJOR_KV, or use TPURaidenConnector."
+            )
+        pc = vllm_config.parallel_config
+        sharding = {
+            "tensor_parallel_size": pc.tensor_parallel_size,
+            "pipeline_parallel_size": pc.pipeline_parallel_size,
+            "decode_context_parallel_size": pc.decode_context_parallel_size,
+            "prefill_context_parallel_size": pc.prefill_context_parallel_size,
+        }
+        if sharded := {k: v for k, v in sharding.items() if v > 1}:
+            # TODO: Lift once NIXL staging of KV sharded across devices is tested.
+            raise NotImplementedError(
+                "NixlConnector on TPU is supported only with the KV cache on one "
+                f"device, but {sharded} shards it. Use TPURaidenConnector for "
+                "multi-device instances."
+            )
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         assert "sharding" not in cast(dict, vllm_config.additional_config), (
@@ -1795,12 +1858,23 @@ class TpuPlatform(Platform):
                 "TPURaidenConnector",
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
+                "NixlConnector",
             }
             assert kv_transfer_config.kv_connector in _TPU_SUPPORTED_KV_CONNECTORS, (
                 f"TPU only supports the following KV connectors: "
                 f"{_TPU_SUPPORTED_KV_CONNECTORS}, but got "
                 f"'{kv_transfer_config.kv_connector}'."
             )
+            if kv_transfer_config.kv_connector != "NixlConnector" and (
+                "NixlConnector"
+                in kv_connector_names(kv_transfer_config, ("TPUMultiConnector",))
+            ):
+                raise NotImplementedError(
+                    "NixlConnector on TPU must be the top-level kv_connector, "
+                    "because only then does the runner give it the KV views it needs."
+                )
+            if kv_transfer_config.kv_connector == "NixlConnector":
+                cls._check_nixl_config(vllm_config, layout)
             if any(
                 name in RAIDEN_PD_CONNECTOR_NAMES
                 for name in kv_connector_names(
@@ -1939,6 +2013,39 @@ class TpuPlatform(Platform):
     def supports_v1(cls, model_config: ModelConfig) -> bool:
         # V1 support on TPU is experimental
         return True
+
+    @classmethod
+    def insert_blocks_to_device(
+        cls,
+        src_cache: torch.Tensor,
+        dst_cache: torch.Tensor,
+        src_block_indices: torch.Tensor,
+        dst_block_indices: torch.Tensor,
+    ) -> None:
+        cache, order = _cache_and_physical_order(dst_cache)
+        # Gather straight into the cache's physical order on the host, so the H2D
+        # is one contiguous transfer whatever view the connector holds.
+        blocks = src_cache.permute(order)[src_block_indices].contiguous()
+        blocks = blocks.view(-1, *cache.shape[1:]).to(cache.device)
+        # Assigning through a view makes torch_tpu materialize a copy of the whole
+        # layer (an HBM OOM once the KV cache fills memory), so write to the cache
+        # tensor itself.
+        cache.index_put_((dst_block_indices,), blocks)
+
+    @classmethod
+    def swap_out_blocks_to_host(
+        cls,
+        src_cache: torch.Tensor,
+        dst_cache: torch.Tensor,
+        src_block_indices: torch.Tensor,
+        dst_block_indices: torch.Tensor,
+    ) -> None:
+        cache, order = _cache_and_physical_order(src_cache)
+        # Gather on device first so the D2H is one transfer, not one per block.
+        blocks = cache[src_block_indices].cpu()
+        physical_shape = [blocks.shape[0]] + [src_cache.shape[d] for d in order[1:]]
+        inverse = sorted(range(len(order)), key=order.__getitem__)
+        dst_cache[dst_block_indices] = blocks.view(physical_shape).permute(inverse)
 
     @classmethod
     def validate_request(

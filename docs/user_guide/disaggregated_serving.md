@@ -4,6 +4,8 @@ Prefill/Decode (P/D) disaggregation separates compute-bound **Prefill** (`kv_pro
 
 `vllm-torchtpu` transfers KV cache through the **Raiden KV Connector (`TPURaidenConnector`)**: a high-bandwidth PJRT DMA/RDMA engine powered by `tpu-sync-torch` (`tpu_sync`) with a central coordinator (`run_raiden_controller.py`) and support for **heterogeneous P/D resharding** (e.g., Prefill with `PCP=4, TP=2` transferring KV cache into Decode with `DP=8, TP=1`). `TPUConnector` is a compatibility alias of `TPURaidenConnector` and uses the same Raiden Stage-3 backend; the legacy ZMQ transport has been removed.
 
+To exchange KV with GPU vLLM, use upstream `NixlConnector` in host-buffer mode instead (see [section 6](#6-nixlconnector-host-buffer-mode-experimental)).
+
 ---
 
 ## 1. Architecture Overview (Raiden P/D Disaggregation)
@@ -257,3 +259,30 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Must be `1` when `TPU_RAIDEN_DSV4_ADMISSION=1` (validated at startup). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
+
+---
+
+## 6. NixlConnector Host-Buffer Mode (Experimental)
+
+Upstream vLLM's `NixlConnector` runs on TPU in host-buffer mode. A TPU instance can then act as the prefill or decode peer of another TPU instance or of GPU vLLM, over UCX TCP. Every transfer is staged through host memory, so it is much slower than `TPURaidenConnector`. Use it only where Raiden cannot reach, such as a GPU peer.
+
+`TpuPlatform.check_and_update_config` rejects the configuration at startup unless:
+
+* `kv_buffer_device` is `"cpu"`.
+* `NixlConnector` is the top-level `kv_connector`, not a `TPUMultiConnector` child.
+* The KV cache sits on one device (TP, PP, DCP and PCP all 1) in the LBNHC layout, with `VLLM_TPU_BLOCK_MAJOR_KV` unset.
+
+After model load, the runner also rejects KV caches other than the unpadded 5-D ragged paged attention cache, such as MLA and Mamba caches, KV heads padded to the dtype packing, and head_dim 64.
+
+Both peers must use the same block size and the same host-buffer layout. The TPU page size depends on `--max-model-len`, and is 128 tokens above 8192, so pass the GPU the same `--block-size`. GPU vLLM's `NixlConnector` defaults to LBHNC, so set `"enable_permute_local_kv": true` on the TPU side to match it. Two TPU peers work with the flag set on both or on neither. The handshake's compatibility hash covers the vLLM version and attention backend, which differ between a TPU and a GPU build, so a mixed pair also needs `"enforce_handshake_compat": false` on both sides.
+
+A TPU decode instance for a GPU prefill instance:
+
+```bash
+export UCX_TLS=tcp VLLM_NIXL_SIDE_CHANNEL_HOST=<this host IP> VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+# Optional, for throughput: larger UCX TCP segments and more host-copy threads.
+export UCX_TCP_TX_SEG_SIZE=1M UCX_TCP_RX_SEG_SIZE=1M OMP_NUM_THREADS=16
+vllm serve Qwen/Qwen3-8B --port 7200 --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "cpu", "enable_permute_local_kv": true, "kv_connector_extra_config": {"enforce_handshake_compat": false}}'
+```
+
+The GPU peer runs `vllm serve` with `--block-size 128`, `UCX_TLS=tcp,cuda_copy`, and the same `--kv-transfer-config` with `"kv_role": "kv_producer"` and without `enable_permute_local_kv`. Route requests with upstream vLLM's NIXL proxy, `tests/v1/kv_connector/nixl_integration/toy_proxy_server.py`.

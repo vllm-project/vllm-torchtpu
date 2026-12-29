@@ -151,6 +151,55 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _nixl_kv_views(
+    kv_caches: dict[str, LayerKVCache],
+    attn_layers: Mapping[str, Attention],
+) -> dict[str, LayerKVCache]:
+    """(blocks, heads, tokens, 2 * head_dim) views of the RPA caches.
+
+    NixlConnector takes KV caches in that logical order and sizes its host buffer
+    from them. An LBNHC RPA cache is (blocks, tokens, heads_x2 // packing, packing,
+    head_dim) with each head's K and V adjacent, so in memory it is (blocks,
+    tokens, heads, 2 * head_dim). check_and_update_config rejects any other
+    layout. The views use view() rather than reshape(), because a silent copy
+    would make NIXL read and write a detached tensor.
+    """
+    views: dict[str, LayerKVCache] = {}
+    for name, cache in kv_caches.items():
+        layer = attn_layers.get(name)
+        if layer is None or not isinstance(cache, torch.Tensor) or cache.ndim != 5:
+            raise NotImplementedError(
+                "NixlConnector on TPU supports only attention layers with the 5-D "
+                f"ragged paged attention KV cache, and layer {name} is not one. "
+                "Use TPURaidenConnector."
+            )
+        # The block-copy hooks write through the view's _base, which must be
+        # this cache rather than a bundle it is a slice of.
+        if cache._base is not None:
+            raise NotImplementedError(
+                f"NixlConnector on TPU needs per-layer KV caches, but layer {name} "
+                "is a slice of a shared KV bundle (VLLM_TPU_BLOCK_MAJOR_KV=1). "
+                "Unset VLLM_TPU_BLOCK_MAJOR_KV, or use TPURaidenConnector."
+            )
+        blocks, tokens, heads_x2_packed, packing, head_dim = cache.shape
+        # Padding (heads to the dtype packing, head_dim to the lane width) or the
+        # head_dim==64 page, which packs K|V along the lanes, would put padding or
+        # another head's bytes into what the peer reads as one head.
+        if (heads_x2_packed * packing, head_dim) != (
+            2 * layer.num_kv_heads,
+            layer.head_size,
+        ):
+            raise NotImplementedError(
+                f"NixlConnector on TPU needs unpadded KV pages, but layer {name} "
+                f"stores {heads_x2_packed * packing} K/V heads of {head_dim} for "
+                f"{layer.num_kv_heads} KV heads of {layer.head_size}."
+            )
+        views[name] = cache.view(
+            blocks, tokens, layer.num_kv_heads, 2 * head_dim
+        ).permute(0, 2, 1, 3)
+    return views
+
+
 def dcp_replicated_page_tokens(
     attn_module: object, block_size: int, vllm_config: VllmConfig
 ) -> int:
@@ -2062,6 +2111,14 @@ class KVCacheManager:
         if not has_kv_transfer_group():
             return False
         kv_connector = get_kv_transfer_group()
+        # By name, not class: "NixlConnector" builds NixlPullConnector or
+        # NixlPushConnector, and importing either loads the native NIXL agent.
+        vllm_config = self.runner.vllm_config
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if kv_transfer_config and kv_transfer_config.kv_connector == "NixlConnector":
+            kv_caches = _nixl_kv_views(
+                kv_caches, get_layers_from_vllm_config(vllm_config, Attention)
+            )
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no

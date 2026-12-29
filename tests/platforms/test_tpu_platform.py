@@ -40,6 +40,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
@@ -303,6 +304,14 @@ def set_mock_attn_to_vllm_config(vllm_config, page_size, min_page_size):
     mock_attn.get_attn_backend.return_value = mock_impl
     new_vllm_config.compilation_config.static_forward_context = {"layer": mock_attn}
     return new_vllm_config, mock_impl
+
+
+_KV_SHARDING_SIZES = (
+    "tensor_parallel_size",
+    "pipeline_parallel_size",
+    "decode_context_parallel_size",
+    "prefill_context_parallel_size",
+)
 
 
 class TestTpuPlatform:
@@ -1040,6 +1049,7 @@ class TestTpuPlatform:
             "TPUConnector",
             "TPURaidenConnector",
             "TPUMultiConnector",
+            "NixlConnector",
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -1065,6 +1075,8 @@ class TestTpuPlatform:
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector=connector_name, kv_role=kv_role
         )
+        if connector_name == "NixlConnector":
+            vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
         if connector_name == "TPUMultiConnector":
             vllm_config.kv_transfer_config.kv_connector_extra_config = {
                 "connectors": [
@@ -1077,6 +1089,80 @@ class TestTpuPlatform:
         vllm_config.cache_config.block_size = 16
 
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "kv_connector, extra_config, buffer_device, layout, match",
+        [
+            pytest.param(
+                "TPUMultiConnector",
+                {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
+                    ]
+                },
+                "cpu",
+                None,
+                "top-level kv_connector",
+                id="nixl-as-child",
+            ),
+            pytest.param("NixlConnector", {}, "tpu", None, '"cpu"', id="tpu-kv-buffer"),
+            # TPU's LBHNC pages are SEQ_ALONG_LANE, which the runner cannot view
+            # head-major for NIXL.
+            pytest.param(
+                "NixlConnector", {}, "cpu", "LBHNC", "LBNHC", id="seq-along-lane"
+            ),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_nixl_it_cannot_stage(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        kv_connector,
+        extra_config,
+        buffer_device,
+        layout,
+        match,
+        raiden_pd_env,
+    ):
+        raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=kv_connector,
+            kv_role="kv_both",
+            kv_connector_extra_config=extra_config,
+            kv_buffer_device=buffer_device,
+        )
+        vllm_config.cache_config.block_size = 16
+        vllm_config.cache_config.kv_cache_layout = layout
+
+        with pytest.raises(NotImplementedError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    # The CUSTOM backend resolves LBNHC even with block-major KV.
+    def test_nixl_rejects_block_major_kv_on_an_lbnhc_layout(self, monkeypatch):
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_buffer_device="cpu"),
+            parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
+        )
+        TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+        monkeypatch.setattr(tpu_platform.envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+        with pytest.raises(NotImplementedError, match="VLLM_TPU_BLOCK_MAJOR_KV=1"):
+            TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+
+    @pytest.mark.parametrize("field", _KV_SHARDING_SIZES)
+    def test_nixl_rejects_kv_sharded_across_devices(self, field):
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_buffer_device="cpu"),
+            parallel_config=SimpleNamespace(**dict.fromkeys(_KV_SHARDING_SIZES, 1)),
+        )
+        TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
+        setattr(config.parallel_config, field, 2)
+        with pytest.raises(NotImplementedError, match=f"'{field}': 2"):
+            TpuPlatform._check_nixl_config(config, KVCacheLayout.LBNHC)
 
     @pytest.mark.parametrize(
         (
@@ -3276,3 +3362,69 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def _rpa_cache_and_connector_view(head_major: bool, kv_heads: int = 2):
+    # RPA cache: (blocks, tokens, heads_x2 // packing, packing, head_dim), K/V
+    # adjacent, with bf16's packing of 2.
+    cache = torch.randn(8, 4, kv_heads, 2, 128)
+    if not head_major:
+        return cache, cache
+    return cache, cache.view(8, 4, kv_heads, 256).permute(0, 2, 1, 3)
+
+
+# One KV head gives the head and token dims of the view equal strides.
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("head_major", [False, True])
+def test_block_copy_hooks_round_trip_arbitrary_block_ids(head_major, kv_heads):
+    cache, view = _rpa_cache_and_connector_view(head_major, kv_heads)
+    original = cache.clone()
+    host = torch.zeros(view.shape)
+    src, dst = torch.tensor([5, 0, 3]), torch.tensor([1, 6, 2])
+
+    TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
+    assert not host[[0, 3, 4, 5, 7]].any()
+    cache.zero_()
+    TpuPlatform.insert_blocks_to_device(host, view, dst, src)
+    assert torch.equal(cache[src], original[src])
+    assert not cache[[1, 2, 4, 6, 7]].any()
+
+
+# Without enable_permute_local_kv, NIXL lays the host buffer of an LBNHC cache out
+# token-major and labels it LBNHC. With it, the buffer is head-major and labeled
+# LBHNC, which is what GPU vLLM's NixlConnector uses by default.
+@pytest.mark.parametrize(
+    "permute, label, head_major_bytes", [(False, "LBNHC", False), (True, "LBHNC", True)]
+)
+def test_block_copies_fill_the_host_buffer_nixl_allocates(
+    permute, label, head_major_bytes
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+
+    cache, view = _rpa_cache_and_connector_view(head_major=True)
+    original = cache.clone()
+    worker = SimpleNamespace(
+        use_mla=False,
+        kv_cache_layout="LBNHC",
+        host_buffer_kv_cache_layout="LBNHC",
+        kv_transfer_config=SimpleNamespace(enable_permute_local_kv=permute),
+    )
+    NixlBaseConnectorWorker.initialize_host_xfer_buffer(worker, {"layer": view})
+    host = worker.host_xfer_buffers["layer"]
+    host.zero_()
+    src, dst = torch.tensor([4, 1]), torch.tensor([0, 3])
+
+    TpuPlatform.swap_out_blocks_to_host(view, host, src, dst)
+    assert worker.host_buffer_kv_cache_layout == label
+    # NIXL sends each block's bytes in memory order.
+    memory = host.as_strided((8, host[0].numel()), (host[0].numel(), 1))
+    blocks = cache[src].reshape(2, 4, 2, 256)  # (blocks, tokens, heads, 2 * head_dim)
+    if head_major_bytes:
+        blocks = blocks.transpose(1, 2)
+    assert torch.equal(memory[dst], blocks.reshape(2, -1))
+    assert not memory[[1, 2, 4, 5, 6, 7]].any()
+    cache.zero_()
+    TpuPlatform.insert_blocks_to_device(host, view, dst, src)
+    assert torch.equal(cache[src], original[src])
