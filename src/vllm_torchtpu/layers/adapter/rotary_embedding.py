@@ -68,6 +68,9 @@ from vllm.model_executor.layers.rotary_embedding import (
     RotaryEmbedding,
 )
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
+    DeepseekV4ScalingRotaryEmbedding,
+)
 from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
     Ernie4_5_VLRotaryEmbedding,
 )
@@ -300,9 +303,9 @@ TIER1_STATIC_ROPE_CLASSES: frozenset[type[RotaryEmbedding]] = cast(
     frozenset(c for c, e in _REGISTRY.items() if e.tier1 == "static"),
 )
 
-# `vllm_omni/patch.py` (vllm-omni==0.32.0rc1) replaces `MRotaryEmbedding` with
-# `OmniMRotaryEmbedding`, a subclass of upstream `MRotaryEmbedding`. Register
-# both the original class and any patched alias so Tier-1 covers either entry.
+# Plugins may replace `MRotaryEmbedding` with a subclass alias in the same
+# process. Register both the original class and any patched alias so Tier-1
+# covers either entry.
 TIER1_MROPE_CLASSES: tuple[type[MRotaryEmbedding], ...] = cast(
     tuple[type[MRotaryEmbedding], ...],
     tuple(c for c, e in _REGISTRY.items() if e.tier1 == "mrope"),
@@ -411,7 +414,21 @@ TPU_MROPE_CLASSES: dict[str, type[MRotaryEmbedding]] = {
 }
 TpuRotaryEmbedding = TPU_ROPE_CLASSES["RotaryEmbedding"]
 
+
+@DeepseekV4ScalingRotaryEmbedding.register_oot
+class TpuDeepseekV4ScalingRotaryEmbedding(
+    rope_in_graph.Tier1InGraphRopeMixin, DeepseekV4ScalingRotaryEmbedding
+):
+    """Tier-1 RoPE wrapper; DSv4 ops read rows via `cos_sin_cache.index_select`."""
+
+
 logger.info(
     "Registered TPU rotary embeddings: ApplyRotaryEmb, %s.",
-    ", ".join((*TPU_ROPE_CLASSES, *TPU_MROPE_CLASSES)),
+    ", ".join(
+        (
+            *TPU_ROPE_CLASSES,
+            *TPU_MROPE_CLASSES,
+            DeepseekV4ScalingRotaryEmbedding.__name__,
+        )
+    ),
 )

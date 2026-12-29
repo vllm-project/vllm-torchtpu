@@ -271,6 +271,126 @@ def test_xstep_memo_equals_fresh_lookup(patched_pool):
     assert tot_nontrivial > tot_checks // 6, counts
 
 
+class _HostProbe:
+    """An ExternalPrefixProbe connector reading a shared host-resident map."""
+
+    def __init__(self, host: dict[str, int]):
+        self.host = host
+        self.calls: list[tuple[str, int]] = []
+
+    def peek_external_prefix_tokens(self, request, num_local_tokens):
+        self.calls.append((request.request_id, num_local_tokens))
+        return self.host.get(request.request_id, 0)
+
+
+def test_memo_reuse_adds_the_connector_estimate_fresh(patched_pool):
+    """With connector warmth, _prefix_warmth is the local hit plus the
+    connector's estimate. The change log sees the block pool, not the
+    connector's tier, so the memo holds the local hit only and the estimate
+    is added on every call, memo reuse included: step by step, warmth and
+    connector probes equal those of a scheduler without the memo, while the
+    host map changes under reused local hits."""
+    rng = random.Random(7)
+    mgr = _manager(160)
+    s = _paw(mgr, verify=0)
+    plain = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    plain.kv_cache_manager = mgr
+    plain._paw_scoring_broken = False
+    plain._get_prefix_cache_epoch = lambda: None  # every call a fresh lookup
+    host: dict[str, int] = {}
+    for sch in (s, plain):
+        sch._paw_probe = _HostProbe(host)
+        sch._paw_external_cache = {}
+        sch.current_step = 0
+    convs = [[rng.randrange(1000) for _ in range(rng.randint(8, 30))] for _ in range(4)]
+    running: dict[str, Request] = {}
+    waiting: list[Request] = []
+    n = 0
+
+    def new_waiting():
+        nonlocal n
+        c = rng.randrange(len(convs))
+        if rng.random() < 0.6:
+            convs[c] = convs[c] + [
+                rng.randrange(1000) for _ in range(rng.randint(1, 8))
+            ]
+        n += 1
+        base = convs[c][: rng.randint(1, len(convs[c]))]
+        return _req(
+            f"h{n}", base + [rng.randrange(1000) for _ in range(rng.randint(1, 6))]
+        )
+
+    for _ in range(6):
+        waiting.append(new_waiting())
+    reused_with_estimate = refreshed_on_reuse = nontrivial_local = 0
+    reused_local = 0
+    for step in range(200):
+        mgr.new_step_starts()
+        for sch in (s, plain):
+            sch.current_step = step
+        if rng.random() < 0.3:
+            for w in waiting:
+                host[w.request_id] = rng.choice((0, rng.randrange(1, 40)))
+        for w in waiting:
+            hits, probes = s._memo_hits, len(s._paw_probe.calls)
+            got = s._prefix_warmth(w)
+            want = plain._prefix_warmth(w)
+            assert got == want, (step, w.request_id, got, want)
+            local = w._paw_hit_cache[3]
+            nontrivial_local += local > 0
+            if s._memo_hits > hits:
+                reused_local += local > 0
+                reused_with_estimate += got > local
+                refreshed_on_reuse += len(s._paw_probe.calls) > probes
+        assert s._paw_probe.calls == plain._paw_probe.calls
+        for _ in range(rng.randint(1, 4)):
+            # The memo tests' own random operations (_simulate): chunked
+            # prefills and decodes leave Mamba states a later prompt can hit.
+            op = rng.random()
+            if op < 0.30 and waiting:
+                req = waiting.pop(rng.randrange(len(waiting)))
+                blocks, num_hit, _ = mgr.get_computed_blocks(req)
+                remaining = req.num_tokens - num_hit
+                chunk = (
+                    remaining
+                    if rng.random() < 0.5
+                    else max(1, min(remaining, BS * rng.randint(1, 3)))
+                )
+                if mgr.allocate_slots(req, chunk, num_hit, blocks) is not None:
+                    req.num_computed_tokens = num_hit + chunk
+                    running[req.request_id] = req
+                waiting.append(new_waiting())
+            elif op < 0.65 and running:
+                req = running[rng.choice(list(running))]
+                if req.num_computed_tokens < req.num_tokens:
+                    chunk = req.num_tokens - req.num_computed_tokens
+                    if mgr.allocate_slots(req, chunk) is not None:
+                        req.num_computed_tokens += chunk
+                else:
+                    req.append_output_token_ids(rng.randrange(1000))
+                    if mgr.allocate_slots(req, 1) is not None:
+                        req.num_computed_tokens += 1
+            elif op < 0.85 and running:
+                mgr.free(running.pop(rng.choice(list(running))))
+            else:
+                waiting.append(new_waiting())
+                if len(waiting) > 10:
+                    waiting.pop(0)
+    assert s._memo_xstep
+    counts = (
+        f"memo_hits={s._memo_hits} reused_with_estimate={reused_with_estimate} "
+        f"refreshed_on_reuse={refreshed_on_reuse} nontrivial_local={nontrivial_local} "
+        f"reused_local={reused_local}"
+    )
+    # Memo reuses happen, of non-zero local hits too, carry an estimate,
+    # and see it refreshed.
+    assert s._memo_hits > 100, counts
+    assert reused_with_estimate > 20, counts
+    assert refreshed_on_reuse > 5, counts
+    assert nontrivial_local > 20, counts
+    assert reused_local > 5, counts
+
+
 def test_runtime_verifier_agrees(patched_pool):
     s, checks, _ = _simulate(99, steps=150, verify=10_000)
     assert s._memo_xstep and s._memo_verified > 100 and s._memo_hits == 0
