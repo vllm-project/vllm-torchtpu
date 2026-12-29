@@ -871,6 +871,8 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        "TPU_DCP_Q_AG_DIM0",
+        "TPU_DCP_GRAY_PACKED_A2A",
     ]
 
     @classmethod

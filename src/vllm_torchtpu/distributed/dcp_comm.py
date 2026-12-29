@@ -15,9 +15,16 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 import torch
+
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def weight_by_lse(
@@ -113,3 +120,403 @@ def cp_lse_ag_out_rs(
         return merged, local_lse
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]
+
+
+_GRAY_PACKED_A2A_MAX_TOKENS = 256
+_GRAY_PACKED_A2A_OP_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _compute_gray_cycle_order(
+    coords: Sequence[tuple[int, ...] | None],
+) -> tuple[tuple[int, ...] | None, str]:
+    """Return a 1-hop Hamiltonian cycle permutation for a 2x4 or 2x2 DCP plane."""
+    compute_fn = globals().get("compute_dcp_gray_order")
+    if compute_fn is not None:
+        return compute_fn(coords)
+    n = len(coords)
+    if n not in (4, 8):
+        return None, f"gray_order requires DCP in (4, 8), got {n}"
+    if any(c is None or len(c) != 3 for c in coords):
+        return None, "gray_order requires explicit 3D physical coords"
+    typed = [(int(c[0]), int(c[1]), int(c[2])) for c in coords if c is not None]
+    axes_vals = [sorted({c[d] for c in typed}) for d in range(3)]
+    for d, vals in enumerate(axes_vals):
+        if vals != list(range(vals[0], vals[0] + len(vals))):
+            return None, f"non-contiguous axis {d}: {vals}"
+    extents = (len(axes_vals[0]), len(axes_vals[1]), len(axes_vals[2]))
+    if sorted(extents) not in ([1, 2, 4], [1, 2, 2]) or math.prod(extents) != n:
+        return None, f"unsupported extents {extents} for n={n}"
+    norm = [
+        (c[0] - axes_vals[0][0], c[1] - axes_vals[1][0], c[2] - axes_vals[2][0])
+        for c in typed
+    ]
+    if len(set(norm)) != n:
+        return None, "duplicate coords"
+    rank_at = {c: i for i, c in enumerate(norm)}
+    ax1 = extents.index(1)
+    other = [d for d in range(3) if d != ax1]
+    if extents[other[0]] <= extents[other[1]]:
+        ax_short, ax_long = other[0], other[1]
+    else:
+        ax_short, ax_long = other[1], other[0]
+    snake = [(0, ll) for ll in range(extents[ax_long])] + [
+        (1, ll) for ll in range(extents[ax_long] - 1, -1, -1)
+    ]
+    order: list[int] = []
+    for s_val, l_val in snake:
+        key = [0, 0, 0]
+        key[ax_short] = s_val
+        key[ax_long] = l_val
+        order.append(rank_at[(key[0], key[1], key[2])])
+    dists = [
+        sum(abs(norm[order[i]][d] - norm[order[(i + 1) % n]][d]) for d in range(3))
+        for i in range(n)
+    ]
+    if any(dist != 1 for dist in dists):
+        return None, f"non-unit cyclic Manhattan distances {dists}"
+    return tuple(order), f"gray(ext={extents},dists={dists})"
+
+
+def _resolve_gray_lane_order(group: Any | None) -> tuple[int, ...] | None:
+    """Resolve a uniform Gray-ring permutation across DCP lanes from coords."""
+    if group is None or int(group.world_size) not in (4, 8):
+        return None
+    dcp_size = int(group.world_size)
+    from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    raw_devices = list(mesh.devices.flat)
+    if len(raw_devices) % dcp_size != 0:
+        logger.warning(
+            "TPU_DCP_GRAY_PACKED_A2A skipped: len(raw_devices)=%d not "
+            "divisible by dcp_size=%d.",
+            len(raw_devices),
+            dcp_size,
+        )
+        return None
+    coords: list[tuple[int, int, int]] = []
+    for idx, dev in enumerate(raw_devices):
+        c = getattr(dev, "coords", None)
+        if c is None or len(c) != 3:
+            raise RuntimeError(
+                "TPU_DCP_GRAY_PACKED_A2A requires 3D device.coords on every DCP "
+                f"mesh device; device index {idx} has coords={c!r}."
+            )
+        coords.append((int(c[0]), int(c[1]), int(c[2])))
+
+    lane_size = len(raw_devices) // dcp_size
+    lane_orders: list[tuple[int, ...]] = []
+    coords_src = ""
+    for lane in range(lane_size):
+        sub_coords = coords[lane * dcp_size : (lane + 1) * dcp_size]
+        order, reason = _compute_gray_cycle_order(sub_coords)
+        if order is None:
+            logger.warning(
+                "TPU_DCP_GRAY_PACKED_A2A skipped: lane=%d failed (%s, coords=%s).",
+                lane,
+                reason,
+                sub_coords,
+            )
+            return None
+        lane_orders.append(order)
+        coords_src = reason
+    if len(set(lane_orders)) != 1:
+        logger.warning(
+            "TPU_DCP_GRAY_PACKED_A2A skipped: non-uniform lane_orders across "
+            "lanes (coords_src=%s, unique=%d).",
+            coords_src,
+            len(set(lane_orders)),
+        )
+        return None
+    return lane_orders[0]
+
+
+def _gray_packed_a2a_ppermute(
+    packed: Any, dcp_axis: str, gray_order: tuple[int, ...]
+) -> Any:
+    """Bidirectional 1-hop Gray-ring all_to_all on rank-ordered ``dcp_axis``."""
+    import jax
+    import jax.numpy as jnp
+
+    world = len(gray_order)
+    inv_gray = [0] * world
+    for g_pos, rank in enumerate(gray_order):
+        inv_gray[rank] = g_pos
+    inv_gray_arr = jnp.asarray(inv_gray, dtype=jnp.int32)
+    my_r = jax.lax.axis_index(dcp_axis)
+    my_g = inv_gray_arr[my_r]
+
+    n_fwd = world // 2
+    n_bwd = (world - 1) // 2
+    fwd_perm = [(gray_order[k], gray_order[(k + 1) % world]) for k in range(world)]
+    bwd_perm = [(gray_order[(k + 1) % world], gray_order[k]) for k in range(world)]
+
+    recv_slots: list[Any] = [None] * world
+    recv_slots[0] = packed[my_g]
+
+    if n_fwd > 0:
+        fwd_buf = jnp.stack(
+            [packed[(my_g + j + 1) % world] for j in range(n_fwd)], axis=0
+        )
+        for s in range(1, n_fwd + 1):
+            fwd_buf = jax.lax.ppermute(fwd_buf, dcp_axis, fwd_perm)
+            recv_slots[s] = fwd_buf[0]
+            if s < n_fwd:
+                fwd_buf = fwd_buf[1:]
+
+    if n_bwd > 0:
+        bwd_buf = jnp.stack(
+            [packed[(my_g - j - 1) % world] for j in range(n_bwd)], axis=0
+        )
+        for s in range(1, n_bwd + 1):
+            bwd_buf = jax.lax.ppermute(bwd_buf, dcp_axis, bwd_perm)
+            recv_slots[world - s] = bwd_buf[0]
+            if s < n_bwd:
+                bwd_buf = bwd_buf[1:]
+
+    recv_rel = jnp.stack(recv_slots, axis=0)
+    src_delta = (my_g - inv_gray_arr) % world
+    return recv_rel[src_delta]
+
+
+def _gray_packed_a2a_merge_local(
+    output: Any,
+    lse: Any,
+    *,
+    dcp_axis: str,
+    gray_order: tuple[int, ...] | None = None,
+) -> tuple[Any, Any]:
+    """Local body inside ``shard_map`` for single-mesh Gray packed merge."""
+    import jax
+    import jax.numpy as jnp
+
+    world = jax.lax.axis_size(dcp_axis)
+    num_tokens, num_heads, vdim = output.shape
+    assert num_heads % world == 0, (
+        f"num_heads ({num_heads}) must be divisible by dcp world ({world})"
+    )
+    local = num_heads // world
+    rows = local * num_tokens
+    if lse.dtype == output.dtype:
+        lse_words = 1
+        l_send = (
+            lse.reshape(num_tokens, world, local)
+            .transpose(1, 2, 0)
+            .reshape(world, rows)
+        )
+    elif lse.dtype == jnp.float32 and output.dtype == jnp.bfloat16:
+        lse_words = 2
+        l_pack = jax.lax.bitcast_convert_type(lse, jnp.bfloat16)
+        l_send = (
+            l_pack.reshape(num_tokens, world, local, 2)
+            .transpose(1, 2, 0, 3)
+            .reshape(world, rows * 2)
+        )
+    else:
+        raise TypeError(
+            f"Unsupported lse/output dtype pair for packed A2A: "
+            f"{lse.dtype} / {output.dtype}"
+        )
+
+    o_send = (
+        output.reshape(num_tokens, world, local, vdim)
+        .transpose(1, 2, 0, 3)
+        .reshape(world, rows, vdim)
+    )
+    o_pad = (-rows) % 8
+    o_rows = rows + o_pad
+    o_arr = jnp.pad(o_send, ((0, 0), (0, o_pad), (0, 0))) if o_pad else o_send
+    l_elems = rows * lse_words
+    lse_rows = ((l_elems + vdim - 1) // vdim + 7) // 8 * 8
+    l_pad = lse_rows * vdim - l_elems
+    l_flat = jnp.pad(l_send, ((0, 0), (0, l_pad))) if l_pad else l_send
+    l_rows = l_flat.reshape(world, lse_rows, vdim)
+
+    packed = jnp.concatenate([o_arr, l_rows], axis=1)
+    if gray_order is not None:
+        recv = _gray_packed_a2a_ppermute(packed, dcp_axis, gray_order)
+    else:
+        recv = jax.lax.all_to_all(
+            packed,
+            axis_name=dcp_axis,
+            split_axis=0,
+            concat_axis=0,
+            tiled=False,
+        )
+
+    o_recv = recv[:, :rows, :]
+    l_raw = recv[:, o_rows:, :].reshape(world, lse_rows * vdim)[:, :l_elems]
+    if lse_words == 2:
+        l_f32 = jax.lax.bitcast_convert_type(l_raw.reshape(world, rows, 2), jnp.float32)
+    else:
+        l_f32 = l_raw.astype(jnp.float32)
+
+    finite = jnp.isfinite(l_f32)
+    safe_l = jnp.where(finite, l_f32, -jnp.inf)
+    max_l = jnp.max(safe_l, axis=0)
+    max_finite = jnp.isfinite(max_l)
+    shift = jnp.where(max_finite, max_l, 0.0)
+    exp_l = jnp.where(finite, jnp.exp(safe_l - shift[None, :]), 0.0)
+    sum_exp = exp_l[0]
+    for r in range(1, world):
+        sum_exp = sum_exp + exp_l[r]
+    denom = jnp.where(sum_exp > 0, sum_exp, 1.0)
+    merged_lse = jnp.where(max_finite, shift + jnp.log(denom), max_l)
+
+    weights = exp_l / denom[None, :]
+    w = weights[:, :, None]
+    o_f32 = jnp.where(w > 0, o_recv, jnp.zeros((), dtype=o_recv.dtype)).astype(
+        jnp.float32
+    )
+    terms = o_f32 * w
+    acc = terms[0]
+    for r in range(1, world):
+        acc = acc + terms[r]
+    return (
+        acc.astype(output.dtype).reshape(local, num_tokens, vdim).transpose(1, 0, 2),
+        merged_lse.reshape(local, num_tokens).transpose(1, 0),
+    )
+
+
+def _build_gray_packed_a2a_op(
+    mesh: Any,
+    dcp_size: int,
+    lane_axis: str,
+    dcp_axis: str,
+    ranks: tuple[int, ...],
+    gray_order: tuple[int, ...],
+) -> Any:
+    """Build and cache the pallas.jax_op wrapping single-mesh Gray packed A2A."""
+    key = (dcp_size, lane_axis, dcp_axis, ranks, id(mesh), gray_order)
+    cached = _GRAY_PACKED_A2A_OP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch.tpu import pallas
+
+    out_pspec = P((lane_axis, dcp_axis), None, None)
+    lse_pspec = P((lane_axis, dcp_axis), None)
+
+    def _op_fn(output, lse):
+        return jax.shard_map(
+            lambda out, lse_t: _gray_packed_a2a_merge_local(
+                out, lse_t, dcp_axis=dcp_axis, gray_order=gray_order
+            ),
+            mesh=mesh,
+            in_specs=(out_pspec, lse_pspec),
+            out_specs=(out_pspec, lse_pspec),
+            check_vma=False,
+        )(output, lse)
+
+    _op_fn.__annotations__ = {
+        "output": jax.Array,
+        "lse": jax.Array,
+        "return": tuple[jax.Array, jax.Array],
+    }
+
+    same_cp_count = sum(1 for k in _GRAY_PACKED_A2A_OP_CACHE if k[0] == dcp_size)
+    suffix = f"_{same_cp_count}" if same_cp_count else ""
+    op = pallas.jax_op(
+        f"pallas::dcp_packed_a2a_merge_cp{dcp_size}_gray{suffix}",
+        _op_fn,
+        mesh=mesh,
+        input_partition_specs=(out_pspec, lse_pspec),
+        output_partition_specs=(out_pspec, lse_pspec),
+    )
+
+    def _fake(output: torch.Tensor, lse: torch.Tensor):
+        local = output.shape[1] // dcp_size
+        return (
+            torch.empty(
+                (output.shape[0], local, output.shape[2]),
+                dtype=output.dtype,
+                device=output.device,
+            ),
+            torch.empty((lse.shape[0], local), dtype=torch.float32, device=lse.device),
+        )
+
+    op.register_fake(_fake)
+    _GRAY_PACKED_A2A_OP_CACHE[key] = op
+    return op
+
+
+def prebuild_gray_packed_a2a_op(group: Any | None) -> Any | None:
+    """Prebuild single-mesh Gray packed A2A op on the rank-ordered DCP mesh.
+
+    Avoids creating a second ``JAX Mesh`` by issuing bidirectional 1-hop
+    ``lax.ppermute`` along ``gray_order`` directly on the existing
+    rank-ordered ``dcp`` axis.
+    """
+    gray_order = _resolve_gray_lane_order(group)
+    if gray_order is None:
+        return None
+    assert group is not None
+    from vllm_torchtpu.distributed.dcp import (
+        DCP_AXIS_NAME,
+        DCP_LANE_AXIS_NAME,
+        get_or_create_dcp_mesh,
+    )
+
+    mesh = get_or_create_dcp_mesh()
+    ranks = tuple(int(r) for r in getattr(group, "ranks", ()))
+    logger.info(
+        "TPU_DCP_GRAY_PACKED_A2A armed (single-mesh ppermute): dcp_size=%d, "
+        "gray_order=%s.",
+        int(group.world_size),
+        gray_order,
+    )
+    return _build_gray_packed_a2a_op(
+        mesh,
+        int(group.world_size),
+        DCP_LANE_AXIS_NAME,
+        DCP_AXIS_NAME,
+        ranks,
+        gray_order=gray_order,
+    )
+
+
+def cp_lse_gray_packed_a2a(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    group: Any | None,
+    *,
+    prebuilt_op: Any | None = None,
+    max_tokens: int = _GRAY_PACKED_A2A_MAX_TOKENS,
+    rs_dtype: torch.dtype | None = None,
+    fallback_group: Any | None = None,
+    rank_tensor: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-mesh Gray packed A2A DCP merge via a prebuilt jax_op."""
+    if group is None or int(group.world_size) == 1:
+        return output, lse
+    assert output.ndim == 3 and lse.shape == output.shape[:2], (
+        f"Expected output [T, H, D] and lse [T, H], got {tuple(output.shape)} "
+        f"and {tuple(lse.shape)}"
+    )
+    fb_group = fallback_group if fallback_group is not None else group
+    if prebuilt_op is None or not (
+        shape_variants.can_branch_on_token_count() and output.shape[0] <= max_tokens
+    ):
+        return cp_lse_ag_out_rs(
+            output,
+            lse,
+            fb_group,
+            return_lse=True,
+            rs_dtype=rs_dtype,
+            rank_tensor=rank_tensor,
+        )
+    if not (
+        lse.dtype == output.dtype
+        or (lse.dtype == torch.float32 and output.dtype == torch.bfloat16)
+    ):
+        return cp_lse_ag_out_rs(
+            output,
+            lse,
+            fb_group,
+            return_lse=True,
+            rs_dtype=rs_dtype,
+            rank_tensor=rank_tensor,
+        )
+    return prebuilt_op(output.contiguous(), lse.contiguous())

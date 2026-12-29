@@ -334,6 +334,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
+    # Builds the single-mesh Gray packed A2A jax_op behind a custom-op boundary.
+    "vllm_torchtpu/distributed/dcp_comm.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",

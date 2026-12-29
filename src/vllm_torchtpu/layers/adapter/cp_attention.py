@@ -27,9 +27,16 @@ from typing import Any
 import jax
 import torch
 from torch.tpu import pallas
+from vllm.compilation import backends as vllm_compilation_backends
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.dcp import get_dcp_group
-from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+from vllm_torchtpu.distributed.dcp_comm import (
+    _GRAY_PACKED_A2A_MAX_TOKENS,
+    cp_lse_ag_out_rs,
+    cp_lse_gray_packed_a2a,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
 )
@@ -161,7 +168,15 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
     return torch.empty_like(kv_cache), torch.empty_like(query), lse
 
 
-def _build_dcp_kernel_op(op_name: str, fn):
+def _fake_dcp_q4d(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
+    dcp_sz, m_tok, h_loc, d_head = query.shape
+    out_shape = (m_tok, dcp_sz * h_loc, d_head)
+    out = torch.empty(out_shape, dtype=query.dtype, device=query.device)
+    lse = torch.empty(m_tok, dcp_sz * h_loc, dtype=query.dtype, device=query.device)
+    return torch.empty_like(kv_cache), out, lse
+
+
+def _build_dcp_kernel_op(op_name: str, fn, *, fake_fn=_fake_dcp):
     """Wrap fn (a _pallas_rpa_kernel_dcp partial) as a callable kernel.
 
     kv_cache (arg 0) is donated: CACHE_ONLY never mutates it, so its
@@ -174,7 +189,7 @@ def _build_dcp_kernel_op(op_name: str, fn):
     op = pallas.jax_op(
         op_name, fn, donate_argnums=(0,), mesh=None, input_partition_specs=None
     )
-    op.register_fake(_fake_dcp)
+    op.register_fake(fake_fn)
 
     def kernel_impl(kv_cache, *args, **kwargs):
         new_kv_cache, output, lse = op(kv_cache, *args, **kwargs)
@@ -196,6 +211,7 @@ def build_dcp_kernels(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    q_is_dcp_4d: bool = False,
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
 
@@ -219,7 +235,9 @@ def build_dcp_kernels(
         kv_layout,
         decode_query_size,
     )
-    cache_key = ("dcp_cache", *base_key)
+    cache_key = (
+        ("dcp_cache", *base_key, True) if q_is_dcp_4d else ("dcp_cache", *base_key)
+    )
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -238,9 +256,16 @@ def build_dcp_kernels(
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
         )
-        cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
-            f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
-        )
+        if q_is_dcp_4d:
+            cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
+                f"pallas::rpa_dcp_cache_q4d_{_alloc_instance_id()}",
+                fn,
+                fake_fn=_fake_dcp_q4d,
+            )
+        else:
+            cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
+                f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
+            )
 
     if cached_new is None:
         fn = functools.partial(
@@ -285,6 +310,7 @@ def forward_with_dcp(
     decode_query_size: int = 1,
     gray_group: Any | None = None,
     dcp_gray_rank: torch.Tensor | None = None,
+    gray_packed_a2a_op: Any | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -303,6 +329,8 @@ def forward_with_dcp(
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
 
+    q_is_dcp_4d = envs.TPU_DCP_Q_AG_DIM0 and dcp_world_size > 1 and key.shape[1] == 1
+
     cache_kernel, new_kernel = build_dcp_kernels(
         sliding_window=sliding_window,
         sm_scale=sm_scale,
@@ -313,9 +341,14 @@ def forward_with_dcp(
         cp_group_size=dcp_world_size,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
+        q_is_dcp_4d=q_is_dcp_4d,
     )
 
-    query_across_dcp = comm_group.all_gather(query.contiguous(), dim=1)
+    query_across_dcp = (
+        comm_group.all_gather(query.contiguous().unsqueeze(0), dim=0)
+        if q_is_dcp_4d
+        else comm_group.all_gather(query.contiguous(), dim=1)
+    )
 
     shared_args = (
         key,
@@ -338,13 +371,31 @@ def forward_with_dcp(
         else dcp_rank
     )
     rank_tensor = active_rank if isinstance(active_rank, torch.Tensor) else None
-    ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output,
-        ctx_lse,
-        comm_group,
-        return_lse=True,
-        rank_tensor=rank_tensor,
+    use_gray_packed_a2a = (
+        gray_group is not None
+        and gray_packed_a2a_op is not None
+        and vllm_compilation_backends.model_tag == "backbone"
+        and shape_variants.can_branch_on_token_count()
+        and query.shape[0] <= _GRAY_PACKED_A2A_MAX_TOKENS
     )
+    if use_gray_packed_a2a:
+        ctx_output, ctx_lse = cp_lse_gray_packed_a2a(
+            ctx_output,
+            ctx_lse,
+            dcp_group,
+            prebuilt_op=gray_packed_a2a_op,
+            max_tokens=_GRAY_PACKED_A2A_MAX_TOKENS,
+            fallback_group=comm_group,
+            rank_tensor=rank_tensor,
+        )
+    else:
+        ctx_output, ctx_lse = cp_lse_ag_out_rs(
+            ctx_output,
+            ctx_lse,
+            comm_group,
+            return_lse=True,
+            rank_tensor=rank_tensor,
+        )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
 
