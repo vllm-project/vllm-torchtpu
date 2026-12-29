@@ -152,6 +152,18 @@ class SharedFeatures:
     # softmax-scored MoE model shows no slower step with it.
     moe_router_topk_module: str = ""
 
+    # KV offload (`raiden_store.has_multi_shapes_kv_caches`): a KV cache
+    # whose MLA-family layers share one geometry is registered array by array
+    # all the same, because the runner splits each sparse-MLA layer's cache
+    # into (nope, rope) arrays of different shapes (a model that keeps its
+    # indexer state outside the KV cache spec shows one geometry in its specs).
+    # Off by default: the recorded specs of a dense MLA model with one
+    # geometry (DeepSeek-V3) look the same, and that model tiles one common
+    # row. TODO(OswaldHe): remove once the recorded leaf specs say which
+    # layers keep split (nope, rope) arrays, so the store decides from them
+    # for every model.
+    sparse_mla_kv_arrays_multi_shape: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

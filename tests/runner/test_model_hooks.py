@@ -79,6 +79,8 @@ def test_defaults_are_no_ops():
     assert hooks.after_warmup(runner) is None
     assert hooks.try_forward(runner, MagicMock()) is None
     assert hooks.on_kv_cache_config(runner, object()) is None
+    assert hooks.kv_cache_budget(runner, 123) == 123
+    assert hooks.connector_kv_caches(runner) == {}
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
