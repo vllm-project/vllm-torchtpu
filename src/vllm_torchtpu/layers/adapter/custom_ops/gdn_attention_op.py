@@ -364,6 +364,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
     conv1d: GdnColumnParallelLinear
+    # Read by upstream's `split_ba`, which `_project_inputs` calls. __init__
+    # sets it from the quant config (True only for the AWQ, GPTQ and INC
+    # configs, whose in_proj_ba is replicated); declared here, like
+    # _checkpoint_alignment, for a layer built without that __init__.
+    disable_tp_for_ba_proj: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

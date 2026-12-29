@@ -86,13 +86,11 @@ def _gdn_layer():
     """A GDN layer built without __init__, for the tests that run forward.
 
     Each test sets the projections and head sizes that `_project_inputs`
-    reads. This sets the attribute `split_ba` reads, `disable_tp_for_ba_proj`,
-    to the value `__init__` gives it on TPU (False), where `split_ba` returns
-    the two chunk views of `ba`.
+    reads. The attribute `split_ba` reads, `disable_tp_for_ba_proj`, comes
+    from the class default (False), so `split_ba` returns the two chunk views
+    of `ba`.
     """
-    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
-    attn.disable_tp_for_ba_proj = False
-    return attn
+    return VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
 
 
 def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
@@ -1865,6 +1863,35 @@ def test_forward_hands_the_gdn_op_chunk_views_of_b_and_a(
     for half, offset in ((b, 0), (a, 4)):
         assert half.data_ptr() == ba.data_ptr() + offset * ba.element_size()
         assert not half.is_contiguous()
+
+
+@pytest.mark.parametrize("projection", ["in_proj_qkv", "in_proj_qkvz"])
+def test_input_projection_runs_on_a_layer_built_without_init(projection):
+    """`_project_inputs` calls `split_ba`, which reads
+    `disable_tp_for_ba_proj`. A layer built without __init__, as the test
+    doubles are, never sets it and gets the class default (False), so the
+    projection splits b and a into the two chunk views of `ba` instead of
+    raising AttributeError."""
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.num_k_heads, attn.num_v_heads, attn.tp_size = 1, 4, 1
+    attn.head_k_dim = attn.head_v_dim = 16
+    attn.value_dim = 64
+    # q and k (1 kq head of 16), v (4 value heads of 16), then z.
+    if projection == "in_proj_qkv":
+        attn.in_proj_qkv = MagicMock(return_value=(torch.randn(3, 96), None))
+        attn.in_proj_z = MagicMock(return_value=(torch.randn(3, 64), None))
+    else:
+        attn.in_proj_qkvz = MagicMock(return_value=(torch.randn(3, 160), None))
+    ba = torch.arange(24, dtype=torch.float32).reshape(3, 8)
+    attn.in_proj_ba = MagicMock(return_value=(ba, None))
+
+    assert "disable_tp_for_ba_proj" not in vars(attn)
+    mixed_qkv, z, b, a = attn._project_inputs(torch.randn(3, 32))
+
+    assert mixed_qkv.shape == (3, 96) and z.shape == (3, 4, 16)
+    assert torch.equal(b, ba[:, :4]) and torch.equal(a, ba[:, 4:])
+    for half, offset in ((b, 0), (a, 4)):
+        assert half.data_ptr() == ba.data_ptr() + offset * ba.element_size()
 
 
 def test_pooled_op_threads_prefill_checkpoint_operands_to_the_core(
