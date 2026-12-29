@@ -30,10 +30,15 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from tests.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 
 
 def pytest_collection_modifyitems(items):
@@ -95,6 +100,15 @@ def _reset_compile_cache_key_registry():
     tpu_compiler._MODEL_ENV_FACTORS.clear()
     tpu_compiler._MODEL_ENV_FACTORS.update(factors)
     tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _reclaim_cpu_memory_per_module() -> Iterator[None]:
+    """Clear JAX's caches after every module when XLA:CPU is the only backend, so a
+    CPU shard does not run out of JIT space. Root conftest because pytest 9.1 drops a
+    subdirectory conftest's fixtures when the file arguments re-enter its directory."""
+    yield
+    _reclaim_cpu_jax_memory()
 
 
 @pytest.fixture(autouse=True)
@@ -166,6 +180,23 @@ def _reset_model_features():
     reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_tpu_num_chips_override():
+    """Start and end every test without a process-local tpu_num_chips override.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        tpu_info_mod = sys.modules.get("vllm_torchtpu.tpu_info")
+        if tpu_info_mod is not None:
+            tpu_info_mod.reset_num_chips_override()
+
+    reset()
+    yield
+    reset()
+
+
 @pytest.fixture
 def raiden_pd_env(monkeypatch):
     """Isolate Raiden P/D env vars and enable GLM admission by default.
@@ -188,6 +219,7 @@ def raiden_pd_env(monkeypatch):
         "TPU_KV_RESHARD_TRANSPORT",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_POOL_TAGS_PER_LAYER",
+        "TPU_RAIDEN_TRANSFER_PARALLELISM",
         *RAIDEN_PD_ADMISSION_FLAGS,
         *_REMOVED_KV_TRANSFER_ENVS,
     )
@@ -418,6 +450,70 @@ def aliasing_clone(monkeypatch):
 
 
 @pytest.fixture
+def h2d_copies(monkeypatch):
+    """Returns a function that records host-to-device copies.
+
+    After `copies = h2d_copies("pkg/module.py")`, and for the rest of the
+    test, `copies.staged` collects each upload that a source file whose path
+    ends with that suffix makes through `stage_h2d_upload`, which keeps the
+    host tensor alive until the copy completes. Of the copies that file makes
+    itself, `copies.non_blocking` collects each `Tensor.to(<device>)` of a CPU
+    tensor with `non_blocking=True`, and `copies.blocking` each one without it
+    and each `torch.tensor(..., device=...)`; a `stage_h2d_upload` copy without
+    `non_blocking=True` goes to `copies.blocking` as well. On torch_tpu 0.2.1
+    and 0.3.0 a blocking copy waits for every program already queued on the
+    device.
+    """
+    real_to = torch.Tensor.to
+    real_tensor = torch.tensor
+    staging = "vllm_torchtpu/layers/core/attention_metadata.py"
+
+    def is_device(target):
+        return isinstance(target, torch.device) or (
+            isinstance(target, str) and target != "cpu"
+        )
+
+    def record(path):
+        copies = SimpleNamespace(blocking=[], non_blocking=[], staged=[])
+
+        def to(self, *args, **kwargs):
+            if not torch.compiler.is_compiling() and (
+                self.device.type == "cpu"
+                and is_device(kwargs.get("device", args[0] if args else None))
+            ):
+                caller = sys._getframe(1).f_code
+                if caller.co_name == "stage_h2d_upload" and caller.co_filename.endswith(
+                    staging
+                ):
+                    if sys._getframe(2).f_code.co_filename.endswith(path):
+                        if kwargs.get("non_blocking", False):
+                            copies.staged.append(tuple(self.shape))
+                        else:
+                            copies.blocking.append(("staged", tuple(self.shape)))
+                elif caller.co_filename.endswith(path):
+                    if kwargs.get("non_blocking", False):
+                        copies.non_blocking.append(("to", tuple(self.shape)))
+                    else:
+                        copies.blocking.append(("to", tuple(self.shape)))
+            return real_to(self, *args, **kwargs)
+
+        def tensor(*args, **kwargs):
+            if (
+                not torch.compiler.is_compiling()
+                and is_device(kwargs.get("device"))
+                and sys._getframe(1).f_code.co_filename.endswith(path)
+            ):
+                copies.blocking.append(("tensor", kwargs["device"]))
+            return real_tensor(*args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", to)
+        monkeypatch.setattr(torch, "tensor", tensor)
+        return copies
+
+    return record
+
+
+@pytest.fixture
 def device(request):
     """Get the device to run tests on (CPU or TPU).
 
@@ -491,6 +587,7 @@ def fp8_moe_runner_kit(monkeypatch):
             self.topk_group = 1
             self.custom_routing_function = None
             self.capture_fn = None
+            self._tpu_routing_counts = None
             self.routed_scaling_factor = 1.0
             self.expert_placement_strategy = "linear"
             f8 = torch.float8_e4m3fn
