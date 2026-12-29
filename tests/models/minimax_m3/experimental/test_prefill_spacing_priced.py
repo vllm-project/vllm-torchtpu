@@ -162,3 +162,24 @@ def test_new_envs_default_off(monkeypatch):
     assert envs.VLLM_TPU_PREFILL_TPOT_PRICED is False
     assert envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S == 0.0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "VLLM_TPU_PREFILL_SPACING_FRAC",
+        "VLLM_TPU_PREFILL_SPACING_MIN_TOKENS",
+        "VLLM_TPU_PREFILL_TPOT_TARGET_MS",
+        "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S",
+        "VLLM_TPU_PREFILL_TPOT_PRICED",
+        "VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON",
+        "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S",
+    ],
+)
+def test_pacing_settings_skip_compile_cache(monkeypatch, name):
+    """Only PrefillSpacingScheduler.__init__ reads these (host only): they
+    stay out of the tier's compile key."""
+    from vllm_torchtpu.models.minimax_m3.experimental import compile_key
+
+    monkeypatch.setitem(settings.ACTIVE, name, "3")
+    assert name not in compile_key.env_factors()

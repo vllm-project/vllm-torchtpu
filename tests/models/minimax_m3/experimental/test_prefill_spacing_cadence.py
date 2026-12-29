@@ -30,8 +30,7 @@ from tests.models.minimax_m3.experimental.test_prefill_spacing_srpt import (  # 
     clock,
     model_config,
 )
-from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
+from vllm_torchtpu.models.minimax_m3.experimental import compile_key, envs, settings
 
 _KEYS = (
     "VLLM_TPU_PREFILL_DECODE_CADENCE",
@@ -101,8 +100,9 @@ def _with_decoder(model_config, monkeypatch, clock, **kw):
 
 def test_envs_default_off_and_skip_compile_cache(monkeypatch):
     for k in _KEYS:
+        monkeypatch.setitem(settings.ACTIVE, k, "1")
+        assert k not in compile_key.env_factors()
         monkeypatch.delitem(settings.ACTIVE, k, raising=False)
-        assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_PREFILL_DECODE_CADENCE == 0
     assert envs.VLLM_TPU_PREFILL_COALESCE_TOKENS == 0
     assert envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S == 10.0

@@ -45,8 +45,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
+from vllm_torchtpu.models.minimax_m3.experimental import compile_key, envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
@@ -151,8 +150,9 @@ def _req(rid: str, num_tokens: int, hasher, seed: int, arrival: float) -> Reques
 
 def test_envs_default_off_and_skip_compile_cache(monkeypatch):
     for k in ("VLLM_TPU_PREFILL_SRPT", "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S"):
+        monkeypatch.setitem(settings.ACTIVE, k, "1")
+        assert k not in compile_key.env_factors()
         monkeypatch.delitem(settings.ACTIVE, k, raising=False)
-        assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_PREFILL_SRPT is False
     assert envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S == 256.0
 
