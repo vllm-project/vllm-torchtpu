@@ -261,15 +261,19 @@ class QsaSideCaches:
         self.index_pools: list[torch.Tensor] = []
 
     @classmethod
-    def for_runner(cls, runner: Any) -> QsaSideCaches | None:
+    def for_runner(
+        cls,
+        runner: Any,
+        *,
+        draft_model: torch.nn.Module | None = None,
+    ) -> QsaSideCaches | None:
         """The side caches of the runner's loaded model and draft model, or None.
 
-        Scans both ``runner.model`` and any loaded async draft model
-        (``runner.drafter.draft_model``) so an MTP QSA layer gets its own
-        compact index pool and raw-key ring alongside the target's layers.
+        Scans both ``runner.model`` and any loaded ``draft_model`` so an MTP
+        QSA layer gets its own compact index pool and raw-key ring alongside
+        the target's layers.
         """
         models = [runner.model]
-        draft_model = getattr(getattr(runner, "drafter", None), "draft_model", None)
         if draft_model is not None and draft_model is not runner.model:
             models.append(draft_model)
         owners: list[QsaSideCacheOwner] = []

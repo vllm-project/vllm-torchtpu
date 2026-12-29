@@ -282,6 +282,9 @@ class Eagle3Proposer:
         # >= 2 swap the seq_lens field on the cached objects instead of
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
+        # Staged NO_RING_SLOT tensors for dummy draft chunks, keyed by
+        # (num_reqs, device) so dummy steps reuse one H2D-uploaded tensor.
+        self._qsa_dummy_ring_cache: dict[tuple[int, str], torch.Tensor] = {}
         # DSA MTP IndexShare (GLM-5.2 / DeepSeek-V3.2). Resolved in load_model.
         self._share_mtp_indices = False
         # The distinct topk_indices_buffer tensors of the draft's MTP layers.
@@ -2017,12 +2020,7 @@ class Eagle3Proposer:
         if qsa_side_caches(runner) is None:
             qsa_raw_ring_indices = None
         elif chunk_ctx.position_ids_override is not None:
-            qsa_raw_ring_indices = torch.full(
-                (kernel_num_reqs,),
-                NO_RING_SLOT,
-                dtype=torch.int32,
-                device=runner.device,
-            )
+            qsa_raw_ring_indices = self._dummy_qsa_ring_indices(kernel_num_reqs)
         elif (
             chunk_ctx.qsa_raw_ring_indices is not None
             and chunk_ctx.qsa_raw_ring_indices.shape[0] == kernel_num_reqs
@@ -2428,6 +2426,18 @@ class Eagle3Proposer:
             kv_cache_initialized=runner.kv_cache_config is not None,
         ).descriptor
 
+    def _dummy_qsa_ring_indices(self, num_reqs: int) -> torch.Tensor:
+        """Staged `NO_RING_SLOT` tensor shared across dummy draft chunks."""
+        runner = self.runner
+        key = (num_reqs, str(runner.device))
+        cached = self._qsa_dummy_ring_cache.get(key)
+        if cached is None:
+            cached = stage_h2d_upload(
+                runner, torch.full((num_reqs,), NO_RING_SLOT, dtype=torch.int32)
+            )
+            self._qsa_dummy_ring_cache[key] = cached
+        return cached
+
     def _build_dp_dummy_draft(self) -> _DpDummyDraft:
         """Inputs for EP-DP padding chunks at the step's coordinated shapes,
         shared by every padding chunk and draft step."""
@@ -2474,9 +2484,7 @@ class Eagle3Proposer:
                 ),
             ),
             qsa_raw_ring_indices=(
-                torch.full(
-                    (num_reqs,), NO_RING_SLOT, dtype=torch.int32, device=runner.device
-                )
+                self._dummy_qsa_ring_indices(num_reqs)
                 if qsa_side_caches(runner) is not None
                 else None
             ),

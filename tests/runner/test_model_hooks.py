@@ -632,6 +632,69 @@ def test_load_model_ends_with_on_load(monkeypatch):
     ]
 
 
+def test_load_model_initializes_qsa_side_caches_after_async_drafter(monkeypatch):
+    """QsaSideCaches.for_runner must run after _load_async_drafter so an MTP
+    draft QSA layer is registered alongside the target's QSA layers."""
+
+    class _FakeQsaOwner(torch.nn.Module):
+        index_head_dim = 128
+        compress_ratio = 4
+
+        def __init__(self, layer_name: str):
+            super().__init__()
+            self.main_attn_layer_name = layer_name
+
+        def bind_side_caches(self, *, index_pool=None, raw_ring=None) -> None:
+            del index_pool, raw_ring
+
+    target_qsa = _FakeQsaOwner("model.layers.0.self_attn.attn")
+    draft_qsa = _FakeQsaOwner("mtp.layers.0.self_attn.attn")
+    target_model = torch.nn.Sequential(target_qsa)
+    draft_model = torch.nn.Sequential(draft_qsa)
+    events: list[str] = []
+    patch_load_model_deps(monkeypatch, target_model, events)
+
+    drafter = NS(draft_model=None)
+
+    def _load_async_drafter():
+        events.append("load_async_drafter")
+        drafter.draft_model = draft_model
+
+    runner = NS(
+        model_config=NS(architecture="UnregisteredQsaTestArch", quantization=None),
+        kv_cache_manager=NS(),
+        device_config=NS(),
+        vllm_config=NS(),
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=NS(pipeline_parallel_size=1),
+        max_num_reqs=16,
+        speculative_config=NS(num_speculative_tokens=3),
+        is_pooling_model=False,
+        _pp_is_last=False,
+        _is_async_drafter=True,
+        drafter=drafter,
+        _async_drafter=drafter,
+        _load_async_drafter=_load_async_drafter,
+        _get_sampling_generator=lambda: None,
+        _relayout_tables=lambda _m: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _init_token_lookback=lambda: None,
+        _initialize_pallas_kernels=lambda: events.append("kernels"),
+        _install_model_all_reduce=lambda: events.append("all_reduce"),
+        _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
+        _update_num_xla_graphs=lambda case: events.append(case),
+    )
+
+    TPUModelRunner.load_model(runner)
+
+    assert "load_async_drafter" in events
+    assert runner._qsa_side_caches is not None
+    assert runner._qsa_side_caches.owners == [target_qsa, draft_qsa]
+
+
 # --- spec_verify_inputs: a model's non-greedy verify through
 # sample_verify_chunk. A real runner verify: two requests with drafts of 3
 # and 1 over a vocabulary of 8. Request 0 has 2 outputs, min_tokens 4 and stop

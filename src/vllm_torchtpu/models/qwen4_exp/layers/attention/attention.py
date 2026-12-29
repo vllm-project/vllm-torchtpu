@@ -313,17 +313,16 @@ class Qwen4ExpAttention(nn.Module):
         main_pool = self.attn.kv_cache
         if main_pool.numel() == 0:
             # Profiling/warmup before the KV cache is bound.
+            has_runner_caches = (
+                indexer.index_pool.numel() > 0 and indexer.raw_ring.numel() > 0
+            )
             return (
                 torch.zeros_like(q)
-                if (override is not None or indexer.raw_ring.numel() > 0)
+                if (override is not None or has_runner_caches)
                 else None
             )
         attn_metadata = get_forward_context().attn_metadata
-        if (
-            not isinstance(attn_metadata, dict)
-            or self.attn.layer_name not in attn_metadata
-        ):
-            return None
+        assert isinstance(attn_metadata, dict)
         metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
         cache = _resolve_tokamax_qsa_cache(indexer, metadata, override=override)
         if cache is None or not _tokamax_qsa_supported(

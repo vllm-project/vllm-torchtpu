@@ -1808,15 +1808,24 @@ def test_build_dp_dummy_draft_sets_no_ring_slot_for_qsa():
     )
 
     dummy = proposer._build_dp_dummy_draft()
+    dummy_again = proposer._build_dp_dummy_draft()
 
     qsa_indices = dummy.chunk.attn_ctx.qsa_raw_ring_indices
     assert qsa_indices is not None
+    assert qsa_indices is dummy_again.chunk.attn_ctx.qsa_raw_ring_indices
     assert torch.equal(qsa_indices, torch.full((16,), NO_RING_SLOT, dtype=torch.int32))
 
 
 @pytest.mark.parametrize(
     "mode",
-    ["reuse_chunk", "rebuild_real", "dummy_no_slot", "dummy_ignores_chunk_indices"],
+    [
+        "no_qsa",
+        "reuse_chunk",
+        "rebuild_real",
+        "rebuild_shape_mismatch",
+        "dummy_no_slot",
+        "dummy_ignores_chunk_indices",
+    ],
 )
 def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -1832,6 +1841,8 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         return rebuilt
 
     runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _has_mamba_state=False,
         _unified_kv_layout=True,
         num_reqs_max_model_len=4,
@@ -1839,7 +1850,11 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         device=torch.device("cpu"),
         _attn_metadata_builder_ctx=None,
         empty_slot_mappings={},
-        _qsa_side_caches=QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3),
+        _qsa_side_caches=(
+            None
+            if mode == "no_qsa"
+            else QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3)
+        ),
         _build_qsa_raw_ring_indices=fake_build_qsa,
     )
     proposer.runner = runner
@@ -1859,11 +1874,12 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         return {"draft.attn.0": md}, None
 
     runner._build_attention_metadata = fake_build_attention_metadata
-    chunk_indices = (
-        torch.tensor([2, 4, -1, -1], dtype=torch.int32)
-        if mode in ("reuse_chunk", "dummy_ignores_chunk_indices")
-        else None
-    )
+    if mode in ("reuse_chunk", "dummy_ignores_chunk_indices"):
+        chunk_indices = torch.tensor([2, 4, -1, -1], dtype=torch.int32)
+    elif mode == "rebuild_shape_mismatch":
+        chunk_indices = torch.tensor([2, 4], dtype=torch.int32)
+    else:
+        chunk_indices = None
     pos_override = (
         torch.zeros(2, dtype=torch.int32)
         if mode in ("dummy_no_slot", "dummy_ignores_chunk_indices")
@@ -1894,15 +1910,25 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
     assert len(captured) == 1
     got = md["draft.attn.0"].qsa_raw_ring_indices
     assert got is captured[0]
-    if mode == "reuse_chunk":
+    if mode == "no_qsa":
+        assert rebuild_calls == []
+        assert got is None
+    elif mode == "reuse_chunk":
         assert rebuild_calls == []
         assert got is chunk_indices
-    elif mode == "rebuild_real":
+    elif mode in ("rebuild_real", "rebuild_shape_mismatch"):
         assert rebuild_calls == [(1, 2, 4)]
         assert got is rebuilt
     else:
         assert rebuild_calls == []
         assert torch.equal(got, torch.full((4,), NO_RING_SLOT, dtype=torch.int32))
+        md_again = proposer._build_draft_attn_metadata(
+            chunk,
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=np.zeros(2, dtype=np.int32),
+        )
+        assert md_again["draft.attn.0"].qsa_raw_ring_indices is got
 
 
 @pytest.mark.parametrize("use_target_md", [True, False])
