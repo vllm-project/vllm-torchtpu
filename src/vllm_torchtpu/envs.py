@@ -841,8 +841,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines).
     # Under speculative decoding only the embedding, with an EAGLE or MTP draft
     # sharded over the TP group (TP > 1) and untied embeddings; ignored with
-    # PP, context parallelism, other speculative decoding, LoRA, pooling or
-    # multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # PP, context parallelism, other speculative decoding, LoRA, pooling
+    # models, multimodal inputs, or TPU_GREEDY_TOP_TOKENS. additional_config
+    # tpu_dp_vocab_embed_rows adds the owned-row lookup. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.

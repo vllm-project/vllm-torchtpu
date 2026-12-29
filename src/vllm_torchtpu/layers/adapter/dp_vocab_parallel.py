@@ -45,7 +45,12 @@ the same ids), look up this rank's vocab shard, reduce-scatter over the DP group
 all-reduce over the TP group (the other TP indices' shards). The lookup's
 partial sums span every engine's tokens, DP x tokens x hidden per device; on a
 v7x-8 at DP4 x TP2 that temporary stayed under the forward's other temporaries,
-adding at most 0.15 GiB to peak HBM at 8,192 to 16,384 tokens per engine.
+adding at most 0.15 GiB to peak HBM at 8,192 to 16,384 tokens per engine. With
+additional_config tpu_dp_vocab_embed_rows (DP_VOCAB_EMBED_ROWS_KEY), each rank
+instead sends only the rows it owns to their engines in token buckets up to
+the one that holds max(max_num_seqs, 8) x (1 + speculative tokens) tokens per
+engine, at most the largest (TPUModelRunner._max_decode_tokens), and larger
+buckets reduce-scatter inside the same op (layers/core/dp_vocab_embedding.py).
 
 Under speculative decoding only the embedding is sharded over DP, and only with
 an EAGLE or MTP draft sharded over the TP group: idle engines replay its
@@ -67,12 +72,17 @@ that differs between ranks, or a rank-dependent pad inside the program, hangs
 (eager) or mismatches (compiled) the collectives.
 """
 
-from typing import TYPE_CHECKING
+import functools
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from vllm_torchtpu import envs, utils
+from vllm_torchtpu.additional_config_flags import (
+    DP_VOCAB_EMBED_ROWS_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.logger import init_logger
 
@@ -88,6 +98,9 @@ logger = init_logger(__name__)
 # Set on every VocabParallelEmbedding (and ParallelLMHead) built over the EP
 # group, and read by its forward and by TpuLogitsProcessor._get_logits.
 DP_VOCAB_ATTR = "_tpu_dp_vocab"
+# The owned-row lookup op and the vocabulary size it serves, when
+# DP_VOCAB_EMBED_ROWS_KEY is on; set by prebuild_embed_rows.
+_EMBED_ROWS: tuple[Any, int] | None = None
 # The shard bounds the TPU vocab patch registers as buffers on every
 # VocabParallelEmbedding, so the compiled graph carries no rank-specific
 # constants.
@@ -253,6 +266,163 @@ def _groups() -> "tuple[GroupCoordinator, GroupCoordinator]":
     return get_dp_group(), get_tp_group()
 
 
+# Cached: prebuild_embed_rows runs on every load_model, and each build would
+# register the op name again. The DP and TP groups are fixed per process. Each
+# cache key gets its own op name: a torch custom op registered under a taken
+# name replaces the earlier one, which would then run this build's body.
+@functools.cache
+def _build_embed_rows_op(vocab_size: int, max_tokens: int) -> Any:
+    import jax
+    from jax.sharding import PartitionSpec
+    from torch.tpu import pallas
+
+    from vllm_torchtpu.layers.core.dp_vocab_embedding import (
+        DP_AXIS,
+        TP_AXIS,
+        owned_rows_lookup,
+    )
+
+    dp, tp = _groups()
+    # No device array: get_pallas_mesh numbers mesh positions by PyTorch rank,
+    # rank dp_rank * tp_size + tp_rank at (dp_rank, tp_rank).
+    mesh = pallas.get_pallas_mesh(
+        axis_names=(DP_AXIS, TP_AXIS),
+        mesh_shape=(int(dp.world_size), int(tp.world_size)),
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(ids: jax.Array, table: jax.Array, start: jax.Array) -> jax.Array:
+        return owned_rows_lookup(
+            ids, table, start, mesh=mesh, vocab_size=vocab_size, max_tokens=max_tokens
+        )
+
+    spec = PartitionSpec(DP_AXIS, TP_AXIS)
+    op = pallas.jax_op(
+        f"pallas::dp_vocab_embed_rows_v{vocab_size}_t{max_tokens}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 3,
+        output_partition_specs=(spec,),
+    )
+    op.register_fake(
+        lambda ids, table, start: table.new_empty((*ids.shape, table.shape[-1]))
+    )
+    return op
+
+
+def prebuild_embed_rows(
+    model: torch.nn.Module, max_tokens: int, vllm_config: "VllmConfig"
+) -> None:
+    """Builds the owned-row lookup when `vllm_config` turns DP_VOCAB_EMBED_ROWS_KEY
+    on and `model` has an embedding sharded over DP that it takes
+    (`_takes_embed_rows`; the others keep the reduce-scatter lookup); it sends
+    owned rows in buckets of up to `max_tokens` ids per engine (the decode
+    bucket at max_num_reqs) and reduce-scatters larger ones. Call once on
+    every rank after the model loads, outside Dynamo: it builds a mesh, whose
+    device placement the compile cache key must see before anything compiles."""
+    global _EMBED_ROWS
+    from vllm.distributed.parallel_state import get_world_group
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from vllm_torchtpu.distributed.ep_mesh import ep_mesh_order_reason
+    from vllm_torchtpu.distributed.mesh_utils import get_cp_group_layout
+
+    _EMBED_ROWS = None
+    if not additional_config_bool(vllm_config, DP_VOCAB_EMBED_ROWS_KEY):
+        return
+    embeddings = [
+        cast("VocabParallelEmbedding", module)
+        for module in model.modules()
+        if getattr(module, DP_VOCAB_ATTR, False)
+        and not isinstance(module, ParallelLMHead)
+    ]
+    if not embeddings:
+        logger.warning_once(
+            "%s has no effect: no embedding is sharded over DP "
+            "(TPU_DP_VOCAB_PARALLEL=%d).",
+            DP_VOCAB_EMBED_ROWS_KEY,
+            envs.TPU_DP_VOCAB_PARALLEL,
+        )
+        return
+    vocab_size = int(embeddings[0].org_vocab_size)
+    served: list[VocabParallelEmbedding] = []
+    for module in embeddings:
+        skip = _embed_rows_skip_reason(module, vocab_size)
+        if skip is None:
+            served.append(module)
+        else:
+            # Logged here, outside the compiled forward, which skips it silently.
+            logger.warning_once(
+                "TPU_DP_VOCAB_PARALLEL: %s skips an embedding with %s; it "
+                "reduce-scatters over DP.",
+                DP_VOCAB_EMBED_ROWS_KEY,
+                skip,
+            )
+    if not served:
+        return
+    # The op's mesh (get_pallas_mesh) orders the devices by rank, as the world
+    # group lists them; the EP group is the world, since TPU_DP_VOCAB_PARALLEL
+    # turns off under pipeline parallelism.
+    reason = ep_mesh_order_reason(get_cp_group_layout(get_world_group()).device_ids)
+    if reason is not None:
+        logger.warning_once(
+            "TPU_DP_VOCAB_PARALLEL: %s stays off: %s, the rank order the "
+            "owned-row lookup needs. The lookup reduce-scatters over DP. "
+            "MOE_FUSED_EP_SORTED_GATHER=1 keeps EP meshes in rank order, which "
+            "keeps TPU_MOE_EP_HIER_RS off.",
+            DP_VOCAB_EMBED_ROWS_KEY,
+            reason,
+        )
+        return
+    _EMBED_ROWS = (_build_embed_rows_op(vocab_size, max_tokens), vocab_size)
+    logger.info(
+        "TPU_DP_VOCAB_PARALLEL: %s on: each rank sends the embedding rows "
+        "it owns to their engines in buckets of up to %d tokens per engine; "
+        "larger buckets reduce-scatter over DP.",
+        DP_VOCAB_EMBED_ROWS_KEY,
+        max_tokens,
+    )
+
+
+def _embed_rows_skip_reason(
+    layer: "VocabParallelEmbedding", vocab_size: int
+) -> str | None:
+    """What keeps the owned-row lookup, which reads the weight as the table,
+    from serving `layer`, or None: it needs an unquantized table over
+    `vocab_size` rows with no added vocab."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    if not isinstance(layer.quant_method, UnquantizedEmbeddingMethod):
+        return f"quant_method {type(layer.quant_method).__name__}"
+    if layer.num_added_embeddings != 0:
+        return f"{layer.num_added_embeddings} added rows"
+    if layer.org_vocab_size != vocab_size:
+        return f"{layer.org_vocab_size} rows, not the {vocab_size}-row text vocabulary"
+    return None
+
+
+def _takes_embed_rows(layer: "VocabParallelEmbedding", vocab_size: int) -> bool:
+    return _embed_rows_skip_reason(layer, vocab_size) is None
+
+
+def _embed_rows_forward(
+    op: Any, layer: "VocabParallelEmbedding", input_: torch.Tensor
+) -> torch.Tensor:
+    weight = cast(torch.Tensor, layer.weight)
+    ids = input_.reshape(-1).to(torch.int32)
+    # The shard's first row in the padded vocabulary, rank * rows as the op
+    # needs, also on a shard of padding rows only.
+    start = cast(torch.Tensor, layer.padded_org_vocab_start_index).to(torch.int32)
+    out = op(
+        ids.reshape(1, 1, -1),
+        weight.reshape(1, 1, *weight.shape),
+        start.reshape(1, 1, 1),
+    )
+    return out.reshape(*input_.shape, weight.shape[-1])
+
+
 def embedding_forward(
     layer: "VocabParallelEmbedding", input_: torch.Tensor
 ) -> torch.Tensor:
@@ -260,6 +430,11 @@ def embedding_forward(
     DP x TP rank. Every engine passes the same number of ids."""
     import vllm.model_executor.layers.vocab_parallel_embedding as vpe
 
+    if _EMBED_ROWS is not None:
+        op, vocab_size = _EMBED_ROWS
+        # prebuild_embed_rows logged the target model's tables this skips.
+        if _takes_embed_rows(layer, vocab_size):
+            return _embed_rows_forward(op, layer, input_)
     dp, tp = _groups()
     ids = input_.reshape(-1)
     if dp.world_size > 1:

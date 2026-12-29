@@ -1817,6 +1817,7 @@ def test_local_logits_are_warmed_at_every_verify_logits_length(
         ),
     )
     for name in (
+        "_max_decode_tokens",
         "_max_spec_verify_len",
         "_spec_verify_warm_pairs",
         "_spec_verify_bucket_reachable",
