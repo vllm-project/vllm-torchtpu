@@ -30,6 +30,7 @@ from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
+    NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
@@ -233,6 +234,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
@@ -246,6 +248,9 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig({NEWREQ_BLKARR_KEY: True})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig(

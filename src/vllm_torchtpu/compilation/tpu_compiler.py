@@ -327,9 +327,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
-    # And the mesh they export with: `build_ep_mesh` decides the axis, the
-    # shape and the device order (the DeviceAssignment) the kernel runs on.
+    # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
+    # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
+    "vllm_torchtpu/distributed/tp_mesh.py",
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
@@ -339,6 +340,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+    # Likewise traced only by the sequence-parallel side of a token-count
+    # branch, after the TP side's trace pinned cache_dir.
+    "vllm_torchtpu/distributed/sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
@@ -351,6 +355,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
+    "vllm_torchtpu/layers/adapter/rmsnorm_fp8.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",

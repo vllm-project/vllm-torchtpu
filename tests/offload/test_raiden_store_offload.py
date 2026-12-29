@@ -412,6 +412,8 @@ class FakeKVCacheStore:
         return [c for c in self.calls if c.name == name]
 
     def set_eviction_callback(self, callback) -> None:
+        if not callable(callback):
+            raise TypeError(f"eviction callback must be callable, got {callback!r}")
         self.calls.append(_Call("set_eviction_callback", (callback,)))
         self.eviction_callback = callback
 
@@ -562,7 +564,14 @@ class TestEvictionEvents(unittest.TestCase):
     def test_eviction_callback_registered_and_unregistered(self):
         self.assertEqual(self.store.eviction_callback, self.manager._on_eviction)
         self.manager.shutdown()
-        self.assertIsNone(self.store.eviction_callback)
+        # The real binding rejects None (set_eviction_callback(self, callback:
+        # object)); shutdown detaches the manager by registering a no-op.
+        self.assertTrue(callable(self.store.eviction_callback))
+        self.assertNotEqual(self.store.eviction_callback, self.manager._on_eviction)
+        # Invoking the detached no-op callback must succeed and drop events.
+        key = OffloadKey(_key(1))
+        self.store.simulate_evict([self.manager._sub_hashes(key)[0]])
+        self.assertEqual(self.manager.take_events(), [])
 
     def test_sub_hash_to_offload_key(self):
         key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
@@ -3299,7 +3308,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
     # K/V layer, padded as the TPU backends pad them.
     PAGES = (163840, 32768, 65536)
 
-    def _worker_config(self, draft_layers=1):
+    def _worker_config(self, draft_layers=1, sliding_window=None):
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
             MLAAttentionSpec,
@@ -3334,6 +3343,8 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 num_kv_heads=1,
                 head_size=128,
                 dtype=dtype,
+                sliding_window=sliding_window,
+                is_draft=True,
                 page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                     block, 1, 128, dtype
                 ),
@@ -3447,7 +3458,9 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         after = self._spec(scheduler_config, [other_worker] * 4)
         self.assertNotEqual(before.key_namespace, after.key_namespace)
 
-    def _register(self, worker_config, dense_backend=None, arrays=()):
+    def _register(
+        self, worker_config, dense_backend=None, arrays=(), skip_draft_kv=False
+    ):
         """Allocate `worker_config` as the TPU runner does (`arrays` replaces
         the arrays of some layers by name), register it with the connector
         and build the worker; returns the canonical caches, the runner's
@@ -3485,7 +3498,9 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         captured = []
         connector = SimpleNamespace(
             connector_worker=SimpleNamespace(
-                kv_cache_config=worker_config, _init_worker=captured.append
+                kv_cache_config=worker_config,
+                spec=SimpleNamespace(skip_draft_kv=skip_draft_kv),
+                _init_worker=captured.append,
             ),
             _vllm_config=MagicMock(),
         )
@@ -3528,6 +3543,168 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             [cache.untyped_storage().data_ptr() for cache in kv_caches.values()],
         )
         self.assertEqual(sum(t.page_size_bytes for t in canonical.tensors), 262144)
+
+    def test_skip_draft_kv_registers_only_the_target_arrays(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        canonical, kv_caches, registered = self._register(
+            self._worker_config(sliding_window=4096),
+            dense_backend=PallasAttentionBackend,
+            skip_draft_kv=True,
+        )
+        (device_tensors,) = registered
+        # The MLA latent and indexer arrays only: the drafter's array stays
+        # out of the host store.
+        self.assertEqual(
+            [tuple(t.shape) for t in device_tensors],
+            [(self.NUM_BLOCKS, page) for page in self.PAGES[:2]],
+        )
+        self.assertEqual(
+            [t.untyped_storage().data_ptr() for t in device_tensors],
+            [
+                kv_caches[name].untyped_storage().data_ptr()
+                for name in ("layers.0.attn", "layers.0.indexer")
+            ],
+        )
+        self.assertEqual(
+            sum(t.page_size_bytes for t in canonical.tensors), sum(self.PAGES[:2])
+        )
+
+    def test_skip_draft_kv_rejects_a_drafter_sharing_storage(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+        from vllm_torchtpu.offload import raiden_connector
+
+        worker_config = self._worker_config(sliding_window=4096)
+        latent = torch.zeros(self.NUM_BLOCKS, self.PAGES[0], dtype=torch.int8)
+        with (
+            patch.object(raiden_connector, "check_kv_leaves_registered"),
+            self.assertRaisesRegex(
+                ValueError,
+                r"drafter layers \['draft.layers.0.attn'\] share storage with "
+                r"offloaded layers \['layers.0.attn'\]",
+            ),
+        ):
+            self._register(
+                worker_config,
+                dense_backend=PallasAttentionBackend,
+                arrays={"layers.0.attn": latent, "draft.layers.0.attn": latent[:, :1]},
+                skip_draft_kv=True,
+            )
+
+    def test_skip_draft_kv_rejects_drafter_layers_without_arrays(self):
+        # One of two drafter layers has an empty array: the check runs before
+        # check_kv_leaves_registered, so it raises ValueError (also under
+        # python -O) and names the layer.
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"drafter layers \['draft.layers.1.attn'\] in the KV config but not "
+            r"in kv_caches",
+        ):
+            self._register(
+                self._worker_config(draft_layers=2, sliding_window=4096),
+                dense_backend=PallasAttentionBackend,
+                arrays={"draft.layers.1.attn": torch.zeros(0)},
+                skip_draft_kv=True,
+            )
+
+    def test_skip_draft_kv_reads_the_flag_from_the_worker_spec(self):
+        # Without skip_draft_kv on connector_worker.spec the drafter's array
+        # is registered with the others.
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        _, _, registered = self._register(
+            self._worker_config(sliding_window=4096),
+            dense_backend=PallasAttentionBackend,
+            skip_draft_kv=False,
+        )
+        (device_tensors,) = registered
+        self.assertEqual(
+            [tuple(t.shape) for t in device_tensors],
+            [(self.NUM_BLOCKS, page) for page in self.PAGES],
+        )
+
+    def _skip_draft_kv_spec(self, worker_config, speculative_config, skip=True):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with (
+            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
+            patch.object(rs, "_all_ranks_kv_bytes_per_block", None),
+            _full_attention_backend_patches(),
+        ):
+            rs.record_all_ranks_leaf_kv_cache_specs([worker_config] * 4)
+            total = rs.record_all_ranks_kv_bytes_per_block([worker_config] * 4)
+            # _build_spec clears the recorded total for pp_size=1.
+            with patch.object(rs, "all_ranks_kv_bytes_per_block", return_value=total):
+                return _build_spec(
+                    {"cpu_bytes_to_use": 1 << 30, "skip_draft_kv": skip},
+                    tp_size=4,
+                    kv_cache_config=worker_config,
+                    worker_kv_bytes_per_block=rs._worker_kv_bytes_per_block(
+                        worker_config
+                    ),
+                    tokens_per_block=self.BLOCK_SIZE,
+                    patch_geometry=False,
+                    speculative_config=speculative_config,
+                )
+
+    def test_skip_draft_kv_sizes_the_host_pool_without_the_drafter(self):
+        drafter = MagicMock()
+        spec = self._skip_draft_kv_spec(
+            self._worker_config(sliding_window=4096), drafter
+        )
+        self.assertTrue(spec.skip_draft_kv)
+        # 1 GiB / (4 ranks x the two MLA pages), not the drafter's page too.
+        capacity = (1 << 30) // (4 * sum(self.PAGES[:2]))
+        self.assertEqual(spec.offload_logical_blocks_capacity, capacity)
+        # The same engine with the drafter's arrays on host keys its blocks
+        # under another namespace.
+        stored = self._skip_draft_kv_spec(
+            self._worker_config(sliding_window=4096), drafter, skip=False
+        )
+        self.assertFalse(stored.skip_draft_kv)
+        self.assertNotEqual(spec.key_namespace, stored.key_namespace)
+
+    def test_skip_draft_kv_needs_a_drafter(self):
+        with self.assertRaisesRegex(ValueError, "needs a speculative drafter"):
+            self._skip_draft_kv_spec(self._worker_config(sliding_window=4096), None)
+
+    def test_skip_draft_kv_needs_sliding_window_drafter_layers(self):
+        # A full-attention drafter (no window) is not skipped: nothing to drop.
+        with self.assertRaisesRegex(
+            ValueError, "found no sliding-window drafter K/V layers"
+        ):
+            self._skip_draft_kv_spec(self._worker_config(), MagicMock())
+
+    def test_skip_draft_kv_needs_a_single_kv_cache_group(self):
+        # The planned bytes per block cover one group, the drafter's pages
+        # every group: with two groups the host pool could exceed
+        # cpu_bytes_to_use.
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+        from tests.offload.test_multi_shapes_kv import _config
+
+        (group,) = self._worker_config(sliding_window=4096).kv_cache_groups
+        leaves = group.kv_cache_spec.kv_cache_specs
+        draft = {"draft.layers.0.attn": leaves["draft.layers.0.attn"]}
+        target = {k: v for k, v in leaves.items() if k not in draft}
+
+        two_groups = _config(
+            [
+                (
+                    ",".join(names),
+                    UniformTypeKVCacheSpecs(
+                        block_size=self.BLOCK_SIZE, kv_cache_specs=names
+                    ),
+                )
+                for names in (target, draft)
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"needs a single KV cache group \(.*\), got 2"
+        ):
+            self._skip_draft_kv_spec(two_groups, MagicMock())
 
     def test_worker_rejects_a_kv_page_no_array_holds(self):
         # A hashed K/V page from a backend other than the one that allocated
@@ -3772,33 +3949,76 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
                 _get_ephemeral_port_range(missing_file), _DEFAULT_EPHEMERAL_PORT_RANGE
             )
 
-    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
+    def test_get_reserved_port_ranges_parses_procfs_and_handles_missing(self):
+        from vllm_torchtpu.offload.raiden_store import _get_reserved_port_ranges
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_file = os.path.join(tmpdir, "ip_local_reserved_ports")
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("0-40000,27800,30000-30010, 48800-48800\n")
+            self.assertEqual(
+                _get_reserved_port_ranges(proc_file),
+                ((0, 40000), (27800, 27800), (30000, 30010), (48800, 48800)),
+            )
+
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("\n")
+            self.assertEqual(_get_reserved_port_ranges(proc_file), ())
+
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write("bad,65000-40000,27800\n")
+            self.assertEqual(_get_reserved_port_ranges(proc_file), ((27800, 27800),))
+
+            missing_file = os.path.join(tmpdir, "nonexistent")
+            self.assertEqual(_get_reserved_port_ranges(missing_file), ())
+
+    def test_spec_refuses_controller_port_in_ephemeral_range(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
         with (
             patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
-            patch.object(rs.logger, "warning") as warning,
+            patch.object(rs, "_get_reserved_port_ranges", return_value=()),
         ):
             default_spec = _build_spec({})
             self.assertEqual(default_spec.raiden_controller_port, 27800)
-            warning.assert_not_called()
 
-            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
-            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
-            warning.assert_called_once()
-            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("48800", rendered)
-            self.assertIn("32768..60999", rendered)
-            self.assertIn("raiden_controller_port", rendered)
+            with self.assertRaisesRegex(
+                ValueError, "48800.*32768-60999.*ip_local_reserved_ports"
+            ):
+                _build_spec({"raiden_controller_port": 48800})
 
-            warning.reset_mock()
-            dp_offset_spec = _build_spec(
-                {"raiden_controller_port": 32766}, dp_rank_local=2
-            )
-            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
-            warning.assert_called_once()
-            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
+            with self.assertRaisesRegex(
+                ValueError, "32768.*32768-60999.*ip_local_reserved_ports"
+            ):
+                _build_spec({"raiden_controller_port": 32766}, dp_rank_local=2)
+
+        # Wide ephemeral range (1024-65535) rejects default port 27800 unless
+        # it is listed in ip_local_reserved_ports.
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
+            patch.object(rs, "_get_reserved_port_ranges", return_value=()),
+            self.assertRaisesRegex(
+                ValueError, "27800.*1024-65535.*ip_local_reserved_ports"
+            ),
+        ):
+            _build_spec({})
+
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
+            patch.object(
+                rs,
+                "_get_reserved_port_ranges",
+                return_value=((27000, 27005), (27800, 27805)),
+            ),
+        ):
+            reserved_spec = _build_spec({})
+            self.assertEqual(reserved_spec.raiden_controller_port, 27800)
+            upper_reserved_spec = _build_spec({"raiden_controller_port": 27805})
+            self.assertEqual(upper_reserved_spec.raiden_controller_port, 27805)
+            with self.assertRaisesRegex(
+                ValueError, "27806.*1024-65535.*ip_local_reserved_ports"
+            ):
+                _build_spec({"raiden_controller_port": 27806})
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
@@ -3884,6 +4104,7 @@ def _worker_config(bytes_per_block, *, num_blocks=1):
         num_blocks=num_blocks,
         hisparse_host_num_blocks=None,
         kv_cache_tensors=[SimpleNamespace(size=bytes_per_block * num_blocks)],
+        kv_cache_groups=[],
     )
 
 
@@ -3991,13 +4212,25 @@ class TestOffloadedGroupSubset(unittest.TestCase):
 
         spec = _build_spec(
             {"cpu_bytes_to_use": 1 << 20},
+            pcp_size=2,
             groups=[
-                SimpleNamespace(group_id=0, tokens_per_block=64),
-                SimpleNamespace(group_id=2, tokens_per_block=16),
+                SimpleNamespace(group_id=0, tokens_per_block=128),
+                SimpleNamespace(group_id=2, tokens_per_block=32),
             ],
-            kv_cache_groups=[group(64), group(32), group(16)],
+            kv_cache_groups=[group(64), group(4), group(16)],
         )
         self.assertIsNotNone(spec)
+        # A genuine CP-scaled mismatch on the offloaded group still raises.
+        with self.assertRaises(AssertionError):
+            _build_spec(
+                {"cpu_bytes_to_use": 1 << 20},
+                pcp_size=2,
+                groups=[
+                    SimpleNamespace(group_id=0, tokens_per_block=128),
+                    SimpleNamespace(group_id=2, tokens_per_block=16),
+                ],
+                kv_cache_groups=[group(64), group(4), group(16)],
+            )
 
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
