@@ -214,30 +214,6 @@ def _async_seed_rows(
     )
 
 
-def _stack_draft_tokens_impl(
-    tokens: tuple[tuple[torch.Tensor, ...], ...], num_reqs: tuple[int, ...]
-) -> torch.Tensor:
-    """The batch's `[sum(num_reqs), K]` proposal from each chunk's K `[p]`
-    draft steps, cut to the chunk's real requests."""
-    return torch.cat(
-        [torch.stack(steps, dim=1)[:n] for steps, n in zip(tokens, num_reqs)]
-    )
-
-
-_stack_draft_tokens_compiled = tpu_compile(_stack_draft_tokens_impl)
-
-
-def _stack_draft_tokens(
-    tokens: tuple[tuple[torch.Tensor, ...], ...], num_reqs: tuple[int, ...]
-) -> torch.Tensor:
-    fn = (
-        _stack_draft_tokens_compiled
-        if tokens[0][0].device.type == "tpu"
-        else _stack_draft_tokens_impl
-    )
-    return fn(tokens, num_reqs)
-
-
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
@@ -1679,11 +1655,6 @@ class Eagle3Proposer:
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
         # (matches prior behaviour for the substitution source).
-        if return_device and not self.bucketed_drafts:
-            return _stack_draft_tokens(
-                tuple(tuple(toks) for toks in draft_tokens_per_chunk),
-                tuple(c.num_reqs for c in chunks),
-            )
         per_chunk_stacked = [
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
