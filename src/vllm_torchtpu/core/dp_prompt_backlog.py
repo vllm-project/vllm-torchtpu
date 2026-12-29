@@ -167,6 +167,13 @@ def _set_lb_engines(self, rows):
         self._lb_pending.append(pending)
 
 
+def pending_prompt_tokens(client) -> list[int] | None:
+    """Each engine's pending prompt tokens as the client last heard them, or
+    None when the switch is off."""
+    _ = client.lb_engines  # splits a newly relayed snapshot
+    return client.__dict__.get("_lb_pending")
+
+
 def make_router(stock, margin: float):
     """A get_core_engine_for_request that takes vLLM's choice unless that
     engine's pending prompt tokens exceed the least backlogged engine's by
