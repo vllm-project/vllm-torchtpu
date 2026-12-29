@@ -102,6 +102,10 @@ _RING = 1 << ((_AHEAD + 1) * _TURN).bit_length()
 # most _TURN + 1 of them, and unpacks the _TURN or fewer new ones: the turn
 # before's last stays.
 _UNPACKED = 1 << _TURN.bit_length()
+# Page segments a step of a turn's copy and wait loops (a power of two):
+# four ran 0.6-0.9% under two on TP1 PP8 prefill calls (4 KV heads x 8192
+# tokens, 290-500 segments a chunk).
+_PAGE_UNROLL = 4
 # Block words a page writes without a loop (`_kernel.list_pages`).
 _LIST_UNROLL = 4
 # Words per copy of the pair lists into SMEM.
@@ -264,7 +268,7 @@ def _kernel(
     scale_ring,
     info_smem,
     starts_smem,
-    page_keys_smem,
+    page_keys_smem,  # page keys; physical pages once listed (`list_pages`)
     limit_smem,
     blocks_smem,  # a block's first pair | its physical page << _PAIR_BITS
     kt_vmem,  # [_TURN, D, S] a turn's K^T (S == D: page slots number the head dim)
@@ -394,7 +398,8 @@ def _kernel(
     # first pair | its page segment << _PAIR_BITS.
     def list_pages(lo, hi, count):
         """The blocks of pages [lo, hi) from word `count` on, two pages a step
-        (their loads overlap); -> the count after them."""
+        (their loads overlap); -> the count after them. Each page's key in
+        page_keys_smem becomes its physical page (`phys_of`)."""
 
         def two(i, count):
             pages = []
@@ -402,6 +407,12 @@ def _kernel(
                 page = lo + 2 * i + u
                 real = page < hi
                 first, end = starts_smem[page], starts_smem[page + 1]
+                # A page past hi writes the last word, past every segment's.
+                phys = page_table_lib.load(
+                    table_ref, jnp.where(real, page_keys_smem[page], 0)
+                )
+                sink = page_keys_smem.shape[0] - 1
+                page_keys_smem[jnp.where(real, page, sink)] = phys
                 blocks = jax.lax.shift_right_logical(end - first + PAIR_BLOCK - 1, 4)
                 pages.append((first | page << _PAIR_BITS, jnp.where(real, blocks, 0)))
             for word, blocks in pages:
@@ -450,9 +461,26 @@ def _kernel(
         )
 
     def phys_of(g):
-        """Page segment g's physical page (clamped to the chunk's segments)."""
-        key = page_keys_smem[jnp.clip(g, 0, jnp.maximum(num_pages - 1, 0))]
-        return page_table_lib.load(table_ref, jnp.where(num_pages > 0, key, 0))
+        """Page segment g's physical page (segment -1, which only padding
+        blocks name: segment 0's; pages are copied only when the chunk has
+        segments)."""
+        return page_keys_smem[jnp.maximum(g, 0)]
+
+    def each_segment(lo, hi, fn):
+        """fn(g) for page segments g in (lo, hi], _PAGE_UNROLL a loop step
+        (their lookups overlap)."""
+
+        def step(i, carry):
+            for u in range(_PAGE_UNROLL):
+                fn(lo + 1 + _PAGE_UNROLL * i + u)
+            return carry
+
+        span = jnp.maximum(hi - lo, 0)
+        steps = jax.lax.shift_right_logical(span, _PAGE_UNROLL.bit_length() - 1)
+        jax.lax.fori_loop(0, steps, step, 0)
+        rest = lo + 1 + steps * _PAGE_UNROLL
+        for u in range(_PAGE_UNROLL - 1):
+            pl.when(rest + u <= hi)(functools.partial(fn, rest + u))
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (per-block copies)."""
@@ -461,21 +489,13 @@ def _kernel(
             c.start()
 
     def start_pages(lo, hi):
-        """Page segments (lo, hi] into their ring slots; each step looks the
-        next page up while it copies its own."""
+        """Page segments (lo, hi] into their ring slots."""
 
         def copy(g):
             for c in page_copies(g & ring_mask, phys_of(g)):
                 c.start()
 
-        def two(i, carry):  # two pages a step: their lookups overlap
-            g = lo + 1 + 2 * i
-            copy(g)
-            copy(g + 1)
-            return carry
-
-        jax.lax.fori_loop(0, (hi - lo) // 2, two, 0)
-        pl.when((hi - lo) % 2 == 1)(lambda: copy(hi))
+        each_segment(lo, hi, copy)
 
     def wait_page(g):
         """Page segment g's copy; with unpack_hoist, its K^T and V into its
@@ -488,14 +508,7 @@ def _kernel(
             v_vmem[unpacked] = half(slot, 1)
 
     def wait_pages(lo, hi):
-        def two(i, carry):
-            g = lo + 1 + 2 * i
-            wait_page(g)
-            wait_page(g + 1)
-            return carry
-
-        jax.lax.fori_loop(0, (hi - lo) // 2, two, 0)
-        pl.when((hi - lo) % 2 == 1)(lambda: wait_page(hi))
+        each_segment(lo, hi, wait_page)
 
     for copy in q_copies:
         copy.wait()
@@ -668,15 +681,19 @@ def _kernel(
     # before its first block's; a turn waits for its new pages and starts the
     # copies _AHEAD turns on in loops ahead of its steps, so no copy or wait
     # splits them.
-    def turn(k, carry, masked):
+    def turn(k, last, masked):
+        """`last`: last_page(k - 1), ..., last_page(k + _AHEAD - 1)."""
         first = k * _TURN
-        wait_pages(last_page(k - 1), last_page(k))
-        start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
+        ahead = jax.lax.shift_right_arithmetic(
+            blocks_smem[first + (_AHEAD + 1) * _TURN - 1], _PAIR_BITS
+        )
+        wait_pages(last[0], last[1])
+        start_pages(last[-1], ahead)
         for r in range(_TURN):
             raw, tokens, size, slot = scores(first + r, r, unpacked=unpack_hoist)
             p_v = values(raw, tokens, size, slot, masked, unpacked=unpack_hoist)
             add(out_ref, p_v, tokens, size)
-        return carry
+        return last[1:] + (ahead,)
 
     # Per-block copies, for chunks whose pages have few blocks each (a page's
     # copy loop step costs more than a block's share of a turn's copies): block
@@ -696,8 +713,11 @@ def _kernel(
 
     def by_pages():
         start_pages(-1, last_page(_AHEAD - 1))
-        jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
-        jax.lax.fori_loop(full_turns, turns, functools.partial(turn, masked=True), 0)
+        last = tuple(last_page(k) for k in range(-1, _AHEAD))
+        last = jax.lax.fori_loop(
+            0, full_turns, functools.partial(turn, masked=False), last
+        )
+        jax.lax.fori_loop(full_turns, turns, functools.partial(turn, masked=True), last)
 
     def by_blocks():
         for j in range(_AHEAD * _TURN):
