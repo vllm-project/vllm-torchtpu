@@ -164,3 +164,177 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+V2_MODES = [
+    pytest.param("chunk128", 512, id="chunk128_b512"),
+    pytest.param("chunk128", 256, id="chunk128_b256"),
+    pytest.param("argmax", 512, id="argmax_b512"),
+    pytest.param("argmax", 256, id="argmax_b256"),
+    pytest.param("argmax_rt32", 512, id="argmax_rt32_b512"),
+    pytest.param("argmax_rt32", 256, id="argmax_rt32_b256"),
+]
+
+
+@pytest.mark.parametrize("mode,block", V2_MODES)
+@pytest.mark.parametrize("rows", [17, 33, 250, 512, 1000, 1040])
+def test_v2_matches_torch_reference_and_partial_blocks(mode, block, rows):
+    rng = np.random.default_rng((rows, block))
+    scores = rng.random((rows, EXPERTS), dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        block_rows_override=block,
+        v2_mode_override=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize("mode,block", V2_MODES)
+def test_v2_real_routing_distribution(mode, block):
+    rng = np.random.default_rng(99)
+    logits = torch.from_numpy(
+        rng.standard_normal((512, EXPERTS), dtype=np.float32) * 2.0
+    ).to(torch.bfloat16)
+    scores = logits.float().softmax(dim=-1)
+    kw, ki = select(
+        jnp.asarray(scores.numpy()),
+        TOPK,
+        interpret=True,
+        block_rows_override=block,
+        v2_mode_override=mode,
+    )
+    rw, ri = rowmax_topk(scores, TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize("mode,block", V2_MODES)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(np.nan, id="nan"),
+        pytest.param(-np.inf, id="neg_inf"),
+        pytest.param(np.finfo(np.float32).min, id="neg_flt_max"),
+        pytest.param(-3.0e38, id="exact_neg"),
+    ],
+)
+def test_v2_poisoned_rows_match_reference(mode, block, bad):
+    scores = np.full((3, EXPERTS), bad, dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        block_rows_override=block,
+        v2_mode_override=mode,
+    )
+    tw, ti = rowmax_topk(torch.from_numpy(scores), TOPK)
+    assert np.isnan(np.asarray(kw)).all()
+    assert np.isnan(tw.numpy()).all()
+    np.testing.assert_array_equal(np.asarray(ki), ti.numpy())
+    for row in np.asarray(ki):
+        assert sorted(row.tolist()) == list(range(TOPK))
+
+
+@pytest.mark.parametrize("mode,block", V2_MODES)
+def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode, block):
+    scores = np.zeros((6, EXPERTS), dtype=np.float32)
+    scores[0] = 1.0 / EXPERTS  # all tied
+    # Cross-chunk ties (> TOPK tied experts spanning all 4 chunks)
+    for col in (125, 127, 128, 255, 256, 383, 384, 511, 12, 13, 140, 260, 390):
+        scores[1, col] = 4.0
+    # More than TOPK ties within chunk 0 interleaved with chunk 1/2/3 ties
+    scores[2, [10, 20, 127, 128, 129, 255, 256, 383, 384, 400, 410, 420]] = 2.5
+    scores[2, [100, 200, 300]] = 3.0
+    # Signed zero ties
+    scores[3, :] = -1.0
+    scores[3, [500, 384, 256, 128, 127, 5]] = -0.0
+    scores[3, [400, 300, 200, 100, 10, 2]] = 0.0
+    # Partial NaN with fewer than TOPK finite entries
+    scores[4, :] = np.nan
+    scores[4, [5, 130, 390]] = [0.2, 0.5, 0.5]
+    # All-negative finite entries above NEG
+    scores[5, :] = -10.0
+    scores[5, [50, 150, 250, 350, 450]] = -1.0
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        block_rows_override=block,
+        v2_mode_override=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize("mode", ["chunk128", "argmax", "argmax_rt32"])
+@pytest.mark.parametrize("n,topk", [(128, 10), (300, 10), (512, 1), (2048, 10)])
+def test_v2_fallbacks_and_topk1(mode, n, topk):
+    rng = np.random.default_rng((n, topk))
+    scores = rng.random((32, n), dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        topk,
+        interpret=True,
+        v2_mode_override=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), topk)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+def test_v2_env_wiring_and_platform_cache_keys(monkeypatch):
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert envs.TPU_ROUTER_TOPK_V2 is False
+    assert envs.TPU_ROUTER_TOPK_V2_MODE == "chunk128"
+    with pytest.raises(ValueError, match="Unsupported router_topk v2 mode"):
+        select(
+            jnp.zeros((8, EXPERTS), dtype=jnp.float32),
+            TOPK,
+            interpret=True,
+            v2_mode_override="bogus",
+        )
+
+    captured_blocks = []
+    orig_pallas_call = pl.pallas_call
+
+    def spy_pallas_call(*args, **kwargs):
+        captured_blocks.append(kwargs["in_specs"][0].block_shape)
+        return orig_pallas_call(*args, **kwargs)
+
+    # TPU_ROUTER_TOPK_FAST=True selects block=32 when v2 is off.
+    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2", False)
+    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_FAST", True)
+    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_BLOCK_ROWS", 0)
+    monkeypatch.setattr(pl, "pallas_call", spy_pallas_call)
+    scores = np.random.default_rng(7).random((512, EXPERTS), dtype=np.float32)
+    kw_f, ki_f = select(jnp.asarray(scores), TOPK, interpret=True)
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    assert captured_blocks == [(32, EXPERTS)]
+    np.testing.assert_array_equal(np.asarray(kw_f), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki_f), ri.numpy())
+
+    # TPU_ROUTER_TOPK_V2=True keeps block=MAX_BLOCK_ROWS even with FAST=True.
+    captured_blocks.clear()
+    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2", True)
+    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2_MODE", "chunk128")
+    kw, ki = select(jnp.asarray(scores), TOPK, interpret=True)
+    assert captured_blocks == [(MAX_BLOCK_ROWS, EXPERTS)]
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+    for env_name in (
+        "TPU_ROUTER_TOPK_FAST",
+        "TPU_ROUTER_TOPK_BLOCK_ROWS",
+        "TPU_ROUTER_TOPK_V2",
+        "TPU_ROUTER_TOPK_V2_MODE",
+    ):
+        assert env_name in TpuPlatform.additional_env_vars

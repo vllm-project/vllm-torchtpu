@@ -111,6 +111,10 @@ if TYPE_CHECKING:
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_PACKED_DISPATCH: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
+    TPU_ROUTER_TOPK_FAST: bool = False
+    TPU_ROUTER_TOPK_BLOCK_ROWS: int = 0
+    TPU_ROUTER_TOPK_V2: bool = False
+    TPU_ROUTER_TOPK_V2_MODE: str = "chunk128"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -899,6 +903,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
         "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
+    ),
+    # Opt-in fast router_topk using a smaller VMEM-resident block (32 rows)
+    # or explicit TPU_ROUTER_TOPK_BLOCK_ROWS override.
+    "TPU_ROUTER_TOPK_FAST": env_bool("TPU_ROUTER_TOPK_FAST", default=False),
+    "TPU_ROUTER_TOPK_BLOCK_ROWS": env_int("TPU_ROUTER_TOPK_BLOCK_ROWS", default=0),
+    # Opt-in VPU-vectorized router_topk v2 (single-load, stacked stores,
+    # native Mosaic arg_max, and optional 2-stage chunk128 [B, C, 128] -> k).
+    "TPU_ROUTER_TOPK_V2": env_bool("TPU_ROUTER_TOPK_V2", default=False),
+    "TPU_ROUTER_TOPK_V2_MODE": env_with_choices(
+        "TPU_ROUTER_TOPK_V2_MODE",
+        "chunk128",
+        ["chunk128", "argmax", "argmax_rt32"],
     ),
     # Runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore
     # kernels instead of the group's, with this wire dtype between chips

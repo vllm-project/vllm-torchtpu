@@ -17,7 +17,7 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter import moe_routing_counts
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
 from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
 from vllm_torchtpu.logger import init_logger
 
@@ -188,7 +188,7 @@ def route(
         layer.capture_fn(topk_ids)
     # Routing counts: a no-op for a layer that is not counted.
     moe_routing_counts.count(layer, topk_ids)
-    return topk_weights, topk_ids
+    return topk_weights, expert_placement.to_slots(layer, topk_ids)
 
 
 def _select_routing(
@@ -411,6 +411,7 @@ def register_experts_start_buffer(layer, *, device: torch.device) -> None:
         else None
     )
     layer.register_buffer("_experts_start", buffer, persistent=False)
+    expert_placement.register_slots_buffer(layer, device=device)
 
 
 def validate_linear_ep_placement(layer) -> None:

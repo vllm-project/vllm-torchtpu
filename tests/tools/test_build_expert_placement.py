@@ -175,3 +175,40 @@ def test_cli_takes_the_table_path_only_as_an_option(tmp_path, capsys):
         builder.main([*map(str, files), "--ep-size", "8"])
     assert "-o/--output" in capsys.readouterr().err
     assert [file.read_bytes() for file in files] == before
+
+
+def test_balance_with_replicas_and_cli_extra_per_rank(tmp_path, capsys):
+    counts = np.stack([_skewed_counts(3), _skewed_counts(4)])
+    counts[:, 0] *= 20  # extreme hotspot on expert 0
+    extra = 2
+    placed = builder.balance_with_replicas(counts, EP, extra_per_rank=extra)
+    local = E // EP + extra
+    for ranks in placed:
+        assert len(ranks) == EP
+        assert all(len(held) == local and len(set(held)) == local for held in ranks)
+        seen = {e for held in ranks for e in held}
+        assert seen == set(range(E))
+
+    files = tmp_path / "counts"
+    files.mkdir()
+    _write_counts(files / "routing-counts-dp0-pp0.npz", [0, 1], counts.astype(np.int64))
+    out = tmp_path / "replicas.json"
+    builder.main(
+        [
+            str(files),
+            "-o",
+            str(out),
+            "--ep-size",
+            str(EP),
+            "--extra-per-rank",
+            str(extra),
+        ]
+    )
+    data = json.loads(out.read_text())
+    assert data["extra_per_rank"] == extra
+    placement = expert_placement.parse(data, str(out))
+    assert placement.extra_per_rank == extra
+    assert placement.num_slots() == EP * local
+    assert placement.has_replicas(0) and placement.has_replicas(1)
+    lines = capsys.readouterr().out.splitlines()
+    assert sum("slots=" in line for line in lines) >= 2

@@ -605,3 +605,91 @@ def test_a_stalled_gs_read_times_out(monkeypatch):
     with pytest.raises(RuntimeError, match="gs://bucket/placement.json.*timed out"):
         expert_placement._read("gs://bucket/placement.json")
     assert 0 < calls[0]["timeout"] < float("inf")
+
+
+def test_replica_placement_override_apply_and_to_slots(tmp_path, monkeypatch):
+    # 8 experts, 2 shards, extra_per_rank=1 -> 5 slots per rank (10 total).
+    # Expert 7 replicated on both ranks; expert 0 replicated on both ranks.
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    runner = _Runner("model.layers.3.ffn.experts", rank=1)
+    layer = runner.routed_experts
+    layer.moe_config.moe_parallel_config.use_ep = True
+    layer.moe_config.moe_parallel_config.ep_size = 2
+    assert expert_placement.local_num_experts_override(layer, 4) == 5
+    # Non-listed layer keeps default local count.
+    other = _Runner("model.layers.4.ffn.experts", rank=1).routed_experts
+    other.moe_config.moe_parallel_config.use_ep = True
+    other.moe_config.moe_parallel_config.ep_size = 2
+    assert expert_placement.local_num_experts_override(other, 4) == 4
+
+    # Simulate allocated weight with 5 local slots before apply().
+    layer.w13_weight = torch.nn.Parameter(torch.empty(5, 3, 6), requires_grad=False)
+    gate_w = runner.gate.weight.detach().clone()
+    assert expert_placement.apply(runner)
+    # Rank 1 holds [0, 4, 5, 6, 7] in local slots 0..4.
+    assert layer._expert_map.tolist() == [0, -1, -1, -1, 1, 2, 3, 4]
+    assert expert_placement.num_slots(layer) == 10
+    assert expert_placement.expert_order(layer) is None
+    assert expert_placement.fetch_filter_ids("layers.3.ffn.experts.0.w1") == frozenset(
+        {0, 4, 5, 6, 7}
+    )
+
+    # Replica layers skip router permutation and still satisfy check_routers_permuted.
+    expert_placement.permute_routers(_model(runner))
+    torch.testing.assert_close(runner.gate.weight.detach(), gate_w)
+    expert_placement.check_routers_permuted()
+
+    expert_placement.register_slots_buffer(layer, device=torch.device("cpu"))
+    assert layer._expert_slot_table.shape == (8, 2)
+    assert layer._expert_rep_counts.tolist() == [2, 1, 1, 1, 1, 1, 1, 2]
+
+    # Expert 0 has slots [0, 5], expert 7 has slots [4, 9], negative passes through.
+    topk_ids = torch.tensor([[0, 0, -1], [0, 7, 7]], dtype=torch.int32)
+    mapped = expert_placement.to_slots(layer, topk_ids)
+    assert mapped.tolist() == [[0, 5, -1], [5, 4, 9]]
+
+    # On TPU device, 2-D topk_ids routes through _eplb_to_slots_op.
+    fake_tpu_ids = SimpleNamespace(device=SimpleNamespace(type="tpu"), ndim=2)
+    dispatched = []
+
+    def _stub_lut(ids, tbl, rc):
+        dispatched.append((ids, tbl.shape, rc.shape))
+        return torch.zeros((2, 3), dtype=torch.int32)
+
+    monkeypatch.setattr(expert_placement, "_eplb_to_slots_op", _stub_lut)
+
+    # Use a small wrapper to test the TPU dispatch guard in to_slots.
+    class _FakeTpuTensor:
+        dtype = torch.int32
+        ndim = 2
+        device = fake_tpu_ids.device
+
+        def to(self, dtype):
+            return self
+
+    out = expert_placement.to_slots(layer, _FakeTpuTensor())  # type: ignore[arg-type]
+    assert len(dispatched) == 1 and dispatched[0][1:] == ((8, 2), (8,))
+    assert out.shape == (2, 3)
+
+
+@pytest.mark.parametrize(
+    "bad_layers,match",
+    [
+        ({"3": [[0, 1, 2, 3, 0], [4, 5, 6, 7, 1]]}, "duplicate experts"),
+        ({"3": [[0, 1, 2, 3, 8], [4, 5, 6, 7, 0]]}, "out-of-range"),
+        ({"3": [[0, 1, 2, 3, 4], [0, 1, 2, 3, 5]]}, "omits experts"),
+    ],
+)
+def test_replica_parse_rejects_malformed_tables(bad_layers, match):
+    table = {"experts": 8, "shards": 2, "extra_per_rank": 1, "layers": bad_layers}
+    with pytest.raises(ValueError, match=match):
+        expert_placement.parse(table)
