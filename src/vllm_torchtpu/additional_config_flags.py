@@ -30,6 +30,33 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 _DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
 
+# Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
+# (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
+# default: the fused kernel is not bit-identical to the unfused path.
+# TODO(#4714): flip the default on TPU v7x once measured across additional
+# dense FP8 models, or remove this key once norm-to-FP8-linear fusion paths
+# are consolidated.
+FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+
+# Sequence-parallel prefill with replicated dense weights for the Qwen3-VL
+# dense text backbone (models/qwen3_vl/sequence_parallel_prefill.py), on the
+# architectures below. Off by default: it costs (TP - 1) times each rank's
+# dense weight shard of KV cache.
+SEQUENCE_PARALLEL_PREFILL_KEY = "tpu_sequence_parallel_prefill"
+SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
+    "Qwen3VLForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
+)
+
+# The Qwen3-VL vision tower run on each TP rank's rows with every rank's
+# linear shards (models/qwen3_vl/sequence_parallel_vision.py). Off by default:
+# it costs (TP - 1) times each rank's shard of the tower's linears.
+SEQUENCE_PARALLEL_VISION_KEY = "tpu_sequence_parallel_vision"
+SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
+    *SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    "Qwen3VLMoeForConditionalGeneration",
+)
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.

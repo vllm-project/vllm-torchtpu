@@ -48,7 +48,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, model_features, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, utils
 from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import (
@@ -340,6 +340,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+    # Likewise traced only by the sequence-parallel side of a token-count
+    # branch, after the TP side's trace pinned cache_dir.
+    "vllm_torchtpu/distributed/sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
@@ -352,6 +355,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
+    "vllm_torchtpu/layers/adapter/rmsnorm_fp8.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
@@ -605,6 +609,9 @@ def compute_tpu_compilation_hash(
         # are hashed only through the outcome, so changing one of them without
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
+        # Resolved bool (raw key stripped in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS)
+        # so `{}` and `{"tpu_rope_in_graph": true}` share caches.
+        "rope_in_graph": rope_in_graph_flag.in_graph_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
