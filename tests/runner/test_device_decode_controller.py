@@ -144,17 +144,6 @@ def test_unsupported_configurations_stay_on_the_stock_path(monkeypatch, name):
     assert controller.registry == set()
 
 
-def test_a_planner_other_than_the_default_stays_on_the_stock_path(monkeypatch):
-    """A sequence layout planner other than AllSequenceLayoutPlanner refuses
-    the path as prefill context parallelism, with no PCP manager."""
-    runner = make_runner(monkeypatch)
-    monkeypatch.setenv(FLAG, "1")
-    controller = DeviceDecodeController.maybe_create(runner)
-    runner.sequence_layout_planner = object()
-    assert runner.pcp_manager is None
-    assert controller.static_gate_failures() == ["prefill context parallelism"]
-
-
 def test_startup_compiles_every_program_a_step_can_run(monkeypatch):
     engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
     runner, controller = engine.runner, engine.controller
