@@ -1150,6 +1150,69 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
+def _spy_candidate_verifies(self) -> None:
+    """Count this worker's verify chunks sampled from per-shard candidates."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    sample = candidate_sampling.sample_verify_chunk
+
+    def counted(*args, **kwargs):
+        counted.calls += 1
+        return sample(*args, **kwargs)
+
+    counted.calls = 0
+    candidate_sampling.sample_verify_chunk = counted
+
+
+def _candidate_verifies(self) -> int | None:
+    """The count `_spy_candidate_verifies` keeps, or None when
+    TPU_CANDIDATE_SAMPLING did not arm on this worker."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    if self.model_runner._candidate_head is None:
+        return None
+    return candidate_sampling.sample_verify_chunk.calls
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_candidate_sampling_serves_top_k_requests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TPU_CANDIDATE_SAMPLING=1 arms on a TP > 1 LM head, and non-greedy
+    requests that keep top_k <= 48 verify their MTP drafts from per-shard
+    candidates on every worker."""
+    tp = _get_tensor_parallel_size()
+    if tp < 2:
+        pytest.skip("candidate sampling needs a vocab-parallel LM head")
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": tp,
+        "async_scheduling": True,
+        **QWEN35_KWARGS,
+    }
+    sampling = SamplingParams(
+        temperature=0.7, top_k=20, top_p=0.8, max_tokens=32, ignore_eos=True
+    )
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=3)
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_CANDIDATE_SAMPLING", "1")
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as engine:
+            engine.collective_rpc(_spy_candidate_verifies)
+            outputs = engine.generate_outputs(get_mtp_test_prompts(), sampling)
+            verifies = engine.collective_rpc(_candidate_verifies)
+    assert all(len(output.outputs[0].token_ids) == 32 for output in outputs)
+    assert verifies and None not in verifies, (
+        f"TPU_CANDIDATE_SAMPLING did not arm on every worker: {verifies}"
+    )
+    assert all(n > 0 for n in verifies), (
+        f"no verify chunk sampled from candidates on some worker: {verifies}"
+    )
+
+
 def _test_performance_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,

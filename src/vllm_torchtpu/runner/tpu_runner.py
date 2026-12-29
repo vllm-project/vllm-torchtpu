@@ -163,6 +163,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
+    MAX_TOP_K,
+    CandidateLogits,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
     _greedy_rejection_sample,
@@ -202,6 +206,7 @@ from vllm_torchtpu.platforms.pcp_validation import (
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import (
     bounded_replay,
+    candidate_sampling,
     chunk_processors,
     distributed_sampling,
     greedy_top_tokens,
@@ -309,7 +314,9 @@ if TYPE_CHECKING:
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
-    logits_list: list[torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs]
+    logits_list: list[
+        torch.Tensor | CandidateLogits | sharded_greedy_verify.GreedyVocabShardInputs
+    ]
     pooler_output_list: list[Any]
     num_reqs_list: list[int]
     spec_decode_metadata_list: list["SpecDecodeMetadata | None"]
@@ -669,6 +676,17 @@ def _make_kv_connector_output(
 MIN_NUM_SEQS = 8
 
 
+def _spec_warmup_sampling(runner: Any) -> list[dict[str, Any]]:
+    """The sampling keywords of `_warmup_one_spec_request` and
+    `_warmup_spec_batch`, one per verify+sample program family: greedy and
+    non-greedy, and, once `_candidate_head` is set, non-greedy requests that
+    keep at most MAX_TOP_K tokens (the candidate verify)."""
+    arms: list[dict[str, Any]] = [{"greedy": True}, {"greedy": False}]
+    if getattr(runner, "_candidate_head", None) is not None:
+        arms.append({"greedy": False, "top_k": MAX_TOP_K})
+    return arms
+
+
 def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
     """True when any active request needs full logits for min_tokens or penalties."""
     return runner._min_tokens.any_in(
@@ -923,6 +941,8 @@ class TPUModelRunner(GPUModelRunner):
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _min_tokens_shared_stop_where: bool = False
+    # Set at load when TPU_CANDIDATE_SAMPLING arms candidate verify sampling.
+    _candidate_head: candidate_sampling.CandidateHead | None = None
     _sharded_greedy_verify_head: (
         sharded_greedy_verify.ShardedGreedyVerifyHead | None
     ) = None
@@ -1452,6 +1472,8 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Set at load when TPU_CANDIDATE_SAMPLING arms candidate verify sampling.
+        self._candidate_head: candidate_sampling.CandidateHead | None = None
         # Set at load when TPU_SHARDED_GREEDY_VERIFY arms vocab-sharded greedy verify.
         self._sharded_greedy_verify_head: (
             sharded_greedy_verify.ShardedGreedyVerifyHead | None
@@ -5064,7 +5086,9 @@ class TPUModelRunner(GPUModelRunner):
         start_index = 0
         chunk_index = 0
         logits_list: list[
-            torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs
+            torch.Tensor
+            | CandidateLogits
+            | sharded_greedy_verify.GreedyVocabShardInputs
         ] = []
         pooler_output_list = []
         num_reqs_list = []
@@ -5079,6 +5103,11 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens = self._greedy_top_tokens_this_step()
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
+        )
+        candidates = (
+            self._candidate_sampling_step_eligible()
+            if hasattr(self, "_candidate_sampling_step_eligible")
+            else False
         )
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
@@ -5405,6 +5434,16 @@ class TPUModelRunner(GPUModelRunner):
                                     ),
                                     None,
                                 )
+                        if (
+                            logits is None
+                            and candidates
+                            and spec_decode_metadata is not None
+                        ):
+                            # This rank's vocab shard (or, under DP, the full
+                            # logits); the verify takes per-shard candidates.
+                            logits = candidate_sampling.chunk_logits(
+                                self, hidden_states, logits_indices
+                            )
                         if logits is None:
                             logits = self._logits_at_dp_vocab_rows(
                                 hidden_states, logits_indices
@@ -6199,7 +6238,11 @@ class TPUModelRunner(GPUModelRunner):
 
     def _sample_spec_verify_chunk(
         self,
-        logits: torch.Tensor | sharded_greedy_verify.GreedyVocabShardInputs,
+        logits: (
+            torch.Tensor
+            | CandidateLogits
+            | sharded_greedy_verify.GreedyVocabShardInputs
+        ),
         md: SpecDecodeMetadata,
         grammar_output: "GrammarOutput | None",
         scheduler_output: "SchedulerOutput",
@@ -6250,6 +6293,17 @@ class TPUModelRunner(GPUModelRunner):
                     self, logits, *precomputed_table
                 )
                 min_toks = None
+        if isinstance(logits, CandidateLogits):
+            assert not processors, "candidate verify takes no chunk processors"
+            return candidate_sampling.sample_verify_chunk(
+                self,
+                logits.logits,
+                md,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+                min_toks,
+            )
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
         owned = model_hooks(self).sample_verify_chunk(
             self,
@@ -7266,6 +7320,8 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+            if envs.TPU_CANDIDATE_SAMPLING:
+                self._candidate_head = candidate_sampling.resolve(self)
             if envs.TPU_SHARDED_GREEDY_VERIFY:
                 self._sharded_greedy_verify_head = sharded_greedy_verify.resolve(self)
 
@@ -9169,12 +9225,15 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_verify(self) -> None:
         """The verify warm-up: the stock rejection-sampler sweep unless the
         model's `ModelHooks.skip_verify_precompile` skips it (the model then
-        warms its verify programs in `ModelHooks.precompile`), and the
-        top-tokens verify sweep whenever `_greedy_head_owner` is set."""
+        warms its verify programs in `ModelHooks.precompile`), the top-tokens
+        verify sweep whenever `_greedy_head_owner` is set, and the candidate
+        verify sweep whenever `_candidate_head` is set."""
         if not model_hooks(self).skip_verify_precompile(self):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
+        if getattr(self, "_candidate_head", None) is not None:
+            candidate_sampling.precompile_verify(self)
         if getattr(self, "_sharded_greedy_verify_head", None) is not None:
             sharded_greedy_verify.precompile_verify(self)
 
@@ -9255,6 +9314,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             self._precompile_compute_logits_from_hidden_states()
         self._precompile_compute_top_tokens()
+        if getattr(self, "_candidate_head", None) is not None:
+            candidate_sampling.precompile_local_logits(self)
         if getattr(self, "_sharded_greedy_verify_head", None) is not None:
             sharded_greedy_verify.precompile_local_logits(self)
         self._precompile_distributed_sampling()
@@ -9963,9 +10024,9 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 # Greedy and non-greedy (do_sampling=True) verify+sample are
                 # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for greedy in (True, False):
+                for sampling in _spec_warmup_sampling(self):
                     if not self._warmup_one_spec_request(
-                        int(P), idx=i, quiet=True, greedy=greedy
+                        int(P), idx=i, quiet=True, **sampling
                     ):
                         # First attempt cold-compiles the draft forward; a
                         # SymInt from that cold compile can leak into the
@@ -9973,7 +10034,7 @@ class TPUModelRunner(GPUModelRunner):
                         # once now that the forward is compiled and returns
                         # concrete-shaped tensors (this attempt logs loudly if it
                         # also fails).
-                        self._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
+                        self._warmup_one_spec_request(int(P), idx=i, **sampling)
             # (2) Batched spec steps. A bucketed-draft proposer depends on no
             # exact request count, so one count per program-bucket combination
             # (`_spec_warmup_bucket_grid`), each with a short decode run and a
@@ -9990,12 +10051,10 @@ class TPUModelRunner(GPUModelRunner):
                     sweep,
                 )
                 for R in sweep:
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=True, short=True, mixed=True
-                    )
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=False, short=True, mixed=True
-                    )
+                    for sampling in _spec_warmup_sampling(self):
+                        self._warmup_spec_batch(
+                            int(R), P_small, short=True, mixed=True, **sampling
+                        )
             elif self.scheduler_config.max_num_seqs > 1:
                 max_reqs = int(self.scheduler_config.max_num_seqs)
                 prompt_buckets = [
@@ -10012,12 +10071,12 @@ class TPUModelRunner(GPUModelRunner):
                     else paddings
                 )
                 for R in counts:
-                    self._warmup_spec_batch(R, prompt_buckets[0], greedy=True)
-                    self._warmup_spec_batch(R, prompt_buckets[0], greedy=False)
+                    for sampling in _spec_warmup_sampling(self):
+                        self._warmup_spec_batch(R, prompt_buckets[0], **sampling)
                 if prompt_buckets[-1] != prompt_buckets[0]:
                     for R in paddings:
-                        self._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
-                        self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
+                        for sampling in _spec_warmup_sampling(self):
+                            self._warmup_spec_batch(R, prompt_buckets[-1], **sampling)
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
@@ -10256,8 +10315,8 @@ class TPUModelRunner(GPUModelRunner):
             for R, budget in plan:
                 manager.forced_budget = budget
                 try:
-                    for greedy in (True, False):
-                        self._warmup_spec_batch(R, P, greedy=greedy, short=True)
+                    for sampling in _spec_warmup_sampling(self):
+                        self._warmup_spec_batch(R, P, short=True, **sampling)
                 finally:
                     manager.forced_budget = None
         logger.info(
@@ -10273,12 +10332,14 @@ class TPUModelRunner(GPUModelRunner):
         *,
         short: bool = False,
         mixed: bool = False,
+        top_k: int = 0,
     ) -> None:
         """Warm an nr=R decode batch: prefill R synthetic requests then decode
         them together so the multi-request fused programs are compiled.
 
         greedy=False routes the non-greedy (do_sampling=True) verify+sample
-        fusion, which is a distinct set of programs from the greedy path."""
+        fusion, which is a distinct set of programs from the greedy path;
+        ``top_k`` is the non-greedy requests' top_k (0: none)."""
         from vllm.sampling_params import SamplingParams
         from vllm.v1.core.sched.output import (
             CachedRequestData,
@@ -10310,8 +10371,14 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-        logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
+        sp = SamplingParams(temperature=0.0 if greedy else 1.0, top_k=top_k)
+        logger.info(
+            "spec-decode warmup batch: R=%d P=%d greedy=%s top_k=%d",
+            R,
+            P,
+            greedy,
+            top_k,
+        )
         try:
             # Match the low-block working set that vLLM's LIFO reuse of freed
             # blocks keeps in service. High physical block ids can trigger the v7x SC2
@@ -10445,9 +10512,15 @@ class TPUModelRunner(GPUModelRunner):
             self._warmup_spec_decode_cleanup(rids + mix_ids)
 
     def _warmup_one_spec_request(
-        self, P: int, idx: int, quiet: bool = False, greedy: bool = True
+        self,
+        P: int,
+        idx: int,
+        quiet: bool = False,
+        greedy: bool = True,
+        top_k: int = 0,
     ) -> bool:
-        """Run one synthetic spec-decode request (prefill P + decodes).
+        """Run one synthetic spec-decode request (prefill P + decodes), with
+        ``top_k`` (0: none) when not ``greedy``.
 
         Returns True on success, False if the warmup raised (and was caught).
         The caller retries a failed bucket once: the first attempt cold-compiles
@@ -10492,7 +10565,7 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = _spec_warmup_block_ids(group_nblks, 1)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = SamplingParams(temperature=0.0 if greedy else 1.0, top_k=top_k)
         try:
             # ---- prefill ----
             new_req = NewRequestData(
@@ -11082,17 +11155,18 @@ class TPUModelRunner(GPUModelRunner):
         *,
         temp_dtype: torch.dtype | None = None,
         padded_num_reqs: int | None = None,
+        pad_top_k: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         # `logits` gives the dtype and device, and the row count unless
         # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
-        # a chunk's full logits).
+        # a chunk's full logits). Padding rows take top_k = `pad_top_k`.
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
-        top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
+        top_k_cpu = torch.full((padded_num_reqs,), pad_top_k, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
         temps_cpu[:num_active_reqs].copy_(
@@ -11363,6 +11437,27 @@ class TPUModelRunner(GPUModelRunner):
         if self._greedy_head_owner is None:
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
+
+    def _candidate_sampling_step_eligible(self) -> bool:
+        # A gathered-logits head's chunks keep the full path's logits, which
+        # its verify masks for min_tokens (candidate_sampling.sample_verify_chunk).
+        head = getattr(self, "_candidate_head", None)
+        return (
+            head is not None
+            and candidate_sampling.step_eligible(self.input_batch, self.requests)
+            and not _step_reads_full_logits(self, masks_min_tokens=head.gathered_logits)
+        )
+
+    @helper_compile("compute_selected_shard_logits")
+    def compute_selected_shard_logits(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        # Callers gate on _candidate_head, so this only narrows the type; a
+        # missing candidate head is object state, hence RuntimeError.
+        if self._candidate_head is None:
+            raise RuntimeError("candidate verify sampling requires a candidate head")
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        return candidate_sampling.local_logits(self._candidate_head, selected)
 
     @helper_compile("sharded_greedy_verify_fused")
     def sharded_greedy_verify_fused(

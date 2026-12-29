@@ -62,6 +62,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasMLAttentionBackend,
 )
+from vllm_torchtpu.layers.adapter.sample.candidate_sampling import MAX_TOP_K
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     random_sampler_variants,
@@ -729,15 +730,21 @@ def test_mtp_prefill_warmup_fills_every_bucket():
     ]
 
 
+@pytest.mark.parametrize("candidates", [False, True])
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     async_scheduling,
+    candidates,
 ):
+    """Every request size and prompt bucket runs greedy and non-greedy
+    requests and, with a candidate head (TPU_CANDIDATE_SAMPLING), non-greedy
+    requests the candidate verify takes (top_k <= MAX_TOP_K)."""
     one = MagicMock(return_value=True)
     batch = MagicMock()
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _candidate_head=object() if candidates else None,
         input_batch=SimpleNamespace(num_reqs=0),
         num_tokens_paddings=[16, 32, 64, 128, 4096, 8192, 16384],
         num_reqs_paddings=[1, 8, 16, 32],
@@ -760,17 +767,20 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     ):
         TPUModelRunner._warmup_spec_decode(runner)
 
-    # One request per prompt bucket within max_model_len, greedy and not.
-    assert [c.args[0] for c in one.call_args_list] == [
-        P for P in (16, 32, 64, 128, 4096, 8192) for _ in range(2)
+    arms = [{"greedy": True}, {"greedy": False}]
+    if candidates:
+        arms.append({"greedy": False, "top_k": MAX_TOP_K})
+    # One request per prompt bucket within max_model_len and sampling arm.
+    assert [(c.args[0], c.kwargs) for c in one.call_args_list] == [
+        (P, {"quiet": True, "idx": i, **arm})
+        for i, P in enumerate((16, 32, 64, 128, 4096, 8192))
+        for arm in arms
     ]
     # Every request count (async) or the request paddings (sync) at the
     # shortest prompt bucket, then the paddings at the longest one, nr > 1.
     counts = range(2, 33) if async_scheduling else (8, 16, 32)
-    assert batch.call_args_list == [
-        ((R, 16), {"greedy": greedy}) for R in counts for greedy in (True, False)
-    ] + [
-        ((R, 8192), {"greedy": greedy}) for R in (8, 16, 32) for greedy in (True, False)
+    assert batch.call_args_list == [((R, 16), arm) for R in counts for arm in arms] + [
+        ((R, 8192), arm) for R in (8, 16, 32) for arm in arms
     ]
 
 
