@@ -81,6 +81,22 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
+| `TPU_PALLAS_3D_REAL_COORDS` | `False` | Opt-in physical PJRT 3D coordinate lookup (`global_device_attributes` / `all_gather_object`) for `build_ep_mesh` and `resolve_mesh_device_coords` when Pallas mesh device entries lack `.coords`. |
+| `TPU_PALLAS_3D_DISABLE_SEM_CHECKS` | `False` | Opt-in setting passing `disable_semaphore_checks=True` in verified 3D Pallas `CompilerParams`. |
+| `TPU_PALLAS_AG3D_ROW_UNIT` | `0` | Optional row-unit override (`0` = auto) for 3D open-line Pallas all-gather (`pallas_all_gather_3d`). |
+| `TPU_PALLAS_AG3D_NUM_MB` | `0` | Optional micro-batch count override (`0` = auto) for 3D open-line Pallas all-gather. |
+| `TPU_PALLAS_AG3D_WORK_HBM` | `False` | Opt-in per-color order-indexed HBM scratch for 3D open-line Pallas all-gather. |
+| `TPU_PALLAS_AG3D_WORK_VMEM` | `False` | Opt-in VMEM-resident staging buffer for 3D open-line Pallas all-gather (avoids HBM scratch). |
+| `TPU_PALLAS_AG3D_16CH_3C` | `False` | Opt-in 3-color link-balanced schedule on 16-chip `2x2x4` meshes for 3D open-line Pallas all-gather. |
+| `TPU_PALLAS_AG3D_EXIT_BARRIER` | `False` | Opt-in exit barrier inside the 3D open-line Pallas all-gather kernel. |
+| `TPU_PALLAS_AG3D_DISTINCT_CID` | `False` | Opt-in distinct `collective_id` tag per call for 3D open-line Pallas all-gather. |
+| `TPU_PALLAS_AG3D_WAVE_ACK` | `False` | Opt-in wave-looped VMEM 3D open-line Pallas all-gather with per-op ack semaphores. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_RD` | `1` | Receive buffer ring depth (`>= 1`) for `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_DB` | `False` | Double-buffer `work_vmem` across waves when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_EARLY_STORE` | `False` | Start per-color HBM scatter right after its last drain when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM` | `False` | Remote-DMA directly into peer `work_vmem` (eliminates `recv_vmem`) when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC` | `False` | Use 1-hop neighbor wave sync instead of global double barrier when `TPU_PALLAS_AG3D_WAVE_ACK=1`. |
+| `TPU_PALLAS_AG3D_WAVE_ACK_MB128` | `False` | Allow `mb=128` in `TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM=1` when color count is preserved. |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 

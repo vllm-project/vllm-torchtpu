@@ -61,8 +61,95 @@ _SORTED_GATHER_CACHE: dict[tuple, tuple[Any, tuple[int, ...]]] = {}
 # EP group ranks (or single-rank `(0,)`) -> TPU global device ids recorded for
 # `ep_device_placement_key`.
 _GATHERED_DEVICE_IDS: dict[tuple[int, ...], tuple[int, ...]] = {}
+# TPU global device id -> physical 3D coords (populated when
+# TPU_PALLAS_3D_REAL_COORDS=1).
+_GATHERED_DEVICE_COORDS: dict[int, tuple[int, ...]] = {}
 # Set once `ep_device_placement_key` has been read.
 _PLACEMENT_KEY_READ = False
+
+
+def get_gathered_device_coords() -> dict[int, tuple[int, ...]]:
+    """Return cached ``device_id -> (x, y, z)`` map gathered by ``build_ep_mesh``."""
+    return dict(_GATHERED_DEVICE_COORDS)
+
+
+def _ensure_gathered_device_coords(
+    group: Any | None, device_ids: tuple[int, ...]
+) -> None:
+    """Populate ``_GATHERED_DEVICE_COORDS`` for ``device_ids`` when enabled."""
+    if not envs.TPU_PALLAS_3D_REAL_COORDS:
+        return
+    if all(d in _GATHERED_DEVICE_COORDS for d in device_ids):
+        return
+    # 1) Prefer local PJRT global_device_attributes (zero collective).
+    try:
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        gda_fn = getattr(tpu_distributed, "global_device_attributes", None)
+        if callable(gda_fn):
+            attrs = gda_fn()
+            by_id = {
+                int(a.id): tuple(int(v) for v in a.coords)
+                for a in attrs
+                if getattr(a, "coords", None) and len(a.coords) == 3
+            }
+            if all(d in by_id for d in device_ids):
+                _GATHERED_DEVICE_COORDS.update(by_id)
+                logger.info(
+                    "Resolved TPU device coords | source=global_device_attributes | "
+                    "mesh_order_coords=%s",
+                    [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
+                )
+                return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("global_device_attributes() coords lookup failed: %r", exc)
+
+    # 2) Fallback: collective gather of local_device_coords() across group.
+    if group is None:
+        return
+    try:
+        import torch.distributed as dist
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        local_id = int(tpu_distributed.global_device_id())
+        raw_coords = None
+        ldc_fn = getattr(tpu_distributed, "local_device_coords", None)
+        if callable(ldc_fn):
+            raw_coords = ldc_fn()
+        if not raw_coords or len(raw_coords) != 3:
+            from torch_tpu._internal.device import _device_ops_backend
+
+            attrs = _device_ops_backend._get_local_device_attributes()
+            raw_coords = attrs.get("coords")
+        local_coords = (
+            tuple(int(v) for v in raw_coords)
+            if raw_coords and len(raw_coords) == 3
+            else None
+        )
+        gathered: list[tuple[int, tuple[int, ...] | None] | None] = [None] * int(
+            group.world_size
+        )
+        dist.all_gather_object(
+            gathered, (local_id, local_coords), group=group.cpu_group
+        )
+        for item in gathered:
+            if item is not None and item[1] is not None and len(item[1]) == 3:
+                _GATHERED_DEVICE_COORDS[int(item[0])] = tuple(int(v) for v in item[1])
+        if all(d in _GATHERED_DEVICE_COORDS for d in device_ids):
+            logger.info(
+                "Resolved TPU device coords | source=all_gather_object | "
+                "mesh_order_coords=%s",
+                [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
+            )
+        else:
+            logger.warning(
+                "TPU_PALLAS_3D_REAL_COORDS=1 collective coords gather incomplete "
+                "(cached=%d, needed=%d)",
+                len(_GATHERED_DEVICE_COORDS),
+                len(device_ids),
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Collective local_device_coords gather failed: %r", exc)
 
 
 def _record_device_placement(
@@ -358,6 +445,7 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
             f"ep_device_ids={unordered}"
         )
     mesh = Mesh(np.asarray([by_id[d] for d in device_ids]), axis_names=(axis_name,))
+    _ensure_gathered_device_coords(get_ep_group(), device_ids)
     logger.info(
         "Built EP mesh | axis=%s | size=%d | device_ids=%s | ep_rank_order=%s",
         axis_name,
