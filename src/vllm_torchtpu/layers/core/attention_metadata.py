@@ -767,12 +767,8 @@ class BlockTableWalkPlan:
 
     - entries: (kv_cache_group_id, block_table_obj, target_num_blocks) per
       staged group, shared group ids deduplicated.
-    - table_geom: (offset, num_reqs_padded, target_num_blocks) per entry in
-      the flat staged buffer.
-    - mamba_geom: (entry_index, num_blocks, block_size,
-      prefill_ckpt_spec_blocks) per unified-pool mamba entry, the static
-      argument of `_staged_walk_products`.
-    - total: int32 elements of the flat staged buffer.
+
+    See `_staged_walk_products_compiled` for `table_geom` and `mamba_geom`.
     """
 
     entries: tuple[tuple[int, Any, int], ...]
