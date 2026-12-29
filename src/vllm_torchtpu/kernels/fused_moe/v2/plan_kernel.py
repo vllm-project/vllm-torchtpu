@@ -68,6 +68,11 @@ PACKED_TABLES = 5
 PACKED_ROWS_LANE = 40
 PACKED_BASE_LANE = 41
 PACKED_VISIT_LANE = 42
+# Rows of the per-pair table (pairs on lanes): the arrival row each selection
+# comes back on, its scale-mirror element, and 1 where the pair routes nowhere.
+PAIR_POS = 0
+PAIR_MIRROR = 1
+PAIR_NOWHERE = 2
 # The widest pair row and the longest slab the kernel is built for. Past them
 # the per-pair matrices outgrow the decode buckets this kernel exists for.
 MAX_PAIR_LANES = 256
@@ -359,7 +364,15 @@ def _plan_kernel(
     pos = jnp.where(nowhere, nowhere_rank, pos)
     mirror = jnp.where(nowhere, nowhere_rank, mirror)
     sub_p = _iota((SUBLANES, PL), 0)
-    pos_ref[...] = jnp.where(sub_p == 0, pos, jnp.where(sub_p == 1, mirror, 0))
+    pos_ref[...] = jnp.where(
+        sub_p == PAIR_POS,
+        pos,
+        jnp.where(
+            sub_p == PAIR_MIRROR,
+            mirror,
+            jnp.where(sub_p == PAIR_NOWHERE, nowhere.astype(jnp.int32), 0),
+        ),
+    )
 
     # Every shard's pairs on this shard's experts: the slab row each computes
     # on, and that row's token number and activation scale. The scatter is
@@ -428,6 +441,7 @@ def _exact_matmul_lhs01(lhs01, b, bound):
 
 class PlanOutputs(NamedTuple):
     packed: jax.Array
+    pair_table: jax.Array
     count_lanes: jax.Array
     kernel_tables: tuple
     token_gather: jax.Array
@@ -480,6 +494,7 @@ def routing_plan(exchange, rank, shape: PlanShape, *, interpret=False) -> PlanOu
     kernel_tables = (table(0), table(1), table(2), table(3), table(4))
     return PlanOutputs(
         packed=packed,
+        pair_table=pos,
         count_lanes=counts,
         kernel_tables=kernel_tables,
         token_gather=gather.reshape(s.gather_rows),
@@ -488,6 +503,6 @@ def routing_plan(exchange, rank, shape: PlanShape, *, interpret=False) -> PlanOu
         slab_base=packed[:, PACKED_BASE_LANE],
         visit=packed[:, PACKED_VISIT_LANE],
         counts=counts[:, :ep],
-        pos=pos[0, : s.pairs].reshape(s.t_local, s.topk),
-        mirror_pos=pos[1, : s.pairs].reshape(s.t_local, s.topk),
+        pos=pos[PAIR_POS, : s.pairs].reshape(s.t_local, s.topk),
+        mirror_pos=pos[PAIR_MIRROR, : s.pairs].reshape(s.t_local, s.topk),
     )

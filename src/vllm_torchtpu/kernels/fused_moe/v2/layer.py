@@ -25,6 +25,10 @@ import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.fused_moe.v2.decode_combine import (
+    decode_combine,
+    decode_combine_fits,
+)
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -935,8 +939,13 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         updated_load,
+        pair_table=None,
     ):
-        """Kernel and combine from the routing plan's tables."""
+        """Kernel and combine from the routing plan's tables.
+
+        pair_table is the routing plan kernel's per-pair table; where it is
+        given the combine reads it in place of pos and mirror_pos.
+        """
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         # The bias tables are per expert and per output channel on every
         # weight format, so they take one layout: [G, N].
@@ -960,17 +969,23 @@ def fused_ep_moe_v2(
             counts=counts,
             rank=rank_l,
         )
-        combined = _combine_arrivals(
-            arrivals,
-            arrival_scales,
-            pos,
-            mirror_pos,
-            topk_weights,
-            out_dtype,
-        )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if pair_table is not None:
+            # The plan's own pair table carries which rows route nowhere.
+            combined = decode_combine(
+                pair_table, topk_weights, arrivals, arrival_scales, out_dtype=out_dtype
+            )
+        else:
+            combined = _combine_arrivals(
+                arrivals,
+                arrival_scales,
+                pos,
+                mirror_pos,
+                topk_weights,
+                out_dtype,
+            )
+            # A row that routed nowhere read arrival rows nobody wrote; its
+            # weight is zero, but zero times an unwritten NaN is not.
+            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
         return out if updated_load is None else (out, updated_load)
 
@@ -1009,6 +1024,7 @@ def fused_ep_moe_v2(
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
             plan = routing_plan(exchange, rank_l, plan_shape)
+            fits_combine = decode_combine_fits(t_local)
             token_gather = plan.token_gather
             if gather_positions is not None:
                 head = token_gather[:ragged_stride]
@@ -1026,8 +1042,8 @@ def fused_ep_moe_v2(
                 None,
                 None,
                 plan.count_lanes,
-                plan.pos,
-                plan.mirror_pos,
+                None if fits_combine else plan.pos,
+                None if fits_combine else plan.mirror_pos,
                 topk_weights,
                 row_routes,
                 rank_l,
@@ -1038,6 +1054,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 out_dtype,
                 updated_load,
+                pair_table=plan.pair_table if fits_combine else None,
             )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
