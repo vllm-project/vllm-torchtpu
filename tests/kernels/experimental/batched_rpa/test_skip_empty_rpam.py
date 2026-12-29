@@ -27,6 +27,10 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 from jax.extend import core as jax_core
 
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    make_dummy_inputs,
+    trace_ragged_paged_attention,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     schedule,
@@ -47,46 +51,11 @@ def _find_pallas_eqns(jaxpr):
     return eqns
 
 
-def _make_dummy_inputs(
-    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
-):
-    max_tokens = 16
-    num_q_heads = 8
-    num_kv_heads = 2
-    head_dim = 128
-    num_pages = 16
-    page_size = 128
-    max_seqs = 8
-    pages_per_seq = 2
-
-    q = jnp.zeros((max_tokens, num_q_heads, head_dim), dtype=jnp.bfloat16)
-    k = jnp.zeros((max_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16)
-    v = jnp.zeros((max_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16)
-    kv_shape = wrapper.get_kv_cache_shape(
-        num_pages,
-        page_size,
-        num_kv_heads,
-        head_dim,
-        jnp.bfloat16,
-        kv_layout=kv_layout,
-        chip_version=pltpu.ChipVersion.TPU_7X,
-    )
-    kv_cache = jnp.zeros(kv_shape, dtype=jnp.bfloat16)
-    kv_lens = jnp.ones((max_seqs,), dtype=jnp.int32)
-    page_indices = jnp.zeros((max_seqs * pages_per_seq,), dtype=jnp.int32)
-    cu_q_lens = jnp.arange(max_seqs + 1, dtype=jnp.int32)
-    distribution = jnp.array([max_seqs, max_seqs, max_seqs], dtype=jnp.int32)
-    return q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution
-
-
 @pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
 def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout):
     """VMEM scratch and Q/KV initialization must be gated by actual_steps > 0."""
-    inputs = _make_dummy_inputs(kv_layout=kv_layout)
-    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(
-            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
-        )(*inputs)
+    bf16 = jnp.bfloat16
+    closed = trace_ragged_paged_attention(bf16, bf16, bf16, kv_layout)
 
     rpa_eqns = [
         eqn
@@ -182,7 +151,7 @@ def test_rpa_kernel_zeroes_the_kv_buffer_iff_v_is_not_masked(
     is; without it the init zeroes the whole buffer, so a row a step does not
     fetch never holds NaN. The init sets m to -inf and zeroes l, the
     accumulator and the Q buffer either way."""
-    inputs = _make_dummy_inputs(kv_layout=kv_layout)
+    inputs = make_dummy_inputs(kv_layout=kv_layout)
     with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
         closed = jax.make_jaxpr(
             functools.partial(
@@ -224,11 +193,8 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
     kv_layout: configs.KVLayout,
 ):
     """When count == 0, schedule flush must only DMA scalar leaves to HBM."""
-    inputs = _make_dummy_inputs(kv_layout=kv_layout)
-    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(
-            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
-        )(*inputs)
+    bf16 = jnp.bfloat16
+    closed = trace_ragged_paged_attention(bf16, bf16, bf16, kv_layout)
 
     sched_eqns = [
         eqn
@@ -276,6 +242,39 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
         assert false_prims.count("dma_wait") == 1
         assert true_prims.count("dma_start") > 1
         assert true_prims.count("dma_wait") == true_prims.count("dma_start")
+
+        # Non-empty flushes use a dynamic slice size (filled steps, not static
+        # max_steps_ub); partial-chunk numeric parity is covered by the TPU
+        # correctness tests (e.g. test_seq_along_lane_parity.py).
+        non_scalar_dmas = [
+            e
+            for e in true_branch.jaxpr.eqns
+            if e.primitive.name == "dma_start" and e.invars[0].aval.shape[0] > 1
+        ]
+        assert non_scalar_dmas
+        for dma_eqn in non_scalar_dmas:
+            src_ref, dst_ref, *_ = jax.tree_util.tree_unflatten(
+                dma_eqn.params["tree"], dma_eqn.invars
+            )
+            src_size = src_ref.transforms[0].indices[0].size
+            assert isinstance(src_size, jax_core.Var)
+            assert dst_ref.transforms[0].indices[0].size is src_size
+
+
+def test_trimmed_schedule_lowers_for_tpu7x():
+    """Dynamic-size schedule flush lowers cleanly for TPU v7x."""
+    inputs = make_dummy_inputs()
+    device = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        lowered = (
+            jax.jit(wrapper.ragged_paged_attention)
+            .trace(*inputs)
+            .lower(lowering_platforms=("tpu",))
+        )
+    assert "rpa_metadata_schedule" in lowered.as_text()
 
 
 @pytest.mark.tpu_test
