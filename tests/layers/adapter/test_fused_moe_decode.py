@@ -438,6 +438,7 @@ def test_stands_down_when_fused_ep_serves_layer(
         "TPU_MOE_SKIP_PADDED_TOKENS": False,
         "TPU_MOE_FP8_ALL_GATHER": ep_impl == "fp8_all_gather",
         "TPU_MOE_COLLECTION_CHUNK_SIZE": 1024 if ep_impl == "collection_chunks" else 0,
+        "FUSED_MOE_DECODE_REPLICAS": 0,
     }.items():
         monkeypatch.setitem(vars(envs), name, value)
     monkeypatch.setattr(
@@ -522,15 +523,18 @@ def test_stands_down_when_fused_ep_serves_layer(
 
 
 @pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("replicas", [0, 2])
 @pytest.mark.parametrize("tokens", [4, 256, 257])
 def test_decode_steps_arming_hands_larger_steps_to_the_runner(
-    monkeypatch, tokens, gated, fp8_moe_runner_kit
+    monkeypatch, tokens, replicas, gated, fp8_moe_runner_kit
 ):
     """Armed for decode steps (the target model), a GLM-like EP layer keeps its
     runner's shared expert, routed scale and all-reduce. A step of at most the
     token cap (256) is one op call (no shared MLP, no runner all-reduce); a
     larger step runs the runner's own path: shared MLP + routed GMM x 2.5, one
-    all-reduce, and the op is not called."""
+    all-reduce, and the op is not called. With replica slots
+    (FUSED_MOE_DECODE_REPLICAS) the layer is armed for every step instead: the
+    op serves every token count and takes the slots as four more operands."""
     import vllm.distributed
 
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
@@ -557,11 +561,15 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
         "TPU_MOE_SKIP_PADDED_TOKENS": False,
         "TPU_MOE_FP8_ALL_GATHER": False,
         "TPU_MOE_COLLECTION_CHUNK_SIZE": 0,
+        "FUSED_MOE_DECODE_REPLICAS": replicas,
     }.items():
         monkeypatch.setitem(vars(envs), name, value)
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
     )
+    slots = [torch.zeros(replicas, 1) for _ in range(4)]
+    monkeypatch.setattr(bridge, "_gather_replicas", lambda *_a: slots)
+    monkeypatch.setattr(bridge, "_build_op", lambda *_a, **_k: fake_decode_op)
     mesh = SimpleNamespace(size=n_ranks, shape={EP_AXIS_NAME: n_ranks})
     monkeypatch.setattr(bridge, "build_ep_mesh", lambda: mesh)
     monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
@@ -573,7 +581,7 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
         bridge, "_build_decode_steps_op", lambda *_a, **_k: fake_decode_op
     )
     monkeypatch.setattr(
-        bridge, "_mesh_index_by_expert_block", lambda n, *_a: tuple(range(n))
+        bridge, "_expert_block_ranks", lambda n, *_a: (tuple(range(n)),) * 2
     )
     monkeypatch.setattr(fp8, "fused_moe_gmm", fake_gmm)
 
@@ -605,6 +613,17 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
     model.add_module("moe", runner)
 
     assert bridge.arm_fused_moe_decode(model, decode_steps_only=True) == 1
+    if replicas:
+        assert bridge.fused_moe_decode_supported(qm)
+        assert runner.shared_experts is None and runner.routed_scaling_factor == 1.0
+        out = runner(
+            hidden_states=torch.ones((tokens, h), dtype=torch.bfloat16),
+            router_logits=torch.zeros((tokens, e * n_ranks), dtype=torch.float32),
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 99.0))
+        assert calls["decode"] == 1 and len(operands) == 16
+        assert all(a is b for a, b in zip(operands[-4:], slots))
+        return
     # apply_monolithic keeps the GMM path; the runner keeps what it owns.
     assert not bridge.fused_moe_decode_supported(qm)
     assert runner.shared_experts is not None and runner.routed_scaling_factor == 2.5
@@ -650,10 +669,10 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
         )
 
 
-def test_mesh_index_by_expert_block(monkeypatch):
-    """Each EP rank's (mesh index, experts_start), gathered, gives the mesh
-    index of every expert block; starts that are not whole, distinct blocks
-    raise."""
+def test_expert_block_ranks(monkeypatch):
+    """Each EP rank's (mesh index, experts_start), gathered in EP-group-rank
+    order, gives every expert block's mesh index and group rank; starts that
+    are not whole, distinct blocks raise."""
     from vllm_torchtpu.distributed import ep_mesh
 
     group = SimpleNamespace(world_size=4, cpu_group=None)
@@ -662,17 +681,79 @@ def test_mesh_index_by_expert_block(monkeypatch):
 
     def gather(pairs):
         def all_gather_object(out, mine, group):
-            assert mine == (2, 0)
+            assert mine == (2, 72)
             out[:] = pairs
 
         monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
 
-    gather([(2, 0), (0, 36), (3, 72), (1, 108)])
-    assert bridge._mesh_index_by_expert_block(4, 0, 36) == (2, 0, 3, 1)
+    gather([(2, 72), (0, 0), (3, 108), (1, 36)])
+    assert bridge._expert_block_ranks(4, 72, 36) == ((0, 1, 2, 3), (1, 3, 0, 2))
     for bad in (
-        [(2, 0), (0, 36), (3, 72), (1, 100)],
-        [(2, 0), (0, 0), (3, 72), (1, 108)],
+        [(2, 72), (0, 0), (3, 108), (1, 30)],
+        [(2, 72), (0, 0), (3, 72), (1, 36)],
     ):
         gather(bad)
         with pytest.raises(RuntimeError, match="blocks of 36 experts"):
-            bridge._mesh_index_by_expert_block(4, 0, 36)
+            bridge._expert_block_ranks(4, 72, 36)
+
+
+def test_gather_replicas(monkeypatch):
+    """Replica slot j of a rank holds local expert j of block
+    replica_source_block(its block, j, n): each rank sends its expert j to
+    that expert's other holder and receives its slots point to point, by the
+    blocks' EP group ranks (not block order); FP8 tensors cross gloo as
+    bytes."""
+    from vllm_torchtpu.distributed import ep_mesh
+    from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+        replica_holder_block,
+        replica_source_block,
+    )
+
+    n, e, r, me = 4, 6, 3, 3
+    group_rank_by_block = (1, 3, 0, 2)
+    full = torch.randn(n, e, 2, 8)
+    layer = SimpleNamespace(
+        w13_weight=full[me].to(torch.float8_e4m3fn),
+        w2_weight=full[me].clone(),
+        w13_weight_scale_inv=full[me] + 1,
+        w2_weight_scale_inv=full[me] + 2,
+    )
+    owned = [
+        full.to(torch.float8_e4m3fn).view(torch.uint8),
+        full,
+        full + 1,
+        full + 2,
+    ]
+    sends, recvs = [], []  # (peer block, tag); tensor k's ops are the k-th r
+
+    def isend(tensor, dst, group, tag):
+        block = group_rank_by_block.index(dst - 10)
+        assert group == "cpu" and block == replica_holder_block(me, tag, n)
+        assert torch.equal(tensor, owned[len(sends) // r][me, tag])
+        sends.append((block, tag))
+        return SimpleNamespace(wait=lambda: None)
+
+    def irecv(tensor, src, group, tag):
+        block = group_rank_by_block.index(src - 10)
+        tensor.copy_(owned[len(recvs) // r][block, tag])
+        recvs.append((block, tag))
+        return SimpleNamespace(wait=lambda: None)
+
+    group = SimpleNamespace(cpu_group="cpu")
+    monkeypatch.setattr(ep_mesh, "get_ep_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda g, rank: 10 + rank)
+    monkeypatch.setattr(torch.distributed, "isend", isend)
+    monkeypatch.setattr(torch.distributed, "irecv", irecv)
+
+    w13, w2, s13, s2 = bridge._gather_replicas(layer, r, me, group_rank_by_block)
+    assert len(sends) == len(recvs) == 4 * r
+    assert w13.dtype == torch.float8_e4m3fn and w13.shape == (r, 2, 8)
+    for j in range(r):
+        block = replica_source_block(me, j, n)
+        assert block != me
+        assert torch.equal(w13[j].view(torch.uint8), owned[0][block, j])
+        assert torch.equal(w2[j], full[block, j])
+        assert torch.equal(s13[j], full[block, j] + 1)
+        assert torch.equal(s2[j], full[block, j] + 2)
+    with pytest.raises(ValueError, match="FUSED_MOE_DECODE_REPLICAS"):
+        bridge._gather_replicas(layer, e, me, group_rank_by_block)

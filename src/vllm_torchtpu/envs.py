@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    FUSED_MOE_DECODE_REPLICAS: int = 0
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -793,6 +794,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
     ),
+    # With FUSED_MOE_DECODE_KERNEL under expert parallelism: every rank also
+    # holds this many other ranks' experts (local experts 0 .. N-1 of each
+    # block, see fused_moe_decode_kernel.replica_holder_block), and each decode
+    # step runs every touched one on whichever holder evens out the experts
+    # each rank streams. Costs N experts' weights of HBM per rank and MoE layer
+    # (taken from the KV cache). The layers' op then serves every step.
+    "FUSED_MOE_DECODE_REPLICAS": env_nonnegative_int("FUSED_MOE_DECODE_REPLICAS", 0),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
     # paths). Within that cap the counting sort takes precedence unless it

@@ -13,6 +13,18 @@
 # limitations under the License.
 """Fused MoE decode kernel (routed + shared experts + all-reduce in one call)."""
 
-from .fused_moe_decode_kernel import fused_moe_decode, plan_weight_ring, vmem_bytes
+from .fused_moe_decode_kernel import (
+    fused_moe_decode,
+    plan_weight_ring,
+    replica_holder_block,
+    replica_source_block,
+    vmem_bytes,
+)
 
-__all__ = ["fused_moe_decode", "plan_weight_ring", "vmem_bytes"]
+__all__ = [
+    "fused_moe_decode",
+    "plan_weight_ring",
+    "replica_holder_block",
+    "replica_source_block",
+    "vmem_bytes",
+]

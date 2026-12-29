@@ -29,6 +29,8 @@ out = fused_moe_decode(
     i_block=None,         # force blocked mode with this width (tests)
     swiglu_limit=None,    # L: SiLU(min(gate, L)) * clip(up, -L, L)
                           # (GLM-5.3: 10)
+    replica_weights=None, # EP: (w1, w2, w1_scale, w2_scale) of R replica
+                          # slots [R, ...], see "Replicated experts"
 )  # -> [T, H] bf16, all-reduced, identical on every rank
    #    scatter_rows=True: [T / n_ranks, H], this rank's rows only
 ```
@@ -155,3 +157,18 @@ arms only with TP attention (DP 1).
 - **Limits.** All tokens, the accumulator and the all-to-all buffers stay
   resident in VMEM. That caps the token count, and `vmem_bytes` computes the
   cap.
+
+## Replicated experts
+
+Under EP the all-reduce at the end of each call waits for the rank that
+streams the most touched experts. `FUSED_MOE_DECODE_REPLICAS=N` gives each
+rank N replica slots: local expert `j < N` of block `b` is also held by block
+`replica_holder_block(b, j, n)`, and the adapter sends those weights point to
+point once at arming. Each call, the kernel's scalar core runs the same greedy
+assignment on every rank and runs every touched replicated expert on one of
+its two holders, evening out the experts each rank streams. Which rank's
+partial sum carries an expert then varies with the routing, so the output
+differs from the replica-free kernel by rounding (BF16 on the wire). The slots
+are graph inputs the kernel-off path does not read, so a layer with replicas
+keeps one op for every step (the GMM MoE inside the op above the cap), also
+in the target model. Costs N experts of HBM per rank and MoE layer.

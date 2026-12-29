@@ -29,6 +29,8 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode,
     plan_weight_ring,
+    replica_holder_block,
+    replica_source_block,
     vmem_bytes,
 )
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
@@ -182,6 +184,7 @@ def _fused(
     glm=False,
     i_block=None,
     swiglu_limit=None,
+    replica_weights=None,
 ):
     return fused_moe_decode(
         rank.reshape(-1),
@@ -202,6 +205,7 @@ def _fused(
         routed_scale=GLM_SCALE if glm else 1.0,
         i_block=i_block,
         swiglu_limit=swiglu_limit,
+        replica_weights=replica_weights,
     )
 
 
@@ -439,3 +443,67 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
         assert rel.max() < 1e-2
     # Positive control: a one-row shift of the slices must not match.
     assert not np.allclose(np.roll(own, 1, axis=0), full, rtol=1e-2, atol=1e-3)
+
+
+REPLICAS = 9  # replica slots per rank, as GLM-5.3-Flash is served (< E)
+
+
+def _replicated(rank, x, w1, w2, w1_scale, w2_scale, *rest, zero=False, **kwargs):
+    """_fused under EP with REPLICAS replica slots per rank, each holding local
+    expert j of block replica_source_block(this rank, j, N), gathered from its
+    owner. zero=True leaves the slots empty (the must-fail control)."""
+    j = jnp.arange(REPLICAS)
+    source = replica_source_block(rank.reshape(()), j, N)
+    replicas = tuple(
+        jnp.zeros_like(w[:REPLICAS])
+        if zero
+        else jax.lax.all_gather(w[:REPLICAS], "d")[source, j]
+        for w in (w1, w2, w1_scale, w2_scale)
+    )
+    return _fused(
+        rank,
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        *rest,
+        ep=True,
+        replica_weights=replicas,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("m", [8, 32])
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("glm", [False, True])
+def test_replicated_experts(setup, m, blocked, glm):
+    """With replica slots each touched replicated expert runs on exactly one of
+    its two holders, so the output still matches the decomposed layer. Must-fail
+    control: empty replica slots drop the experts the assignment moved there
+    (at 32 tokens; at 8 few experts move and one row can stay under the bound)."""
+    run, _ = _inputs(setup, m, ep=True, padded=True, seed=400 + m)
+    kwargs = {"glm": glm, "i_block": 128 if blocked else None}
+    got = run(functools.partial(_replicated, **kwargs))
+    ref = run(functools.partial(_reference, ep=True, glm=glm))
+    assert all(np.array_equal(got[0], got[r]) for r in range(N)), "ranks disagree"
+    assert np.isfinite(got).all()
+    assert _max_rel(got[0], ref[0]) < 0.08
+    if m == 32:
+        empty = run(functools.partial(_replicated, zero=True, **kwargs))
+        assert _max_rel(empty[0], ref[0]) > 0.08
+
+
+def test_replica_placement():
+    """Each block's first R experts have one other holder; every rank's R
+    replica slots name distinct (block, expert) pairs it does not own, and
+    holder and source are inverses."""
+    for n in (2, 8, 16):
+        held = set()
+        for holder in range(n):
+            for j in range(REPLICAS):
+                block = replica_source_block(holder, j, n)
+                assert block != holder
+                assert replica_holder_block(block, j, n) == holder
+                held.add((block, j))
+        assert held == {(b, j) for b in range(n) for j in range(REPLICAS)}

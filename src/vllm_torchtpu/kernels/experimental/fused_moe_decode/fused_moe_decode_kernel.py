@@ -86,6 +86,169 @@ _Q_BLOCK = 512
 # expert loop hides it. bf16 on the wire, FP32 sum of the slots.
 
 
+class _Either:
+    """One of several same-shaped DMAs, picked at run time: `conds` select
+    exactly one (None: a single copy, always). A wait reads only the
+    destination and semaphore the copies share, so it waits on the first."""
+
+    def __init__(self, copies, conds):
+        self.copies, self.conds = copies, conds
+
+    def start(self):
+        if self.conds[0] is None:
+            self.copies[0].start()
+            return
+        for copy, cond in zip(self.copies, self.conds):
+            pl.when(cond)(copy.start)
+
+    def wait(self):
+        self.copies[0].wait()
+
+
+def _either(copy_lists, conds):
+    return [
+        _Either([copies[k] for copies in copy_lists], conds)
+        for k in range(len(copy_lists[0]))
+    ]
+
+
+def replica_source_block(holder, j, n_ranks):
+    """Expert block whose local expert j the rank holding block `holder` keeps
+    in its replica slot j. With replicas, local expert j < R of block b is also
+    held by block (b + 1 + j % (n - 1)) % n, so each rank's R replicas come
+    from up to n - 1 different ranks."""
+    return (holder + n_ranks - 1 - j % (n_ranks - 1)) % n_ranks
+
+
+def replica_holder_block(block, j, n_ranks):
+    """The block that also holds local expert j of `block` (j < R)."""
+    return (block + 1 + j % (n_ranks - 1)) % n_ranks
+
+
+# Greedy passes of the replica assignment (_assign_replicas). On uniform top-8
+# routing of 32 tokens over 8 x 36 experts with 9 replicas per rank, the
+# busiest rank's excess over the mean falls from 4.2 touched experts to 0.93
+# after one pass, 0.70 after two and 0.67 after three (Monte Carlo, 1000 steps).
+_REPLICA_PASSES = 2
+
+
+def _assign_replicas(
+    touched_ref, rank_ref, load_ref, active_ref, load, moved, *, e, r, n
+):
+    """Which of this rank's e + r expert slots compute this step, into
+    active_ref. Every rank runs the same scalar loop on the same inputs, so
+    all agree on one holder per touched expert; this needs the routing to be
+    bitwise identical on every rank (TP attention gives each rank the same
+    tokens), or an expert could run on both holders or on neither.
+
+    touched_ref [n e] int32: 1 where a token routes to global expert g.
+    load_ref [n] int32: touched experts per block, all at their own block.
+    moved [n r] (scratch): 1 where block b's replicated expert j runs on its
+      replica holder instead.
+    A replicated expert moves to (or back from) its other holder when that
+    leaves the two holders' loads closer: each move lowers the larger load."""
+    me = rank_ref[1]
+    for b in range(n):
+        load[b] = load_ref[b]
+    for k in range(n * r):
+        moved[k] = 0
+
+    def visit(step, carry):
+        k = step % (n * r)
+        b, j = k // r, k % r
+
+        @pl.when(touched_ref[b * e + j] != 0)
+        def consider():
+            other = replica_holder_block(b, j, n)
+            src = jnp.where(moved[k] != 0, other, b)
+            dst = jnp.where(moved[k] != 0, b, other)
+
+            @pl.when(load[dst] + 1 < load[src])
+            def move():
+                load[src] = load[src] - 1
+                load[dst] = load[dst] + 1
+                moved[k] = 1 - moved[k]
+
+        return carry
+
+    lax.fori_loop(0, _REPLICA_PASSES * n * r, visit, 0)
+    for s in range(e):
+        own = touched_ref[me * e + s]
+        if s < r:
+            own = jnp.where(moved[me * r + s] != 0, 0, own)
+        active_ref[s] = own
+    for j in range(r):
+        b = replica_source_block(me, j, n)
+        active_ref[e + j] = jnp.where(moved[b * r + j] != 0, touched_ref[b * e + j], 0)
+
+
+def _replica_kernel(
+    touched_ref,
+    rank_ref,
+    load_ref,
+    x_ref,
+    coeff_ref,
+    shared_gate_ref,
+    w1_hbm,
+    w2_hbm,
+    w1_scale_hbm,
+    w2_scale_hbm,
+    rw1_hbm,
+    rw2_hbm,
+    rw1_scale_hbm,
+    rw2_scale_hbm,
+    shared_w1_hbm,
+    shared_w1_scale_hbm,
+    shared_w2_hbm,
+    shared_w2_scale_hbm,
+    out_ref,
+    *scratch,
+    replicas,
+    local_experts,
+    **kwargs,
+):
+    """_kernel over a rank's own experts plus `replicas` replica slots: each
+    touched replicated expert runs on one of its two holders, picked per step
+    to balance the experts each rank streams (_assign_replicas).
+
+    Scalar prefetch: touched_ref [n E] int32, rank_ref [2] int32 (mesh index,
+    expert block), load_ref [n] int32. Inputs as _kernel's, with the replica
+    slots' weights rw1/rw2/rw1_scale/rw2_scale [R, ...] after the experts'.
+    Scratch: _kernel's, then active [E + R], load [n], moved [n R] (SMEM)."""
+    *body_scratch, active_ref, load, moved = scratch
+    _assign_replicas(
+        touched_ref,
+        rank_ref,
+        load_ref,
+        active_ref,
+        load,
+        moved,
+        e=local_experts,
+        r=replicas,
+        n=kwargs["n_ranks"],
+    )
+    _kernel(
+        active_ref,
+        rank_ref,
+        x_ref,
+        coeff_ref,
+        shared_gate_ref,
+        w1_hbm,
+        w2_hbm,
+        w1_scale_hbm,
+        w2_scale_hbm,
+        shared_w1_hbm,
+        shared_w1_scale_hbm,
+        shared_w2_hbm,
+        shared_w2_scale_hbm,
+        out_ref,
+        *body_scratch,
+        replica_hbm=(rw1_hbm, rw2_hbm, rw1_scale_hbm, rw2_scale_hbm),
+        local_experts=local_experts,
+        **kwargs,
+    )
+
+
 def _kernel(
     active_ref,
     rank_ref,
@@ -133,6 +296,8 @@ def _kernel(
     rows=None,
     ib=None,
     swiglu_limit=None,
+    replica_hbm=None,
+    local_experts=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -189,6 +354,10 @@ def _kernel(
     swiglu_limit (static): None applies SiLU(gate) * up; a float L applies
     SiLU(min(gate, L)) * clip(up, -L, L) (clamped SwiGLU) in the shared and
     the routed experts alike.
+
+    replica_hbm: with replicated experts (see _replica_kernel), the (w1, w2,
+    w1 scale, w2 scale) HBM refs of this rank's replica slots; expert slots
+    local_experts .. experts - 1 stream from them, slot e - local_experts.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0]
@@ -239,51 +408,82 @@ def _kernel(
     # Ring units: one per active expert, or nblk per active expert (blocked).
     units = count if ib is None else count * nblk
 
+    def sources(e):
+        """[(expert index, (w1, w2, w1 scale, w2 scale) HBM refs, condition)]
+        for slot e: the rank's own experts, then its replica slots."""
+        own = (w1_hbm, w2_hbm, w1_scale_hbm, w2_scale_hbm)
+        if replica_hbm is None:
+            return [(e, own, None)]
+        last = local_experts - 1
+        return [
+            (jnp.minimum(e, last), own, e <= last),
+            (jnp.maximum(e - local_experts, 0), replica_hbm, e > last),
+        ]
+
     def transfers(step):
         if ib is not None:
             return block_transfers(step)
         e, slot = ids_ref[step], step % nb
-        return [
-            pltpu.make_async_copy(w1_hbm.at[e], w1_ring.at[slot], sem_ref.at[slot, 0]),
-            pltpu.make_async_copy(w2_hbm.at[e], w2_ring.at[slot], sem_ref.at[slot, 1]),
-            pltpu.make_async_copy(
-                w1_scale_hbm.at[e, 0], w1_scale_ring.at[slot], sem_ref.at[slot, 2]
-            ),
-            pltpu.make_async_copy(
-                w2_scale_hbm.at[e, 0], w2_scale_ring.at[slot], sem_ref.at[slot, 3]
-            ),
-        ]
+        return _either(
+            [
+                [
+                    pltpu.make_async_copy(
+                        w1.at[x], w1_ring.at[slot], sem_ref.at[slot, 0]
+                    ),
+                    pltpu.make_async_copy(
+                        w2.at[x], w2_ring.at[slot], sem_ref.at[slot, 1]
+                    ),
+                    pltpu.make_async_copy(
+                        w1s.at[x, 0], w1_scale_ring.at[slot], sem_ref.at[slot, 2]
+                    ),
+                    pltpu.make_async_copy(
+                        w2s.at[x, 0], w2_scale_ring.at[slot], sem_ref.at[slot, 3]
+                    ),
+                ]
+                for x, (w1, w2, w1s, w2s), _ in sources(e)
+            ],
+            [cond for _, _, cond in sources(e)],
+        )
 
     def block_transfers(step):
         """Unit `step` = block step % nblk of active expert step // nblk."""
         assert ib is not None
         e, slot = ids_ref[step // nblk], step % nb
+        return _either(
+            [
+                unit_copies(x, slot, step, w1, w2, w1s, w2s)
+                for x, (w1, w2, w1s, w2s), _ in sources(e)
+            ],
+            [cond for _, _, cond in sources(e)],
+        )
+
+    def unit_copies(e, slot, step, w1_src, w2_src, w1_scale_src, w2_scale_src):
         gate = pl.multiple_of((step % nblk) * ib, ib)
         up = pl.multiple_of(i + (step % nblk) * ib, ib)
         copies = []
         for dst, src in ((0, gate), (ib, up)):
             copies.append(
                 pltpu.make_async_copy(
-                    w1_hbm.at[e, :, pl.ds(src, ib)],
+                    w1_src.at[e, :, pl.ds(src, ib)],
                     w1_ring.at[slot, :, pl.ds(dst, ib)],
                     sem_ref.at[slot, len(copies)],
                 )
             )
             copies.append(
                 pltpu.make_async_copy(
-                    w1_scale_hbm.at[e, 0, :, pl.ds(src, ib)],
+                    w1_scale_src.at[e, 0, :, pl.ds(src, ib)],
                     w1_scale_ring.at[slot, :, pl.ds(dst, ib)],
                     sem_ref.at[slot, len(copies)],
                 )
             )
         copies.append(
             pltpu.make_async_copy(
-                w2_hbm.at[e, pl.ds(gate, ib)], w2_ring.at[slot], sem_ref.at[slot, 4]
+                w2_src.at[e, pl.ds(gate, ib)], w2_ring.at[slot], sem_ref.at[slot, 4]
             )
         )
         copies.append(
             pltpu.make_async_copy(
-                w2_scale_hbm.at[e, 0], w2_scale_ring.at[slot], sem_ref.at[slot, 5]
+                w2_scale_src.at[e, 0], w2_scale_ring.at[slot], sem_ref.at[slot, 5]
             )
         )
         return copies
@@ -577,6 +777,7 @@ def fused_moe_decode(
     routed_scale=1.0,
     i_block=None,
     swiglu_limit=None,
+    replica_weights=None,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -625,6 +826,13 @@ def fused_moe_decode(
       swiglu_limit: None for SiLU(gate) * up; L for the clamped SwiGLU
         SiLU(min(gate, L)) * clip(up, -L, L) in every expert, shared included
         (GLM-5.3: 10).
+      replica_weights: with expert parallelism, (w1, w2, w1_scale, w2_scale)
+        of R replica slots shaped as the experts' [R, ...]: slot j holds local
+        expert j of block replica_source_block(this block, j, n_ranks), where
+        this block is expert_start // E. Each step every touched replicated
+        expert (local expert j < R of any block) runs on whichever of its two
+        holders leaves the busiest rank least loaded; the all-reduce sums it
+        in either way.
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -644,18 +852,47 @@ def fused_moe_decode(
         topk_weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
         topk_ids = jnp.pad(topk_ids, ((0, pad), (0, 0)))
     m = tokens + pad
-    if expert_start is not None:
-        topk_ids = topk_ids - expert_start
-    expert_ids = jnp.arange(experts, dtype=jnp.int32)[None, :]
     weights = topk_weights.astype(hidden.dtype).astype(jnp.float32)
     if routed_scale != 1.0:
         weights = weights * jnp.float32(routed_scale)
-    coeff = jnp.zeros((m, experts), jnp.float32)
-    for route in range(topk_ids.shape[1]):
-        selected = topk_ids[:, route : route + 1] == expert_ids
-        coeff = coeff + selected.astype(jnp.float32) * weights[:, route : route + 1]
-    active = jnp.any(coeff != 0, axis=0).astype(jnp.int32)
-    coeff = jnp.pad(coeff, ((0, 0), (0, (-experts) % 128)))
+
+    def route_weights(expert_ids):
+        """[m, len] route weight of each token for each of the global ids."""
+        coeff = jnp.zeros((m, expert_ids.shape[0]), jnp.float32)
+        for route in range(topk_ids.shape[1]):
+            selected = topk_ids[:, route : route + 1] == expert_ids[None, :]
+            coeff = coeff + selected.astype(jnp.float32) * weights[:, route : route + 1]
+        return coeff
+
+    start = 0 if expert_start is None else expert_start
+    coeff = route_weights(start + jnp.arange(experts, dtype=jnp.int32))
+    replicas = 0 if replica_weights is None else replica_weights[0].shape[0]
+    if replicas:
+        if expert_start is None or scatter_rows:
+            # Ranks must route the same tokens identically (_assign_replicas).
+            raise ValueError("replica_weights needs EP experts and TP attention")
+        block = expert_start // experts
+        slots = jnp.arange(replicas, dtype=jnp.int32)
+        source = replica_source_block(block, slots, n_ranks)
+        coeff = jnp.concatenate(
+            [coeff, route_weights(source * experts + slots)], axis=1
+        )
+        touched = jnp.any(
+            route_weights(jnp.arange(n_ranks * experts, dtype=jnp.int32)) != 0,
+            axis=0,
+        ).astype(jnp.int32)
+        scalars = (
+            touched,
+            jnp.stack([rank.reshape(()), block]).astype(jnp.int32),
+            touched.reshape(n_ranks, experts).sum(axis=1),
+        )
+    else:
+        scalars = (
+            jnp.any(coeff != 0, axis=0).astype(jnp.int32),
+            rank.reshape(1).astype(jnp.int32),
+        )
+    slots_total = experts + replicas
+    coeff = jnp.pad(coeff, ((0, 0), (0, (-slots_total) % 128)))
     if shared_gate_weight is None:
         shared_gate = jnp.ones((m, 128), jnp.float32)
     else:
@@ -669,7 +906,8 @@ def fused_moe_decode(
         shared_gate = jnp.broadcast_to(shared_gate, (m, 128))
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
+    # The token-side buffers hold one column / SMEM entry per slot.
+    ib, nb = plan_weight_ring(m, h, i, i_s, slots_total, n_ranks, weight_dtype, i_block)
     w = i if ib is None else ib  # ring slot width
     chunk = h // n_ranks
     if rows is None:
@@ -683,25 +921,36 @@ def fused_moe_decode(
         acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
         red_shape = (8, 128)  # unused
     clamp = "" if swiglu_limit is None else f"-clamp_{swiglu_limit:g}".replace(".", "p")
+    body = functools.partial(
+        _replica_kernel if replicas else _kernel,
+        m=m,
+        h=h,
+        i=i,
+        experts=slots_total,
+        nb=nb,
+        n_ranks=n_ranks,
+        weight_dtype=weight_dtype,
+        rows=rows,
+        ib=ib,
+        swiglu_limit=swiglu_limit,
+    )
+    replica_scratch = []
+    replica_operands = ()
+    if replicas:
+        body = functools.partial(body, replicas=replicas, local_experts=experts)
+        replica_scratch = [
+            pltpu.SMEM((slots_total,), jnp.int32),
+            pltpu.SMEM((n_ranks,), jnp.int32),
+            pltpu.SMEM((n_ranks * replicas,), jnp.int32),
+        ]
+        replica_operands = tuple(replica_weights)
     out = pl.pallas_call(
-        functools.partial(
-            _kernel,
-            m=m,
-            h=h,
-            i=i,
-            experts=experts,
-            nb=nb,
-            n_ranks=n_ranks,
-            weight_dtype=weight_dtype,
-            rows=rows,
-            ib=ib,
-            swiglu_limit=swiglu_limit,
-        ),
+        body,
         out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(scalars),
             in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
-            + [pl.BlockSpec(memory_space=pltpu.HBM)] * 8,
+            + [pl.BlockSpec(memory_space=pltpu.HBM)] * (8 + len(replica_operands)),
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=[
                 pltpu.VMEM((nb, h, 2 * w), weight_dtype),
@@ -718,13 +967,14 @@ def fused_moe_decode(
                 pltpu.VMEM(acc_bf16_shape, wire),
                 pltpu.VMEM(recv_shape, wire),
                 pltpu.VMEM(red_shape, wire),
-                pltpu.SMEM((experts,), jnp.int32),
+                pltpu.SMEM((slots_total,), jnp.int32),
                 pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SemaphoreType.DMA((n_ranks,)),
                 pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA((n_ranks,)),
                 pltpu.SemaphoreType.DMA(()),
+                *replica_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -733,10 +983,9 @@ def fused_moe_decode(
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{clamp}",
+        f"{clamp}{f'-replicas_{replicas}' if replicas else ''}",
     )(
-        active,
-        rank.reshape(1).astype(jnp.int32),
+        *scalars,
         hidden,
         coeff,
         shared_gate,
@@ -744,6 +993,7 @@ def fused_moe_decode(
         w2,
         w1_scale,
         w2_scale,
+        *replica_operands,
         shared_w1,
         shared_w1_scale,
         shared_w2,

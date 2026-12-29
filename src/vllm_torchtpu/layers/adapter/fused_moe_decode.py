@@ -60,6 +60,7 @@ compares a signature across the EP group and raises on any mismatch.
 """
 
 import functools
+import time
 from typing import Any, cast
 
 import jax
@@ -77,6 +78,8 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     plan_weight_ring,
+    replica_holder_block,
+    replica_source_block,
     vmem_bytes,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import SILU_AND_MUL_CLAMP_LIMIT
@@ -107,6 +110,10 @@ _SHARED_BUFFERS = (
     "_fmd_s2s",
     "_fmd_wg",
 )
+# Replica slots of a layer armed with FUSED_MOE_DECODE_REPLICAS, as buffers of
+# the routed layer for the same reason. They are copies made at arming: a
+# weight update after load would leave them stale.
+_REPLICA_BUFFERS = ("_fmd_rw1", "_fmd_rw2", "_fmd_rw1s", "_fmd_rw2s")
 
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
@@ -226,10 +233,12 @@ def _layer(
     shared_gated=True,
     routed_scale=1.0,
     swiglu_limit=None,
+    replica_weights=None,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
-    (fixed op arity); shared_gated=False ignores it."""
+    (fixed op arity); shared_gated=False ignores it. replica_weights: the
+    kernel's replica slots (the GMM MoE needs none)."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
         return _gmm_layer(
@@ -258,7 +267,7 @@ def _layer(
         x.shape[1],
         w2.shape[1],
         shared_w2.shape[0],
-        w2.shape[0],
+        w2.shape[0] + (0 if replica_weights is None else replica_weights[0].shape[0]),
         n_ranks,
         w1.dtype,
     )
@@ -286,6 +295,7 @@ def _layer(
         expert_start=start,
         routed_scale=routed_scale,
         swiglu_limit=swiglu_limit,
+        replica_weights=replica_weights,
     )
 
 
@@ -298,7 +308,10 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
     swiglu_limit: float | None = None,
+    replicas: bool = False,
 ):
+    """replicas: the op takes the layer's replica slots (w1, w2, w1 scale,
+    w2 scale, each [R, ...]) as four more per-rank operands, last."""
     key = (
         id(mesh),
         n_ranks,
@@ -308,6 +321,7 @@ def _build_op(
         shared_gated,
         routed_scale,
         swiglu_limit,
+        replicas,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -324,45 +338,97 @@ def _build_op(
         swiglu_limit=swiglu_limit,
     )
 
+    specs = (spec,) * 9 + (PartitionSpec(), spec, spec, spec) + (spec,) * (4 * replicas)
+
+    def per_rank(*a):
+        # (13 operands, rank last) [+ 4 replica slot arrays]
+        rank = a[12]
+        repl = tuple(a[13:]) or None
+        return local(rank, *a[:12], replica_weights=repl)
+
+    def run(*operands):
+        body = jax.shard_map(
+            per_rank, mesh=mesh, in_specs=specs, out_specs=spec, check_vma=False
+        )
+        operands = list(operands)
+        operands[11] = operands[11].astype(jnp.int32)
+        return body(*operands)
+
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
-    def fn(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        shared_w1: jax.Array,
-        shared_w1_scale: jax.Array,
-        shared_w2: jax.Array,
-        shared_w2_scale: jax.Array,
-        shared_gate_weight: jax.Array,
-        tw: jax.Array,
-        ti: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
-        body = jax.shard_map(
-            lambda *a: local(a[-1], *a[:-1]),
-            mesh=mesh,
-            in_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
-            out_specs=spec,
-            check_vma=False,
-        )
-        return body(
-            x,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            shared_w1,
-            shared_w1_scale,
-            shared_w2,
-            shared_w2_scale,
-            shared_gate_weight,
-            tw,
-            ti.astype(jnp.int32),
-            rank,
-        )
+    if not replicas:
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return run(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                rank,
+            )
+
+    else:
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            replica_w1: jax.Array,
+            replica_w2: jax.Array,
+            replica_w1_scale: jax.Array,
+            replica_w2_scale: jax.Array,
+        ) -> jax.Array:
+            return run(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                rank,
+                replica_w1,
+                replica_w2,
+                replica_w1_scale,
+                replica_w2_scale,
+            )
 
     name = "pallas::fused_moe_decode" + (f"_{len(_OPS)}" if _OPS else "")
     # torch_tpu types the partition specs as tuples of axis names, but takes
@@ -372,7 +438,7 @@ def _build_op(
         name,
         fn,
         mesh=mesh,
-        input_partition_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
+        input_partition_specs=specs,
         output_partition_specs=spec,
     )
 
@@ -445,6 +511,8 @@ def _build_decode_steps_op(
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
     if shared_gated:
+        # experts_start has no axis to shard: each rank passes its own value
+        # under a replicated spec, and the body only reads it.
         specs = (spec,) * 9 + (PartitionSpec(), spec, spec, PartitionSpec())
 
         def fn(
@@ -728,10 +796,13 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float, float | None] | No
     return shared, expert_parallel, routed_scale, swiglu_limit
 
 
-def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
+def _check_vmem(
+    max_tokens: int, layer, i_s: int, n_ranks: int, replicas: int = 0
+) -> None:
     """Refuse a token cap the kernel cannot be built for, at arming rather than
     as a Mosaic VMEM error when the first bucket above it compiles."""
     e, h, two_i = layer.w13_weight.shape
+    e += replicas
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
     need = vmem_bytes(max_tokens, h, two_i // 2, i_s, e, n_ranks, weight_dtype)
     have = pltpu.get_tpu_info().vmem_capacity_bytes
@@ -799,8 +870,10 @@ def arm_fused_moe_decode(
         admitted = _admit(runner, n_ranks)
         if admitted is not None:
             plan.append((runner, *admitted))
+    # Replica slots change the op's operands and the arming collectives.
     signature = (
         n_ranks,
+        envs.FUSED_MOE_DECODE_REPLICAS,
         tuple(
             (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale, limit)
             for r, shared, ep, scale, limit in plan
@@ -808,11 +881,13 @@ def arm_fused_moe_decode(
     )
     _check_same_arming_on_every_rank(signature, what)
     armed = 0
-    mesh_index_by_block = None
+    block_ranks = block_experts = None
+    replica_seconds = 0.0
     for runner, shared, expert_parallel, routed_scale, swiglu_limit in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
-        _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
+        replicas = envs.FUSED_MOE_DECODE_REPLICAS if expert_parallel else 0
+        _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks, replicas)
         start = get_experts_start(layer) or 0
         if _RANK_BUFFER is None:
             _RANK_BUFFER_INDEX = ep_mesh_index()
@@ -829,11 +904,18 @@ def arm_fused_moe_decode(
                 f"experts ({_RANK_BUFFER_START} vs {start})"
             )
         shared_gated = shared[4] is not None
-        if decode_steps_only and expert_parallel:
-            if mesh_index_by_block is None:
-                mesh_index_by_block = _mesh_index_by_expert_block(
-                    n_ranks, start, w13_weight.shape[0]
+        # Replica slots are graph inputs the kernel-off path does not read, so
+        # a layer with them cannot hand larger steps back to the runner.
+        if (decode_steps_only and expert_parallel) or replicas:
+            if block_ranks is None:
+                block_experts = w13_weight.shape[0]
+                block_ranks = _expert_block_ranks(n_ranks, start, block_experts)
+            if w13_weight.shape[0] != block_experts:
+                raise RuntimeError(
+                    "fused MoE decode kernel: MoE layers hold different local "
+                    f"expert counts ({block_experts} vs {w13_weight.shape[0]})"
                 )
+        if decode_steps_only and expert_parallel and not replicas:
             setattr(
                 runner._quant_method,
                 _DECODE_STEPS_OP_ATTR,
@@ -845,7 +927,7 @@ def arm_fused_moe_decode(
                     shared_gated,
                     routed_scale,
                     swiglu_limit,
-                    mesh_index_by_block,
+                    block_ranks[0],
                 ),
             )
             object.__setattr__(runner, _RUNNER_MAX_TOKENS_ATTR, max_tokens)
@@ -873,10 +955,19 @@ def arm_fused_moe_decode(
                 shared_gated,
                 routed_scale,
                 swiglu_limit,
+                bool(replicas),
             ),
         )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
             layer.register_buffer(name, tensor, persistent=False)
+        if replicas:
+            started = time.perf_counter()
+            copies = _gather_replicas(
+                layer, replicas, start // w13_weight.shape[0], block_ranks[1]
+            )
+            replica_seconds += time.perf_counter() - started
+            for name, tensor in zip(_REPLICA_BUFFERS, copies):
+                layer.register_buffer(name, tensor, persistent=False)
         runner._shared_experts = None
         # The op scales the routed experts only; the runner would scale the
         # op's shared + routed sum.
@@ -888,19 +979,29 @@ def arm_fused_moe_decode(
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, swiglu_limit %s, up to %d tokens; %s above)",
+        "routed_scale %s, swiglu_limit %s, %d replica slots, up to %d tokens; "
+        "%s above)",
         armed,
         len(runners),
         what,
         _RANK_BUFFER_INDEX if armed else None,
         _RANK_BUFFER_START if armed else None,
         n_ranks,
-        sorted({s[2] for s in signature[1]}),
-        sorted({s[3] for s in signature[1]}),
-        sorted({str(s[4]) for s in signature[1]}),
+        sorted({s[2] for s in signature[2]}),
+        sorted({s[3] for s in signature[2]}),
+        sorted({str(s[4]) for s in signature[2]}),
+        envs.FUSED_MOE_DECODE_REPLICAS,
         max_tokens,
-        "the runner's own path" if decode_steps_only else "GMM MoE in the op",
+        "the runner's own path"
+        if decode_steps_only and not envs.FUSED_MOE_DECODE_REPLICAS
+        else "GMM MoE in the op",
     )
+    if replica_seconds:
+        logger.info(
+            "Fused MoE decode replicas of the %s gathered in %.1f s",
+            what,
+            replica_seconds,
+        )
     return armed
 
 
@@ -918,6 +1019,11 @@ def fused_moe_decode(
         getattr(layer, name) for name in _SHARED_BUFFERS
     )
     op = getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR)
+    replica_slots = (
+        [getattr(layer, name) for name in _REPLICA_BUFFERS]
+        if hasattr(layer, _REPLICA_BUFFERS[0])
+        else []
+    )
     return op(
         x,
         layer.w13_weight,
@@ -932,6 +1038,7 @@ def fused_moe_decode(
         topk_weights,
         topk_ids,
         _RANK_BUFFER,
+        *replica_slots,
     )
 
 
@@ -991,13 +1098,68 @@ def fused_moe_decode_forward(
     return runner._maybe_add_zero_expert_output(out)
 
 
-def _mesh_index_by_expert_block(
+def _gather_replicas(
+    layer: Any, replicas: int, block: int, group_rank_by_block: tuple[int, ...]
+) -> list[torch.Tensor]:
+    """This rank's replica slots of the layer's routed experts: (w13, w2, w13
+    scale, w2 scale), each [replicas, ...] on the layer's device, slot j being
+    local expert j of block replica_source_block(block, j, n). Each rank sends
+    its expert j < replicas to that expert's other holder and receives its
+    slots from their owners, point to point over the EP group's CPU group,
+    once at arming. Collective over the EP group."""
+    from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+    n_ranks = len(group_rank_by_block)
+    local_experts = layer.w13_weight.shape[0]
+    if not 0 < replicas < local_experts or n_ranks < 2:
+        raise ValueError(
+            f"FUSED_MOE_DECODE_REPLICAS={replicas}: needs 0 < N < {local_experts} "
+            f"(local experts) and expert parallelism over 2+ ranks ({n_ranks})"
+        )
+    group = get_ep_group().cpu_group
+    dist = torch.distributed
+
+    def peer(b):
+        return dist.get_global_rank(group, group_rank_by_block[b])
+
+    started = time.perf_counter()
+    copies = []
+    for tensor in (
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+    ):
+        own = tensor[:replicas].cpu().contiguous()
+        # gloo moves bytes; FP8 has no gloo dtype.
+        own = own.view(torch.uint8) if own.element_size() == 1 else own
+        slots = torch.empty_like(own)
+        works = []
+        for j in range(replicas):
+            holder = replica_holder_block(block, j, n_ranks)
+            source = replica_source_block(block, j, n_ranks)
+            works.append(dist.isend(own[j], peer(holder), group=group, tag=j))
+            works.append(dist.irecv(slots[j], peer(source), group=group, tag=j))
+        for work in works:
+            work.wait()
+        copies.append(slots.view(tensor.dtype).to(tensor.device))
+    logger.debug(
+        "Fused MoE decode replicas: %d experts of %s in %.2f s",
+        replicas,
+        getattr(layer, "layer_name", "a layer"),
+        time.perf_counter() - started,
+    )
+    return copies
+
+
+def _expert_block_ranks(
     n_ranks: int, experts_start: int, local_experts: int
-) -> tuple[int, ...]:
-    """Mesh index of the rank holding each block of local_experts experts, the
-    same on every rank: the decode-steps op names a rank by its experts_start,
-    a tensor the kernel-off path reads, rather than by a rank buffer. Collective
-    over the EP group."""
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """(mesh index, EP group rank) of the rank holding each block of
+    local_experts experts, the same on every rank: the decode-steps op names a
+    rank by its experts_start, a tensor the kernel-off path reads, rather than
+    by a rank buffer, and replicas move between blocks' ranks. Collective over
+    the EP group."""
     from vllm_torchtpu.distributed.ep_mesh import get_ep_group
 
     mine = (ep_mesh_index(), experts_start)
@@ -1006,21 +1168,22 @@ def _mesh_index_by_expert_block(
     if group is not None:
         pairs = [None] * int(group.world_size)
         torch.distributed.all_gather_object(pairs, mine, group=group.cpu_group)
-    table: list = [None] * n_ranks
-    for index, start in pairs:
+    mesh_index: list = [None] * n_ranks
+    group_rank: list = [None] * n_ranks
+    for rank, (index, start) in enumerate(pairs):
         block, rest = divmod(start, local_experts)
-        if rest or not 0 <= block < n_ranks or table[block] is not None:
+        if rest or not 0 <= block < n_ranks or mesh_index[block] is not None:
             raise RuntimeError(
                 "fused MoE decode kernel: EP ranks do not hold whole, distinct "
                 f"blocks of {local_experts} experts: {sorted(pairs)}"
             )
-        table[block] = index
-    if None in table:
+        mesh_index[block], group_rank[block] = index, rank
+    if None in mesh_index:
         raise RuntimeError(
             f"fused MoE decode kernel: {len(pairs)} EP ranks for {n_ranks} "
             f"expert blocks: {sorted(pairs)}"
         )
-    return tuple(table)
+    return tuple(mesh_index), tuple(group_rank)
 
 
 def arm_runner_models(model_runner: Any) -> int:
