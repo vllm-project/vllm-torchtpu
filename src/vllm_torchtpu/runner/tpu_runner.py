@@ -11173,7 +11173,18 @@ class TPUModelRunner(GPUModelRunner):
     def _distributed_sampling_step_eligible(self) -> bool:
         return (
             self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(
+            and self.vocab_shard_sampling_eligible()
+        )
+
+    def vocab_shard_sampling_eligible(self) -> bool:
+        """Whether this step's requests may sample from the lm_head's vocab
+        shards: no logprobs but the sampled token's (logprobs=0 in
+        raw_logprobs mode), no structured output, min_tokens, repetition
+        penalty, thinking budget or trace replay, and not all greedy. Also
+        read by a model that verifies speculative drafts from the shards
+        itself (`ModelHooks.verify_logits`)."""
+        return (
+            distributed_sampling.step_eligible(
                 self.input_batch,
                 self.requests,
                 logprobs_mode=self.model_config.logprobs_mode,
