@@ -52,6 +52,8 @@ INDEX_N_HEADS = 32
 INDEX_KPOOL = 4
 INDEX_TOPK_TOKENS = 2048
 INDEX_TOPK_POOLS = INDEX_TOPK_TOKENS // INDEX_KPOOL
+# Fill of a packed pool row (`pack_pools`) past its selected pools.
+PACKED_POOL_NONE = int(np.iinfo(np.int32).max)
 
 FP8_E4M3_MAX = 448.0
 # The ue8m0 scale is derived from max(absmax, AMAX_FLOOR).
@@ -417,23 +419,50 @@ def visible_pools(
     ).astype(jnp.int32)
 
 
-def expand_pools_and_append_tail(
-    pool_ids: jax.Array,
+def pack_pools(
+    pool_ids: jax.Array, positions: jax.Array, *, kpool: int = INDEX_KPOOL
+) -> jax.Array:
+    """Sort a row's visible selected pools to the front.
+
+    Args:
+        pool_ids: ``[T, P]`` int32 pool ids in any order, -1 for none. Ids at or
+            beyond the row's visible pool count are dropped.
+        positions: ``[T]`` int32 token positions; negative rows drop every id.
+
+    Returns:
+        ``[T, P]`` int32 ascending visible ids, then ``PACKED_POOL_NONE``.
+    """
+    visible = jnp.maximum(positions + 1, 0) // kpool
+    valid = (pool_ids >= 0) & (pool_ids < visible[:, None])
+    packed = jnp.where(valid, pool_ids, PACKED_POOL_NONE).astype(jnp.int32)
+    return jnp.sort(packed, axis=1)
+
+
+def causal_packed_pools(
+    positions: jax.Array, selected: int, *, kpool: int = INDEX_KPOOL
+) -> jax.Array:
+    """:func:`pack_pools` of every visible pool, for rows with at most ``selected``."""
+    columns = jnp.arange(selected, dtype=jnp.int32)[None, :]
+    visible = jnp.maximum(positions + 1, 0) // kpool
+    return jnp.where(columns < visible[:, None], columns, PACKED_POOL_NONE)
+
+
+def expand_packed_pools(
+    packed: jax.Array,
     positions: jax.Array,
     *,
     kpool: int = INDEX_KPOOL,
     width: int | None = None,
 ) -> jax.Array:
-    """Expand selected pools to tokens and append the tail, prefix-packed.
+    """Token rows of :func:`pack_pools` output plus the trailing incomplete pool.
 
-    With ``n`` valid pools in a row, columns ``[0, kpool*n)`` hold the tokens
+    With ``n`` packed pools in a row, columns ``[0, kpool*n)`` hold the tokens
     of those pools in ascending order, columns ``[kpool*n, kpool*n + tail)``
     hold the incomplete pool ``[kpool*((pos+1)//kpool), pos]`` and the rest are
     -1. Ids are logical token positions within the row's request.
 
     Args:
-        pool_ids: ``[T, P]`` int32 pool ids in any order, -1 for none. Ids at or
-            beyond the row's visible pool count are dropped.
+        packed: ``[T, P]`` int32 from :func:`pack_pools`.
         positions: ``[T]`` int32; negative rows produce all -1.
         width: Output width, at least ``kpool*P + kpool - 1``; defaults to
             :func:`topk_buffer_width`.
@@ -441,17 +470,13 @@ def expand_pools_and_append_tail(
     Returns:
         ``[T, width]`` int32 token ids.
     """
-    rows, selected = pool_ids.shape
+    rows, selected = packed.shape
     if width is None:
         width = topk_buffer_width(selected * kpool, kpool)
     if width < selected * kpool + kpool - 1:
         raise ValueError(f"width {width} cannot hold {selected} pools and the tail")
     visible = jnp.maximum(positions + 1, 0) // kpool
-    valid = (pool_ids >= 0) & (pool_ids < visible[:, None])
-    packed = jnp.sort(
-        jnp.where(valid, pool_ids, jnp.iinfo(jnp.int32).max).astype(jnp.int32), axis=1
-    )
-    count = jnp.sum(valid, axis=1, dtype=jnp.int32)
+    count = jnp.sum(packed != PACKED_POOL_NONE, axis=1, dtype=jnp.int32)
     columns = jnp.arange(width, dtype=jnp.int32)[None, :]
     # Column c holds pool c // kpool: a static repeat, not a per-element gather.
     # Columns past selected * kpool are never history (count <= selected).
@@ -468,6 +493,22 @@ def expand_pools_and_append_tail(
     return jnp.where(is_history, history, jnp.where(is_tail, tail, -1)).astype(
         jnp.int32
     )
+
+
+def expand_pools_and_append_tail(
+    pool_ids: jax.Array,
+    positions: jax.Array,
+    *,
+    kpool: int = INDEX_KPOOL,
+    width: int | None = None,
+) -> jax.Array:
+    """Expand selected pools to tokens and append the tail, prefix-packed.
+
+    :func:`pack_pools` then :func:`expand_packed_pools`; ``pool_ids`` is
+    ``[T, P]`` int32 in any order, -1 for none.
+    """
+    packed = pack_pools(pool_ids, positions, kpool=kpool)
+    return expand_packed_pools(packed, positions, kpool=kpool, width=width)
 
 
 def causal_token_rows(positions: jax.Array, width: int) -> jax.Array:

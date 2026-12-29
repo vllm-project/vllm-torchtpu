@@ -87,6 +87,16 @@ def test_early_prefill_rows_select_everything(pos):
     )
 
 
+def test_causal_packed_pools_expand_to_causal_rows():
+    """The dense path's packed pools expand to exactly the causal rows."""
+    positions = jnp.arange(-1, P * K + K - 1, dtype=jnp.int32)
+    packed = kpool.causal_packed_pools(positions, P)
+    np.testing.assert_array_equal(
+        np.asarray(kpool.expand_packed_pools(packed, positions)),
+        np.asarray(kpool.causal_token_rows(positions, W)),
+    )
+
+
 def test_exactly_512_pools_plus_three_tail_tokens():
     rng = np.random.default_rng(1)
     pos = K * 3000 + 2  # 3000 visible pools, tail of 3 tokens.
