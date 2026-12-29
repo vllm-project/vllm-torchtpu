@@ -22,8 +22,15 @@
    of the packed rows gives the pages back.
 3. Fault controls: a dropped interleave, a broken lane transpose and a
    skipped row pad are each caught.
+4. Slot-indexed side caches (pp_draft_kv_window, the last PP stage: 4 target
+   layers and 5 DSpark draft arrays of `(slots, 128, 2, 4, 128)` e4m3): the
+   served geometry has a fused form; the fused pack matches the XLA pack with
+   the draft pages read at each pair's slot (slots repeat, as the zero slot
+   does); side caches read at the block, or every pair at pair 0's slot, are
+   caught.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -167,3 +174,126 @@ def test_knob_default_off(monkeypatch):
     rs.set_staging_fused_pack(True)
     assert rs._fused_pack_fn(layout) is not None
     assert rs._fused_pack_fn(_layout(_geoms(NB, 1), dma=True)) is None
+
+
+SLOTS = 11
+DRAFT = ((128, 2, 4, 128), "float8_e4m3fn")
+
+
+def _slot_geoms(nb: int, slots: int, layers: int = 4, drafts: int = 5):
+    return _geoms(nb, layers) + [((slots,) + DRAFT[0], DRAFT[1])] * drafts
+
+
+def _slot_layout(geoms, nb=NB, rows=ROWS, slots=SLOTS):
+    n = len(geoms)
+    side = tuple(i for i, (s, _) in enumerate(geoms) if s[1:] == DRAFT[0])
+    pools = tuple(
+        rs.PoolGeometry(shape=s, dtype=d, itemsize=jnp.dtype(d).itemsize)
+        for s, d in geoms
+    )
+    assert side and side[-1] == n - 1
+    return rs.StagingLayout(
+        num_blocks=nb, rows=rows, pools=pools, slot_pools=side, num_slot_pages=slots
+    )
+
+
+def _slot_pools(geoms, seed):
+    """Any byte in every e4m3 page, too (the pack moves bytes)."""
+    rng = np.random.default_rng(seed)
+    out = _pools([g for g in geoms if g[1] != DRAFT[1]], seed)
+    for shape, _ in geoms[len(out) :]:
+        raw = jnp.asarray(rng.integers(0, 256, shape, dtype=np.uint8))
+        out.append(jax.lax.bitcast_convert_type(raw, jnp.float8_e4m3fn))
+    return out
+
+
+def _slot_pack(layout, staging, pools, rows, blocks, slots, fused=True):
+    r, b = jnp.asarray(rows, jnp.int32), jnp.asarray(blocks, jnp.int32)
+    s = jnp.asarray(slots, jnp.int32)
+    if fused:
+        return sp.make_fused_pack(layout, interpret=True)(staging, pools, b, r, s)
+    return rs.make_pack_fn(layout)(staging, pools, b, r, s)
+
+
+@pytest.fixture(scope="module")
+def slot_setup():
+    geoms = _slot_geoms(NB, SLOTS)
+    layout = _slot_layout(geoms)
+    return geoms, layout, _slot_pools(geoms, 3), _staging(layout, 4)
+
+
+def test_plan_served_last_stage_geometry():
+    layout = _slot_layout(_slot_geoms(73781, 41362), nb=73781, rows=8192, slots=41362)
+    assert layout.row_bytes == 970752
+    plan = sp.plan_fused_pack(layout)
+    assert plan is not None
+    assert [p.kind for p in plan] == ["xpose", "word", "lane"] * 4 + ["word"] * 5
+    assert [p.words for p in plan[-5:]] == [256] * 5
+
+
+def _slot_pairs(n, seed):
+    rng = np.random.default_rng(seed)
+    rows = [int(r) for r in rng.permutation(ROWS)[:n]]
+    blocks = [int(b) for b in rng.permutation(NB)[:n]]
+    # Distinct from the blocks where it matters; a repeated slot (the zero
+    # slot of blocks without a window) in every case of 3 or more pairs.
+    slots = [int(x) for x in rng.integers(0, SLOTS, n)]
+    if n >= 3:
+        slots[-1] = slots[0]
+    return rows, blocks, slots
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize("padded", [False, True])
+def test_fused_matches_xla_slot_pools(slot_setup, n, padded):
+    geoms, layout, pools, staging = slot_setup
+    rows, blocks, slots = _slot_pairs(n, 200 + n)
+    if padded:
+        # `StagingBuffer.pack`: slots of the padded blocks (pair 0's repeated).
+        rows, blocks = rs.pad_pairs(rows, blocks)
+        slots = slots + [slots[0]] * (len(blocks) - n)
+    want = _slot_pack(layout, staging, pools, rows, blocks, slots, fused=False)
+    got = _slot_pack(layout, staging, pools, rows, blocks, slots)
+    assert np.array_equal(_bytes(want), _bytes(got))
+    keep = sorted(set(range(ROWS)) - set(rows))
+    assert np.array_equal(_bytes(got)[keep], _bytes(staging)[keep])
+
+
+def test_slot_pools_need_slots(slot_setup):
+    _, layout, pools, staging = slot_setup
+    b = jnp.asarray([1], jnp.int32)
+    with pytest.raises(ValueError, match="slots"):
+        sp.make_fused_pack(layout, interpret=True)(staging, pools, b, b)
+
+
+def _slot_bad(slot_setup, fused_slots):
+    """Bytes where the fused pack fed `fused_slots(blocks, slots)` differs
+    from the XLA pack at the true slots."""
+    geoms, layout, pools, staging = slot_setup
+    rows, blocks, slots = [3, 0, 6], [4, 8, 1], [9, 2, 5]
+    want = _slot_pack(layout, staging, pools, rows, blocks, slots, fused=False)
+    got = _slot_pack(layout, staging, pools, rows, blocks, fused_slots(blocks, slots))
+    return _bytes(want) != _bytes(got)
+
+
+def test_fault_side_cache_read_at_block_caught(slot_setup):
+    assert _slot_bad(slot_setup, lambda blocks, slots: blocks).any()
+
+
+def test_fault_every_pair_at_first_slot_caught(slot_setup):
+    assert _slot_bad(slot_setup, lambda blocks, slots: [slots[0]] * len(slots)).any()
+
+
+def test_knob_takes_slot_pools(monkeypatch):
+    monkeypatch.setattr(rs, "_STAGING_FUSED_PACK", True)
+    assert rs._fused_pack_fn(_slot_layout(_slot_geoms(NB, SLOTS))) is not None
+    ranged = _layout(_geoms(NB, 1))
+    ranged = rs.StagingLayout(
+        num_blocks=NB - 1,
+        rows=ROWS,
+        pools=tuple(
+            rs.PoolGeometry(p.shape, p.dtype, p.itemsize, blocks=NB, block_offset=1)
+            for p in ranged.pools
+        ),
+    )
+    assert rs._fused_pack_fn(ranged) is None

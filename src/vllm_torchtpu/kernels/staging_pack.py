@@ -27,8 +27,10 @@ The XLA pack (`make_pack_fn`) gathers every page, concatenates the rows and
 scatters them into the whole staging buffer, with a relayout of each
 step; this kernel reads only the pages of its pairs and writes only their
 staging rows, the row's pad bytes zeroed. Pad pairs (`pad_pairs` repeats
-pair 0) are skipped. The rows are the XLA pack's, byte for byte: every byte
-is moved as an integer.
+pair 0) are skipped. The pages of slot-indexed arrays (`slot_pools`,
+pp_draft_kv_window side caches) are read at the pair's slot, as in the XLA
+pack. The rows are the XLA pack's, byte for byte: every byte is moved as an
+integer.
 """
 
 from __future__ import annotations
@@ -101,8 +103,11 @@ def _lane_plane(t, j: int):
 def make_fused_pack(
     layout: _StagingLayoutLike, interpret: bool = False
 ) -> Callable | None:
-    """`(staging, pools, blocks, rows) -> staging'` as one Pallas kernel, or
-    None when the layout has no fused form (`plan_fused_pack`)."""
+    """`(staging, pools, blocks, rows[, slots]) -> staging'` as one Pallas
+    kernel (`slots` for `layout.slot_pools`, as `make_pack_fn`), or None when
+    the layout has no fused form (`plan_fused_pack`). Every block and slot
+    must be in range: a page is read by DMA, which the XLA gather's clamping
+    does not cover."""
     plan = plan_fused_pack(layout)
     if plan is None:
         return None
@@ -112,6 +117,8 @@ def make_fused_pack(
     from jax.experimental.pallas import tpu as pltpu
 
     num_pools = len(layout.pools)
+    slot_pools = frozenset(layout.slot_pools)
+    num_prefetch = 3 if slot_pools else 2
     word_pages = [p for p in plan if p.kind == "word"]
     word_offsets: list[tuple[FusedPage, int]] = []
     w_total_rows = 0
@@ -182,7 +189,11 @@ def make_fused_pack(
                 )
 
     def _make_kernel(n: int):
-        def kernel(rows_ref, blocks_ref, staging, *refs):
+        def kernel(rows_ref, blocks_ref, *refs):
+            slots_ref = None
+            if slot_pools:
+                slots_ref, *refs = refs
+            staging, *refs = refs
             pools = refs[:num_pools]
             stg_out = refs[num_pools]
             xin, xout, lin, lout, tin, tout, win, wout, zeros = refs[
@@ -201,20 +212,26 @@ def make_fused_pack(
                     in_bounds, jnp.logical_or(idx == 0, rows_ref[safe] != row0)
                 )
 
-            def _ins(blk, slot):
+            def _ins(i, slot):
+                blk = blocks_ref[i]
+                side = slots_ref[i] if slot_pools else None
+
+                def page(p):
+                    return src[p.pool].at[side if p.pool in slot_pools else blk]
+
                 sem = sem_in.at[slot]
                 copies = [
                     pltpu.make_async_copy(
-                        src[p.pool].at[blk], win.at[slot, pl.ds(w, p.words)], sem
+                        page(p), win.at[slot, pl.ds(w, p.words)], sem
                     )
                     for p, w in word_offsets
                 ]
                 copies += [
-                    pltpu.make_async_copy(src[p.pool].at[blk], xin.at[slot, j], sem)
+                    pltpu.make_async_copy(page(p), xin.at[slot, j], sem)
                     for j, p in enumerate(xpose_pages)
                 ]
                 copies += [
-                    pltpu.make_async_copy(src[p.pool].at[blk], lin.at[slot, j], sem)
+                    pltpu.make_async_copy(page(p), lin.at[slot, j], sem)
                     for j, p in enumerate(lane_pages)
                 ]
                 return copies
@@ -251,7 +268,7 @@ def make_fused_pack(
 
             if pad_words:
                 zeros[...] = jnp.zeros(zeros.shape, u32)
-            for c in _ins(blocks_ref[0], 0):
+            for c in _ins(0, 0):
                 c.start()
 
             @pl.loop(0, n)
@@ -261,7 +278,7 @@ def make_fused_pack(
                 # Prefetch pair i + 1 into the other slot while this one runs.
                 @pl.when(_is_valid(i + 1))
                 def _():
-                    for c in _ins(blocks_ref[jnp.minimum(i + 1, n - 1)], 1 - s):
+                    for c in _ins(jnp.minimum(i + 1, n - 1), 1 - s):
                         c.start()
 
                 # Retire pair i - 2's staging DMAs before slot s is rewritten.
@@ -272,7 +289,7 @@ def make_fused_pack(
 
                 @pl.when(_is_valid(i))
                 def _():
-                    for c in _ins(blocks_ref[i], s):
+                    for c in _ins(i, s):
                         c.wait()
                     _run_vpu(
                         xin.at[s],
@@ -324,20 +341,23 @@ def make_fused_pack(
         dimension_semantics=("arbitrary",), vmem_limit_bytes=vmem + (16 << 20)
     )
 
-    def pack(staging, pools, blocks, rows):
+    def pack(staging, pools, blocks, rows, slots=None):
+        if bool(slot_pools) != (slots is not None):
+            raise ValueError("a pack takes slots exactly when the layout has them")
+        prefetch = (rows, blocks) + ((slots,) if slot_pools else ())
         return pl.pallas_call(
             _make_kernel(rows.shape[0]),
             out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=num_prefetch,
                 grid=(1,),
                 in_specs=[any_spec] * (num_pools + 1),
                 out_specs=any_spec,
                 scratch_shapes=scratch,
             ),
-            input_output_aliases={2: 0},
+            input_output_aliases={num_prefetch: 0},
             compiler_params=params,
             interpret=interpret,
-        )(rows, blocks, staging, *pools)
+        )(*prefetch, staging, *pools)
 
     return pack

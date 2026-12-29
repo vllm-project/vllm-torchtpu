@@ -1090,12 +1090,11 @@ def set_staging_fused_pack(enabled: bool) -> None:
 def _fused_pack_fn(layout: StagingLayout) -> Callable | None:
     """The one-kernel pack of an XLA-layout row (`kernels.staging_pack`)
     when `set_staging_fused_pack` is on; None when off or when the layout has
-    no fused form. Slot-indexed and per-array block-range layouts keep the
-    XLA pack, as they keep the XLA unpack (`_fused_unpack_fn`)."""
-    if (
-        not _STAGING_FUSED_PACK
-        or layout.slot_pools
-        or any(p.blocks or p.block_offset or p.block_stride for p in layout.pools)
+    no fused form. Slot-indexed arrays (pp_draft_kv_window) are read at their
+    slots; per-array block-range layouts keep the XLA pack, as they keep the
+    XLA unpack (`_fused_unpack_fn`)."""
+    if not _STAGING_FUSED_PACK or any(
+        p.blocks or p.block_offset or p.block_stride for p in layout.pools
     ):
         return None
     from vllm_torchtpu.kernels.staging_pack import make_fused_pack

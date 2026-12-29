@@ -73,6 +73,11 @@ class _StagingLayoutLike(Protocol):
     @property
     def dma(self) -> bool: ...
 
+    @property
+    def slot_pools(self) -> tuple[int, ...]: ...
+
+    def pool_blocks(self, index: int) -> int: ...
+
 
 @dataclass(frozen=True)
 class FusedPage:
@@ -124,7 +129,7 @@ def plan_fused_unpack(layout: _StagingLayoutLike) -> tuple[FusedPage, ...] | Non
         return None
     out = []
     for i, (geom, off) in enumerate(zip(layout.pools, layout.offsets)):
-        form = fused_page_form(geom, layout.num_blocks)
+        form = fused_page_form(geom, layout.pool_blocks(i))
         if form is None or off % WORD_ROW_BYTES:
             return None
         kind, words, k = form
