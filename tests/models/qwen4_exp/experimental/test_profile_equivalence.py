@@ -97,6 +97,16 @@ def test_shared_features_are_served(point):
     assert plan.shared_features(cfg) == {**want, **plan.ALWAYS_SHARED_FEATURES}
 
 
+@pytest.mark.parametrize("point", ["c32", "c48"])
+def test_main_kv_dcp_points_serve_fine_prefix(point):
+    """The served c32 and c48 points hit at the hash block under the main-KV
+    DCP: their profiles turn on both fine-prefix fields."""
+    cfg = NS(additional_config={"model_plan": {"profile": f"agentx-{point}"}})
+    feats = plan.shared_features(cfg)
+    assert feats["internal_dcp_fine_prefix"] is True
+    assert feats["internal_dcp_fine_prefix_seq_tail"] is True
+
+
 # Features the agentx points set that nothing reads yet: each waits for its
 # SharedFeatures field (whose PR adds the `plan.SHARED_FEATURES` entry) or,
 # for the in-step substitution, the adapter hook it needs. Until then they
@@ -113,8 +123,6 @@ AWAITING_READER = frozenset(
         "VLLM_TPU_KV_COORD_TAIL_SCAN",
         "VLLM_TPU_PAW_SKIP_FULL",
         "VLLM_TPU_PINNED_TOKEN_COPY",
-        "VLLM_TPU_QSA_DCP_FINE_PREFIX",
-        "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
         "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS",
         "VLLM_TPU_SAMPLING_COPIES_WHOLE",
         "VLLM_TPU_SAMPLING_PARAMS_MEMO",

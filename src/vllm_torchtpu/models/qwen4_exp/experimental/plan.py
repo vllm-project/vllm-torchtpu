@@ -316,7 +316,11 @@ def value(name: str) -> Any:
 # turns on: shared name -> plan feature. Only `SharedFeatures` fields go here
 # (`model_features.configure` rejects any other name); a field's entry comes
 # with the PR that adds the field.
-SHARED_FEATURES: dict[str, str] = {}
+SHARED_FEATURES: dict[str, str] = {
+    # Prefix hits at the hash block under the main-KV DCP (c32, c48).
+    "internal_dcp_fine_prefix": "VLLM_TPU_QSA_DCP_FINE_PREFIX",
+    "internal_dcp_fine_prefix_seq_tail": "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
+}
 
 # Shared features every Qwen4Exp profile turns on, with their values; same
 # rule as `SHARED_FEATURES`.
