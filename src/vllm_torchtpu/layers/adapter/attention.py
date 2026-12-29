@@ -762,7 +762,7 @@ class PallasAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         if envs.VLLM_TPU_BLOCK_MAJOR_KV:
             return (VllmKVCacheLayout.BLNHC,)
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @classmethod
     def supports_subpage_packing(cls) -> bool:
@@ -2235,7 +2235,7 @@ class PallasMLAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         if envs.VLLM_TPU_BLOCK_MAJOR_KV:
             return (VllmKVCacheLayout.BLNHC,)
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -2333,7 +2333,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @staticmethod
     def get_name() -> str:
