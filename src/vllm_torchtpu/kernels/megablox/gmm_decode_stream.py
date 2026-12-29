@@ -435,7 +435,7 @@ def _stream(
         # The fp8 branches past 16 rows are VALU-bound per chunk: they widen
         # the chunk's bf16-pair scales to f32 once, so no block's scale read
         # unpacks them again (same values).
-        widened = sf_ref is not None and not bf16 and mb > _SUB
+        widened = sf_ref is not None and tiled and not bf16 and mb > _SUB
         if widened:
             tiles = s_ref.shape[1]
             for tile in range(tiles):
@@ -1425,7 +1425,10 @@ def fold_rcap(
         c
         for c in caps
         if (not max_rcap or c <= max_rcap)
-        and fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, c) <= budget
+        # widened: the scale stage the kernel may add (_widened_scales)
+        and fold_vmem_bytes(
+            num_tokens, k1, f, n, chunk, slots, mcap, c, widened=True
+        ) <= budget
     ]
     return fits[-1] if fits else None
 
