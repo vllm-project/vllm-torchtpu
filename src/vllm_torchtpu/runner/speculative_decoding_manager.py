@@ -22,6 +22,7 @@ from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -231,20 +232,32 @@ class SpeculativeDecodingManager:
                 sampled_token_ids[:num_reqs] if sampled_token_ids else sampled_token_ids
             )
             discard = discard_sampled_tokens_req_indices or []
-            if drafter.bucketed_drafts:
-                # Bucketed drafters take one seed tensor per chunk.
+            if isinstance(drafter, DFlashProposer):
+                # DFlash is always bucketed and takes one seed tensor per chunk.
                 assert device_seed is None or isinstance(device_seed, list)
+                result = drafter.propose(
+                    sampled,
+                    discard,
+                    num_rejected_tokens_np,
+                    scheduler_output,
+                    return_device=return_device,
+                    next_tokens_per_chunk=next_tokens_per_chunk,
+                    device_seed=device_seed,
+                )
             else:
-                assert device_seed is None or isinstance(device_seed, torch.Tensor)
-            result = drafter.propose(
-                sampled,
-                discard,
-                num_rejected_tokens_np,
-                scheduler_output,
-                return_device=return_device,
-                next_tokens_per_chunk=next_tokens_per_chunk,
-                device_seed=device_seed,
-            )
+                if drafter.bucketed_drafts:
+                    assert device_seed is None or isinstance(device_seed, list)
+                else:
+                    assert device_seed is None or isinstance(device_seed, torch.Tensor)
+                result = drafter.propose(
+                    sampled,
+                    discard,
+                    num_rejected_tokens_np,
+                    scheduler_output,
+                    return_device=return_device,
+                    next_tokens_per_chunk=next_tokens_per_chunk,
+                    device_seed=device_seed,
+                )
             if return_device:
                 assert isinstance(result, torch.Tensor | list)
                 return result
