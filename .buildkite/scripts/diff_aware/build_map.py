@@ -306,7 +306,8 @@ def thin_reasons(
 
     A thin row may still say "run", never "skip" (as upstream ci-infra's
     table builder rules). No rule asks for `#end` in every file: about a
-    quarter of a healthy step's processes are killed rather than exiting.
+    quarter of a Nightly's recording files lack it, and in some healthy steps
+    most do, because those processes are killed rather than exiting.
     """
     reasons = []
     tests = health["tests"]

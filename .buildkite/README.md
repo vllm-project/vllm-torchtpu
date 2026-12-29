@@ -592,7 +592,8 @@ errors, exit status 0 or 5) having selected no test: every pod writes
 `pytest.installed` when the recorder is installed, so a directory alone
 proves nothing, and pods are known only from the folders they uploaded, so a
 missing pod shows only against the other pods or jobs. A recording without
-`#end` still counts: about a quarter of a healthy step's processes are killed
+`#end` still counts: across a Nightly about a quarter of recording files lack
+it, and in some healthy steps most do, because those processes are killed
 rather than exiting. No build records a `*_nightly` step and its `*_pr` twin
 together (their `if`s are opposites); if one ever did, they would share one
 thin row, with each step's own health under `by_step`.

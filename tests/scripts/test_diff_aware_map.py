@@ -28,6 +28,8 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import yaml  # pyrefly: ignore[missing-import]
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _DIFF_AWARE = _REPO_ROOT / ".buildkite/scripts/diff_aware"
 # The modules loading build_map.py adds to sys.modules.
@@ -359,6 +361,13 @@ class BuildMapTest(unittest.TestCase):
         self.assertIn("parallel jobs missing: [1]", row["health"]["thin"])
 
     def test_a_job_whose_session_selected_no_test_counts(self) -> None:
+        # Exit status 5 is pytest's "no tests collected"; 0 also counts.
+        for exitstatus in (0, 5):
+            with self.subTest(exitstatus=exitstatus):
+                self.download = self.tmp / f"download{exitstatus}"
+                self._check_an_empty_session_counts(exitstatus)
+
+    def _check_an_empty_session_counts(self, exitstatus: int) -> None:
         step = "v7x_unit_tests_general_nightly"
         self._write(step, 0, _process(jobs=2, functions=[(_POD_ROOT + "a.py", "f")]))
         rows = [
@@ -368,9 +377,10 @@ class BuildMapTest(unittest.TestCase):
         self._write(
             step, 0, "\n".join(json.dumps(r) for r in rows), name="pytest.1.jsonl"
         )
+        empty = {"event": "session", "selected": 0, "passed": 0}
         rows = [
             {"event": "collected", "selected": 0},
-            {"event": "session", "selected": 0, "passed": 0, "exitstatus": 5},
+            {**empty, "exitstatus": exitstatus},
         ]
         self._write(
             step, 1, "\n".join(json.dumps(r) for r in rows), name="pytest.2.jsonl"
@@ -586,6 +596,24 @@ class BuildMapTest(unittest.TestCase):
             "no outcome for empty: buildkite-agent printed nothing", stderr.getvalue()
         )
         self.assertIn("no outcome for boom: no agent", stderr.getvalue())
+
+    def test_pr_keys_reads_every_step_key_of_the_real_pipeline_tests(self) -> None:
+        # pr_keys reads keys without PyYAML; it must find every step key a YAML
+        # parse of the real file finds, or a *_nightly step would silently keep
+        # its own key. (Extra matches are harmless: pr_name only looks keys up.)
+        def keys(steps: list[Any]) -> set[str]:
+            found = set()
+            for step in steps:
+                if isinstance(step, dict):
+                    if isinstance(step.get("key"), str):
+                        found.add(step["key"])
+                    found |= keys(step.get("steps") or [])
+            return found
+
+        doc = yaml.safe_load((_REPO_ROOT / self.bm.TESTS_PIPELINE).read_text())
+        expected = keys(doc["steps"])
+        self.assertTrue(any(k.endswith("_nightly") for k in expected))
+        self.assertEqual(expected - self.bm.pr_keys(_REPO_ROOT), set())
 
     def test_main_writes_the_map_or_reports_no_recordings(self) -> None:
         out = self.tmp / "map.json"
