@@ -51,6 +51,29 @@ def test_routed_output_transform_leaves_reduction_to_vllm_runner() -> None:
     torch.testing.assert_close(transform(hidden_states), hidden_states.square())
 
 
+@pytest.mark.parametrize(
+    ("norm", "bias", "commutative"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["linear", "norm", "bias"],
+)
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
+def test_routed_output_transform_commutes_only_when_linear(
+    norm: bool, bias: bool, commutative: bool
+) -> None:
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    up_proj = ReplicatedLinear(4, 8, bias=bias)
+    transform = RoutedOutputTransform(RMSNorm(4) if norm else None, up_proj)
+
+    # `caller_combines` needs a transform that commutes with the TP sum.
+    assert transform.commutes_with_all_reduce is commutative
+    # vLLM's runner skips its latent all-reduce for a transform that
+    # declares `reduce_commutative`. None does, so a latent MoE without
+    # `caller_combines` keeps its all-reduces.
+    assert not getattr(transform, "reduce_commutative", False)
+
+
 class _Recorder(nn.Module):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__()
@@ -105,6 +128,131 @@ def test_softmax_latent_moe_without_bias_or_norm(
     output_transform = fused_moe_args["routed_output_transform"]
     assert output_transform.norm is None
     assert output_transform.up_proj is layer.routed_expert_up_proj
+
+
+@pytest.mark.parametrize("caller_combines", [False, True])
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
+def test_caller_combines_takes_the_shared_experts_up_projection_and_reduce(
+    monkeypatch: pytest.MonkeyPatch, caller_combines: bool
+) -> None:
+    """With `caller_combines` the runner gets neither the shared experts nor
+    the up projection and reduces nothing: the caller adds and reduces."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    fused_moe_args = {}
+
+    def fake_fused_moe(**kwargs):
+        fused_moe_args.update(kwargs)
+        # vLLM skips its final all-reduce without all2all kernels,
+        # sequence-parallel MoE or zero experts.
+        skip = not kwargs["reduce_results"]
+        return SimpleNamespace(
+            routed_experts=None,
+            moe_config=SimpleNamespace(skip_final_all_reduce=skip),
+        )
+
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", _Recorder)
+    monkeypatch.setattr(
+        latent_moe,
+        "make_latent_projection",
+        lambda i, o, **kwargs: ReplicatedLinear(i, o, bias=False),
+    )
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", fake_fused_moe)
+    shared_experts = nn.Identity()
+
+    layer = LatentMoE(
+        hidden_size=16,
+        num_experts=8,
+        top_k=2,
+        intermediate_size=128,
+        hidden_act="silu",
+        quant_config=None,
+        prefix="model.layers.1.moe",
+        shared_experts=shared_experts,
+        scoring_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        use_score_correction_bias=False,
+        latent_size=4,
+        caller_combines=caller_combines,
+    )
+
+    assert layer.shared_experts is shared_experts
+    assert fused_moe_args["reduce_results"] is not caller_combines
+    if caller_combines:
+        assert fused_moe_args["shared_experts"] is None
+        assert fused_moe_args["routed_output_transform"] is None
+    else:
+        assert fused_moe_args["shared_experts"] is shared_experts
+        output_transform = fused_moe_args["routed_output_transform"]
+        assert output_transform.up_proj is layer.routed_expert_up_proj
+
+
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
+def test_caller_combines_refuses_a_runner_that_still_reduces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", _Recorder)
+    monkeypatch.setattr(
+        latent_moe,
+        "make_latent_projection",
+        lambda i, o, **kwargs: ReplicatedLinear(i, o, bias=False),
+    )
+    # As with sequence-parallel MoE: vLLM reduces whatever `reduce_results`.
+    monkeypatch.setattr(
+        latent_moe,
+        "FusedMoEFactory",
+        lambda **kwargs: SimpleNamespace(
+            routed_experts=None,
+            moe_config=SimpleNamespace(skip_final_all_reduce=False),
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="reduces its output itself"):
+        LatentMoE(
+            hidden_size=16,
+            num_experts=8,
+            top_k=2,
+            intermediate_size=128,
+            hidden_act="silu",
+            quant_config=None,
+            prefix="model.layers.1.moe",
+            shared_experts=nn.Identity(),
+            scoring_func="sigmoid",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            use_score_correction_bias=False,
+            latent_size=4,
+            caller_combines=True,
+        )
+
+
+def test_caller_combines_refuses_a_latent_norm(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", _Recorder)
+    monkeypatch.setattr(latent_moe, "make_latent_projection", _Recorder)
+    monkeypatch.setattr(latent_moe, "RMSNorm", _Recorder)
+    with pytest.raises(NotImplementedError, match="commutes with the all-reduce"):
+        LatentMoE(
+            hidden_size=16,
+            num_experts=8,
+            top_k=2,
+            intermediate_size=128,
+            hidden_act="silu",
+            quant_config=None,
+            prefix="model.layers.1.moe",
+            shared_experts=nn.Identity(),
+            scoring_func="sigmoid",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            use_score_correction_bias=False,
+            latent_size=4,
+            latent_norm_eps=1e-6,
+            caller_combines=True,
+        )
 
 
 def _build_moe(
@@ -174,6 +322,26 @@ def test_score_correction_bias_is_fp32_under_bf16_default_dtype(
     loaded = torch.tensor([1.0 + 2**-20, -3e-4, 0.125])
     bias.data.copy_(loaded)
     torch.testing.assert_close(bias.data, loaded, rtol=0, atol=0)
+
+
+def test_the_gate_is_named_to_placement_before_the_experts_are_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate scores the hidden states outside the runner, so the layer
+    names it to the static placement, under its routed experts' name, before
+    building them: the runner's constructor places the layer."""
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    monkeypatch.setattr(expert_placement, "_OUTER_GATES", {})
+    named = {}
+
+    def fake_fused_moe(**kwargs):
+        named.update(expert_placement._OUTER_GATES)
+        return SimpleNamespace(routed_experts=None)
+
+    layer = _build_moe(monkeypatch, fake_fused_moe)
+    assert list(named) == ["model.layers.1.moe.experts"]
+    assert named["model.layers.1.moe.experts"] is layer.gate
 
 
 def test_forward_routes_full_width_logits_to_the_experts(
