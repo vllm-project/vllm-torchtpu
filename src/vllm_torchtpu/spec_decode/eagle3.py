@@ -47,7 +47,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import distributed_sampling
+from vllm_torchtpu.runner import distributed_sampling, spec_boundary_state
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -194,6 +194,65 @@ def _async_seed_rows_impl(
 
 
 _async_seed_rows_compiled = tpu_compile(_async_seed_rows_impl)
+
+
+def _seed_input_ids_impl(
+    input_ids: torch.Tensor,
+    last_token_indices: torch.Tensor,
+    next_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    shifted = input_ids
+    if input_ids.shape[0] > 1:
+        shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
+    return shifted.index_put((last_token_indices,), next_token_ids.to(input_ids.dtype))
+
+
+def _async_seed_and_input_ids_impl(
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    overrides: torch.Tensor,
+    num_reqs: torch.Tensor,
+    input_ids: torch.Tensor,
+    gather_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    last_token_indices, next_token_ids, num_rejected, gather_indices = (
+        _async_seed_rows_impl(
+            next_tokens, num_draft, query_start_loc, overrides, num_reqs, gather_rows
+        )
+    )
+    draft_input_ids = _seed_input_ids_impl(
+        input_ids, last_token_indices, next_token_ids
+    )
+    return draft_input_ids, gather_indices, num_rejected
+
+
+_async_seed_and_input_ids_compiled = tpu_compile(_async_seed_and_input_ids_impl)
+
+
+def _async_seed_and_input_ids(
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    overrides: torch.Tensor,
+    num_reqs: torch.Tensor,
+    input_ids: torch.Tensor,
+    gather_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    fn = (
+        _async_seed_and_input_ids_compiled
+        if next_tokens.device.type == "tpu"
+        else _async_seed_and_input_ids_impl
+    )
+    return fn(
+        next_tokens,
+        num_draft,
+        query_start_loc,
+        overrides,
+        num_reqs,
+        input_ids,
+        gather_rows,
+    )
 
 
 def _async_seed_rows(
@@ -1373,12 +1432,7 @@ class Eagle3Proposer:
         # from the per-context re-fusion. torch.cat((ids[1:], ids[-1:])) is
         # value-identical to clone()+[:-1]=ids[1:] (last slot keeps its own
         # value), and index_put is the functional twin of ids[idx] = val.
-        shifted = input_ids
-        if input_ids.shape[0] > 1:
-            shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
-        return shifted.index_put(
-            (last_token_indices,), next_token_ids.to(input_ids.dtype)
-        )
+        return _seed_input_ids_impl(input_ids, last_token_indices, next_token_ids)
 
     def propose(
         self,
@@ -1684,14 +1738,32 @@ class Eagle3Proposer:
         has any, so the seed ops have one sequence and shape for every step.
         """
         runner = self.runner
-        overrides = np.full(len(req_ids), INVALID_TOKEN_ID, dtype=np.int32)
-        for i, req_id in enumerate(req_ids):
-            if start + i in discard_set:
-                req_state = runner.requests[req_id]
-                overrides[i] = req_state.get_token_id(
-                    req_state.num_computed_tokens
-                    + scheduler_output.num_scheduled_tokens[req_id]
+        has_override = any(start + i in discard_set for i in range(len(req_ids)))
+        if envs.TPU_FUSED_POST_VERIFY and not has_override:
+            cache: dict[tuple[str, int], torch.Tensor] | None = getattr(
+                self, "_cached_invalid_overrides", None
+            )
+            if cache is None:
+                cache = {}
+                self._cached_invalid_overrides = cache
+            device = torch.device(runner.device)
+            key = (str(device), len(rows))
+            cached = cache.get(key)
+            if cached is None:
+                cached = torch.full(
+                    (len(rows),), INVALID_TOKEN_ID, dtype=torch.int32, device=device
                 )
+                cache[key] = cached
+            return cached
+        overrides = np.full(len(req_ids), INVALID_TOKEN_ID, dtype=np.int32)
+        if has_override:
+            for i, req_id in enumerate(req_ids):
+                if start + i in discard_set:
+                    req_state = runner.requests[req_id]
+                    overrides[i] = req_state.get_token_id(
+                        req_state.num_computed_tokens
+                        + scheduler_output.num_scheduled_tokens[req_id]
+                    )
         return stage_h2d_upload(runner, torch.from_numpy(overrides[rows]))
 
     def _prepare_draft_inputs(
@@ -1790,7 +1862,7 @@ class Eagle3Proposer:
             if chunk.draft_lengths is not None:
                 num_draft_dev = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
+                num_draft_np = np.zeros(width, dtype=np.int32)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
@@ -1803,12 +1875,40 @@ class Eagle3Proposer:
                 np.minimum(np.arange(width), num_reqs - 1),
                 discard_set,
             )
+            if envs.TPU_FUSED_POST_VERIFY and chunk.pcp_draft_layout is None:
+                num_reqs_dev = spec_boundary_state.cached_num_reqs_scalar(
+                    runner, num_reqs, torch.int64
+                )
+                draft_input_ids, gather_indices, num_rejected_out = (
+                    _async_seed_and_input_ids(
+                        next_tokens_device,
+                        num_draft_dev,
+                        chunk.attn_ctx.query_start_loc,
+                        overrides,
+                        num_reqs_dev,
+                        chunk.input_ids,
+                        p,
+                    )
+                )
+                return (
+                    draft_input_ids,
+                    chunk.position_ids,
+                    gather_indices,
+                    num_rejected_out,
+                )
+            num_reqs_dev = (
+                spec_boundary_state.cached_num_reqs_scalar(
+                    runner, num_reqs, torch.int64
+                )
+                if envs.TPU_FUSED_POST_VERIFY
+                else stage_h2d_upload(runner, torch.tensor(num_reqs, dtype=torch.int64))
+            )
             seed_rows = _async_seed_rows(
                 next_tokens_device,
                 num_draft_dev,
                 chunk.attn_ctx.query_start_loc,
                 overrides,
-                stage_h2d_upload(runner, torch.tensor(num_reqs, dtype=torch.int64)),
+                num_reqs_dev,
                 p,
             )
             last_token_indices = seed_rows.last_token_indices
@@ -2442,6 +2542,89 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+        self._precompile_async_seed_and_input_ids()
+
+    def _precompile_async_seed_and_input_ids(self) -> None:
+        """Warm `_async_seed_and_input_ids` for every reachable `(T, width, p,
+        qsl_len)` when `TPU_FUSED_POST_VERIFY=1` (non-PCP path)."""
+        runner = self.runner
+        if not envs.TPU_FUSED_POST_VERIFY or runner.pcp_manager is not None:
+            return
+        req_paddings = sorted(set(getattr(runner, "num_reqs_paddings", ())))
+        if not req_paddings:
+            return
+        k = int(self.speculative_config.num_speculative_tokens)
+        qsl_lens = sorted(
+            {
+                int(x) + 1
+                for x in (
+                    getattr(runner, "num_reqs_max_model_len", None),
+                    getattr(runner, "num_reqs_most_model_len", None),
+                )
+                if x is not None
+            }
+        )
+        lockstep = self._dp_lockstep_sharded()
+        max_loop_bucket = self._max_loop_bucket()
+        idx_sizes = sorted(
+            set(req_paddings)
+            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+        )
+        with runner._precompile_timed("drafter async_seed_and_input_ids"):
+            for T in runner.num_tokens_paddings:
+                ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
+                prev_w = 0
+                for width in req_paddings:
+                    # A chunk in bucket `width` has prev_w < num_reqs <= width,
+                    # and every request schedules at least one token (T >= num_reqs).
+                    if prev_w >= T:
+                        break
+                    if lockstep:
+                        p_candidates = [p for p in idx_sizes if p <= T]
+                    else:
+                        hi = min(width, T)
+                        samples = {
+                            prev_w + 1,
+                            hi,
+                            *(
+                                t
+                                for t in runner.num_tokens_paddings
+                                if prev_w < t <= hi
+                            ),
+                        }
+                        p_candidates = sorted(
+                            {
+                                p
+                                for p in (self._loop_bucket(r) for r in samples)
+                                if p <= T
+                            }
+                        )
+                    prev_w = width
+                    if not p_candidates:
+                        continue
+                    next_tokens = torch.zeros((width, k + 1), dtype=torch.int32).to(
+                        runner.device
+                    )
+                    num_draft = torch.zeros(width, dtype=torch.int32).to(runner.device)
+                    overrides = torch.full(
+                        (width,), INVALID_TOKEN_ID, dtype=torch.int32
+                    ).to(runner.device)
+                    num_reqs_dev = spec_boundary_state.cached_num_reqs_scalar(
+                        runner, 1, torch.int64
+                    )
+                    for qsl_len in qsl_lens or [width + 1]:
+                        qsl = torch.zeros(qsl_len, dtype=torch.int32).to(runner.device)
+                        for p in p_candidates:
+                            out = _async_seed_and_input_ids(
+                                next_tokens,
+                                num_draft,
+                                qsl,
+                                overrides,
+                                num_reqs_dev,
+                                ids,
+                                p,
+                            )
+                            synchronize_tensors(list(out))
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner

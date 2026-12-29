@@ -6528,11 +6528,23 @@ class TPUModelRunner(GPUModelRunner):
                     next_tokens_per_chunk.append(next_tokens)
                     if owned_offsets is not None:
                         read_offsets = owned_offsets
+                        spec_boundary_state.copy_states(
+                            self, boundary_plan, read_offsets
+                        )
+                    elif (
+                        envs.TPU_FUSED_POST_VERIFY
+                        and spec_boundary_state.update_offsets_and_copy_states(
+                            self, mamba_indices, next_tokens, num_reqs, boundary_plan
+                        )
+                    ):
+                        pass
                     else:
                         read_offsets = self._update_mamba_slot_read_offsets(
                             mamba_indices, next_tokens, num_reqs
                         )
-                    spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
+                        spec_boundary_state.copy_states(
+                            self, boundary_plan, read_offsets
+                        )
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus
                         # slot; each row paired with the token its slot chose.
@@ -8306,18 +8318,36 @@ class TPUModelRunner(GPUModelRunner):
         if self._greedy_head_owner is None:
             return
         hsize = self.model_config.get_hidden_size()
+        max_verify_len = (
+            self._max_spec_verify_len() if self.speculative_config is not None else 0
+        )
         with self._precompile_timed("compute_selected_top_tokens"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                idx_lens: list[int] = []
+                seen_idx: set[int] = set()
                 for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_top_tokens(dummy_hidden, indices)
-                    synchronize_tensors(out)
+                    idx_lens.append(num_reqs)
+                    seen_idx.add(num_reqs)
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+                if max_verify_len > 0:
+                    # Spec-decode verify passes final_logits_indices padded to
+                    # num_tokens_paddings up to max_verify_len (e.g. 512 for
+                    # max_num_reqs=128, MTP=3).
+                    for verify_len in self.num_tokens_paddings:
+                        if verify_len > min(num_tokens, max_verify_len):
+                            break
+                        if verify_len not in seen_idx:
+                            idx_lens.append(verify_len)
+                            seen_idx.add(verify_len)
+                for idx_len in idx_lens:
+                    indices = torch.zeros(idx_len, dtype=torch.int32).to(self.device)
+                    out = self.compute_selected_top_tokens(dummy_hidden, indices)
+                    synchronize_tensors(out)
         if not (
             self.pcp_manager is not None
             and self.pcp_manager.uses_selected_logits_hidden_states
@@ -9752,16 +9782,51 @@ class TPUModelRunner(GPUModelRunner):
         }
         num_rows = {self.num_reqs_max_model_len, self.num_reqs_most_model_len}
         block_size = self._mamba_column_stride()
+        spec_config = self.speculative_config
+        use_fused = (
+            envs.TPU_FUSED_POST_VERIFY
+            and getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+            is True
+            and self.bm_pool_layout is None
+            and spec_config is not None
+        )
         with self._precompile_timed("mamba boundary-state copies"):
             for rows in sorted(r for r in num_rows if r is not None):
                 seq_lens = torch.zeros(rows, dtype=torch.int32).to(self.device)
                 read_offsets = torch.zeros(rows, dtype=torch.int32).to(self.device)
+                mamba_indices = (
+                    [
+                        torch.zeros(rows, dtype=torch.int32).to(self.device)
+                        for _ in range(len(self._mamba_copy_plan))
+                    ]
+                    if use_fused
+                    else None
+                )
                 for shape in sorted(shapes):
                     entries = torch.zeros(shape, dtype=torch.int32).to(self.device)
                     plan = spec_boundary_state.SpecBoundaryPlan(
                         entries, seq_lens, block_size
                     )
-                    spec_boundary_state.copy_states(self, plan, read_offsets)
+                    warmed_fused = False
+                    if (
+                        use_fused
+                        and mamba_indices is not None
+                        and spec_config is not None
+                    ):
+                        k = int(spec_config.num_speculative_tokens)
+                        for width in sorted(set(self.num_reqs_paddings)):
+                            next_tokens = torch.zeros(
+                                (width, k + 1), dtype=torch.int32
+                            ).to(self.device)
+                            warmed_fused = (
+                                spec_boundary_state.update_offsets_and_copy_states(
+                                    self, mamba_indices, next_tokens, 1, plan
+                                )
+                            )
+                            if not warmed_fused:
+                                break
+                    if not warmed_fused:
+                        spec_boundary_state.copy_states(self, plan, read_offsets)
             for _, raws in self._mamba_copy_plan:
                 synchronize_tensors(raws)
 

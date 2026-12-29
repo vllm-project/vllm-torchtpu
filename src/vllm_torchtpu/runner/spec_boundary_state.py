@@ -34,7 +34,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
+    _apply_pool_copies,
+)
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -226,6 +230,177 @@ def plan_copies(
     )
 
 
+def cached_num_reqs_scalar(
+    runner: TPUModelRunner, num_reqs: int, dtype: torch.dtype
+) -> torch.Tensor:
+    """Return a cached read-only 0-d device scalar for ``num_reqs``."""
+    cache: dict[tuple[str, torch.dtype, int], torch.Tensor] | None = getattr(
+        runner, "_cached_num_reqs_scalars", None
+    )
+    if cache is None:
+        cache = {}
+        runner._cached_num_reqs_scalars = cache  # type: ignore[attr-defined]
+    device = torch.device(runner.device)
+    key = (str(device), dtype, int(num_reqs))
+    tensor = cache.get(key)
+    if tensor is None:
+        tensor = torch.tensor(int(num_reqs), dtype=dtype, device=device)
+        cache[key] = tensor
+    return tensor
+
+
+def _update_read_offsets_impl(
+    read_offsets: torch.Tensor,
+    stacked_groups: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    """Post-verify mamba read-offset scatter for every mamba group in one
+    program. ``stacked_groups`` is ``[G, width]``, ``next_tokens`` is the
+    rejection sampler output (``[>= num_reqs, K+1]``, ``INVALID_TOKEN_ID``-
+    padded), and ``num_reqs`` is a 0-d int32 tensor entering as a value, not a
+    shape, so every live count in the same padded bucket shares one program."""
+    width = stacked_groups.shape[1]
+    rows = next_tokens.shape[0]
+    if rows >= width:
+        nt = next_tokens[:width]
+    else:
+        nt = torch.nn.functional.pad(
+            next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
+        )
+    num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    valid = (
+        torch.arange(width, dtype=torch.int32, device=read_offsets.device) < num_reqs
+    )
+    offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(read_offsets.dtype)
+    num_groups = stacked_groups.shape[0]
+    indices = stacked_groups.reshape(-1).long()
+    values = offsets.repeat(num_groups) if num_groups > 1 else offsets
+    read_offsets.index_put_((indices,), values)
+    return offsets
+
+
+def _update_read_offsets_from_groups_impl(
+    read_offsets: torch.Tensor,
+    group_indices: list[torch.Tensor],
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    stacked = (
+        torch.stack(group_indices)
+        if len(group_indices) > 1
+        else group_indices[0].unsqueeze(0)
+    )
+    return _update_read_offsets_impl(read_offsets, stacked, next_tokens, num_reqs)
+
+
+def _update_and_copy_boundary_impl(
+    read_offsets: torch.Tensor,
+    group_indices: list[torch.Tensor],
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+    entries: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+    width: int,
+    split: int,
+    group_sets: tuple[int, ...],
+    flat_pools: list[torch.Tensor],
+    buffer_set_sizes: tuple[int, ...],
+) -> torch.Tensor:
+    offsets = _update_read_offsets_from_groups_impl(
+        read_offsets, group_indices, next_tokens, num_reqs
+    )
+    pairs = _spec_boundary_pairs_impl(
+        entries, seq_lens, offsets, block_size, width, split, group_sets
+    )
+    pos = 0
+    for size, (src, dst) in zip(buffer_set_sizes, pairs):
+        _apply_pool_copies(flat_pools[pos : pos + size], src, dst)
+        pos += size
+    return offsets
+
+
+_update_read_offsets_from_groups_compiled = tpu_compile(
+    _update_read_offsets_from_groups_impl
+)
+_update_and_copy_boundary_compiled = tpu_compile(_update_and_copy_boundary_impl)
+
+
+def _group_buffer_sets(
+    runner: TPUModelRunner,
+) -> tuple[list[list[torch.Tensor]], list[int]]:
+    # Groups whose layers share the same raw buffers are copied by one program.
+    set_of: dict[tuple[int, ...], int] = {}
+    buffer_sets: list[list[torch.Tensor]] = []
+    group_sets: list[int] = []
+    for _, raws in runner._mamba_copy_plan:
+        key = set_of.setdefault(tuple(id(raw) for raw in raws), len(set_of))
+        if key == len(buffer_sets):
+            buffer_sets.append(raws)
+        group_sets.append(key)
+    return buffer_sets, group_sets
+
+
+def update_offsets_and_copy_states(
+    runner: TPUModelRunner,
+    mamba_indices: list[torch.Tensor] | None,
+    next_tokens: torch.Tensor | None,
+    num_reqs: int,
+    plan: SpecBoundaryPlan | None,
+) -> bool:
+    """Fused post-verify mamba read-offset update + boundary state copies.
+
+    Collapses ``stack(mamba_indices)``, the 0-d ``num_reqs`` H2D upload,
+    ``_update_read_offsets``, ``_spec_boundary_pairs``, and all disjoint
+    ``copy_mamba_state_blocks`` buffer-set launches into one compiled program.
+    Returns ``True`` when handled, or ``False`` to fall back to the unfused
+    path (e.g. ``bm_pool_layout`` row copies or overlapping buffer sets).
+    """
+    if (
+        runner.mamba_slot_read_offsets is None
+        or not mamba_indices
+        or next_tokens is None
+        or getattr(getattr(runner, "drafter", None), "bucketed_drafts", False)
+        is not True
+        or runner.bm_pool_layout is not None
+    ):
+        return False
+    num_reqs_dev = cached_num_reqs_scalar(runner, num_reqs, torch.int32)
+    is_tpu = runner.mamba_slot_read_offsets.device.type == "tpu"
+    if plan is None:
+        fn = (
+            _update_read_offsets_from_groups_compiled
+            if is_tpu
+            else _update_read_offsets_from_groups_impl
+        )
+        fn(runner.mamba_slot_read_offsets, mamba_indices, next_tokens, num_reqs_dev)
+        return True
+    buffer_sets, group_sets = _group_buffer_sets(runner)
+    flat_pools = [pool for raws in buffer_sets for pool in raws]
+    if len({id(pool) for pool in flat_pools}) != len(flat_pools):
+        return False
+    buffer_set_sizes = tuple(len(raws) for raws in buffer_sets)
+    fused_fn = (
+        _update_and_copy_boundary_compiled if is_tpu else _update_and_copy_boundary_impl
+    )
+    fused_fn(
+        runner.mamba_slot_read_offsets,
+        mamba_indices,
+        next_tokens,
+        num_reqs_dev,
+        plan.entries,
+        plan.seq_lens,
+        plan.block_size,
+        _blocks_per_group(runner),
+        runner._pool_block_split,
+        tuple(group_sets),
+        flat_pools,
+        buffer_set_sizes,
+    )
+    return True
+
+
 def copy_states(
     runner: TPUModelRunner,
     plan: SpecBoundaryPlan | None,
@@ -243,15 +418,7 @@ def copy_states(
     if plan is None:
         return
     assert read_offsets is not None
-    # Groups whose layers share the same raw buffers are copied by one program.
-    set_of: dict[tuple[int, ...], int] = {}
-    buffer_sets: list[list[torch.Tensor]] = []
-    group_sets: list[int] = []
-    for _, raws in runner._mamba_copy_plan:
-        key = set_of.setdefault(tuple(id(raw) for raw in raws), len(set_of))
-        if key == len(buffer_sets):
-            buffer_sets.append(raws)
-        group_sets.append(key)
+    buffer_sets, group_sets = _group_buffer_sets(runner)
     pairs = _spec_boundary_pairs(
         plan.entries,
         plan.seq_lens,
