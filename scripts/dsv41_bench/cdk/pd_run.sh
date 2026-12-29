@@ -97,6 +97,14 @@ lives() {  # lives <job>: created recently enough to outlive this run
   local c; c=$($CDK job list -o json | python3 -c "import json,sys; print(next((j['create_time'] for j in json.load(sys.stdin) if j['id'] == sys.argv[1]), ''))" "$1")
   [[ -n $c ]] && (( $(date -d "$c" +%s) + 43200 > $(date +%s) + AGENTX_SECONDS + 5400 ))
 }
+ended() {  # ended <job>...: those that are over, in one line
+  $CDK job list -o json 2>/dev/null | python3 -c "import json,sys; print(*(j['id'] for j in json.load(sys.stdin) if j['id'] in sys.argv[1:] and j.get('complete_time')))" "$@" 2>/dev/null || true
+}
+stop_tasks() {  # cancel every task of this run
+  local i t tasks=("$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}")
+  for i in "${!peers[@]}"; do tasks+=("${peer_inbox[i]}/$name-p$i"); done
+  for t in "${tasks[@]}"; do echo | gcloud storage cp -q - "$t.cancel"; done
+}
 reusable() {  # reusable <job>...: those that outlive this run, in one line
   local j ok=(); for j in "$@"; do if lives "$j"; then ok+=("$j"); else log "not reusing $j: its 12 h limit ends within this run" >&2; fi; done
   echo "${ok[*]}"
@@ -141,11 +149,11 @@ for _ in $(seq 1800); do  # <= 5 h
   for i in "${!peers[@]}"; do servers+=("$(outbox "${peers[$i]}" "$name-p$i")"); done
   for o in "${servers[@]}"; do
     gcloud storage cat "$o/rc" 2>/dev/null | grep -qv '^0$' || continue
-    tasks=("$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}")
-    for i in "${!peers[@]}"; do tasks+=("${peer_inbox[i]}/$name-p$i"); done
-    for t in "${tasks[@]}"; do echo | gcloud storage cp -q - "$t.cancel"; done
-    log "server failed: $o has its log; reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB='${ds[*]}'"; exit 1
+    stop_tasks; log "server failed: $o has its log; reuse with P_JOB=$P_JOB PEER_JOBS='${peers[*]}' D_JOB='${ds[*]}'"; exit 1
   done
+  # A pod killed for memory (or a job deleted by hand) leaves no rc.
+  gone=$(ended "$P_JOB" "${peers[@]}" "${ds[@]}")
+  [[ -z $gone ]] || { stop_tasks; log "server failed: job $gone ended without a result; see its events with job desc"; exit 1; }
   # A reclaimed v7x-8 pod restarts with an empty inbox (a v7x-16's is the job's): hand it its
   # task again; the driving P waits for peers and D long enough for one restart.
   for i in "${!peers[@]}"; do
