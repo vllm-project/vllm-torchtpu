@@ -966,6 +966,19 @@ def _get_shared_dcp_rank_buffer(
     return buf
 
 
+def _register_shared_dcp_rank_buffer(
+    layer: AttentionLayer, name: str, rank: int
+) -> None:
+    """Register a shared non-persistent int32[1] rank buffer on ``layer``."""
+    device = layer._k_scale.device if hasattr(layer, "_k_scale") else None
+    rank_buf = _get_shared_dcp_rank_buffer(name, rank, device)
+    if hasattr(layer, "register_buffer"):
+        layer.register_buffer(name, rank_buf, persistent=False)
+    else:
+        layer_any: Any = layer
+        setattr(layer_any, name, rank_buf)
+
+
 class PallasAttentionBackendImpl(AttentionImpl):
     supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
         {PcpShardingPlanName.INTERLEAVED}
@@ -1462,7 +1475,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        layer_any: Any = layer
+        gray_group = getattr(self, "dcp_gray_group", None)
         return _forward_with_dcp(
             layer=layer,
             query=query,
@@ -1475,9 +1488,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
             logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
             dcp_world_size=self.dcp_world_size,
-            dcp_rank=layer_any.dcp_rank,
+            dcp_rank=getattr(layer, "dcp_rank", None),
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            gray_group=gray_group,
+            dcp_gray_rank=getattr(layer, "dcp_gray_rank", None),
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1719,16 +1734,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
-                rank_buf = _get_shared_dcp_rank_buffer(
-                    "dcp_rank",
-                    self.dcp_rank,
-                    layer._k_scale.device if hasattr(layer, "_k_scale") else None,
-                )
-                if hasattr(layer, "register_buffer"):
-                    layer.register_buffer("dcp_rank", rank_buf, persistent=False)
-                else:
-                    layer_any: Any = layer
-                    layer_any.dcp_rank = rank_buf
+                _register_shared_dcp_rank_buffer(layer, "dcp_rank", self.dcp_rank)
+                gray_group = getattr(self, "dcp_gray_group", None)
+                if gray_group is not None:
+                    _register_shared_dcp_rank_buffer(
+                        layer, "dcp_gray_rank", int(gray_group.rank_in_group)
+                    )
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,

@@ -22,6 +22,7 @@ DCP ranks own *different* Q heads but share one GQA-replicated KV head.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import torch
@@ -277,11 +278,13 @@ def forward_with_dcp(
     logits_soft_cap: float | None,
     kv_cache_quantized_dtype,
     dcp_world_size: int,
-    dcp_rank: torch.Tensor,
+    dcp_rank: torch.Tensor | int | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    gray_group: Any | None = None,
+    dcp_gray_rank: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -294,6 +297,7 @@ def forward_with_dcp(
     dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
+    comm_group = gray_group if gray_group is not None else dcp_group
 
     q_scale = None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
@@ -311,7 +315,7 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
-    query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+    query_across_dcp = comm_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (
         key,
@@ -328,8 +332,18 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
+    active_rank = (
+        dcp_gray_rank
+        if (gray_group is not None and dcp_gray_rank is not None)
+        else dcp_rank
+    )
+    rank_tensor = active_rank if isinstance(active_rank, torch.Tensor) else None
     ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True, rank_tensor=dcp_rank
+        ctx_output,
+        ctx_lse,
+        comm_group,
+        return_lse=True,
+        rank_tensor=rank_tensor,
     )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)

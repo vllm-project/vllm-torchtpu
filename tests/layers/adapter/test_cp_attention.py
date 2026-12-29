@@ -336,3 +336,208 @@ def test_shared_dcp_rank_buffer_dedups_dynamo_placeholder_and_enables_cse(
     torch.compile(TwoLayer(layers[0], layers[1]), backend=_capture)(torch.zeros(4))
     rank_phs = [p for p in seen_phs if "dcp_rank" in p]
     assert len(rank_phs) == 1, f"expected 1 shared dcp_rank placeholder, got {seen_phs}"
+
+
+def test_dcp_gray_rank_buffer_selection_and_dynamo_dedup(
+    monkeypatch, cpu_vllm_config_context
+):
+    """Verify forward_with_dcp selects dcp_gray_rank only when gray_group is set
+    and shares a single dcp_gray_rank Dynamo placeholder across layers."""
+    monkeypatch.setattr(attention, "_SHARED_DCP_RANK_BUFFERS", {})
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+
+    ag_calls: list[str] = []
+    rs_calls: list[tuple[object, torch.Tensor | None]] = []
+    kernel_ranks: list[torch.Tensor] = []
+
+    dcp_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=2,
+        all_gather=lambda t, dim=1: (
+            ag_calls.append("dcp"),
+            torch.cat([t] * 4, dim=dim),
+        )[1],
+    )
+    gray_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=3,
+        all_gather=lambda t, dim=1: (
+            ag_calls.append("gray"),
+            torch.cat([t] * 4, dim=dim),
+        )[1],
+    )
+
+    def _build_op(_name, fn):
+        def _kernel(_kv, q, *args):
+            kernel_ranks.append(args[6])
+            return torch.ones_like(q), torch.zeros(q.shape[:2])
+
+        return _kernel
+
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", _build_op)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        cp_attention,
+        "cp_lse_ag_out_rs",
+        lambda out, lse, grp, return_lse=False, rank_tensor=None: (
+            rs_calls.append((grp, rank_tensor)),
+            (out[:, :8], lse[:, :8]),
+        )[1],
+    )
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([1, 1, 1], dtype=torch.int32),
+    )
+    q = torch.ones(2, 8, 256)
+    k = torch.ones(2, 1, 256)
+
+    def _make_layer():
+        layer = torch.nn.Module()
+        layer._k_scale_float = 0.5
+        layer._v_scale_float = 0.25
+        layer.register_buffer("_k_scale", torch.tensor(0.5))
+        return layer
+
+    # Case 1: dcp_gray_group=None passes dcp_rank to cp_lse_ag_out_rs.
+    layer_no_gray = _make_layer()
+    impl_no_gray = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_no_gray.initialize_kernel(layer_no_gray)
+    assert getattr(layer_no_gray, "dcp_gray_rank", None) is None
+    impl_no_gray._run_dcp_forward(layer_no_gray, q, k, k, torch.empty(1), metadata)
+    assert ag_calls[-1] == "dcp"
+    assert rs_calls[-1][0] is dcp_group
+    assert rs_calls[-1][1] is layer_no_gray.dcp_rank
+    assert rs_calls[-1][1].tolist() == [2]
+
+    # Case 2: non-identity dcp_gray_group (dcp_rank=2, gray_rank=3) passes
+    # layer.dcp_gray_rank [3] to cp_lse_ag_out_rs, keeps dcp_rank [2] for RPA,
+    # and shares one dcp_gray_rank buffer & Dynamo placeholder across layers.
+    layers = []
+    impls = []
+    for _ in range(2):
+        layer = _make_layer()
+        impl = _impl()
+        impl.dcp_gray_group = gray_group
+        with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+            impl.initialize_kernel(layer)
+        assert layer.dcp_rank.tolist() == [2]
+        assert layer.dcp_gray_rank.dtype == torch.int32
+        assert layer.dcp_gray_rank.tolist() == [3]
+        assert "dcp_gray_rank" not in layer.state_dict()
+        layers.append(layer)
+        impls.append(impl)
+
+    assert layers[0].dcp_gray_rank is layers[1].dcp_gray_rank
+    kernel_ranks.clear()
+    impls[0]._run_dcp_forward(layers[0], q, k, k, torch.empty(1), metadata)
+    assert ag_calls[-1] == "gray"
+    assert rs_calls[-1][0] is gray_group
+    assert rs_calls[-1][1] is layers[0].dcp_gray_rank
+    assert rs_calls[-1][1].tolist() == [3]
+    assert all(r is layers[0].dcp_rank for r in kernel_ranks)
+
+    class TwoGrayLayers(torch.nn.Module):
+        def __init__(self, l0, l1):
+            super().__init__()
+            self.l0 = l0
+            self.l1 = l1
+
+        def forward(self, x):
+            return (
+                x
+                + self.l0.dcp_gray_rank.to(x.dtype)
+                + self.l1.dcp_gray_rank.to(x.dtype)
+            )
+
+    seen_phs: list[str] = []
+
+    def _capture(gm, _ex):
+        seen_phs.extend(n.name for n in gm.graph.nodes if n.op == "placeholder")
+        return gm
+
+    torch._dynamo.reset()
+    torch.compile(TwoGrayLayers(layers[0], layers[1]), backend=_capture)(torch.zeros(4))
+    gray_phs = [p for p in seen_phs if "dcp_gray_rank" in p]
+    assert len(gray_phs) == 1, (
+        f"expected 1 shared dcp_gray_rank placeholder, got {seen_phs}"
+    )
+
+
+@pytest.mark.parametrize("dcp_rank", [None, 0])
+def test_forward_with_dcp_accepts_int_or_none_dcp_rank(
+    monkeypatch, cpu_vllm_config_context, dcp_rank
+):
+    """Legacy/unit callers passing int or missing layer.dcp_rank fall back to
+    rank_tensor=None cleanly without failing cp_lse_ag_out_rs."""
+    seen_rank_tensors: list[torch.Tensor | None] = []
+    dcp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=1,
+        all_gather=lambda t, dim=1: torch.cat([t, t], dim=dim),
+        reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[1],
+    )
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(
+        cp_attention,
+        "build_dcp_kernels",
+        lambda **_kw: (
+            lambda _kv, q, *_a: (torch.ones_like(q), torch.zeros(q.shape[:2])),
+            lambda _kv, q, *_a: (torch.ones_like(q), torch.zeros(q.shape[:2])),
+        ),
+    )
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    from vllm_torchtpu.distributed import dcp_comm
+
+    real_merge = dcp_comm.cp_lse_ag_out_rs
+
+    def _spy_merge(*args, **kwargs):
+        seen_rank_tensors.append(kwargs.get("rank_tensor"))
+        return real_merge(*args, **kwargs)
+
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", _spy_merge)
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([1, 1, 1], dtype=torch.int32),
+    )
+    q = torch.ones(2, 8, 16)
+    k = torch.ones(2, 1, 16)
+    out = cp_attention.forward_with_dcp(
+        layer=SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25),
+        query=q,
+        key=k,
+        value=k,
+        kv_cache=torch.empty(1),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=0.25,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=dcp_rank,
+    )
+    assert out.shape == q.shape
+    assert seen_rank_tensors == [None]
+
+    # _run_dcp_forward on a bare SimpleNamespace() without initialize_kernel
+    # forwards dcp_rank=None cleanly instead of raising AttributeError.
+    captured: dict[str, object] = {}
+
+    def _fake_forward(**kwargs):
+        captured["dcp_rank"] = kwargs["dcp_rank"]
+        captured["dcp_gray_rank"] = kwargs["dcp_gray_rank"]
+        return torch.zeros_like(kwargs["query"])
+
+    monkeypatch.setattr(attention, "_forward_with_dcp", _fake_forward)
+    impl = _impl()
+    impl._run_dcp_forward(SimpleNamespace(), q, k, k, torch.empty(1), metadata)
+    assert captured == {"dcp_rank": None, "dcp_gray_rank": None}
