@@ -104,6 +104,9 @@ def _runner(
         max_num_reqs=max_num_reqs,
         device=device,
         model_config=SimpleNamespace(max_logprobs=MAX_LOGPROBS),
+        # The state `stage_h2d_upload` uses for the padded sampling params.
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(
             temperature_cpu_tensor=torch.tensor(temperature, dtype=torch.float32),
             top_k_cpu_tensor=torch.tensor(top_k, dtype=torch.int32),

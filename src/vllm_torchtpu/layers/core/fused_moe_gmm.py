@@ -153,6 +153,23 @@ def requant_unpack_kmajor(
     )
 
 
+def _quantize_blocks_to_fp4(
+    blocked: jax.Array, axis: int
+) -> tuple[jax.Array, jax.Array]:
+    """Absmax-scale float32 ``blocked`` along ``axis`` (one block) to native
+    ``float4_e2m1fn``: scale = absmax / 6 (fp32, kept as a size-1 axis),
+    multiply by its reciprocal (0 for an all-zero block), clip, cast. The
+    K-major and N-major quantizers share it so their bytes cannot drift."""
+    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+    abs_max = jnp.max(jnp.abs(blocked), axis=axis, keepdims=True)
+    scale = abs_max / fp4_max
+    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
+        jnp.float4_e2m1fn
+    )
+    return quantized, scale.astype(jnp.float32)
+
+
 def quantize_to_native_fp4_kmajor(
     w: jax.Array, block: int, pack: bool = True
 ) -> tuple[jax.Array, jax.Array]:
@@ -175,16 +192,9 @@ def quantize_to_native_fp4_kmajor(
     blocked = w.astype(jnp.float32).reshape(
         *w.shape[:-2], num_blocks, block, w.shape[-1]
     )
-    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
-    abs_max = jnp.max(jnp.abs(blocked), axis=-2, keepdims=True)
-    scale = abs_max / fp4_max
-    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
-    quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(
-        jnp.float4_e2m1fn
-    )
+    quantized, scale = _quantize_blocks_to_fp4(blocked, axis=-2)
     quantized = quantized.reshape(*w.shape[:-2], size_k, w.shape[-1])  # [..., K, N]
-
-    scale = scale.astype(jnp.float32)  # [..., num_blocks, 1, N]
+    # scale: [..., num_blocks, 1, N]
     if not pack:
         return quantized, scale
 
@@ -195,6 +205,43 @@ def quantize_to_native_fp4_kmajor(
     packed = jax.lax.bitcast_convert_type(pairs, jnp.uint8)  # [..., K/2, N]
 
     return packed, scale
+
+
+def quantize_nmajor_to_packed_fp4_kmajor(
+    w: jax.Array, block: int
+) -> tuple[jax.Array, jax.Array]:
+    """``quantize_to_native_fp4_kmajor(swapaxes(w, -1, -2), block)`` for an
+    N-major float weight ``[..., N, K]``, without transposing the float input.
+
+    Quantizes along K in the input layout, packs pairs along K to uint8
+    ``[..., N, K/2]`` and transposes only the packed bytes to ``[..., K/2, N]``.
+    Returns the same packed weight and fp32 scale ``[..., K/block, 1, N]``,
+    bit for bit: the per-element math and the pair order in each byte match.
+    """
+    size_n, size_k = w.shape[-2], w.shape[-1]
+    num_blocks = size_k // block
+    blocked = w.astype(jnp.float32).reshape(*w.shape[:-1], num_blocks, block)
+    quantized, scale = _quantize_blocks_to_fp4(blocked, axis=-1)
+    pairs = quantized.reshape(*w.shape[:-1], size_k // 2, 2)  # [..., N, K/2, 2]
+    packed = jax.lax.bitcast_convert_type(pairs, jnp.uint8)  # [..., N, K/2]
+    packed = jnp.swapaxes(packed, -1, -2)  # [..., K/2, N]
+    scale = jnp.swapaxes(scale.reshape(*w.shape[:-2], size_n, num_blocks), -1, -2)
+    return packed, jnp.expand_dims(scale, -2)
+
+
+def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
+    """Inverse of the packing in ``quantize_to_native_fp4_kmajor(pack=True)``.
+
+    uint8 ``[..., K/2, N]`` (two e2m1 values per byte along K) -> native
+    ``float4_e2m1fn`` ``[..., K, N]``. Lets a caller join packed chunks with a
+    uint8 concatenation, which torch supports on TPU where a
+    ``float4_e2m1fn_x2`` one is not, and unpack once.
+    """
+    pairs = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
+    pairs = jnp.swapaxes(pairs, -1, -2)  # [..., K/2, 2, N]
+    return pairs.reshape(
+        *w_packed.shape[:-2], w_packed.shape[-2] * 2, w_packed.shape[-1]
+    )
 
 
 def gmm_wrapper(
@@ -208,6 +255,7 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    rhs_global_scale=None,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -228,6 +276,7 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=rhs_global_scale,
     )
 
 
@@ -342,12 +391,12 @@ def prepare_routed_gmm_inputs(
     """Prepare the local-only routing layout using already-local expert ids.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
-    routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
-    number of valid prefix rows), rows at index ``>= row_info[0]`` are padding,
-    and real rows keep stock dispatch even if a routing weight is zero. Without
-    ``row_info`` (FP8 / MXFP4 MoE), the caller zeroed the padded rows' routing
-    weights and routes whose weight is zero are dropped. ``row_info`` is
-    ignored without ``skip_padded_tokens``.
+    routes. With ``row_info`` (BF16 MoE: a 1-D boolean padding mask of length
+    ``num_tokens_local`` where ``True`` marks a padded row), padded rows are
+    dropped by mask and real rows keep stock dispatch even if a routing weight
+    is zero. Without ``row_info`` (FP8 / MXFP4 MoE), the caller zeroed the
+    padded rows' routing weights and routes whose weight is zero are dropped.
+    ``row_info`` is ignored without ``skip_padded_tokens``.
 
     For non-EP runs `topk_indices_local` is always non-negative, so without
     ``skip_padded_tokens`` the valid-mask path computed below is a no-op
@@ -362,8 +411,13 @@ def prepare_routed_gmm_inputs(
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
 
     if skip_padded_tokens and row_info is not None:
-        valid_mask = (topk_indices_flat >= 0) & (
-            token_indices_flat < row_info.reshape(-1)[0]
+        is_padding = row_info.reshape(-1)
+        assert is_padding.shape[0] == num_tokens_local, (
+            f"row_info length ({is_padding.shape[0]}) != num_tokens "
+            f"({num_tokens_local})"
+        )
+        valid_mask = (topk_indices_flat >= 0) & (~is_padding.astype(jnp.bool_)).repeat(
+            topk
         )
     elif skip_padded_tokens:
         # Padded tokens keep their selected expert ids, but carry zero
@@ -520,6 +574,8 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -541,6 +597,7 @@ def moe_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w1_global_scale,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -558,6 +615,7 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w2_global_scale,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -752,6 +810,8 @@ def fused_moe_func(
     topk_ids: jax.Array,
     experts_start: jax.Array | None = None,
     row_info: jax.Array | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -784,13 +844,32 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    For NVFP4 compact block scales, ``w1_scale`` / ``w2_scale`` may be 3D
+    ``uint8`` (bitcast ``float8_e4m3fn``) with shape ``[E, K // block, N]``,
+    paired with required FP32 ``w1_global_scale`` / ``w2_global_scale`` of
+    shape ``[E, 1, N]`` forwarded to ``gmm_v2(..., rhs_global_scale=...)``.
     """
 
-    # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
-    # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
+    # Compact 3D uint8 E4M3 block scales require their paired FP32 global scales.
+    for name, scale, gscale in (
+        ("w1_scale", w1_scale, w1_global_scale),
+        ("w2_scale", w2_scale, w2_global_scale),
+    ):
+        if (
+            scale is not None
+            and scale.ndim == 3
+            and scale.dtype == jnp.uint8
+            and gscale is None
+        ):
+            raise ValueError(
+                f"Compact 3D uint8 {name} requires its corresponding global scale."
+            )
+    # Convert 3D non-compact scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
+    # expected by gmm_v2; preserve compact 3D uint8 E4M3 scales.
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
@@ -828,13 +907,15 @@ def fused_moe_func(
 
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.
-    # The row-count filter (``row_info``) is implemented only in the routed
+    # The row-mask filter (``row_info``) is implemented only in the routed
     # path below; BF16 does not reach the dense-expert kernel today (it admits
     # FP8 weights only), and the first condition keeps it that way if that
     # changes.
     if (
         row_info is None
         and not return_rows
+        and w1_global_scale is None
+        and w2_global_scale is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -875,6 +956,11 @@ def fused_moe_func(
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
+        if w1_global_scale is not None or w2_global_scale is not None:
+            raise NotImplementedError(
+                "fused_moe_func does not support return_rows=True with "
+                "w1_global_scale or w2_global_scale."
+            )
         rows = moe_gmm_rows(
             x,
             w1,
@@ -912,5 +998,7 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
     )
     return x[:num_tokens, :hidden_size]

@@ -31,15 +31,15 @@ def _cdiv(x, y):
     return (x + y - 1) // y
 
 
-# TODO(chengjiyao): try unrolling the loop instead of using pallas_call grid
-# TODO(chengjiyao): try m tiling
-# TODO(chengjiyao): try using [bm, bk] and [bk, bn] scratches memory shape for
+# TODO: try unrolling the loop instead of using pallas_call grid
+# TODO: try m tiling
+# TODO: try using [bm, bk] and [bk, bn] scratches memory shape for
 # large bm
-# TODO(chengjiyao): try splitting to two parts when n_per_device is large:
+# TODO: try splitting to two parts when n_per_device is large:
 # output_0, gatherd_x = ag-matmul(x, y_0)
 # output_1 = matmul(gatherd_x, y_1)
 # output = concat(output_0, output_1)
-# TODO(chengjiyao): investigate the register spilling
+# TODO: investigate the register spilling
 def _all_gather_kernel(
     # Inputs
     x_hbm_ref,  # [m_per_device, k]
@@ -321,7 +321,7 @@ def _all_gather_kernel(
                     preferred_element_type=jnp.float32,
                 ).astype(x_vmem_scratch_ref.dtype)
         else:
-            # TODO(chengjiyao): optimize the vstore
+            # TODO: optimize the vstore
             if rhs_transpose:
                 lhs = x_vmem_scratch_ref.at[x_vmem_working_slot, :, k_slice][...]
                 rhs = y_vmem_scratch_ref.at[n_slice, k_slice][...]
@@ -347,8 +347,7 @@ def _all_gather_kernel(
                 o_vmem_scratch_ref.at[o_receiving_slot][...] = acc_vmem_scratch_ref[
                     ...
                 ].astype(x_vmem_scratch_ref.dtype)
-                # TODO(chengjiyao): based on the kyuyeunk' suggestion:
-                # this logic can be more optimized. right now it does this.
+                # TODO: this logic can be more optimized. right now it does this.
                 # line 316 performs dot
                 # line 316 loads from acc_vmem_scartch_ref
                 # line 316 adds resulting dot with acc_vmem_scratch_ref
@@ -408,7 +407,7 @@ def _all_gather_kernel(
         _start_or_wait_copy(o_right_local_copy_op, wait)
 
     ### ------- Kernel start ------- ###
-    # TODO(chengjiyao): explore a fine-grained way to do the waits and signal
+    # TODO: explore a fine-grained way to do the waits and signal
 
     debug_print(
         "===== starting a grid, outer_step={}, bn_i={}, bk_i={} =====",
@@ -538,7 +537,7 @@ def _all_gather_kernel(
     ### ------- Kernel end ------- ###
 
 
-# FIXME(chengjiyao): make it accurate for the cases of quantization
+# FIXME: make it accurate for the cases of quantization
 def get_vmem_estimate_bytes(
     m,
     n,
