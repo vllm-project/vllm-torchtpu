@@ -162,8 +162,6 @@ def test_fp8_attention_unsupported_kv_dtype_returns_none(kv_cache_dtype: str) ->
 
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8_e4m3", "auto"])
 def test_fp8_attention_dummy_load(kv_cache_dtype: str) -> None:
-    from types import SimpleNamespace
-
     from vllm.config.load import LoadConfig
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 

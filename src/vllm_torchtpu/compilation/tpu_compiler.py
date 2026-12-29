@@ -45,7 +45,7 @@ import vllm.envs as vllm_envs
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch_tpu._internal.compile._backend import TpuBackend
 from vllm.compilation.compiler_interface import CompilerInterface
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.utils import CompileFactors, Range, hash_config
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, utils
@@ -657,7 +657,6 @@ def compute_tpu_compilation_hash(
     # RPA kernels bind q/k/v scales as static args; hash non-unit scales (leaving
     # uncalibrated 1.0 runs unchanged) so dummy/calibrated loads do not collide.
     if vllm_config.compilation_config.static_forward_context:
-        from vllm.config import get_layers_from_vllm_config
         from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
         kv_scales = [
