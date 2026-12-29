@@ -51,19 +51,31 @@ def default_sampler_variant(
 ) -> str:
     """The sampler variant a batch of requests that all keep the default
     sampling params ``defaults`` (ModelConfig.get_diff_sampling_param) picks,
-    with speculative decoding on. Mirrors SamplingParams (greedy drops top-k
-    and top-p), InputBatch.add_request (top-k is set only for
-    0 < top_k < vocab_size, top-p for top_p < 1) and the runner's three
-    variant choices."""
-    temperature = defaults.get("temperature", 1.0)
+    with speculative decoding on. SamplingParams decides greedy (which drops
+    top-k and top-p), InputBatch.add_request sets top-k only for
+    0 < top_k < vocab_size (else the row holds vocab_size) and top-p for
+    top_p < 1, and the runner's own gates (`select_topk_candidates`,
+    `should_apply_top_k_top_p`) pick the variant."""
+    import torch
+    from vllm.sampling_params import SamplingParams, SamplingType
+
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+        select_topk_candidates,
+        should_apply_top_k_top_p,
+    )
+
+    temperature = defaults.get("temperature")
     top_k = defaults.get("top_k") or 0
     top_p = defaults.get("top_p", 1.0)
-    if temperature is not None and temperature < 1e-5:
-        return "no_topk_topp"
+    if temperature is not None:
+        greedy = SamplingParams(temperature=temperature).sampling_type
+        if greedy == SamplingType.GREEDY:
+            return sampler_variant_name(0, False, False)
     has_top_k = 0 < top_k < vocab_size
     has_top_p = top_p is not None and top_p < 1
-    if not has_top_k:
-        return "top_p" if has_top_p else "no_topk_topp"
-    if candidate_blocks and 1 <= top_k <= candidate_blocks // 2:
-        return "topk_candidates"
-    return "full"
+    candidates = select_topk_candidates(
+        torch.tensor([top_k if has_top_k else vocab_size]), candidate_blocks, False
+    )
+    return sampler_variant_name(
+        candidates, should_apply_top_k_top_p(not has_top_k, not has_top_p), has_top_k
+    )
