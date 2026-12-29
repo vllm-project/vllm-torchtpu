@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
+    DEFAULT_POOLED_GDN_SSM_STATE_DTYPE,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
     pooled_gdn_ssm_state_bytes,
@@ -156,6 +157,8 @@ def _build_fused_core(
     eps: float,
     num_spec_tokens: int = 0,
     beta_scale: float = 1.0,
+    paged_state_shape: tuple[int, int, int] | None = None,
+    paged_state_dtypes: tuple[jnp.dtype, jnp.dtype] | None = None,
 ):
     """The same op, on the fused conv1d + GDN v3 kernel.
 
@@ -167,6 +170,11 @@ def _build_fused_core(
 
     Only `_gated_output_norm` stays outside, since the fused kernel has no
     notion of the output gate.
+
+    With `paged_state_shape` (the recurrent state's `(H, D, V)`) and
+    `paged_state_dtypes` (conv, recurrent), the two state operands are uint32
+    pool pages holding each state from row 0, which the kernel reads and
+    writes in place through `state_indices`.
     """
 
     def fused_core(
@@ -187,12 +195,19 @@ def _build_fused_core(
         window_distribution: jax.Array | None = None,
         slot_read_offsets: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        abi_state = recurrent_state
+        state_dtypes = {}
+        if paged_state_shape is not None:
+            assert paged_state_dtypes is not None
+            abi_state = jax.ShapeDtypeStruct((0, *paged_state_shape), jnp.float32)
+            conv_dtype, recurrent_dtype = paged_state_dtypes
+            state_dtypes = dict(conv_dtype=conv_dtype, recurrent_dtype=recurrent_dtype)
         num_tokens, _, num_heads, head_dim, head_v_dim = _check_kda_abi(
             mixed_qkv,
             raw_gate,
             beta,
             output_gate,
-            recurrent_state,
+            abi_state,
             a_log,
             dt_bias,
             norm_weight,
@@ -227,6 +242,7 @@ def _build_fused_core(
                 b=beta,
                 a=raw_gate,
                 states=(conv_in, rec_in),
+                **state_dtypes,
                 conv_weight=conv_weight_flat,
                 # Kimi's short convolution is bias-free.
                 conv_bias=None,
@@ -402,6 +418,9 @@ def _pooled_kda_core(
 ) -> tuple[jax.Array, ...]:
     """Run the fused KDA kernel on state gathered from the unified pool.
 
+    A split pool whose uint32 owners hold each state from row 0 is not
+    gathered: the kernel addresses the owners in place.
+
     With `conv_pool` (the GLM-5.3 dsa pool), the SSM state is read from rows
     `[0, ssm_tokens)` of `pool` and the conv state from rows
     `[0, ceil(conv_bytes / row_bytes))` of `conv_pool`; both are indexed by
@@ -503,6 +522,50 @@ def _pooled_kda_core(
             "KDA state regions exceed the pool block: "
             f"{layout.required_tokens} > {manager_rows}"
         )
+
+    # The split pool keeps each state from row 0 of a uint32 page in the
+    # kernel's own layout, so the fused kernel addresses the pages in place:
+    # no gather, staging copy or scatter per step. Verify windows and
+    # rank-sharded conv rows go through the gather below (`split` is always 1
+    # with a conv pool; the check guards the page addressing). Programs with
+    # more tokens than requests (prefill/mixed) also keep the gather: with the
+    # in-place path in the 8192-token GLM-5.3 step, the DSA indexer's dense
+    # logits kernel ran 1.9x slower (same kernel, same inputs; cause not found).
+    if (
+        conv_pool is not None
+        and not num_spec_tokens
+        and mixed_qkv.shape[0] <= num_reqs
+        and split == 1
+        and conv_shard_heads in (None, num_heads)
+        and pool.dtype == conv_pool.dtype == jnp.uint32
+        and pool.ndim == conv_pool.ndim == 3
+        and pool.shape[-1] == head_dim
+    ):
+        ssm_dtype = jnp.dtype(DEFAULT_POOLED_GDN_SSM_STATE_DTYPE.removeprefix("torch."))
+        fused_core = _build_fused_core(
+            lower_bound,
+            eps,
+            paged_state_shape=(num_heads, head_dim, head_dim),
+            paged_state_dtypes=(conv_dtype, ssm_dtype),
+        )
+        output, new_conv_pool, new_pool = fused_core(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            output_gate,
+            conv_pool,
+            pool,
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            distribution,
+            window_distribution,
+        )
+        return output, new_pool, new_conv_pool
 
     # SSM region [0, ssm_tokens): f32 view with one head_dim-wide lane group
     # per typed row, so the leading H * D rows are exactly the state.

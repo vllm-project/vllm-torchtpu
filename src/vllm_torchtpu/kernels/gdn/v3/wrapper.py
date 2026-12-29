@@ -390,6 +390,11 @@ def fused_conv1d_gdn(
             d_k, d_v]. The first slot is a null block used for padded or invalid
             tokens. It may contain garbage data if it is a first invocation of a
             sequence. None when `state_source` carries the states.
+            `states` is `(conv_state, recurrent_state)`, the unified pool, or
+            a pair of uint32 pool pages `[num_blocks, rows, num_lanes]`
+            holding each state from row 0 (dtypes from `conv_dtype` and
+            `recurrent_dtype`), which the kernel addresses in place through
+            `state_indices`. The uint32 dtype of both is what selects pages.
         conv_weight: Convolution weight tensor of shape [kernel_size - 1, dim_size].
         conv_bias: Optional convolution bias tensor of shape [dim_size].
         a_log: a_log tensor of shape [n_v].
@@ -467,10 +472,17 @@ def fused_conv1d_gdn(
     act_out_dtype = qkv.dtype
 
     is_shared = isinstance(states, jax.Array)
+    is_paged = not is_shared and all(
+        jnp.dtype(state.dtype) == jnp.uint32 for state in states
+    )
     if is_shared:
         state_packing = 4 // states.dtype.itemsize
         # Ensure compact layout is used.
         assert states.shape[-2] == state_packing
+        assert conv_dtype is not None
+        assert recurrent_dtype is not None
+    elif is_paged:
+        assert len(states) == 2
         assert conv_dtype is not None
         assert recurrent_dtype is not None
     else:
@@ -567,6 +579,22 @@ def fused_conv1d_gdn(
         raise NotImplementedError(
             f"The unified KV pool requires d_v == {num_lanes}; got d_v={d_v}."
         )
+    if is_paged:
+        # Pages are addressed in the same lane-row granules as the unified
+        # pool, so each state must start at row 0 and fit in one page.
+        if d_v != num_lanes:
+            raise NotImplementedError(
+                f"Paged states require d_v == {num_lanes}; got d_v={d_v}."
+            )
+        conv_words = (kernel_size - 1) * dim * jnp.dtype(conv_dtype).itemsize // 4
+        recurrent_words = n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize // 4
+        for page, words in zip(states, (conv_words, recurrent_words)):
+            if page.ndim != 3 or page.shape[-1] != num_lanes:
+                raise ValueError(f"State pages must be [blocks, rows, {num_lanes}]")
+            if page.shape[1] * num_lanes < words:
+                raise ValueError(
+                    f"A {page.shape[1]}-row page cannot hold a {words}-word state"
+                )
     # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
     # bitcast; the full-row granule for d_v > num_lanes is only exercised for
     # fp32 states.
@@ -591,7 +619,7 @@ def fused_conv1d_gdn(
             d_k=d_k,
             d_v=d_v,
             kernel_size=kernel_size,
-            conv_state_dim_size=dim if is_shared else states[0].shape[-1],
+            conv_state_dim_size=dim if is_shared or is_paged else states[0].shape[-1],
             act_out_dtype=act_out_dtype,
             recurrent_state_dtype=recurrent_dtype,
             num_lanes=num_lanes,
@@ -661,7 +689,7 @@ def fused_conv1d_gdn(
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
     recurrent_state_shape = None
-    if not is_shared:
+    if not is_shared and not is_paged:
         conv_state_shape = states[0].shape
         rec_state = states[1]
         if jnp.dtype(recurrent_dtype) == jnp.bfloat16:
