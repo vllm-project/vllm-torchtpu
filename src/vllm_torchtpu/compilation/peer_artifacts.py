@@ -490,8 +490,8 @@ def link_artifact(src: str, dst: str) -> bool:
         with contextlib.suppress(OSError):
             os.remove(tmp)
         src_fp = src + FP_SUFFIX
+        dst_fp = dst + FP_SUFFIX
         if os.path.exists(src_fp):
-            dst_fp = dst + FP_SUFFIX
             fp_tmp = f"{dst_fp}.{uuid.uuid4().hex}.tmp"
             try:
                 try:
@@ -511,6 +511,9 @@ def link_artifact(src: str, dst: str) -> bool:
                     os.remove(fp_tmp)
                 with contextlib.suppress(OSError):
                     os.remove(dst_fp)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(dst_fp)
         return True
     except Exception as e:
         logger.warning("[TpuCompilerAdaptor] Could not link %s to %s: %s", src, dst, e)

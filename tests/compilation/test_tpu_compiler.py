@@ -2366,6 +2366,73 @@ class TestTpuCompilerCache:
         with open(failed_marker) as f:
             assert f.read() == fp_b
 
+    def test_link_artifact_missing_src_fp_removes_stale_dst_fp(self, tmp_path):
+        """When linking `src` without `.fp` over an existing `dst`, remove
+        any stale `dst + .fp` so peers do not mismatch the old fingerprint."""
+        from vllm_torchtpu.compilation import peer_artifacts
+
+        src = tmp_path / "store" / "bucket_a"
+        dst = tmp_path / "rank1" / "bucket_a"
+        src.parent.mkdir(parents=True)
+        dst.parent.mkdir(parents=True)
+        src.write_bytes(b"new-payload")
+        dst.write_bytes(b"old-payload")
+        dst_fp = tmp_path / "rank1" / ("bucket_a" + peer_artifacts.FP_SUFFIX)
+        dst_fp.write_text("stale-fp")
+
+        assert peer_artifacts.link_artifact(str(src), str(dst)) is True
+        assert dst.read_bytes() == b"new-payload"
+        assert not dst_fp.exists()
+
+    def test_peer_replay_link_fp_failure_removes_stale_fp_and_skips_peer_fp(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """If linking `.fp` fails during peer replay over a different colliding
+        variant, warn, drop the stale `save_path + .fp`, and do not link
+        `peer_fp` under the replayed fingerprint."""
+        import copy
+        import logging
+
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+
+        (r0, r1), compile, _, _ = self._peer_compilers(tmp_path, monkeypatch, n=2)
+        graph_a = torch.fx.symbolic_trace(lambda x: x + 1)
+        graph_b = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
+
+        compile(r0, graph=graph_b)
+        compile(r1, graph=graph_a)
+
+        assert r1.cache_dir is not None
+        key = "artifact_bucket"
+        r1_main_path = os.path.join(r1.cache_dir, key)
+        r1_fp_path = r1_main_path + peer_artifacts.FP_SUFFIX
+        assert os.path.exists(r1_fp_path)
+
+        wrapped_b, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_b))
+        fp_b = tpu_compiler._graph_fingerprint(wrapped_b)
+        r1_peer_fp_b = peer_artifacts.peer_fp_path(r1.cache_dir, key, fp_b)
+        assert r1_peer_fp_b is not None
+
+        orig_replace = os.replace
+
+        def fail_fp_replace(src, dst):
+            if os.fspath(dst) == r1_fp_path:
+                raise OSError("disk full")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(peer_artifacts.os, "replace", fail_fp_replace)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            fn, handle = compile(r1, graph=graph_b)
+
+        assert handle is not None
+        assert fn() == "entry-from-rank-0"
+        assert "Failed to link fingerprint sidecar" in caplog.text
+        assert not os.path.exists(r1_fp_path)
+        assert not os.path.exists(r1_peer_fp_b)
+
     @pytest.mark.parametrize("peer_replay", ["1", None])
     def test_load_refuses_another_ranks_rank_dependent_artifact(
         self, tmp_path, monkeypatch, peer_replay
