@@ -1739,8 +1739,8 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, group_stand_ins
     ):
         """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
-        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
-        of waiting until the deadline."""
+        also cannot save, subgroup "7" waiters exit via
+        `peer_artifacts.owner_failed` instead of waiting until the deadline."""
         import threading
         import time
 

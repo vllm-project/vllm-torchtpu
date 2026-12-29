@@ -90,7 +90,9 @@ class TpuCompilationHandle:
 _tpu_backend = TpuBackend()
 
 _PEER_POLL_S = peer_artifacts.DEFAULT_PEER_POLL_S
-# Re-exported for `__init__.py`, `peer_replay.py`, and existing test monkeypatches.
+# `_FP_SUFFIX` is read in this module; `wait_for_peer_artifact` is used by
+# `__init__.py` and `peer_replay.py`; `_PROCESS_START`, `_peer_wait`, and
+# `_PEER_POLL_S` are kept for existing test monkeypatches.
 _FP_SUFFIX = peer_artifacts.FP_SUFFIX
 _PROCESS_START = peer_artifacts.PROCESS_START
 
@@ -1190,7 +1192,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
-    # Kept for peer_replay.py, existing test monkeypatches, and stacked #5211.
+    # Compatibility shims kept for peer_replay.py, existing test
+    # monkeypatches, and stacked peer-replay follow-ups (covers the 5 methods
+    # below).
     @staticmethod
     def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
         """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
