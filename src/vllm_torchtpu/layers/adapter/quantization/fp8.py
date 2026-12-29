@@ -1220,14 +1220,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
         from vllm_torchtpu.layers.adapter.routing_moe import (
+            ROUTING_MOE_DQ_OP_ATTR,
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe,
+            prebuild_routing_moe_dequant,
         )
 
         setattr(
             self,
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe(layer, activation=activation_str),
+        )
+        orig_hidden = (
+            int(layer.w13_weight.shape[1]) if layer.w13_weight.ndim == 3 else 0
+        )
+        setattr(
+            self,
+            ROUTING_MOE_DQ_OP_ATTR,
+            prebuild_routing_moe_dequant(
+                layer, activation=activation_str, hidden_size=orig_hidden
+            ),
         )
 
     def apply_monolithic(
@@ -1292,11 +1304,30 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
         from vllm_torchtpu.layers.adapter.routing_moe import (
+            _ACTIVE_MOE_PREQUANT,
+            ROUTING_MOE_DQ_OP_ATTR,
             routing_moe,
+            routing_moe_dequant,
             routing_moe_supported,
         )
 
         if routing_moe_supported(self):
+            if (
+                _ACTIVE_MOE_PREQUANT
+                and getattr(self, ROUTING_MOE_DQ_OP_ATTR, None) is not None
+            ):
+                x_q, x_scale = _ACTIVE_MOE_PREQUANT[-1]
+                topk_weights, topk_ids = moe_routing.route(
+                    layer,
+                    x,
+                    router_logits,
+                    input_ids,
+                    topk_weights_float32=self._tpu_topk_weights_float32,
+                    weights_dtype=torch.bfloat16,
+                )
+                return routing_moe_dequant(
+                    self, layer, x_q, x_scale, topk_weights, topk_ids
+                )
             # The shared router picks the experts; the op takes this rank's
             # tokens and returns this rank's tokens.
             topk_weights, topk_ids = moe_routing.route(
