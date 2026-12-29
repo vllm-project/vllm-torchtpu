@@ -26,6 +26,7 @@ supplied).
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -572,9 +573,10 @@ def _validate_and_invert_orig_to_new_regex(
         )
     try:
         # vLLM's WeightsMapper compiles orig_to_new_regex with the `regex` package.
-        import regex
-
-        pattern_types: tuple[type[Any], ...] = (re.Pattern, regex.Pattern)
+        # Load via importlib so pre-commit pyrefly (without `regex` installed)
+        # does not raise missing-import.
+        regex_mod = importlib.import_module("regex")
+        pattern_types: tuple[type[Any], ...] = (re.Pattern, regex_mod.Pattern)
     except ImportError:
         pattern_types = (re.Pattern,)
     base_model = getattr(model, "model", None)

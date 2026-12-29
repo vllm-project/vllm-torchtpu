@@ -387,7 +387,6 @@ def test_gdn_planner_matches_existing_adapter(monkeypatch, tp, ssm_dtype):
 def test_experimental_gdn_get_kv_cache_config_localizes_for_pcp(monkeypatch):
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
-    from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
     from vllm_torchtpu.models.qwen4_exp.experimental.ops.gdn_attention_op import (
         VllmGatedDeltaNetAttention,
     )
@@ -438,9 +437,6 @@ def test_experimental_gdn_get_kv_cache_config_localizes_for_pcp(monkeypatch):
     layer.head_k_dim = t.linear_key_head_dim
     layer.head_v_dim = t.linear_value_head_dim
     layer.conv_kernel_size = t.linear_conv_kernel_dim
-    layer.tp_head_geometry = derive_gdn_head_geometry(
-        layer.num_k_heads, layer.num_v_heads, parallel_size=1
-    )
 
     full_cfg = layer.get_kv_cache_config(vcfg_pcp1)
     local_cfg = layer.get_kv_cache_config(vcfg_pcp8)

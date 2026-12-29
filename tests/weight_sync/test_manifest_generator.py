@@ -976,11 +976,12 @@ def test_transformers_backend_mapper_and_tp_aware_rmsnorm() -> None:
         generate_manifest(m_conflict)
 
     # Non-pattern objects with a `.pattern` attribute fail closed.
+    class _FakePattern:
+        pattern = r"^model\.(.+\.)*(lm_head.+)"
+
     m_fake_pat = Qwen2ForCausalLM()
     m_fake_pat.hf_to_vllm_mapper = SimpleNamespace(
-        orig_to_new_regex={
-            SimpleNamespace(pattern=r"^model\.(.+\.)*(lm_head.+)"): r"\2"
-        }
+        orig_to_new_regex={_FakePattern(): r"\2"}
     )
     with pytest.raises(NotImplementedError, match="orig_to_new_regex"):
         generate_manifest(m_fake_pat)
