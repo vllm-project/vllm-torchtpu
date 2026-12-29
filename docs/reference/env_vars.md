@@ -161,7 +161,7 @@ A model directory can turn `tpu_cpu_pinning` on by default for its architectures
 
 ### Fused gated-MLP FP8 (`additional_config`)
 
-`--additional-config '{"tpu_fused_gated_mlp_fp8": true}'` (default `false`) fuses gated-MLP activation (`GeluAndMul(approximate="tanh")` / `SiluAndMul`) with dynamic per-row FP8 activation quantization in a single Pallas kernel ahead of per-channel or per-tensor FP8 `down_proj` on TPU v7x for allowlisted dense MLPs (`Gemma4MLP` on `Gemma4ForCausalLM`, buckets `>= 128` tokens and `> TPU_FP8_LINEAR_W8A16_MAX_ROWS`; excludes `draft_model.*` layers). A non-bool value raises `ValueError`. Off by default until `TP=2, DP=4` evals and `TP>=4` performance are validated.
+`--additional-config '{"tpu_fused_gated_mlp_fp8": true}'` (default `false`), Gemma 4 (`model_type="gemma4_text"`) on TPU v7x only, fuses gated-MLP activation (`GeluAndMul(approximate="tanh")` / `SiluAndMul`) with dynamic per-row FP8 activation quantization in one Pallas kernel ahead of per-channel or per-tensor FP8 `down_proj` for padded buckets of at least 128 rows (`> TPU_FP8_LINEAR_W8A16_MAX_ROWS`). A non-bool value fails at startup. Block-scaled FP8 weights, non-FP8 weights, unflipped weights, LoRA (`lora_config` or LoRA-wrapped `down_proj`), `VLLM_BATCH_INVARIANT=1`, speculative drafters, non-Gemma 4 models, and non-v7x chips log a warning and stay unfused. With `tpu_dense_sequence_parallel`, `gemma4_patch._mlp_partial_sum` bypasses the patched forward on SP buckets while non-SP buckets still fuse. Output is close to, but not bit-identical with, the unfused path (including across the `M=128` threshold). Off by default pending full TP/DP evals and nightly CI validation (#5221).
 
 ### Dense sequence parallelism
 

@@ -170,6 +170,10 @@ ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 # `norm.forward_native` + `quantized_matmul` on non-TPU / non-bf16 inputs).
 FUSED_RMSNORM_FP8_ATTR = "_tpu_fused_rmsnorm_fp8"
 
+# Marks an FP8 `down_proj` paired by `layers/adapter/gated_mlp_fp8.arm_mlp` to
+# fuse the gated activation and dynamic FP8 quant when input width is `2 * K`.
+FUSED_GATED_MLP_FP8_ATTR = "_tpu_fused_gated_mlp_fp8"
+
 
 def _dequantize_fp8_linear(
     weight: torch.Tensor,
@@ -1838,8 +1842,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
             fused_rmsnorm = getattr(layer, FUSED_RMSNORM_FP8_ATTR, None)
+            fused_gated_mlp = getattr(layer, FUSED_GATED_MLP_FP8_ATTR, None)
             if fused_rmsnorm is not None:
                 out = fused_rmsnorm(x, weight, layer.weight_scale, self.w8a16_max_rows)
+            elif fused_gated_mlp is not None and x.shape[-1] == 2 * weight.shape[0]:
+                out = fused_gated_mlp(
+                    x, weight, layer.weight_scale, self.w8a16_max_rows
+                )
             else:
                 fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
                 if fence is not None:

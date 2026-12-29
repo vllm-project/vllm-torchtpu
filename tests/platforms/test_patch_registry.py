@@ -295,9 +295,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_rmsnorm_entry.model_config is True
     assert gemma4_rmsnorm_entry.vllm_config is True
     gemma4_gated_mlp_entry = next(
-        p
-        for p in reg.PATCHES
-        if p.target.endswith(":maybe_patch_gemma4_gated_mlp_fp8")
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_gated_mlp_fp8")
     )
     assert gemma4_gated_mlp_entry.target.startswith("vllm_torchtpu.models.gemma4.")
     assert gemma4_gated_mlp_entry.model_config is True
