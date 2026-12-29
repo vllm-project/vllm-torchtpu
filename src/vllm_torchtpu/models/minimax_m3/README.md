@@ -24,10 +24,13 @@ change any supported configuration):
   indexer, selection, DCP candidate merge, 4-bit caches, cache writes).
 - `experimental/ops/`: Torch-to-JAX custom op bridges scoped to `minimax_m3`.
 - `experimental/kernels/dcp_draft_attention.py` and
-  `experimental/ops/dcp_draft_attention.py` hold the DCP-sharded
-  sliding-window attention of the DSpark drafter. Caller: the drafter's
-  `MiniMaxDraftDcpAttention` (#3136). They are removed if #3136 drops the
-  DCP-sharded draft KV. Sizing: with `kv_head_replicas == 1` each rank stores
+  `experimental/ops/dcp_draft_attention.py` hold a DCP-sharded
+  sliding-window attention for the DSpark drafter. Nothing in the tier calls
+  them yet: the follow-up that shards the draft KV over DCP adds the caller,
+  and they are removed if that follow-up is dropped. The drafter's DCP
+  attention today is `draft_dcp.MiniMaxCpDraftAttention` (from
+  `dspark.make_draft_dcp_attention`), built on `experimental/cp_draft_attention.py`.
+  Sizing of the sharded form: with `kv_head_replicas == 1` each rank stores
   all `dcp` KV heads of its group for `1/dcp` of the tokens, as many K/V
   pairs as an unsharded cache of its own head.
 - `experimental/hooks.py`: the vLLM config hook (block size, KV cache dtype,
