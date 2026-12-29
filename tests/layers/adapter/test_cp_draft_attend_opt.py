@@ -198,6 +198,32 @@ def test_many_requests_bitwise(raw):
         np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_trimmed_block_bitwise(raw):
+    """Requests past the window at dcp 2 skip their uncached last page
+    (`trim_ok`), 3 per step in one block, with a short-context and an empty
+    request between them: the outputs of today's kernel."""
+    dcp, window = 2, 1024
+    ctx = [3000, 4100, 2049, 9000, 1500, 5000, 0, 6001, 1100, 7777, 30, 2500]
+    ctx = (ctx * 2)[: cda._ATTEND_GROUP3_MIN_REQS + 3]
+    q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
+    rank = 1
+    cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)
+    kw = dict(head_ranks=head_ranks, max_query_len=Q_BLOCK, sliding_window=window,
+              sm_scale=0.0883883, dcp=dcp, rank=jnp.int32(rank), interpret=True,
+              uniform_blocks=True, raw=raw, k_scale=0.75, v_scale=1.25)
+    ref = cda.attend_cached(q, cache, seq_lens, tables, cu_q, **kw)
+    got = cda.attend_cached(q, cache, seq_lens, tables, cu_q,
+                            opt=frozenset({"pagemask", "pf3"}), **kw)
+    live = len(ctx) * Q_BLOCK
+    for a, b in zip(ref, got):
+        a, b = np.asarray(a.astype(jnp.float32)), np.asarray(b.astype(jnp.float32))
+        if a.shape[0] == q.shape[0]:
+            a, b = a[:live], b[:live]
+        assert not np.isnan(a).any()
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
 def test_attend_opt_env(monkeypatch):
     monkeypatch.setenv("TPU_DRAFT_ATTEND_OPT", "pagemask+bogus,pf3")
     assert cda.attend_opt() == frozenset({"pagemask", "pf3"})

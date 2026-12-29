@@ -58,6 +58,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -1053,6 +1054,22 @@ def _attend_step(
     # (`mask_values`). The rows before it are a multiple of 32: 8-bit
     # tiles.
     tail = keys - max(keys - 2 * page_rows - 1, 0) // 32 * 32
+    # A request whose last page holds no cached key and whose rows
+    # [page_rows, bare_end) are visible to all of its q_block tokens
+    # (`trim_ok`; every live request at the served geometry) attends the
+    # first num_cols - 1 pages and selects only the scores outside those
+    # rows: the dropped keys' probabilities are exactly 0, so the sums
+    # and the PV accumulate the same terms in the same order.
+    kept = keys - page_rows
+    bare_end = (keys - tail) // 128 * 128
+    trim = (
+        "pagemask" in opt
+        and num_cols > 2
+        and page_rows % 128 == 0
+        and page_rows < bare_end <= kept
+        and q_block <= sliding_window - 1
+        and "x_nobias" not in opt
+    )
 
     def cached_rows(r):
         """Per half, the window's first rows holding cached keys."""
@@ -1071,6 +1088,28 @@ def _attend_step(
 
     def tail_only(r):
         return functools.reduce(jnp.minimum, cached_rows(r)) >= keys - tail
+
+    def lane_span(lo, hi):
+        # Over both halves, the least and greatest of `lane_pos` (a page
+        # row's position past its page's first block start) of rows
+        # [lo, hi) of a page; static.
+        row = np.arange(lo, hi)[:, None] * halves + np.arange(halves)[None, :]
+        off = row // page_size * head_ranks * page_size + row % page_size
+        return int(off.min()), int(off.max())
+
+    def trim_ok(r):
+        cache_len = cache_ref[r]
+        first_seen = cache_len - (sliding_window - 1)
+        base = [blocks_ref[r * num_cols + c] * page_size for c in range(num_cols)]
+        ok = qlen_ref[r] == q_block
+        ok &= base[num_cols - 1] + lane_span(0, page_rows)[0] >= cache_len
+        for c in range(1, num_cols):
+            lo, hi = c * page_rows, min((c + 1) * page_rows, bare_end)
+            if lo < hi:
+                first, last = lane_span(lo - c * page_rows, hi - c * page_rows)
+                ok &= base[c] + first >= first_seen + q_block - 1
+                ok &= base[c] + last < cache_len
+        return ok
 
     def mask_values(j):
         """Zeroes the value entries of the uncached keys of request ``j``
@@ -1105,15 +1144,24 @@ def _attend_step(
         for half in range(halves)
     ]
 
-    def attend(j):
+    def attend(j, trimmed=False):
+        for _ in attend_phases(j, trimmed):
+            pass
+
+    def attend_phases(j, trimmed=False):
+        """`attend` as a generator: the scores, then (after its one yield)
+        the softmax and the PV, so that a step attending its requests in
+        one block issues every QK^T before the first PV."""
         r = step_reqs[j]
         cache_len = cache_ref[r]
+        n_keys = kept if trimmed else keys
+        n_cols = num_cols - 1 if trimmed else num_cols
         col = jax.lax.broadcasted_iota(jnp.int32, (1, keys), 1)
         row_k = jax.lax.broadcasted_iota(jnp.int32, (keys, 1), 0)
         q_tok = jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) // num_heads
         # [L * S * words, width] u32: one word row each, `packing` entries
         # (token-head h's K and V at 2h, 2h + 1), lowest bits first.
-        kv_u32 = buf.at[islot(r)].bitcast(jnp.uint32).reshape(keys, width)[...]
+        kv_u32 = buf.at[islot(r)].bitcast(jnp.uint32).reshape(keys, width)[:n_keys]
         # [Q, H, D] -> [Q * H, D]: row q * H + h is token q, head h.
         qv = q_hbm[pl.ds(qstart_ref[r], q_block)] if in_vmem else q_buf[islot(r)]
         qv = qv.reshape(rows, head_dim).astype(mxu_dtype)
@@ -1138,9 +1186,9 @@ def _attend_step(
             (``page_rows`` lanes) at a time from `lane_pos`."""
             parts = [
                 lane_pos[half] + (blocks_ref[r * num_cols + c] * page_size - base)
-                for c in range(num_cols)
+                for c in range(n_cols)
             ]
-            return jnp.concatenate(parts, axis=1) if num_cols > 1 else parts[0]
+            return jnp.concatenate(parts, axis=1) if n_cols > 1 else parts[0]
 
         # Token t sees positions p with cache_len + t - (window - 1) <= p
         # < cache_len (none past q_len): with d = p - first_seen,
@@ -1173,7 +1221,7 @@ def _attend_step(
                 # The rows before the tail as bf16 then f32, so the
                 # compiler takes them to the MXU as they are; the tail's
                 # select folds into its masked weight push.
-                row = jax.lax.broadcasted_iota(jnp.int32, (tail, 1), 0)
+                row = jax.lax.broadcasted_iota(jnp.int32, (n_keys - keys + tail, 1), 0)
                 row = row + (keys - tail)
                 last = v[keys - tail :].astype(jnp.float32)
                 last = jnp.where(row < cached_rows(r)[half], last, 0.0)
@@ -1189,7 +1237,22 @@ def _attend_step(
             )
             # A select, so a masked key's score (garbage, NaN included)
             # never reaches the softmax.
-            scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
+            if trimmed:
+                s = s * k_mult
+                a, b = page_rows, bare_end
+                scores.append(
+                    jnp.concatenate(
+                        [
+                            jnp.where(visible[:, :a], s[:, :a], _NEG_INF),
+                            s[:, a:b],
+                            jnp.where(visible[:, b:], s[:, b:], _NEG_INF),
+                        ],
+                        axis=1,
+                    )
+                )
+            else:
+                scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
+        yield
         m = functools.reduce(
             jnp.maximum, [jnp.max(s, axis=-1, keepdims=True) for s in scores]
         )
@@ -1244,6 +1307,8 @@ def _attend_step(
         # ... and their uncached keys within the last rows.
         for req in step_reqs:
             every = every & tail_only(jnp.minimum(req, num_reqs - 1))
+            if trim:
+                every = every & trim_ok(jnp.minimum(req, num_reqs - 1))
 
     def idle(j):
         put_rows(step_reqs[j], jnp.zeros(o_buf.shape[1:], o_buf.dtype))
@@ -1252,14 +1317,28 @@ def _attend_step(
     def attend_live(j):
         if "pagemask" in opt:
             mask_values(j)
-        work(j)
+        if work is attend and trim:
+            ok = trim_ok(step_reqs[j]) & tail_only(step_reqs[j])
+            pl.when(ok)(functools.partial(attend, j, trimmed=True))
+            pl.when(jnp.logical_not(ok))(functools.partial(attend, j))
+        else:
+            work(j)
 
     @pl.when(every)
     def _():
         for req in step_reqs:
             wait(req)
-        for j in range(group):
-            work(j)
+        if work is attend and trim:
+            # Each request's PV waits for its scores' max; the other
+            # requests' QK^T fill the MXUs meanwhile.
+            phases = [attend_phases(j, trimmed=True) for j in range(group)]
+            for p in phases:
+                next(p)
+            for p in phases:
+                next(p, None)
+        else:
+            for j in range(group):
+                work(j)
 
     @pl.when(jnp.logical_not(every))
     def _():
@@ -1361,7 +1440,8 @@ def attend_pages(
     length (`_valid_rows`), which past a window of context ends in those
     rows (a request whose uncached keys start earlier has its values zeroed
     in the page buffer first); from `_ATTEND_GROUP3_MIN_REQS` requests on, 3
-    per step. ``pf3`` / ``pf4``
+    per step; a request whose last page is uncached skips it and masks the
+    scores of its first page and last rows only (`trim_ok`). ``pf3`` / ``pf4``
     fetch the pages and query rows two / three grid steps ahead (three / four
     buffers per request of a step) instead of one. Options starting
     with ``x_`` drop work for microbench attribution only (wrong results).
