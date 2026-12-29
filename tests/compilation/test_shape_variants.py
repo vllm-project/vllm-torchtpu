@@ -1785,6 +1785,22 @@ def test_a_wider_live_graph_does_not_pick_a_named_input_by_position():
         session.get("dir", "key", _wider_live_graph(["l_b_", "l_a_", "l_replica_"]))
 
 
+def test_a_wider_live_graph_does_not_hand_an_intermediate_a_named_input():
+    """Main's pick takes a tensor without ``tensor_dict`` by position, so it
+    would give the handed graph's intermediate (no mark) the live graph's
+    named input of the same dtype and shape (only a GraphArg); the handover
+    refuses that pick, since the inputs are of different kinds."""
+    metas = {
+        name: torch.empty(HIDDEN, 2, dtype=torch.bfloat16)
+        for name in ("getitem_3", "l_n_", "l_replica_")
+    }
+    marks = {"l_n_": GRAPHARG, "l_replica_": TENSOR_DICT}
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(["getitem_3"], metas, marks), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="but not fewer"):
+        session.get("dir", "key", _stub_graph(["l_n_", "l_replica_"], metas, marks))
+
+
 def _token_symint(shape_env, source, hint=4):
     symbol = shape_env.create_symbol(hint, source, dynamic_dim=DimDynamic.DYNAMIC)
     return shape_env.create_symintnode(symbol, hint=hint, source=source)
