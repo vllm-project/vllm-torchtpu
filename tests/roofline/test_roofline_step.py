@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +27,7 @@ from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
     load_locked_bundle,
     load_locked_config,
+    modules_by_name,
 )
 from vllm_torchtpu.roofline import (
     CHIPS,
@@ -35,24 +37,32 @@ from vllm_torchtpu.roofline import (
     FloorOptions,
     ModelGeometry,
     Parallel,
+    SeqKvLayout,
     ServingRequest,
     SpecShape,
     StepShape,
+    UnpaddedFloorOptions,
+    cli,
     from_hf_config,
+    hbm_footprint_per_core_bytes,
     pass_costs,
     plan,
     spec_cycle_floor,
     step_floor,
     torus_collective_s,
+    unpadded_strict_resource_buckets,
 )
 from vllm_torchtpu.roofline import constants as rf_constants
 from vllm_torchtpu.roofline.collectives import CollectiveConfig, make, submesh_for_group
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
+from vllm_torchtpu.roofline.memory import compute_w_attn, compute_w_ffn
 from vllm_torchtpu.roofline.modules import (
     ModuleCost,
     _dsa_indexer_layer_weight_elems_strict,
     dsa_indexer_layer_weight_elems,
     experts_touched,
+    kv_bytes_per_token_per_layer,
+    routed_moe_min_unpack_vector_flops,
 )
 from vllm_torchtpu.roofline.occupancy import ep_busiest_experts
 from vllm_torchtpu.roofline.step import combine_modules
@@ -81,7 +91,6 @@ WIDE_GEOM = ModelGeometry(
     vocab=248320,
     mtp_layers=0,
 )
-TP32 = Parallel(tp=32)
 
 
 def test_hard_floor_is_max_of_resources() -> None:
@@ -1317,6 +1326,21 @@ def test_block_parallel_and_multilayer_mtp_draft_cost() -> None:
     )
     assert draft_mlp_2.hbm_bytes == pytest.approx(draft_mlp_1.hbm_bytes, rel=1e-09)
     assert draft_fc_2.hbm_bytes == pytest.approx(draft_fc_1.hbm_bytes, rel=1e-09)
+    seq_layout = SeqKvLayout(1, 1024)
+    bd_mtp2 = rf.hbm_breakdown_per_core_bytes(geom_bp, dtypes, parallel, seq_layout)
+    bd_mtp1 = rf.hbm_breakdown_per_core_bytes(
+        replace(geom_bp, mtp_layers=1), dtypes, parallel, seq_layout
+    )
+    bd_mtp0 = rf.hbm_breakdown_per_core_bytes(
+        replace(geom_bp, mtp_layers=0), dtypes, parallel, seq_layout
+    )
+    assert bd_mtp2.weights - bd_mtp0.weights == pytest.approx(
+        2.0 * (bd_mtp1.weights - bd_mtp0.weights), rel=1e-09
+    )
+    bd_moe = rf.hbm_breakdown_per_core_bytes(
+        replace(geom_bp, mtp_inter=0), dtypes, parallel, seq_layout
+    )
+    assert bd_mtp2.weights < bd_moe.weights
 
 
 @pytest.mark.parametrize("fixture_name", ("glm_5_2_fp8.json", "glm_5_2_nvfp4.json"))
@@ -1526,3 +1550,438 @@ def test_locked_fixtures_across_all_topologies_respect_floor_ordering(
     assert len(rows) == 1
     assert rows[0].hard_floor_ms > 0.0
     assert rows[0].output_tput_ceil_per_chip > 0.0
+
+
+def test_spec_cycle_floor_reduces_kv_read_with_shared_prefix_tokens() -> None:
+    """Verify spec_cycle_floor forwards shared_prefix_tokens to cut exact GQA KV HBM."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    tp_deg = 8
+    batch_sz = 8
+    spec_k = 3
+    ctx_tokens = 8192
+    shared_tokens = 4096
+    parallel = Parallel(tp=tp_deg, ep=tp_deg, moe="ep")
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=TOPOLOGIES["2x2x1"])
+    no_share = rf.spec_cycle_floor(
+        bundle.geometry,
+        chip,
+        parallel,
+        rf.SpecShape(
+            batch=batch_sz, spec_k=spec_k, context=ctx_tokens, shared_prefix_tokens=0
+        ),
+        opts,
+    )
+    with_share = rf.spec_cycle_floor(
+        bundle.geometry,
+        chip,
+        parallel,
+        rf.SpecShape(
+            batch=batch_sz,
+            spec_k=spec_k,
+            context=ctx_tokens,
+            shared_prefix_tokens=shared_tokens,
+        ),
+        opts,
+    )
+    assert with_share.hard_floor_s < no_share.hard_floor_s
+    assert with_share.serial_estimate_s == pytest.approx(no_share.serial_estimate_s)
+
+    no_mods = {mod.name: mod for mod in no_share.modules}
+    with_mods = {mod.name: mod for mod in with_share.modules}
+    counts = rf.count_layer_types(bundle.geometry)
+    kv_tok_b = kv_bytes_per_token_per_layer(
+        bundle.geometry,
+        bundle.dtypes,
+        parallel,
+        "gqa",
+        physical=False,
+        chip=chip,
+    )
+    saved_tokens = float((batch_sz - 1) * shared_tokens)
+    expected_gqa_delta = float(counts.eff_gqa) * saved_tokens * kv_tok_b
+    expected_draft_gqa_delta = float(spec_k) * saved_tokens * kv_tok_b
+    assert (no_mods["gqa"].strict_hbm_bytes - with_mods["gqa"].strict_hbm_bytes) == (
+        pytest.approx(expected_gqa_delta, rel=1e-9)
+    )
+    assert (
+        no_mods["draft_gqa"].strict_hbm_bytes - with_mods["draft_gqa"].strict_hbm_bytes
+    ) == pytest.approx(expected_draft_gqa_delta, rel=1e-9)
+
+
+def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
+    """Verify TPU serving-bound KV/GDN state policy and HF diff tracking."""
+    qwen_fp8_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    qwen_nvfp4_cfg = load_locked_config("qwen3_5_397b_nvfp4.json")
+    glm_fp8_cfg = load_locked_config("glm_5_2_fp8.json")
+    glm_nvfp4_cfg = load_locked_config("glm_5_2_nvfp4.json")
+
+    qwen_bound = rf.dtypes_from_hf_config(qwen_fp8_cfg)
+    assert qwen_bound.kv == pytest.approx(rf_constants.FP8_BYTES)
+    assert qwen_bound.kv_dtype == "fp8"
+    assert qwen_bound.kv_source == "tpu_serving_bound"
+    assert qwen_bound.state == pytest.approx(rf_constants.BF16_BYTES)
+    assert qwen_bound.state_dtype == "bf16"
+    assert qwen_bound.state_source == "tpu_serving_bound"
+    assert tuple(d.field for d in qwen_bound.hf_config_diffs) == (
+        "kv_dtype",
+        "state_dtype",
+    )
+    assert all(d.source == "tpu_serving_bound" for d in qwen_bound.hf_config_diffs)
+
+    qwen_raw = rf.dtypes_from_hf_config(qwen_fp8_cfg, serving_bound=False)
+    assert qwen_raw.kv == pytest.approx(rf_constants.BF16_BYTES)
+    assert qwen_raw.state == pytest.approx(rf_constants.FP32_BYTES)
+    assert qwen_raw.state_dtype == "float32"
+    assert qwen_raw.state_source in ("config", "default")
+    assert qwen_raw.hf_config_diffs == ()
+
+    qwen_nvfp4_bound = rf.dtypes_from_hf_config(qwen_nvfp4_cfg)
+    assert qwen_nvfp4_bound.kv_source == "quantization_config"
+    assert qwen_nvfp4_bound.state_source == "tpu_serving_bound"
+    assert tuple(d.field for d in qwen_nvfp4_bound.hf_config_diffs) == ("state_dtype",)
+
+    glm_bound = rf.dtypes_from_hf_config(glm_fp8_cfg)
+    assert glm_bound.kv_source == "tpu_serving_bound"
+    assert glm_bound.state == pytest.approx(rf_constants.FP32_BYTES)
+    assert tuple(d.field for d in glm_bound.hf_config_diffs) == ("kv_dtype",)
+
+    glm_nvfp4_bound = rf.dtypes_from_hf_config(glm_nvfp4_cfg)
+    assert glm_nvfp4_bound.kv_source == "quantization_config"
+    assert glm_nvfp4_bound.hf_config_diffs == ()
+
+    no_fp8_chip = replace(CHIPS["tpu7x"], fp8_flops=0.0, supports_fp8_matmul=False)
+    glm_no_fp8 = rf.dtypes_from_hf_config(glm_fp8_cfg, chip=no_fp8_chip)
+    assert glm_no_fp8.kv == pytest.approx(rf_constants.BF16_BYTES)
+    assert glm_no_fp8.kv_source == "default"
+    assert glm_no_fp8.hf_config_diffs == ()
+
+    restored_ns = argparse.Namespace(
+        weight_dtype=None,
+        expert_weight_dtype=None,
+        aux_dtype=None,
+        kv_dtype="bf16",
+        state_dtype="fp32",
+        act=None,
+    )
+    restored = cli.resolve_dtypes_from_args(
+        restored_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
+    )
+    assert restored.kv == pytest.approx(rf_constants.BF16_BYTES)
+    assert restored.state == pytest.approx(rf_constants.FP32_BYTES)
+    assert restored.kv_source == "flag"
+    assert restored.state_source == "flag"
+    assert restored.hf_config_diffs == ()
+
+    int8_ns = argparse.Namespace(
+        weight_dtype=None,
+        expert_weight_dtype=None,
+        aux_dtype=None,
+        kv_dtype="int8",
+        state_dtype=None,
+        act=None,
+    )
+    int8_override = cli.resolve_dtypes_from_args(
+        int8_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
+    )
+    kv_diffs = [d for d in int8_override.hf_config_diffs if d.field == "kv_dtype"]
+    assert len(kv_diffs) == 1
+    assert kv_diffs[0].source == "flag"
+    assert kv_diffs[0].effective == "int8"
+
+
+def test_glm52_mtp_weights_exclude_unshared_indexer() -> None:
+    """Verify GLM-5.2 MTP weight bytes use draft_attn_geom without base indexer leak."""
+    tp_deg = 8
+    parallel = Parallel(tp=tp_deg)
+    chip = CHIPS["tpu7x"]
+    for fixture_name in ("glm_5_2_fp8.json", "glm_5_2_nvfp4.json"):
+        bundle = load_locked_bundle(fixture_name)
+        geom = bundle.geometry
+        assert geom.mtp_layers == 1
+        assert geom.index_share_for_mtp_iteration is True
+
+        with_mtp = hbm_footprint_per_core_bytes(
+            geom, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        )
+        without_mtp = hbm_footprint_per_core_bytes(
+            replace(geom, mtp_layers=0),
+            bundle.dtypes,
+            parallel,
+            SeqKvLayout(0, 0),
+            chip=chip,
+        )
+        actual_mtp_bytes = with_mtp - without_mtp
+
+        draft_attn_geom = replace(
+            geom,
+            num_layers=1,
+            layer_types=("dsa",),
+            indexer_types=("shared",),
+        )
+        mtp_dtypes = (
+            replace(
+                bundle.dtypes,
+                w_dense=bundle.dtypes.w_mtp,
+                w_expert=bundle.dtypes.w_mtp,
+            )
+            if bundle.dtypes.w_mtp is not None
+            else bundle.dtypes
+        )
+        expected_mtp_att = compute_w_attn(
+            draft_attn_geom,
+            mtp_dtypes,
+            replace(parallel, pp=1),
+            rf.count_layer_types(draft_attn_geom),
+        )
+        expected_mtp_fc = (
+            float(2 * geom.hidden * geom.hidden) * bundle.dtypes.w_aux / float(tp_deg)
+        )
+        w_ffn, w_dense_ffn = compute_w_ffn(geom, mtp_dtypes, parallel)
+        n_moe_ffn, _ = geom.ffn_layer_counts()
+        expected_mtp_ffn = (w_ffn - w_dense_ffn) / float(n_moe_ffn)
+        expected_mtp_bytes = expected_mtp_fc + expected_mtp_att + expected_mtp_ffn
+        assert actual_mtp_bytes == pytest.approx(expected_mtp_bytes, rel=1e-9)
+
+        # Confirm unshared "full" base-layer indexers do not leak into the draft layer.
+        no_full_idx_geom = replace(
+            geom,
+            indexer_types=("shared",) * geom.num_layers,
+        )
+        without_full_idx_mtp = hbm_footprint_per_core_bytes(
+            no_full_idx_geom, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        ) - hbm_footprint_per_core_bytes(
+            replace(no_full_idx_geom, mtp_layers=0),
+            bundle.dtypes,
+            parallel,
+            SeqKvLayout(0, 0),
+            chip=chip,
+        )
+        assert actual_mtp_bytes == pytest.approx(without_full_idx_mtp, rel=1e-9)
+
+
+def test_unpadded_prefill_capacity_bound_keeps_sampled_lm_head_rows() -> None:
+    """Unpadded prefill capacity strips weights and keeps 1 sampled LM-head row."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    geometry, dtypes = bundle.geometry, bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x1"]
+    parallel = Parallel(
+        tp=8,
+        dp=1,
+        ep=8,
+        moe="ep",
+        moe_dispatch="ag_ep",
+        ranks_per_chip=topology.cores_per_chip,
+    )
+    short_shape = StepShape(
+        batch=0, rows_per_seq=1, context=0, prefill_tokens=1024, prefix_hit_rate=0.0
+    )
+    long_shape = StepShape(
+        batch=0, rows_per_seq=1, context=0, prefill_tokens=8192, prefix_hit_rate=0.0
+    )
+    short_lm = modules_by_name(
+        geometry, parallel, short_shape, dtypes, unpadded_linear=True, chip=chip
+    )["lm_head"]
+    long_lm = modules_by_name(
+        geometry, parallel, long_shape, dtypes, unpadded_linear=True, chip=chip
+    )["lm_head"]
+    assert short_lm.bf16_flops > 0.0
+    assert short_lm.ici_bytes > 0.0
+    assert short_lm.bf16_flops == pytest.approx(long_lm.bf16_flops, rel=0, abs=0)
+    assert short_lm.ici_bytes == pytest.approx(long_lm.ici_bytes, rel=0, abs=0)
+
+    zero_lm = modules_by_name(
+        geometry,
+        parallel,
+        StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0),
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["lm_head"]
+    assert zero_lm.bf16_flops == 0.0
+    assert zero_lm.vector_flops == 0.0
+    assert zero_lm.ici_bytes == 0.0
+
+    unp_with_w = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=False),
+    )
+    unp_short = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    unp_long = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        long_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    no_vocab_geom = replace(geometry, vocab=0)
+    no_vocab_short = unpadded_strict_resource_buckets(
+        no_vocab_geom,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    no_vocab_long = unpadded_strict_resource_buckets(
+        no_vocab_geom,
+        chip,
+        parallel,
+        long_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    assert all(val >= 0.0 for val in unp_short[:3])
+    assert unp_short[0] < unp_with_w[0]
+    assert unp_short[0] == pytest.approx(no_vocab_short[0], rel=1e-12)
+    expected_lm_matmul_s = short_lm.strict_bf16_flops / chip.bf16_flops
+    assert (unp_short[1] - no_vocab_short[1]) == pytest.approx(
+        expected_lm_matmul_s, rel=1e-12
+    )
+    assert (unp_long[1] - no_vocab_long[1]) == pytest.approx(
+        expected_lm_matmul_s, rel=1e-12
+    )
+    assert unp_long[1] > unp_short[1]
+
+
+def test_unpadded_strict_buckets_uses_mtp_dtypes_for_nvfp4() -> None:
+    """Verify unpadded strict buckets resolve BF16 MTP weights on NVFP4 checkpoints."""
+    bundle = load_locked_bundle("qwen3_5_397b_nvfp4.json")
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x1"]
+    parallel = Parallel(tp=topology.num_cores, ep=topology.num_cores)
+    decode_shape = StepShape(
+        batch=64,
+        rows_per_seq=4,
+        context=4096,
+        state_writes=4,
+    )
+    assert bundle.dtypes.w_mtp is not None
+    assert bundle.dtypes.w_mtp > bundle.dtypes.w_expert
+    same_weight_dtypes = replace(bundle.dtypes, w_mtp=bundle.dtypes.w_expert)
+
+    hbm_with_mtp, matmul_with_mtp, _, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=bundle.dtypes, spec_k=3, zero_weights=False),
+    )
+    hbm_without_mtp, matmul_without_mtp, _, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=same_weight_dtypes, spec_k=3, zero_weights=False),
+    )
+    assert hbm_with_mtp > hbm_without_mtp
+    assert matmul_with_mtp > matmul_without_mtp
+
+    _, _, vec_zero_with_mtp, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=bundle.dtypes, spec_k=3, zero_weights=True),
+    )
+    _, _, vec_zero_without_mtp, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=same_weight_dtypes, spec_k=3, zero_weights=True),
+    )
+    assert vec_zero_with_mtp == pytest.approx(vec_zero_without_mtp, rel=1e-9)
+
+
+def test_routed_moe_min_unpack_vector_flops_matches_module_layout() -> None:
+    """Shared routed-MoE unpack helper matches pass_costs and zero_weights stripping."""
+    bundle = load_locked_bundle("qwen3_5_397b_nvfp4.json")
+    geometry, dtypes = bundle.geometry, bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    native_fp4_chip = replace(chip, fp4_flops=2e15)
+    parallel = Parallel(
+        tp=8,
+        dp=1,
+        ep=8,
+        moe="ep",
+        moe_dispatch="ag_ep",
+        ranks_per_chip=chip.cores_per_chip,
+    )
+    assert (
+        routed_moe_min_unpack_vector_flops(
+            geometry, parallel, dtypes, chip=chip, active_rows=0
+        )
+        == 0.0
+    )
+    unpack_active = routed_moe_min_unpack_vector_flops(
+        geometry, parallel, dtypes, chip=chip, active_rows=4
+    )
+    assert unpack_active > 0.0
+    active_shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    moe_with_rows = modules_by_name(
+        geometry,
+        parallel,
+        active_shape,
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["moe"]
+    moe_no_unpack = modules_by_name(
+        geometry,
+        parallel,
+        active_shape,
+        dtypes,
+        unpadded_linear=True,
+        chip=native_fp4_chip,
+    )["moe"]
+    moe_zero_rows = modules_by_name(
+        geometry,
+        parallel,
+        StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0),
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["moe"]
+    assert moe_zero_rows.strict_vector_flops == 0.0
+    assert moe_with_rows.strict_vector_flops - moe_no_unpack.strict_vector_flops == (
+        pytest.approx(unpack_active, rel=1e-12)
+    )
+    _, _, vec_s_zero_chip, _ = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=True),
+    )
+    _, _, vec_s_zero_native, _ = unpadded_strict_resource_buckets(
+        geometry,
+        native_fp4_chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=True),
+    )
+    _, _, vec_s_full_chip, _ = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=False),
+    )
+    _, _, vec_s_full_native, _ = unpadded_strict_resource_buckets(
+        geometry,
+        native_fp4_chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=False),
+    )
+    assert vec_s_zero_chip == pytest.approx(vec_s_zero_native, rel=1e-12)
+    assert vec_s_full_chip > vec_s_full_native

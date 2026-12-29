@@ -13,11 +13,13 @@
 # limitations under the License.
 """The adapter tests' toy plugin: `y = x * scale + B` in pure torch, as the
 single-file module `toy_mk_plugin`, and the `mk_toy_plugin` fixture that puts it
-on `sys.path`."""
+on `sys.path`; and the stock plugin (`mk_stock_plugin`), whose steps run the
+stock model, for serving end to end."""
 
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -119,3 +121,76 @@ def mk_toy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[P
     yield path
     sys.modules.pop(TOY_MODULE, None)
     fingerprint.clear_caches()
+
+
+STOCK_PLUGIN = '''
+"""A megakernel plugin whose steps run the stock model, so serving through it
+gives the stock output; counts the steps it serves."""
+from vllm_torchtpu.megakernel.core.runtime.contract import (
+    Bucket,
+    StepDecision,
+    TpuMonoSpec,
+)
+
+
+class StockProgram:
+    display_name = "Stock"
+
+    def __init__(self, view, options):
+        self.view = view
+        self.forwards = 0
+
+    def buckets(self, token_paddings):
+        return [Bucket(1, 8)]
+
+    def load(self, mesh):
+        pass
+
+    def bind(self, view):
+        self.view = view
+
+    def build(self, bucket):
+        def step():
+            raise AssertionError("the stock plugin runs no compiled step")
+
+        return step
+
+    def warmup_inputs(self, bucket, shape):
+        return None
+
+    def decide(self, ctx, fwd):
+        return StepDecision(True, "mk_stock", int(ctx.input_ids.shape[0]), 1, 8)
+
+    def forward(self, decision, ctx, fwd):
+        self.forwards += 1
+        return self.view.model(
+            input_ids=ctx.input_ids, positions=ctx.positions, inputs_embeds=None
+        )
+
+
+def create(view, options):
+    return StockProgram(view, options)
+
+
+# The stock model serves every feature the server turns on by default.
+SPEC = TpuMonoSpec(
+    "stock", "1", create=create, features=frozenset({"prefix_caching"})
+)
+'''
+STOCK_MODULE = "stock_mk_plugin"
+
+
+@pytest.fixture
+def mk_stock_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """`STOCK_PLUGIN` as the module `stock_mk_plugin` on `sys.path` (and on
+    `PYTHONPATH`, for the engine's processes); yields the module name."""
+    (tmp_path / f"{STOCK_MODULE}.py").write_text(STOCK_PLUGIN, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH", str(tmp_path) if not path else f"{tmp_path}{os.pathsep}{path}"
+    )
+    sys.modules.pop(STOCK_MODULE, None)
+    importlib.invalidate_caches()
+    yield STOCK_MODULE
+    sys.modules.pop(STOCK_MODULE, None)
