@@ -86,8 +86,7 @@ class RopeClassEntry:
 
 
 def mrope_aliases(mrope_cls: type) -> tuple[type, ...]:
-    """Both `MRotaryEmbedding` and any plugin alias (e.g. `vllm_omni/patch.py`
-    replaces `MRotaryEmbedding` with `OmniMRotaryEmbedding`)."""
+    """Both `MRotaryEmbedding` and any plugin subclass alias replacing it."""
     return tuple(
         dict.fromkeys(
             (
@@ -401,8 +400,8 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             build_spec=_longrope_spec, tier1=None
         ),
     }
-    # Aliases first so a plugin alias (`OmniMRotaryEmbedding`) precedes
-    # `MRotaryEmbedding` in `TIER1_MROPE_CLASSES`.
+    # Aliases first so a plugin subclass alias precedes `MRotaryEmbedding` in
+    # `TIER1_MROPE_CLASSES`.
     for alias in mrope_aliases(mrope_cls):
         entries[alias] = mrope_entry
     entries.update(
@@ -464,12 +463,12 @@ def _build_device_vector_f32(
     values: tuple[float, ...],
     device: torch.device,
 ) -> torch.Tensor:
-    """Materializes host-computed fp32 `inv_freq` values as in-graph constants.
+    """Materializes host-computed fp32 `inv_freq` values as constants.
 
-    Each value is emitted as an fp32 scalar constant and stacked so the exact
-    host-computed values reach the compiled graph unchanged rather than being
-    recomputed on the device.
+    Compiled traces need stacked scalar constants so host values stay exact.
     """
+    if not torch.compiler.is_compiling() and device.type == "cpu":
+        return torch.tensor(values, dtype=torch.float32, device=device)
     return torch.stack(
         [torch.full((), float(v), dtype=torch.float32, device=device) for v in values]
     )
@@ -649,9 +648,18 @@ def in_graph_spec_get_cos_sin(
     target_dtype = (
         cache.dtype if isinstance(cache, InGraphCosSinCache) else spec.cache_dtype
     )
-    positions = torch.arange(seqlen, dtype=torch.int32, device=device)
+    eager_accel = not torch.compiler.is_compiling() and device.type not in (
+        "cpu",
+        "meta",
+    )
+    # Eager VL callers pass varying grid sizes outside torch.compile; evaluate
+    # on CPU so eager calls never trigger TPU compilations.
+    eval_device = torch.device("cpu") if eager_accel else device
+    positions = torch.arange(seqlen, dtype=torch.int32, device=eval_device)
     cos_sin = eval_spec_cos_sin(spec, positions, target_dtype)
     cos, sin = cos_sin.chunk(2, dim=-1)
+    if eager_accel:
+        return cos.to(device), sin.to(device)
     return cos, sin
 
 
@@ -659,6 +667,12 @@ def _normalize_device(dev: torch.device) -> torch.device:
     if dev.type not in ("cpu", "meta") and dev.index is None:
         return torch.device(dev.type, 0)
     return dev
+
+
+_OPT_OUT_HINT = (
+    "; pass --additional-config '{\"tpu_rope_in_graph\": false}' to use the "
+    "precomputed table"
+)
 
 
 class InGraphCosSinCache:
@@ -736,7 +750,9 @@ class InGraphCosSinCache:
 
     def index_select(self, dim: int, index: torch.Tensor) -> torch.Tensor:
         if dim != 0:
-            raise NotImplementedError("rotary cache rows are selected on dim 0")
+            raise NotImplementedError(
+                f"rotary cache rows are selected on dim 0{_OPT_OUT_HINT}"
+            )
         return self._rows(index)
 
     def __getitem__(self, index: Any) -> torch.Tensor:
@@ -747,7 +763,7 @@ class InGraphCosSinCache:
         if not isinstance(index, torch.Tensor):
             raise NotImplementedError(
                 f"rotary cache indexed by {type(index).__name__}; only position "
-                "tensors or slices can be computed in-graph"
+                f"tensors or slices can be computed in-graph{_OPT_OUT_HINT}"
             )
         return self._rows(index)
 
@@ -764,6 +780,7 @@ class InGraphCosSinCache:
             return named["input"].index_select(named["dim"], named["index"])
         raise NotImplementedError(
             f"{getattr(func, '__name__', func)} on an in-graph rotary cache"
+            f"{_OPT_OUT_HINT}"
         )
 
     def _rows(self, index: torch.Tensor) -> torch.Tensor:
@@ -841,9 +858,10 @@ class Tier1InGraphRopeMixin:
     """Mixin for Tier-1 0-row cache stub, `_apply` propagation, and `get_cos_sin`.
 
     Place before the upstream `RotaryEmbeddingBase` subclass in the bases
-    tuple. When `tpu_rope_in_graph` is set, `__init__` activates the Tier-1
-    0-row cache stub; a module whose `spec_from_module` returns `None` falls
-    back to the precomputed table and `_on_table_cache_init`.
+    tuple. When `tpu_rope_in_graph` is enabled (the default), `__init__`
+    activates the Tier-1 0-row cache stub; a module whose `spec_from_module`
+    returns `None` falls back to the precomputed table and
+    `_on_table_cache_init`.
     """
 
     _in_graph_spec: RopeInGraphSpec | None = None
