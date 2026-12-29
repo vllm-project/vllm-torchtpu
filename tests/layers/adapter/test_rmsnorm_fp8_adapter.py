@@ -1157,6 +1157,7 @@ def test_tpu_runner_load_model_arms_target_model_only(
         _initialize_pallas_kernels=lambda: None,
         _install_model_all_reduce=lambda: None,
         _arm_hier_reduce_scatter=lambda: None,
+        _max_decode_tokens=lambda: 1,
         _update_num_xla_graphs=lambda case: None,
         _relayout_tables=lambda m: relayout_models.append(m),
     )

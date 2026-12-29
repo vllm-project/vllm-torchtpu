@@ -6550,6 +6550,26 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
 
 
 @pytest.mark.parametrize(
+    "spec, max_num_reqs, bucket",
+    [
+        pytest.param(None, 26, 32, id="no_spec"),
+        # 17 x 4 = 68 tokens pad to 128; 17 x 3 would pad to 64.
+        pytest.param(SimpleNamespace(num_speculative_tokens=3), 17, 128, id="mtp3"),
+        pytest.param(SimpleNamespace(num_speculative_tokens=3), 128, 256, id="capped"),
+    ],
+)
+def test_max_decode_tokens(spec, max_num_reqs, bucket):
+    """The bucket a decode step of max_num_reqs requests and their speculative
+    tokens pads to, capped at the largest."""
+    runner = SimpleNamespace(
+        speculative_config=spec,
+        max_num_reqs=max_num_reqs,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
+    )
+    assert TPUModelRunner._max_decode_tokens(runner) == bucket
+
+
+@pytest.mark.parametrize(
     "speculative, over_dp, drafter_cls, replayed, raises",
     [
         pytest.param(True, True, Eagle3Proposer, True, False, id="eagle_replayed"),
@@ -6620,6 +6640,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         _initialize_pallas_kernels=lambda: None,
         _install_model_all_reduce=lambda: None,
         _arm_hier_reduce_scatter=lambda: None,
+        _max_decode_tokens=lambda: 5,
         _update_num_xla_graphs=lambda case: events.append(case),
     )
 
@@ -6630,5 +6651,6 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         assert events == loaded
     else:
         TPUModelRunner.load_model(runner)
-        assert events == [*loaded, "load_model"]
+        embed_rows = ("embed_rows", 5, runner.vllm_config)
+        assert events == [*loaded, embed_rows, "load_model"]
         assert runner._dp_vocab_logits is (over_dp and not speculative)

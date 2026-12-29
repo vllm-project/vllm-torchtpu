@@ -119,6 +119,9 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._max_decode_tokens = functools.partial(
+        TPUModelRunner._max_decode_tokens, runner
+    )
     runner._max_spec_verify_len = functools.partial(
         TPUModelRunner._max_spec_verify_len, runner
     )
@@ -451,6 +454,9 @@ def test_rotated_sweep_holds_no_collective(
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    runner._max_decode_tokens = functools.partial(
+        TPUModelRunner._max_decode_tokens, runner
     )
     runner._max_spec_verify_len = functools.partial(
         TPUModelRunner._max_spec_verify_len, runner

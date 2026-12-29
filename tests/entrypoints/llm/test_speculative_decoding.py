@@ -2401,6 +2401,7 @@ _SERVE_TRANSLATED_KEYS = {
     "quantization",
     "gpu_memory_utilization",
     "trust_remote_code",
+    "additional_config",
 }
 
 
@@ -2446,6 +2447,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         args.append("--trust-remote-code")
     if kwargs.get("limit_mm_per_prompt") is not None:
         args += ["--limit-mm-per-prompt", json.dumps(kwargs["limit_mm_per_prompt"])]
+    if kwargs.get("additional_config") is not None:
+        args += ["--additional-config", json.dumps(kwargs["additional_config"])]
     # Stats are on by default, which is what /metrics needs; only the
     # disabling direction has a flag.
     if kwargs.get("disable_log_stats"):
@@ -2802,17 +2805,27 @@ def test_qwen35_mtp_dp_correctness_greedy(
 # TPU_DP_VOCAB_PARALLEL splits the embedding under speculative decoding only
 # with a draft sharded over TP > 1.
 DP_VOCAB_TP_SIZE = 2
-# Logged by the ranks once the embedding is split over every DP x TP rank and
-# the lm_head kept on the TP group.
+# Logged by the ranks once the embedding is split over every DP x TP rank, the
+# lm_head kept on the TP group, and the owned-row lookup armed.
 DP_VOCAB_EMBEDDING_LOG = "TPU_DP_VOCAB_PARALLEL: the embedding is sharded over all"
 DP_VOCAB_LM_HEAD_ON_TP_LOG = "TPU_DP_VOCAB_PARALLEL shards only the embedding"
+EMBED_ROWS_LOG = "TPU_DP_VOCAB_PARALLEL: tpu_dp_vocab_embed_rows on"
 
 
 @pytest.mark.multichip
 @pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "embed_rows",
+    [
+        pytest.param(False, id="reduce_scatter"),
+        # The op itself runs per PR in test_dp_vocab_parallel_multichip.py.
+        pytest.param(True, id="embed_rows", marks=pytest.mark.nightly),
+    ],
+)
 def test_qwen35_mtp_dp_vocab_parallel_correctness_greedy(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,
+    embed_rows: bool,
 ):
     """MTP with the embedding split over every DP x TP rank must not change
     greedy output against a reference without speculative decoding that keeps
@@ -2823,6 +2836,8 @@ def test_qwen35_mtp_dp_vocab_parallel_correctness_greedy(
     draft's forwards (`Eagle3Proposer.run_dp_dummy_draft`), lookups included;
     a lookup out of step hangs every engine. Two speculative tokens, so the
     draft's loop steps, and the idle engines' replays of them, look up too.
+    `embed_rows` serves the decode lookups with the owned-row exchange instead
+    of the reduce-scatter.
     """
     _require_chips_for_dp(DP_SIZE, DP_VOCAB_TP_SIZE)
     monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
@@ -2842,6 +2857,8 @@ def test_qwen35_mtp_dp_vocab_parallel_correctness_greedy(
         ref_texts = ref_engine.generate(prompts, sampling_config)
         ref_log = _read_log(ref_engine.log_path)
     monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    if embed_rows:
+        kwargs["additional_config"] = {"tpu_dp_vocab_embed_rows": True}
     with _engine(QWEN35_MTP_DP_MODEL, speculative_config, kwargs) as spec_engine:
         spec_texts = spec_engine.generate(prompts, sampling_config)
         log = _read_log(spec_engine.log_path)
@@ -2850,6 +2867,7 @@ def test_qwen35_mtp_dp_vocab_parallel_correctness_greedy(
     assert DP_VOCAB_EMBEDDING_LOG not in ref_log
     assert DP_VOCAB_EMBEDDING_LOG in log
     assert DP_VOCAB_LM_HEAD_ON_TP_LOG in log
+    assert (EMBED_ROWS_LOG in log) is embed_rows
 
 
 SP_MOE_NO_FUSED_EP_LOG = "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1"
