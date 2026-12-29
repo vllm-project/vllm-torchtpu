@@ -701,6 +701,11 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+# TODO(https://github.com/google-pytorch/torch_tpu/issues/7934): remove this
+# function and its call in _backend_graph once the pinned torch_tpu keeps a
+# single-size compile's int inputs concrete, by passing ignore_shape_env=True
+# to aot_autograd as torch's standalone_compile does for
+# dynamic_shapes="from_example_inputs".
 def _inline_int_placeholders(graph: fx.GraphModule, example_inputs: list[Any]) -> None:
     """Bake a single-size compile's concrete ints into `graph` in place.
 
