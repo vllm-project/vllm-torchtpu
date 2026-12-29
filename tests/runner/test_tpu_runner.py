@@ -5395,6 +5395,28 @@ def test_precompile_selected_logits_includes_spec_verify_rows(
     assert (512, 384) in seen_non_pow2
     assert (512, 512) not in seen_non_pow2
 
+    # Non-power-of-two token bucket below max_num_reqs absent from req paddings
+    # must warm both verify rows (384) and the covering req bucket (512).
+    seen_below_max_reqs = _run(
+        num_spec_tokens=2,
+        max_num_reqs=512,
+        num_reqs_paddings=[8, 16, 32, 64, 128, 256, 512],
+        num_tokens_paddings=[128, 384, 512],
+    )
+    assert (384, 384) in seen_below_max_reqs
+    assert (384, 512) in seen_below_max_reqs
+
+    # Token bucket below MIN_NUM_SEQS (< 8) must warm both verify rows (4)
+    # and the smallest request bucket (8).
+    seen_below_min_seqs = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[4, 128, 512],
+    )
+    assert (4, 4) in seen_below_min_seqs
+    assert (4, 8) in seen_below_min_seqs
+
 
 def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monkeypatch):
     """_precompile_substitute_placeholder_token warms [num_reqs, 1] int64

@@ -11376,21 +11376,28 @@ def _max_spec_verify_logits_len(
     )
 
 
-def _selected_logits_row_paddings(
+def _selected_logits_rows_for_tokens(
+    num_tokens: int,
     num_reqs_paddings: list[int],
-    num_tokens_paddings: list[int],
+    verify_paddings: list[int],
     max_num_reqs: int,
-    num_speculative_tokens: int,
-) -> tuple[list[int], int]:
-    """Row bucket sizes and break bound for selected-logits precompile."""
-    if num_speculative_tokens <= 0:
-        return list(num_reqs_paddings), max_num_reqs
-    max_logits_len = _max_spec_verify_logits_len(
-        num_tokens_paddings, max_num_reqs, num_speculative_tokens
-    )
-    verify_paddings = [t for t in num_tokens_paddings if t <= max_logits_len]
-    row_paddings = sorted(set(num_reqs_paddings) | set(verify_paddings))
-    return row_paddings, max(max_num_reqs, max_logits_len)
+) -> list[int]:
+    """Row bucket sizes to warm for one ``num_tokens`` bucket.
+
+    Includes the non-spec request buckets up to the first
+    ``r >= min(num_tokens, max_num_reqs)`` (used by non-verify chunks, idle DP
+    dummy runs, and prompt logprobs), unioned with speculative verify buckets
+    ``t <= num_tokens``.
+    """
+    req_rows: list[int] = []
+    req_limit = min(num_tokens, max_num_reqs)
+    for num_reqs in num_reqs_paddings:
+        req_rows.append(num_reqs)
+        if num_reqs >= req_limit:
+            break
+    if not verify_paddings:
+        return req_rows
+    return sorted(set(req_rows) | {t for t in verify_paddings if t <= num_tokens})
 
 
 def _precompile_row_indexed_logits(
@@ -11407,26 +11414,31 @@ def _precompile_row_indexed_logits(
         if runner.speculative_config is not None and not runner._mtp_prefill_only
         else 0
     )
-    row_paddings, max_rows = _selected_logits_row_paddings(
-        runner.num_reqs_paddings,
-        runner.num_tokens_paddings,
-        runner.max_num_reqs,
-        num_spec_tokens,
-    )
+    verify_paddings: list[int] = []
+    if num_spec_tokens > 0:
+        max_logits_len = _max_spec_verify_logits_len(
+            runner.num_tokens_paddings,
+            runner.max_num_reqs,
+            num_spec_tokens,
+        )
+        verify_paddings = [t for t in runner.num_tokens_paddings if t <= max_logits_len]
     with runner._precompile_timed(name):
         for num_tokens in runner.num_tokens_paddings:
             dummy_hidden = torch.zeros(
                 (num_tokens, hsize),
                 dtype=runner._hidden_states_dtype,
             ).to(runner.device)
-            for num_rows in row_paddings:
+            for num_rows in _selected_logits_rows_for_tokens(
+                num_tokens,
+                runner.num_reqs_paddings,
+                verify_paddings,
+                runner.max_num_reqs,
+            ):
                 indices = torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
                 out = fn(dummy_hidden, indices)
                 synchronize_tensors(out)
                 if log_shapes:
                     logger.info("  -- num_tokens: %d, rows: %d", num_tokens, num_rows)
-                if num_rows >= min(num_tokens, max_rows):
-                    break
 
 
 def _non_pcp_padded_num_tokens(runner: Any, total_tokens: int) -> int:
