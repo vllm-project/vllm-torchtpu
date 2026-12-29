@@ -13,8 +13,6 @@
 # limitations under the License.
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
-
 _KIMI_MODEL = "vllm_torchtpu.models.vllm.kimi_k3:KimiLinearForCausalLM"
 _KIMI_K3_MODEL = "vllm_torchtpu.models.vllm.kimi_k3:KimiK3ForConditionalGeneration"
 _DSV4_MODEL = "vllm_torchtpu.models.vllm.deepseek_v4:DeepseekV4ForCausalLM"
@@ -31,17 +29,6 @@ _OLMO35_MODEL = "vllm_torchtpu.models.olmo35.model:Olmo35ForCausalLM"
 
 class _TPUKimiK3Config(VerifyAndUpdateConfig):
     """Keep K3 MXFP4 checkpoints on TPU's packed-weight loader."""
-
-
-class _TPUQwen2Config(VerifyAndUpdateConfig):
-    """Pad Qwen2 GQA query heads per KV group when heads % tp_size != 0."""
-
-    @staticmethod
-    def verify_and_update_config(vllm_config) -> None:
-        update_gqa_head_padding_config(
-            vllm_config.model_config,
-            vllm_config.parallel_config,
-        )
 
 
 def register_models() -> None:
@@ -85,6 +72,5 @@ def register_models() -> None:
     for architecture in QWEN4_MOE_ARCHITECTURES:
         ModelRegistry.register_model(architecture, _QWEN4_EXP_MODEL)
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
-    MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config

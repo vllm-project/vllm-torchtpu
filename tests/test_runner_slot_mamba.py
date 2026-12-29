@@ -13,37 +13,37 @@
 # limitations under the License.
 """GDN, KDA, and Mamba-2/Mamba-3 groups that take no scheduler blocks
 (core/runner_slot_mamba.py): the gate and its TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0
-opt-out, the slot-pool check, vLLM's registry and layer grouping, admission /
-decode / free through vLLM's own KVCacheManager, and vLLM's capacity
-estimates. No model weights or TPU execution."""
+opt-out, the slot-pool check, vLLM's layer grouping, admission / decode / free
+through vLLM's own KVCacheManager, and vLLM's capacity estimates. No model
+weights or TPU execution."""
 
 import dataclasses
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-import vllm.platforms
-from vllm.v1 import kv_cache_spec_registry
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinatorNoPrefixCache
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups, max_memory_usage_bytes
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MambaSpec,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core import runner_slot_mamba
 from vllm_torchtpu.core.runner_slot_mamba import (
     RunnerSlotMambaManager,
-    RunnerSlotMambaSpec,
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
@@ -73,35 +73,42 @@ MAMBA_GROUP_LAYOUTS = pytest.mark.parametrize(
 )
 
 
-def _attn_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
-        block_size=BLOCK, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+def _attn_layer() -> KVCacheLayerConfig:
+    return FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+        )
     )
 
 
-def _mamba_spec(
+def _mamba_layer(
+    manager_cls=MambaManager,
     spec_cls=MambaSpec,
-    mamba_cache_mode: str = "none",
+    enable_prefix_caching: bool = False,
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-) -> MambaSpec:
-    return spec_cls(
+) -> KVCacheLayerConfig:
+    spec = spec_cls(
         shapes=((3, 64), (8, 64, 16)),
         dtypes=(torch.bfloat16, torch.float32),
         block_size=MAX_MODEL_LEN,
         page_size_padded=ATTN_PAGE_BYTES,
         mamba_type=mamba_type,
-        mamba_cache_mode=mamba_cache_mode,
     )
+    return manager_cls.layer_config(spec, enable_prefix_caching=enable_prefix_caching)
+
+
+def _group(name: str, layer: KVCacheLayerConfig) -> KVCacheGroup:
+    return KVCacheGroup.from_layers({name: layer})
 
 
 def _vllm_config(
-    mamba_cache_mode: str = "none",
+    enable_prefix_caching: bool = False,
     speculative: bool = False,
     kv_connector: bool = False,
     is_attention_free: bool = False,
 ) -> MagicMock:
     vllm_config = MagicMock()
-    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     vllm_config.model_config.is_attention_free = is_attention_free
     vllm_config.speculative_config = MagicMock() if speculative else None
     vllm_config.kv_transfer_config = MagicMock() if kv_connector else None
@@ -118,94 +125,98 @@ def opt_out(monkeypatch):
     monkeypatch.setenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", "0")
 
 
-@pytest.fixture
-def runner_slot_registered():
-    """Registers RunnerSlotMambaSpec whatever the current platform is.
-
-    vLLM's built-in specs are loaded first: a registration into the empty
-    registry would keep them from ever loading. Registering twice is a no-op.
-    """
-    KVCacheSpecRegistry.get_manager_class(_attn_spec())
-    runner_slot_mamba.register_runner_slot_mamba_spec()
-
-
 @pytest.mark.parametrize("mamba_type", [GDN, KDA, MAMBA2], ids=["gdn", "kda", "mamba2"])
 class TestGate:
-    def test_opt_out_keeps_spec(self, opt_out, mamba_type):
-        spec = _mamba_spec(mamba_type=mamba_type)
-        out = maybe_runner_slot_mamba_spec(spec, _vllm_config(), runner_owns_slots=True)
-        assert out is spec
+    def test_opt_out_keeps_layer(self, opt_out, mamba_type):
+        layer = _mamba_layer(mamba_type=mamba_type)
+        out = maybe_runner_slot_mamba_spec(
+            layer, _vllm_config(), runner_owns_slots=True
+        )
+        assert out is layer
 
     @pytest.mark.parametrize("env_value", [None, "1"], ids=["unset", "explicit"])
-    def test_swaps_spec_by_default(self, monkeypatch, env_value, mamba_type):
+    def test_swaps_manager_by_default(self, monkeypatch, env_value, mamba_type):
         if env_value is None:
             monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
         else:
             monkeypatch.setenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", env_value)
-        spec = _mamba_spec(mamba_type=mamba_type)
-        out = maybe_runner_slot_mamba_spec(spec, _vllm_config(), runner_owns_slots=True)
-        assert type(out) is RunnerSlotMambaSpec
-        assert isinstance(out, MambaSpec)
-        for f in dataclasses.fields(spec):
-            assert getattr(out, f.name) == getattr(spec, f.name), f.name
-        assert out.page_size_bytes == spec.page_size_bytes
+        layer = _mamba_layer(mamba_type=mamba_type)
+        out = maybe_runner_slot_mamba_spec(
+            layer, _vllm_config(), runner_owns_slots=True
+        )
+        assert isinstance(out, KVCacheLayerConfig)
+        assert out.manager_cls is RunnerSlotMambaManager
+        assert out.manager_config.params == layer.manager_config.params
+        assert out.spec is layer.spec
 
     @pytest.mark.parametrize(
         "config_kwargs, owns_slots, reason",
         [
             ({}, False, "does not own the mamba slots"),
             ({"speculative": True}, True, "speculative decoding"),
-            ({"mamba_cache_mode": "align"}, True, "mamba cache mode"),
+            ({"enable_prefix_caching": True}, True, "prefix caching"),
             ({"kv_connector": True}, True, "KV connector"),
         ],
         ids=["unified_pool", "mtp", "prefix_caching", "kv_connector"],
     )
-    def test_ineligible_keeps_stock_spec(
+    def test_ineligible_keeps_stock_layer(
         self, flag_default, config_kwargs, owns_slots, reason, mamba_type
     ):
-        spec = _mamba_spec(
-            mamba_cache_mode=config_kwargs.get("mamba_cache_mode", "none"),
+        layer = _mamba_layer(
+            enable_prefix_caching=config_kwargs.get("enable_prefix_caching", False),
             mamba_type=mamba_type,
         )
         with patch.object(runner_slot_mamba.logger, "debug_once") as log:
             out = maybe_runner_slot_mamba_spec(
-                spec, _vllm_config(**config_kwargs), runner_owns_slots=owns_slots
+                layer, _vllm_config(**config_kwargs), runner_owns_slots=owns_slots
             )
-        assert out is spec
+        assert out is layer
         log.assert_called_once()
         assert reason in log.call_args.args[1]
 
-    def test_mamba_subclass_keeps_its_spec(self, flag_default, mamba_type):
+    def test_mamba_subclass_keeps_its_layer(self, flag_default, mamba_type):
         @dataclasses.dataclass(frozen=True)
         class OtherMambaSpec(MambaSpec):
             extra: int = 0
 
-        spec = _mamba_spec(OtherMambaSpec, mamba_type=mamba_type)
+        layer = _mamba_layer(spec_cls=OtherMambaSpec, mamba_type=mamba_type)
         with patch.object(runner_slot_mamba.logger, "debug_once") as log:
             out = maybe_runner_slot_mamba_spec(
-                spec, _vllm_config(), runner_owns_slots=True
+                layer, _vllm_config(), runner_owns_slots=True
             )
-        assert out is spec
+        assert out is layer
         assert "OtherMambaSpec" in log.call_args.args[1]
+
+    def test_custom_mamba_manager_keeps_its_layer(self, flag_default, mamba_type):
+        class OtherMambaManager(MambaManager):
+            pass
+
+        layer = _mamba_layer(manager_cls=OtherMambaManager, mamba_type=mamba_type)
+        with patch.object(runner_slot_mamba.logger, "debug_once") as log:
+            out = maybe_runner_slot_mamba_spec(
+                layer, _vllm_config(), runner_owns_slots=True
+            )
+        assert out is layer
+        assert "OtherMambaManager" in log.call_args.args[1]
 
 
 class TestGateOtherLayers:
-    def test_other_mamba_keeps_stock_spec(self, flag_default):
-        spec = _mamba_spec(mamba_type=MambaAttentionBackendEnum.MAMBA1)
+    def test_other_mamba_keeps_stock_layer(self, flag_default):
+        layer = _mamba_layer(mamba_type=MambaAttentionBackendEnum.SHORT_CONV)
         with patch.object(runner_slot_mamba.logger, "debug_once") as log:
             out = maybe_runner_slot_mamba_spec(
-                spec, _vllm_config(), runner_owns_slots=True
+                layer, _vllm_config(), runner_owns_slots=True
             )
-        assert out is spec
+        assert out is layer
         assert "GDN, KDA, and Mamba-2/Mamba-3 layers only" in log.call_args.args[1]
 
-    def test_attention_spec_untouched(self, flag_default):
-        spec = _attn_spec()
+    def test_attention_layer_untouched(self, flag_default):
+        layer = _attn_layer()
         with patch.object(runner_slot_mamba.logger, "debug_once") as log:
             out = maybe_runner_slot_mamba_spec(
-                spec, _vllm_config(), runner_owns_slots=True
+                layer, _vllm_config(), runner_owns_slots=True
             )
-        assert out is spec
+        assert out is layer
         log.assert_not_called()
 
 
@@ -214,56 +225,32 @@ class TestSlotGroupCheck:
     runner's slot pool, or every request would read and write block 0."""
 
     @staticmethod
-    def _config(spec_cls) -> KVCacheConfig:
+    def _config(manager_cls) -> KVCacheConfig:
         return KVCacheConfig(
             num_blocks=8,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["attn_0"], _attn_spec()),
-                KVCacheGroupSpec(["gdn_0"], _mamba_spec(spec_cls)),
+                _group("attn_0", _attn_layer()),
+                _group("gdn_0", _mamba_layer(manager_cls)),
             ],
         )
 
     def test_runner_slot_group_without_slot_pool_raises(self):
         with pytest.raises(RuntimeError, match=r"groups \[1\] take no scheduler"):
             check_runner_slot_groups(
-                self._config(RunnerSlotMambaSpec), runner_owns_slots=False
+                self._config(RunnerSlotMambaManager), runner_owns_slots=False
             )
 
     def test_runner_slot_group_with_slot_pool_passes(self):
         check_runner_slot_groups(
-            self._config(RunnerSlotMambaSpec), runner_owns_slots=True
+            self._config(RunnerSlotMambaManager), runner_owns_slots=True
         )
 
     def test_stock_group_needs_no_slot_pool(self):
-        check_runner_slot_groups(self._config(MambaSpec), runner_owns_slots=False)
+        check_runner_slot_groups(self._config(MambaManager), runner_owns_slots=False)
 
 
-class TestRegistration:
-    def test_first_lookup_runs_platform_hook(self, monkeypatch):
-        """A process's first manager lookup, as EngineCore makes it, loads
-        vLLM's built-in specs and then calls the platform hook. The test never
-        calls the hook itself."""
-        monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_KVCACHESPEC_LIST", {})
-        monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_ROLE_MANAGERS", {})
-        monkeypatch.setattr(vllm.platforms, "_current_platform", TpuPlatform)
-        hook = MagicMock(wraps=TpuPlatform.register_custom_kv_cache_specs)
-        monkeypatch.setattr(TpuPlatform, "register_custom_kv_cache_specs", hook)
-
-        spec = _mamba_spec(RunnerSlotMambaSpec)
-        assert KVCacheSpecRegistry.get_manager_class(spec) is RunnerSlotMambaManager
-        hook.assert_called_once()
-        assert KVCacheSpecRegistry.get_uniform_type_base_spec(spec) is MambaSpec
-        assert KVCacheSpecRegistry.get_manager_class(_mamba_spec()) is MambaManager
-
-    def test_platform_hook_is_idempotent(self):
-        # The hook may run again (another process, another config).
-        KVCacheSpecRegistry.get_manager_class(_attn_spec())
-        TpuPlatform.register_custom_kv_cache_specs(MagicMock())
-        TpuPlatform.register_custom_kv_cache_specs(MagicMock())
-        spec = _mamba_spec(RunnerSlotMambaSpec)
-        assert KVCacheSpecRegistry.get_manager_class(spec) is RunnerSlotMambaManager
-
+class TestFlagAndGrouping:
     def test_flag_stays_out_of_compile_cache_key(self):
         # It changes scheduler accounting only; the compiled graph is the same.
         name = "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS"
@@ -275,41 +262,42 @@ class TestRegistration:
         # and the platform's additional_env_vars to remote workers.
         assert "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS" in TpuPlatform.additional_env_vars
 
-    def test_grouping_keeps_spec_class(self):
-        # A spec that lost its subclass while vLLM groups the layers would
+    def test_grouping_keeps_runner_slot_manager(self):
+        # A layer that lost its manager while vLLM groups the layers would
         # silently map back to the stock MambaManager.
         vllm_config = MagicMock()
         vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-        specs = {"attn_0": _attn_spec()}
-        specs.update(
+        vllm_config.attention_config.hisparse_config = None
+        layers = {"attn_0": _attn_layer()}
+        layers.update(
             {
-                f"gdn_{i}": _mamba_spec(RunnerSlotMambaSpec)
+                f"gdn_{i}": _mamba_layer(RunnerSlotMambaManager)
                 for i in range(NUM_GDN_GROUPS)
             }
         )
-        groups = get_kv_cache_groups(vllm_config, specs)
-        gdn_groups = [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
+        groups = get_kv_cache_groups(vllm_config, layers)
+        gdn_groups = [
+            g
+            for g in groups
+            if all(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())
+        ]
         assert gdn_groups
-        assert all(type(g.kv_cache_spec) is RunnerSlotMambaSpec for g in gdn_groups)
+        assert all(g.manager_cls is RunnerSlotMambaManager for g in gdn_groups)
 
 
-@pytest.mark.usefixtures("runner_slot_registered")
 class TestSchedulerAccounting:
     """vLLM's own KVCacheManager with prefix caching off, as the scheduler
-    builds it, with stock GDN/KDA/Mamba-2/Mamba-3 specs and with
-    RunnerSlotMambaSpec."""
+    builds it, with stock GDN/KDA/Mamba-2/Mamba-3 layers and with
+    RunnerSlotMambaManager layers."""
 
     def _manager(
         self,
-        mamba_spec: MambaSpec,
+        mamba_layer: KVCacheLayerConfig,
         num_blocks: int = 131,
         num_mamba_groups: int = NUM_GDN_GROUPS,
     ) -> KVCacheManager:
-        groups = [KVCacheGroupSpec(["attn_0"], _attn_spec())]
-        groups += [
-            KVCacheGroupSpec([f"mamba_{i}"], mamba_spec)
-            for i in range(num_mamba_groups)
-        ]
+        groups = [_group("attn_0", _attn_layer())]
+        groups += [_group(f"mamba_{i}", mamba_layer) for i in range(num_mamba_groups)]
         config = KVCacheConfig(
             num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
         )
@@ -347,7 +335,7 @@ class TestSchedulerAccounting:
         # per mamba group: 130 // 13 = 10 with 3 GDN groups, 130 // 17 = 7
         # with 7 KDA groups.
         manager = self._manager(
-            _mamba_spec(mamba_type=mamba_type), num_mamba_groups=num_groups
+            _mamba_layer(mamba_type=mamba_type), num_mamba_groups=num_groups
         )
         assert not any(
             isinstance(m, RunnerSlotMambaManager)
@@ -361,17 +349,18 @@ class TestSchedulerAccounting:
             assert [len(ids) for ids in mamba_ids] == [1] * num_groups
 
     @MAMBA_GROUP_LAYOUTS
-    def test_runner_slot_spec_charges_attention_only(
+    def test_runner_slot_layer_charges_attention_only(
         self, flag_default, mamba_type, num_groups
     ):
-        # The spec as the gate hands it to vLLM on the compact layout.
-        spec = maybe_runner_slot_mamba_spec(
-            _mamba_spec(mamba_type=mamba_type),
+        # The layer as the gate hands it to vLLM on the compact layout.
+        layer = maybe_runner_slot_mamba_spec(
+            _mamba_layer(mamba_type=mamba_type),
             _vllm_config(),
             runner_owns_slots=True,
         )
-        assert type(spec) is RunnerSlotMambaSpec
-        manager = self._manager(spec, num_mamba_groups=num_groups)
+        assert isinstance(layer, KVCacheLayerConfig)
+        assert layer.manager_cls is RunnerSlotMambaManager
+        manager = self._manager(layer, num_mamba_groups=num_groups)
         assert type(manager.coordinator) is KVCacheCoordinatorNoPrefixCache
         managers = manager.coordinator.single_type_managers
         assert all(type(m) is RunnerSlotMambaManager for m in managers[1:])
@@ -395,14 +384,12 @@ class TestSchedulerAccounting:
         vllm_config.parallel_config.prefill_context_parallel_size = 1
         # A request at max_model_len holds 1024 / 16 = 64 attention blocks.
         attn_blocks = MAX_MODEL_LEN // BLOCK
-        stock = _mamba_spec(mamba_type=mamba_type)
-        slot = _mamba_spec(RunnerSlotMambaSpec, mamba_type=mamba_type)
+        stock = _mamba_layer(mamba_type=mamba_type)
+        slot = _mamba_layer(RunnerSlotMambaManager, mamba_type=mamba_type)
 
-        def concurrency(spec: MambaSpec) -> float:
-            groups = [KVCacheGroupSpec(["attn_0"], _attn_spec())]
-            groups += [
-                KVCacheGroupSpec([f"mamba_{i}"], spec) for i in range(num_groups)
-            ]
+        def concurrency(layer: KVCacheLayerConfig) -> float:
+            groups = [_group("attn_0", _attn_layer())]
+            groups += [_group(f"mamba_{i}", layer) for i in range(num_groups)]
             config = KVCacheConfig(
                 num_blocks=1300, kv_cache_tensors=[], kv_cache_groups=groups
             )
@@ -411,20 +398,18 @@ class TestSchedulerAccounting:
         assert concurrency(stock) == pytest.approx(1300 / (attn_blocks + num_groups))
         assert concurrency(slot) == pytest.approx(1300 / attn_blocks)
         assert slot.max_memory_usage_bytes(vllm_config) == 0
-        assert max_memory_usage_bytes(
-            vllm_config, [_attn_spec()] + [slot] * num_groups
-        ) == _attn_spec().max_memory_usage_bytes(vllm_config)
-        # One block-table column, as the stock spec has with caching off.
-        assert slot.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
-        assert stock.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
+        # One block-table column, as the stock layer has with caching off.
+        for layer in (slot, stock):
+            group = _group("mamba_0", layer)
+            assert group.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
 
     def test_usage_is_attention_usage(self):
-        manager = self._manager(_mamba_spec(RunnerSlotMambaSpec))
+        manager = self._manager(_mamba_layer(RunnerSlotMambaManager))
         assert len(self._fill(manager, 1)) == 1
         assert manager.usage == pytest.approx(10 / 130)
 
     def test_decode_steps_free_and_refill(self):
-        manager = self._manager(_mamba_spec(RunnerSlotMambaSpec))
+        manager = self._manager(_mamba_layer(RunnerSlotMambaManager))
         req = self._fill(manager, 1)[0]
         req.num_computed_tokens = TOKENS
         # Decode to 192 tokens: the attention row grows to 12 blocks, and
@@ -443,13 +428,16 @@ class TestSchedulerAccounting:
         assert len(self._fill(manager, 14)) == 13
 
     def test_attention_free_mamba2_runner_slot_lifecycle(self):
-        """Attention-free Mamba-2/Mamba-3 with only a RunnerSlotMambaSpec group
-        admits, decodes, and frees cleanly with compact num_blocks = max_reqs + 1."""
-        mamba_spec = _mamba_spec(RunnerSlotMambaSpec, mamba_type=MAMBA2)
+        """Attention-free Mamba-2/Mamba-3 with only a RunnerSlotMambaManager
+        group admits, decodes, and frees cleanly with compact num_blocks =
+        max_reqs + 1."""
+        layer = _mamba_layer(RunnerSlotMambaManager, mamba_type=MAMBA2)
         config = KVCacheConfig(
             num_blocks=5,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["layers.0", "layers.1"], mamba_spec)],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers({"layers.0": layer, "layers.1": layer})
+            ],
         )
         manager = KVCacheManager(
             kv_cache_config=config,
@@ -474,29 +462,26 @@ class TestSchedulerAccounting:
 
     @pytest.mark.parametrize("num_groups", [1, 2], ids=["single_group", "two_groups"])
     def test_attention_free_capacity_estimates_do_not_divide_by_zero(self, num_groups):
-        """Attention-free models have only RunnerSlotMambaSpec groups; keeping
-        stock max_memory_usage_bytes avoids ZeroDivisionError in vLLM's
-        get_max_concurrency_for_kv_cache_config and reflects the compact pool."""
+        """Attention-free models have only RunnerSlotMambaManager groups;
+        keeping the stock per-request block count avoids ZeroDivisionError in
+        vLLM's get_max_concurrency_for_kv_cache_config and reflects the compact
+        pool."""
         vllm_config = _vllm_config(is_attention_free=True)
         vllm_config.model_config.max_model_len = MAX_MODEL_LEN
         vllm_config.parallel_config.decode_context_parallel_size = 1
         vllm_config.parallel_config.prefill_context_parallel_size = 1
-        stock = _mamba_spec(mamba_type=MAMBA2)
-        slot = _mamba_spec(RunnerSlotMambaSpec, mamba_type=MAMBA2)
+        stock = _mamba_layer(mamba_type=MAMBA2)
+        slot = _mamba_layer(RunnerSlotMambaManager, mamba_type=MAMBA2)
         num_blocks = num_groups * 4 + 1
-        groups = [KVCacheGroupSpec([f"mamba_{i}"], slot) for i in range(num_groups)]
+        groups = [_group(f"mamba_{i}", slot) for i in range(num_groups)]
         config = KVCacheConfig(
             num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
         )
         assert slot.max_memory_usage_bytes(vllm_config) == (
             stock.max_memory_usage_bytes(vllm_config)
         )
-        assert slot.max_memory_usage_bytes(vllm_config) == slot.page_size_bytes
-        assert (
-            max_memory_usage_bytes(vllm_config, [slot] * num_groups)
-            == num_groups * slot.page_size_bytes
-        )
+        assert slot.max_memory_usage_bytes(vllm_config) == slot.spec.page_size_bytes
         assert get_max_concurrency_for_kv_cache_config(
             vllm_config, config
         ) == pytest.approx(num_blocks / num_groups)
-        assert slot.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
+        assert groups[0].max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1

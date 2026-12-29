@@ -76,8 +76,8 @@ a feature on and not declared, the megakernel declines at startup.
 `SPEC.parallelism` lists the parallelism kinds it serves (`tp` is required;
 `ep_in_tp`, `dp`, `dp_lockstep`, `pp`, `dcp`, `pcp`, `ep_wider_than_tp`), and
 `SPEC.requires` maps keys of `REQUIRES_KEYS` (`mamba_ssm_cache_dtype`,
-`kv_cache_dtype`, `block_size`, `mamba_cache_mode`, `enable_prefix_caching`)
-to the value the server must use.
+`kv_cache_dtype`, `block_size`, `enable_prefix_caching`) to the value the
+server must use.
 
 ## Decline codes
 

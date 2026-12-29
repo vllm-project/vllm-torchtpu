@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any, cast
+
 import jax
 import jax.numpy as jnp
 import torch
@@ -23,8 +25,13 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     DeepseekV4SWACache,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
+    make_sliding_window_mla_entry,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla import (
     mla_ragged_paged_attention,
 )
@@ -295,6 +302,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
         prefix: str,
         cache_config,
         backend_cls: type[AttentionBackend] | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             head_dim,
@@ -303,6 +311,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             prefix,
             cache_config,
             backend_cls=backend_cls or VllmDeepseekSparseSWABackend,
+            **kwargs,
         )
         # Initialize with default block size at construction time;
         # get_kv_cache_spec recomputes self.block_size from finalized runtime config.
@@ -324,19 +333,26 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             return block_size
         return min(block_size, window_size)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def _build_swa_entry(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
         # Update self.block_size so the returned spec and the Pallas kernel's
         # logical_page_size in attention.py agree on the final runtime block size.
         self.block_size = self._swa_block_size(
             vllm_config.cache_config.block_size, self.window_size
         )
         # `mla_swa` keeps the SWA entries as raw bf16, packed as uint8.
-        return SlidingWindowMLASpec(
+        return make_sliding_window_mla_entry(
             block_size=self.block_size,
             num_kv_heads=1,
             head_size=1024,
             dtype=torch.uint8,
             sliding_window=self.window_size,
+            bounded_replay=self.bounded_replay,
             cache_dtype_str=self.cache_config.cache_dtype,
             alignment=None,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return cast(KVCacheLayerConfig, self._build_swa_entry(vllm_config))
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        return unwrap_layer_spec(self._build_swa_entry(vllm_config))

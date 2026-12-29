@@ -102,7 +102,6 @@ spec:
               --quantization fp8 \
               --attention-backend CUSTOM \
               --block-size 8192 \
-              --mamba-cache-mode align \
               --cp-kv-cache-interleave-size 256 \
               --language-model-only \
               --profiler-config='{"profiler": "torch", "torch_profiler_dir": "/usr/vllm/vllm_profile", "ignore_frontend": true}' \

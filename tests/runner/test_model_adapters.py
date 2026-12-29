@@ -19,11 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -38,6 +35,7 @@ from vllm_torchtpu.runner.model_adapters import (
     select_model_adapter,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.methods import EAGLE_STYLE_METHODS, use_eagle
 
 ARCH = "ToyAdapterForCausalLM"
 
@@ -188,17 +186,19 @@ def _metadata_runner(adapter):
     bt.max_num_blocks_per_req = 4
     bt.get_cpu_tensor.return_value = torch.arange(16, dtype=torch.int32).view(4, 4)
     runner.input_batch = NS(block_table=[bt])
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.bfloat16,
         page_size_padded=16384,
     )
-    runner.kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    runner.kv_cache_config = NS(
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(spec)}
+            )
+        ]
     )
     builder = AttentionMetadataBuilder(
         kv_cache_spec=spec,
@@ -452,10 +452,9 @@ class _RunnerNS(NS):
     forward_model = TPUModelRunner.forward_model
 
 
-def _spec(method, *, eagle=False, adaptive=False):
+def _spec(method, *, adaptive=False):
     return NS(
         method=method,
-        use_eagle=lambda: eagle,
         enable_adaptive_verification=adaptive,
     )
 
@@ -483,7 +482,7 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     TPUModelRunner._check_model_adapter_support(_support_runner())
     TPUModelRunner._check_model_adapter_support(
         _support_runner(
-            spec=_spec("mtp", eagle=True),
+            spec=_spec("mtp"),
             async_drafter=True,
         )
     )
@@ -493,8 +492,9 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     "kwargs",
     [
         {"pp": 2},
-        {"pp": 2, "spec": _spec("mtp", eagle=True)},
-        {"pp": 2, "spec": _spec("dflash", eagle=True)},
+        {"pp": 2, "spec": _spec("mtp")},
+        {"pp": 2, "spec": _spec("dflash")},
+        {"pp": 2, "spec": _spec("dspark")},
     ],
 )
 def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
@@ -503,13 +503,22 @@ def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
     )
 
 
+def test_use_eagle_covers_all_eagle_style_methods():
+    assert {"eagle", "eagle3", "mtp", "dflash", "dspark"} == EAGLE_STYLE_METHODS
+    assert use_eagle(None) is False
+    for method in EAGLE_STYLE_METHODS:
+        assert use_eagle(_spec(method)) is True
+    for method in ("ngram", "draft_model"):
+        assert use_eagle(_spec(method)) is False
+
+
 @pytest.mark.parametrize(
     "kwargs, what",
     [
-        ({"pp": 2, "spec": _spec("ngram", eagle=False)}, "'ngram'"),
+        ({"pp": 2, "spec": _spec("ngram")}, "'ngram'"),
         (
-            {"pp": 2, "spec": _spec("dspark", eagle=True, adaptive=True)},
-            "adaptive verification",
+            {"pp": 2, "spec": _spec("dspark", adaptive=True)},
+            r"not support adaptive verification$",
         ),
         ({"pp": 2, "lora": object()}, "LoRA"),
         ({"pp": 2, "mm": True}, "multimodal inputs"),
@@ -530,15 +539,15 @@ def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
         ({"lora": object()}, "LoRA"),
         ({"mm": True}, "multimodal inputs"),
         (
-            {"spec": _spec("ngram", eagle=False)},
+            {"spec": _spec("ngram")},
             "'ngram'",
         ),
         (
             {
-                "spec": _spec("dspark", eagle=True, adaptive=True),
+                "spec": _spec("dspark", adaptive=True),
                 "async_drafter": True,
             },
-            "adaptive verification",
+            r"not support adaptive verification$",
         ),
     ],
 )

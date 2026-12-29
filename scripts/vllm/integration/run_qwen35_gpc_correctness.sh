@@ -158,7 +158,6 @@ launch_replica() {
       --max-num-seqs "${MAX_NUM_SEQS}" \
       --no-disable-hybrid-kv-cache-manager \
       --attention-backend CUSTOM \
-      --mamba-cache-mode align \
       --default-chat-template-kwargs '{"enable_thinking":false}' \
       --compilation-config "${COMPILATION_CONFIG}" \
       --enable-prefix-caching \

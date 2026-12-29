@@ -36,12 +36,15 @@ from vllm.lora.layers import (
     DeepseekV4GroupedWoAWithLoRA,
     FusedMoE3DWithLoRA,
     FusedMoEWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
     LogitsProcessorWithLoRA,
     MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithShardedLoRA,
     MergedQKVParallelLinearWithLoRA,
     MergedQKVParallelLinearWithShardedLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
     QKVParallelLinearWithLoRA,
     QKVParallelLinearWithShardedLoRA,
     ReplicatedLinearWithLoRA,
@@ -507,6 +510,10 @@ def test_every_vllm_lora_layer_class_is_classified():
         # Built only for DeepSeek-V4, an MoE model, which LoRA on TPU rejects.
         DeepseekV4CompressorKVScoreWithLoRA,
         DeepseekV4GroupedWoAWithLoRA,
+        # Built only for GLM-5-Next and MLA projections; not reviewed for TPU LoRA.
+        Glm5NextIndexerWkWeightsWithLoRA,
+        MLAKVBProjWithLoRA,
+        MLAKVBProjWithShardedLoRA,
     }
     exported = (getattr(vllm.lora.layers, name) for name in vllm.lora.layers.__all__)
     layer_classes = {

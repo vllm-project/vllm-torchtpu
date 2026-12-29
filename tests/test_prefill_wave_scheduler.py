@@ -35,13 +35,13 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
     MambaManager,
-    register_all_kvcache_specs,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
@@ -80,14 +80,6 @@ def _build_real_scheduler(
     prefill_schedule_interval: int = 1,
     kv_transfer_config: KVTransferConfig | None = None,
 ):
-    cache_kwargs = dict(
-        block_size=BLOCK_SIZE,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
-        enable_prefix_caching=enable_prefix_caching,
-    )
-    if mamba_align:
-        cache_kwargs["mamba_cache_mode"] = "align"
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=max_num_seqs,
@@ -102,7 +94,12 @@ def _build_real_scheduler(
             prefill_schedule_interval=prefill_schedule_interval,
         ),
         model_config=model_config,
-        cache_config=CacheConfig(**cache_kwargs),
+        cache_config=CacheConfig(
+            block_size=BLOCK_SIZE,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=enable_prefix_caching,
+        ),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
         speculative_config=speculative_config,
@@ -113,28 +110,34 @@ def _build_real_scheduler(
         # while PrefillWaveScheduler.__init__ still observes real use_pp=True.
         vllm_config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
     groups = [
-        KVCacheGroupSpec(
-            ["layer0"],
-            FullAttentionSpec(
-                block_size=BLOCK_SIZE,
-                num_kv_heads=1,
-                head_size=64,
-                dtype=torch.float16,
-            ),
+        KVCacheGroup.from_layers(
+            {
+                "layer0": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=BLOCK_SIZE,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float16,
+                    )
+                )
+            }
         )
     ]
     if mamba_align:
         groups.append(
-            KVCacheGroupSpec(
-                ["mamba0"],
-                MambaSpec(
-                    shapes=((4, 4),),
-                    dtypes=(torch.float16,),
-                    block_size=BLOCK_SIZE,
-                    mamba_cache_mode="align",
-                    num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=BLOCK_SIZE,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    "mamba0": MambaManager.layer_config(
+                        MambaSpec(
+                            shapes=((4, 4),),
+                            dtypes=(torch.float16,),
+                            block_size=BLOCK_SIZE,
+                        ),
+                        enable_prefix_caching=enable_prefix_caching,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=BLOCK_SIZE,
+                    )
+                }
             )
         )
     kv_cache_config = KVCacheConfig(
@@ -143,7 +146,6 @@ def _build_real_scheduler(
         kv_cache_groups=groups,
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
     scheduler = PrefillWaveScheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,

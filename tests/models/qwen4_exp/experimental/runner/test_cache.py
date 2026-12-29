@@ -13,6 +13,8 @@
 # limitations under the License.
 """Actual native planner contracts without allocating model/checkpoint memory."""
 
+import copy
+import dataclasses
 from types import SimpleNamespace as NS
 
 import pytest
@@ -23,7 +25,11 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import q4exp_text_config
 from vllm_torchtpu.models.qwen4_exp.experimental.attention import Qwen4ExpQSA
@@ -45,7 +51,6 @@ def test_native_groups_last_blocks_and_real_capacity(
         block_size=128,
         cache_dtype=dtype,
         enable_prefix_caching=False,
-        mamba_cache_mode="none",
         mamba_ssm_cache_dtype="float32",
     )
     cc.kv_cache_layout = "BLHNC"
@@ -82,23 +87,27 @@ def test_native_groups_last_blocks_and_real_capacity(
         num_kv_heads=max(2 // tp, 1),
         fp8_kv=dtype == "fp8_e4m3",
         cache_dtype=dtype,
-        get_kv_cache_spec=lambda cfg: Qwen4ExpQSA.get_kv_cache_spec(qsa, cfg),
+        get_kv_cache_config=lambda cfg: Qwen4ExpQSA.get_kv_cache_config(qsa, cfg),
         get_auxiliary_cache_specs=lambda: {
-            "compressed_k": MLAAttentionSpec(
-                block_size=128,
-                num_kv_heads=1,
-                head_size=128,
-                state_content_bytes=256,
-                dtype=torch.bfloat16,
-                tokens_per_state=4,
+            "compressed_k": FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=128,
+                    state_content_bytes=256,
+                    dtype=torch.bfloat16,
+                    tokens_per_state=4,
+                )
             ),
-            "raw_ring": CircularBufferSpec(
-                block_size=4,
-                num_kv_heads=1,
-                head_size=132,
-                head_size_v=0,
-                dtype=torch.bfloat16,
-                page_size_padded=8192,
+            "raw_ring": CircularBufferManager.layer_config(
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=132,
+                    head_size_v=0,
+                    dtype=torch.bfloat16,
+                    page_size_padded=8192,
+                )
             ),
         },
     )
@@ -127,14 +136,13 @@ def test_native_groups_last_blocks_and_real_capacity(
     cache = Qwen4ExpCache(runner, NS(model=NS(layers=layers)))
     specs = cache.get_specs()
     groups = get_kv_cache_groups(cfg, specs)
-    native = get_kv_cache_config_from_groups(cfg, groups, 32 * 1024**3)
+    native = get_kv_cache_config_from_groups(cfg, groups, expected)
     expected_groups = ({1: 39, 2: 39, 4: 21, 8: 12})[tp]
     assert (len(specs), len(groups), len(native.kv_cache_tensors)) == (
         73,
         expected_groups,
         expected_groups + 1,
     )
-    assert native.num_blocks == expected
     assert cache.slots == max(seqs, 8) + 1
     for descriptor in native.kv_cache_tensors:
         for i, name in enumerate(descriptor.layers):
@@ -142,10 +150,10 @@ def test_native_groups_last_blocks_and_real_capacity(
                 descriptor.offset
                 + i * descriptor.layer_stride
                 + (expected - 1) * descriptor.block_stride
-                + specs[name].page_size_bytes
+                + specs[name].spec.page_size_bytes
                 <= descriptor.size
             )
-    needed = sum(g.kv_cache_spec.max_num_blocks_per_req(cfg, context) for g in groups)
+    needed = sum(g.max_num_blocks_per_req(cfg, context) for g in groups)
     assert needed * seqs + 1 == expected
     # The allowance must cover all logical owners, with actual TP widths.
     main_bytes = 128 * 1024 * (1 if qsa.fp8_kv else qsa.num_kv_heads)
@@ -210,8 +218,8 @@ def test_native_groups_last_blocks_and_real_capacity(
     manager.free(requests[-1])
     assert manager.block_pool.get_num_free_blocks() == expected - 1
 
-    # Exercise the real native-wrapper -> metadata-builder boundary. A
-    # UniformTypeKVCacheSpecs wrapper must not erase the GDN slot tensor.
+    # Exercise the real native-group -> metadata-builder boundary. Reading
+    # `KVCacheGroup.kv_cache_specs` must not erase the GDN slot tensor.
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
@@ -287,6 +295,18 @@ def test_native_groups_last_blocks_and_real_capacity(
     runner.may_reinitialize_input_batch = lambda *args: None
     runner._init_mamba_slot_pool = lambda slots: None
     runner.position_ids = torch.arange(16, dtype=torch.int32)
+    bad = copy.deepcopy(native)
+    non_fa_idx = next(
+        i
+        for i, g in enumerate(bad.kv_cache_groups)
+        if g.manager_config != FullAttentionManager.config()
+    )
+    bad.kv_cache_groups[non_fa_idx] = dataclasses.replace(
+        bad.kv_cache_groups[non_fa_idx],
+        manager_config=FullAttentionManager.config(),
+    )
+    with pytest.raises(ValueError, match="Unexpected native cache owner/spec"):
+        cache.initialize(bad)
     cache.initialize(native)
     rows = runner.max_num_reqs
     slots = torch.arange(1, rows + 1, dtype=torch.int32)

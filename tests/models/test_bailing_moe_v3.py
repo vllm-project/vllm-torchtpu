@@ -102,7 +102,8 @@ def layer_factory(monkeypatch):
         monkeypatch.setattr(upstream, "_is_fp8_module_excluded", lambda *args: separate)
         context = SimpleNamespace(static_forward_context={}, splitting_ops=[])
         vllm_config = SimpleNamespace(
-            compilation_config=context, cache_config=SimpleNamespace(block_size=16)
+            compilation_config=context,
+            cache_config=SimpleNamespace(block_size=16, enable_prefix_caching=False),
         )
         monkeypatch.setattr(
             upstream,

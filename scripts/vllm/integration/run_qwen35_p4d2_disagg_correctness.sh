@@ -42,7 +42,6 @@ DECODE_MULTI_PORT_DP="${DECODE_MULTI_PORT_DP:-0}"
 PREFILL_BLOCK_SIZE="${PREFILL_BLOCK_SIZE:-768}"
 DECODE_BLOCK_SIZE="${DECODE_BLOCK_SIZE:-2304}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
-MAMBA_CACHE_MODE="${MAMBA_CACHE_MODE:-align}"
 VLLM_PREFIX_CACHE_RETENTION_INTERVAL="${VLLM_PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 TPU_RAIDEN_PREFIX_AWARE_LOAD="${TPU_RAIDEN_PREFIX_AWARE_LOAD:-1}"
 # P4D4 uses a smaller per-worker premapped pool than the plugin-wide Raiden
@@ -130,7 +129,6 @@ export DECODE_MULTI_PORT_DP
 export PREFILL_BLOCK_SIZE
 export DECODE_BLOCK_SIZE
 export ENABLE_PREFIX_CACHING
-export MAMBA_CACHE_MODE
 export VLLM_PREFIX_CACHE_RETENTION_INTERVAL
 export TPU_RAIDEN_PREFIX_AWARE_LOAD
 export TPU_PREMAPPED_BUFFER_SIZE
@@ -148,10 +146,10 @@ export P4D2_SHORT_REPEAT_LINES="${P4D2_SHORT_REPEAT_LINES:-32}"
 export P4D2_SHORT_REPEAT_COUNT="${P4D2_SHORT_REPEAT_COUNT:-3}"
 export P4D2_LONG_REPEAT_LINES="${P4D2_LONG_REPEAT_LINES:-96}"
 export P4D2_LONG_REPEAT_COUNT="${P4D2_LONG_REPEAT_COUNT:-3}"
-# With the Qwen3.5 chat template this is about 8.7k prompt tokens.  After the
-# speculative-decoding tail reservation, 768-token alignment lands at 7680
-# (not a 3072-token scheduler boundary), while scheduler alignment lands at
-# 3072.  This makes the request sensitive to physical-vs-scheduler alignment.
+# With the Qwen3.5 chat template this is about 8.7k prompt tokens. Capping the
+# prefix hit at prompt_tokens - 1 and aligning down, 768-token alignment lands
+# at 8448 (not a 3072-token scheduler boundary), while scheduler alignment lands
+# at 6144. This makes the request sensitive to physical-vs-scheduler alignment.
 export P4D2_PREFIX_HIT_PROBE_LINES="${P4D2_PREFIX_HIT_PROBE_LINES:-272}"
 export P4D2_PREFIX_HIT_PROBE_COUNT="${P4D2_PREFIX_HIT_PROBE_COUNT:-3}"
 export P4D2_LONG_SHARED_LINES="${P4D2_LONG_SHARED_LINES:-72}"
@@ -238,7 +236,8 @@ if [[ "${VLLM_PREFIX_CACHE_RETENTION_INTERVAL}" == "0" ]]; then
   # attention cache once so the next request discovers the shared-prefix
   # junction and materializes the adaptive Mamba checkpoint. Keep this setup
   # request outside the measured interval: the existing assertion then still
-  # requires every repeat after the adaptive request to hit one scheduler block.
+  # requires every repeat after the adaptive request to hit every whole
+  # scheduler block below the prompt length.
   python scripts/vllm/integration/smoke_prefix_cache_correctness.py \
     --host "${P4D2_BIND_HOST}" \
     --port "${PROXY_PORT}" \
@@ -264,11 +263,23 @@ prefill_prefix_cache_hits_after="$(read_prefill_prefix_cache_hits)"
 prefill_prefix_cache_hits_delta=$((
   prefill_prefix_cache_hits_after - prefill_prefix_cache_hits_before
 ))
+probe_prompt_tokens="$(
+  awk '/^REPEAT_PROMPT_TOKENS_MIN / {print $2; exit}' \
+    "${RUN_DIR}/logs/prefix_cache_hit_probe.log"
+)"
+if [[ -z "${probe_prompt_tokens}" ]] || ! [[ "${probe_prompt_tokens}" =~ ^[0-9]+$ ]] || ((probe_prompt_tokens <= expected_prefill_scheduler_block_size)); then
+  echo "Expected REPEAT_PROMPT_TOKENS_MIN > ${expected_prefill_scheduler_block_size} from prefix_cache_hit_probe.log, got '${probe_prompt_tokens}'" >&2
+  exit 1
+fi
+expected_prefill_hit_tokens_per_req=$((
+  ((probe_prompt_tokens - 1) / expected_prefill_scheduler_block_size) *
+  expected_prefill_scheduler_block_size
+))
 expected_prefill_prefix_cache_hits_delta=$((
-  expected_prefill_scheduler_block_size * (P4D2_PREFIX_HIT_PROBE_COUNT - 1)
+  expected_prefill_hit_tokens_per_req * (P4D2_PREFIX_HIT_PROBE_COUNT - 1)
 ))
 expected_warm_prefill_prefix_cache_hits_delta=$((
-  expected_prefill_scheduler_block_size * P4D2_PREFIX_HIT_PROBE_COUNT
+  expected_prefill_hit_tokens_per_req * P4D2_PREFIX_HIT_PROBE_COUNT
 ))
 echo "PREFILL_PREFIX_CACHE_HITS_DELTA ${prefill_prefix_cache_hits_delta}"
 if ((prefill_prefix_cache_hits_delta != expected_prefill_prefix_cache_hits_delta && prefill_prefix_cache_hits_delta != expected_warm_prefill_prefix_cache_hits_delta)); then

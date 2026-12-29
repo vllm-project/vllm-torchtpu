@@ -21,8 +21,9 @@
 # the traces against it. Derived from kimi-k3-tp32-ep.sh; differences:
 #   - long context: MAX_MODEL_LEN 131072; the aiperf client filters traces above
 #     it, so that choice decides which traces are replayed at all
-#   - prefix caching off by default (the -apc variant turns it on), which on the
-#     hybrid KDA+MLA model needs --mamba-cache-mode align
+#   - prefix caching off by default (toggle ENABLE_PREFIX_CACHING / APC_ARGS
+#     below to turn it on, which on the hybrid KDA+MLA model aligns Mamba state
+#     to the block size)
 #   - throughput regime: MAX_NUM_SEQS = 2 x AGENTX_CONC_LIST's top concurrency,
 #     batched tokens 8192, gpu-memory-utilization 0.85 (0.7 leaves ~3 GiB/rank
 #     of KV, far too little for concurrent 128k contexts)
@@ -115,15 +116,15 @@ AGENTX_SPEC_METHOD=none
 # export MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 and MOE_REQUANTIZE_BLOCK_SIZE=512 here,
 # as configs/deepseek-v4-flash-dp8-ep.sh does.
 
-# Prefix caching off. On the hybrid it needs the align cache mode (tpu_platform.py
-# gate) and prompt-token details for the per-request hit rate, so an arm that
-# turns it on sets all three lines together. It needs no env var for the unified
-# KV pool: K3 is in POOLED_GDN_ARCHITECTURES (gdn_pool_layout.py), so the pooled
-# layout is already its default.
+# Prefix caching off. Enabling prefix caching automatically aligns Mamba state
+# on hybrid models; an arm that turns it on also adds prompt-token details for
+# the per-request hit rate. It needs no env var for the unified KV pool: K3 is
+# in POOLED_GDN_ARCHITECTURES (gdn_pool_layout.py), so the pooled layout is
+# already its default.
 ENABLE_PREFIX_CACHING=false
 APC_ARGS=""
 # ENABLE_PREFIX_CACHING=true
-# APC_ARGS="--mamba-cache-mode align --enable-prompt-tokens-details "
+# APC_ARGS="--enable-prompt-tokens-details "
 
 # Decode buckets have to bracket the ladder at BOTH ends: a decode step is
 # padded up to the next compiled size, so without a 1 a single-sequence step

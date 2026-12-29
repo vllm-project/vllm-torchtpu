@@ -164,7 +164,7 @@ def _vllm_config(
         block_size=16,
         user_specified_block_size=False,
         mamba_block_size=16,
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         mamba_page_size_padded=None,
         cache_dtype=cache_dtype,
         mamba_cache_dtype="auto",

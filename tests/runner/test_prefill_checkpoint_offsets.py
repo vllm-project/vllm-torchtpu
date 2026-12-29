@@ -20,10 +20,14 @@ import pytest
 import torch
 from runner_input_test_utils import _make_runner, _scheduler_output
 from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 
@@ -35,13 +39,13 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 PCP8_B = 384 * 8
 
 
-def _pcp8_units(drop_eagle_block):
+def _pcp8_units(num_hash_lookahead_tokens=0):
     return PrefillCheckpointUnits(
         hash_block_size=PCP8_B,
         cache_hit_alignment_tokens=PCP8_B,
         mamba_block_size=PCP8_B,
         alignment=64,
-        drop_eagle_block=drop_eagle_block,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
 
 
@@ -55,14 +59,23 @@ def _fill(units, seq_lens, query_lens, out_len=None):
     return out.tolist()
 
 
-@pytest.mark.parametrize("drop_eagle_block, expected", [(True, 3072), (False, 6144)])
-def test_pcp8_fresh_8191_token_prompt(drop_eagle_block, expected):
-    assert _fill(_pcp8_units(drop_eagle_block), [8191], [8191]) == [expected]
+def test_pcp8_fresh_8191_token_prompt():
+    assert _fill(_pcp8_units(), [8191], [8191]) == [6144]
+
+
+@pytest.mark.parametrize("num_hash_lookahead_tokens, expected", [(1, 6144), (2, 3072)])
+def test_pcp8_lookahead_tokens_hold_the_checkpoint_back(
+    num_hash_lookahead_tokens, expected
+):
+    # A 6145-token prompt: one lookahead token leaves the 6144 boundary hashed;
+    # two need a token past the prompt, so the checkpoint drops a block.
+    units = _pcp8_units(num_hash_lookahead_tokens)
+    assert _fill(units, [6145], [6145]) == [expected]
 
 
 def test_pcp8_second_chunk_of_a_19456_token_prompt():
     # 15360 + 4096: the checkpoint at 18432 is 3072 into the second chunk.
-    assert _fill(_pcp8_units(False), [15360, 19456], [15360, 4096]) == [12288, 3072]
+    assert _fill(_pcp8_units(), [15360, 19456], [15360, 4096]) == [12288, 3072]
 
 
 def test_pcp8_mixed_batch_zeroes_rows_without_a_checkpoint_and_the_tail():
@@ -70,7 +83,7 @@ def test_pcp8_mixed_batch_zeroes_rows_without_a_checkpoint_and_the_tail():
     query_lens = [1, 2, 8191, 3000, 4096]
     # Decode and verify rows, and queries of at most one hash block, never
     # checkpoint; the padded tail (stale 99s) is zeroed.
-    assert _fill(_pcp8_units(False), seq_lens, query_lens, out_len=8) == [
+    assert _fill(_pcp8_units(), seq_lens, query_lens, out_len=8) == [
         0,
         0,
         6144,
@@ -82,13 +95,7 @@ def test_pcp8_mixed_batch_zeroes_rows_without_a_checkpoint_and_the_tail():
     ]
 
 
-def _pcp8_vllm_config(
-    *,
-    prefix_match_unit=None,
-    speculative=True,
-    disable_eagle_block_drop=False,
-    num_hash_lookahead_tokens=0,
-):
+def _pcp8_vllm_config(*, prefix_match_unit=None, num_hash_lookahead_tokens=0):
     return SimpleNamespace(
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         cache_config=SimpleNamespace(
@@ -96,43 +103,38 @@ def _pcp8_vllm_config(
             mamba_block_size=384,
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
-            mamba_cache_mode="align",
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=8,
         ),
         model_config=SimpleNamespace(architecture="Qwen3_5MoeForCausalLM"),
-        speculative_config=(
-            SimpleNamespace(use_eagle_block_drop=lambda: not disable_eagle_block_drop)
-            if speculative
-            else None
-        ),
+        speculative_config=None,
         kv_transfer_config=None,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
 
 
 def _pcp8_kv_cache_config(*, declares=True):
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    groups = [KVCacheGroupSpec(["attn.0"], attention)]
+    attention_config = FullAttentionManager.layer_config(attention)
+    groups = [KVCacheGroup.from_layers({"attn.0": attention_config})]
+    mamba = MambaSpec(
+        block_size=384,
+        shapes=((3, 768), (4, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
     for gid in range(3):
-        groups.append(
-            KVCacheGroupSpec(
-                [f"gdn.{gid}"],
-                MambaSpec(
-                    block_size=384,
-                    shapes=((3, 768), (4, 128, 128)),
-                    dtypes=(torch.bfloat16, torch.float32),
-                    mamba_cache_mode="align",
-                    num_speculative_blocks=1,
-                    num_prefill_checkpoint_blocks=1 if declares else 0,
-                    prefill_checkpoint_alignment=64 if declares else None,
-                ),
-            )
+        layer_config = MambaManager.layer_config(
+            mamba,
+            enable_prefix_caching=True,
+            num_speculative_blocks=1,
+            num_prefill_checkpoint_blocks=1 if declares else 0,
+            prefill_checkpoint_alignment=64 if declares else None,
         )
+        groups.append(KVCacheGroup.from_layers({f"gdn.{gid}": layer_config}))
     return KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
@@ -150,11 +152,7 @@ def pcp8_runner(monkeypatch):
         kv_cache_utils.resolve_kv_cache_block_sizes,
     )
     _patch_vllm_hybrid_pcp_block_sizes()
-    for name in (
-        "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
-        "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
     monkeypatch.setattr(
         runner_mod, "get_pcp_group", lambda: SimpleNamespace(world_size=8)
     )
@@ -191,7 +189,6 @@ def test_pcp8_units_match_the_engine_core(pcp8_runner):
         cache_hit_alignment_tokens=3072,
         mamba_block_size=3072,
         alignment=64,
-        drop_eagle_block=True,
     )
     assert runner._prefill_ckpt_offsets_cpu.shape == (16,)
     assert runner._prefill_ckpt_offsets_cpu.dtype == torch.int32
@@ -211,36 +208,17 @@ def test_finer_prefix_match_unit_leaves_no_units(pcp8_runner):
     assert _init(runner, _pcp8_kv_cache_config()) is None
 
 
-def test_eagle_override_reaches_the_worker_in_the_config(pcp8_runner):
+def test_units_take_the_lookahead_block_hashes_from_the_config(pcp8_runner):
     runner, _ = pcp8_runner
-    runner.vllm_config = _pcp8_vllm_config(disable_eagle_block_drop=True)
-    assert _init(runner, _pcp8_kv_cache_config()).drop_eagle_block is False
-
-
-def test_eagle_env_in_the_worker_does_not_override_the_config(pcp8_runner):
-    runner, monkeypatch = pcp8_runner
-    monkeypatch.setenv("VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", "1")
-    assert _init(runner, _pcp8_kv_cache_config()).drop_eagle_block is True
-
-
-def test_lookahead_block_hashes_replace_the_eagle_drop_in_the_worker(pcp8_runner):
-    runner, _ = pcp8_runner
-    runner.vllm_config = _pcp8_vllm_config(num_hash_lookahead_tokens=1)
+    runner.vllm_config = _pcp8_vllm_config(num_hash_lookahead_tokens=2)
     units = _init(runner, _pcp8_kv_cache_config())
-    assert units.drop_eagle_block is False
-    assert units.num_hash_lookahead_tokens == 1
-    assert _fill(units, [8191], [8191]) == [6144]
+    assert units.num_hash_lookahead_tokens == 2
+    assert _fill(units, [6145], [6145]) == [3072]
 
 
-def test_no_mtp_has_no_eagle_drop(pcp8_runner):
+def test_prefix_caching_off_leaves_no_units(pcp8_runner):
     runner, _ = pcp8_runner
-    runner.vllm_config = _pcp8_vllm_config(speculative=False)
-    assert _init(runner, _pcp8_kv_cache_config()).drop_eagle_block is False
-
-
-def test_non_align_mode_leaves_no_units(pcp8_runner):
-    runner, _ = pcp8_runner
-    runner.vllm_config.cache_config.mamba_cache_mode = "all"
+    runner.vllm_config.cache_config.enable_prefix_caching = False
     assert _init(runner, _pcp8_kv_cache_config()) is None
     assert runner._prefill_ckpt_offsets_cpu is None
     assert runner._prefill_ckpt_zero_offsets == {}
@@ -286,7 +264,6 @@ def test_prepare_inputs_uploads_logical_offsets_under_pcp():
         cache_hit_alignment_tokens=32,
         mamba_block_size=32,
         alignment=16,
-        drop_eagle_block=False,
     )
     # Stale values from an earlier chunk must not leak into padded rows.
     runner._prefill_ckpt_offsets_cpu = torch.full(

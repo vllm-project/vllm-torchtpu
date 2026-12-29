@@ -158,46 +158,49 @@ DSV4_SWA_BLOCK_TOKENS = DSV4_CSA_BLOCK_TOKENS // DSV4_CSA_COMPRESS_RATIO // 2
 
 
 def dsv4_mla_spec(*, block_size, head_size, tokens_per_state):
-    """A DSv4 compressed-KV layer spec. torch and vLLM are imported in these
+    """A DSv4 compressed-KV layer config. torch and vLLM are imported in these
     builders rather than at module scope so the fake-tensor helpers above stay
     importable without them."""
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    return MLAAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=head_size,
-        dtype=torch.uint8,
-        tokens_per_state=tokens_per_state,
-        alignment=None,
+    return FullAttentionManager.layer_config(
+        MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=head_size,
+            dtype=torch.uint8,
+            tokens_per_state=tokens_per_state,
+            alignment=None,
+        )
     )
 
 
-def dsv4_swa_spec(*, block_size, sliding_window, head_size=1024):
-    """A DSv4 sliding-window layer spec."""
+def dsv4_swa_spec(*, block_size, sliding_window, head_size=1024, **manager_kwargs):
+    """A DSv4 sliding-window layer config."""
     import torch
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    return SlidingWindowMLASpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=head_size,
-        dtype=torch.uint8,
+    return SlidingWindowManager.layer_config(
+        MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=head_size,
+            dtype=torch.uint8,
+            alignment=None,
+        ),
         sliding_window=sliding_window,
-        alignment=None,
+        **manager_kwargs,
     )
 
 
-def uniform_type_group(layer_names, spec):
-    """A cache group as a worker sees it: one spec per layer under vLLM's
-    uniform-type wrapper, which `generate_scheduler_kv_cache_config` strips
-    for the scheduler."""
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+def uniform_type_group(layer_names, layer_config):
+    """A cache group holding one layer config per layer name."""
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    wrapper = UniformTypeKVCacheSpecs.from_specs(dict.fromkeys(layer_names, spec))
-    assert wrapper is not None
-    return KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=wrapper)
+    return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
 
 
 def dsv4_kv_cache_groups():
@@ -206,7 +209,7 @@ def dsv4_kv_cache_groups():
     Page sizes differ per group by design, so no single connector-wide page
     size can validate all three.
     """
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     def mla(head_size):
         return dsv4_mla_spec(
@@ -215,19 +218,11 @@ def dsv4_kv_cache_groups():
             tokens_per_state=DSV4_CSA_COMPRESS_RATIO,
         )
 
+    swa = dsv4_swa_spec(block_size=DSV4_SWA_BLOCK_TOKENS, sliding_window=512)
     return [
-        KVCacheGroupSpec(
-            layer_names=["model.layers.0.self_attn"], kv_cache_spec=mla(1024)
-        ),
-        KVCacheGroupSpec(
-            layer_names=["model.layers.0.self_attn.indexer"], kv_cache_spec=mla(256)
-        ),
-        KVCacheGroupSpec(
-            layer_names=["model.layers.1.self_attn"],
-            kv_cache_spec=dsv4_swa_spec(
-                block_size=DSV4_SWA_BLOCK_TOKENS, sliding_window=512
-            ),
-        ),
+        KVCacheGroup.from_layers({"model.layers.0.self_attn": mla(1024)}),
+        KVCacheGroup.from_layers({"model.layers.0.self_attn.indexer": mla(256)}),
+        KVCacheGroup.from_layers({"model.layers.1.self_attn": swa}),
     ]
 
 
@@ -285,42 +280,34 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         named[name] = host
     named[hca_state] = csa_nope[0]
 
-    import torch
-
-    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
-        deepseek_v4_compressor,
-    )
-
-    csa_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=1024, tokens_per_state=4)
-    idx_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=256, tokens_per_state=4)
-    hca_spec = dsv4_mla_spec(block_size=tokens, head_size=1024, tokens_per_state=1)
+    csa_cfg = dsv4_mla_spec(block_size=tokens * 4, head_size=1024, tokens_per_state=4)
+    idx_cfg = dsv4_mla_spec(block_size=tokens * 4, head_size=256, tokens_per_state=4)
+    hca_cfg = dsv4_mla_spec(block_size=tokens, head_size=1024, tokens_per_state=1)
     # SWA keeps raw latents, so its page holds an eighth of the CSA group's
     # tokens at the same byte size, and it pages at that smaller size.
-    swa_spec = dsv4_swa_spec(block_size=tokens // 2, sliding_window=tokens // 2)
+    swa_cfg = dsv4_swa_spec(block_size=tokens // 2, sliding_window=tokens // 2)
     # Each state role has its own window, so vLLM puts it in its own group;
-    # the HCA state is run-local (`RunLocalStateSpec`).
-    csa_state_spec = dsv4_swa_spec(
+    # the HCA state is run-local (`rebuilt_by_replay=True`).
+    csa_state_cfg = dsv4_swa_spec(
         block_size=tokens * 4, head_size=1024, sliding_window=tokens * 4
     )
-    idx_state_spec = dsv4_swa_spec(
+    idx_state_cfg = dsv4_swa_spec(
         block_size=tokens * 4, head_size=256, sliding_window=tokens * 4
     )
-    hca_state_spec = deepseek_v4_compressor.RunLocalStateSpec(
+    hca_state_cfg = dsv4_swa_spec(
         block_size=tokens,
-        num_kv_heads=1,
         head_size=1024,
-        dtype=torch.uint8,
         sliding_window=tokens,
-        alignment=None,
+        rebuilt_by_replay=True,
     )
     groups = [
-        uniform_type_group(csa_names, csa_spec),
-        uniform_type_group(idx_names, idx_spec),
-        uniform_type_group([hca_name], hca_spec),
-        uniform_type_group(swa_names, swa_spec),
-        uniform_type_group(csa_state, csa_state_spec),
-        uniform_type_group(idx_state, idx_state_spec),
-        uniform_type_group([hca_state], hca_state_spec),
+        uniform_type_group(csa_names, csa_cfg),
+        uniform_type_group(idx_names, idx_cfg),
+        uniform_type_group([hca_name], hca_cfg),
+        uniform_type_group(swa_names, swa_cfg),
+        uniform_type_group(csa_state, csa_state_cfg),
+        uniform_type_group(idx_state, idx_state_cfg),
+        uniform_type_group([hca_state], hca_state_cfg),
     ]
     return named, groups
 

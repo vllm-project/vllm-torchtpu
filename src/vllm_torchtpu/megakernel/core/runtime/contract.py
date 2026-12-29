@@ -88,7 +88,6 @@ REQUIRES_KEYS: Mapping[str, str] = {
     "mamba_ssm_cache_dtype": "cache_config.mamba_ssm_cache_dtype",
     "kv_cache_dtype": "cache_config.cache_dtype",
     "block_size": "cache_config.block_size",
-    "mamba_cache_mode": "cache_config.mamba_cache_mode",
     "enable_prefix_caching": "cache_config.enable_prefix_caching",
 }
 

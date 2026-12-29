@@ -122,7 +122,6 @@ DECODE_COMPILE_SIZE=256
 DECODE_MAX_NUM_BATCHED_TOKENS="${DECODE_MAX_NUM_BATCHED_TOKENS:-${DECODE_COMPILE_SIZE}}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-CUSTOM}"
-MAMBA_CACHE_MODE="${MAMBA_CACHE_MODE:-align}"
 RESTART_EXISTING="${RESTART_EXISTING:-1}"
 
 mkdir -p "${RUN_DIR}/logs"
@@ -166,7 +165,6 @@ common_args=(
   --max-num-seqs "${MAX_NUM_SEQS}"
   --no-disable-hybrid-kv-cache-manager
   --attention-backend "${ATTENTION_BACKEND}"
-  --mamba-cache-mode "${MAMBA_CACHE_MODE}"
   --enable-prompt-tokens-details
   --no-enable-log-requests
   --no-enable-prefix-caching

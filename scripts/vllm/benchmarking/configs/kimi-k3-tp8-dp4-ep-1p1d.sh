@@ -56,7 +56,7 @@ fi
 # --enable-prompt-tokens-details: the stages read usage.cached_tokens.
 # --reasoning-parser: without it a chat response carries K3's channel-closing
 # markers as text.
-EXTRA_SERVE_ARGS="$EXTRA_SERVE_ARGS --mamba-cache-mode align --enable-prompt-tokens-details --reasoning-parser kimi_k3 --distributed-executor-backend mp"
+EXTRA_SERVE_ARGS="$EXTRA_SERVE_ARGS --enable-prompt-tokens-details --reasoning-parser kimi_k3 --distributed-executor-backend mp"
 
 # ---- Raiden Stage 3, both engines --------------------------------------------
 export TPU_RAIDEN_RESHARD_IMPL=store

@@ -22,13 +22,14 @@ ends a request's last prefill chunk at its last block boundary and runs the
 rest, up to a block of tokens, as one more prefill step of its own, which
 stalls every decode in the batch.
 
-A ``MambaSpec`` with ``num_prefill_checkpoint_blocks=1`` instead makes vLLM's
-scheduler keep the tail in the chunk and its ``MambaManager`` reserve a block
-for the state at the checkpoint inside the step; the backend writes that
-state. ``VLLM_TPU_MAMBA_TAIL_FOLD=1`` turns it on for this model:
+A Mamba layer config whose ``MambaManager.Params`` set
+``num_prefill_checkpoint_blocks=1`` instead makes vLLM's scheduler keep the
+tail in the chunk and its ``MambaManager`` reserve a block for the state at
+the checkpoint inside the step; the backend writes that state.
+``VLLM_TPU_MAMBA_TAIL_FOLD=1`` turns it on for this model:
 
-- ``with_prefill_checkpoint`` sets the spec fields on the pooled Mamba specs
-  (GDN and PLE groups, ``pool_layout.py``), aligned to the fold unit
+- ``with_prefill_checkpoint`` sets those params on the pooled Mamba layer
+  configs (GDN and PLE groups, ``pool_layout.py``), aligned to the fold unit
   (``VLLM_TPU_MAMBA_TAIL_FOLD_UNIT``; ``config._apply_tail_fold_unit`` makes
   it the prefix-match unit).
 - The runner computes each request's checkpoint offset with vLLM's own rule
@@ -95,11 +96,11 @@ def fold_blocked_by_context_parallel(cfg, main_kv_dcp: int) -> str | None:
 
     By default any context parallelism turns it off: vLLM DCP / PCP, or the
     Qwen4Exp main-KV DCP (``VLLM_TPU_QSA_MAIN_KV_DCP``). Leaving the
-    checkpoint off the specs keeps the scheduler, the manager and the worker
-    off together. ``VLLM_TPU_MAMBA_TAIL_FOLD_DCP=1`` allows main-KV DCP: it
-    shards only the target QSA main KV (2B-token entries); the Mamba specs
-    keep block B, their tables and states are not sharded, and the
-    scheduler geometry (hash B, partial hits on the 2B scheduler block) is
+    checkpoint off the Mamba layer configs keeps the scheduler, the manager
+    and the worker off together. ``VLLM_TPU_MAMBA_TAIL_FOLD_DCP=1`` allows
+    main-KV DCP: it shards only the target QSA main KV (2B-token entries);
+    the Mamba specs keep block B, their tables and states are not sharded,
+    and the scheduler geometry (hash B, partial hits on the 2B scheduler block) is
     the one the scheduler guard accepts. vLLM DCP / PCP stay off. Logged
     once per reason and process.
     """
@@ -115,15 +116,16 @@ def fold_blocked_by_context_parallel(cfg, main_kv_dcp: int) -> str | None:
         _DCP_LOGGED.add(reason)
         logger.warning(
             "VLLM_TPU_MAMBA_TAIL_FOLD: disabled, %s (context parallelism); the "
-            "Mamba specs carry no prefill checkpoint block and prefills keep "
-            "the block-aligned tail split.",
+            "Mamba layer configs carry no prefill checkpoint block and "
+            "prefills keep the block-aligned tail split.",
             reason,
         )
     return reason
 
 
-def with_prefill_checkpoint(spec):
-    """``spec`` with one internal prefill checkpoint block per request.
+def with_prefill_checkpoint(config):
+    """Mamba layer ``config`` with one internal prefill checkpoint block per
+    request.
 
     The alignment is the fold unit (``fold_unit``; the spec's block size by
     default). The scheduler only keeps a tail when the chunk starts on a hash
@@ -132,9 +134,11 @@ def with_prefill_checkpoint(spec):
     multiple of every GDN prefill tile (at most 256 rows).
     """
     return replace(
-        spec,
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=fold_unit(spec.block_size),
+        config,
+        manager_config=config.manager_config.replace_params(
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=fold_unit(config.spec.block_size),
+        ),
     )
 
 

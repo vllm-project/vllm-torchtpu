@@ -35,9 +35,12 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLi
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionBackend, MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheSpec,
     MLAAttentionSpec,
     get_kv_quant_mode,
@@ -115,7 +118,7 @@ QSA_BLOCK_SIZE = 128
 
 
 def get_qsa_cache_specs(config, tp_size, cache_dtype):
-    """Pure planner contract; model admission validates this geometry once."""
+    """Build QSA main and auxiliary `KVCacheLayerConfig`s for the planner."""
     fp8 = cache_dtype in ("fp8", "fp8_e4m3")
     head_dim = int(config.head_dim)
     index_dim = int(config.indexer_head_dim)
@@ -125,7 +128,7 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
     # 2..65 slots. Retain that placement allowance and budget larger raw
     # payloads explicitly; actual TPU allocation remains independently checked.
     ring_bytes = max(8192, ring_rows * (((index_dim + 127) // 128 * 128) * 2 + 8))
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=QSA_BLOCK_SIZE,
         num_kv_heads=max(int(config.num_key_value_heads) // tp_size, 1),
         head_size=head_dim,
@@ -141,7 +144,7 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
             dtype=torch.bfloat16,
             tokens_per_state=ratio,
         ),
-        "raw_ring": CircularBufferSpec(
+        "raw_ring": AttentionSpec(
             block_size=ratio,
             num_kv_heads=1,
             head_size=index_dim + 8 // 2,
@@ -151,11 +154,17 @@ def get_qsa_cache_specs(config, tp_size, cache_dtype):
         ),
     }
     packing = 4 if fp8 else 2
-    main = replace(
-        main,
-        num_head_slots=(2 * main.num_kv_heads + packing - 1) // packing,
-        state_content_bytes=4 * ((head_dim + 127) // 128 * 128),
+    main = FullAttentionManager.layer_config(
+        replace(
+            main,
+            num_head_slots=(2 * main.num_kv_heads + packing - 1) // packing,
+            state_content_bytes=4 * ((head_dim + 127) // 128 * 128),
+        )
     )
+    auxiliary = {
+        "compressed_k": FullAttentionManager.layer_config(auxiliary["compressed_k"]),
+        "raw_ring": CircularBufferManager.layer_config(auxiliary["raw_ring"]),
+    }
     return main, auxiliary
 
 
@@ -722,7 +731,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             if VLLM_TPU_QSA_PREFILL_UNION_PROBE:
                 self._attach_union_probe(pool)
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
         return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
 
     def get_auxiliary_cache_specs(self):

@@ -23,7 +23,10 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 
 pytestmark = pytest.mark.tpu_test
 
-MODEL_NAME = "HuggingFaceTB/SmolLM2-135M-Instruct"
+# Use a native vLLM architecture (`Qwen3ForCausalLM`) that instantiates
+# `RotaryEmbeddingBase`; `LlamaForCausalLM` uses the Transformers backend
+# in vLLM v0.35.0+ and does not create vLLM `RotaryEmbeddingBase` modules.
+MODEL_NAME = "Qwen/Qwen3-0.6B"
 
 
 def _rope_cache_kinds(worker) -> list[str]:

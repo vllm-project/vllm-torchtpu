@@ -26,6 +26,8 @@ Runs on CPU tensors: the canonicalization is pure storage arithmetic.
 from types import SimpleNamespace
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
@@ -42,7 +44,11 @@ def _fake_connector(num_groups: int, offloaded_group_ids=None):
             num_blocks=NUM_BLOCKS,
             # No K/V layers, so the per-layer K/V page check has nothing to do.
             kv_cache_groups=[
-                SimpleNamespace(layer_names=[], kv_cache_spec=None)
+                KVCacheGroup(
+                    kv_cache_specs={},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=16,
+                )
                 for _ in range(num_groups)
             ],
             hisparse_host_num_blocks=None,

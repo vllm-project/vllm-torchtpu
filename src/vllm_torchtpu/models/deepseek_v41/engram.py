@@ -33,6 +33,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v41.common import engram as upstream
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
@@ -169,14 +170,16 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
     # allocates from the ``16 GiB`` ``TPU_PREMAPPED_BUFFER_SIZE`` pool.
     """
 
-    def _allocate_shm(self, num_bytes: int) -> tuple[torch.Tensor, torch.Tensor]:
+    @staticmethod
+    def share_shm_table(
+        num_bytes: int, group: GroupCoordinator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Create a shared ``/dev/shm`` backing file on rank 0 and mmap on all ranks.
 
         Returns:
             The mapping twice, as upstream's host and accelerator views: TPU
             Engram lookups read the host tables directly (see ``get_views``).
         """
-        group = self.group
         with ExitStack() as stack:
             path: str | None = None
             error: str | None = None
@@ -512,6 +515,7 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
         use_thp: bool = False,
+        packed_fp4: bool = False,
     ) -> None:
         # Call nn.Module.__init__ directly: upstream's __init__ queries CUDA
         # (is_uva_available, device properties), which fails on TPU. The
@@ -519,6 +523,12 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         nn.Module.__init__(self)
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
+        if packed_fp4:
+            raise NotImplementedError(
+                "TPU Engram does not support packed FP4 embeddings."
+            )
+        self.packed_fp4 = False
+        self.row_bytes = dim
         # TODO: we could add a new flag for TPU to keep only the first
         # layer of Engram on HBM.
         self.cpu_offload = bool(cpu_offload)
@@ -732,6 +742,8 @@ class Engram(upstream.Engram):
     ) -> ParallelEngramEmbedding:
         cfg = get_current_vllm_config().engram_config
         assert cfg is not None
+        if layout.packed_fp4:
+            raise NotImplementedError("TPU Engram does not support packed FP4 tables")
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
