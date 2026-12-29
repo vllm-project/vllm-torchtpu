@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import contextlib
 import copy
 from dataclasses import dataclass
@@ -28,14 +30,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import PPMissingLayer
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    AllSequenceLayoutPlanner,
-    SequenceLayoutPlan,
-)
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import gumbel_noise_from_uniform
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
+
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -44,12 +45,32 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
+    from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 
-_DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
-    num_tokens=0,
-    num_reqs=0,
-    kv_cache_initialized=False,
-)
+
+def sample_draft_tokens(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    uniform: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Samples a token per row of `logits` `[rows, vocab]` at `temperatures`
+    (`[rows]` or `[rows, 1]`; 0 takes the argmax) and returns it with q,
+    softmax(logits / T) float32: no top-k/top-p, so q is the exact proposal."""
+    temps = temperatures.reshape(-1, 1).to(torch.float32)
+    is_greedy = temps <= 0
+    scaled = logits.to(torch.float32) / torch.where(is_greedy, 1.0, temps)
+    probs = torch.softmax(scaled, dim=-1)
+    # Gumbel-max in logit space: argmax(scaled - log(-log u)) ~ softmax(scaled).
+    sampled = torch.argmax(scaled + gumbel_noise_from_uniform(uniform), dim=-1)
+    greedy = torch.argmax(logits, dim=-1)
+    token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)
+    return token_ids, probs
+
+
+def verify_window_len(spec_config: Any) -> int:
+    """Query length of a full speculative verify window: the last accepted
+    token plus K drafts."""
+    return spec_config.num_speculative_tokens + 1
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
@@ -90,18 +111,17 @@ class DraftChunkInputs:
     # The chunk's attention-metadata builder context (chunk-local seq_lens /
     # query_start_loc / request_distribution device tensors, plus the
     # chunk's start_index for block-table slicing).
-    attn_ctx: "AttentionMetadataBuilderContext"
+    attn_ctx: AttentionMetadataBuilderContext
     # First request of the chunk in batch order.
     start_index: int
     # Real (unpadded) request count in the chunk.
     num_reqs: int
     # Per-layer aux hidden states from the target forward; each is
-    # [padded_chunk_tokens, aux_hidden]. Only consumed when the draft
-    # checkpoint wants them.
+    # [padded_chunk_tokens, aux_hidden]. Consumed when the draft declares aux
+    # hidden-state input; EP-DP lockstep replay does not populate them.
     aux_hidden_states: list[torch.Tensor]
-    # Production supplies the exact chunk-local plan. Dummy/default consumers
-    # share this immutable ALL-layout no-op plan and PCP callers override it.
-    sequence_layout_plan: SequenceLayoutPlan = _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN
+    # Immutable per-chunk PCP draft layout; None when PCP is disabled.
+    pcp_draft_layout: PcpDraftLayout | None = None
     # Chunk-local per-request draft count (device tensor, padded), a snapshot
     # of the chunk's spec_decode_metadata.draft_lengths. Lets the async draft
     # path read num_draft on-device instead of re-scanning the scheduler dict
@@ -112,6 +132,10 @@ class DraftChunkInputs:
     hidden_states: torch.Tensor | None = None
     # Optional pre-built attention metadata from the target model's forward pass
     attn_metadata: Any = None
+    # DFlash on an M-RoPE target: the chunk's 1-D sequence positions
+    # ([padded_chunk_tokens], int32), computed on first use and reused by the
+    # context-KV update and the query-block build of the same step.
+    sequence_positions: torch.Tensor | None = None
 
 
 @contextlib.contextmanager
@@ -143,7 +167,7 @@ def _force_draft_tp1():
 
 
 def disable_ep_weight_filter_for_replicated_draft(
-    draft_vllm_config: "VllmConfig",
+    draft_vllm_config: VllmConfig,
 ) -> None:
     """Disable EP weight filtering on a replicated draft's VllmConfig copy.
 
@@ -160,7 +184,7 @@ def disable_ep_weight_filter_for_replicated_draft(
 
 
 def handoff_seed_tokens(
-    device_seed: torch.Tensor, req_ids: list[str], metadata: Any
+    runner: Any, device_seed: torch.Tensor, req_ids: list[str], metadata: Any
 ) -> torch.Tensor:
     """Seeds a prefill-only draft's boundary row with the consumer's token.
 
@@ -169,7 +193,8 @@ def handoff_seed_tokens(
     row at the prompt boundary has to be built from the real continuation,
     which the send published in this step carries as
     ``SendMeta.next_prompt_token_id``. Requests without such a send keep the
-    sampled seed.
+    sampled seed. The rows and tokens reach ``runner``'s device through
+    ``stage_h2d_upload``.
     """
     reqs_to_send = getattr(metadata, "reqs_to_send", None)
     if not reqs_to_send:
@@ -185,8 +210,8 @@ def handoff_seed_tokens(
     if not indices:
         return device_seed
     seed = device_seed.clone()
-    seed[torch.tensor(indices, dtype=torch.long, device=seed.device)] = torch.tensor(
-        tokens, dtype=seed.dtype, device=seed.device
+    seed[stage_h2d_upload(runner, torch.tensor(indices, dtype=torch.long))] = (
+        stage_h2d_upload(runner, torch.tensor(tokens, dtype=seed.dtype))
     )
     return seed
 
@@ -260,11 +285,10 @@ def maybe_share_embeddings(
         else target_model
     )
     target_lm_model = getattr(target_lm, "model", None)
-    target_embed = (
-        getattr(target_lm_model, "embed_tokens", None)
-        if target_lm_model is not None
-        else None
-    )
+    target_embed = getattr(target_lm_model, "embed_tokens", None)
+    if target_embed is None:
+        # gpt-oss names its input embedding `model.embedding`.
+        target_embed = getattr(target_lm_model, "embedding", None)
 
     if isinstance(target_embed, PPMissingLayer):
         # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
@@ -298,7 +322,8 @@ def maybe_share_embeddings(
     if share_embed:
         if target_embed is None:
             raise RuntimeError(
-                "Draft embedding sharing requires target_lm.model.embed_tokens"
+                "Draft embedding sharing requires target_lm.model.embed_tokens "
+                "(or target_lm.model.embedding)"
             )
         if tp_layout_matches:
             logger.info(

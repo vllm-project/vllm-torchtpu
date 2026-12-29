@@ -52,7 +52,7 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
         seen.append(sequence_parallel.is_active())
         return torch.zeros(rows, 4)
 
-    runner = SimpleNamespace(model=model, _megakernel=None)
+    runner = SimpleNamespace(model=model, _megakernel=None, _token_lookback=None)
     positions = torch.arange(rows)
     out, aux = TPUModelRunner.forward_model(runner, positions, positions)
     assert seen == [sliced]
@@ -63,7 +63,9 @@ def test_forward_model_leaves_sequence_parallel_off_when_disabled(monkeypatch):
     monkeypatch.setattr(sequence_parallel, "enabled", lambda: False)
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", True)
     runner = SimpleNamespace(
-        model=lambda **kwargs: torch.zeros(4096, 4), _megakernel=None
+        model=lambda **kwargs: torch.zeros(4096, 4),
+        _megakernel=None,
+        _token_lookback=None,
     )
     positions = torch.arange(4096)
     TPUModelRunner.forward_model(runner, positions, positions)
@@ -75,7 +77,8 @@ def _padding_runner(tp, max_tokens=1024):
         _token_padding_state=TokenPaddingState.create(
             max_tokens, device="cpu", track_valid_tokens=True
         ),
-        _last_sequence_layout_plan=None,
+        pcp_manager=None,
+        _last_non_pcp_local_num_tokens=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
 

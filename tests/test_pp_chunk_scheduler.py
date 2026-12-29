@@ -16,7 +16,13 @@ from unittest.mock import patch
 
 import pytest
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
+from tests.scheduler_test_utils import (
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu.core import pp_chunk_scheduler
 from vllm_torchtpu.core.pp_chunk_scheduler import (
     SCHEDULER_CLS,
@@ -548,3 +554,48 @@ def test_an_unclipped_mtp_prompt_runs_whole_with_internal_checkpoints(
     assert scheduler._mamba_block_aligned_split(request, 8191) == chunk
     assert scheduler._clips == 0
     assert scheduler._step_prefill_tokens == chunk
+
+
+def test_a_padded_last_prompt_token_is_cut_back_to_the_prompt_end():
+    scheduler = _scheduler(cost=_model())
+    request = _request(0, 2 * 2176 + 1)
+    got = scheduler._mamba_block_aligned_split(
+        request, 2, num_new_local_computed_tokens=2 * 2176
+    )
+    assert got == 1
+
+
+@pytest.fixture(scope="module")
+def model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory)
+
+
+def test_the_real_waiting_loop_schedules_a_last_prompt_token_without_padding(
+    model_config,
+):
+    """vLLM's own waiting loop on a real scheduler with a speculative draft:
+    a waiting request with one prompt token left after its 48-token prefix
+    hit arrives padded to 1 + num_spec_tokens rows. A pipeline runs the
+    draft over the prompt only and refuses verify steps, so the chunk ends at
+    the prompt and vLLM drops the padding: one token, no speculative rows."""
+    scheduler, hasher = _build_real_scheduler(
+        model_config,
+        scheduler_cls=TpuPipelineChunkScheduler,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    # The one-token draft vLLM pads by. This is a one-stage scheduler on
+    # CPU, not a pipeline producer.
+    scheduler.num_spec_tokens = 1
+    shared = list(range(500, 548))
+    seed = _make_real_request("seed", 48, hasher, shared_prefix=shared)
+    scheduler.add_request(seed)
+    scheduler.schedule()
+    assert seed.num_computed_tokens == 48
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+    last = _make_real_request("last", 49, hasher, shared_prefix=shared)
+    scheduler.add_request(last)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"last": 1}
+    assert "last" not in out.scheduled_spec_decode_tokens
