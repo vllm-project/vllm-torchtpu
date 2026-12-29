@@ -64,6 +64,14 @@ def _rope_matrices(head_dim: int, rotary_dim: int) -> tuple[np.ndarray, np.ndarr
     return partner, factors
 
 
+# Rows of one MXU pass over the partner / Hadamard matrix: heads are stacked
+# up to this many rows so each matrix is pushed once per pass, not per head
+# (all 17 heads of the TP8 group-KV qkv up to 64 tokens).
+_STACK_ROWS = 1088
+# Heads stack on the bf16 sublane tile.
+_STACK_TILE = 16
+
+
 def _kernel(
     qkv_ref,
     cos_sin_ref,
@@ -81,51 +89,78 @@ def _kernel(
 ):
     """Norm + rope of the heads ``qkv_ref`` holds: ``num_heads`` query heads,
     then (``num_kv_heads`` > 0) k, v, index_q and index_k; outputs follow any
-    optional ``hadamard_ref`` (when `rotate`), in that order."""
+    optional ``hadamard_ref`` (when `rotate`), in that order. Each head's
+    partner lanes and rotation are the same per-row products as one dot per
+    head; the heads share each matrix push (`stacked_dot`)."""
     hadamard_ref, out_refs = (refs[0], refs[1:]) if rotate else (None, refs)
     dtype = qkv_ref.dtype
+    rows = qkv_ref.shape[0]
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
     cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
     cos = dot(cos_sin, factors_ref[0])
     sin = dot(cos_sin, factors_ref[1])
     lane = jax.lax.broadcasted_iota(jnp.int32, cos.shape, 1)
+    per_pass = max(1, _STACK_ROWS // rows) if rows % _STACK_TILE == 0 else 1
 
-    def norm_rope(col, w_row):
-        x = qkv_ref[:, col * head_dim : (col + 1) * head_dim].astype(jnp.float32)
-        variance = jnp.mean(x * x, axis=1, keepdims=True)
-        x = x * jax.lax.rsqrt(variance + eps) * weight_ref[pl.ds(w_row, 1), :]
-        n = x.astype(dtype)
-        partner = dot(n.astype(jnp.bfloat16), partner_ref[...])
-        n = n.astype(jnp.float32)
-        return jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(dtype)
-
-    def query(col, w_row):
-        n = norm_rope(col, w_row)
-        if not rotate:
-            return n
-        # msa_fp4.rotate_queries: an exact bf16 x +-1 MXU pass, then 1 / D.
-        y = dot(n.astype(jnp.bfloat16), hadamard_ref[...])
-        return (y * (1.0 / head_dim)).astype(dtype)
+    def stacked_dot(blocks, m_ref):
+        """``[dot(b, m) for b in blocks]`` as one dot over the stacked rows."""
+        x = blocks[0] if len(blocks) == 1 else jnp.concatenate(blocks, axis=0)
+        y = dot(x, m_ref[...])
+        return [y[j * rows : (j + 1) * rows] for j in range(len(blocks))]
 
     nq, nkv, d = num_heads, num_kv_heads, head_dim
     out_it = iter(out_refs)
-    if nq:
-        q_ref = next(out_it)
-        for h in range(nq):
-            q = query(h, h).astype(q_ref.dtype)
-            if q_head_major:
-                q_ref[h] = q
-            else:
-                q_ref[:, h * d : (h + 1) * d] = q
+    q_ref = next(out_it) if nq else None
+    k_ref, v_ref, iq_ref, ik_ref = out_it if nkv else (None,) * 4
+
+    def store(ref, slot, y):
+        """Head ``slot`` of output ``ref`` (head-major q: its leading index)."""
+        if ref is q_ref and q_head_major:
+            ref[slot] = y.astype(ref.dtype)
+        else:
+            ref[:, slot * d : (slot + 1) * d] = y.astype(ref.dtype)
+
+    # (qkv head column, weight row, rotated, output ref, its head slot) of
+    # each normed head; the rotated heads first, so they share passes.
+    heads = [(h, h, rotate, q_ref, h) for h in range(nq)]
     if nkv:
-        k_ref, v_ref, iq_ref, ik_ref = out_it
-        for h in range(nkv):
-            k_ref[:, h * d : (h + 1) * d] = norm_rope(nq + h, nq + h)
-            v_ref[:, h * d : (h + 1) * d] = qkv_ref[
-                :, (nq + nkv + h) * d : (nq + nkv + h + 1) * d
-            ]
-            iq_ref[:, h * d : (h + 1) * d] = query(nq + 2 * nkv + h, nq + nkv + h)
-        ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
+        heads += [
+            (nq + 2 * nkv + h, nq + nkv + h, rotate, iq_ref, h) for h in range(nkv)
+        ]
+        heads += [(nq + h, nq + h, False, k_ref, h) for h in range(nkv)]
+        heads += [(nq + 3 * nkv, nq + 2 * nkv, False, ik_ref, 0)]
+    # One group of heads per MXU pass, finished before the next (bounds the
+    # live values to one pass's rows).
+    for g0 in range(0, len(heads), per_pass):
+        group = list(range(g0, min(g0 + per_pass, len(heads))))
+        normed = []
+        for i in group:
+            col, w_row = heads[i][:2]
+            x = qkv_ref[:, col * d : (col + 1) * d].astype(jnp.float32)
+            variance = jnp.mean(x * x, axis=1, keepdims=True)
+            x = x * jax.lax.rsqrt(variance + eps) * weight_ref[pl.ds(w_row, 1), :]
+            normed.append(x.astype(dtype))
+        partners = stacked_dot([n.astype(jnp.bfloat16) for n in normed], partner_ref)
+        out = {}
+        for i, n, partner in zip(group, normed, partners):
+            n = n.astype(jnp.float32)
+            out[i] = jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(
+                dtype
+            )
+        rotated = [i for i in group if heads[i][2]]
+        if rotated:
+            # msa_fp4.rotate_queries: an exact bf16 x +-1 MXU pass, then 1 / D.
+            ys = stacked_dot(
+                [out[i].astype(jnp.bfloat16) for i in rotated], hadamard_ref
+            )
+            for i, y in zip(rotated, ys):
+                out[i] = (y * (1.0 / d)).astype(dtype)
+        for i in group:
+            store(*heads[i][3:], out[i])
+    for h in range(nkv):
+        v_ref[:, h * d : (h + 1) * d] = qkv_ref[
+            :, (nq + nkv + h) * d : (nq + nkv + h + 1) * d
+        ]
 
 
 _STATIC = (
