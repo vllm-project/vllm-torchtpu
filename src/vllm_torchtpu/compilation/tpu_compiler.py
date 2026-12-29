@@ -1590,7 +1590,6 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
-            try_local=True,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1608,7 +1607,6 @@ class TpuCompilerAdaptor(CompilerInterface):
         key: str | None,
         *,
         label: str,
-        try_local: bool = False,
         replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
@@ -1628,7 +1626,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         local_fingerprint: str | None = None
         local_fp_computed = False
-        if try_local and save_path is not None and os.path.exists(save_path):
+        if save_path is not None and os.path.exists(save_path):
             if check_local_fp:
                 local_fingerprint = _graph_fingerprint(graph)
                 local_fp_computed = True
@@ -1871,7 +1869,6 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=key,
-            try_local=True,
             replay_after_save=replay_after_save,
         )
         _KEYED_RUNNABLES[cache_key] = compiled_fn

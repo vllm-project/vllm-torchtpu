@@ -2497,7 +2497,7 @@ class TestTpuArtifactStore:
             vllm_hash="hashB",
             cache_dir=str(other_cache),
             graph=g_saved,
-            cfg=t.config(store=False),
+            cfg=t.config(store=store),
         )
         os.replace(other_handle[1], path)
         if store:

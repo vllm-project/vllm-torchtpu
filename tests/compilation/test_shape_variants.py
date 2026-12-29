@@ -445,11 +445,39 @@ def test_split_graph_cannot_hand_buckets_between_traces(tmp_path):
     in_child(partial(_split_graph_is_refused, str(tmp_path)))
 
 
-def _warm_start_reuses_the_cache(cache_root):
+def _warm_start_reuses_the_cache(cache_root, trace_first: bool = False):
+    if trace_first:
+        os.environ.update(
+            TPU_PARALLEL_PRECOMPILE="1",
+            TPU_PRECOMPILE_BIGGEST_FIRST="1",
+            TPU_PRECOMPILE_PEER_REPLAY="0",
+            LOCAL_RANK="0",
+        )
+        vllm_torchtpu._patch_vllm_compile_all_ranges()
     config, backend = prepare(cache_root)
     starts = count_starts()
-    assert warm(build(WaveModel, config), config) == 1
-    assert backend.compiled == [(16, 1), (2048, 1), (4096, 2)]
+    model = build(WaveModel, config)
+    if trace_first:
+        retraces = 0
+        with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+            with shape_variants.trace_only() as deferred:
+                for num_tokens in BUCKETS:
+                    if tracked.needs_retrace(num_tokens):
+                        shape_variants.retrace(model, config)
+                        retraces += 1
+                    run(model, config, num_tokens)
+                assert not tracked.refused
+            assert retraces == 1
+            deferred.compile()
+        assert backend.compiled == [(4096, 2), (2048, 1), (16, 1)]
+        assert any(
+            name == "vllm_compile_cache.py"
+            for _, _, names in os.walk(cache_root)
+            for name in names
+        )
+    else:
+        assert warm(model, config) == 1
+        assert backend.compiled == [(16, 1), (2048, 1), (4096, 2)]
     assert (starts.traced, starts.loaded) == (2, 0)  # one trace per group
 
     # Second start, same cache dir: nothing is compiled, and the ladder still
@@ -460,7 +488,30 @@ def _warm_start_reuses_the_cache(cache_root):
     backend.compiled.clear()
     model = build(WaveModel, config)
     starts.traced = starts.loaded = 0
-    assert warm(model, config) == 1
+    compile_calls = []
+    load_calls = []
+    orig_compile = tpu_compiler.TpuCompilerAdaptor.compile
+    orig_load = tpu_compiler.TpuCompilerAdaptor.load
+
+    def spy_compile(self, *args, **kwargs):
+        compile_calls.append(kwargs.get("key"))
+        return orig_compile(self, *args, **kwargs)
+
+    def spy_load(self, handle, *args, **kwargs):
+        load_calls.append(handle[0])
+        return orig_load(self, handle, *args, **kwargs)
+
+    tpu_compiler.TpuCompilerAdaptor.compile = spy_compile
+    tpu_compiler.TpuCompilerAdaptor.load = spy_load
+    try:
+        assert warm(model, config) == 1
+    finally:
+        tpu_compiler.TpuCompilerAdaptor.compile = orig_compile
+        tpu_compiler.TpuCompilerAdaptor.load = orig_load
+    assert compile_calls == []
+    assert set(load_calls) == {
+        f"artifact_compile_range_{b}_{b}_subgraph_0" for b in BUCKETS
+    }
     assert backend.compiled == []
     # Neither group traced: each came back from the artifact of its own ordinal.
     assert (starts.traced, starts.loaded) == (0, 2)
@@ -470,8 +521,9 @@ def _warm_start_reuses_the_cache(cache_root):
     assert CALLS == [(16, 1), (2048, 1), (4096, 2)]
 
 
-def test_warm_start_reuses_the_cache_without_compiling(tmp_path):
-    in_child(partial(_warm_start_reuses_the_cache, str(tmp_path)))
+@pytest.mark.parametrize("trace_first", [False, True])
+def test_warm_start_reuses_the_cache_without_compiling(tmp_path, trace_first):
+    in_child(partial(_warm_start_reuses_the_cache, str(tmp_path), trace_first))
 
 
 def _fresh_aot_compile_skips_the_guard_check(cache_root):

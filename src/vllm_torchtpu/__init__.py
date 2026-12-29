@@ -691,6 +691,7 @@ def _patch_vllm_compile_all_ranges() -> None:
             len(to_compile),
             len(to_hand_over),
         )
+        pre_compile_caches = shape_variants.snapshot_compiler_managers(backends)
         if to_compile:
             compile_ranges(to_compile)
 
@@ -715,9 +716,9 @@ def _patch_vllm_compile_all_ranges() -> None:
                 )
                 range_entry.compiled = True
 
-        from vllm_torchtpu.compilation import shape_variants
-
-        shape_variants.persist_compiler_managers(backends)
+        shape_variants.persist_compiler_managers(
+            backends, pre_compile_caches=pre_compile_caches
+        )
 
     if envs.TPU_PARALLEL_PRECOMPILE:
         from vllm_torchtpu.compilation import shape_variants
