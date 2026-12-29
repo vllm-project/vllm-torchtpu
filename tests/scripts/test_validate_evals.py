@@ -1698,6 +1698,18 @@ _ACC = "results_mmlu_pro.json"
             ),
             "is not finite",
         ),
+        (
+            _ACC,
+            lambda d: d["results"]["mmlu_pro"].update(
+                {"exact_match,custom-extract": None}
+            ),
+            "no usable accuracy result",
+        ),
+        (
+            _ACC,
+            lambda d: d["results"]["mmlu_pro"].clear(),
+            "no usable accuracy result",
+        ),
         (_CELL, None, "no result for cell isl1024_osl1024_c64"),
         (_CELL, _drop("median_tpot_ms"), "median_tpot_ms must be a positive finite"),
         (_CELL, _drop("completed"), "completed must be a positive finite"),
@@ -1727,8 +1739,9 @@ def test_calibrate_eval_writes_nothing_when_one_run_is_unusable(
         (runs[2] / filename).unlink()
     else:
         _edit_json(runs[2] / filename, change)
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match=expected_error) as exc:
         _calibrate(repo, runs)
+    assert "--task-filter" not in str(exc.value)
     assert _goldens(repo) == before
 
 

@@ -1560,6 +1560,14 @@ def _calibrate_accuracy_load(
                 raw_err = metrics.get(err_k)
                 if isinstance(raw_err, float) and not math.isfinite(raw_err):
                     raise ValueError(f"{run_dir}: {task} {err_k} is not finite")
+        loaded_run = load_eval_results(run_dir)
+        if not (set(loaded_run) & selected_tasks):
+            expected = ", ".join(sorted(selected_tasks))
+            found = ", ".join(sorted(loaded_run)) or "none"
+            raise ValueError(
+                f"{run_dir}: no usable accuracy result for {expected} "
+                f"(tasks found: {found})"
+            )
     golden = calibrate_eval(results_dirs, selected_tasks)
     missing = sorted((set(old) or {suite}) - set(golden))
     if missing:
