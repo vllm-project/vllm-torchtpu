@@ -236,6 +236,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # API-server video decode: OpenCV threads and the one-pass read.
     "OPENCV_FFMPEG_THREADS",
     "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
+    # Eager multimodal embedding bucket padding (outside LLM backbone cache).
+    "VLLM_TPU_PAD_MM_EMBEDDINGS",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",
