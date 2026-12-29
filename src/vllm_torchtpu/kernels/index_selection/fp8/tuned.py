@@ -39,8 +39,10 @@ class PagedMQAConfig:
             raise ValueError("Paged MQA needs at least two K buffers to overlap DMA")
 
 
-# TPU v7, H32/D128, transposed packed FP8 pages.
-PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
+# TPU v7, H32/D128, transposed packed FP8 pages. Key tiles of 4K pools let
+# `live_tiles` skip the key DMAs and scoring past each query group's context;
+# one tile spanning the whole width loads every page of every row.
+PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 4096, 10, 4)
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
 
