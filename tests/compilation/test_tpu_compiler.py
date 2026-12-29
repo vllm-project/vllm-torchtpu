@@ -2183,7 +2183,7 @@ class TestTpuCompilerCache:
         assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
     @pytest.mark.parametrize("peer_replay", ["1", None])
-    def test_compile_try_local_respects_rank_dependent_fingerprint(
+    def test_compile_local_replay_respects_rank_dependent_fingerprint(
         self, tmp_path, monkeypatch, peer_replay
     ):
         """`compile()` replays local artifacts on disk (rescuing caches saved

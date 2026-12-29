@@ -1291,14 +1291,13 @@ def test_deferred_saves_each_unique_compiler_manager_once(
     preloaded = {
         shared_key: "stale",
         second_key: "stale",
-        kept_key: "kept",
     }
     cm0 = _make_cm("trace0", "/tmp/shared/vllm_compile_cache.py", preloaded=preloaded)
     cm1 = _make_cm("trace1", "/tmp/shared/vllm_compile_cache.py", preloaded=preloaded)
     cm_stale_tail = _make_cm(
         "tail",
         "/tmp/shared/vllm_compile_cache.py",
-        preloaded=preloaded,
+        preloaded={**preloaded, kept_key: "kept"},
         updates_cache=False,
     )
     for tag, cm in (("trace0", cm0), ("trace1", cm1), ("tail", cm_stale_tail)):
