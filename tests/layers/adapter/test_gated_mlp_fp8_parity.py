@@ -314,6 +314,66 @@ def test_arm_mlp_guards_and_fp8_apply_dispatch_cpu(monkeypatch):
     assert unfused_calls == [(8, 256)]
 
 
+def test_w8a16_fallback_and_fused_apply_arg_slots_cpu(monkeypatch):
+    """Verify w8a16_max_rows skips Pallas and lands in the right fused op arg slot."""
+    from jax.experimental import pallas as pl
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm_torchtpu.kernels.quantized_matmul.xla import xla_quantized_matmul
+
+    # 1. Kernel-level: w8a16_max_rows >= m skips pallas_call and matches W8A16 XLA.
+    m, d, n = 128, 256, 64
+    vmem = 64 * 1024 * 1024
+    k1, k2 = jax.random.split(jax.random.PRNGKey(11))
+    gu = jax.random.normal(k1, (m, 2 * d), dtype=jnp.float32).astype(jnp.bfloat16)
+    w_q = (jax.random.normal(k2, (d, n)) * 2.0).astype(jnp.float8_e4m3fn)
+    w_s = jnp.full((n,), 0.05, dtype=jnp.float32)
+
+    pallas_calls = 0
+
+    def _fail_pallas(*_a, **_kw):
+        nonlocal pallas_calls
+        pallas_calls += 1
+        raise AssertionError("pallas_call should not run when m <= w8a16_max_rows")
+
+    monkeypatch.setattr(pl, "pallas_call", _fail_pallas)
+    got = kernel.fused_gated_act_fp8_matmul(
+        gu,
+        w_q,
+        w_s,
+        act_kind=kernel.ACT_SILU,
+        w8a16_max_rows=m,
+        vmem_capacity_bytes=vmem,
+    )
+    act = jax.nn.silu(gu[:, :d].astype(jnp.float32)).astype(jnp.bfloat16) * gu[:, d:]
+    ref = xla_quantized_matmul(act, w_q, w_s, quantize_activation=False)
+    assert pallas_calls == 0
+    assert jnp.array_equal(got, ref)
+
+    # 2. Adapter-level: real _fused_apply forwards act_kind (slot 3) and
+    #    w8a16_max_rows (slot 4) distinctly when both are nonzero.
+    captured_args: list[tuple[object, ...]] = []
+    monkeypatch.setattr(adapter, "register_op", lambda: None)
+    monkeypatch.setitem(
+        adapter._ops,
+        "matmul",
+        lambda *args: captured_args.append(args) or torch.zeros(args[0].shape[0], 128),
+    )
+    monkeypatch.setattr(adapter, "_is_fusible_input", lambda _x: True)
+
+    down = _make_stub_down_proj(d=256, n=128)
+    down.quant_method.w8a16_max_rows = 64
+    mlp = torch.nn.Module()
+    mlp.act_fn = mock.MagicMock(spec=SiluAndMul)
+    mlp.down_proj = down
+    assert adapter.arm_mlp(mlp, down, vmem) is True
+
+    down.quant_method.apply(down, torch.zeros(128, 512, dtype=torch.bfloat16))
+    assert len(captured_args) == 1
+    assert captured_args[0][3] == kernel.ACT_SILU  # 1
+    assert captured_args[0][4] == 64
+    assert captured_args[0][5] == vmem
+
+
 def test_kernel_input_and_tile_validation_cpu():
     """Verify standalone kernel guards on dtype, rank, d/bm alignment, VMEM, and w_s."""
     vmem = 64 * 1024 * 1024

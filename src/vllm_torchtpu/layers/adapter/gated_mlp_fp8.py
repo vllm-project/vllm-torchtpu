@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_torchtpu.layers.adapter.rmsnorm_fp8 import _DRAFTER_PREFIXES
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -30,10 +31,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import RowParallelLinear
 
 logger = init_logger(__name__)
-
-# Speculative drafter / MTP modules are traced once across token counts rather
-# than per backbone compile_sizes bucket; keep them on the stock unfused path.
-_DRAFTER_PREFIXES = ("draft_model.", "mtp.", "eagle_head.")
 
 # Set on an armed MLP module so its patched forward passes `gate_up` straight
 # to `down_proj`, which runs the fused op inside `VllmFp8LinearMethodTPU.apply`.
@@ -105,13 +102,11 @@ def arm_mlp(
     runs `pallas::fused_gated_act_fp8_matmul` via `FUSED_GATED_MLP_FP8_ATTR`
     whenever input width is `2 * weight.shape[0]`.
     """
+    from vllm.lora.layers import BaseLayerWithLoRA
     from vllm.model_executor.layers.linear import RowParallelLinear
 
     from vllm_torchtpu.kernels.gated_mlp_fp8 import FP8_MIN_TOKENS, select_block_m
-    from vllm_torchtpu.layers.adapter.linear_common import (
-        WEIGHT_FLIPPED_ATTR,
-        quantized_matmul,
-    )
+    from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul
     from vllm_torchtpu.layers.adapter.quantization.fp8 import (
         FUSED_GATED_MLP_FP8_ATTR,
         VllmFp8LinearMethodTPU,
@@ -137,7 +132,9 @@ def arm_mlp(
     if act_kind is None or not callable(act_fn):
         return _reject(f"unsupported act_fn {type(act_fn).__name__}")
 
-    if not isinstance(down_proj, RowParallelLinear) or hasattr(down_proj, "base_layer"):
+    if not isinstance(down_proj, RowParallelLinear) or isinstance(
+        down_proj, BaseLayerWithLoRA
+    ):
         return _reject(
             f"down_proj is {type(down_proj).__name__}, "
             "expected non-LoRA RowParallelLinear"
@@ -149,27 +146,11 @@ def arm_mlp(
     if not isinstance(quant_method, VllmFp8LinearMethodTPU):
         return _reject(f"quant_method is {type(quant_method).__name__}, not FP8")
 
-    quant_err = quant_method.canonical_fp8_xla_rejection_reason(down_proj)
+    quant_err = quant_method.post_load_fp8_matmul_rejection_reason(down_proj)
     if quant_err is not None:
         return _reject(quant_err)
 
-    if not getattr(down_proj, WEIGHT_FLIPPED_ATTR, False):
-        return _reject("weight is not in flipped (k, n) runtime layout")
-
     weight = down_proj.weight
-    weight_scale = getattr(down_proj, "weight_scale", None)
-    if (
-        weight is None
-        or not isinstance(weight, torch.Tensor)
-        or weight_scale is None
-        or not isinstance(weight_scale, torch.Tensor)
-        or weight.ndim != 2
-        or weight.dtype != torch.float8_e4m3fn
-        or weight_scale.ndim != 1
-        or weight_scale.shape[0] not in (1, weight.shape[1])
-        or not weight_scale.is_floating_point()
-    ):
-        return _reject("unsupported post-load weight/scale layout")
 
     if select_block_m(FP8_MIN_TOKENS, weight.shape[0], vmem_capacity_bytes) is None:
         return _reject(

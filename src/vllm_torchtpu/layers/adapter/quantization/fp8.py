@@ -1895,6 +1895,42 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             return "requires canonical (k, n) runtime weight layout"
         return None
 
+    def post_load_fp8_matmul_rejection_reason(self, layer: LinearBase) -> str | None:
+        """Returns a reason if `layer` is not ready for fused FP8 Pallas matmul."""
+        quant_err = self.canonical_fp8_xla_rejection_reason(layer)
+        if quant_err is not None:
+            return quant_err
+        if not getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            return "weight is not in flipped (k, n) runtime layout"
+        weight = layer.weight
+        weight_scale = getattr(layer, "weight_scale", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or weight_scale is None
+            or not isinstance(weight_scale, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or weight_scale.ndim != 1
+            or weight_scale.shape[0] not in (1, weight.shape[1])
+            or not weight_scale.is_floating_point()
+        ):
+            weight_desc = (
+                "missing"
+                if weight is None or not isinstance(weight, torch.Tensor)
+                else f"shape={tuple(weight.shape)}, dtype={weight.dtype}"
+            )
+            scale_desc = (
+                "missing"
+                if weight_scale is None or not isinstance(weight_scale, torch.Tensor)
+                else f"shape={tuple(weight_scale.shape)}, dtype={weight_scale.dtype}"
+            )
+            return (
+                "unsupported post-load weight/scale layout "
+                f"(weight {weight_desc}; scale {scale_desc})"
+            )
+        return None
+
     def validate_prequantized_config(self, layer: LinearBase) -> None:
         """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""
         # Static activation scales are ignored at runtime, matching `apply()`.

@@ -131,10 +131,7 @@ def arm_norm_and_proj(
         select_block_m,
     )
     from vllm_torchtpu.layers.adapter.ir_ops import TPU_IR_PROVIDER
-    from vllm_torchtpu.layers.adapter.linear_common import (
-        WEIGHT_FLIPPED_ATTR,
-        quantized_matmul,
-    )
+    from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul
     from vllm_torchtpu.layers.adapter.quantization.fp8 import (
         FUSED_RMSNORM_FP8_ATTR,
         VllmFp8LinearMethodTPU,
@@ -187,40 +184,11 @@ def arm_norm_and_proj(
     if not isinstance(quant_method, VllmFp8LinearMethodTPU):
         return _reject(f"quant_method is {type(quant_method).__name__}, not FP8")
 
-    quant_err = quant_method.canonical_fp8_xla_rejection_reason(proj)
+    quant_err = quant_method.post_load_fp8_matmul_rejection_reason(proj)
     if quant_err is not None:
         return _reject(quant_err)
 
-    if not getattr(proj, WEIGHT_FLIPPED_ATTR, False):
-        return _reject("weight is not in flipped (k, n) runtime layout")
-
     weight = proj.weight
-    weight_scale = getattr(proj, "weight_scale", None)
-    if (
-        weight is None
-        or not isinstance(weight, torch.Tensor)
-        or weight_scale is None
-        or not isinstance(weight_scale, torch.Tensor)
-        or weight.ndim != 2
-        or weight.dtype != torch.float8_e4m3fn
-        or weight_scale.ndim != 1
-        or weight_scale.shape[0] not in (1, weight.shape[1])
-        or not weight_scale.is_floating_point()
-    ):
-        weight_desc = (
-            "missing"
-            if weight is None or not isinstance(weight, torch.Tensor)
-            else f"shape={tuple(weight.shape)}, dtype={weight.dtype}"
-        )
-        scale_desc = (
-            "missing"
-            if weight_scale is None or not isinstance(weight_scale, torch.Tensor)
-            else f"shape={tuple(weight_scale.shape)}, dtype={weight_scale.dtype}"
-        )
-        return _reject(
-            f"unsupported post-load weight/scale layout "
-            f"(weight {weight_desc}; scale {scale_desc})"
-        )
 
     if (
         norm.weight.ndim != 1
