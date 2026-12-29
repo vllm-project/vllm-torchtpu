@@ -87,6 +87,7 @@ def _make_runner(
         speculative_config=SimpleNamespace(num_speculative_tokens=NUM_SPEC),
         max_num_reqs=max_num_reqs,
         device="cpu",
+        _bucketed_drafts=False,
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(
