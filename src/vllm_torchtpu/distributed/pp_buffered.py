@@ -132,6 +132,7 @@ from vllm_torchtpu.distributed.pp_slices import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
+from vllm_torchtpu.utils import fresh_buffer
 
 if TYPE_CHECKING:
     from torch_tpu._internal.stream.streams import TpuEvent
@@ -144,6 +145,7 @@ RESIDUAL = "residual"
 
 # Tags are C ints; transfer numbers wrap well before they would overflow one.
 _TAG_SPAN = 1 << 30
+_TPU_LANES = 128
 
 _LIBTPU_REQUIREMENT = (
     "The pipeline hand-off needs a libtpu whose transfers between hosts "
@@ -251,7 +253,8 @@ def hbm_reserve_bytes(
 def _first_and_last(x: torch.Tensor) -> tuple[float, float]:
     """Reads a received tensor's first and last element on the host; the
     runtime runs the read after the data has landed."""
-    return float(x[0, 0].item()), float(x[-1, -1].item())
+    flat = x.reshape(-1)
+    return float(flat[0].item()), float(flat[-1].item())
 
 
 def _rank_digits(rank: int) -> tuple[float, float]:
@@ -282,6 +285,11 @@ class IciLink(HopLink):
         self.peer = peer
         # The row shape and dtype of each carried tensor, in carried order.
         self.specs = specs
+        # A PJRT copy requires the same physical layout at both ends. For
+        # widths that do not fill a TPU lane tile, XLA can choose opposite
+        # minor dimensions for the sum and the receive buffer. Pack those
+        # activations as a vector with a single dimension order.
+        self.pack_hidden = specs[0][0][0] % _TPU_LANES != 0
         self.device = device
 
     def _tag(self, transfer: int, index: int) -> int:
@@ -294,7 +302,10 @@ class IciLink(HopLink):
 
         received = []
         for index, (shape, dtype) in enumerate(self.specs):
-            tensor = torch.empty((rows, *shape), dtype=dtype, device=self.device)
+            size = (rows, *shape)
+            if index == 0 and self.pack_hidden:
+                size = (rows * shape[0],)
+            tensor = torch.empty(size, dtype=dtype, device=self.device)
             # The returned work does not wait for the data; the forward that
             # reads the tensor runs after it lands.
             dist.irecv(tensor, src=self.peer, tag=self._tag(transfer, index))
@@ -541,6 +552,8 @@ class PPBuffered:
                     .to(self.device)
                     for key in self.carried
                 )
+                if isinstance(self._outbound, IciLink) and self._outbound.pack_hidden:
+                    sent = (fresh_buffer(sent[0].reshape(-1)), *sent[1:])
                 _flush(sent)
                 staged = self._outbound.stage(sent)
                 # The send reads what staging queued on the device, so the
@@ -703,6 +716,10 @@ class PPBuffered:
                 f"{posted_rows} rows"
             )
         tensors = dict(zip(self.carried, received))
+        if isinstance(self._inbound, IciLink) and self._inbound.pack_hidden:
+            tensors[HIDDEN_STATES] = fresh_buffer(
+                tensors[HIDDEN_STATES].reshape(rows, -1)
+            )
         # The residual is zero: the sum arrived as the hidden states.
         zero = self._zero_residuals.get(rows)
         if zero is None:
@@ -746,6 +763,8 @@ class PPBuffered:
                 f"PP buffered rank {self.rank}: forward {self._current} of {rows} "
                 f"rows hands on {wrong}"
             )
+        if isinstance(self._outbound, IciLink) and self._outbound.pack_hidden:
+            outgoing = (fresh_buffer(total.reshape(-1)), *outgoing[1:])
         _flush(outgoing)
         assert self._outbound is not None
         # Staged before the fence is recorded, so the fence covers whatever

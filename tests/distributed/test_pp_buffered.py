@@ -36,7 +36,7 @@ from vllm_torchtpu.distributed import pp_buffered, pp_dcn_link, pp_slices
 
 from .tpu_test_utils import run_in_isolated_process
 
-HIDDEN = 8
+HIDDEN = 128
 MAX_ROWS = 64
 BUCKETS = (8, 16, 32, 64)
 SIDE = "topk_indices"
@@ -120,10 +120,10 @@ class _Transport:
                 raise TimeoutError("a received tensor never landed")
 
 
-def _template(side):
+def _template(side, hidden=HIDDEN):
     template = {
-        "hidden_states": ((HIDDEN,), torch.float32),
-        "residual": ((HIDDEN,), torch.float32),
+        "hidden_states": ((hidden,), torch.float32),
+        "residual": ((hidden,), torch.float32),
     }
     if side:
         template[SIDE] = ((SIDE_WIDTH,), torch.int32)
@@ -198,6 +198,7 @@ def _build(
     transport=None,
     group=None,
     device=None,
+    hidden=HIDDEN,
 ):
     """One PPBuffered per device of ``stages`` stages of ``columns`` devices,
     keyed by (stage, column). ``group(stage, column)`` makes each device's
@@ -240,7 +241,7 @@ def _build(
         for column in range(columns):
             current.update(stage=stage, column=column)
             handoffs[stage, column] = pp_buffered.PPBuffered(
-                device, MAX_ROWS, _template(side), depth=depth
+                device, MAX_ROWS, _template(side, hidden), depth=depth
             )
     return transport, handoffs
 
@@ -426,6 +427,27 @@ def _until(predicate, seconds=5.0):
             return True
         threading.Event().wait(0.01)
     return predicate()
+
+
+def test_unaligned_hidden_width_round_trips_as_a_flat_buffer(monkeypatch):
+    width, rows = 8, 16
+    transport, handoffs = _build(monkeypatch, stages=2, hidden=width)
+    first, second = handoffs[0, 0], handoffs[1, 0]
+    hidden = torch.arange(rows * width, dtype=torch.float32).reshape(rows, width)
+    second.begin_step([rows])
+    assert first.start_forward(rows) is None
+    first.end_forward(
+        {"hidden_states": hidden, "residual": torch.ones_like(hidden)}, rows
+    )
+    # CPU operations read eagerly. A TPU read runs after the posted copy lands.
+    assert _until(lambda: len(transport.sends) == 1)
+    received = second.start_forward(rows)
+    assert transport.sends[0][1] == rows * width
+    torch.testing.assert_close(received["hidden_states"], hidden + 1)
+    torch.testing.assert_close(received["residual"], torch.zeros_like(hidden))
+    second.end_forward(None, rows)
+    first.close()
+    second.close()
 
 
 @pytest.mark.parametrize("depth", [1, 2])
