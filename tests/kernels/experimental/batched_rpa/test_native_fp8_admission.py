@@ -131,8 +131,8 @@ def _call(dtype_kv, *, tuned=False, **modes):
     spec = jax.ShapeDtypeStruct
     return call, (
         spec((tokens, 4, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), dtype_kv),
+        spec((tokens, 1, 256), dtype_kv),
         spec(kv_shape, dtype_kv),
         spec((num_seqs,), jnp.int32),
         spec((num_seqs * pages_per_seq,), jnp.int32),

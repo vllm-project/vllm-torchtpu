@@ -157,29 +157,62 @@ DSV4_CSA_COMPRESS_RATIO = 4
 DSV4_SWA_BLOCK_TOKENS = DSV4_CSA_BLOCK_TOKENS // DSV4_CSA_COMPRESS_RATIO // 2
 
 
+def dsv4_mla_spec(*, block_size, head_size, tokens_per_state):
+    """A DSv4 compressed-KV layer spec. torch and vLLM are imported in these
+    builders rather than at module scope so the fake-tensor helpers above stay
+    importable without them."""
+    import torch
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.uint8,
+        tokens_per_state=tokens_per_state,
+        alignment=None,
+    )
+
+
+def dsv4_swa_spec(*, block_size, sliding_window, head_size=1024):
+    """A DSv4 sliding-window layer spec."""
+    import torch
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    return SlidingWindowMLASpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.uint8,
+        sliding_window=sliding_window,
+        alignment=None,
+    )
+
+
+def uniform_type_group(layer_names, spec):
+    """A cache group as a worker sees it: one spec per layer under vLLM's
+    uniform-type wrapper, which `generate_scheduler_kv_cache_config` strips
+    for the scheduler."""
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+
+    wrapper = UniformTypeKVCacheSpecs.from_specs(dict.fromkeys(layer_names, spec))
+    assert wrapper is not None
+    return KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=wrapper)
+
+
 def dsv4_kv_cache_groups():
     """The three real DSv4 attention groups: CSA, indexer, then SWA.
 
     Page sizes differ per group by design, so no single connector-wide page
-    size can validate all three. torch and vLLM are imported here rather than
-    at module scope so the fake-tensor helpers above stay importable without
-    them.
+    size can validate all three.
     """
-    import torch
-    from vllm.v1.kv_cache_interface import (
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-    )
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
     def mla(head_size):
-        return MLAAttentionSpec(
+        return dsv4_mla_spec(
             block_size=DSV4_CSA_BLOCK_TOKENS,
-            num_kv_heads=1,
             head_size=head_size,
-            dtype=torch.uint8,
             tokens_per_state=DSV4_CSA_COMPRESS_RATIO,
-            model_version="deepseek_v4",
         )
 
     return [
@@ -191,60 +224,11 @@ def dsv4_kv_cache_groups():
         ),
         KVCacheGroupSpec(
             layer_names=["model.layers.1.self_attn"],
-            kv_cache_spec=SlidingWindowMLASpec(
-                block_size=DSV4_SWA_BLOCK_TOKENS,
-                num_kv_heads=1,
-                head_size=1024,
-                dtype=torch.uint8,
-                sliding_window=512,
-                model_version="deepseek_v4",
+            kv_cache_spec=dsv4_swa_spec(
+                block_size=DSV4_SWA_BLOCK_TOKENS, sliding_window=512
             ),
         ),
     ]
-
-
-class FakeKVCacheGroup:
-    """Duck-typed KVCacheGroupSpec (layer names plus one shared spec)."""
-
-    def __init__(self, layer_names, spec):
-        self.layer_names = list(layer_names)
-        self.kv_cache_spec = spec
-
-
-class FakeDsv4Spec:
-    """Duck-typed DSv4 KV cache spec: only the fields the manifest reads.
-
-    Field names track vLLM's. A fake left on a renamed field keeps the suite
-    green while production reads an attribute that no longer exists.
-    """
-
-    def __init__(self, *, num_states, tokens_per_state=1, sliding_window=None):
-        self.num_states = int(num_states)
-        self.tokens_per_state = int(tokens_per_state)
-        self.sliding_window = sliding_window
-        # What the scheduler pages this group at, one row per
-        # `tokens_per_state` tokens.
-        self.block_size = self.num_states * self.tokens_per_state
-
-
-class FakeUniformTypeSpecs:
-    """Duck-typed `UniformTypeKVCacheSpecs`, how vLLM hands DSv4 its groups.
-
-    The wrapper reports the uncompressed `block_size` and carries no
-    `tokens_per_state`, so anything reading role geometry off it sees every
-    layer as an uncompressed page. Callers have to unwrap per layer.
-    """
-
-    def __init__(self, specs):
-        self.kv_cache_specs = dict(specs)
-        self.block_size = max(spec.block_size for spec in self.kv_cache_specs.values())
-
-
-def _dsv4_group(layer_names, spec):
-    """A DSv4 cache group: per-layer specs under a uniform-type wrapper."""
-    return FakeKVCacheGroup(
-        layer_names, FakeUniformTypeSpecs({name: spec for name in layer_names})
-    )
 
 
 def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
@@ -301,23 +285,42 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         named[name] = host
     named[hca_state] = csa_nope[0]
 
-    csa_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=4)
-    idx_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=4)
-    hca_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=1)
+    import torch
+
+    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
+        deepseek_v4_compressor,
+    )
+
+    csa_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=1024, tokens_per_state=4)
+    idx_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=256, tokens_per_state=4)
+    hca_spec = dsv4_mla_spec(block_size=tokens, head_size=1024, tokens_per_state=1)
     # SWA keeps raw latents, so its page holds an eighth of the CSA group's
     # tokens at the same byte size, and it pages at that smaller size.
-    swa_spec = FakeDsv4Spec(
-        num_states=tokens // 2, tokens_per_state=1, sliding_window=tokens // 2
+    swa_spec = dsv4_swa_spec(block_size=tokens // 2, sliding_window=tokens // 2)
+    # Each state role has its own window, so vLLM puts it in its own group;
+    # the HCA state is run-local (`RunLocalStateSpec`).
+    csa_state_spec = dsv4_swa_spec(
+        block_size=tokens * 4, head_size=1024, sliding_window=tokens * 4
     )
-    # Each state role has its own window, so vLLM puts it in its own group.
+    idx_state_spec = dsv4_swa_spec(
+        block_size=tokens * 4, head_size=256, sliding_window=tokens * 4
+    )
+    hca_state_spec = deepseek_v4_compressor.RunLocalStateSpec(
+        block_size=tokens,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        sliding_window=tokens,
+        alignment=None,
+    )
     groups = [
-        _dsv4_group(csa_names, csa_spec),
-        _dsv4_group(idx_names, idx_spec),
-        _dsv4_group([hca_name], hca_spec),
-        _dsv4_group(swa_names, swa_spec),
-        _dsv4_group(csa_state, csa_spec),
-        _dsv4_group(idx_state, idx_spec),
-        _dsv4_group([hca_state], hca_spec),
+        uniform_type_group(csa_names, csa_spec),
+        uniform_type_group(idx_names, idx_spec),
+        uniform_type_group([hca_name], hca_spec),
+        uniform_type_group(swa_names, swa_spec),
+        uniform_type_group(csa_state, csa_state_spec),
+        uniform_type_group(idx_state, idx_state_spec),
+        uniform_type_group([hca_state], hca_state_spec),
     ]
     return named, groups
 

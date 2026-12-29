@@ -20,16 +20,6 @@ import pytest
 import torch
 from torch import nn
 
-# TODO: drop this guard once #2608 is on main. Until then the shared code this
-# module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
     pin_plan,
     q4exp_text_config,
@@ -249,11 +239,10 @@ def test_model_uses_true_tp_ep_and_embedding_geometry(
     ],
 )
 def test_gdn_quantization_follows_checkpoint_exclusions(
-    monkeypatch, projection, checkpoint_names, excluded
+    projection, checkpoint_names, excluded
 ):
     from vllm.config import DeviceConfig, VllmConfig
     from vllm.model_executor.layers.linear import LinearBase
-    from vllm.model_executor.layers.quantization import fp8 as upstream_fp8
     from vllm.model_executor.model_loader.utils import configure_quant_config
 
     from vllm_torchtpu.layers.adapter.quantization.fp8 import (
@@ -265,10 +254,6 @@ def test_gdn_quantization_follows_checkpoint_exclusions(
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.model import Qwen4ExpForCausalLM
 
-    # Preserve the upstream function modified by the existing TPU FP8 method.
-    monkeypatch.setattr(
-        upstream_fp8, "init_fp8_linear_kernel", upstream_fp8.init_fp8_linear_kernel
-    )
     quant = VllmFp8Config.from_config(
         {
             "weight_block_size": [128, 128],

@@ -59,6 +59,7 @@ def job(name: str, state: str, **extra: Any) -> dict[str, Any]:
 _STEP_KEYS = {
     "vllm-torchtpu-functional": "qualify_functional",
     "vllm-torchtpu-performance": "qualify_performance",
+    "vllm-torchtpu-canary-vllm": "canary_vllm",
     "vllm-torchtpu-canary-torchtpu": "canary_torchtpu",
     "vllm-torchtpu-canary-tpu-sync": "canary_tpu_sync",
     "vllm-torchtpu-release": "nightly_dockerhub",
@@ -101,7 +102,9 @@ PARENT = {
         trigger("Performance", "vllm-torchtpu-performance", 5),
         {"id": "w", "type": "waiter"},
         # Uploaded after a promotion; they don't decide qualification, whatever
-        # their state, even once started with a build (the torch-tpu one).
+        # their state, even once started with a build (the vLLM and torch-tpu
+        # ones).
+        trigger("vLLM canary", "vllm-torchtpu-canary-vllm", 11),
         trigger("torch-tpu canary", "vllm-torchtpu-canary-torchtpu", 9),
         trigger("tpu-sync canary", "vllm-torchtpu-canary-tpu-sync", None),
         trigger("Docker Hub nightly", "vllm-torchtpu-release", None),

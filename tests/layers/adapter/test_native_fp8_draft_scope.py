@@ -363,6 +363,10 @@ def _runner(draft_names):
     runner.reorder_batch_threshold = 1
     runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
     runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=2)
+    # Main's verify PREFILL stage reads these; keep it off.
+    runner._static_verify_q_len = None
+    runner._static_verify_from_stage = False
+    runner._verify_prefill_stage_refused = True
     runner._initialize_attention_kernels = (
         TPUModelRunner._initialize_attention_kernels.__get__(runner)
     )
