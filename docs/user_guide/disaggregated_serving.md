@@ -145,10 +145,12 @@ page outside its list and, with prefill context parallelism, a page that
 context parallelism whose Raiden connector is a producer (`kv_producer` or
 `kv_both`, on its own or inside a multi-connector) also needs the page equal to
 that size.
-The command above sets neither the page nor the interleave size and keeps the
-default layout; to pin a page of 128 on that engine, run it with
-`VLLM_KV_CACHE_LAYOUT=HND`, `--cp-kv-cache-interleave-size 128` and the setting
-below.
+The command above sets the interleave size to 256 but neither the page nor
+the layout. To pin a page on that engine, run it with
+`VLLM_KV_CACHE_LAYOUT=HND` and the setting below, with the page equal to the
+interleave size: either change `--cp-kv-cache-interleave-size` to 128 and pin
+128, or keep 256 and pin 256. A page of 128 with the interleave size left at
+256 is refused at startup.
 On a hybrid model such as Qwen3.5 the platform rounds the block size up to a
 multiple of the pinned page: a page of 256 turns a 640-token TP8 decode block
 into 768 tokens, so each block and GDN state slot grows by 20%, while 128 keeps
