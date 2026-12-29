@@ -221,17 +221,19 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
 
 
 def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool:
-    """Whether `layers` are MLA layers plus full-attention `Attention` layers
-    only (e.g. an MLA target with a plain-attention drafter).
+    """Whether `layers` are full-attention MLA layers plus full-attention
+    `Attention` layers only (e.g. an MLA target with a plain-attention drafter).
 
     vLLM groups their `MLAAttentionSpec` and `FullAttentionSpec` (one block
     size) as one `UniformTypeKVCacheSpecs`, so the layers need no common page.
     """
     attention = [m for m in layers.values() if isinstance(m, Attention)]
+    mla = [m for m in layers.values() if isinstance(m, MLAAttention)]
     return (
-        any(isinstance(m, MLAAttention) for m in layers.values())
+        bool(mla)
         and bool(attention)
         and all(m.sliding_window is None for m in attention)
+        and all(getattr(m, "sliding_window", None) is None for m in mla)
         and not any(
             isinstance(m, MambaBase) or is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m)
             for m in layers.values()
@@ -488,6 +490,13 @@ def _resolve_attention_regions(
             continue
         buckets = {layer_bucket.get(layer) for layer in layers}
         if len(buckets) != 1 or None in buckets:
+            logger.warning_once(
+                "Skipping dual-bank KV cache region de-aliasing for %d layers "
+                "spanning incompatible geometry buckets %s; keeping default "
+                "placement.",
+                len(layers),
+                tuple(sorted(buckets, key=repr)),
+            )
             continue
         bucket = next(iter(buckets))
         assert bucket is not None
@@ -1179,17 +1188,9 @@ class KVCacheManager:
 
     def _is_block_outermost_kv_layout(self) -> bool:
         """Whether the resolved KV cache layout is block-outermost (e.g. BLNHC)."""
-        vllm_config = getattr(self.runner, "vllm_config", None)
-        cache_config = getattr(vllm_config, "cache_config", None) or getattr(
-            self.runner, "cache_config", None
+        return (
+            self.runner.cache_config.get_resolved_kv_cache_layout().is_block_outermost
         )
-        getter = getattr(cache_config, "get_resolved_kv_cache_layout", None)
-        if getter is None:
-            return False
-        try:
-            return bool(getter().is_block_outermost)
-        except ValueError:
-            return False
 
     def _pad_native_attention_regions(
         self,
@@ -1208,9 +1209,15 @@ class KVCacheManager:
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
-        if self._is_block_outermost_kv_layout():
-            # Block-outermost layouts pack mixed page sizes side-by-side per
-            # block rather than overlaying dissimilar geometries at one offset.
+        if self._is_block_outermost_kv_layout() and all(
+            isinstance(
+                unwrap_layer_spec(spec), (MLAAttentionSpec, SlidingWindowMLASpec)
+            )
+            for spec in kv_cache_specs.values()
+        ):
+            # Under block-outermost layouts, MLA-family specs (e.g. MLA +
+            # SlidingWindowMLA + Indexer) pack mixed page sizes side-by-side
+            # per block rather than padding to a single uniform page.
             return kv_cache_specs
         config = self.runner.vllm_config
         groups = get_kv_cache_groups(config, kv_cache_specs.copy())

@@ -50,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.runner.runner_input_test_utils import (
@@ -235,6 +236,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
         block_size=16, gpu_memory_utilization=0.9, cache_dtype="auto"
     )
+    runner.cache_config.kv_cache_layout = "LBNHC"
     runner.scheduler_config = runner.vllm_config.scheduler_config = SimpleNamespace(
         disable_hybrid_kv_cache_manager=False
     )
@@ -3786,7 +3788,12 @@ def _pad_owned_regions(groups, owned_block_shapes):
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
     manager = object.__new__(KVCacheManager)
-    manager.runner = SimpleNamespace(vllm_config=None)
+    manager.runner = SimpleNamespace(
+        vllm_config=None,
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
     specs = {name: spec for names, spec in groups for name in names}
     kv_groups = [KVCacheGroupSpec(list(names), spec) for names, spec in groups]
     with (
@@ -3901,7 +3908,12 @@ def test_pad_native_attention_regions_budgets_every_leaf_in_mixed_group():
         KVCacheGroupSpec(layer_names=["layer.2.swa"], kv_cache_spec=swa),
     ]
     manager = object.__new__(KVCacheManager)
-    manager.runner = SimpleNamespace(vllm_config=None)
+    manager.runner = SimpleNamespace(
+        vllm_config=None,
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
