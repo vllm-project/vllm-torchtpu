@@ -37,10 +37,10 @@ def _rank_loads(ranks, counts):
 
 
 def _write_counts(path, layers, counts):
-    np.savez(
+    builder.save_counts(
         path,
-        counts=np.asarray(counts, dtype=np.int64),
-        layers=np.asarray(layers, dtype=np.int64),
+        np.asarray(layers, dtype=np.int64),
+        np.asarray(counts, dtype=np.int64),
     )
 
 

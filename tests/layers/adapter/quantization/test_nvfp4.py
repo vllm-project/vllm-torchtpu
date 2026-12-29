@@ -39,11 +39,11 @@ from vllm.model_executor.layers.linear import (
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.adapter.quantization.fp8 import _NullInputQuantKernel
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
     VllmNvfp4Config,
     VllmNvfp4LinearMethod,
     VllmNvfp4MoEMethod,
-    _NullInputQuantKernel,
     _requant_moe_w4a8,
     _to_kernel_scale,
 )
@@ -87,8 +87,9 @@ class FakeRoutedExperts(RoutedExperts):
         self.expert_placement_strategy = "linear"
         self.activation = FakeActivation(activation)
         self.use_grouped_topk = False
-        # Set by VllmMoERunner; moe_routing.route reads it.
+        # Set by VllmMoERunner; moe_routing.route reads them.
         self.capture_fn = None
+        self._tpu_routing_counts = None
 
 
 def make_linear_layer(input_size: int = 64, output_size: int = 32) -> LinearBase:

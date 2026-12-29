@@ -27,11 +27,14 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import envs, profiler_trace, tpu_info
+from vllm_torchtpu import envs, profiler_trace, rope_in_graph_flag, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous
@@ -96,15 +99,19 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
+        STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        rope_in_graph_flag.KEY,  # Hashed as a resolved bool in tpu_compiler.
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
     }
@@ -506,24 +513,10 @@ _entry_pin_installed = False
 
 
 def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
-    """Return `tensor` re-materialized on its device with a `{1,0}` layout.
+    """Return `tensor` re-materialized on its device with a `{1,0}` layout."""
+    from vllm_torchtpu.compilation.layout import to_row_major
 
-    `LayoutContext` hooks host->device transfers only -- a device-side
-    allocation inside the context still gets the default layout -- so the
-    tensor makes one round trip through the host. Shape and values are
-    unchanged; only the physical layout differs.
-    """
-    from torch_tpu._internal.compile import tpu_torch_compile as ttc
-    from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
-
-    # Keep the dtype's own tiling; only the dimension order changes.
-    _, tiles, elem_bits = ttc.get_default_layout(tensor.dtype, tensor.shape)
-    row_major = TpuLayout(
-        minor_to_major=[1, 0], tiles=tiles, element_size_in_bits=elem_bits
-    )
-    host = tensor.cpu()
-    with LayoutContext(row_major):
-        device_tensor = host.to(tensor.device)
+    device_tensor = to_row_major(tensor)
     _PINNED_ENTRY_LAYOUTS[(tensor.dtype, tuple(tensor.shape))] = [1, 0]
     return device_tensor
 

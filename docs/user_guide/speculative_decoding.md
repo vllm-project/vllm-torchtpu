@@ -53,6 +53,19 @@ For `Qwen4Exp` (`Qwen/Qwen3.8-Flash-Next-FP8`), MTP is opt-in with these current
 - Multi-request QSA verify selects blocks per token and scales roughly linearly with `1 + K` at long context until grouped QSA verify lands.
 - Only single-layer `Qwen4ExpMTP` heads from the target checkpoint are admitted; `Qwen4-MoE` drafts, `--enable-hc-sp` at `TP > 1`, data parallelism, KV transfer, and mismatched draft TP or quantization are rejected at startup.
 
+### Draft tokens under tensor parallelism
+
+Each EAGLE-3 or MTP draft token is the argmax of the draft's logits. When the draft's LM head is sharded over the tensor-parallel group, every rank takes the `(max, id)` pair of its vocabulary shard and the draft step all-gathers `[n, 2 * TP]` values instead of the `[n, vocab]` logits, picking the same tokens (ties to the lowest id). This is on by default, with no setting, in the per-step draft loop and the fused MTP loop (`VLLM_TPU_FUSED_DRAFT_LOOP=1`), with or without expert-parallel data parallelism, for drafts whose `compute_logits` passes straight through such an LM head with exactly the logits' vocabulary, such as the `Qwen3.5` and `Qwen3-Next` MTP drafts. At load, the server logs which path the draft takes (`Draft tokens: ...`).
+
+Drafts that keep the full logits include:
+
+- EAGLE-3 drafts, whose `compute_logits` checks or remaps the logits.
+- DeepSeek-style MTP drafts (`DeepSeek-V3/R1`), whose `compute_logits` applies the MTP layer's `shared_head` norm before the LM head.
+- Replicated drafts (`"draft_tensor_parallel_size": 1`), whose LM head is not sharded.
+- Drafts with a LoRA logits processor, or an LM head that is sharded over another group (`TPU_DP_VOCAB_PARALLEL`) or holds added vocabulary or a vocabulary other than the logits'.
+
+The TPU runner does not read vLLM's `use_local_argmax_reduction` speculative-config field: the drafts above take the path described here whether it is set or not.
+
 ---
 
 ## 3. DFlash & DSpark Speculative Decoding
@@ -168,6 +181,25 @@ For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`
 | **Total** | | **12.46** |
 
 Every term grows with `--max-num-seqs`. If the reserve does not fit, lower `--max-num-seqs` or draft greedily.
+
+#### Host KV offload without the drafter's K/V (`skip_draft_kv`)
+
+With the Raiden host KV offload connector (`TPURaidenOffloadingConnector`), `"skip_draft_kv": true` in `kv_connector_extra_config` keeps the drafter's K/V arrays out of the host store. The host pool then holds more blocks for the same `cpu_bytes_to_use`, because each host block no longer carries the drafter's pages.
+
+```bash
+--kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {"cpu_bytes_to_use": 549755813888, "skip_draft_kv": true}
+}'
+```
+
+- The cost is draft acceptance on requests that load a prefix from host. A host load fills the newest blocks of the prefix, so the drafter's sliding window holds stale K/V until it moves past them. The target's output does not change.
+- Only the drafter's sliding-window layers are skipped: the K/V layers whose spec has `is_draft` set (the runner sets it on every drafter layer) and a `sliding_window`.
+- Requires `--speculative-config`, `--disable-hybrid-kv-cache-manager` (one KV cache group), and drafter arrays that share no storage with the target's. Otherwise the server raises at startup.
+- Engines with and without the option use different store namespaces, so they never share host blocks.
+- Off by default.
 
 ### DFlash and DSpark with decode context parallelism
 

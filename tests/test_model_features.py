@@ -218,6 +218,24 @@ def test_graph_neutral_marker_is_read_only():
     assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
 
 
+def test_internal_dcp_fine_prefix_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real fields are declared GRAPH_NEUTRAL, so turning them on keeps the
+    # TPU compile cache key.
+    from model_features_test_utils import turn_on
+
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    turn_on(
+        monkeypatch,
+        internal_dcp_fine_prefix=True,
+        internal_dcp_fine_prefix_seq_tail=True,
+    )
+    assert model_features.non_default() == {
+        "internal_dcp_fine_prefix": True,
+        "internal_dcp_fine_prefix_seq_tail": True,
+    }
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 

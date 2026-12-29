@@ -677,17 +677,7 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         return
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
-        # FP8 all-gather, `route()` would also see only this rank's tokens.
-        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
-            parallel_config.use_sequence_parallel_moe
-        ),
-        # Experts are picked on this rank's share of the tokens.
-        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
-        # The kernel picks experts itself, without `route()`.
-        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
-            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
-        ),
+        **_route_misses_engine_tokens(parallel_config),
         # Placed layers pick expert slots, not checkpoint expert ids.
         "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
         # Under async scheduling the next step starts after every scheduled
@@ -710,6 +700,49 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         raise NotImplementedError(
             "--enable-return-routed-experts on TPU does not support "
             f"{'; '.join(rejected)} yet. Change these settings or disable it."
+        )
+
+
+def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
+    """Each setting under which `route()` misses some of this engine's tokens (it
+    routes only this rank's share, or a kernel picks the experts), and whether it
+    is on: routed-experts capture and routing counts read what `route()` picks."""
+    return {
+        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
+        # FP8 all-gather, `route()` would also see only this rank's tokens.
+        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
+            parallel_config.use_sequence_parallel_moe
+        ),
+        # Experts are picked on this rank's share of the tokens.
+        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
+        # The kernel picks experts itself, without `route()`.
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        ),
+    }
+
+
+def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects a routing counts directory that is not a local path, and the
+    settings and models under which the first TP rank's `route()` does not see
+    exactly its engine's tokens; `moe_routing_counts.setup` checks the layers."""
+    if not additional_config_flags.moe_routing_counts_dir(vllm_config):
+        return
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    unsupported = {
+        # vLLM gathers the PCP ranks' rows too.
+        "PCP": parallel_config.prefill_context_parallel_size > 1,
+        **_route_misses_engine_tokens(parallel_config),
+        # Its MoE block picks the experts itself, without `route()`.
+        "Qwen4Exp": model_config is not None
+        and model_config.hf_text_config.model_type in _QWEN4_EXP_TEXT_MODEL_TYPES,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            f"additional_config[{additional_config_flags.MOE_ROUTING_COUNTS_DIR_KEY!r}]"
+            f" does not support {'; '.join(rejected)}."
         )
 
 
@@ -1234,18 +1267,26 @@ class TpuPlatform(Platform):
         _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        # Likewise for non-bool in-graph RoPE, dense SP, SP prefill or MoE scatter
+        # values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.FUSED_RMSNORM_FP8_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
+            additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        # And a routing counts directory that is not a local path.
+        additional_config_flags.moe_routing_counts_dir(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -1405,11 +1446,19 @@ class TpuPlatform(Platform):
                     "set TPU_KERNEL_ITER_MODE=1 or drop those boundaries."
                 )
 
-        # Disable inductor-specific fusion passes (only available on CUDA).
-        compilation_config.pass_config.fuse_norm_quant = False
-        compilation_config.pass_config.fuse_act_quant = False
-        compilation_config.pass_config.fuse_attn_quant = False
-        compilation_config.pass_config.eliminate_noops = False
+        # Disable inductor-specific fusion passes (CUDA/ROCm only).
+        pass_config = compilation_config.pass_config
+        pass_config.fuse_norm_quant = False
+        pass_config.fuse_act_quant = False
+        pass_config.fuse_attn_quant = False
+        pass_config.eliminate_noops = False
+        pass_config.fuse_allreduce_rms = False
+        pass_config.fuse_act_padding = False
+        pass_config.fuse_rope_kvcache = False
+        pass_config.fuse_rope_kvcache_cat_mla = False
+        pass_config.fuse_qk_norm_rope_kvcache = False
+        pass_config.enable_qk_norm_rope_fusion = False
+        pass_config.fuse_mla_dual_rms_norm = False
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
@@ -1452,6 +1501,8 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        _validate_sequence_parallel_prefill(vllm_config)
+        _validate_sequence_parallel_vision(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
@@ -1503,6 +1554,7 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
+        _validate_routing_counts_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
@@ -1724,6 +1776,7 @@ class TpuPlatform(Platform):
         )
 
         check_attention_backend_config(vllm_config)
+        cpu_pinning.validate_config(vllm_config)
         apply_default_runai_streamer_memory_limit(vllm_config)
 
         if envs.DP_SCHED_ENABLED and parallel_config.data_parallel_size > 1:
@@ -2142,9 +2195,10 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    key = additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    enabled = additional_config_flags.additional_config_bool(vllm_config, key)
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
         return
     if vllm_config.model_config is None:
         return
@@ -2156,15 +2210,74 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             model_type,
         )
         return
+    validate_tensor_sequence_parallel(vllm_config, key)
+
+
+def _validate_sequence_parallel_architecture(
+    vllm_config: VllmConfig, key: str, supported: tuple[str, ...]
+) -> bool:
+    """Whether `key` is on for a model, which must be one of `supported`; the
+    model's config hook (`models/qwen3_vl/config.py`) checks the rest."""
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
+        return False
+    if vllm_config.model_config is None:
+        return False
+    architecture = vllm_config.model_config.architecture
+    if architecture not in supported:
+        raise NotImplementedError(
+            f"{key} supports the architectures {list(supported)}, got {architecture!r}."
+        )
+    return True
+
+
+def _validate_sequence_parallel_prefill(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_prefill` on other architectures and on
+    compile sizes it cannot serve."""
+    key = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
+    if not _validate_sequence_parallel_architecture(
+        vllm_config,
+        key,
+        additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    ):
+        return
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    sizes = [int(s) for s in vllm_config.compilation_config.compile_sizes or []]
+    served = [s for s in sizes if dense_sequence_parallel.use_sequence_parallel(s, tp)]
+    # The warmup ladder climbs the sizes and the last trace stays live, handed
+    # the other's buckets: that must be the sequence-parallel trace, which
+    # takes every input of the TP one.
+    if not served or any(s > min(served) for s in sizes if s not in served):
+        raise ValueError(
+            f"{key} needs every compile size from its smallest sequence-parallel "
+            f"one up to be a multiple of tensor_parallel_size={tp} with at least "
+            f"{dense_sequence_parallel.MIN_TOKENS_PER_RANK} tokens per rank; "
+            f"got {sizes}."
+        )
+
+
+def _validate_sequence_parallel_vision(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_vision` on other architectures."""
+    _validate_sequence_parallel_architecture(
+        vllm_config,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES,
+    )
+
+
+def validate_tensor_sequence_parallel(vllm_config: VllmConfig, key: str) -> None:
+    """Rejects the parallel configs that sequence parallelism over the TP
+    group (`key`) does not support."""
     parallel_config = vllm_config.parallel_config
     if parallel_config.tensor_parallel_size <= 1:
         raise ValueError(
-            "tpu_dense_sequence_parallel requires tensor_parallel_size > 1, "
+            f"{key} requires tensor_parallel_size > 1, "
             f"got {parallel_config.tensor_parallel_size}."
         )
     if parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support pipeline "
+            f"{key} does not support pipeline "
             f"parallelism (pipeline_parallel_size="
             f"{parallel_config.pipeline_parallel_size})."
         )
@@ -2173,22 +2286,20 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         or parallel_config.decode_context_parallel_size > 1
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support context "
+            f"{key} does not support context "
             f"parallelism (prefill_context_parallel_size="
             f"{parallel_config.prefill_context_parallel_size}, "
             f"decode_context_parallel_size="
             f"{parallel_config.decode_context_parallel_size})."
         )
     if vllm_config.lora_config is not None:
-        raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support LoRA adapters."
-        )
+        raise NotImplementedError(f"{key} does not support LoRA adapters.")
     if (
         vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method != "ngram"
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support speculative "
+            f"{key} does not support speculative "
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."

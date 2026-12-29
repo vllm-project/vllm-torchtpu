@@ -816,11 +816,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the path is the default for these layers or is replaced by another
     # fused TP MoE path.
     "USE_MOE_TP_DECODE_KERNEL": env_bool("USE_MOE_TP_DECODE_KERNEL"),
-    # SparseCore MoE gather-reduce (combine) kernel version used by
-    # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
-    # "v3" selects the destination-major prototype.
+    # SparseCore MoE combine kernel for fused_moe_gmm ("v2" default; "v1"
+    # legacy; "v2_bf16" direct packed BF16 output from v2; "v3" dest-major).
     "RAGGED_GATHER_REDUCE_VERSION": env_with_choices(
-        "RAGGED_GATHER_REDUCE_VERSION", "v2", ["v1", "v2", "v3"]
+        "RAGGED_GATHER_REDUCE_VERSION", "v2", ["v1", "v2", "v2_bf16", "v3"]
     ),
     # Capture one trace per inference phase instead of one continuous trace.
     # The trace directory and iteration limits come from `profiler_config`;
@@ -840,9 +839,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
-    # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
-    # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # group) instead of the TP group. Needs DP with EP (lockstep DP engines).
+    # Under speculative decoding only the embedding, with an EAGLE or MTP draft
+    # sharded over the TP group (TP > 1) and untied embeddings; ignored with
+    # PP, context parallelism, other speculative decoding, LoRA, pooling or
+    # multimodal models, or TPU_GREEDY_TOP_TOKENS. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.

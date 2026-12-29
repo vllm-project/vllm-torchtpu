@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 import os
 import subprocess
@@ -30,6 +31,7 @@ from vllm.config import (
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
+    PassConfig,
     VllmConfig,
 )
 from vllm.config.aux_output import AuxOutputConfig
@@ -42,6 +44,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
@@ -58,6 +61,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     _validate_peer_replay_config,
     _validate_phased_profiling_config,
     _validate_routed_experts_config,
+    _validate_routing_counts_config,
     get_tpu_multihost_topology,
 )
 
@@ -480,6 +484,27 @@ class TestTpuPlatform:
             vllm_config.kv_transfer_config = MagicMock()
             assert unified_kv_layout_enabled(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_disables_cuda_pass_config_attrs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        all_pass_attrs = tuple(
+            f.name for f in dataclasses.fields(PassConfig) if f.type is bool
+        )
+        assert all_pass_attrs
+
+        pass_config = PassConfig()
+        for attr in all_pass_attrs:
+            setattr(pass_config, attr, True)
+            assert getattr(pass_config, attr) is True
+        vllm_config.compilation_config.pass_config = pass_config
+        TpuPlatform.check_and_update_config(vllm_config)
+        for attr in all_pass_attrs:
+            assert getattr(vllm_config.compilation_config.pass_config, attr) is False
+
     @pytest.mark.parametrize("method", ["block", "fly"])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -491,6 +516,43 @@ class TestTpuPlatform:
         vllm_config.speculative_config = MagicMock(rejection_sample_method=method)
         with pytest.raises(NotImplementedError, match="rejection_sample_method"):
             TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_checks_routing_counts(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """Startup runs the routing counts check on the config."""
+
+        class _Checked(Exception):
+            pass
+
+        def check(config):
+            assert config is vllm_config
+            raise _Checked
+
+        monkeypatch.setattr(tpu_platform, "_validate_routing_counts_config", check)
+        with pytest.raises(_Checked):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "uri", ["gs://bucket/counts", "s3://bucket/counts", "file:///tmp/counts"]
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_rejects_a_uri_routing_counts_dir(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, uri
+    ):
+        """The counts files are written to a local directory only: a URI for
+        the routing counts directory fails startup, before any model loads."""
+        vllm_config.additional_config = {MOE_ROUTING_COUNTS_DIR_KEY: uri}
+        with pytest.raises(ValueError, match="must be a local directory path"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
 
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -2042,6 +2104,78 @@ class TestRoutedExpertsConfigValidation:
         _validate_routed_experts_config(self._config())
 
 
+class TestRoutingCountsConfigValidation:
+    """Startup rejects each setting under which routing counts would not see
+    exactly each engine's tokens, and names it in the error."""
+
+    # Each rejected setting's name in the error.
+    SETTINGS = (
+        "PCP",
+        "MoE sequence parallelism",
+        "TPU_K3_SP_PREFILL",
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+        "Qwen4Exp",
+    )
+
+    @staticmethod
+    def _config(
+        *,
+        data_parallel_size=1,
+        pcp_size=1,
+        use_sequence_parallel_moe=False,
+        model_type="qwen3_5_moe_text",
+        counts_dir="/tmp/counts",
+    ):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=data_parallel_size,
+                prefill_context_parallel_size=pcp_size,
+                use_sequence_parallel_moe=use_sequence_parallel_moe,
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+            additional_config={MOE_ROUTING_COUNTS_DIR_KEY: counts_dir},
+        )
+
+    def test_data_parallel_passes(self):
+        """Each DP engine counts its own block of the gathered rows."""
+        _validate_routing_counts_config(self._config(data_parallel_size=8))
+
+    def test_without_counting_nothing_is_checked(self):
+        _validate_routing_counts_config(self._config(pcp_size=2, counts_dir=None))
+
+    @pytest.mark.parametrize(
+        "kwargs,env,setting",
+        [
+            ({"pcp_size": 2}, {}, "PCP"),
+            (
+                {"use_sequence_parallel_moe": True},
+                {},
+                "MoE sequence parallelism",
+            ),
+            ({}, {"TPU_K3_SP_PREFILL": "1"}, "TPU_K3_SP_PREFILL"),
+            (
+                {},
+                {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+            ),
+            # Its MoE block picks the experts without `route()`.
+            ({"model_type": "qwen4_exp_text"}, {}, "Qwen4Exp"),
+            ({"model_type": "qwen4_moe_text"}, {}, "Qwen4Exp"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, monkeypatch, kwargs, env, setting):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        with pytest.raises(NotImplementedError, match=setting) as error:
+            _validate_routing_counts_config(self._config(**kwargs))
+        # The settings that are off are not named.
+        named = [s for s in self.SETTINGS if s != setting and s in str(error.value)]
+        assert not named
+
+
 def test_config_hook_registers_tpu_kv_connectors_by_name():
     """Verify TPU KV connectors are registered in the factory by name idempotently.
 
@@ -2171,6 +2305,7 @@ def test_check_and_update_config_keeps_declared_splitting_ops(
         )
 
     assert vllm_config.compilation_config.splitting_ops == expected
+    assert vllm_config.compilation_config.pass_config.fuse_rope_kvcache_cat_mla is False
     # Running the hook again neither drops nor duplicates a boundary.
     TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.compilation_config.splitting_ops == expected
@@ -2263,13 +2398,25 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
 
 def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     events = []
-    monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
     )
-    plugin._run_engine_core_with_tpu_patches("engine", rank=2)
-    assert events == ["engine_core", (("engine",), {"rank": 2})]
+    cfg = SimpleNamespace(
+        model_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, data_parallel_external_lb=False
+        ),
+        additional_config={},
+    )
+    plugin._run_engine_core_with_tpu_patches("engine", rank=2, vllm_config=cfg)
+    assert events == [
+        ("engine_core", {"vllm_config": cfg}),
+        (("engine",), {"rank": 2, "vllm_config": cfg}),
+    ]
 
 
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):

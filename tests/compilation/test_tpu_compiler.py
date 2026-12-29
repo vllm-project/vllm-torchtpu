@@ -86,6 +86,19 @@ def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
 
 
+def _runtime_hashed_files() -> tuple[Path, set[str]]:
+    """The source root and the files under it that the runtime cache key
+    hashes, relative to that root."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+    hashed = {
+        path.relative_to(source_root).as_posix()
+        for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+    }
+    return source_root, hashed
+
+
 class TestTpuCompilerCache:
     @staticmethod
     def _config(
@@ -94,6 +107,7 @@ class TestTpuCompilerCache:
         num_gpu_blocks=1024,
         mamba_cache_mode="none",
         prefix_match_unit=None,
+        additional_config=None,
     ):
         return SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -117,6 +131,7 @@ class TestTpuCompilerCache:
                 prefill_context_parallel_size=1,
             ),
             speculative_config=None,
+            additional_config={} if additional_config is None else additional_config,
         )
 
     def test_tpu_hash_covers_derived_shapes(self):
@@ -242,6 +257,26 @@ class TestTpuCompilerCache:
         assert neutral_on == default
         assert both_factors["model_features"] == {"graph_feature": True}
         assert both_on == turned_on
+
+    def test_tpu_hash_covers_rope_in_graph(self):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            default_enabled = compute_tpu_compilation_hash(
+                self._config(additional_config={})
+            )
+            explicit_enabled = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
+            opted_out = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": False})
+            )
+
+        assert default_enabled == explicit_enabled
+        assert default_enabled != opted_out
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -469,14 +504,25 @@ class TestTpuCompilerCache:
         ):
             assert placed("") == placed("/tmp/placement.json")
 
-    def test_runtime_hash_covers_custom_op_boundaries(self):
-        from vllm_torchtpu.compilation import tpu_compiler
+    def test_tpu_hash_covers_routing_counts_but_not_their_dir(self):
+        """Counting routes adds buffers and ops to the forward; where the
+        counts are written changes no program."""
+        from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
-        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
-        hashed = {
-            path.relative_to(source_root).as_posix()
-            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
-        }
+        def counted(value):
+            config = self._config()
+            config.additional_config = {MOE_ROUTING_COUNTS_DIR_KEY: value}
+            return compute_tpu_compilation_hash(config)
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            assert counted("/tmp/counts") == counted("/data/counts") != counted("")
+
+    def test_runtime_hash_covers_custom_op_boundaries(self):
+        source_root, hashed = _runtime_hashed_files()
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
@@ -540,15 +586,13 @@ class TestTpuCompilerCache:
         ]
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
-        """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
-        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
-        hashed = {
-            path.relative_to(source_root).as_posix()
-            for path in _iter_runtime_cache_key_files(source_root)
-        }
+        """Hash modules only inlined on a later trace: Trace 2 of Qwen3.5
+        overlap warmup, or a sequence-parallel bucket."""
+        _, hashed = _runtime_hashed_files()
         assert {
             "vllm_torchtpu/distributed/collectives.py",
             "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+            "vllm_torchtpu/distributed/sequence_parallel.py",
             "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
 
@@ -2738,3 +2782,16 @@ class TestModelDirectoryCacheKey:
         (tree / "vllm_torchtpu/models/foo/layout/blocks.py").write_text("# y\n")
         edited = self._key()
         assert len({unregistered, registered, edited}) == 3
+
+
+def test_runtime_cache_key_covers_the_qwen3_5_kernel_copies():
+    """The Qwen3.5 kernel copies run behind custom-op boundaries like the
+    shared kernels, so their source must be part of the runtime cache key.
+    `_model_cache_key_relpaths` finds their directory, as it finds every
+    `kernels/` directory under `vllm_torchtpu/models`. Every module of the GDN
+    copy is checked, so a copied module left out of the key fails too."""
+    source_root, hashed = _runtime_hashed_files()
+    copy = source_root / "vllm_torchtpu/models/qwen3_5/kernels/gdn"
+    modules = {path.relative_to(source_root).as_posix() for path in copy.rglob("*.py")}
+    assert "vllm_torchtpu/models/qwen3_5/kernels/gdn/wrapper.py" in modules
+    assert modules <= hashed, sorted(modules - hashed)

@@ -25,6 +25,37 @@ if TYPE_CHECKING:
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# Hierarchical reduce-scatter + residual epilogue mode ("off"|"bf16"|"fp8")
+# when `tpu_dense_sequence_parallel` is enabled. Off by default.
+DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
+_DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
+
+# Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
+# (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
+# default: the fused kernel is not bit-identical to the unfused path.
+# TODO(#4714): flip the default on TPU v7x once measured across additional
+# dense FP8 models, or remove this key once norm-to-FP8-linear fusion paths
+# are consolidated.
+FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+
+# Sequence-parallel prefill with replicated dense weights for the Qwen3-VL
+# dense text backbone (models/qwen3_vl/sequence_parallel_prefill.py), on the
+# architectures below. Off by default: it costs (TP - 1) times each rank's
+# dense weight shard of KV cache.
+SEQUENCE_PARALLEL_PREFILL_KEY = "tpu_sequence_parallel_prefill"
+SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
+    "Qwen3VLForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
+)
+
+# The Qwen3-VL vision tower run on each TP rank's rows with every rank's
+# linear shards (models/qwen3_vl/sequence_parallel_vision.py). Off by default:
+# it costs (TP - 1) times each rank's shard of the tower's linears.
+SEQUENCE_PARALLEL_VISION_KEY = "tpu_sequence_parallel_vision"
+SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
+    *SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    "Qwen3VLMoeForConditionalGeneration",
+)
 
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
@@ -65,6 +96,26 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in event-gated Stage-3 send registration on pipeline KV producers
+# (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
+# so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
+
+# Opt-in packed int32 buffer serialization for NewRequestData.block_ids
+# (core/newreq_blkarr.py). Host-only; listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
+
+
+def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
+    if vllm_config is None:
+        return None
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return None
+    return cast("dict[str, Any]", extra)
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
@@ -73,13 +124,9 @@ def additional_config_bool(
     default: bool = False,
 ) -> bool:
     """Returns `additional_config[key]` (or `default`); a non-bool raises."""
-    if vllm_config is None:
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
         return default
-    extra = vllm_config.additional_config
-    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
-    if not isinstance(extra, dict):
-        return default
-    additional_config = cast("dict[str, Any]", extra)
     value = additional_config.get(key, default)
     if not isinstance(value, bool):
         raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
@@ -112,8 +159,50 @@ def routing_moe_gmm_vmem_fraction(vllm_config: "VllmConfig | None") -> float | N
     return float(value)
 
 
+def dense_sp_hier_rs_mode(vllm_config: "VllmConfig | None") -> str:
+    """Returns `additional_config['tpu_dense_sp_hier_rs']` (`off|bf16|fp8`)."""
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
+        return "off"
+    value = additional_config.get(DENSE_SP_HIER_RS_KEY, "off")
+    if not isinstance(value, str) or value not in _DENSE_SP_HIER_RS_VALUES:
+        raise ValueError(
+            f"additional_config[{DENSE_SP_HIER_RS_KEY!r}] must be one of "
+            f"{sorted(_DENSE_SP_HIER_RS_VALUES)}, got {value!r}"
+        )
+    if value != "off" and not additional_config_bool(
+        vllm_config, DENSE_SEQUENCE_PARALLEL_KEY
+    ):
+        raise ValueError(
+            f"additional_config[{DENSE_SP_HIER_RS_KEY!r}]={value!r} requires "
+            f"additional_config[{DENSE_SEQUENCE_PARALLEL_KEY!r}] = True"
+        )
+    return value
+
+
 def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     """Returns whether deferred KV connector registration is enabled."""
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+# The local directory MoE routing counts are written to (moe_routing_counts.py);
+# unset, nothing is counted. compute_tpu_compilation_hash hashes whether routes
+# are counted, so the key is in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+MOE_ROUTING_COUNTS_DIR_KEY = "tpu_moe_routing_counts_dir"
+
+
+def moe_routing_counts_dir(vllm_config: "VllmConfig | None") -> str:
+    """Returns `additional_config[MOE_ROUTING_COUNTS_DIR_KEY]` ("" when unset); a
+    value that is not a local path (a URI such as gs://...) raises."""
+    extra = getattr(vllm_config, "additional_config", None)
+    value = extra.get(MOE_ROUTING_COUNTS_DIR_KEY) if isinstance(extra, dict) else None
+    if value is None:
+        return ""
+    if not isinstance(value, str) or "://" in value:
+        raise ValueError(
+            f"additional_config[{MOE_ROUTING_COUNTS_DIR_KEY!r}] must be a local "
+            f"directory path, not a URI, got {value!r}"
+        )
+    return value
