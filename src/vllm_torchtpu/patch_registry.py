@@ -249,6 +249,13 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    # Enriches API-server `llm_request` OTel spans with status, finish reasons,
+    # cache/preemption counts, abort spans, and zero-timestamp latency guards
+    # (pinned to vLLM v0.34.0; remove once upstream vLLM supports them natively).
+    Patch(
+        "vllm_torchtpu.tracing.output_processor_patch:patch_output_processor_tracing",
+        _ACTIVE,
+    ),
     # With `tpu_cpu_pinning` in `core` mode or `slice` mode with `engine` set,
     # pins each API-server process at lifespan startup.
     # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
