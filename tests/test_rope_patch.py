@@ -1784,6 +1784,7 @@ def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
     half = export_mrope.rotary_dim // 2
     export_mrope.mrope_section = [half // 4, half // 4, half - 2 * (half // 4)]
     export_mrope.mrope_interleaved = False
+    ref_mrope = copy.deepcopy(export_mrope)
     assert (
         rope_patch.patch_in_graph_rotary_embedding(
             export_mrope, allow_table_recovery=True
@@ -1796,5 +1797,8 @@ def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
     assert export_spec.active_angles is None
     pos_3d = torch.tensor([[0, 1, 7], [2, 3, 5], [4, 6, 8]], dtype=torch.int32)
     q, k = _qk(3, dtype=torch.float32)
+    ref_q, ref_k = ref_mrope(pos_3d, q.clone(), k.clone())
     out_q, out_k = export_mrope(pos_3d, q.clone(), k.clone())
-    assert out_q.shape == q.shape and out_k is not None and out_k.shape == k.shape
+    assert ref_k is not None and out_k is not None
+    torch.testing.assert_close(out_q, ref_q, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(out_k, ref_k, atol=1e-6, rtol=1e-6)
