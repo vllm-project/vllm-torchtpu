@@ -560,6 +560,27 @@ class BuildMapTest(unittest.TestCase):
         written = json.loads(out.read_text())
         self.assertTrue(written["generations"]["v7x"]["integration_a"]["healthy"])
 
+    def test_main_asks_the_agent_for_outcomes_or_fails_without_pipeline_tests(
+        self,
+    ) -> None:
+        out = self.tmp / "map.json"
+        step = "v7x_integration_a"
+        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+        args = [str(self.download), "--commit", "abc", "--repo", str(self.repo)]
+        args += ["--out", str(out), "--outcomes-from-agent"]
+        with (
+            mock.patch.object(
+                self.bm, "agent_outcomes", return_value={step: "passed"}
+            ) as asked,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(self.bm.main(args), 0)
+            asked.assert_called_once_with([step])
+            (self.repo / ".buildkite/pipeline_tests.yml").unlink()
+            self.assertEqual(self.bm.main(args), 1)
+        self.assertIn("pipeline_tests.yml", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
