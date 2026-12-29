@@ -19,7 +19,7 @@ Checks only the six invariants Ruff, import-linter, and Pyrefly cannot express:
   Q4L002  No try/except in core src/.
   Q4L003  No hasattr() or 3-arg getattr() in core src/.
   Q4L004  ops/ stays stateless (no nn.Module or Parameter/buffer calls).
-  Q4L005  No .item()/.tolist()/.cpu()/.numpy() in model/layers forward().
+  Q4L005  No .item()/.tolist()/.cpu()/.numpy() in model/mtp/layers forward().
   Q4L006  No bare '# pyrefly: ignore' and require rationale on src/ ignores.
 """
 
@@ -174,7 +174,7 @@ def _check_ops_stateless(path: Path, rel: Path, tree: ast.Module) -> list[Findin
 
 
 def _check_forward_host_sync(path: Path, rel: Path, tree: ast.Module) -> list[Finding]:
-    if rel != Path("model.py") and rel.parts[0] != "layers":
+    if rel not in (Path("model.py"), Path("mtp.py")) and rel.parts[0] != "layers":
         return []
     return [
         Finding(path, c.lineno, "Q4L005", f".{c.func.attr}() in forward() syncs host.")

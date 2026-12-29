@@ -164,6 +164,12 @@ LinearQuantConfig = tuple[str, torch.dtype, int | None, bool]
 # quantized values are the same.
 ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 
+# Marks an FP8 `gate_up_proj` whose preceding `RMSNorm` was deferred by
+# `layers/adapter/rmsnorm_fp8.arm_norm_and_proj`, and holds the callable that
+# runs `pallas::fused_rmsnorm_fp8_matmul` (falling back to unfused
+# `norm.forward_native` + `quantized_matmul` on non-TPU / non-bf16 inputs).
+FUSED_RMSNORM_FP8_ATTR = "_tpu_fused_rmsnorm_fp8"
+
 
 def _dequantize_fp8_linear(
     weight: torch.Tensor,
@@ -463,6 +469,10 @@ def _requantize_expert_chunks(
     scale: torch.Tensor | None,
     dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     zero_padding: Callable[[torch.Tensor], None] | None,
+    *,
+    values_per_element: int = 1,
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    unpack_fp4: bool | None = None,
     **format_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Dequantize, requantize and format ``weight`` a few experts at a time.
@@ -476,10 +486,13 @@ def _requantize_expert_chunks(
     preallocated tensor: on TPU an in-place slice write is a program that
     rewrites the whole tensor, once per chunk.
     An FP4 target quantizes every chunk to packed uint8 and converts the
-    joined weight to `float4_e2m1fn_x2` once, whatever the chunk count.
+    joined weight to `float4_e2m1fn_x2` once, whatever the chunk count,
+    unless ``unpack_fp4=False`` leaves it packed. Set ``values_per_element``
+    when each input element holds multiple logical values (e.g. 2 for packed
+    FP4).
     """
     num_experts = weight.shape[0]
-    per_expert = weight[0].numel() * 4
+    per_expert = weight[0].numel() * values_per_element * torch.float32.itemsize
     per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
@@ -489,7 +502,11 @@ def _requantize_expert_chunks(
         )
         if zero_padding is not None:
             zero_padding(fp32)
-        w, w_scale = _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
+        w, w_scale = (
+            _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
+            if quantize is None
+            else quantize(fp32)
+        )
         del fp32
         if per_chunk < num_experts and w.device.type == "tpu":
             synchronize_tensors([w] if w_scale is None else [w, w_scale])
@@ -500,7 +517,12 @@ def _requantize_expert_chunks(
     else:
         w = torch.cat(weights, dim=0)
         w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    if fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"]):
+    should_unpack = (
+        fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"])
+        if unpack_fp4 is None
+        else unpack_fp4
+    )
+    if should_unpack:
         w = unpack_packed_fp4_kmajor_torch(w)
     return w, w_scale
 
@@ -1815,18 +1837,54 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             # Prevent the quantization of activations to FP8 (W8A16).
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
-            fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
-            if fence is not None:
-                x = fence(x)
-            out = quantized_matmul(
-                x,
-                weight,
-                layer.weight_scale,
-                w8a16_max_rows=self.w8a16_max_rows,
-            )
+            fused_rmsnorm = getattr(layer, FUSED_RMSNORM_FP8_ATTR, None)
+            if fused_rmsnorm is not None:
+                out = fused_rmsnorm(x, weight, layer.weight_scale, self.w8a16_max_rows)
+            else:
+                fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
+                if fence is not None:
+                    x = fence(x)
+                out = quantized_matmul(
+                    x,
+                    weight,
+                    layer.weight_scale,
+                    w8a16_max_rows=self.w8a16_max_rows,
+                )
         if bias is not None:
             out = out + bias
         return out
+
+    def canonical_fp8_xla_rejection_reason(self, layer: LinearBase) -> str | None:
+        """Returns a reason string if `layer` is not per-channel/per-tensor
+        `float8_e4m3fn` on the XLA path with canonical `(k, n)` weights."""
+        if self.online_fp8:
+            policy = self.online_fp8_policy
+            if policy is not None and policy.weight_scheme == "per_block":
+                return (
+                    "requires per-channel or per-tensor online FP8, got "
+                    f"weight_scheme={policy.weight_scheme!r}"
+                )
+        else:
+            desired_dtype, requant_dtype, requant_block_size, blockwise_kernel = (
+                self._linear_quant_config
+            )
+            if requant_dtype != torch.float8_e4m3fn:
+                return (
+                    "requires float8_e4m3fn runtime weights, got "
+                    f"REQUANTIZE_WEIGHT_DTYPE={desired_dtype!r}"
+                )
+            if requant_block_size is not None or blockwise_kernel:
+                return (
+                    "requires per-channel XLA matmul (REQUANTIZE_BLOCK_SIZE=None, "
+                    "ENABLE_QUANTIZED_MATMUL_KERNEL=0), got "
+                    f"requant_block_size={requant_block_size}, "
+                    f"enable_quantized_matmul_kernel={blockwise_kernel}"
+                )
+        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or isinstance(
+            layer, VocabParallelEmbedding
+        ):
+            return "requires canonical (k, n) runtime weight layout"
+        return None
 
     def validate_prequantized_config(self, layer: LinearBase) -> None:
         """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""
@@ -1836,38 +1894,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 f"{layer.prefix}: pre-quantized FP8 matmul requires "
                 f"w8a16_max_rows=0, got {self.w8a16_max_rows}"
             )
-        if self.online_fp8:
-            policy = self.online_fp8_policy
-            if policy is not None and policy.weight_scheme == "per_block":
-                raise NotImplementedError(
-                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
-                    "per-channel or per-tensor online FP8, got "
-                    f"weight_scheme={policy.weight_scheme!r}"
-                )
-        else:
-            desired_dtype, requant_dtype, requant_block_size, blockwise_kernel = (
-                self._linear_quant_config
-            )
-            if requant_dtype != torch.float8_e4m3fn:
-                raise NotImplementedError(
-                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
-                    "float8_e4m3fn runtime weights, got "
-                    f"REQUANTIZE_WEIGHT_DTYPE={desired_dtype!r}"
-                )
-            if requant_block_size is not None or blockwise_kernel:
-                raise NotImplementedError(
-                    f"{layer.prefix}: pre-quantized FP8 matmul requires "
-                    "per-channel XLA matmul (REQUANTIZE_BLOCK_SIZE=None, "
-                    "ENABLE_QUANTIZED_MATMUL_KERNEL=0), got "
-                    f"requant_block_size={requant_block_size}, "
-                    f"enable_quantized_matmul_kernel={blockwise_kernel}"
-                )
-        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or isinstance(
-            layer, VocabParallelEmbedding
-        ):
+        reason = self.canonical_fp8_xla_rejection_reason(layer)
+        if reason is not None:
             raise NotImplementedError(
-                f"{layer.prefix}: pre-quantized FP8 matmul requires canonical "
-                "(k, n) runtime weight layout"
+                f"{layer.prefix}: pre-quantized FP8 matmul {reason}"
             )
         bias = layer.bias
         if bias is not None:
@@ -1921,7 +1951,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         return layer
 
 
-def _only_child(module: torch.nn.Module, cls: type) -> torch.nn.Module | None:
+def _only_child[ModuleT: torch.nn.Module](
+    module: torch.nn.Module, cls: type[ModuleT]
+) -> ModuleT | None:
     """Return the direct child of type `cls` when there is exactly one."""
     found = [child for child in module.children() if isinstance(child, cls)]
     return found[0] if len(found) == 1 else None
@@ -1963,8 +1995,14 @@ def tag_attn_out_relayout_projections(model: torch.nn.Module) -> int:
         # the attention output before `o_proj`. XLA fuses that multiply into
         # the quantization and leaves no `f32` relayout to remove, so a fence
         # there only adds a pass that writes the gated `bf16` tensor to HBM.
+        # Compare widths, not head counts: a lane-folded KV cache registers
+        # each head as several narrower ones.
         qkv_proj = _only_child(module, QKVParallelLinear)
-        if qkv_proj is not None and qkv_proj.num_heads != attn.num_heads:
+        if (
+            qkv_proj is not None
+            and qkv_proj.num_heads * qkv_proj.head_size
+            != attn.num_heads * attn.head_size
+        ):
             continue
         setattr(o_proj, ATTN_OUT_FENCE_OP_ATTR, optimization_barrier_op())
         tagged += 1
