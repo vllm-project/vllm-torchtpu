@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     compute_gdn,
     compute_kda,
     config,
+    decode,
     memory_ref,
     metadata,
     tiling,
@@ -751,6 +752,23 @@ def fused_conv1d_gdn(
             ),
             is_shared=is_shared,
         )
+
+        if (
+            mode == config.GDNMode.BATCHED
+            and window_size == 1
+            and is_kda
+            and in_act is None
+            and zero_initialize_out
+            and decode.fits_in_vmem(cfg)
+        ):
+            meta = decode.pack_metadata(
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                read_offsets=read_offsets,
+                ckpt_indices=ckpt_indices,
+                end_seq=distribution[0],
+            )
+            return decode.batched_decode(meta, qkv, b, a, in_states, weights, cfg=cfg)
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.

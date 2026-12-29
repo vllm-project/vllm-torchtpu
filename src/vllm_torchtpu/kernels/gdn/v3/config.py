@@ -244,6 +244,14 @@ class GDNConfig:
     # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
+    # Tiles in the single-token KDA decode ring (`decode.batched_decode`),
+    # capped by half the VMEM budget; 2 serializes each refill behind a write.
+    # At GLM-5.3-Flash TP8 shapes 4, 6 and 8 run within 1% of each other; 4
+    # keeps the kernel's VMEM at the pipelined kernel's (~11 MiB), which
+    # leaves XLA room to overlap the step's weight prefetches with it.
+    DECODE_RING_GROUPS: ClassVar[int] = 4
+    # Cap on (sequence, value head) state updates unrolled per ring tile.
+    DECODE_RING_UNROLL: ClassVar[int] = 32
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod

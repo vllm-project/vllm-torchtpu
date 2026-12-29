@@ -50,6 +50,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.gdn.v3 import (
     compute_kda,
     config,
+    decode,
     memory_ref,
     tiling,
     wrapper,
@@ -1065,6 +1066,85 @@ class KdaAttentionV3Test(parameterized.TestCase):
         np.testing.assert_allclose(new_conv[1], ref_conv[1], rtol=2e-2, atol=1e-2)
         np.testing.assert_allclose(new_rec[1], ref_rec[1], rtol=2e-2, atol=1e-2)
 
+    @parameterized.named_parameters(
+        dict(testcase_name="one_tile", num_seqs=3, states="dense"),
+        # 8 ring tiles of 4 hold 32 sequences: these wrap the ring.
+        dict(testcase_name="ragged_wrap", num_seqs=37, states="dense"),
+        dict(testcase_name="wrap_bf16", num_seqs=70, states="dense_bf16"),
+        dict(testcase_name="paged", num_seqs=32, states="paged"),
+    )
+    def test_ring_decode_matches_pipelined_kernel(self, num_seqs, states):
+        """The single-token ring kernel (decode.py) is bit-identical to the
+        pipelined BATCHED kernel, fresh sequences and a ragged last tile
+        included."""
+        n, d_k, d_v, kernel_size = 8, 128, 128, 4
+        max_reqs = num_seqs + 5
+        num_blocks = max_reqs + 1
+        dim = 3 * n * d_k
+        rngs = iter(jax.random.split(jax.random.key(2), 8))
+        q_loc = jnp.asarray(
+            list(range(num_seqs + 1)) + [num_seqs] * (max_reqs - num_seqs),
+            dtype=jnp.int32,
+        )
+        # Every third sequence is fresh: its stale state must read as zeros.
+        seq_lens = [1 if i % 3 == 0 else 9 for i in range(num_seqs)]
+        conv = jax.random.normal(next(rngs), (num_blocks, kernel_size - 1, dim))
+        rec_dtype = jnp.bfloat16 if states == "dense_bf16" else jnp.float32
+        rec = 0.1 * jax.random.normal(
+            next(rngs), (num_blocks, n, d_k, d_v), dtype=rec_dtype
+        )
+        state_kwargs = dict(states=(conv, rec))
+        if states == "paged":
+            # One uint32 page per state and block, each state from row 0.
+            state_kwargs = dict(
+                states=(
+                    jax.lax.bitcast_convert_type(conv, jnp.uint32).reshape(
+                        num_blocks, -1, 128
+                    ),
+                    jax.lax.bitcast_convert_type(rec, jnp.uint32).reshape(
+                        num_blocks, -1, 128
+                    ),
+                ),
+                conv_dtype=jnp.float32,
+                recurrent_dtype=jnp.float32,
+            )
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_seqs, dim), dtype=jnp.bfloat16),
+            b=jax.random.normal(next(rngs), (num_seqs, n), dtype=jnp.bfloat16),
+            a=jax.random.normal(next(rngs), (num_seqs, n * d_k), dtype=jnp.bfloat16),
+            **state_kwargs,
+            conv_weight=jax.random.normal(next(rngs), (dim, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n,)),
+            dt_bias=jax.random.normal(next(rngs), (n, d_k)),
+            query_start_loc=q_loc,
+            # Shuffled blocks, as a running pool hands them out.
+            state_indices=jnp.asarray(
+                np.random.default_rng(0).permutation(max_reqs) + 1, dtype=jnp.int32
+            ),
+            distribution=jnp.asarray([num_seqs] * 3, dtype=jnp.int32),
+            seq_lens=jnp.asarray(seq_lens + [0] * (max_reqs - num_seqs)),
+            n_kq=n,
+            n_v=n,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+            gate_lower_bound=-5.0,
+            batched_only=True,
+        )
+
+        def run():
+            # A fresh jit per call, so the patched routing below retraces.
+            return _fresh_jit_fused_conv1d_gdn()(**kwargs)
+
+        ring_states, ring_out = run()
+        with mock.patch.object(decode, "fits_in_vmem", return_value=False):
+            pipe_states, pipe_out = run()
+        np.testing.assert_array_equal(ring_out, pipe_out)
+        for ring, pipe in zip(ring_states, pipe_states, strict=True):
+            np.testing.assert_array_equal(ring, pipe)
+
 
 class KdaTilingAndValidationTest(parameterized.TestCase):
     """CPU tests for KDA input guards, VMEM tiling, and wrapper dispatch."""
@@ -1318,6 +1398,33 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
                     num_sublanes=num_sublanes,
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
+
+    def test_ring_decode_routing_keeps_large_buckets_pipelined(self):
+        """Activations stay whole in VMEM in the ring kernel, so only buckets
+        that fit beside it take that path."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
+        with use_abstract_mesh(mesh):
+
+            def cfg(batch_size):
+                return config.GDNConfig(
+                    mode=config.GDNMode.BATCHED,
+                    dtypes=config.Dtypes(f32, bf16, f32, f32, f32),
+                    batch_size=batch_size,
+                    dim_size=3072,
+                    kernel_size=4,
+                    tile_size=4,
+                    num_kq_heads=8,
+                    num_v_heads=8,
+                    kq_head_dim=128,
+                    v_head_dim=128,
+                    attention_mode=config.AttentionMode.KDA,
+                )
+
+            self.assertTrue(decode.fits_in_vmem(cfg(256)))
+            self.assertFalse(decode.fits_in_vmem(cfg(8192)))
 
     def test_kda_wrapper_compiles_dynamic_and_static_tiles(self) -> None:
         """Verify fused_conv1d_gdn lowers KDA with dynamic tiles on and T=1 off."""

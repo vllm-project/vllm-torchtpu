@@ -20,6 +20,8 @@ which is what drives the split intra-chunk solve in
 `chunked_kda_per_seq`.
 """
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -371,25 +373,22 @@ def chunked_kda(
     return out, state
 
 
-def recurrent_kda(
+def _recurrent_inputs(
     real_sizes: jax.Array,
     q_compact: jax.Array,
     k_compact: jax.Array,
     v_compact: jax.Array,
     b_compact: jax.Array,
     a_compact: jax.Array,
-    state_prev: jax.Array,
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
-    """Run the token recurrence and retain one state per verify position.
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Masked, normalized q/k/v, beta [seq, n_v, chunk, 1, 1] and decay.
 
-    BATCHED speculative decode sets ``chunk_size == window_size`` so every
-    post-token state is retained. The ordinary decode case is the degenerate
-    one-token window. Invalid ragged tail rows have q/k/v/beta zeroed and a
-    unit decay, therefore their output is zero and their state is unchanged;
-    memory_ref only writes checkpoints belonging to real rows.
+    The decay is exp(gate), [seq, n_v, chunk, kq_head_dim]. Rows past
+    `real_sizes` get zero q/k/v/beta and a unit decay, so they leave the
+    state untouched.
     """
     mask_dtype = compute_gdn.get_mask_dtype(cfg.dtypes.compute)
     iota = jax.lax.broadcasted_iota(
@@ -415,9 +414,42 @@ def recurrent_kda(
         jnp.float32
     )
     gating_log = activate_gate(a_compact, a_log_kda, dt_bias_kda, cfg)
-    # Invalid ragged tail tokens must leave the state untouched.
     gating_log = jnp.where(mask, gating_log, 0.0)
     gating_decay = jnp.exp(gating_log)[:, :, :, 0, :]
+    return q, k, v, beta, gating_decay
+
+
+def recurrent_kda(
+    real_sizes: jax.Array,
+    q_compact: jax.Array,
+    k_compact: jax.Array,
+    v_compact: jax.Array,
+    b_compact: jax.Array,
+    a_compact: jax.Array,
+    state_prev: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """Run the token recurrence and retain one state per verify position.
+
+    BATCHED speculative decode sets ``chunk_size == window_size`` so every
+    post-token state is retained. The ordinary decode case is the degenerate
+    one-token window. Invalid ragged tail rows have q/k/v/beta zeroed and a
+    unit decay, therefore their output is zero and their state is unchanged;
+    memory_ref only writes checkpoints belonging to real rows.
+    """
+    q, k, v, beta, gating_decay = _recurrent_inputs(
+        real_sizes,
+        q_compact,
+        k_compact,
+        v_compact,
+        b_compact,
+        a_compact,
+        a_log,
+        dt_bias,
+        cfg,
+    )
 
     # Flatten `(seq_tile_size, num_v_heads)` into one leading batch axis for
     # rank-3 `[B * n_v, 2, d_k] x [B * n_v, d_k, d_v]` `jax.lax.dot_general`
@@ -485,3 +517,70 @@ def recurrent_kda(
             state_list.append(state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def recurrent_kda_decode(
+    real_sizes: jax.Array,  # [seq]
+    q_compact: jax.Array,  # [seq, num_kq_heads, 1, 1, kq_head_dim]
+    k_compact: jax.Array,  # [seq, num_kq_heads, 1, 1, kq_head_dim]
+    v_compact: jax.Array,  # [seq, num_v_heads, 1, 1, v_head_dim]
+    b_compact: jax.Array,  # [seq, 1, 1, 1, aligned_num_v_heads]
+    a_compact: jax.Array,  # [seq, num_v_heads, 1, 1, kq_head_dim]
+    load_state: Callable[[int, int], jax.Array],
+    store_state: Callable[[int, int, jax.Array], None],
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """`recurrent_kda` for one token per sequence, one (seq, v head) state at a time.
+
+    A tile's states do not fit in vregs, so `recurrent_kda` round-trips each
+    whole-tile intermediate through VMEM. Here each [kq_head_dim, v_head_dim]
+    state is loaded with `load_state(seq, head)`, updated with the same ops in
+    the same order, and stored with `store_state(seq, head, state)`.
+
+    Returns the output, [seq, 1, num_v_heads, v_head_dim].
+    """
+    assert cfg.chunk_size == 1 and cfg.window_size == 1
+    q, k, v, beta, gating_decay = _recurrent_inputs(
+        real_sizes,
+        q_compact,
+        k_compact,
+        v_compact,
+        b_compact,
+        a_compact,
+        a_log,
+        dt_bias,
+        cfg,
+    )
+
+    q_c = q[:, :, 0]  # [seq, n_kq, 1, d_k]
+    k_c = k[:, :, 0]
+    v_heads = v[:, :, 0]  # [seq, n_v, 1, d_v]
+    beta_heads = beta[:, :, 0]  # [seq, n_v, 1, 1]
+    decay = gating_decay[:, :, 0, :, None]  # [seq, n_v, d_k, 1]
+    qk_dot = jnp.sum(
+        q_c.astype(jnp.float32) * k_c.astype(jnp.float32), axis=-1, keepdims=True
+    )  # [seq, n_kq, 1, 1]
+    k_t = compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2)
+
+    outs = []
+    for seq in range(cfg.seq_tile_size):
+        heads = []
+        for h in range(cfg.num_v_heads):
+            g = h // cfg.v_per_kq_head
+            state = load_state(seq, h) * decay[seq, h]
+            kq = jnp.concat([k_c[seq, g], q_c[seq, g]], axis=0)  # [2, d_k]
+            kq_proj = jax.lax.dot_general(
+                kq,
+                state,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(cfg.dtypes.compute)
+            v_new = beta_heads[seq, h] * (v_heads[seq, h] - kq_proj[:1])
+            heads.append(
+                (kq_proj[1:] + qk_dot[seq, g] * v_new).astype(cfg.dtypes.compute)
+            )
+            store_state(seq, h, state + k_t[seq, g] * v_new)
+        outs.append(jnp.concat(heads, axis=0))  # [n_v, d_v]
+    return jnp.stack(outs, axis=0)[:, None]
