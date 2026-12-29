@@ -15,51 +15,41 @@
 
 from __future__ import annotations
 
+import inspect
+import math
 from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 import torch
+import torch.distributed as dist
+from vllm.distributed import parallel_state
 
+from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+_CACHE_MISS = object()
 _DCP_GRAY_GROUP_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _resolve_dcp_mesh_device_coords(
     raw_devices: Sequence[Any],
-) -> tuple[list[tuple[int, ...] | None], str]:
+) -> tuple[list[tuple[int, int, int]], str]:
     """Resolve physical 3D coords in exact ``raw_devices`` mesh order."""
     n = len(raw_devices)
     if n == 0:
         return [], "empty"
-    direct = [getattr(d, "coords", None) for d in raw_devices]
-    typed_direct: list[tuple[int, ...] | None] = [
-        tuple(int(v) for v in c) for c in direct if c is not None and len(c) == 3
-    ]
-    if len(typed_direct) == n:
-        return typed_direct, "device.coords"
-    dev_ids = [getattr(d, "id", None) for d in raw_devices]
-    int_ids = [int(i) for i in dev_ids if i is not None]
-    if len(int_ids) != n:
-        return [None] * n, "fallback_none"
-    try:
-        from torch_tpu._internal.distributed import tpu_distributed
-
-        gda_fn = getattr(tpu_distributed, "global_device_attributes", None)
-        if callable(gda_fn):
-            attrs = gda_fn()
-            by_id = {
-                int(a.id): tuple(int(v) for v in a.coords)
-                for a in attrs
-                if getattr(a, "coords", None) and len(a.coords) == 3
-            }
-            if all(i in by_id for i in int_ids):
-                return [by_id[i] for i in int_ids], "global_device_attributes"
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("global_device_attributes() lookup failed: %r", exc)
-    return [None] * n, "fallback_none"
+    coords: list[tuple[int, int, int]] = []
+    for idx, dev in enumerate(raw_devices):
+        c = getattr(dev, "coords", None)
+        if c is None or len(c) != 3:
+            raise RuntimeError(
+                "TPU_DCP_GRAY_ORDER requires 3D device.coords on every DCP mesh "
+                f"device; device index {idx} has coords={c!r}."
+            )
+        coords.append((int(c[0]), int(c[1]), int(c[2])))
+    return coords, "device.coords"
 
 
 def compute_dcp_gray_order(
@@ -68,9 +58,9 @@ def compute_dcp_gray_order(
     """Return a 1-hop Hamiltonian cycle permutation for a 2x4 or 2x2 DCP plane.
 
     For 2x4 (DCP=8), orders ``[(0,0),(0,1),(0,2),(0,3),(1,3),(1,2),(1,1),(1,0)]``
-    so XLA's 1D ring cuts 14 hops down to 8 hops. For 2x2 (DCP=4), orders
-    ``[(0,0),(0,1),(1,1),(1,0)]`` (6 -> 4 hops). All cyclic neighbors have
-    Manhattan distance 1.
+    so consecutive ranks sit 1 hop apart (perimeter 8 vs 14 hops in row-major).
+    For 2x2 (DCP=4), orders ``[(0,0),(0,1),(1,1),(1,0)]`` (perimeter 4 vs 6).
+    All cyclic neighbors have Manhattan distance 1.
     """
     n = len(coords)
     if n not in (4, 8):
@@ -83,8 +73,8 @@ def compute_dcp_gray_order(
         if vals != list(range(vals[0], vals[0] + len(vals))):
             return None, f"non-contiguous axis {d}: {vals}"
     extents = (len(axes_vals[0]), len(axes_vals[1]), len(axes_vals[2]))
-    if sorted(extents) not in ([1, 2, 4], [1, 2, 2]):
-        return None, f"unsupported extents {extents}"
+    if sorted(extents) not in ([1, 2, 4], [1, 2, 2]) or math.prod(extents) != n:
+        return None, f"unsupported extents {extents} for n={n}"
     norm = [
         (c[0] - axes_vals[0][0], c[1] - axes_vals[1][0], c[2] - axes_vals[2][0])
         for c in typed
@@ -128,34 +118,29 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
     """
     if group is None or int(group.world_size) not in (4, 8):
         return None
-    import inspect
-
-    import torch.distributed as dist
-    from vllm.distributed import parallel_state
-
-    from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
 
     dcp_size = int(group.world_size)
     mesh = get_or_create_dcp_mesh()
     raw_devices = list(mesh.devices.flat)
     if len(raw_devices) % dcp_size != 0:
+        outcome_key = ("bad_div", dcp_size, len(raw_devices))
+        if outcome_key in _DCP_GRAY_GROUP_CACHE:
+            return _DCP_GRAY_GROUP_CACHE[outcome_key]
         logger.warning(
             "TPU_DCP_GRAY_ORDER skipped: len(raw_devices)=%d not divisible by "
             "dcp_size=%d.",
             len(raw_devices),
             dcp_size,
         )
+        _DCP_GRAY_GROUP_CACHE[outcome_key] = None
         return None
+
     coords, coords_src = _resolve_dcp_mesh_device_coords(raw_devices)
-    if any(c is None or len(c) != 3 for c in coords):
-        logger.warning(
-            "TPU_DCP_GRAY_ORDER skipped: invalid coords (dcp_size=%d, "
-            "coords_src=%s, coords[:4]=%s).",
-            dcp_size,
-            coords_src,
-            coords[:4],
-        )
-        return None
+    cache_key = ("coords", dcp_size, tuple(coords))
+    cached = _DCP_GRAY_GROUP_CACHE.get(cache_key, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cached
+
     lane_size = len(raw_devices) // dcp_size
     gray_groups: list[list[int]] = []
     lane_orders: list[tuple[int, ...]] = []
@@ -171,6 +156,7 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
                 coords_src,
                 sub_coords,
             )
+            _DCP_GRAY_GROUP_CACHE[cache_key] = None
             return None
         base = lane * dcp_size
         gray_groups.append([base + idx for idx in order])
@@ -182,18 +168,15 @@ def get_or_create_dcp_gray_group(group: Any | None) -> Any | None:
             dcp_size,
             coords_src,
         )
+        _DCP_GRAY_GROUP_CACHE[cache_key] = None
         return None
-
-    cache_key = tuple(tuple(g) for g in gray_groups)
-    cached = _DCP_GRAY_GROUP_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
 
     original_new_group = dist.new_group
     if "sort_ranks" not in inspect.signature(original_new_group).parameters:
         logger.warning(
             "TPU_DCP_GRAY_ORDER skipped: torch.distributed.new_group lacks sort_ranks."
         )
+        _DCP_GRAY_GROUP_CACHE[cache_key] = None
         return None
 
     def _new_group_unsorted(*args, **kwargs):

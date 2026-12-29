@@ -19,7 +19,9 @@ the registry can be checked together, including reuse across layers/layouts.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import (
@@ -30,6 +32,11 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu.distributed import dcp_comm
+from vllm_torchtpu.distributed.dcp_comm import (
+    compute_dcp_gray_order,
+    get_or_create_dcp_gray_group,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
@@ -202,30 +209,123 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         impl.initialize_kernel(layer)
 
 
-def test_compute_dcp_gray_order_2x4_and_2x2():
-    from vllm_torchtpu.distributed.dcp_comm import compute_dcp_gray_order
+@pytest.mark.parametrize(
+    "coords,expected",
+    [
+        # 2x4, long axis varies fastest.
+        (
+            [(x, y, 0) for x in range(2) for y in range(4)],
+            (0, 1, 2, 3, 7, 6, 5, 4),
+        ),
+        # 2x4, short axis varies fastest (14 -> 8 hops).
+        (
+            [(x, y, 0) for y in range(4) for x in range(2)],
+            (0, 2, 4, 6, 7, 5, 3, 1),
+        ),
+        # 4x2 (long-axis-first plane).
+        (
+            [(x, y, 0) for x in range(4) for y in range(2)],
+            (0, 2, 4, 6, 7, 5, 3, 1),
+        ),
+        # Extent-1 on x: y x z plane.
+        (
+            [(3, y, z) for y in range(2) for z in range(4)],
+            (0, 1, 2, 3, 7, 6, 5, 4),
+        ),
+        # 2x2 plane.
+        (
+            [(x, y, 1) for x in range(2) for y in range(2)],
+            (0, 1, 3, 2),
+        ),
+        # Sparse 4-device diagonal with bounding extents (2, 4, 1): must skip cleanly.
+        ([(0, 0, 0), (1, 1, 0), (0, 2, 0), (1, 3, 0)], None),
+        # Duplicate chip coordinates (e.g., two cores per chip): skip.
+        ([(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0)], None),
+        # Unsupported degree.
+        ([(0, 0, 0), (1, 0, 0)], None),
+    ],
+)
+def test_compute_dcp_gray_order_layouts(coords, expected):
+    order, reason = compute_dcp_gray_order(coords)
+    assert order == expected, reason
+    if order is not None:
+        n = len(coords)
+        for i in range(n):
+            a, b = coords[order[i]], coords[order[(i + 1) % n]]
+            assert sum(abs(a[d] - b[d]) for d in range(3)) == 1
 
-    coords_2x4 = [(x, y, 0) for x in range(2) for y in range(4)]
-    order8, reason8 = compute_dcp_gray_order(coords_2x4)
-    assert order8 == (0, 1, 2, 3, 7, 6, 5, 4), reason8
-    # Every cyclic pair differs by Manhattan distance 1.
-    for i in range(8):
-        a, b = coords_2x4[order8[i]], coords_2x4[order8[(i + 1) % 8]]
-        assert sum(abs(a[d] - b[d]) for d in range(3)) == 1
 
-    coords_2x2 = [(x, y, 1) for x in range(2) for y in range(2)]
-    order4, reason4 = compute_dcp_gray_order(coords_2x2)
-    assert order4 == (0, 1, 3, 2), reason4
+def test_get_or_create_dcp_gray_group_builds_caches_and_restores(monkeypatch):
+    monkeypatch.setattr(dcp_comm, "_DCP_GRAY_GROUP_CACHE", {})
+    raw_devices = [
+        SimpleNamespace(coords=(x, y, 0))
+        for _lane in range(2)
+        for y in range(2)
+        for x in range(2)
+    ]
+    fake_mesh = SimpleNamespace(devices=np.array(raw_devices, dtype=object))
+    built_calls: list[dict[str, object]] = []
 
-    bad_order, _ = compute_dcp_gray_order([(0, 0, 0), (1, 0, 0)])
-    assert bad_order is None
+    def orig_new_group(ranks=None, backend=None, sort_ranks=True):
+        built_calls.append(
+            {"ranks": list(ranks), "backend": backend, "sort_ranks": sort_ranks}
+        )
+        return SimpleNamespace(ranks=list(ranks))
+
+    monkeypatch.setattr(dcp_comm, "get_or_create_dcp_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(
+        dcp_comm.parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(local_rank=0, device_group=object()),
+    )
+    monkeypatch.setattr(dcp_comm.dist, "get_backend", lambda _g: "tpu")
+    monkeypatch.setattr(dcp_comm.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dcp_comm.dist, "new_group", orig_new_group)
+
+    def fake_init_mpg(groups, local_rank, backend, group_name="dcp"):
+        # Invoke dist.new_group for rank 0's lane to verify sort_ranks=False.
+        pg = dcp_comm.dist.new_group(groups[0], backend=backend)
+        assert built_calls[-1]["sort_ranks"] is False
+        return SimpleNamespace(ranks=pg.ranks, group_name=group_name)
+
+    monkeypatch.setattr(
+        dcp_comm.parallel_state, "init_model_parallel_group", fake_init_mpg
+    )
+
+    grp = SimpleNamespace(world_size=4, rank_in_group=0)
+    pg1 = get_or_create_dcp_gray_group(grp)
+    assert pg1.ranks == [0, 2, 3, 1]
+    assert dcp_comm.dist.new_group is orig_new_group
+    # Cache hit does not rebuild.
+    assert get_or_create_dcp_gray_group(grp) is pg1
+    assert len(built_calls) == 1
+
+    # Missing coords raise so ranks cannot diverge silently.
+    bad_mesh = SimpleNamespace(
+        devices=np.array([SimpleNamespace(coords=None) for _ in range(4)], dtype=object)
+    )
+    monkeypatch.setattr(dcp_comm, "get_or_create_dcp_mesh", lambda: bad_mesh)
+    with pytest.raises(RuntimeError, match="device.coords"):
+        get_or_create_dcp_gray_group(grp)
+
+    # None skip outcome (duplicate coords) is cached and warns once.
+    dup_mesh = SimpleNamespace(
+        devices=np.array(
+            [SimpleNamespace(coords=(0, 0, 0)) for _ in range(4)], dtype=object
+        )
+    )
+    monkeypatch.setattr(dcp_comm, "get_or_create_dcp_mesh", lambda: dup_mesh)
+    monkeypatch.setattr(
+        dcp_comm, "compute_dcp_gray_order", MagicMock(return_value=(None, "dup"))
+    )
+    assert get_or_create_dcp_gray_group(grp) is None
+    assert get_or_create_dcp_gray_group(grp) is None
+    assert dcp_comm.compute_dcp_gray_order.call_count == 1
 
 
 def test_forward_with_dcp_uses_gray_group_when_configured(
     monkeypatch, cpu_vllm_config_context
 ):
-    from vllm_torchtpu.distributed import dcp_comm
-
     calls = []
     dcp_group = SimpleNamespace(
         world_size=4,
@@ -290,9 +390,14 @@ def test_forward_with_dcp_uses_gray_group_when_configured(
         attention, "_build_dcp_kernels", lambda **_kw: (object(), object())
     )
     monkeypatch.setattr(attention, "_get_dcp_group", lambda: dcp_group)
-    monkeypatch.setattr(dcp_comm, "get_or_create_dcp_gray_group", lambda _g: gray_group)
+    monkeypatch.setattr(
+        attention, "_get_or_create_dcp_gray_group", lambda _g: gray_group
+    )
     monkeypatch.setattr(attention.envs, "TPU_DCP_GRAY_ORDER", True)
     impl = _impl()
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
         impl.initialize_kernel(layer)
     assert impl.dcp_gray_group is gray_group
+    out_impl = impl._run_dcp_forward(layer, q, k, k, torch.empty(1), metadata)
+    assert out_impl.shape == q.shape
+    assert calls[-2:] == ["gray_ag", ("rs", True)]

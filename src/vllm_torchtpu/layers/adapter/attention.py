@@ -58,6 +58,9 @@ from vllm_torchtpu.distributed.dcp import (
     get_or_create_dcp_mesh,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
+from vllm_torchtpu.distributed.dcp_comm import (
+    get_or_create_dcp_gray_group as _get_or_create_dcp_gray_group,
+)
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -1060,6 +1063,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        self.dcp_gray_group: Any | None = None
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1455,7 +1459,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
-            gray_group=getattr(self, "dcp_gray_group", None),
+            gray_group=self.dcp_gray_group,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1699,11 +1703,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.dcp_rank = int(dcp_group.rank_in_group)
                 self.dcp_gray_group = None
                 if envs.TPU_DCP_GRAY_ORDER:
-                    from vllm_torchtpu.distributed.dcp_comm import (
-                        get_or_create_dcp_gray_group,
-                    )
-
-                    self.dcp_gray_group = get_or_create_dcp_gray_group(dcp_group)
+                    self.dcp_gray_group = _get_or_create_dcp_gray_group(dcp_group)
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,

@@ -322,6 +322,8 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
+    # query_across_dcp follows comm_group's rank order; safe because all
+    # gathered Q heads share one KV head.
     query_across_dcp = comm_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (

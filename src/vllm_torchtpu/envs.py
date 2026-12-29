@@ -489,8 +489,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # faster. Only the backbone uses the all-to-all; the MTP drafter, traced
     # once for every bucket, always takes the reduce-scatter.
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 64),
-    # Opt-in pure-XLA snake/Gray-code DCP collective group ordering
-    # (2x4 DCP=8: 14->8 hops; 2x2 DCP=4: 6->4 hops; default off).
+    # Opt-in Gray-code collective ordering for stock GQA attention
+    # (forward_with_dcp) at DCP=4 (2x2) or DCP=8 (2x4) on single-core physical
+    # planes (pp=1). Skipped with warning on unsupported shapes or dual-core
+    # duplicate coords; MLA and drafter DCP paths keep the rank-ordered group.
     "TPU_DCP_GRAY_ORDER": env_bool("TPU_DCP_GRAY_ORDER", default=False),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
