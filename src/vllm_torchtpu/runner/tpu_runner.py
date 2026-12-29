@@ -11026,18 +11026,12 @@ class TPUModelRunner(GPUModelRunner):
         return self.model.compute_logits(hidden_states)
 
     def _distributed_sampling_step_eligible(self) -> bool:
-        logprobs_mode = (
-            getattr(
-                getattr(self, "model_config", None), "logprobs_mode", "raw_logprobs"
-            )
-            or "raw_logprobs"
-        )
         return (
             self._distributed_sampling_owner is not None
             and distributed_sampling.step_eligible(
                 self.input_batch,
                 self.requests,
-                logprobs_mode=logprobs_mode,
+                logprobs_mode=self.model_config.logprobs_mode,
             )
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (

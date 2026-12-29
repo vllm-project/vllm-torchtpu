@@ -1002,6 +1002,7 @@ def test_runner_distributed_sampling_step_gating():
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = object()
     runner.vocab_size = 100000
+    runner.model_config = SimpleNamespace(logprobs_mode="raw_logprobs")
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
     runner._thinking_budget = None
@@ -1010,6 +1011,19 @@ def test_runner_distributed_sampling_step_gating():
     runner.input_batch = ib_ok
     runner.requests = reqs_ok
     assert runner._distributed_sampling_step_eligible()
+
+    # Non-raw_logprobs modes must disable sharded logprobs=0 through the runner.
+    ib_lp0, reqs_lp0 = _make_batch(
+        SamplingParams(temperature=1.0, top_k=32, top_p=0.95), max_num_logprobs=0
+    )
+    runner.input_batch = ib_lp0
+    runner.requests = reqs_lp0
+    assert runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    assert not runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "raw_logprobs"
+    runner.input_batch = ib_ok
+    runner.requests = reqs_ok
 
     # Preempted thinking-budget request not in input_batch does not block step.
     runner._thinking_budget = SimpleNamespace(requests={"preempted_req": 100})
@@ -1177,7 +1191,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _pp_pending_kv_save_nan_check=None,
         execute_model_state=None,
         _update_states=lambda _so: None,
-        model_config=SimpleNamespace(max_logprobs=5),
+        model_config=SimpleNamespace(max_logprobs=5, logprobs_mode="raw_logprobs"),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),

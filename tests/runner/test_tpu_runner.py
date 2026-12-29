@@ -4904,7 +4904,9 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             logits_list,
             num_reqs_list,
             scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
-            model_config=SimpleNamespace(max_logprobs=max_logprobs),
+            model_config=SimpleNamespace(
+                max_logprobs=5 if max_logprobs == 0 else max_logprobs
+            ),
             # Temperature 0: every row samples its argmax, whatever the noise.
             _build_padded_sampling_params=lambda start, end, logits: (
                 torch.zeros((logits.shape[0], 1)),
