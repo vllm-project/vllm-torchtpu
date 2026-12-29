@@ -49,6 +49,12 @@ spare slots holding replicas of hot experts:
     the slot table is `replica_cap = EP` wide so a re-layout can give an
     expert more copies without changing a shape.
 
+A layer whose static layout is a pure permutation (one copy of every expert,
+no spare slot) can instead be ROUTER-ORDERED, inside `router_ordered_layouts`:
+the model permutes its router's output rows (gate weight, score bias, hash
+table values) into slot order as they load (`router_order`), so the router
+scores slot ids directly and no slot table is consulted in the forward.
+
 What follows from a placed layer, all decided at load:
   * the layer's expert map puts expert `ranks[r][j]` in slot j of rank r, so
     vLLM's weight loader and the fetch-time expert filter load exactly those
@@ -68,6 +74,7 @@ with the `slots` field and the drafter group added; the dynamic state is
 #2523's.
 """
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -101,6 +108,10 @@ DEFAULT_STAGING = 2
 EXPERT_SLOT_ATTR = "_tpu_expert_slot"
 # The layer attribute naming its (group, layer index) under the layout.
 LAYOUT_KEY_ATTR = "_tpu_layout_key"
+# The layer attribute a router-ordered layer's slot order is registered under.
+ROUTER_ORDER_ATTR = "_tpu_router_order"
+# Set while a model that permutes its routers builds its MoE layers.
+_ROUTER_ORDERED = threading.local()
 
 # (group, layer index) -> the placed layer module, for the dynamic re-layout
 # (its tables to install, its weights to move). Modules live as long as the
@@ -329,6 +340,9 @@ def _load(path: str) -> Placement:
     return _read_once(path)[1]
 
 
+# The layout value that selects the checkpoint's contiguous expert blocks.
+CONTIGUOUS = "contiguous"
+
 # Layouts shipped with the package, by name (a file stem in this directory).
 PLACEMENT_DIR = os.path.join(os.path.dirname(__file__), "expert_placements")
 
@@ -363,17 +377,24 @@ def configured_value(vllm_config=None) -> str | None:
         except Exception:  # noqa: BLE001 - outside any served model
             vllm_config = None
     additional = getattr(vllm_config, "additional_config", None)
+    value = None
     if isinstance(additional, dict):
         policy = additional.get("deepseek_v41")
         if isinstance(policy, dict) and policy.get("expert_layout"):
-            return str(policy["expert_layout"])
-    return envs.TPU_EXPERT_PLACEMENT or None
+            value = str(policy["expert_layout"])
+    value = value or envs.TPU_EXPERT_PLACEMENT or None
+    return None if value == CONTIGUOUS else value
 
 
 def content_hash(vllm_config=None) -> str | None:
     """The static layout file's content digest for the compile cache key."""
     value = configured_value(vllm_config)
     return _digest(resolve(value)) if value else None
+
+
+def load_layout(value: str) -> Placement:
+    """The layout a shipped name, a path or a gs:// URI selects."""
+    return _load(resolve(value))
 
 
 def static_placement(vllm_config=None) -> Placement | None:
@@ -498,7 +519,7 @@ def apply_to_layer(layer) -> bool:
     """
     import torch
 
-    if expert_slot_table(layer) is not None:
+    if expert_slot_table(layer) is not None or router_order(layer) is not None:
         return True
     group_name, base = _runner_group()
     layer_idx = layer_index(layer.layer_name)
@@ -581,11 +602,21 @@ def apply_to_layer(layer) -> bool:
     if moe_config is not None and hasattr(moe_config, "num_local_experts"):
         moe_config.num_local_experts = group.slots
     layer.update_expert_map_info()
-    layer.register_buffer(
-        EXPERT_SLOT_ATTR,
-        torch.tensor(group.slot_table(layer_idx), dtype=torch.int32, device=device),
-        persistent=False,
+    router_ordered = (
+        not dynamic
+        and getattr(_ROUTER_ORDERED, "on", False)
+        and group.slots * shards == experts
     )
+    if router_ordered:
+        # Slot r * slots + j holds expert ranks[r][j]: the model's router rows
+        # are permuted into this order at load, so ids need no mapping.
+        setattr(layer, ROUTER_ORDER_ATTR, tuple(e for held in ranks for e in held))
+    else:
+        layer.register_buffer(
+            EXPERT_SLOT_ATTR,
+            torch.tensor(group.slot_table(layer_idx), dtype=torch.int32, device=device),
+            persistent=False,
+        )
     setattr(layer, LAYOUT_KEY_ATTR, key)
     with _LOCK:
         _LAYER_MODULES[key] = layer
@@ -594,7 +625,9 @@ def apply_to_layer(layer) -> bool:
         "Expert layout applied (%s group, %s%s): rank %d of %d, %d slots per "
         "rank (%d active + %d staging); first placed layer holds %s",
         group_name,
-        "dynamic EPLB" if dynamic else "static",
+        "dynamic EPLB"
+        if dynamic
+        else ("static, router-ordered" if router_ordered else "static"),
         f", initial layout {configured_value()}" if static_ranks is not None else "",
         rank,
         group.shards,
@@ -609,6 +642,25 @@ def apply_to_layer(layer) -> bool:
 def expert_slot_table(layer):
     """The [experts, replicas] i32 slot table of a placed layer, or None."""
     return getattr(layer, EXPERT_SLOT_ATTR, None)
+
+
+@contextlib.contextmanager
+def router_ordered_layouts():
+    """Layers placed inside this context by a pure-permutation static layout
+    are router-ordered (module docstring): the caller must permute each such
+    layer's router rows into `router_order` as the weights load."""
+    previous = getattr(_ROUTER_ORDERED, "on", False)
+    _ROUTER_ORDERED.on = True
+    try:
+        yield
+    finally:
+        _ROUTER_ORDERED.on = previous
+
+
+def router_order(layer) -> tuple[int, ...] | None:
+    """The expert each slot r * slots + j of a router-ordered layer holds, or
+    None for a layer that is not router-ordered."""
+    return getattr(layer, ROUTER_ORDER_ATTR, None)
 
 
 def applied_layers() -> dict[tuple[str, int], object]:

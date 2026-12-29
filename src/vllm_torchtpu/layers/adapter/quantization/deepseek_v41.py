@@ -1,13 +1,17 @@
 """V4.1 model bindings for the shared DeepSeek V4 TPU quantization path."""
 
+import contextlib
 from typing import TYPE_CHECKING
 
+import torch
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.nvidia import model as v4_upstream
 from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
 
+from vllm_torchtpu import expert_placement
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
     VllmDeepseekV4Fp8Config,
 )
@@ -63,12 +67,36 @@ class DeepseekV41MoE(DeepseekV4MoE):
             options["apply_routed_scale_to_output"] = True
             return factory(**options)
 
-        with device_hooks(
-            v4_upstream,
-            DeepseekV4MLP=DeepseekV4MLP,
-            FusedMoEFactory=v4_factory,
+        from vllm_torchtpu.models.vllm.deepseek_v41.config import (
+            DeepseekV41Config,
+            MoEBackend,
+        )
+
+        # The fused EP op is the only routing path of a fused_ep_w4a8 layer
+        # (create_mxfp4_moe_method refuses the layer otherwise), and it takes
+        # the router's ids as slot ids: a permutation layout can then be
+        # applied by permuting the router rows, with no slot table.
+        router_ordered = (
+            isinstance(getattr(vllm_config, "additional_config", None), dict)
+            and DeepseekV41Config.from_vllm_config(vllm_config).moe
+            == MoEBackend.FUSED_EP_W4A8
+        )
+        with (
+            device_hooks(
+                v4_upstream,
+                DeepseekV4MLP=DeepseekV4MLP,
+                FusedMoEFactory=v4_factory,
+            ),
+            expert_placement.router_ordered_layouts()
+            if router_ordered
+            else contextlib.nullcontext(),
         ):
             super().__init__(vllm_config, *args, **kwargs)
+        order = expert_placement.router_order(self.experts.routed_experts)
+        if order is not None:
+            # From here on the router's ids are slot ids; whatever reports
+            # routed experts maps them back through `order`.
+            permute_router_at_load(self.gate, order)
         # Only upstream's router gets bias_vl; mirror it onto the experts for
         # `VllmDeepseekV4Mxfp4MoEMethod`, which builds the per-token score
         # bias for both MoE backends, as DeepseekV4MoE does with its hash
@@ -104,3 +132,34 @@ class DeepseekV41MoE(DeepseekV4MoE):
             # but passes input_ids through as this rank's shard.
             input_ids = get_ep_group().all_gather(input_ids, dim=0)
         return super().forward(hidden_states, input_ids, mega_gate_metadata)
+
+
+def permute_router_at_load(gate, order) -> None:
+    """Load `gate`'s router rows in slot order: row s of the weight and of
+    the score biases is expert order[s]'s, and a hash table's expert ids
+    become the slots holding them (expert_placement.router_order).
+
+    The router's scores are then the unplaced router's, permuted, so top-k
+    picks the same experts (up to exact score ties), with the same weights
+    and in the same order, and the fused EP op reads each id as a slot."""
+    if sorted(order) != list(range(len(order))):
+        raise ValueError("a router order must hold every expert exactly once")
+    index = torch.tensor(order, dtype=torch.long)
+    slot_of = torch.empty_like(index)
+    slot_of[index] = torch.arange(len(order))
+
+    def wrap(param, transform) -> None:
+        loader = getattr(param, "weight_loader", default_weight_loader)
+
+        def permuted_loader(param, loaded_weight, *args, **kwargs):
+            return loader(param, transform(loaded_weight), *args, **kwargs)
+
+        param.weight_loader = permuted_loader
+
+    for name in ("weight", "e_score_correction_bias", "bias_vl"):
+        param = getattr(gate, name, None)
+        if param is not None:
+            wrap(param, lambda w: w.index_select(0, index.to(w.device)))
+    tid2eid = getattr(gate, "tid2eid", None)
+    if tid2eid is not None:
+        wrap(tid2eid, lambda ids: slot_of.to(ids.device)[ids.long()].to(ids.dtype))
