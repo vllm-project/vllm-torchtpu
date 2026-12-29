@@ -2468,7 +2468,7 @@ class TestTpuArtifactStore:
         ("peer_replay", "store"),
         [("1", False), ("0", True)],
     )
-    def test_compile_try_local_checks_fingerprint_for_rank_independent_graph(
+    def test_compile_local_replay_checks_fingerprint_for_rank_independent_graph(
         self, tmp_path, monkeypatch, peer_replay, store
     ):
         """With peer replay or tpu_artifact_store enabled, compile() rejects

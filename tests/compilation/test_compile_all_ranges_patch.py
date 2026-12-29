@@ -1309,15 +1309,7 @@ def test_deferred_saves_each_unique_compiler_manager_once(
         _make_backend(cm1, 1, 0, 32),
         _make_backend(cm_stale_tail, 2, 0, 64),
     ]
-    pre_case2 = shape_variants.snapshot_compiler_managers(backends_case2)
-    for b in backends_case2:
-        for e in b.range_entries.values():
-            b.vllm_backend.compiler_manager.compile(
-                b.graph, [], {}, e.compile_range, compile_range=e.compile_range
-            )
-    shape_variants.persist_compiler_managers(
-        backends_case2, pre_compile_caches=pre_case2
-    )
+    shape_variants._deferred_compiler(backends_case2)
     assert len(saved_payloads) == 1
     assert saved_payloads[0][0] == "trace1"
     assert saved_payloads[0][1] == {

@@ -843,17 +843,17 @@ def snapshot_compiler_managers(
 
 def persist_compiler_managers(
     backends: Iterable[Any],
-    pre_compile_caches: Mapping[int, Mapping[Any, Any]] | None = None,
+    pre_compile_caches: Mapping[int, Mapping[Any, Any]],
 ) -> None:
     """Persist ``vllm_compile_cache.py`` after deferred precompiles.
 
     Under ``TPU_PRECOMPILE_TRACE_FIRST``, ``VllmBackend.__call__`` saves each
     manager while entries are still deferred placeholders, so
     ``vllm_compile_cache.py`` is never written. Deduplicates managers and saves
-    once per updated ``cache_file_path``. When ``pre_compile_caches`` is
-    provided, applies only entries added or updated during deferred compile on
-    top of the preloaded baseline so multiple updated trace managers never
-    overwrite each other's new keys with stale preloaded values.
+    once per updated ``cache_file_path``. Applies only entries added or updated
+    during deferred compile on top of the pre-compile ``pre_compile_caches``
+    baseline so multiple updated trace managers never overwrite each other's
+    new keys with stale preloaded values.
     """
     unique_managers: list[Any] = []
     seen_managers: set[int] = set()
@@ -872,18 +872,13 @@ def persist_compiler_managers(
         if not updated:
             continue
         merged: dict[Any, Any] = {}
-        if pre_compile_caches is not None:
-            for cm in cms:
-                merged.update(pre_compile_caches.get(id(cm), cm.cache))
-            for cm in updated:
-                before = pre_compile_caches.get(id(cm), {})
-                for k, v in cm.cache.items():
-                    if k not in before or before[k] != v:
-                        merged[k] = v
-        else:
-            not_updated = [cm for cm in cms if not cm.is_cache_updated]
-            for cm in (*not_updated, *updated):
-                merged.update(cm.cache)
+        for cm in cms:
+            merged.update(pre_compile_caches[id(cm)])
+        for cm in updated:
+            before = pre_compile_caches[id(cm)]
+            for k, v in cm.cache.items():
+                if k not in before or before[k] != v:
+                    merged[k] = v
         target = updated[-1]
         target.cache = merged
         target.save_to_file()
