@@ -32,6 +32,12 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
 )
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+    ragged_gather_reduce as ragged_gather_reduce_v3,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+    token_block_alignment,
+)
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
     ragged_gather_v2 as _ragged_gather_v2_blocks,
 )
@@ -58,12 +64,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.moe_onehot_bo
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
-)
-from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gather_reduce_v3 import (
-    ragged_gather_reduce as ragged_gather_reduce_v3,
-)
-from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gather_reduce_v3 import (
-    token_block_alignment,
 )
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gather_v2_even import (
     ragged_gather_v2 as _ragged_gather_v2_even,
@@ -100,11 +100,6 @@ ragged_gather_v2 = (
 # RAGGED_GATHER_REDUCE_VERSION=v3 to select the destination-major kernel for EP.
 # The non-EP combine in moe_gmm selects that kernel directly.
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
-_V3_PAYLOAD_SORT = (
-    envs.TPU_MOE_V3_PAYLOAD_SORT and envs.RAGGED_GATHER_REDUCE_VERSION == "v3"
-)
-if _V3_PAYLOAD_SORT:
-    ragged_gather_reduce = functools.partial(ragged_gather_reduce_v3, payload_sort=True)
 _FLAT_ROUTING_MIN_TOKENS = envs.TPU_MOE_FLAT_ROUTING_MIN_TOKENS
 # Skip padded rows (skip_padded_tokens) only in batches of at least this many
 # routes (T * top_k). Below it the rows still run, so the grouped matmul and the
@@ -112,11 +107,9 @@ _FLAT_ROUTING_MIN_TOKENS = envs.TPU_MOE_FLAT_ROUTING_MIN_TOKENS
 # out bitwise identical; their zero routing weights only drop them from the
 # combine. 0 = skip at every size.
 _SKIP_PADDED_MIN_ROUTES = envs.TPU_MOE_SKIP_PADDED_MIN_ROUTES
-if _V3_PAYLOAD_SORT or _FLAT_ROUTING_MIN_TOKENS:
+if _FLAT_ROUTING_MIN_TOKENS:
     logger.info(
-        "MoE row movement: "
-        "TPU_MOE_V3_PAYLOAD_SORT=%d TPU_MOE_FLAT_ROUTING_MIN_TOKENS=%d",
-        int(_V3_PAYLOAD_SORT),
+        "MoE row movement: TPU_MOE_FLAT_ROUTING_MIN_TOKENS=%d",
         _FLAT_ROUTING_MIN_TOKENS,
     )
 

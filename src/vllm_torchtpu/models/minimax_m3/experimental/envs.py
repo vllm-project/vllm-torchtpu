@@ -539,7 +539,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS": env_nonnegative_int(
         "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS", 0
     ),
-    "TPU_MOE_V3_PAYLOAD_SORT": env_bool("TPU_MOE_V3_PAYLOAD_SORT"),
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
     # Raiden host-store tuning (the served reference's env flags): the config
     # hook copies them into the Raiden connector's extra config
