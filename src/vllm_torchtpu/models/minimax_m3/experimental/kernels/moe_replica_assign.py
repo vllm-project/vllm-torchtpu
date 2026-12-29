@@ -40,8 +40,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs
-
 # Routes (T * top_k) above which the kernel is not used (SMEM budget; larger
 # batches are compute bound, where whole-expert moves are the wrong lever).
 MAX_ROUTES = 2048
@@ -641,10 +639,9 @@ def replica_assign(
     ``copies[e]`` lists the physical slot ids holding logical expert ``e``:
     column 0 is the native copy, further columns replicas, ``-1`` for none.
     Physical id ``p`` lives on rank ``p // slots``. Above ``MAX_ROUTES``
-    routes the native copies are used (no replicas); with
-    TPU_MOE_REPLICA_ASSIGN_MOVES computed as ``moe_redundant``'s linear layout
-    places them (``E // ep`` native experts per rank, rank-major), else read
-    from ``copies`` column 0.
+    routes the native copies are used (no replicas), read from ``copies``
+    column 0. (With TPU_MOE_REPLICA_ASSIGN_MOVES, `moe_redundant.to_physical`
+    takes `replica_moves` and never reaches this function.)
 
     refine > 0: after the greedy pass, up to that many rounds of moves that
     lower the busiest rank's load (`_refine`; TPU kernel only, the jnp
@@ -656,11 +653,7 @@ def replica_assign(
     copies = copies.astype(jnp.int32)
     n = num_tokens * topk
     if n > MAX_ROUTES or c < 2:
-        if envs.TPU_MOE_REPLICA_ASSIGN_MOVES:
-            # Native copies by arithmetic: a table gather over every route of
-            # a prefill step costs more than the remap itself.
-            return _native(ids, local=num_experts // ep, slots=slots)
-        # Without TPU_MOE_REPLICA_ASSIGN_MOVES: column 0 of the copy table.
+        # Native copies: column 0 of the copy table.
         return jnp.where(ids >= 0, copies[:, 0][jnp.maximum(ids, 0)], -1)
     if jax.default_backend() != "tpu" and not interpret:
         return _reference(ids.reshape(-1), copies, ep=ep, slots=slots).reshape(
