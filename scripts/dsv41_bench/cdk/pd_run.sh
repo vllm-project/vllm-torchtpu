@@ -69,13 +69,18 @@ prefix() {  # prefix <job>: output prefix of its newest ready pod (a reclaimed p
   gcloud storage ls -l "gs://cloud-devkit/jobs/$1/outputs/**/ready" 2>/dev/null \
     | awk '$3 ~ /^gs:/{print $2, $3}' | sort | tail -1 | awk '{sub(/\/ready$/, "", $2); print $2}' || true
 }
-ready() {  # ready <job>: wait <= 60 min for the pod
-  local p; for _ in $(seq 360); do p=$(prefix "$1"); [[ -n $p ]] && { echo "$p"; return; }; sleep 10; done
-  log "workbench $1 not ready after 60 min" >&2; exit 1
+ready() {  # ready <job>: wait for its pod, <= 180 min with the time in the cluster queue, while the job lives
+  local i p; for i in $(seq 1080); do
+    p=$(prefix "$1"); [[ -n $p ]] && { echo "$p"; return; }
+    (( i % 6 )) || [[ -z $(ended "$1") ]] || break
+    sleep 10
+  done
+  log "workbench $1 ended or not ready after 180 min" >&2; exit 1
 }
 is_d16() { [[ $D_TOPO == dp16 && " ${ds[*]} " == *" $1 "* ]]; }  # is_d16 <job>: a v7x-16 D
 inbox() {  # inbox <job>: where its pods take tasks (a v7x-16's two pods share the job's)
-  if is_d16 "$1"; then echo "gs://cloud-devkit/jobs/$1/inbox"; else echo "$(ready "$1")/inbox"; fi
+  local p; if is_d16 "$1"; then p="gs://cloud-devkit/jobs/$1"; else p=$(ready "$1") || exit 1; fi
+  echo "$p/inbox"
 }
 queued_after() {  # queued_after <job>: another run's task waits or runs there (sent or started, no rc, not cancelled)
   gcloud storage ls "gs://cloud-devkit/jobs/$1/**" 2>/dev/null | awk -v own="$name-" '
