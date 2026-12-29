@@ -24,11 +24,13 @@ import pytest
 import torch
 
 import vllm_torchtpu.megakernel.adapter.guards as guards_mod
+from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.kv_transfer import connector_names
 from vllm_torchtpu.megakernel.adapter import testing
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
 from vllm_torchtpu.megakernel.adapter.plugin import RunnerView
 from vllm_torchtpu.megakernel.core.runtime.contract import TpuMonoSpec
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 
 _QWEN_CAPS = frozenset({"spec_decode", "mrope", "prefix_caching", "kv_offload"})
 
@@ -157,6 +159,11 @@ def test_kv_connector_names_share_one_helper() -> None:
         ({"enable_eplb": True}, "eplb_dynamic_unsupported", "eplb_dynamic"),
         ({"supports_mm_inputs": True}, "multimodal_inputs", "multimodal"),
         ({"lora_config": object()}, "lora_enabled", "lora"),
+        (
+            {"return_routed_experts": True},
+            "routed_experts_unsupported",
+            "routed_experts",
+        ),
     ],
 )
 def test_undeclared_feature_is_a_named_decline(
@@ -166,6 +173,48 @@ def test_undeclared_feature_is_a_named_decline(
     res = _check(runner)
     assert res is not None and res.code == code and res.message
     assert _check(runner, features={cap}) is None
+
+
+def test_routing_counts_decline_at_startup(tmp_path: Any) -> None:
+    """Routing counts are taken in the stock MoE layers, which a megakernel
+    step skips, so the megakernel declines whatever the spec declares."""
+    runner = testing.fake_runner()
+    assert _check(runner, features=_QWEN_CAPS) is None
+    runner.vllm_config.additional_config[MOE_ROUTING_COUNTS_DIR_KEY] = str(tmp_path)
+    res = _check(runner, features=_QWEN_CAPS)
+    assert res is not None and res.code == "routing_counts_unsupported"
+    assert MOE_ROUTING_COUNTS_DIR_KEY in res.message
+
+
+def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
+    """A runner whose `forward_model` doesn't hand steps to the megakernel
+    (`megakernel_forward=False`, e.g. a subclass overriding it) declines whatever
+    the spec declares, before `create` builds anything."""
+    runner = testing.fake_runner(megakernel_forward=False)
+    res = _check(runner, features=_QWEN_CAPS)
+    assert res is not None and res.code == "runner_forward_unsupported"
+    assert "never reaches the megakernel" in res.message
+    assert _check(testing.fake_runner(), features=_QWEN_CAPS) is None
+
+
+class _ModelOwnedHooks(ModelHooks):
+    """A model directory's registered runner hooks."""
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"model_adapter": object()}, {"model_hooks": _ModelOwnedHooks()}],
+)
+def test_a_model_adapter_declines_at_startup(extra: dict[str, Any]) -> None:
+    """A model with a registered adapter or runner hooks owns its runner path
+    (its steps carry model kwargs the megakernel declines), so the megakernel
+    declines at startup whatever the spec declares; the no-op base
+    `ModelHooks` (no registration) does not."""
+    res = _check(testing.fake_runner(**extra), features=_QWEN_CAPS)
+    assert res is not None and res.code == "model_adapter_unsupported"
+    assert "model adapter" in res.message
+    no_hooks = testing.fake_runner(model_hooks=ModelHooks())
+    assert _check(no_hooks, features=_QWEN_CAPS) is None
 
 
 @pytest.mark.parametrize(

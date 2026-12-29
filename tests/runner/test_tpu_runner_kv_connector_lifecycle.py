@@ -77,6 +77,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
+        _trace_replay=None,
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],
@@ -93,6 +94,8 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=1,
             req_ids=["r0"],
             req_id_to_index={"r0": 0},
@@ -139,6 +142,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

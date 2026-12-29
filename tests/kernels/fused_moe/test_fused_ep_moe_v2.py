@@ -749,6 +749,133 @@ def test_256_row_tiles_track_the_128_row_build(
     np.testing.assert_array_equal(np.asarray(outs[256]), np.asarray(outs[128]))
 
 
+@pytest.mark.parametrize(
+    "tokens,want",
+    [
+        # topk 4 of 32 experts: 2560 tokens fill each expert to 320 rows, the
+        # cutoff; 256 tokens to 32, well under it.
+        pytest.param(2560, 256, id="at_cutoff"),
+        pytest.param(256, 128, id="below_cutoff"),
+    ],
+)
+def test_the_step_tile_rule_reaches_the_kernel(monkeypatch, tokens, want):
+    """With capacity=None the layer picks the tile height per step
+    (host.step_tile_rows) and builds that height.
+
+    CI has no TPU8i lane, so the validated chip set is patched to this chip.
+    The taller build is checked to reproduce the 128-row build exactly, as
+    test_256_row_tiles_track_the_128_row_build finds it does.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        host, "PREFILL_TILE_CHIPS", frozenset({pltpu.get_tpu_info().chip_version})
+    )
+    mesh = _mesh()
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        90,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh, 91, tokens=tokens, hidden=SMALL["hidden"], e_total=SMALL["e_total"]
+    )
+    args = (x, w1, w2, w1_scale, w2_scale, gating)
+    outs, names = {}, {}
+    for capacity in (None, 128):
+
+        def run(*a, capacity=capacity):
+            return fused_ep_moe_v2(
+                *a,
+                topk=SMALL["topk"],
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                weight_format=WeightFormat.FP8,
+                sharded_plan=True,
+            )
+
+        names[capacity] = set(
+            re.findall(
+                r"fused_ep_moe_v2[A-Za-z0-9_]*?_c(\d+)_nb\d+",
+                jax.jit(run).lower(*args).as_text(),
+            )
+        )
+        outs[capacity] = run(*args)
+    assert names == {None: {str(want)}, 128: {"128"}}, names
+    np.testing.assert_array_equal(np.asarray(outs[None]), np.asarray(outs[128]))
+
+
+@pytest.mark.parametrize(
+    "rows,want",
+    [
+        # Each TP pair holds the same tokens, so the step is half the input
+        # rows. With topk 4 of 32 experts, 2,560 rows would reach the cutoff
+        # (320 rows per expert) counted before the split, and 5,120 reach it
+        # after.
+        pytest.param(2560, 128, id="cutoff_before_split_only"),
+        pytest.param(5120, 256, id="cutoff_after_split"),
+    ],
+)
+def test_the_step_tile_rule_counts_the_step_after_the_replica_split(
+    monkeypatch, rows, want
+):
+    """The tile height follows the step as the layer counts it, after the
+    token replica split (the DP x TP layout, where each TP pair holds its
+    engine's tokens twice), not the input rows."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        host, "PREFILL_TILE_CHIPS", frozenset({pltpu.get_tpu_info().chip_version})
+    )
+    mesh = _mesh()
+    (axis,) = mesh.axis_names
+    pairs = tuple((2 * i, 2 * i + 1) for i in range(EP // 2))
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        92,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    # Both devices of a pair hold the same rows, as the adapter's TP pairs do.
+    rng = np.random.default_rng(93)
+    per_device = rows // EP
+    x = rng.standard_normal((EP // 2, per_device, SMALL["hidden"])) / 10
+    gating = rng.standard_normal((EP // 2, per_device, SMALL["e_total"]))
+    shard = NamedSharding(mesh, P(axis))
+    x = jax.device_put(
+        jnp.asarray(np.repeat(x, 2, axis=0).reshape(rows, -1), jnp.bfloat16), shard
+    )
+    gating = jax.device_put(
+        jnp.asarray(np.repeat(gating, 2, axis=0).reshape(rows, -1), jnp.float32),
+        shard,
+    )
+
+    def run(*a):
+        return fused_ep_moe_v2(
+            *a,
+            topk=SMALL["topk"],
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            sharded_plan=True,
+            token_replica_groups=pairs,
+        )
+
+    names = set(
+        re.findall(
+            r"fused_ep_moe_v2[A-Za-z0-9_]*?_c(\d+)_nb\d+",
+            jax.jit(run).lower(x, w1, w2, w1_scale, w2_scale, gating).as_text(),
+        )
+    )
+    assert names == {str(want)}, names
+
+
 @pytest.mark.parametrize("sharded_plan", [False, True], ids=["replicated", "sharded"])
 @pytest.mark.parametrize(
     "shape,shared_weights",
@@ -1067,6 +1194,56 @@ def test_slab_run_copy_and_sort_lookup_are_bit_exact(
     jax.clear_caches()
     assert has_copy == {False: False, True: True}, has_copy
     np.testing.assert_array_equal(outs[True], outs[False])
+
+
+@pytest.mark.parametrize(
+    "t_local", [kernel.COMBINE_MIN_TOKENS, 2 * kernel.COMBINE_MIN_TOKENS]
+)
+@pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
+def test_pallas_combine_landed_matches_row_dma_path_on_chip(
+    monkeypatch, wire_dtype, t_local
+):
+    """`build_combine_kernel(landed=True)` lowers through Mosaic and gives the
+    default per-row DMA combine's output bit for bit at a production-like
+    shape (hidden 4096, topk 10), for FP8 and bf16 wire rows. 512 tokens run
+    past COMBINE_PARITIES steps, so the out-buffer wait and the reuse of an
+    output parity run too."""
+    topk, lane_blocks = 10, 32
+    hidden = lane_blocks * 128
+    recv_rows = t_local * topk + 256
+    rng = np.random.default_rng(0)
+    with jax.default_device(jax.devices()[0]):
+        arrivals = jnp.asarray(
+            rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
+        ).astype(wire_dtype)
+        pos = jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), dtype=jnp.int32)
+        coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+        args = dict(
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=wire_dtype,
+            out_dtype=jnp.bfloat16,
+        )
+        names = []
+        pallas_call = kernel.pl.pallas_call
+
+        def recording_pallas_call(*a, **kw):
+            names.append(kw.get("name", ""))
+            return pallas_call(*a, **kw)
+
+        monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
+        default_fn = kernel._build_combine_kernel(**args)
+        landed_fn = kernel._build_combine_kernel(**args, landed=True)
+        default = np.asarray(default_fn(arrivals, coef, pos), dtype=np.float32)
+        landed = np.asarray(landed_fn(arrivals, coef, pos), dtype=np.float32)
+    # The arrival buffer fits in VMEM here, so the landed kernel really ran.
+    assert any(n.startswith("moe_v2_combine_landed_") for n in names), names
+    np.testing.assert_array_equal(landed, default)
+    rows = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
+    expected = (rows[np.asarray(pos)] * np.asarray(coef)[..., None]).sum(axis=1)
+    np.testing.assert_allclose(default, expected, rtol=2e-2, atol=1e-1)
 
 
 @pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])

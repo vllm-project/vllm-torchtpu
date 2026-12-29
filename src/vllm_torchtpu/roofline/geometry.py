@@ -827,6 +827,25 @@ _ROUTED_EXPERTS_PER_TOKEN_KEYS: tuple[str, ...] = (
 )
 
 
+def config_has_routed_experts(config: Mapping[str, object] | None) -> bool:
+    """Return whether an HF config declares routed experts.
+
+    Args:
+        config: HuggingFace config dict, or None when no config is loaded.
+
+    Returns:
+        True when the text config (or the top-level config when there is no
+        text config) sets a positive routed-expert count, and True with no
+        config so callers keep both dense and expert roles by default.
+    """
+    if config is None:
+        return True
+    text_config = config.get("text_config")
+    scope = text_config if isinstance(text_config, Mapping) else config
+    num_experts, _, _, _, _ = _resolve_moe_dimensions(scope)
+    return num_experts > 0
+
+
 def _resolve_moe_dimensions(
     text_config: Mapping[str, object],
 ) -> tuple[int, int, int, int, int]:
@@ -1283,7 +1302,7 @@ def _extract_geometry_for_identity(
 
 
 def _from_hf_config_dry_run(config: Mapping[str, object]) -> ModelGeometry:
-    """Private dry-run extractor for audit_hf_config on blocked unlisted configs."""
+    """Extract ModelGeometry from an unlisted config without allowlist checks."""
     _validate_structural_support(config)
     text_cfg = _validate_text_config(config)
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
