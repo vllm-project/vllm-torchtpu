@@ -349,7 +349,12 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS: int = 0
     TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES: int = 0
     TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES: int = 0
     TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S: float = 0.5
+    TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S: float = 0.20
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -2850,10 +2855,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES": env_nonnegative_int(
         "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES", 0
     ),
+    # Minimum concurrent wire-active Stage-3 loads maintained past
+    # LOAD_WIRE_CAP_PAGES (bounded by LOAD_FLOOR_MAX_PAGES) so a few large
+    # loads do not starve fast ranks / NIC pipeline overlap (0: off).
+    "TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS", 0
+    ),
+    # Hard page ceiling applied when LOAD_MIN_INFLIGHT_REQS admits past
+    # LOAD_WIRE_CAP_PAGES (0: unbounded by floor cap).
+    "TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES", 0
+    ),
+    # Max page count eligible to bypass LOAD_WIRE_CAP_PAGES into a dedicated
+    # small-load wire budget (0: off).
+    "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES", 0
+    ),
+    # Dedicated wire-active page budget for small loads bypassing
+    # LOAD_WIRE_CAP_PAGES (0: disables small bypass).
+    "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES", 0
+    ),
     # Max wait time in seconds before oldest fresh load promotes to urgent tier
     # under Stage-3 SRPT admission (prevents Prefill staging starvation).
     "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S": env_float(
         "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S", 0.5
+    ),
+    # Max backoff interval in seconds for packed Stage-3 missing-registration
+    # retries (clamped to >= 0.05s; <= 0 falls back to 0.20s).
+    "TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S": env_float(
+        "TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S", 0.20
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

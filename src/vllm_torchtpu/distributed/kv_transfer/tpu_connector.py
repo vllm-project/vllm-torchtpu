@@ -160,10 +160,6 @@ _STAGE3_REGISTRY_STATUS_CANCELLED = 4
 # Deferred-submit re-attempts ride cheap no-forward steps, which can cycle at
 # kHz while a load waits; rate-limit the controller RPCs per parked request.
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
-# Cap for packed-mode exponential retry backoff (50ms -> 100ms -> 200ms) so
-# waiting loads do not flood rank 0's serial submit worker during producer
-# staging bursts while still claiming registrations within <=200ms.
-_STAGE3_PACKED_RETRY_MAX_INTERVAL_S = 0.20
 # Fast status probe cap when packed staging has queued sends waiting for rows
 # or a sibling slice of a multi-slice request already reached a terminal state.
 _STAGE3_FAST_STATUS_PROBE_S = 0.05
@@ -4159,6 +4155,26 @@ class TPURaidenConnectorWorker:
                         if self.is_producer
                         else dist_utils.get_stage3_load_wire_cap_pages()
                     ),
+                    load_min_inflight_reqs=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_min_inflight_reqs()
+                    ),
+                    load_floor_max_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_floor_max_pages()
+                    ),
+                    load_small_bypass_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_small_bypass_pages()
+                    ),
+                    load_small_bypass_headroom_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_small_bypass_headroom_pages()
+                    ),
                     load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
                     sync_unpack=(
                         dist_utils.get_stage3_sync_unpack_enabled()
@@ -4245,6 +4261,26 @@ class TPURaidenConnectorWorker:
                         0
                         if self.is_producer
                         else dist_utils.get_stage3_load_wire_cap_pages()
+                    ),
+                    load_min_inflight_reqs=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_min_inflight_reqs()
+                    ),
+                    load_floor_max_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_floor_max_pages()
+                    ),
+                    load_small_bypass_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_small_bypass_pages()
+                    ),
+                    load_small_bypass_headroom_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_small_bypass_headroom_pages()
                     ),
                     load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
                     sync_unpack=(
@@ -8718,10 +8754,14 @@ class TPURaidenConnectorWorker:
                     # Break pending <-> task reference cycle before requeueing;
                     # packed mode rebuilds the task with freshly allocated rows.
                     pending.task = None
+                    retry_max_s = max(
+                        dist_utils.get_stage3_packed_retry_max_interval_s(),
+                        _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S,
+                    )
                     backoff_s = min(
-                        _STAGE3_PACKED_RETRY_MAX_INTERVAL_S,
+                        retry_max_s,
                         _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
-                        * (2 ** min(pending.retry_count, 2)),
+                        * (2 ** min(pending.retry_count, 10)),
                     )
                     if outcome.attempted_at + backoff_s >= pending.defer_deadline:
                         backoff_s = _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S

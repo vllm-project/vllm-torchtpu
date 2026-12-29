@@ -199,9 +199,39 @@ def get_stage3_load_wire_cap_pages() -> int:
     return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES), 0)
 
 
+def get_stage3_load_min_inflight_reqs() -> int:
+    """Minimum concurrent wire-active Stage-3 loads admitted past the wire cap
+    to keep fast ranks and the NIC pipeline overlapped (0 = disabled)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS), 0)
+
+
+def get_stage3_load_floor_max_pages() -> int:
+    """Upper page ceiling when min_inflight_reqs admits past the wire cap
+    (0 = no extra floor ceiling)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES), 0)
+
+
+def get_stage3_load_small_bypass_pages() -> int:
+    """Max pages for a small Stage-3 load eligible to bypass load_wire_cap_pages
+    into its dedicated small-load budget (0 = disabled)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES), 0)
+
+
+def get_stage3_load_small_bypass_headroom_pages() -> int:
+    """Dedicated wire-active page budget for small Stage-3 loads bypassing
+    load_wire_cap_pages (0 = disabled)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES), 0)
+
+
 def get_stage3_load_srpt_max_wait_s() -> float:
     """Age promotion bound (seconds) for the oldest fresh load under SRPT."""
     return max(float(envs.TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S), 0.0)
+
+
+def get_stage3_packed_retry_max_interval_s() -> float:
+    """Max backoff interval (seconds) for packed Stage-3 deferred retries."""
+    val = float(envs.TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S)
+    return val if val > 0.0 else 0.20
 
 
 def get_kv_stage_wait_timeout_secs() -> float:

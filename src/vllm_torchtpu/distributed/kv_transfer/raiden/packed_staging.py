@@ -560,6 +560,10 @@ class PackedStage3StagingController:
         dst_window_blocks: int = 0,
         load_srpt_credit_pages: int = 0,
         load_wire_cap_pages: int = 0,
+        load_min_inflight_reqs: int = 0,
+        load_floor_max_pages: int = 0,
+        load_small_bypass_pages: int = 0,
+        load_small_bypass_headroom_pages: int = 0,
         load_srpt_max_wait_s: float = 0.5,
         sync_unpack: bool = False,
     ) -> None:
@@ -571,9 +575,16 @@ class PackedStage3StagingController:
             raise ValueError(
                 f"dst_window_blocks must be non-negative, got {dst_window_blocks}"
             )
-        if load_srpt_credit_pages < 0 or load_wire_cap_pages < 0:
+        if (
+            load_srpt_credit_pages < 0
+            or load_wire_cap_pages < 0
+            or load_min_inflight_reqs < 0
+            or load_floor_max_pages < 0
+            or load_small_bypass_pages < 0
+            or load_small_bypass_headroom_pages < 0
+        ):
             raise ValueError(
-                "load_srpt_credit_pages and load_wire_cap_pages must be non-negative"
+                "load admission page/concurrency bounds must be non-negative"
             )
         if load_srpt_max_wait_s < 0:
             raise ValueError(
@@ -699,6 +710,10 @@ class PackedStage3StagingController:
             self.draft_rows._free.reverse()
         self.load_srpt_credit_pages = int(load_srpt_credit_pages)
         self.load_wire_cap_pages = int(load_wire_cap_pages)
+        self.load_min_inflight_reqs = int(load_min_inflight_reqs)
+        self.load_floor_max_pages = int(load_floor_max_pages)
+        self.load_small_bypass_pages = int(load_small_bypass_pages)
+        self.load_small_bypass_headroom_pages = int(load_small_bypass_headroom_pages)
         self.load_srpt_max_wait_s = float(load_srpt_max_wait_s)
         # Consumer loads allocated with disjoint target/draft IDs eligible for
         # Raiden dst_window_blocks chaining (deterministic across all TP ranks).
@@ -1505,6 +1520,26 @@ class PackedStage3StagingController:
             and tp_rank not in self.rank_wire_outcomes.get(req_id, {})
         }
 
+    def wire_active_loads(self, tp_rank: int) -> set[str]:
+        """Return loads still transferring on the wire for admission gating.
+
+        Under ``sync_unpack``, a load stays wire-active until every TP rank
+        reports completion (moving it into ``synced_unpack_ready`` or retiring
+        it), preventing a fast rank 0 from over-admitting into lagging peers,
+        while excluding ``synced_unpack_ready`` so already-landed loads awaiting
+        flush do not phantom-block the next step.
+        """
+        if not self.sync_unpack:
+            return self.pending_local_active_loads(tp_rank)
+        landed = set(self.synced_unpack_ready)
+        return {
+            req_id
+            for req_id in self.recv_rows
+            if req_id not in self.unpacked_reqs
+            and req_id not in self.local_retired
+            and req_id not in landed
+        }
+
     def poll_unpacking(self) -> None:
         if not self.unpacking:
             return
@@ -2056,37 +2091,95 @@ class PackedStage3StagingController:
                         (req_id, dst_rows, draft_dst_rows, draft_offset)
                     )
             else:
-                # Count only wire-active pages (excluding already landed/retired
-                # loads awaiting TP retirement sync, and stalled transfers past
-                # wire_stale_s so one stuck large load cannot freeze the cap for
-                # the entire pull timeout).
-                wire_stale_s = max(self.load_srpt_max_wait_s * 4.0, 2.0)
-                wire_inflight = sum(
-                    len(self.recv_rows[rid])
-                    for rid in self.pending_local_active_loads(tp_rank)
+                # Count only wire-active pages (excluding loads all ranks have
+                # finished or retired, plus stalled transfers past wire_stale_s
+                # so one stuck large load cannot freeze the cap for the entire
+                # pull timeout).
+                wire_stale_s = max(self.load_srpt_max_wait_s * 8.0, 4.0)
+                active_wire = [
+                    rid
+                    for rid in self.wire_active_loads(tp_rank)
                     if (now - self._load_dispatched_at.get(rid, now)) < wire_stale_s
+                ]
+                wire_inflight = sum(len(self.recv_rows[rid]) for rid in active_wire)
+                active_wire_reqs = len(active_wire)
+                small_wire_inflight = (
+                    sum(
+                        len(self.recv_rows[rid])
+                        for rid in active_wire
+                        if len(self.recv_rows[rid]) <= self.load_small_bypass_pages
+                    )
+                    if self.load_small_bypass_pages > 0
+                    else 0
                 )
+
+                def _is_urgent(
+                    entry: tuple[int, str, int, bool, int, int, bool],
+                ) -> bool:
+                    return (
+                        now - self._load_enqueued_at.get(entry[1], now)
+                        >= self.load_srpt_max_wait_s
+                    ) or (
+                        self.load_srpt_credit_pages > 0
+                        and not entry[6]
+                        and self._load_bypass_pages.get(entry[1], 0)
+                        >= self.load_srpt_credit_pages
+                    )
+
+                def _fits_floor(
+                    entry: tuple[int, str, int, bool, int, int, bool],
+                ) -> bool:
+                    return (
+                        self.load_min_inflight_reqs > 0
+                        and active_wire_reqs < self.load_min_inflight_reqs
+                        and (
+                            self.load_floor_max_pages <= 0
+                            or wire_inflight + entry[2] <= self.load_floor_max_pages
+                        )
+                    )
+
+                def _fits_small_bypass(
+                    entry: tuple[int, str, int, bool, int, int, bool],
+                ) -> bool:
+                    return (
+                        self.load_small_bypass_pages > 0
+                        and self.load_small_bypass_headroom_pages > 0
+                        and entry[2] <= self.load_small_bypass_pages
+                        and small_wire_inflight + entry[2]
+                        <= self.load_small_bypass_headroom_pages
+                    )
+
                 while eligible:
-                    if (
-                        self.load_wire_cap_pages > 0
-                        and wire_inflight >= self.load_wire_cap_pages
-                    ):
-                        break
+                    under_cap = (
+                        self.load_wire_cap_pages <= 0
+                        or wire_inflight < self.load_wire_cap_pages
+                    )
+                    if under_cap:
+                        candidates = eligible
+                    else:
+                        urgent_head = next((e for e in eligible if _is_urgent(e)), None)
+                        if urgent_head is not None:
+                            # When an urgent load is waiting above the wire cap,
+                            # pause non-urgent floor/small-bypass admissions so
+                            # continuous smaller traffic cannot pin wire_inflight
+                            # above floor_max / wire_cap and starve it.
+                            if _fits_floor(urgent_head) or _fits_small_bypass(
+                                urgent_head
+                            ):
+                                candidates = [urgent_head]
+                            else:
+                                break
+                        else:
+                            candidates = [e for e in eligible if _fits_floor(e)]
+                            if not candidates:
+                                candidates = [
+                                    e for e in eligible if _fits_small_bypass(e)
+                                ]
+                            if not candidates:
+                                break
                     if self.load_srpt_credit_pages > 0:
                         urgent = next(
-                            (
-                                e
-                                for e in eligible
-                                if (
-                                    now - self._load_enqueued_at.get(e[1], now)
-                                    >= self.load_srpt_max_wait_s
-                                )
-                                or (
-                                    not e[6]
-                                    and self._load_bypass_pages.get(e[1], 0)
-                                    >= self.load_srpt_credit_pages
-                                )
-                            ),
+                            (e for e in candidates if _is_urgent(e)),
                             None,
                         )
                         is_urgent = urgent is not None
@@ -2094,9 +2187,9 @@ class PackedStage3StagingController:
                             assert urgent is not None
                             chosen = urgent
                         else:
-                            chosen = min(eligible, key=lambda e: (e[2], e[0]))
+                            chosen = min(candidates, key=lambda e: (e[2], e[0]))
                     else:
-                        chosen = eligible[0]
+                        chosen = candidates[0]
                         is_urgent = True
                     (
                         chosen_fifo,
@@ -2119,6 +2212,12 @@ class PackedStage3StagingController:
                     )
                     eligible.remove(chosen)
                     wire_inflight += need
+                    active_wire_reqs += 1
+                    if (
+                        self.load_small_bypass_pages > 0
+                        and need <= self.load_small_bypass_pages
+                    ):
+                        small_wire_inflight += need
                     if self.load_srpt_credit_pages > 0:
                         for other in eligible:
                             if not other[6] and other[0] < chosen_fifo:

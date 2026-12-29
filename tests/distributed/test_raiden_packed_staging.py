@@ -4257,6 +4257,56 @@ class TestStage3Wave3BFastPath:
         )
         packed.pending_loads.clear()
 
+        # Packed retry max-interval env knob caps backoff (e.g. 0.05s) and
+        # falls back to 0.20s when <= 0; values > 0.20s grow exponentially up
+        # to the configured cap.
+        for env_val, expected_seq in (
+            ("0.01", [0.05, 0.05, 0.05]),
+            ("0.05", [0.05, 0.05, 0.05]),
+            ("0", [0.05, 0.10, 0.20]),
+            ("0.40", [0.05, 0.10, 0.20, 0.40]),
+        ):
+            monkeypatch.setenv("TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S", env_val)
+            req_key = f"dst_bo_{env_val}"
+            worker._load_block_ids[req_key] = [0, 1]
+            worker._stage3_submitted_loads[req_key] = 77
+            worker._stage3_packed_retry_state.pop(req_key, None)
+            for step, exp_s in enumerate(expected_seq):
+                dst_rows = packed.rows.take(2)
+                assert dst_rows is not None
+                packed.recv_rows[req_key] = dst_rows
+                assert packed.draft_rows is not None
+                draft_rows = packed.draft_rows.take(1)
+                assert draft_rows is not None
+                packed.draft_recv_rows[req_key] = draft_rows
+                pend = worker._build_stage3_pending_submit(
+                    destination_req_id=req_key,
+                    req_meta=req_meta,
+                    dst_transfer_blocks=dst_rows,
+                    dst_controller_address="10.0.0.2:47700",
+                    tp_group=None,
+                    synchronous=False,
+                )
+                assert pend.retry_count == step
+                pend.defer_deadline = base_t + 5.0
+                pend.task = worker._stage_stage3_submit_task(pend, False)
+                assert pend.task is not None
+                worker._apply_stage3_submit_outcome(
+                    tc._Stage3SubmitOutcome(
+                        task=pend.task,
+                        error=RuntimeError("Missing producer block registration"),
+                        submit_ms=0.1,
+                        attempted_at=base_t,
+                    )
+                )
+                assert packed._retry_not_before[req_key] == pytest.approx(
+                    base_t + exp_s, rel=0, abs=1e-6
+                )
+                packed.pending_loads.clear()
+        monkeypatch.delenv(
+            "TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S", raising=False
+        )
+
         # Success path also breaks pending.task reference cycle.
         packed.draft_recv_rows["dst_bo"] = [0]
         pending_ok = worker._build_stage3_pending_submit(
@@ -5468,8 +5518,8 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         assert rescue_order[0] == "RETRY_BIG"
 
         # 6) Stuck large load (> wire_cap) must NOT freeze all other loads for
-        # 60s: once dispatched_at exceeds wire_stale_s (2.0s), it stops
-        # blocking wire_inflight.
+        # 60s, while healthy transfers up to 4.0s stay counted in wire_inflight
+        # (wire_stale_s = max(max_wait_s * 8.0, 4.0)).
         ctrl_stuck = PackedStage3StagingController(
             tag=TAG_MM3_PACKED,
             staging=MagicMock(pools=["p0"]),
@@ -5500,21 +5550,22 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
             local_blocks=stuck_blocks["NEXT"],
             synchronous=False,
         )
-        # At t+0.5s (< 2.0s stale threshold), STUCK still holds wire cap.
-        now_box[0] += 0.5
-        out_early: list[str] = []
-        ctrl_stuck.drain_pending_loads(
-            tp_group=None,
-            tp_rank=0,
-            aborted_req_ids=set(),
-            load_block_ids=stuck_blocks,
-            reclaim_delay_s=60.0,
-            on_drop=lambda *_a: None,
-            on_dispatch=lambda rid, *_a: out_early.append(rid),
-        )
-        assert out_early == []
-        # Past t+2.1s (>= wire_stale_s), NEXT flows instead of freezing 60s.
-        now_box[0] += 1.6
+        # At t+0.5s and t+2.1s (< 4.0s stale threshold), STUCK still holds cap.
+        for delta_s in (0.5, 1.6):
+            now_box[0] += delta_s
+            out_early: list[str] = []
+            ctrl_stuck.drain_pending_loads(
+                tp_group=None,
+                tp_rank=0,
+                aborted_req_ids=set(),
+                load_block_ids=stuck_blocks,
+                reclaim_delay_s=60.0,
+                on_drop=lambda *_a: None,
+                on_dispatch=lambda rid, *_a, buf=out_early: buf.append(rid),
+            )
+            assert out_early == []
+        # Past t+4.1s (>= wire_stale_s), NEXT flows instead of freezing 60s.
+        now_box[0] += 2.0
         out_escaped: list[str] = []
         ctrl_stuck.drain_pending_loads(
             tp_group=None,
@@ -5786,6 +5837,10 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES", "256")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES", "512")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS", "5")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES", "1024")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES", "16")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES", "64")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S", "0.75")
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_SYNC_UNPACK", "1" if supported else "0")
         monkeypatch.delenv("TPU_RAIDEN_INLINE_LOAD", raising=False)
@@ -5894,6 +5949,10 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         assert admitted is not None
         assert admitted.load_srpt_credit_pages == 256
         assert admitted.load_wire_cap_pages == 512
+        assert admitted.load_min_inflight_reqs == 5
+        assert admitted.load_floor_max_pages == 1024
+        assert admitted.load_small_bypass_pages == 16
+        assert admitted.load_small_bypass_headroom_pages == 64
         assert admitted.load_srpt_max_wait_s == 0.75
         assert admitted.dst_window_blocks == (64 if supported else 0)
         assert admitted.sync_unpack is supported
@@ -5903,6 +5962,39 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
             assert first_draft == ([127] if supported else [0])
         else:
             assert admitted.draft_rows is None
+
+        # Producer admission MUST leave consumer-only load admission bounds at 0
+        # even when those env vars are set.
+        prod_cfg = minimax_m3_vllm_config(
+            is_producer=True, block_size=128, dcp_size=8, packed_staging_rows=128
+        )
+        prod_cfg.kv_transfer_config.kv_connector_extra_config["draft_kv_swa_cap"] = (
+            draft_swa_cap
+        )
+        prod_worker = tc.TPURaidenConnectorWorker.__new__(tc.TPURaidenConnectorWorker)
+        prod_worker.vllm_config = prod_cfg
+        prod_worker.is_producer = True
+        prod_worker.dp_rank = 0
+        prod_worker._stage3_all_gather = tc.ShmObjectAllGather()
+        prod_worker._raiden_transfer_engine = None
+        prod_worker.named_kv_caches = caches
+        prod_worker._maybe_host_reshard_store = lambda: None
+        prod_worker._max_request_blocks = lambda: 16
+        prod_worker._raiden_minimax_admission_topology = lambda: "1P1D_TP8_DCP8"
+        prod_worker._construct_raiden_transfer_engine = lambda _s, num_slots=1: (
+            MagicMock()
+        )
+        prod_worker._register_raiden_pools = lambda *_a, **_kw: {}
+        prod_worker._register_raiden_stage3_work_unit = lambda **_kw: {}
+        prod_worker._admit_raiden_minimax_kv_cache(fake_runner)
+        prod_admitted = prod_worker._stage3_packed
+        assert prod_admitted is not None
+        assert prod_admitted.load_srpt_credit_pages == 0
+        assert prod_admitted.load_wire_cap_pages == 0
+        assert prod_admitted.load_min_inflight_reqs == 0
+        assert prod_admitted.load_floor_max_pages == 0
+        assert prod_admitted.load_small_bypass_pages == 0
+        assert prod_admitted.load_small_bypass_headroom_pages == 0
 
     def test_producer_sender_failure_quarantines_send_rows_until_ttl(self, monkeypatch):
         now_box = [3000.0]
@@ -6041,12 +6133,401 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
 
         for var in (
             "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS",
+            "TPU_RAIDEN_STAGE3_LOAD_FLOOR_MAX_PAGES",
+            "TPU_RAIDEN_STAGE3_LOAD_MIN_INFLIGHT_REQS",
+            "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_HEADROOM_PAGES",
+            "TPU_RAIDEN_STAGE3_LOAD_SMALL_BYPASS_PAGES",
             "TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES",
-            "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES",
             "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S",
+            "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES",
+            "TPU_RAIDEN_STAGE3_PACKED_RETRY_MAX_INTERVAL_S",
             "TPU_RAIDEN_STAGE3_SYNC_UNPACK",
         ):
             assert var in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    def test_wire_floor_small_bypass_and_urgent_starvation_guard(self, monkeypatch):
+        """Concurrency floor (min_inflight_reqs + floor_max_pages), dedicated
+        small-load bypass headroom, urgent-load starvation guard, stale
+        exclusion, and negative-bound validation."""
+        now_box = [4000.0]
+        monkeypatch.setattr(ps.time, "time", lambda: now_box[0])
+
+        # 0) Negative bounds fail fast at init.
+        for bad_kw in (
+            {"load_min_inflight_reqs": -1},
+            {"load_floor_max_pages": -1},
+            {"load_small_bypass_pages": -1},
+            {"load_small_bypass_headroom_pages": -1},
+        ):
+            with pytest.raises(ValueError, match="non-negative"):
+                PackedStage3StagingController(
+                    tag=TAG_MM3_PACKED,
+                    staging=MagicMock(pools=["p0"]),
+                    rows=StagingRows(64),
+                    **bad_kw,
+                )
+
+        # 1) min_inflight_reqs admits past wire_cap up to floor_max_pages,
+        # refuses candidates exceeding floor_max_pages, and drops stale loads
+        # from both wire_inflight and active_wire_reqs.
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(800),
+            load_srpt_credit_pages=256,
+            load_wire_cap_pages=128,
+            load_min_inflight_reqs=3,
+            load_floor_max_pages=300,
+            load_srpt_max_wait_s=0.5,
+        )
+        blocks = {
+            "A": list(range(150)),
+            "BIG_OVER": list(range(160)),
+            "D": list(range(40)),
+            "E": list(range(10)),
+            "B": list(range(80)),
+        }
+        ctrl.enqueue_load(
+            req_id="A",
+            req_meta=self._load_meta(num_tokens=150 * 512),
+            local_blocks=blocks["A"],
+            synchronous=False,
+        )
+        out: list[str] = []
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out.append(rid),
+        )
+        assert out == ["A"]
+
+        # BIG_OVER(160) would push 150 + 160 = 310 > floor_max(300) -> blocked.
+        ctrl.enqueue_load(
+            req_id="BIG_OVER",
+            req_meta=self._load_meta(num_tokens=160 * 512),
+            local_blocks=blocks["BIG_OVER"],
+            synchronous=False,
+        )
+        out.clear()
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out.append(rid),
+        )
+        assert out == []
+
+        # E(10) and D(40) fit floor_max(300) and raise active_wire_reqs 1->3;
+        # B(80) then stops because active_wire_reqs == min_inflight_reqs (3).
+        for rid in ("B", "D", "E"):
+            ctrl.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(blocks[rid]) * 512),
+                local_blocks=blocks[rid],
+                synchronous=False,
+            )
+        out.clear()
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out.append(rid),
+        )
+        assert out == ["E", "D"]
+
+        # Past wire_stale_s (4.0s), A/E/D become stale -> both wire_inflight
+        # and active_wire_reqs drop to 0, letting urgent BIG_OVER dispatch.
+        now_box[0] += 4.1
+        out.clear()
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out.append(rid),
+        )
+        assert out == ["BIG_OVER", "B"]
+
+        # 2) Dedicated small_bypass admits <=16p loads past wire_cap + floor
+        # up to small_wire_inflight + need <= small_headroom, and refuses
+        # loads exceeding either small_bypass_pages or small_headroom.
+        ctrl_sb = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(800),
+            load_srpt_credit_pages=256,
+            load_wire_cap_pages=128,
+            load_min_inflight_reqs=2,
+            load_floor_max_pages=200,
+            load_small_bypass_pages=16,
+            load_small_bypass_headroom_pages=24,
+            load_srpt_max_wait_s=0.5,
+        )
+        sb_blocks = {
+            "L1": list(range(150)),
+            "L2": list(range(50)),
+            "S1": list(range(10)),
+            "S2": list(range(12)),
+            "S3": list(range(8)),
+            "M1": list(range(20)),
+        }
+        for rid in ("L1", "L2"):
+            ctrl_sb.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(sb_blocks[rid]) * 512),
+                local_blocks=sb_blocks[rid],
+                synchronous=False,
+            )
+        sb_out: list[str] = []
+        ctrl_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=sb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: sb_out.append(rid),
+        )
+        assert sb_out == ["L2", "L1"]  # wire=200 >= 128, reqs=2 >= 2
+
+        # Must-fail size control: M1(20) fits headroom(24) alone, so only the
+        # small_bypass_pages(16) size check rejects it.
+        ctrl_sb.enqueue_load(
+            req_id="M1",
+            req_meta=self._load_meta(num_tokens=20 * 512),
+            local_blocks=sb_blocks["M1"],
+            synchronous=False,
+        )
+        sb_out.clear()
+        ctrl_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=sb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: sb_out.append(rid),
+        )
+        assert sb_out == []
+
+        for rid in ("S1", "S2", "S3"):
+            ctrl_sb.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(sb_blocks[rid]) * 512),
+                local_blocks=sb_blocks[rid],
+                synchronous=False,
+            )
+        sb_out.clear()
+        ctrl_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=sb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: sb_out.append(rid),
+        )
+        # S3(8) -> small=8, S1(10) -> small=18; S2(12) -> 30 > 24 refused.
+        assert sb_out == ["S3", "S1"]
+
+        # Second drain must still account for in-flight S3(8)+S1(10)=18 so
+        # S2(12) (18+12=30 > 24) stays blocked across drains.
+        sb_out.clear()
+        ctrl_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=sb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: sb_out.append(rid),
+        )
+        assert sb_out == []
+
+        # 3) Anti-starvation guard: when an older large load is urgent and
+        # cannot fit floor_max, NEITHER floor NOR small_bypass may admit
+        # non-urgent smaller traffic ahead of it.
+        ctrl_guard = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(800),
+            load_srpt_credit_pages=256,
+            load_wire_cap_pages=128,
+            load_min_inflight_reqs=3,
+            load_floor_max_pages=250,
+            load_small_bypass_pages=16,
+            load_small_bypass_headroom_pages=64,
+            load_srpt_max_wait_s=0.5,
+        )
+        g_blocks = {
+            "W1": list(range(150)),
+            "BIG_URG": list(range(120)),
+            "MED_FRESH": list(range(50)),
+            "TINY_FRESH": list(range(8)),
+        }
+        ctrl_guard.enqueue_load(
+            req_id="W1",
+            req_meta=self._load_meta(num_tokens=150 * 512),
+            local_blocks=g_blocks["W1"],
+            synchronous=False,
+        )
+        g_out: list[str] = []
+        ctrl_guard.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=g_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: g_out.append(rid),
+        )
+        assert g_out == ["W1"]
+
+        ctrl_guard.enqueue_load(
+            req_id="BIG_URG",
+            req_meta=self._load_meta(num_tokens=120 * 512),
+            local_blocks=g_blocks["BIG_URG"],
+            synchronous=False,
+        )
+        now_box[0] += 0.6  # BIG_URG is now urgent (>= 0.5s)
+        for rid in ("MED_FRESH", "TINY_FRESH"):
+            ctrl_guard.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(g_blocks[rid]) * 512),
+                local_blocks=g_blocks[rid],
+                synchronous=False,
+            )
+        g_out.clear()
+        ctrl_guard.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=g_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: g_out.append(rid),
+        )
+        assert g_out == []
+
+        # Positive control: an urgent load that DOES fit floor dispatches right
+        # away (even above wire_cap).
+        ctrl_urg_fit = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(800),
+            load_srpt_credit_pages=256,
+            load_wire_cap_pages=128,
+            load_min_inflight_reqs=3,
+            load_floor_max_pages=250,
+            load_small_bypass_pages=16,
+            load_small_bypass_headroom_pages=64,
+            load_srpt_max_wait_s=0.5,
+        )
+        uf_blocks = {
+            "W1": list(range(150)),
+            "MED_URG": list(range(80)),
+            "TINY_FRESH": list(range(8)),
+        }
+        ctrl_urg_fit.enqueue_load(
+            req_id="W1",
+            req_meta=self._load_meta(num_tokens=150 * 512),
+            local_blocks=uf_blocks["W1"],
+            synchronous=False,
+        )
+        ctrl_urg_fit.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=uf_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda *_a: None,
+        )
+        ctrl_urg_fit.enqueue_load(
+            req_id="MED_URG",
+            req_meta=self._load_meta(num_tokens=80 * 512),
+            local_blocks=uf_blocks["MED_URG"],
+            synchronous=False,
+        )
+        now_box[0] += 0.6
+        ctrl_urg_fit.enqueue_load(
+            req_id="TINY_FRESH",
+            req_meta=self._load_meta(num_tokens=8 * 512),
+            local_blocks=uf_blocks["TINY_FRESH"],
+            synchronous=False,
+        )
+        uf_out: list[str] = []
+        ctrl_urg_fit.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=uf_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: uf_out.append(rid),
+        )
+        assert uf_out == ["MED_URG", "TINY_FRESH"]
+
+        # Positive control: when active_wire_reqs == min_inflight_reqs (floor
+        # saturated), an urgent small load still bypasses via small_bypass.
+        ctrl_urg_sb = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(800),
+            load_srpt_credit_pages=256,
+            load_wire_cap_pages=128,
+            load_min_inflight_reqs=1,
+            load_floor_max_pages=250,
+            load_small_bypass_pages=16,
+            load_small_bypass_headroom_pages=64,
+            load_srpt_max_wait_s=0.5,
+        )
+        usb_blocks = {"W1": list(range(150)), "SMALL_URG": list(range(10))}
+        ctrl_urg_sb.enqueue_load(
+            req_id="W1",
+            req_meta=self._load_meta(num_tokens=150 * 512),
+            local_blocks=usb_blocks["W1"],
+            synchronous=False,
+        )
+        ctrl_urg_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=usb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda *_a: None,
+        )
+        ctrl_urg_sb.enqueue_load(
+            req_id="SMALL_URG",
+            req_meta=self._load_meta(num_tokens=10 * 512),
+            local_blocks=usb_blocks["SMALL_URG"],
+            synchronous=False,
+        )
+        now_box[0] += 0.6
+        usb_out: list[str] = []
+        ctrl_urg_sb.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=usb_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: usb_out.append(rid),
+        )
+        assert usb_out == ["SMALL_URG"]
 
 
 class TestStage3SyncUnpack:
@@ -6596,3 +7077,153 @@ class TestStage3SyncUnpack:
         assert ctrls[0].recv_rows == ctrls[1].recv_rows == {}
         assert "reqUnc" in ctrls[0].quarantined
         assert ctrls[0].rows.num_free == 6
+
+    def test_wire_active_loads_sync_unpack_rank_skew_and_synced_ready_exclusion(
+        self, monkeypatch
+    ):
+        """Under sync_unpack, wire_active_loads keeps a load counted while any
+        peer rank is still transferring (fixing rank-0 blindness while leaving
+        pending_local_active_loads unchanged for inline wait), and drops it as
+        soon as all ranks sync into synced_unpack_ready (fixing the 1-step
+        phantom double-count before flush_synced_outcomes)."""
+        now_box = [5000.0]
+        monkeypatch.setattr(ps.time, "time", lambda: now_box[0])
+        monkeypatch.setattr(ps, "synchronize_tensors", lambda pools, wait=True: None)
+        monkeypatch.setattr(ps, "record_fence_event", lambda: "evt")
+        monkeypatch.setattr(ps, "event_is_retired", lambda _e: False)
+
+        ctrls = [
+            PackedStage3StagingController(
+                tag=TAG_MM3_PACKED,
+                staging=MagicMock(pools=[f"p{r}"]),
+                rows=StagingRows(400),
+                load_srpt_credit_pages=128,
+                load_wire_cap_pages=100,
+                load_srpt_max_wait_s=0.5,
+                sync_unpack=True,
+            )
+            for r in range(2)
+        ]
+        bcast_barrier = threading.Barrier(2)
+        bcast_slot: list[Any] = [None]
+
+        def _broadcast_object(obj: Any, src: int = 0) -> Any:
+            if obj is not None:
+                bcast_slot[0] = obj
+            bcast_barrier.wait(timeout=5.0)
+            val = bcast_slot[0]
+            bcast_barrier.wait(timeout=5.0)
+            return val
+
+        tp_group = SimpleNamespace(world_size=2, broadcast_object=_broadcast_object)
+        load_blocks = {"BIG": list(range(120)), "NEXT": list(range(30))}
+        meta_next = SimpleNamespace(
+            num_tokens=30 * 512,
+            skip_tokens=0,
+            has_draft=False,
+        )
+        # Arm BIG on both ranks (simulating rank-0 broadcast).
+        rows_big = ctrls[0].rows.take(120)
+        assert rows_big is not None
+        for ctrl in ctrls:
+            ctrl.recv_rows["BIG"] = list(rows_big)
+            ctrl._load_dispatched_at["BIG"] = now_box[0]
+
+        # Rank 0 finishes on the wire while Rank 1 is still transferring.
+        ctrls[0].record_wire_outcomes(
+            tp_rank=0,
+            done_recving=["BIG"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        self._run_symmetric_exchange(
+            ctrls,
+            lambda r: ctrls[r].sync_consumer_retirements(
+                tp_group=tp_group, tp_rank=r, reclaim_delay_s=60.0
+            ),
+        )
+        # Local inline-wait view drops BIG on rank 0, while wire_active_loads
+        # keeps BIG counted because rank 1 has not landed yet.
+        assert "BIG" not in ctrls[0].pending_local_active_loads(0)
+        assert "BIG" in ctrls[0].wire_active_loads(0)
+        assert "BIG" in ctrls[1].pending_local_active_loads(1)
+
+        # Enqueue NEXT(30) on both ranks: MUST stay blocked while rank 1 lags.
+        for ctrl in ctrls:
+            ctrl.enqueue_load(
+                req_id="NEXT",
+                req_meta=meta_next,
+                local_blocks=load_blocks["NEXT"],
+                synchronous=False,
+            )
+        dispatched: list[list[str]] = [[], []]
+        self._run_symmetric_exchange(
+            ctrls,
+            lambda r: ctrls[r].drain_pending_loads(
+                tp_group=tp_group,
+                tp_rank=r,
+                aborted_req_ids=set(),
+                load_block_ids=load_blocks,
+                reclaim_delay_s=60.0,
+                on_drop=lambda *_a: None,
+                on_dispatch=lambda rid, *_a, rank=r: dispatched[rank].append(rid),
+            ),
+        )
+        assert dispatched == [[], []]
+
+        # Rank 1 finishes on the wire -> drain_pending_loads runs
+        # sync_consumer_retirements internally, promoting BIG into
+        # synced_unpack_ready (NOT yet flushed into unpacked_reqs). Because
+        # wire_active_loads excludes synced_unpack_ready, NEXT MUST admit on
+        # this exact same step without waiting for flush_synced_outcomes!
+        ctrls[1].record_wire_outcomes(
+            tp_rank=1,
+            done_recving=["BIG"],
+            failed_recving=[],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+        )
+        self._run_symmetric_exchange(
+            ctrls,
+            lambda r: ctrls[r].drain_pending_loads(
+                tp_group=tp_group,
+                tp_rank=r,
+                aborted_req_ids=set(),
+                load_block_ids=load_blocks,
+                reclaim_delay_s=60.0,
+                on_drop=lambda *_a: None,
+                on_dispatch=lambda rid, *_a, rank=r: dispatched[rank].append(rid),
+            ),
+        )
+        assert ctrls[0].synced_unpack_ready == ["BIG"]
+        assert "BIG" in ctrls[0].recv_rows
+        assert "BIG" not in ctrls[0].unpacked_reqs
+        assert "BIG" not in ctrls[0].wire_active_loads(0)
+        assert dispatched == [["NEXT"], ["NEXT"]]
+
+        # Once flushed into unpacked_reqs (still in recv_rows while unpacking),
+        # BIG must remain excluded from wire_active_loads.
+        for ctrl in ctrls:
+            ready, failed, aborted = ctrl.flush_synced_outcomes(
+                finished_loads_pending_cleanup=set(),
+                load_block_ids=load_blocks,
+            )
+            assert (ready, failed, aborted) == (["BIG"], [], [])
+            ctrl.poll_unpacking()
+        assert "BIG" in ctrls[0].recv_rows
+        assert "BIG" in ctrls[0].unpacked_reqs
+        assert ctrls[0].wire_active_loads(0) == {"NEXT"}
+
+        # Must-fail control: with sync_unpack=False, wire_active_loads falls
+        # back to local-rank pending_local_active_loads semantics.
+        ctrl_nosync = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(200),
+            sync_unpack=False,
+        )
+        ctrl_nosync.recv_rows["BIG"] = list(range(120))
+        ctrl_nosync.rank_retirements["BIG"] = {0: True}
+        assert "BIG" not in ctrl_nosync.wire_active_loads(0)
+        assert "BIG" in ctrl_nosync.wire_active_loads(1)
