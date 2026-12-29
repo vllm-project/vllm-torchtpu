@@ -129,7 +129,7 @@ def _tokamax_fast_metadata_ctx():
         yield
         return
     hits = {"sort_key_val": 0}
-    tk_modular.jax = _FastMetaJaxProxy(orig_jax, hits)
+    tk_modular.jax = cast(Any, _FastMetaJaxProxy(orig_jax, hits))
     try:
         yield
     finally:
@@ -980,7 +980,9 @@ def _tokamax_dequant_to_compact_ctx(
 ):
     """Redirect ``tk_modular.pack.input_pack`` to fused FP8 dequant+pack."""
     orig_pack = tk_modular.pack
-    tk_modular.pack = _DequantPackProxy(orig_pack, x_q, x_scale, dim_size=dim_size)
+    tk_modular.pack = cast(
+        Any, _DequantPackProxy(orig_pack, x_q, x_scale, dim_size=dim_size)
+    )
     try:
         logger.info_once(
             "[MoE]: TPU_MOE_DEQUANT_TO_COMPACT=1 fused FP8 dequant into "
