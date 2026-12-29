@@ -4478,9 +4478,10 @@ def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers, match):
         _nixl_kv_views({"l0": cache}, layers)
 
 
+@pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize("kv_connector", ["NixlConnector", "TPURaidenConnector"])
 def test_register_kv_connector_gives_only_nixl_head_major_views(
-    monkeypatch, kv_connector
+    monkeypatch, kv_connector, enforce_eager
 ):
     # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
     cache = torch.randn(3, 4, 2, 2, 8)
@@ -4504,6 +4505,7 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
             model_config=SimpleNamespace(max_model_len=64),
         ),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None]),
+        enforce_eager=enforce_eager,
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
 
@@ -4516,7 +4518,8 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
         assert torch.equal(view, cache.reshape(3, 4, 2, 16).transpose(1, 2))
         view[1].fill_(5.0)
         assert (cache[1] == 5.0).all()
-        assert precompiled == [(registered, 64, 2)]
+        # Like the runner's other precompiles, skipped under --enforce-eager.
+        assert precompiled == ([] if enforce_eager else [(registered, 64, 2)])
         assert copy_op is _bucketed_copy_kv_blocks
     else:
         assert registered["l0"] is cache
@@ -4556,22 +4559,39 @@ def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch):
 def test_precompile_nixl_block_copies_runs_every_bucket_and_keeps_the_cache(
     monkeypatch,
 ):
-    cache = torch.randn(4, 4, 2, 2, 8)  # 4 tokens per block
-    original = cache.clone()
-    view = cache.view(4, 4, 2, 16).permute(0, 2, 1, 3)
-    counts = []
-    real_swap_out = TpuPlatform.swap_out_blocks_to_host
+    def cache_and_view(num_blocks):  # 4 tokens per block
+        cache = torch.randn(num_blocks, 4, 2, 2, 8)
+        return cache, cache.view(num_blocks, 4, 2, 16).permute(0, 2, 1, 3)
 
-    def swap_out(src, dst, src_ids, dst_ids):
-        counts.append(len(src_ids))
-        real_swap_out(src, dst, src_ids, dst_ids)
+    calls = []
+    for hook in ("swap_out_blocks_to_host", "insert_blocks_to_device"):
+        real = getattr(TpuPlatform, hook)
 
-    monkeypatch.setattr(TpuPlatform, "swap_out_blocks_to_host", swap_out)
-    # 20 tokens span 5 blocks, and a save of both groups 10; layers sharing a
-    # shape compile once.
+        def spy(src, dst, src_ids, dst_ids, hook=hook, real=real):
+            calls.append((hook, src_ids.tolist(), dst_ids.tolist()))
+            real(src, dst, src_ids, dst_ids)
+
+        monkeypatch.setattr(TpuPlatform, hook, spy)
+    cache, view = cache_and_view(12)
+    other_cache, other_view = cache_and_view(12)
+    original, other_original = cache.clone(), other_cache.clone()
+    # 20 tokens span 5 blocks, and a save of both groups 10. Two layers with
+    # one shape compile once.
     _precompile_nixl_block_copies(
-        {"l0": view, "l1": view}, max_model_len=20, num_groups=2
+        {"l0": view, "l1": other_view}, max_model_len=20, num_groups=2
     )
 
-    assert counts == [1, 2, 3, 4, 5, 6, 7, 8, 10]
+    counts = [1, 2, 3, 4, 5, 6, 7, 8, 10]
+    assert calls == [
+        (hook, [0] * n, [0] * n)
+        for n in counts
+        for hook in ("swap_out_blocks_to_host", "insert_blocks_to_device")
+    ]
     assert torch.equal(cache, original)
+    assert torch.equal(other_cache, other_original)
+    # A 4-block cache caps the buckets at 4.
+    calls.clear()
+    _precompile_nixl_block_copies(
+        {"l0": cache_and_view(4)[1]}, max_model_len=20, num_groups=2
+    )
+    assert [len(ids) for _, ids, _ in calls[::2]] == [1, 2, 3, 4]

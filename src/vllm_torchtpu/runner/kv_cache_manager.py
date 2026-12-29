@@ -177,8 +177,8 @@ def _bucketed_copy_kv_blocks(
     last pair, copying the same block to the same place again.
     """
     num_blocks = len(src_block_ids)
-    if num_blocks and num_blocks == len(dst_block_ids):
-        pad = _nixl_block_count_bucket(num_blocks) - num_blocks
+    pad = _nixl_block_count_bucket(num_blocks) - num_blocks if num_blocks else 0
+    if pad and num_blocks == len(dst_block_ids):
         src_block_ids = [*src_block_ids, *[src_block_ids[-1]] * pad]
         dst_block_ids = [*dst_block_ids, *[dst_block_ids[-1]] * pad]
     copy_kv_blocks(
@@ -191,14 +191,16 @@ def _precompile_nixl_block_copies(
 ) -> None:
     """Compile the staging hooks for every block-count bucket a transfer can hit.
 
-    A save copies every KV cache group's blocks in one call, so a transfer spans
-    up to num_groups full-length requests' blocks. Copies block 0 out and back
-    unchanged, so it must run before any request.
+    Upstream copies one request per call: a save takes every KV cache group's
+    blocks at once, a load one group's. So a call moves at most num_groups
+    full-length requests' blocks, and never more than the cache holds. Copies
+    block 0 out and back unchanged, so it must run before any request.
     """
     for view in {(v.shape, v.dtype): v for v in views.values()}.values():
         host = torch.empty((1, *view.shape[1:]), dtype=view.dtype)
         # view is (blocks, heads, tokens, 2 * head_dim).
-        last = _nixl_block_count_bucket(num_groups * cdiv(max_model_len, view.shape[2]))
+        most = num_groups * cdiv(max_model_len, view.shape[2])
+        last = _nixl_block_count_bucket(min(most, view.shape[0]))
         num_blocks = 1
         while num_blocks <= last:
             device_ids = torch.zeros(num_blocks, dtype=torch.int64).to(view.device)
@@ -2179,13 +2181,14 @@ class KVCacheManager:
             )
             kv_cache_config = self.runner.kv_cache_config
             assert kv_cache_config is not None
-            with self.runner._precompile_timed("NixlConnector block copies"):
-                _precompile_nixl_block_copies(
-                    # _nixl_kv_views returns only tensors.
-                    cast(dict[str, torch.Tensor], kv_caches),
-                    vllm_config.model_config.max_model_len,
-                    len(kv_cache_config.kv_cache_groups),
-                )
+            if not self.runner.enforce_eager:
+                with self.runner._precompile_timed("NixlConnector block copies"):
+                    _precompile_nixl_block_copies(
+                        # _nixl_kv_views returns only tensors.
+                        cast(dict[str, torch.Tensor], kv_caches),
+                        vllm_config.model_config.max_model_len,
+                        len(kv_cache_config.kv_cache_groups),
+                    )
             copy_op = _bucketed_copy_kv_blocks
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
