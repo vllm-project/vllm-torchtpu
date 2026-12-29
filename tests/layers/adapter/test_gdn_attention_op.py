@@ -79,6 +79,7 @@ def _vllm_config(
         ),
         speculative_config=None,
         num_speculative_tokens=0,
+        lora_config=None,
     )
 
 
@@ -1794,8 +1795,8 @@ def _gated_quant_attn():
     attn.x_scale = torch.ones(2, 1)
     attn.gdn_gated_quant_op = MagicMock(return_value=(attn.x_q, attn.x_scale))
     attn.in_proj_qkvz = MagicMock(return_value=(torch.randn(2, 160), None))
-    attn.norm = MagicMock(spec=TpuRMSNormGated)
-    attn.norm._get_f32_weight.return_value = torch.ones(16)
+    # Not a MagicMock(spec=...) module: assigning a submodule needs __init__.
+    attn.norm = SimpleNamespace(_get_f32_weight=MagicMock(return_value=torch.ones(16)))
     quant_method = MagicMock()
     quant_method.apply_prequantized.return_value = torch.randn(2, 32)
     attn.out_proj = SimpleNamespace(
@@ -1853,6 +1854,21 @@ def test_forward_keeps_separate_ops_unless_armed_on_the_unified_pool(
     attn.forward(torch.randn(2, 64))
 
     attn.gdn_gated_quant_op.assert_not_called()
+
+
+@pytest.mark.parametrize("decode_only_buckets", ["0", "1"])
+def test_gated_quant_needs_decode_only_buckets(monkeypatch, decode_only_buckets):
+    """Only decode-only buckets run the fused kernel, so without them the
+    layer keeps the separate norm and quant ops."""
+    monkeypatch.setenv("TPU_DECODE_ONLY_BUCKETS", decode_only_buckets)
+    monkeypatch.setenv("TPU_GDN_DECODE_GATED_QUANT", "1")
+    attn = _qwen35_397b_gdn_attn("layers.0.linear_attn")
+    attn.in_proj_qkvz = MagicMock()
+    norm = TpuRMSNormGated.__new__(TpuRMSNormGated)
+    norm.__dict__.update(group_size=None, norm_before_gate=True, activation="silu")
+    attn.__dict__["norm"] = norm  # a submodule; the layer skipped __init__
+    with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()):
+        assert attn._gated_quant_configured() == (decode_only_buckets == "1")
 
 
 def test_gated_quant_needs_a_prequantized_fp8_out_proj():
