@@ -296,6 +296,11 @@ class DFlashProposer:
 
     bucketed_drafts = True
 
+    # The token this proposer writes in place of a draft it doesn't want
+    # verified, which the runner verifies as no draft
+    # (`extract_draft_token_ids`); None when it skips none.
+    skipped_draft_token_id: int | None = None
+
     # Whether load_model overwrites the draft's embed_tokens/lm_head with the
     # target's unconditionally. DSpark sets this False to honor the draft's
     # has_own_embed_tokens / has_own_lm_head flags instead.

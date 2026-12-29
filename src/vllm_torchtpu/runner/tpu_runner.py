@@ -278,7 +278,10 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
+from vllm_torchtpu.spec_decode.proposer_registry import (
+    build_dflash_proposer,
+    build_draft_proposer,
+)
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -589,6 +592,27 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     return items[start:] + items[:start]
 
 
+def _smaller_mixed_prefills(
+    runner: Any, verify_tokens: int, shortest: int, longest: int
+) -> list[list[int]]:
+    """One-prefill variants of a warm-up mixed step whose `verify_tokens`
+    tokens of verify windows share it with a prefill of `shortest` to
+    `longest` tokens: one per target bucket below the full step's, each
+    filling its bucket. A bucketed drafter's input programs read the target
+    step's tokens next to the draft rows, so serving's mixed steps, whose
+    prompts fill any bucket, key one program per target and draft bucket."""
+    pads = runner.num_tokens_paddings
+    full = verify_tokens + longest
+    seen = {_get_padded_token_len(pads, full) if full <= pads[-1] else pads[-1]}
+    prefills = []
+    for bucket in pads:
+        prefill = bucket - verify_tokens
+        if shortest <= prefill < longest and bucket not in seen:
+            seen.add(bucket)
+            prefills.append([prefill])
+    return prefills
+
+
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
     """Report each synthetic request's current output length.
 
@@ -882,6 +906,16 @@ def _chunk_mm_inputs(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+
+
+def _skipped_draft_token_id(runner: "TPUModelRunner") -> int | None:
+    """The token the runner's drafter writes in place of a draft it doesn't
+    want verified (`extract_draft_token_ids` turns it into -1), or None. Only
+    a `DFlashProposer` declares one."""
+    drafter = runner.drafter
+    if isinstance(drafter, DFlashProposer):
+        return drafter.skipped_draft_token_id
+    return None
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -1745,7 +1779,11 @@ class TPUModelRunner(GPUModelRunner):
             elif self.speculative_config.method == "dflash":
                 draft_cfg = self.speculative_config.draft_model_config
                 archs = draft_cfg.architectures if draft_cfg is not None else None
-                self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
+                # A model directory may supply its own proposer for its draft
+                # architecture, as for EAGLE/MTP below.
+                self.drafter = build_dflash_proposer(
+                    self, self.vllm_config, _dflash_proposer_cls(archs)
+                )
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():
@@ -5143,6 +5181,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
+                    _skipped_draft_token_id(self),
                 )
             elif (
                 spec_decode_metadata is not None
@@ -8856,7 +8895,10 @@ class TPUModelRunner(GPUModelRunner):
                 extract, "async_spec_extract"
             ):
                 out = compiled_extract_draft_token_ids(
-                    zeros(num_tokens), zeros(logits_len), zeros(logits_len)
+                    zeros(num_tokens),
+                    zeros(logits_len),
+                    zeros(logits_len),
+                    _skipped_draft_token_id(self),
                 )
                 synchronize_tensors(out)
             if (
@@ -10361,10 +10403,11 @@ class TPUModelRunner(GPUModelRunner):
                 variants = [[P_mix]]
                 if max_seqs >= R + 2 and P_mix >= 2 * P:
                     variants.append([P_mix // 2, P_mix - P_mix // 2])
+                variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix)
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
+                    if top <= base_lo + (vi * 2 + len(plist)) * mix_nblk + 1:
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):
