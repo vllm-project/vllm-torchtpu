@@ -291,8 +291,9 @@ def _per_token_fp4_kv_cache_shape(
     block_size: int,
     num_kv_heads: int,
     head_size: int,
+    scale_dtype: jax.typing.DTypeLike = jax.numpy.bfloat16,
 ) -> tuple[int, ...]:
-    """Packed `SEQ_ALONG_LANE` per-token FP4 (`uint8` + `bf16` scale) page shape."""
+    """Packed `SEQ_ALONG_LANE` per-token FP4 (`uint8` + scale) page shape."""
     return rpa_batched_wrapper.get_kv_cache_shape(
         total_num_pages=num_blocks,
         page_size=block_size,
@@ -302,7 +303,7 @@ def _per_token_fp4_kv_cache_shape(
         kv_layout=batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
         chip_version=get_chip_version(),
         use_per_token_scale=True,
-        scale_dtype=jax.numpy.dtype(jax.numpy.bfloat16),
+        scale_dtype=jax.numpy.dtype(scale_dtype),
     )
 
 
@@ -344,11 +345,7 @@ def _pallas_rpa_kernel_impl(
         kv_cache = kernel_view(kv_cache)
     packed_pool_shape = None
     if kv_cache.ndim == 4:
-        if turboquant_preset is not None:
-            native_shape = _per_token_fp4_kv_cache_shape(
-                1, pool_shape[3], key.shape[1], query.shape[2]
-            )
-        elif uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
+        if uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
             native_shape = rpa_batched_wrapper.get_kv_cache_shape(
                 total_num_pages=1,
                 page_size=pool_shape[3],

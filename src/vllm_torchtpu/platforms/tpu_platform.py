@@ -1379,7 +1379,7 @@ class TpuPlatform(Platform):
             and vllm_config.model_config is not None
             and not vllm_config.model_config.use_mla
         ):
-            supported = ["LBHNC"]
+            supported = [layout for layout in supported if layout in ("LBHNC", "BLHNC")]
         elif vllm_config.model_config is not None and any(
             arch in vllm_config.model_config.architectures
             for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
