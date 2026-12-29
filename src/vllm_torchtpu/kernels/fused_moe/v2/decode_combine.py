@@ -24,7 +24,7 @@ slot order, one rounding to the output dtype, and a row that routes nowhere
 written as zero.
 """
 
-import threading
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -48,6 +48,7 @@ def decode_combine_fits(t_local):
     return t_local % GROUP == 0
 
 
+@functools.cache
 def _build(
     *,
     t_local,
@@ -151,10 +152,6 @@ def _build(
     )
 
 
-_CACHE = {}
-_CACHE_LOCK = threading.Lock()
-
-
 def decode_combine(
     pair_table, topk_weights, arrivals, arrival_scales, *, out_dtype, interpret=False
 ):
@@ -170,41 +167,24 @@ def decode_combine(
     t_local, topk = topk_weights.shape
     recv_rows, lane_blocks, _ = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
-    key = (
-        t_local,
-        topk,
-        recv_rows,
-        lane_blocks,
-        mirror_sublanes,
-        tile_m,
-        jnp.dtype(arrivals.dtype).name,
-        jnp.dtype(out_dtype).name,
-        interpret,
+    call = _build(
+        t_local=t_local,
+        topk=topk,
+        recv_rows=recv_rows,
+        lane_blocks=lane_blocks,
+        mirror_sublanes=mirror_sublanes,
+        tile_m=tile_m,
+        wire_dtype=jnp.dtype(arrivals.dtype),
+        out_dtype=jnp.dtype(out_dtype),
+        interpret=interpret,
     )
-    call = _CACHE.get(key)
-    if call is None:
-        with _CACHE_LOCK:
-            call = _CACHE.get(key)
-            if call is None:
-                call = _build(
-                    t_local=t_local,
-                    topk=topk,
-                    recv_rows=recv_rows,
-                    lane_blocks=lane_blocks,
-                    mirror_sublanes=mirror_sublanes,
-                    tile_m=tile_m,
-                    wire_dtype=arrivals.dtype,
-                    out_dtype=out_dtype,
-                    interpret=interpret,
-                )
-                _CACHE[key] = call
-    # Slot-major, the order the selector writes the weights in.
     # Kept in HBM: XLA otherwise stages both whole buffers into VMEM ahead of
     # the kernel, which reads only the rows the plan names.
     arrivals, arrival_scales = (
         pltpu.with_memory_space_constraint(a, pltpu.HBM)
         for a in (arrivals, arrival_scales)
     )
+    # Slot-major, the order the selector writes the weights in.
     return call(
         pair_table, topk_weights.astype(jnp.float32).T, arrivals, arrival_scales
     )

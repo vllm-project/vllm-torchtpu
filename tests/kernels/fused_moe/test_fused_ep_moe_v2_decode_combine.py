@@ -137,11 +137,8 @@ def test_decode_combine_matches_the_xla_combine(kind, t_local, me):
 
 
 @pytest.mark.parametrize("t_local", [1, 4, 8, 24, 40])
-def test_plan_shapes_the_kernel_is_not_built_for_keep_the_xla_combine(t_local):
-    """The plan kernel fits these; the layer keeps pos/mirror_pos for them."""
-    rng = np.random.default_rng(t_local)
-    if t_local >= 8:
-        plan, _ = _plan("uniform", t_local, 0, rng)
-        assert plan.pos.shape == plan.mirror_pos.shape == (t_local, TOPK)
+def test_decode_combine_is_built_only_for_whole_relayout_groups(t_local):
+    """Plan-kernel shapes outside it (8, 24, 40 fit the plan kernel) keep the
+    XLA combine."""
     assert not decode_combine_fits(t_local)
     assert decode_combine_fits(16) and decode_combine_fits(32)

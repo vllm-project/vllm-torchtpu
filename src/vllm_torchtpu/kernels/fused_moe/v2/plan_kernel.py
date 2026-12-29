@@ -61,6 +61,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 LANES = HIDDEN_LANE_BLOCK
 SUBLANES = 8
 ROWBLK_SHIFT = ROWBLK.bit_length() - 1
+LANE_SHIFT = pow2_shift(LANES, "lanes")
 # Lane blocks of the packed per-expert output, in this order: run start,
 # aligned rows and contribution offset (blocks), push destination (blocks),
 # true rows; then one lane each for the slab rows, slab base and visit list.
@@ -227,8 +228,9 @@ def _plan_kernel(
         copy.start()
         out_copies.append(copy)
 
-    # The payload arrives lane-dense, shard s's row as rows [s * W, s * W + W)
-    # of 128 lanes; a strided load gathers each 128-pair chunk of every shard.
+    # The payload arrives lane-dense, source shard i's row as rows
+    # [i * W, i * W + W) of 128 lanes; a strided load gathers each 128-pair
+    # chunk of every shard.
     W = s.width // LANES
     pairs = jnp.concatenate(
         [ex_ref[pl.ds(c, ep, stride=W), :] for c in range(PL // LANES)], axis=1
@@ -341,7 +343,7 @@ def _plan_kernel(
     src_lane = _iota((PACKED_TABLES * LANES, LANES), 0)
     dst_lane = _iota((PACKED_TABLES * LANES, LANES), 1)
     lane_in = src_lane & (LANES - 1)
-    table_of = src_lane >> pow2_shift(LANES, "lanes")
+    table_of = src_lane >> LANE_SHIFT
     place = (
         (lane_in < ep) & (dst_lane == (table_of << pow2_shift(ep, "ep")) + lane_in)
     ).astype(jnp.float32)
@@ -413,7 +415,6 @@ def _plan_kernel(
     spread = (token_sub == token_of_lane).astype(jnp.float32)  # [128, PL]
     value_sub = _iota((SUBLANES, LANES), 0)
     blocks = s.scatter_rows // LANES
-    lane_shift = pow2_shift(LANES, "lanes")
     gathered = jnp.zeros((blocks * SUBLANES, LANES), jnp.int32)
     for src in range(ep):
         hit = (pairs[src : src + 1, :] == expert_g) & valid  # [G, PL]
@@ -435,7 +436,7 @@ def _plan_kernel(
         ).astype(jnp.float32)
         per_pair = jnp.dot(per_token, spread, preferred_element_type=jnp.float32)
         onto_lane = (token_sub == (row & (LANES - 1))).astype(jnp.float32)
-        block_of = row >> lane_shift  # -1 for a pair off this shard
+        block_of = row >> LANE_SHIFT  # -1 for a pair off this shard
         per_block = jnp.concatenate(
             [jnp.where(block_of == b, per_pair, 0.0) for b in range(blocks)], axis=0
         )  # [blocks * 8, PL]
