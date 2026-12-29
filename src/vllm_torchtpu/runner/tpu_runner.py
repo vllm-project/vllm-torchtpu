@@ -4984,9 +4984,7 @@ class TPUModelRunner(GPUModelRunner):
                     if self.pcp_manager is not None
                     else _get_padded_token_len(self.num_tokens_paddings, _sched_total)
                 )
-                _decode_qlen = int(
-                    getattr(self.vllm_config, "uniform_decode_query_len", 1) or 1
-                )
+                _decode_qlen = int(self.uniform_decode_query_len or 1)
                 _max_req_tok = int(
                     max(scheduler_output.num_scheduled_tokens.values(), default=0)
                 )

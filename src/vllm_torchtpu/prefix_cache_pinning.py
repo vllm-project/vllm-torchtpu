@@ -19,6 +19,8 @@ import contextvars
 import json
 from typing import Any, cast
 
+import torch.distributed as dist
+
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
@@ -362,13 +364,8 @@ def record_step_bucket(
     """Aggregate per-step scheduled-token and bucket telemetry; log periodically."""
     if sched_tokens <= 0 or bucket_tokens <= 0:
         return
-    try:
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
-            return
-    except Exception as exc:
-        logger.debug("Skipping dist rank check: %s", exc)
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        return
     key = "prefill" if has_prefill else "decode"
     split = _BUCKET_STATS_STATE[key]
     if not split:
@@ -396,13 +393,17 @@ def record_step_bucket(
         )
 
 
-def install_patches() -> bool:
+def install_patches() -> bool | None:
     """Install opted-in prefix-cache diagnostic and pinning patches."""
-    applied = False
+    if (
+        not envs.VLLM_TPU_LOG_PREFIX_CACHE_EVENTS
+        and not envs.VLLM_TPU_PIN_PROMPT_MAMBA_CKPT
+    ):
+        return None
     if envs.VLLM_TPU_LOG_PREFIX_CACHE_EVENTS:
         _patch_prefix_cache_event_log()
-        applied = True
+        logger.info("Applied TPU patch: prefix cache event logging.")
     if envs.VLLM_TPU_PIN_PROMPT_MAMBA_CKPT:
         _patch_pin_prompt_mamba_ckpt()
-        applied = True
-    return applied
+        logger.info("Applied TPU patch: prompt Mamba checkpoint pinning.")
+    return True

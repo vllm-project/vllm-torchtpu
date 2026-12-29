@@ -41,7 +41,7 @@ def test_defaults_off_and_install_noop(monkeypatch):
     assert envs.VLLM_TPU_PIN_PROMPT_MAMBA_CKPT is False
     monkeypatch.setattr(envs, "VLLM_TPU_LOG_PREFIX_CACHE_EVENTS", False)
     monkeypatch.setattr(envs, "VLLM_TPU_PIN_PROMPT_MAMBA_CKPT", False)
-    assert prefix_cache_pinning.install_patches() is False
+    assert prefix_cache_pinning.install_patches() is None
 
 
 def test_pin_prompt_mamba_ckpt_keeps_anchor_until_free(monkeypatch):
