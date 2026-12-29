@@ -326,6 +326,7 @@ def test_dp_refuses_two_slices_on_one_host(monkeypatch, host_ips, repeated):
     message = str(error.value)
     assert f"with {repeated} more than once" in message
     assert '{"tpu_multiport_dp": {"enabled": true}}' in message
+    assert '{"tpu_multiport_dp": {"enabled": true, "multihost": true}}' in message
     topology.assert_not_called()
     assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
     assert mp._DP_DONE_SENTINEL not in os.environ
@@ -612,3 +613,157 @@ def test_the_slice_of_one_host_next_to_a_larger_one_starts_alone(
     topology.assert_not_called()
     for key in ("MASTER_ADDR", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "TPU_NUM_HOSTS"):
         assert key not in os.environ
+
+
+def _stub_multiport_store(monkeypatch, host_ips, sb_hosts, *, session="77"):
+    published = {"tpu_mp_multiport_dp_xprof_session_id": session.encode()}
+    for i, (ip, sb) in enumerate(zip(host_ips, sb_hosts)):
+        published[f"tpu_mp_multiport_dp_ip_{i}"] = ip.encode()
+        published[f"tpu_mp_multiport_dp_sb_host_{i}"] = sb.encode()
+    store = Mock()
+    store.get.side_effect = published.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    return store
+
+
+def test_multiport_dp_rejects_uneven_ranks_per_host(monkeypatch):
+    host_ips = ["10.0.0.1", "10.0.0.1", "10.0.0.1", "10.0.0.2"]
+    _stub_multiport_store(monkeypatch, host_ips, host_ips)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    topology = Mock(return_value="1,2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+    )
+    with pytest.raises(ValueError, match="same number of DP ranks on every host"):
+        mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
+    topology.assert_not_called()
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+    assert mp._DP_DONE_SENTINEL not in os.environ
+
+
+def test_multiport_dp_rejects_inconsistent_sb_host_on_same_ip(monkeypatch):
+    host_ips = ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
+    sb_hosts = ["pod-0.svc", "pod-other.svc", "pod-1.svc", "pod-1.svc"]
+    _stub_multiport_store(monkeypatch, host_ips, sb_hosts)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+    )
+    with pytest.raises(ValueError, match="inconsistent slicebuilder hosts"):
+        mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
+
+
+def test_multiport_dp_groups_canonical_ipv6_hosts_with_lws_dns(monkeypatch):
+    leader_dns = "vllm-lws-0.vllm-lws.default.svc.cluster.local"
+    worker1_dns = "vllm-lws-0-1.vllm-lws.default.svc.cluster.local"
+    dns_map = {leader_dns: "fd00:1::9", worker1_dns: "fd00:1::a"}
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: (
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
+            if host in dns_map
+            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
+        ),
+    )
+    # Ranks 0 and 1 are the same IPv6 host in different literal forms.
+    host_ips = ["fd00:1::0:9", "fd00:1::9", "fd00:1::a", "fd00:1::0:a"]
+    sb_hosts = [leader_dns, leader_dns, worker1_dns, worker1_dns]
+    _stub_multiport_store(monkeypatch, host_ips, sb_hosts)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    topology = Mock(return_value="2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    monkeypatch.setenv("TORCH_TPU_BASE_PORT", "8070")
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=1,
+        data_parallel_master_ip=leader_dns,
+        world_size=2,
+    )
+    mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
+    topology.assert_called_once_with(8)
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+        f"{host}:{8070 + slot}"
+        for host in (leader_dns, worker1_dns)
+        for slot in range(4)
+    )
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,2"
+
+
+def test_multiport_dp_single_host_rendezvous_defers_topology_to_pci_scan(monkeypatch):
+    host_ips = ["10.0.0.1"] * 4
+    _stub_multiport_store(monkeypatch, host_ips, host_ips)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    topology = Mock(return_value="should-not-run")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    monkeypatch.setenv("TORCH_TPU_BASE_PORT", "8070")
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=2,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+    )
+    mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
+    topology.assert_not_called()
+    assert "TORCH_TPU_TOPOLOGY" not in os.environ
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+        f"10.0.0.1:{8070 + slot}" for slot in range(8)
+    )
+
+
+def test_multiport_dp_preserves_preset_slicebuilder_addresses(monkeypatch):
+    host_ips = ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
+    _stub_multiport_store(monkeypatch, host_ips, host_ips)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    topology = Mock(return_value="2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    preset = (
+        " 10.0.0.1:18000 , 10.0.0.1:18001 , 10.0.0.1:18002 , 10.0.0.1:18003 , "
+        "10.0.0.2:19000 , 10.0.0.2:19001 , 10.0.0.2:19002 , 10.0.0.2:19003 "
+    )
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset)
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+    )
+    mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
+    topology.assert_called_once_with(8)
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
+        "10.0.0.1:18000,10.0.0.1:18001,10.0.0.1:18002,10.0.0.1:18003,"
+        "10.0.0.2:19000,10.0.0.2:19001,10.0.0.2:19002,10.0.0.2:19003"
+    )
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,2"
+
+
+@pytest.mark.parametrize(
+    "bad_preset",
+    [
+        "10.0.0.1:18000,10.0.0.2:19000",
+        "10.0.0.1:18000,,10.0.0.1:18002,10.0.0.1:18003,"
+        "10.0.0.2:19000,10.0.0.2:19001,10.0.0.2:19002,10.0.0.2:19003",
+    ],
+)
+def test_multiport_dp_rejects_invalid_preset_slicebuilder_addresses(
+    monkeypatch, bad_preset
+):
+    host_ips = ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
+    _stub_multiport_store(monkeypatch, host_ips, host_ips)
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", bad_preset)
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+    )
+    with pytest.raises(ValueError, match="Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        mp.prepare_mp_multihost_multiport_dp_env(config, 8, rendezvous_port=9002)
