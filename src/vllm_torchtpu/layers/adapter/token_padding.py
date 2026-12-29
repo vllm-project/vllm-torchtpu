@@ -86,6 +86,32 @@ class TokenPaddingState:
         return self.local_padding_mask[:num_tokens]
 
 
+# Rows the current forward also counts as padding (`extra_padding`).
+_extra_padding: torch.Tensor | None = None
+
+
+@contextlib.contextmanager
+def extra_padding(rows: torch.Tensor | None) -> Iterator[None]:
+    """Within the block, the padding masks also count the True rows of `rows`
+    (`[T]` bool over the forward's tokens) as padding, so the MoE routes
+    them nowhere: rows a forward computes but whose outputs go unread. Only
+    for the whole step's rows, without DP, PCP or sequence-parallel MoE."""
+    global _extra_padding
+    previous, _extra_padding = _extra_padding, rows
+    try:
+        yield
+    finally:
+        _extra_padding = previous
+
+
+def _with_extra(mask: torch.Tensor) -> torch.Tensor:
+    if _extra_padding is None:
+        return mask
+    if isinstance(_padding_state, _RowSubsetPadding):
+        raise NotImplementedError("extra_padding inside padding_of_rows")
+    return mask | _extra_padding[: mask.shape[0]]
+
+
 def set_padding_state(state: "TokenPaddingState | None") -> None:
     global _padding_state
     _padding_state = state
@@ -165,7 +191,9 @@ def _local_padding_mask(
     so every TP rank traces the same graph.
     """
     if not is_sequence_parallel:
-        return state.get_local_padding_mask(num_tokens)
+        return _with_extra(state.get_local_padding_mask(num_tokens))
+    if _extra_padding is not None:
+        raise NotImplementedError("extra_padding with sequence-parallel MoE")
     if isinstance(state, _RowSubsetPadding):
         # This rank's shard is a slice of the step's rows in step order; a
         # selection has no such shard.
@@ -221,6 +249,8 @@ def get_padding_mask_for_tokens(
     dp_size = int(dp_group.world_size) if dp_group is not None else 1
     pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
     if dp_size > 1 or pcp_size > 1:
+        if _extra_padding is not None:
+            raise NotImplementedError("extra_padding with DP or PCP")
         local_padding = _padding_state.get_local_padding_mask(
             num_tokens // (dp_size * pcp_size)
         ).to(torch.int8)
@@ -230,7 +260,7 @@ def get_padding_mask_for_tokens(
         if pcp_group is not None and pcp_size > 1:
             local_padding = pcp_group.all_gather(local_padding, dim=0)
         return local_padding.ne(0)
-    return _padding_state.get_local_padding_mask(num_tokens)
+    return _with_extra(_padding_state.get_local_padding_mask(num_tokens))
 
 
 def zero_routing_weights_for_padding(

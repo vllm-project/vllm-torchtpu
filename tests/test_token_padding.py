@@ -674,3 +674,26 @@ def test_mark_padding_describes_a_draft_forward():
         )
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_extra_padding_adds_rows_until_the_block_ends(monkeypatch):
+    class _SingleGroup:
+        world_size = 1
+
+    group = _SingleGroup()
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: group)
+    monkeypatch.setattr("vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: group)
+    with _padding_state(max_tokens=8, valid=3, padded=6):
+        skipped = torch.tensor([False, True, False, False, True, False])
+        with token_padding.extra_padding(skipped):
+            mask = token_padding.get_padding_mask_for_tokens(6, is_local_tensor=True)
+            assert mask is not None
+            assert mask.tolist() == [False, True, False, True, True, True]
+            with (
+                pytest.raises(NotImplementedError, match="padding_of_rows"),
+                token_padding.padding_of_rows(lambda mask: mask[:2]),
+            ):
+                token_padding.get_padding_mask_for_tokens(2, is_local_tensor=True)
+        mask = token_padding.get_padding_mask_for_tokens(6, is_local_tensor=True)
+        assert mask is not None
+        assert mask.tolist() == [False, False, False, True, True, True]

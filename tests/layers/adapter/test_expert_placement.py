@@ -404,6 +404,40 @@ def test_permute_routers_renumbers_gate_rows_and_score_bias(placement_file, bias
     expert_placement.check_routers_permuted()
 
 
+def test_a_gate_applied_outside_the_runner_is_renumbered_once_named(
+    placement_file,
+):
+    """A layer whose model applies its gate outside the runner is placed once
+    the model names that gate under the layer's name, and the gate's rows and
+    the score bias are renumbered as a runner's own gate's would be."""
+    runner = _Runner("model.layers.3.ffn.experts")
+    gate, runner.gate = runner.gate, None
+    weight = gate.weight.detach().clone()
+    score_bias = runner.routed_experts.e_score_correction_bias.detach().clone()
+    # Another layer's gate does not place this one.
+    expert_placement.register_outer_gate("model.layers.2.ffn.experts", gate)
+    with pytest.raises(ValueError, match="outside the MoE layer"):
+        expert_placement.apply(runner)
+    expert_placement.register_outer_gate("model.layers.3.ffn.experts", gate)
+    assert expert_placement.apply(runner)
+    expert_placement.permute_routers(_model(runner))
+    rows = list(ORDER)
+    torch.testing.assert_close(gate.weight.detach(), weight[rows])
+    torch.testing.assert_close(
+        runner.routed_experts.e_score_correction_bias.detach(), score_bias[rows]
+    )
+    expert_placement.check_routers_permuted()
+
+
+def test_a_new_model_load_forgets_the_named_gates(placement_file):
+    runner = _Runner("model.layers.3.ffn.experts")
+    gate, runner.gate = runner.gate, None
+    expert_placement.register_outer_gate("model.layers.3.ffn.experts", gate)
+    expert_placement.reset_model_state()
+    with pytest.raises(ValueError, match="outside the MoE layer"):
+        expert_placement.apply(runner)
+
+
 def test_a_score_bias_that_is_the_gate_bias_is_permuted_once(placement_file):
     # vLLM's K2 Horizon passes its gate's own bias as e_score_correction_bias.
     runner = _Runner("model.layers.3.ffn.experts", bias=True)

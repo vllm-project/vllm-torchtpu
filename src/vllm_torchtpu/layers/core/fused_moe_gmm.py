@@ -24,6 +24,10 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     dense_expert_moe,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.moe_onehot_permute import (
+    blockwise_onehot_permute,
+    can_use_blockwise_onehot_permute,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -442,10 +446,11 @@ def prepare_routed_gmm_inputs(
     # non-ragged paths within `_COUNTING_SORT_SCATTER_MAX_ROWS`, scattering
     # `token_indices_flat` by those positions also removes the packed value
     # sort.
+    # Above the one-hot threshold, EP gathers only the valid local prefix:
+    # SparseCore's ragged gather, or without SparseCore the TensorCore
+    # blockwise one-hot permute.
     ragged_permute = (
-        use_ep
-        and use_sparse_core
-        and token_indices_flat.shape[0] > onehot_moe_permute_threshold
+        use_ep and token_indices_flat.shape[0] > onehot_moe_permute_threshold
     )
     counting_sort = ragged_permute or (
         _COUNTING_SORT and token_indices_flat.shape[0] <= _SINGLE_SORT_MAX_ROWS
@@ -513,8 +518,9 @@ def prepare_routed_gmm_inputs(
         else:
             token_indices_sorted = token_indices_flat[sorted_indices]
 
-    if use_ep and use_sparse_core:
-        if token_indices_sorted.shape[0] <= onehot_moe_permute_threshold:
+    if use_ep:
+        valid_count = group_sizes_local.sum(dtype=jnp.int32)
+        if not ragged_permute:
             # Use one-hot matmul for permutation, which can be faster for small
             # batch size. When `argsort_revert_indices` came from the counting
             # sort, build the `[M, T]` permutation directly from it so
@@ -537,17 +543,35 @@ def prepare_routed_gmm_inputs(
                     dtype=hidden_states_local.dtype,
                 )
             x = onehot @ hidden_states_local
-        else:
+        elif use_sparse_core:
             # Match uLLM/reference EP routing: materialize the valid local
             # expert prefix through SparseCore ragged_gather. Invalid
             # non-local rows are sorted after the valid prefix.
-            valid_count = group_sizes_local.sum(dtype=jnp.int32)
             x = ragged_gather_v2(
                 hidden_states_local,
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
             )
+        elif can_use_blockwise_onehot_permute(
+            hidden_states_local, token_indices_sorted, valid_count[None]
+        ):
+            x = blockwise_onehot_permute(
+                hidden_states_local, token_indices_sorted, valid_count[None]
+            )
+        else:
+            logger.warning_once(
+                "[fused_moe_gmm] EP MoE permute without SparseCore: hidden "
+                "states %s %s with %d routes can't run "
+                "blockwise_onehot_permute (no TPU, or its shape constraints "
+                "in kernels/megablox/moe_onehot_permute.py don't hold), so a "
+                "plain gather of every route, not only the valid local "
+                "prefix, runs instead (slower).",
+                tuple(hidden_states_local.shape),
+                str(hidden_states_local.dtype),
+                token_indices_sorted.shape[0],
+            )
+            x = hidden_states_local[token_indices_sorted]
     else:
         x = hidden_states_local[token_indices_sorted]
     return (
@@ -590,7 +614,8 @@ def moe_gmm(
     padded-token skipping (mask is all True); with skipping it also zeroes
     the contributions of the dropped padded routes. It keeps the single code
     path uniform for both EP and non-EP.
-    EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
+    EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement,
+    or without SparseCore the TensorCore blockwise one-hot kernels.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
@@ -668,18 +693,19 @@ def moe_gmm(
                     valid_mask_flat,
                     reduce_group_size=topk,
                 ).astype(x.dtype)
-    if use_ep and use_sparse_core:
+    if use_ep:
+        # `argsort_revert_indices` is a permutation (each route's sorted
+        # position), so sorting by it puts the weights in sorted order: the
+        # gather by the unmaterialized forward permutation. On a v6e at
+        # 16384 routes (scripts/benchmark_ep_route_sort.py), XLA's
+        # TensorCore scatter through it took 65.8 us, this sort 7.4 us.
+        _, topk_weights_sorted = jax.lax.sort(
+            (argsort_revert_indices, topk_weights_flat), num_keys=1, is_stable=False
+        )
+        valid_count = group_sizes.sum(dtype=jnp.int32)[None]
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
             # for small batch size.
-            # `argsort_revert_indices` is the inverse of the sort, so scattering
-            # through it is the gather by the (unmaterialised) forward one.
-            topk_weights_sorted = (
-                jnp.zeros_like(topk_weights_flat)
-                .at[argsort_revert_indices]
-                .set(topk_weights_flat)
-            )
-            valid_count = group_sizes.sum(dtype=jnp.int32)[None]
             if (
                 envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
                 and can_use_blockwise_onehot_unpermute(
@@ -719,13 +745,43 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
-        return ragged_gather_reduce(
+        if use_sparse_core:
+            return ragged_gather_reduce(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+            ).astype(x.dtype)
+        # Without SparseCore: the TensorCore blockwise combine of the valid
+        # prefix (the inverse of `blockwise_onehot_permute`). Its support
+        # check reads the chip's sizes, so a host with no TPU skips it.
+        if pltpu.is_tpu_device() and can_use_blockwise_onehot_unpermute(
             gmm2_res,
-            argsort_revert_indices,
-            topk_weights_flat,
-            valid_mask_flat,
-            reduce_group_size=topk,
-        ).astype(x.dtype)
+            token_indices_sorted,
+            topk_weights_sorted,
+            valid_count,
+            num_tokens=num_tokens,
+        ):
+            return blockwise_onehot_unpermute(
+                gmm2_res,
+                token_indices_sorted,
+                topk_weights_sorted,
+                valid_count,
+                num_tokens=num_tokens,
+            ).astype(x.dtype)
+        logger.warning_once(
+            "[fused_moe_gmm] EP MoE combine without SparseCore: expert "
+            "outputs %s %s with %s route weights for %d tokens can't run "
+            "blockwise_onehot_unpermute (no TPU, or its shape constraints in "
+            "kernels/megablox/moe_onehot_unpermute.py don't hold), so a "
+            "plain gather and sum of every route, not only the valid local "
+            "prefix, runs instead (slower).",
+            tuple(gmm2_res.shape),
+            str(gmm2_res.dtype),
+            str(topk_weights_sorted.dtype),
+            num_tokens,
+        )
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))
@@ -840,8 +896,9 @@ def fused_moe_func(
     local ids with an elementwise subtract and masks non-local experts.
     ``use_ep`` is a static flag enabling EP routing (identical across ranks,
     safe to bind as a compile-time constant); ``use_sparse_core`` is a static
-    flag selecting the #193 SparseCore ragged gather/gather-reduce (vs the
-    pre-#193 plain-JAX path).
+    flag selecting the #193 SparseCore ragged gather/gather-reduce (vs, under
+    EP, the TensorCore blockwise one-hot kernels where their shape constraints
+    hold, else the pre-#193 plain-JAX path).
 
     For packed weights, `rhs_quant_dtype` is used to specify the logical dtype of the
     weights. Currently, only INT4 logical weights packed inside INT32 or UINT32 carrier
@@ -898,8 +955,11 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
-        # The one-hot permute and unpermute are matmuls across all tokens, and
+    if use_ep and (
+        not use_sparse_core or num_tokens * topk <= onehot_moe_permute_threshold
+    ):
+        # The one-hot permute and unpermute (also the blockwise TensorCore
+        # kernels used without SparseCore) are matmuls across tokens, and
         # 0 * NaN == NaN: one token with a non-finite hidden state or routing
         # weight would turn every token's output into NaN. Zero those values
         # so the damage stays with that token.

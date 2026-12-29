@@ -43,6 +43,10 @@ post-processing it. A layer qualifies when its MoE runner computes the router
 logits from a gate it holds and selects among single experts rather than
 groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
 
+A model that applies a layer's gate outside its runner (`LatentMoE`, whose
+gate reads the hidden states while the runner hands its experts the latent
+ones) names it with `register_outer_gate`, and it is renumbered the same way.
+
 Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
 blocks, so no kernel and no compiled program changes. The router computes the
 same scores in slot order, so tokens select the same experts with the same
@@ -92,6 +96,8 @@ ROUTER_RENUMBERED_ATTR = "_tpu_router_renumbered"
 _APPLIED_LAYERS: dict[int, int] = {}
 # The placed layers whose router `permute_routers` has renumbered.
 _PERMUTED_LAYERS: set[int] = set()
+# Routed experts' layer name -> the gate its model applies outside the runner.
+_OUTER_GATES: dict[str, torch.nn.Module] = {}
 
 
 @dataclass(frozen=True)
@@ -218,6 +224,7 @@ def reset_model_state() -> None:
     _target_layers.cache_clear()
     _APPLIED_LAYERS.clear()
     _PERMUTED_LAYERS.clear()
+    _OUTER_GATES.clear()
 
 
 def clear_cache() -> None:
@@ -275,12 +282,29 @@ def fetch_filter_ids(name: str) -> frozenset[int] | None:
     return frozenset(ranks[_APPLIED_LAYERS[layer]])
 
 
+def register_outer_gate(layer_name: str, gate: torch.nn.Module) -> None:
+    """Name the gate that the MoE layer `layer_name` (its routed experts'
+    name) takes its router logits from outside its runner, so a placement
+    renumbers it as it would the runner's own. Call before building the
+    runner: its constructor places the layer."""
+    _OUTER_GATES[layer_name] = gate
+
+
+def _gate(runner) -> torch.nn.Module | None:
+    """The gate of a layer's router logits: its runner's, or the one its
+    model named with `register_outer_gate`."""
+    if runner.gate is not None:
+        return runner.gate
+    return _OUTER_GATES.get(runner.routed_experts.layer_name)
+
+
 def _unsupported_routing(runner) -> str | None:
     """Why renumbering this layer's experts would change its routing, if it
-    would: the router must take its logits from a gate the runner holds and
-    choose among single experts, not contiguous groups of them."""
+    would: the router must take its logits from a gate the runner holds (or
+    one `register_outer_gate` named) and choose among single experts, not
+    contiguous groups of them."""
     layer = runner.routed_experts
-    if runner.gate is None:
+    if _gate(runner) is None:
         return "computes its router logits outside the MoE layer"
     if layer.use_grouped_topk and (layer.num_expert_group or 1) > 1:
         return "selects its experts in groups of contiguous expert ids"
@@ -394,7 +418,8 @@ def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
     """The tensors that number a layer's experts, as (kind, tensor): "rows"
     for one indexed by expert along dim 0, "ids" for one holding expert ids."""
     layer = runner.routed_experts
-    gate = runner.gate
+    gate = _gate(runner)
+    assert gate is not None  # `apply` placed only layers with a gate
     tensors = [("rows", gate.weight)]
     if getattr(gate, "bias", None) is not None:
         tensors.append(("rows", gate.bias))

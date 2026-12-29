@@ -169,6 +169,87 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
+@pytest.mark.parametrize("impl", ["rowmax", "sort"])
+def test_select_experts_bias_weights_match_gather(monkeypatch, impl):
+    """With a correction bias, experts are chosen on the biased scores and
+    weighted by the unbiased ones: exactly `scores.gather` at the chosen ids."""
+    torch = pytest.importorskip("torch")
+    gen = torch.Generator().manual_seed(0)
+    hidden = torch.randn(64, 8, dtype=torch.bfloat16, generator=gen)
+    logits = torch.randn(64, 512, generator=gen)
+    bias = torch.randn(512, generator=gen) / 4
+    layer = _routing_layer(
+        topk=16, renormalize=False, scoring_func="sigmoid", e_score_correction_bias=bias
+    )
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
+    weights, ids = moe_routing.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk=16,
+        renormalize=False,
+        scoring_fn="sigmoid",
+        layer=layer,
+        topk_weights_float32=True,
+    )
+
+    scores = logits.sigmoid()
+    want_ids = torch.topk(scores + bias, k=16, dim=-1).indices
+    assert torch.equal(ids, want_ids.to(torch.int32))
+    assert torch.equal(weights, scores.gather(-1, want_ids))
+
+
+def test_rowmax_select_weights_by_values_on_the_host_and_on_a_tpu(monkeypatch):
+    """With `values`, `rowmax_select` weights the selected experts by them:
+    on the host through `rowmax_topk`, and for a TPU tensor through the
+    values op, which is registered at import as the plain op is."""
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_torchtpu.layers.adapter import router_topk
+
+    gen = torch.Generator().manual_seed(0)
+    values = torch.rand(8, 64, generator=gen)
+    scores = values + torch.randn(64, generator=gen) / 4
+    weights, ids = router_topk.rowmax_select(scores, 4, values)
+    want_ids = torch.topk(scores, k=4, dim=-1).indices
+    assert torch.equal(ids, want_ids.to(torch.int32))
+    assert torch.equal(weights, values.gather(-1, want_ids))
+
+    # The op a compile traces: its fake gives the kernel's output shapes.
+    assert hasattr(torch.ops.pallas, "moe_router_topk_values")
+    with FakeTensorMode() as mode:
+        fake = router_topk._values_op(
+            mode.from_tensor(scores), mode.from_tensor(values), 4
+        )
+    assert [(t.shape, t.dtype) for t in fake] == [
+        ((8, 4), torch.float32),
+        ((8, 4), torch.int32),
+    ]
+
+    class OnTpu:
+        device = SimpleNamespace(type="tpu")
+
+        def __init__(self, name):
+            self.name = name
+
+        def dim(self):
+            return 2
+
+        def float(self):
+            return self.name
+
+    calls = []
+    monkeypatch.setattr(
+        router_topk, "_values_op", lambda *args: calls.append(("values", *args))
+    )
+    monkeypatch.setattr(
+        router_topk, "_op", lambda *args: calls.append(("plain", *args))
+    )
+    router_topk.rowmax_select(OnTpu("scores"), 4, OnTpu("values"))
+    router_topk.rowmax_select(OnTpu("scores"), 4)
+    assert calls == [("values", "scores", "values", 4), ("plain", "scores", 4)]
+
+
 def test_router_topk_op_is_registered_at_import():
     """The op must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""
