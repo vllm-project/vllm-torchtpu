@@ -13,6 +13,14 @@ reach and turns automatic collection off; the cycles a step does create are
 reclaimed by explicit collections placed where every rank is at the same point,
 so the slice pays the pause once instead of once per rank.
 
+Those collections are generational. What serving keeps alive past warmup (each
+request's state, caches filled on first use) is scanned by every full
+collection: 27-42 ms on DSv4.1-Flash DP8 at c32 (job j-148c97f8), while it
+freed 20-2,000 objects each time, and every one of them stalled all eight
+ranks' device queues for ~36 ms. A cadence collection therefore scans only the
+objects allocated since the previous one; what survives it moves to the oldest
+generation, which a full collection examines every ``full_every``-th time.
+
 The policy belongs in **both** of a rank's processes. The model runner is one;
 its cadence is the DP-coordinated step. The other is the engine core, whose
 scheduler holds every request's block tables and allocates freely each step: a
@@ -43,10 +51,15 @@ logger = init_logger(__name__)
 class StepGCPolicy:
     """Freeze the post-warmup heap; collect on a step cadence, not on demand."""
 
-    def __init__(self, collect_every: int, name: str = "runner") -> None:
+    def __init__(
+        self, collect_every: int, name: str = "runner", full_every: int = 1
+    ) -> None:
         if collect_every < 0:
             raise ValueError(f"collect_every must not be negative: {collect_every}")
+        if full_every < 1:
+            raise ValueError(f"full_every must be positive: {full_every}")
         self.collect_every = collect_every
+        self.full_every = full_every
         self.name = name
         self.armed = False
         self.steps = 0
@@ -63,10 +76,11 @@ class StepGCPolicy:
         self.armed = True
         logger.info(
             "gc policy (%s): froze %d objects, automatic collection off, "
-            "explicit collection every %d coordinated steps",
+            "explicit collection every %d coordinated steps, full every %d",
             self.name,
             gc.get_freeze_count(),
             self.collect_every,
+            self.full_every,
         )
 
     def step(self) -> None:
@@ -87,21 +101,26 @@ class StepGCPolicy:
             return
         self.steps += 1
         if not running:
-            self.collect("wave end")
+            # Every rank is idle here, so a full collection costs no step.
+            self.collect("wave end", full=True)
         elif self.collect_every and step_counter % self.collect_every == 0:
             self.collect(f"wave step {step_counter}")
 
-    def collect(self, at: str) -> None:
-        started = time.perf_counter_ns()
-        collected = gc.collect()
-        elapsed = time.perf_counter_ns() - started
+    def collect(self, at: str, full: bool = False) -> None:
+        # Counted the same on every rank, so full collections stay aligned.
         self.collections += 1
+        full = full or self.collections % self.full_every == 0
+        generation = 2 if full else 1
+        started = time.perf_counter_ns()
+        collected = gc.collect(generation)
+        elapsed = time.perf_counter_ns() - started
         self.collect_ns += elapsed
         logger.info(
-            "gc policy (%s): %s, explicit collection %d freed %d objects in "
+            "gc policy (%s): %s, explicit %s collection %d freed %d objects in "
             "%.1f ms (%.3f ms/step amortized)",
             self.name,
             at,
+            "full" if full else "young",
             self.collections,
             collected,
             elapsed / 1e6,
@@ -113,12 +132,14 @@ _POLICY: StepGCPolicy | None = None
 _ENGINE_POLICY: StepGCPolicy | None = None
 
 
-def _make(mode: str, collect_every: int, name: str) -> StepGCPolicy | None:
+def _make(
+    mode: str, collect_every: int, name: str, full_every: int = 1
+) -> StepGCPolicy | None:
     if mode == "default":
         return None
     if mode != "freeze":
         raise ValueError(f"Unknown TPU_GC_POLICY: {mode}")
-    return StepGCPolicy(collect_every, name)
+    return StepGCPolicy(collect_every, name, full_every)
 
 
 _TRACE_MIN_NS = 2_000_000
@@ -170,10 +191,10 @@ def install_trace(name: str) -> None:
     )
 
 
-def install(mode: str, collect_every: int) -> StepGCPolicy | None:
+def install(mode: str, collect_every: int, full_every: int = 1) -> StepGCPolicy | None:
     """Create the policy named by ``TPU_GC_POLICY``, or none for 'default'."""
     global _POLICY
-    _POLICY = _make(mode, collect_every, "runner")
+    _POLICY = _make(mode, collect_every, "runner", full_every)
     return _POLICY
 
 
@@ -182,7 +203,9 @@ def arm_after_warmup() -> None:
 
     if envs.TPU_GC_TRACE:
         install_trace("runner")
-    policy = install(envs.TPU_GC_POLICY, envs.TPU_GC_COLLECT_EVERY)
+    policy = install(
+        envs.TPU_GC_POLICY, envs.TPU_GC_COLLECT_EVERY, envs.TPU_GC_FULL_EVERY
+    )
     if policy is not None:
         policy.arm()
 
@@ -209,7 +232,12 @@ def install_engine_core() -> None:
         install_trace("engine core")
     if getattr(EngineCoreProc._process_engine_step, "_tpu_gc_policy", False):
         return
-    policy = _make(envs.TPU_GC_POLICY, envs.TPU_GC_COLLECT_EVERY, "engine core")
+    policy = _make(
+        envs.TPU_GC_POLICY,
+        envs.TPU_GC_COLLECT_EVERY,
+        "engine core",
+        envs.TPU_GC_FULL_EVERY,
+    )
     if policy is None:
         return
     _ENGINE_POLICY = policy

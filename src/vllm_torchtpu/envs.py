@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
+    TPU_GC_FULL_EVERY: int = 16
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
@@ -1356,6 +1357,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # together; 0 never collects. 'default' leaves CPython's own cadence.
     "TPU_GC_POLICY": env_with_choices("TPU_GC_POLICY", "freeze", ["default", "freeze"]),
     "TPU_GC_COLLECT_EVERY": env_nonnegative_int("TPU_GC_COLLECT_EVERY", 500),
+    # Every this many of those collections is a full one; the others scan only
+    # what was allocated since the previous collection. 1 makes all of them full.
+    "TPU_GC_FULL_EVERY": env_positive_int_or_none("TPU_GC_FULL_EVERY", 16),
     # Log every cyclic collection of 2 ms or more in the model runner and the
     # engine core (generation, duration, wall-clock ns), to line stalls up
     # with collections in the step records. Independent of TPU_GC_POLICY.

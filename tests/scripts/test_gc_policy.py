@@ -42,6 +42,49 @@ def test_collection_runs_on_the_step_cadence_only():
     assert policy.collections == 2
 
 
+class _Node:
+    """A weakly referenceable object for building reference cycles."""
+
+
+def _cycle():
+    a, b = _Node(), _Node()
+    a.other, b.other = b, a
+    return a
+
+
+def test_cadence_collections_are_young_until_every_full_every_th():
+    """A cycle that outlived one collection sits in the oldest generation:
+    young collections leave it alone and the full one reclaims it."""
+    import weakref
+
+    policy = gc_policy.StepGCPolicy(collect_every=1, full_every=3)
+    policy.arm()
+    node = _cycle()
+    ref = weakref.ref(node)
+    policy.step()  # young: node survives and is promoted
+    del node
+    policy.step()  # young: the garbage cycle is old, so it stays
+    assert ref() is not None
+    policy.step()  # full
+    assert ref() is None
+    assert policy.collections == 3
+
+
+def test_young_collection_reclaims_a_new_cycle():
+    import weakref
+
+    policy = gc_policy.StepGCPolicy(collect_every=1, full_every=100)
+    policy.arm()
+    ref = weakref.ref(_cycle())
+    policy.step()
+    assert ref() is None
+
+
+def test_full_every_must_be_positive():
+    with pytest.raises(ValueError):
+        gc_policy.StepGCPolicy(collect_every=1, full_every=0)
+
+
 def test_cadence_zero_never_collects():
     policy = gc_policy.StepGCPolicy(collect_every=0)
     policy.arm()
@@ -142,9 +185,16 @@ def test_dp_engine_core_collects_when_the_wave_ends(engine_classes):
     core.step_counter, core.running = 0, True
     EngineCoreProc._process_engine_step(core)
     DPEngineCoreProc._has_global_unfinished_reqs(core, True)
+    import weakref
+
+    node = _cycle()
+    ref = weakref.ref(node)
+    policy.collect("promote")  # young: node moves to the oldest generation
+    del node
     core.running = False  # every rank reaches this iteration together
     assert not DPEngineCoreProc._has_global_unfinished_reqs(core, False)
-    assert policy.collections == 1
+    assert policy.collections == 2
+    assert ref() is None  # the wave-end collection is full
 
 
 def test_engine_core_install_is_inert_under_the_default_policy(monkeypatch):
