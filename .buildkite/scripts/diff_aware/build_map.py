@@ -218,9 +218,10 @@ def build_step(
 
     A pod counts only once one of its processes recorded a function of this
     repo, and a job only once one of its pods did or its pytest session
-    finished having selected no test: every pod writes pytest.installed when
-    the recorder is installed, so a directory alone proves nothing. A pod
-    folder that never counts makes the row thin (silent_pods).
+    finished cleanly (no errors, exit status 0 or 5) having selected no test:
+    every pod writes pytest.installed when the recorder is installed, so a
+    directory alone proves nothing. A pod folder that never counts makes the
+    row thin (silent_pods).
     """
     functions: dict[str, set[str]] = defaultdict(set)
     tests: dict[str, int] = defaultdict(int)
@@ -473,11 +474,12 @@ def agent_outcomes(
         if proc.returncode == 0 and value:
             outcomes[key] = value
         else:
-            print(
-                f"WARNING: no outcome for {key}: buildkite-agent exited "
-                f"{proc.returncode}",
-                file=sys.stderr,
+            why = (
+                f"buildkite-agent exited {proc.returncode}"
+                if proc.returncode
+                else "buildkite-agent printed nothing"
             )
+            print(f"WARNING: no outcome for {key}: {why}", file=sys.stderr)
     return outcomes
 
 

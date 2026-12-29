@@ -381,9 +381,15 @@ class BuildMapTest(unittest.TestCase):
 
     def test_an_empty_session_that_broke_does_not_count_its_job(self) -> None:
         # Selected no test because collection failed: an error, or exit 2.
-        for broken in ({"errors": 1, "exitstatus": 2}, {"errors": 0, "exitstatus": 2}):
+        for broken in (
+            {"errors": 1, "exitstatus": 2},
+            {"errors": 0, "exitstatus": 2},
+            {"errors": 1, "exitstatus": 5},
+        ):
             with self.subTest(**broken):
-                self.download = self.tmp / f"download{broken['errors']}"
+                self.download = self.tmp / (
+                    f"download{broken['errors']}{broken['exitstatus']}"
+                )
                 step = "v7x_unit_tests_general_nightly"
                 self._write(
                     step, 0, _process(jobs=2, functions=[(_POD_ROOT + "a.py", "f")])
@@ -527,6 +533,8 @@ class BuildMapTest(unittest.TestCase):
             key = cmd[-1]
             if key == "boom":
                 raise OSError("no agent")
+            if key == "empty":
+                return subprocess.CompletedProcess(cmd, 0, "\n", "")
             ok = key == "a"
             return subprocess.CompletedProcess(
                 cmd, 0 if ok else 1, "passed\n" if ok else "", ""
@@ -534,9 +542,12 @@ class BuildMapTest(unittest.TestCase):
 
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            outcomes = self.bm.agent_outcomes(["a", "b", "boom"], run=run)
+            outcomes = self.bm.agent_outcomes(["a", "b", "empty", "boom"], run=run)
         self.assertEqual(outcomes, {"a": "passed"})
         self.assertIn("no outcome for b: buildkite-agent exited 1", stderr.getvalue())
+        self.assertIn(
+            "no outcome for empty: buildkite-agent printed nothing", stderr.getvalue()
+        )
         self.assertIn("no outcome for boom: no agent", stderr.getvalue())
 
     def test_main_writes_the_map_or_reports_no_recordings(self) -> None:
