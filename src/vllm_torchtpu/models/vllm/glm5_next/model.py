@@ -1123,15 +1123,15 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     def process_weights_after_loading(self) -> None:
         """Post-load preparation that must happen before any traced forward.
 
-        Folds every KDA layer's conv weight into the Kimi ops' layout (vLLM's
-        per-module hook normally does this already; the fold is idempotent,
-        and running it here keeps it independent of which hooks a vLLM
-        version calls).
+        Folds every KDA layer's conv weight into the Kimi ops' layout and
+        prepares every mHC site's weights (vLLM's per-module hook normally
+        does this already; both are idempotent, and running them here keeps
+        them independent of which hooks a vLLM version calls).
         """
         for module in self.modules():
             if isinstance(module, glm53_kda_tpu.Glm53TpuKimiDeltaAttention):
                 module.fold_conv_weight()
-            elif isinstance(module, Glm53DsaIndexer):
+            elif isinstance(module, (Glm53DsaIndexer, Glm5NextHyperConnection)):
                 module.process_weights_after_loading()
 
     @classmethod

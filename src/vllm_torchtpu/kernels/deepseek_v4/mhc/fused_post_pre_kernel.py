@@ -462,7 +462,23 @@ def fused_post_pre_gated(
     assert fn_hi.shape == (hc_mult3, hc_hidden), (fn_hi.shape, res2d.shape)
     assert norm_weight.shape == (1, hidden_size), norm_weight.shape
 
-    tb, padded_tokens = utils.select_token_block(num_tokens, token_block_size)
+    def _vmem_need(tb: int) -> int:
+        # Double-buffered bf16 x / streams in and streams / layer out, the
+        # lane-padded f32 post / comb blocks in and out, the resident fn
+        # chunks (double-buffered too), and the f32 streams plus two f32
+        # (tb, hidden) temporaries of the recombine and collapse.
+        blocks = 2 * tb * (2 * 2 * hidden_size + 2 * 2 * hc_hidden)
+        gate_blocks = 2 * 4 * tb * 128 * 4
+        weights = 2 * 3 * hc_mult3 * hc_hidden * 2
+        temporaries = tb * (4 * hc_hidden + 2 * 4 * hidden_size)
+        return blocks + gate_blocks + weights + temporaries
+
+    tb, padded_tokens = utils.select_token_block(
+        num_tokens,
+        token_block_size,
+        vmem_need=_vmem_need,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
     x2d, res2d, post2d, comb2d = utils.pad_to(padded_tokens, x2d, res2d, post2d, comb2d)
 
     compiler_params = pltpu.CompilerParams(

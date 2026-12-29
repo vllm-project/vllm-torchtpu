@@ -146,7 +146,8 @@ def gate_table(hc_scale: jax.Array, hc_base: jax.Array, hc_mult: int) -> jax.Arr
     pre, post and comb entries of ``hc_scale`` spread over their columns),
     row ``GATE_TABLE_BASE_ROW`` the bias ``hc_base``. A weight-only
     transform: build it once at load, so no per-step slicing of the two
-    tiny parameters runs.
+    tiny parameters runs. The reference for the load-time torch version,
+    ``deepseek_v4_mhc_op.prepare_mhc_weights``.
     """
     hc_mult3 = hc_base.shape[0]
     assert hc_mult3 == (2 + hc_mult) * hc_mult <= GATE_TABLE_SHAPE[1], hc_mult3
@@ -234,7 +235,8 @@ def mhc_gates_in_block(
 def rms_norm_in_block(x_bf16: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
     """Weighted RMSNorm of a bf16 (tb, H) block, all in f32, cast once to bf16.
 
-    Same rounding points as ``layers/adapter/ir_ops.py:rms_norm``.
+    Same rounding points as ``layers/adapter/ir_ops.py:rms_norm``, but not
+    dispatched through ``ir_op_priority``: that knob does not reach it.
     """
     xf = x_bf16.astype(jnp.float32)
     variance = jnp.sum(xf * xf, axis=-1, keepdims=True) / xf.shape[-1]
