@@ -19,35 +19,25 @@ CPU-only and TPU checks skip cleanly on TPU generations below 7.
 
 from __future__ import annotations
 
+import jax
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
+from tests.models.qwen4_exp.test_qwen4_exp_tokamax_qsa import _STATICS, RATIO
 
 from vllm_torchtpu.models.qwen4_exp.adapter.qsa import (
-    TokamaxQsaStatics,
     load_tokamax_qsa_op,
     tokamax_qsa_attention,
 )
 
 pytestmark = pytest.mark.tpu_test
 
-_RATIO = 4
-_STATICS = TokamaxQsaStatics(
-    compress_ratio=_RATIO,
-    topk_blocks=4,
-    rope_dim=64,
-    rope_theta=1e7,
-    scale=256**-0.5,
-    norm_eps=1e-6,
-)
-
 
 @pytest.fixture
 def tpu_gen7() -> None:
-    jax = pytest.importorskip("jax")
-    pltpu = pytest.importorskip("jax.experimental.pallas.tpu")
     if jax.default_backend() != "tpu":
         pytest.skip("tokamax QSA needs a TPU backend.")
-    if pltpu.get_tpu_info().generation < 7:  # pyrefly: ignore[missing-attribute]
+    if pltpu.get_tpu_info().generation < 7:
         pytest.skip("tokamax QSA is supported on TPU generation 7+.")
 
 
@@ -56,9 +46,8 @@ def test_tokamax_qsa_no_ring_slot_does_not_overwrite_last_slot(
 ) -> None:
     """A dummy/padded row with raw_ring_indices == -1 must drop its ring write
     rather than wrapping to slot num_ring_slots - 1 or aliasing row 0."""
-    pytest.importorskip("torch_tpu")
     op = load_tokamax_qsa_op()
-    # Kept until rebased onto main's tokamax pin; replace with `assert op is not None`.
+    # TODO: replace with `assert op is not None` once rebased onto main's tokamax pin.
     if op is None:
         pytest.skip("installed tokamax wheel predates qsa_attention")
 
@@ -66,12 +55,12 @@ def test_tokamax_qsa_no_ring_slot_does_not_overwrite_last_slot(
     num_ring_slots = 4
     last_slot = num_ring_slots - 1
     page_size = 16
-    ring_size = 2 * _RATIO
+    ring_size = 2 * RATIO
     main_pool = torch.zeros(
         (4, page_size, 1, 2, 256), dtype=torch.bfloat16, device=device
     )
     index_pool = torch.zeros(
-        (4, page_size // _RATIO // 2, 2, 128), dtype=torch.bfloat16, device=device
+        (4, page_size // RATIO // 2, 2, 128), dtype=torch.bfloat16, device=device
     )
     sentinel_last_slot = torch.full((ring_size, 128), 7.5, dtype=torch.bfloat16)
     raw_ring_cpu = torch.zeros((num_ring_slots, ring_size, 128), dtype=torch.bfloat16)
