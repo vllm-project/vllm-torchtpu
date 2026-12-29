@@ -370,6 +370,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
+    # And the candidate verify ops (`pallas::candidate_verify_*`), whose
+    # bodies and the exchange's mesh this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/sample/candidate_sampling.py",
     # Vocab-sharded greedy spec-verify branch module (`TPU_SHARDED_GREEDY_VERIFY`).
     "vllm_torchtpu/runner/sharded_greedy_verify.py",
 )

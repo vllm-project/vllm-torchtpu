@@ -48,7 +48,7 @@ from vllm_torchtpu.runner import (
     min_tokens,
     token_id_logprobs,
 )
-from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
+from vllm_torchtpu.runner.model_adapters import hooks_own_verify, model_hooks
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -61,14 +61,6 @@ if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
-
-
-def _hooks_own_verify(hooks: ModelHooks) -> bool:
-    cls = type(hooks)
-    return (
-        cls.verify_logits is not ModelHooks.verify_logits
-        or cls.sample_verify_chunk is not ModelHooks.sample_verify_chunk
-    )
 
 
 class GreedyVocabShardInputs(NamedTuple):
@@ -114,7 +106,7 @@ def resolve(runner: TPUModelRunner) -> ShardedGreedyVerifyHead | None:
     reason = None
     if runner.speculative_config is None:
         reason = "no speculative decoding"
-    elif _hooks_own_verify(model_hooks(runner)):
+    elif hooks_own_verify(model_hooks(runner)):
         reason = "the model's hooks compute or sample its verify chunks"
     elif (
         utils.get_dp_size(parallel) != 1

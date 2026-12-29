@@ -276,6 +276,8 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `TPU_CANDIDATE_SAMPLING` | `False` | Opt-in candidate-based non-greedy speculative verification (`layers/core/candidate_sampling.py`). When every active request is greedy or keeps `top_k <= 48`, selects per-vocab-shard top-64 candidates and runs bonus sampling and rejection verification over the merged candidates (with an exactness check and in-program full-vocabulary fallback). Under `data_parallel_size > 1`, reads each shard's candidates from the TP-gathered logits without adding collectives. |
+| `TPU_CANDIDATE_SAMPLING_PACKED_AG` | `False` | Opt-in 1-word packed `int32` `lax.all_gather` inside `candidate_sampling.verify_local` (packs `(bfloat16 logit, uint16 local_id)` candidates, `(top, first_local)`, `(boundary, 0)`, and `vocab_start` into one `[rows, kc + 3]` `int32` all-gather instead of 5 separate all-gathers when `shard_width < 65535`). |
 | `TPU_SHARDED_GREEDY_VERIFY` | `False` | Opt-in fused vocab-sharded greedy speculative verification (`runner/sharded_greedy_verify.py`). Defers LM head projection during `execute_model` and runs `index_select`, shard-local logits, out-of-vocab/shared `min_tokens` masking, `[rows, 2]` TP all-gather, and greedy rejection sampling in one `@helper_compile("sharded_greedy_verify_fused")` graph, falling back to full logits when ineligible. |
 
 ### Vocab-parallel sampling

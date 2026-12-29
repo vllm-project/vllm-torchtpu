@@ -94,6 +94,15 @@ def _ineligible_reason(
 ) -> tuple[torch.nn.Module | None, str | None]:
     if speculative:
         return None, "speculative decoding uses the full-logits rejection sampler"
+    return vocab_shard_head_owner(model, dp_lockstep)
+
+
+def vocab_shard_head_owner(
+    model: torch.nn.Module, dp_lockstep: bool
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` for the module holding an LM head whose TP ranks can
+    each sample from their own logits shard (``skip_gather=True``), or
+    ``(None, reason)``. Also called from ``runner/candidate_sampling.py``."""
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -215,9 +224,13 @@ def _has_structured_output(
 
 
 def step_eligible(
-    input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    feature: str = VOCAB_PARALLEL_SAMPLING_KEY,
 ) -> bool:
-    """Whether a step may use distributed non-greedy sampling."""
+    """Whether a step may use distributed non-greedy sampling. ``feature``
+    names the caller in the log line (``runner/candidate_sampling.py``)."""
     if (
         input_batch.all_greedy
         or input_batch.max_num_logprobs is not None
@@ -227,7 +240,7 @@ def step_eligible(
     if _has_structured_output(input_batch, requests):
         logger.info_once(
             "%s: steps with a structured-output request gather the full logits",
-            VOCAB_PARALLEL_SAMPLING_KEY,
+            feature,
         )
         return False
     return True
