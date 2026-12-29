@@ -55,10 +55,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.moe_onehot_bo
     bounded_onehot_permute,
     can_use_bounded_onehot,
 )
-from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.moe_tc_combine import (
-    tc_slab_combine,
-    tc_slab_combine_ok,
-)
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
@@ -109,9 +105,6 @@ _V3_PAYLOAD_SORT = (
 )
 if _V3_PAYLOAD_SORT:
     ragged_gather_reduce = functools.partial(ragged_gather_reduce_v3, payload_sort=True)
-# Fixed at import: EP steps of at least this many tokens combine the expert
-# outputs on the TensorCore (0 = never). See moe_tc_combine.
-_TC_COMBINE_MIN_TOKENS = envs.TPU_MOE_TC_COMBINE_MIN_TOKENS
 _FLAT_ROUTING_MIN_TOKENS = envs.TPU_MOE_FLAT_ROUTING_MIN_TOKENS
 # Skip padded rows (skip_padded_tokens) only in batches of at least this many
 # routes (T * top_k). Below it the rows still run, so the grouped matmul and the
@@ -119,11 +112,10 @@ _FLAT_ROUTING_MIN_TOKENS = envs.TPU_MOE_FLAT_ROUTING_MIN_TOKENS
 # out bitwise identical; their zero routing weights only drop them from the
 # combine. 0 = skip at every size.
 _SKIP_PADDED_MIN_ROUTES = envs.TPU_MOE_SKIP_PADDED_MIN_ROUTES
-if _TC_COMBINE_MIN_TOKENS or _V3_PAYLOAD_SORT or _FLAT_ROUTING_MIN_TOKENS:
+if _V3_PAYLOAD_SORT or _FLAT_ROUTING_MIN_TOKENS:
     logger.info(
-        "MoE row movement: TPU_MOE_TC_COMBINE_MIN_TOKENS=%d "
+        "MoE row movement: "
         "TPU_MOE_V3_PAYLOAD_SORT=%d TPU_MOE_FLAT_ROUTING_MIN_TOKENS=%d",
-        _TC_COMBINE_MIN_TOKENS,
         int(_V3_PAYLOAD_SORT),
         _FLAT_ROUTING_MIN_TOKENS,
     )
@@ -927,38 +919,13 @@ def moe_gmm(
                 out.append(routed.astype(x.dtype))
             return out[0] if pieces == 1 else jnp.concatenate(out)
 
-        def sc_combine():
-            return ragged_gather_reduce(
-                gmm2_res,
-                argsort_revert_indices,
-                topk_weights_flat,
-                valid_mask_flat,
-                reduce_group_size=topk,
-            ).astype(x.dtype)
-
-        if (
-            _TC_COMBINE_MIN_TOKENS
-            and num_tokens >= _TC_COMBINE_MIN_TOKENS
-            and gmm2_res.dtype == jnp.bfloat16
-            and tc_slab_combine_ok(num_tokens, gmm2_res.shape[-1])
-        ):
-            logger.info_once(
-                "TPU_MOE_TC_COMBINE_MIN_TOKENS=%d: TensorCore MoE combine "
-                "(tc_slab_combine) armed",
-                _TC_COMBINE_MIN_TOKENS,
-            )
-            out, overflow = tc_slab_combine(
-                gmm2_res,
-                argsort_revert_indices,
-                topk_weights_flat,
-                valid_mask_flat,
-                topk=topk,
-            )
-            # A token block whose routes need more slabs or extra routes than
-            # the kernel stages (far above the EP mean) takes the SparseCore
-            # combine.
-            return jax.lax.cond(overflow, sc_combine, lambda: out.astype(x.dtype))
-        return sc_combine()
+        return ragged_gather_reduce(
+            gmm2_res,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask_flat,
+            reduce_group_size=topk,
+        ).astype(x.dtype)
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))

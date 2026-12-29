@@ -533,9 +533,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_MOE_TC_COMBINE": env_bool("TPU_MOE_TC_COMBINE"),
-    "TPU_MOE_TC_COMBINE_MIN_TOKENS": env_nonnegative_int(
-        "TPU_MOE_TC_COMBINE_MIN_TOKENS", 0
-    ),
     "TPU_MOE_TC_COMBINE_PIECES": env_nonnegative_int("TPU_MOE_TC_COMBINE_PIECES", 1),
     "TPU_MOE_TC_COMBINE_V2": env_bool("TPU_MOE_TC_COMBINE_V2"),
     "TPU_MOE_TP_DENSE_FP4_BD2": env_bool("TPU_MOE_TP_DENSE_FP4_BD2"),
