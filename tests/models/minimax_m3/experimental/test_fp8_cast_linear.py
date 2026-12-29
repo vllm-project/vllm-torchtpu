@@ -34,9 +34,11 @@ def test_fp8_cast_matmul_close_to_bf16():
     w = jax.random.normal(jax.random.fold_in(k, 1), (512, 256)).astype(
         jnp.float8_e4m3fn
     )
-    s = jnp.full((256,), 2.0**-7, jnp.bfloat16)
+    # Distinct per-channel scales: a scale broadcast from channel 0, averaged
+    # or reversed over the output channels fails the error bound.
+    s = jnp.exp2((jnp.arange(256) % 5 - 8).astype(jnp.float32)).astype(jnp.bfloat16)
     y = quant._fp8_cast_matmul(x, w, s)
-    ref = (x.astype(jnp.float32) @ w.astype(jnp.float32)) * 2.0**-7
+    ref = (x.astype(jnp.float32) @ w.astype(jnp.float32)) * s.astype(jnp.float32)
     err = np.sqrt(np.mean((np.asarray(y, np.float32) - ref) ** 2)) / np.sqrt(
         np.mean(np.asarray(ref) ** 2)
     )
