@@ -78,6 +78,72 @@ def _merge_as_rank(outputs, lses, rank, monkeypatch):
     return cp_mla.merge_lse_partials_scatter_heads(outputs[rank], lses[rank])
 
 
+def test_local_head_swa_post_scatter_matches_pre_scatter_dual_bank(monkeypatch):
+    """Post-scatter local-head SWA merge matches pre-scatter rank-0 SWA merge."""
+    torch.manual_seed(7)
+    t, h_local, vdim = 6, 4, 8
+    h_full = 2 * h_local
+    prefix_out = torch.randn(2, t, h_full, vdim, dtype=torch.bfloat16)
+    prefix_lse = torch.randn(2, t, h_full, dtype=torch.float32)
+    win_out = torch.randn(t, h_full, vdim, dtype=torch.bfloat16)
+    win_lse = torch.randn(t, h_full, dtype=torch.float32)
+
+    # Edge cases: empty prefix on rank 0, empty prefix on both ranks, empty window,
+    # and both empty (with NaNs in empty slots).
+    prefix_lse[0, 1] = float("-inf")
+    prefix_out[0, 1] = float("nan")
+    prefix_lse[:, 2] = float("-inf")
+    prefix_out[:, 2] = float("nan")
+    win_lse[3] = float("-inf")
+    win_out[3] = float("nan")
+    prefix_lse[:, 4] = float("-inf")
+    win_lse[4] = float("-inf")
+
+    for rank in (0, 1):
+        is_r0 = torch.tensor(rank == 0, dtype=torch.bool)
+        # Pre-scatter baseline: rank-0 merges full 64-head window before DCP scatter.
+        pre_out_0, pre_lse_0 = cp_mla.merge_rank0_window_lse(
+            torch.tensor(True), prefix_out[0], prefix_lse[0], win_out, win_lse
+        )
+        pre_out_1, pre_lse_1 = cp_mla.merge_rank0_window_lse(
+            torch.tensor(False), prefix_out[1], prefix_lse[1], win_out, win_lse
+        )
+        ref = _merge_as_rank(
+            torch.stack([pre_out_0, pre_out_1], dim=0),
+            torch.stack([pre_lse_0, pre_lse_1], dim=0),
+            rank,
+            monkeypatch,
+        )
+
+        # Post-scatter local-head SWA: DCP scatter Bank A with return_lse=True,
+        # then merge local H/2 window bank.
+        group = _FakeGroup(prefix_out, prefix_lse, rank)
+        monkeypatch.setattr(cp_mla, "get_dcp_group", lambda g=group: g)
+        prefix_merged, prefix_merged_lse = cp_mla.merge_lse_partials_scatter_heads(
+            prefix_out[rank],
+            prefix_lse[rank],
+            is_backbone=True,
+            return_lse=True,
+            dcp_is_rank0=is_r0,
+        )
+        win_local_out = torch.where(
+            is_r0, win_out[:, :h_local, :], win_out[:, h_local:, :]
+        )
+        win_local_lse = torch.where(is_r0, win_lse[:, :h_local], win_lse[:, h_local:])
+        got, _ = cp_mla.merge_attn_lse_pair(
+            prefix_merged, prefix_merged_lse, win_local_out, win_local_lse
+        )
+        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+
+    # Also verify weight_in_out_dtype=True path handles NaN zero-weight rows.
+    group0 = _FakeGroup(prefix_out, prefix_lse, 0)
+    w_out, _ = dcp_comm.weight_by_lse(
+        prefix_out[0], prefix_lse[0], group0, out_dtype=torch.bfloat16
+    )
+    assert w_out.dtype == torch.bfloat16
+    assert torch.isfinite(w_out).all()
+
+
 def _merge_whole(outputs, lses, monkeypatch):
     """The full merged tensor, reassembled from every rank's scatter block"""
     return torch.cat(

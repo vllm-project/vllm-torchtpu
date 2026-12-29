@@ -4811,6 +4811,40 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         q_pe_dcp = all_gather_heads(
                             q_pe_flat, spans_pcp=self.pcp_kv_gather
                         )
+                    dcp_is_rank0 = getattr(layer, "_dcp_is_rank0", None)
+                    if dcp_is_rank0 is None:
+                        dcp_group = _get_dcp_group()
+                        dcp_is_rank0 = (
+                            int(dcp_group.rank_in_group) if dcp_group is not None else 0
+                        )
+                    local_head_swa = (
+                        envs.TPU_GLM_LOOP_LOCAL_HEAD_SWA
+                        and self.dcp_size == 2
+                        and not self.pcp_kv_gather
+                    )
+                    if local_head_swa:
+                        if not use_qrep:
+                            ql_nope_win, q_pe_win = ql_nope_flat, q_pe_flat
+                        elif isinstance(dcp_is_rank0, torch.Tensor):
+                            h_loc = layer.num_heads
+                            ql_nope_win = torch.where(
+                                dcp_is_rank0,
+                                ql_nope_dcp[:, :h_loc, :],
+                                ql_nope_dcp[:, h_loc:, :],
+                            )
+                            q_pe_win = torch.where(
+                                dcp_is_rank0,
+                                q_pe_dcp[:, :h_loc, :],
+                                q_pe_dcp[:, h_loc:, :],
+                            )
+                        else:
+                            h_loc = layer.num_heads
+                            h_off = 0 if dcp_is_rank0 == 0 else h_loc
+                            ql_nope_win = ql_nope_dcp[:, h_off : h_off + h_loc, :]
+                            q_pe_win = q_pe_dcp[:, h_off : h_off + h_loc, :]
+                    else:
+                        ql_nope_win, q_pe_win = ql_nope_dcp, q_pe_dcp
+
                     if cached_gathered_kv is not None:
                         assert (
                             getattr(
@@ -4824,8 +4858,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         g_nope, g_rope, g_kv_lens = cached_gathered_kv
                         window_out, window_lse = layer.sparse_mla_window_lse_op(
                             kv_cache,
-                            ql_nope_dcp,
-                            q_pe_dcp,
+                            ql_nope_win,
+                            q_pe_win,
                             kv_c_normed_flat,
                             k_pe_flat,
                             attn_metadata.seq_lens,
@@ -4864,8 +4898,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         if shared_bank:
                             window_out, window_lse = layer.sparse_mla_window_lse_op(
                                 kv_cache,
-                                ql_nope_dcp,
-                                q_pe_dcp,
+                                ql_nope_win,
+                                q_pe_win,
                                 kv_c_normed_flat,
                                 k_pe_flat,
                                 attn_metadata.seq_lens,
@@ -4898,8 +4932,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             )
                             window_out, window_lse = layer.sparse_mla_window_lse_op(
                                 kv_cache,
-                                ql_nope_dcp,
-                                q_pe_dcp,
+                                ql_nope_win,
+                                q_pe_win,
                                 kv_c_normed_flat,
                                 k_pe_flat,
                                 attn_metadata.seq_lens,
@@ -4907,25 +4941,39 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 attn_metadata.query_start_loc,
                                 attn_metadata.request_distribution,
                             )
-                    dcp_is_rank0 = getattr(layer, "_dcp_is_rank0", None)
-                    if dcp_is_rank0 is None:
-                        dcp_group = _get_dcp_group()
-                        dcp_is_rank0 = (
-                            int(dcp_group.rank_in_group) if dcp_group is not None else 0
+                    if local_head_swa:
+                        prefix_merged, prefix_merged_lse = (
+                            merge_lse_partials_scatter_heads(
+                                prefix_out,
+                                prefix_lse,
+                                is_backbone=vllm_compilation_backends.model_tag
+                                == "backbone",
+                                spans_pcp=False,
+                                return_lse=True,
+                                dcp_is_rank0=dcp_is_rank0,
+                            )
                         )
-                    merged_partial, merged_lse = merge_rank0_window_lse(
-                        dcp_is_rank0,
-                        prefix_out,
-                        prefix_lse,
-                        window_out,
-                        window_lse,
-                    )
-                    outputs = merge_lse_partials_scatter_heads(
-                        merged_partial,
-                        merged_lse,
-                        is_backbone=vllm_compilation_backends.model_tag == "backbone",
-                        spans_pcp=self.pcp_kv_gather,
-                    )
+                        outputs, _ = merge_attn_lse_pair(
+                            prefix_merged,
+                            prefix_merged_lse,
+                            window_out,
+                            window_lse,
+                        )
+                    else:
+                        merged_partial, merged_lse = merge_rank0_window_lse(
+                            dcp_is_rank0,
+                            prefix_out,
+                            prefix_lse,
+                            window_out,
+                            window_lse,
+                        )
+                        outputs = merge_lse_partials_scatter_heads(
+                            merged_partial,
+                            merged_lse,
+                            is_backbone=vllm_compilation_backends.model_tag
+                            == "backbone",
+                            spans_pcp=self.pcp_kv_gather,
+                        )
                 else:
                     if getattr(layer, "sparse_mla_window_lse_op", None) is None:
                         layer.sparse_mla_window_lse_op = (
