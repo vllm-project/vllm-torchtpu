@@ -243,6 +243,15 @@ def install_engine_core() -> bool:
                     self.vllm_config.cache_config.prefix_caching_hash_algo
                 ),
             )
+        # Logged here, not at install: INFO lines from the engine-core
+        # patch stage do not reach the served log.
+        logger.info(
+            "VLLM_TPU_ENGINE_INTAKE_GATE: request intake runs while the busy "
+            "loop waits on the workers (hand-over every %.0f us, gated block "
+            "hasher %s).",
+            gate._hand_over_s * 1e6,
+            "on" if self.request_block_hasher is not None else "off",
+        )
 
     EngineCore.__init__ = __init__
 
@@ -261,9 +270,4 @@ def install_engine_core() -> bool:
 
     MsgpackDecoder.decode = decode
     compact_prompt_tokens.between_slices = gate.checkpoint
-    logger.info(
-        "VLLM_TPU_ENGINE_INTAKE_GATE: request intake runs while the busy loop "
-        "waits on the workers (hand-over every %.0f us).",
-        gate._hand_over_s * 1e6,
-    )
     return True
