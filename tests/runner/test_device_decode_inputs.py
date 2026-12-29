@@ -435,12 +435,7 @@ def check_equivalence(runner, stock, inputs, metadata, num_reqs):
             "mamba_prefill_ckpt_indices",
         ):
             assert_equal(getattr(got, field), getattr(want, field))
-        for field in (
-            "pcp_metadata",
-            "sequence_layout_kind",
-            "sequence_layout_protocol",
-            "sequence_layout_version",
-        ):
+        for field in ("pcp_metadata", "use_pcp_streaming"):
             assert getattr(got, field) == getattr(want, field), field
 
 

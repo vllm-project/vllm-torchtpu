@@ -24,15 +24,15 @@ and the attention metadata builders run unchanged.
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-# The prepare program calls the stock walk's own `_staged_walk_products`
-# and the stock token bucket lookup `_first_ge` (as pcp_sequence_layout
-# does), so a device step stages what the stock path would.
+# The prepare program calls the stock walk's own `_staged_walk_products`,
+# so a device step stages what the stock path would.
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -40,11 +40,18 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     block_table_walk_plan,
     split_staged_walk_products,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    _first_ge,
-)
 from vllm_torchtpu.runner.device_decode.slots import DecodeSlots, num_reqs_padding
+
+
+def _num_tokens_padding(runner: Any, num_tokens: int) -> int:
+    """The stock token bucket of a step of `num_tokens` tokens without PCP:
+    the first `runner.num_tokens_paddings` entry that holds them."""
+    # tpu_runner's _get_padded_token_len, kept here like num_reqs_padding
+    # so that tpu_runner can import this package. The stock step also
+    # raises the bucket to DP's (_non_pcp_padded_num_tokens); the device
+    # path does not run with DP lockstep.
+    paddings = runner.num_tokens_paddings
+    return paddings[bisect.bisect_left(paddings, num_tokens)]
 
 
 @dataclass(frozen=True)
@@ -73,7 +80,7 @@ class DecodeShape:
         return DecodeShape(
             num_reqs=num_reqs,
             num_reqs_padded=num_reqs_padding(runner, num_reqs),
-            num_tokens_padded=_first_ge(runner.num_tokens_paddings, num_reqs),
+            num_tokens_padded=_num_tokens_padding(runner, num_reqs),
             target_rows=runner.num_reqs_max_model_len,
         )
 
@@ -309,7 +316,6 @@ def build_decode_attention_metadata(
         mamba_state_indices=inputs.mamba_state_indices,
         mamba_ckpt_window=runner._mamba_ckpt_window,
         mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
-        sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
         staged_block_tables=inputs.staged_block_tables,
         staged_mamba_products=inputs.staged_mamba_products,
     )
