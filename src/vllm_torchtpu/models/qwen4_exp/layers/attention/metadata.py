@@ -43,10 +43,12 @@ class StepAttnMetadata(Protocol):
 class QsaCompactCache:
     """One QSA layer's compact indexer caches for one step.
 
-    Published by whatever allocates them (the model runner side) under
-    ``qsa_compact_cache_key(prefix)`` in the forward context's
-    ``attn_metadata`` dict; Qwen4Exp only reads it. Without an entry the layer
-    keeps the plain-XLA QSA path.
+    When published under ``qsa_compact_cache_key(prefix)`` in the forward
+    context's ``attn_metadata`` dict, overrides the runner-bound
+    ``indexer.index_pool``/``indexer.raw_ring`` and
+    ``metadata.qsa_raw_ring_indices`` for that step. Once the main KV pool is
+    bound, runner-bound side caches are required if no override is published;
+    only unbound profiling/warmup forwards run without side caches.
 
     Attributes:
         index_pool: bfloat16 ``[num_index_pages, blocks_per_page // 2, 2,

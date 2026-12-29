@@ -125,7 +125,8 @@ class TokamaxQsaRuntime:
 
     Attributes:
         op_available: The tokamax ``qsa_attention`` op is loaded.
-        has_compact_cache: A producer published this layer's compact caches.
+        has_compact_cache: Compact indexer caches are available for this step
+            (via forward-context override or runner-bound side caches).
         main_pool_dtype: dtype of the main KV pool.
         main_pages: Pages of the main KV pool (``main_pool.shape[0]``).
         page_size: Tokens per main KV page (``main_pool.shape[1]``).
