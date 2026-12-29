@@ -460,13 +460,15 @@ class BuildMapTest(unittest.TestCase):
     def test_a_process_the_recorder_could_not_start_in_is_thin(self) -> None:
         # An #error file (fnrec found no tool id), or a file with no #start
         # header at all (fnrec opened it and died before writing one).
-        for text in (
-            "#error\tno_tool_id\ttools=[None]\tt=1\n",
-            "",
-            f"{_POD_ROOT}b.py\tg\t10\n",
+        for i, text in enumerate(
+            (
+                "#error\tno_tool_id\ttools=[None]\tt=1\n",
+                "",
+                f"{_POD_ROOT}b.py\tg\t10\n",
+            )
         ):
             with self.subTest(text=text):
-                self.download = self.tmp / f"download{len(text)}"
+                self.download = self.tmp / f"download{i}"
                 step = "v7x_integration_a"
                 self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
                 self._write(step, 0, text)
