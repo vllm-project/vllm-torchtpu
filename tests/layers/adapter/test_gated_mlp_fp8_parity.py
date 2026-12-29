@@ -318,7 +318,8 @@ def test_w8a16_fallback_and_fused_apply_arg_slots_cpu(monkeypatch):
     """Verify w8a16_max_rows skips Pallas and lands in the right fused op arg slot."""
     from jax.experimental import pallas as pl
     from vllm.model_executor.layers.activation import SiluAndMul
-    from vllm_torchtpu.kernels.quantized_matmul.xla import xla_quantized_matmul
+
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
     # 1. Kernel-level: w8a16_max_rows >= m skips pallas_call and matches W8A16 XLA.
     m, d, n = 128, 256, 64
@@ -340,7 +341,7 @@ def test_w8a16_fallback_and_fused_apply_arg_slots_cpu(monkeypatch):
         gu,
         w_q,
         w_s,
-        act_kind=kernel.ACT_SILU,
+        act_kind=int(kernel.GatedActivationKind.SILU),
         w8a16_max_rows=m,
         vmem_capacity_bytes=vmem,
     )
@@ -369,7 +370,7 @@ def test_w8a16_fallback_and_fused_apply_arg_slots_cpu(monkeypatch):
 
     down.quant_method.apply(down, torch.zeros(128, 512, dtype=torch.bfloat16))
     assert len(captured_args) == 1
-    assert captured_args[0][3] == kernel.ACT_SILU  # 1
+    assert captured_args[0][3] == int(kernel.GatedActivationKind.SILU)  # 1
     assert captured_args[0][4] == 64
     assert captured_args[0][5] == vmem
 
