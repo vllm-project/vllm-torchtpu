@@ -878,3 +878,59 @@ for dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn, jnp.uint8):
         timeout=60,
     )
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+
+
+def test_prebuild_routing_moe_allows_replicated_remote_scatter_when_opted_in():
+    cfg = {bridge.MOE_REMOTE_SCATTER_KEY: True}
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_REPLICATED_DISPATCH", False),
+        pytest.raises(ValueError, match="TPU_MOE_SEQUENCE_PARALLEL or DP > 1"),
+    ):
+        _prebuild(_layer(), additional_config=cfg)
+
+    seen = []
+    with patch.object(envs, "TPU_ROUTING_MOE_REPLICATED_DISPATCH", True):
+        _prebuild(
+            _layer(),
+            additional_config=cfg,
+            build_op=lambda *a, **kw: seen.append((a, kw)) or "op",
+        )
+    assert seen[0][0][3] is True
+    assert seen[0][0][4] is False
+
+
+def test_moe_fn_dispatches_replicated_dispatch_when_supported():
+    abs_mesh = jax.sharding.AbstractMesh((8,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(abs_mesh, "silu", False)
+    plan = bridge.tk_plan.RoutingMoEPlan(remote_scatter=True)
+    moe = bridge._moe_fn(abs_mesh, spec, plan, None)
+
+    def make_args(tokens):
+        return (
+            jax.ShapeDtypeStruct((tokens, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tokens, 10), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tokens, 10), jnp.int32),
+            jax.ShapeDtypeStruct((512, 256, 512), jnp.bfloat16),
+            jax.ShapeDtypeStruct((512, 256, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((512, 1, 512), jnp.float32),
+            jax.ShapeDtypeStruct((512, 1, 256), jnp.float32),
+            jax.ShapeDtypeStruct((8,), jnp.int32),
+        )
+
+    calls = []
+    with (
+        patch.object(
+            bridge.routing_moe_replicated,
+            "routing_moe",
+            side_effect=lambda *a, **k: calls.append(("rep", a[0].shape[0])),
+        ),
+        patch.object(
+            bridge.tk_modular,
+            "routing_moe",
+            side_effect=lambda *a, **k: calls.append(("tk", a[0].shape[0], k["plan"])),
+        ),
+        patch.object(envs, "TPU_ROUTING_MOE_REPLICATED_DISPATCH", True),
+    ):
+        moe(*make_args(64))
+        moe(*make_args(2048))
+    assert calls == [("rep", 64), ("tk", 2048, None)]

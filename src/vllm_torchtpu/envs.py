@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     TPU_RMOE_GMM_SMALL_ROW_BUCKETS: bool = False
     TPU_RMOE_GMM_DECODE_TILE_K2: int = 0
     TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
+    TPU_ROUTING_MOE_REPLICATED_DISPATCH: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -947,6 +948,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts).
     "TPU_ROUTING_MOE_EXPERT_SPLIT": env_nonnegative_int(
         "TPU_ROUTING_MOE_EXPERT_SPLIT", default=1
+    ),
+    # Opt-in single-kernel counting-sort dispatch metadata and unpadded
+    # per-token output reduction for replicated-token remote-scatter routing
+    # MoE. Default False.
+    "TPU_ROUTING_MOE_REPLICATED_DISPATCH": env_bool(
+        "TPU_ROUTING_MOE_REPLICATED_DISPATCH", default=False
     ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its

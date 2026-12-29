@@ -875,6 +875,7 @@ class TpuPlatform(Platform):
         "TPU_RMOE_GMM_SMALL_ROW_BUCKETS",
         "TPU_RMOE_GMM_DECODE_TILE_K2",
         "TPU_ROUTING_MOE_EXPERT_SPLIT",
+        "TPU_ROUTING_MOE_REPLICATED_DISPATCH",
     ]
 
     @classmethod
