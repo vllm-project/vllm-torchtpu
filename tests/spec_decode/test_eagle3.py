@@ -1777,26 +1777,39 @@ def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_conf
     )
 
 
-@pytest.mark.parametrize("has_qsa", [False, True])
-def test_build_dp_dummy_draft_sets_no_ring_slot_for_qsa(has_qsa):
-    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
+def _make_qsa_draft_proposer(
+    *,
+    has_qsa: bool,
+    max_num_reqs: int = 4,
+    unified_kv_layout: bool = True,
+):
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCaches
 
     proposer = make_proposer(draft_tp=1, method="mtp")
-    proposer.runner = SimpleNamespace(
+    proposer._draft_attn_layer_names = {"draft.attn.0"}
+    build_calls = []
+
+    runner = SimpleNamespace(
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _has_mamba_state=False,
+        _unified_kv_layout=unified_kv_layout,
         _dp_target_bucket=64,
-        _dp_step_max_reqs=16,
-        num_reqs_max_model_len=16,
-        max_num_reqs=16,
+        _dp_step_max_reqs=max_num_reqs,
+        num_reqs_max_model_len=max_num_reqs,
+        num_reqs_most_model_len=max_num_reqs,
+        max_num_reqs=max_num_reqs,
         num_tokens_paddings=[16, 32, 64],
         device=torch.device("cpu"),
         uses_mrope=False,
         _hidden_states_dtype=torch.bfloat16,
         kv_cache_config=None,
         pcp_manager=None,
+        _attn_metadata_builder_ctx=None,
+        empty_slot_mappings={},
         _qsa_side_caches=(
-            QsaSideCaches([], max_num_reqs=16, num_speculative_tokens=3)
+            QsaSideCaches([], max_num_reqs=max_num_reqs, num_speculative_tokens=3)
             if has_qsa
             else None
         ),
@@ -1807,64 +1820,10 @@ def test_build_dp_dummy_draft_sets_no_ring_slot_for_qsa(has_qsa):
         ),
         _dp_lockstep_enabled=lambda: True,
     )
-    proposer.draft_model = SimpleNamespace(
-        config=SimpleNamespace(hidden_size=8),
-        model=SimpleNamespace(use_aux_hidden_state=False),
-    )
 
-    dummy = proposer._build_dp_dummy_draft()
-    dummy_again = proposer._build_dp_dummy_draft()
-
-    qsa_indices = dummy.chunk.attn_ctx.qsa_raw_ring_indices
-    if not has_qsa:
-        assert qsa_indices is None
-        assert dummy_again.chunk.attn_ctx.qsa_raw_ring_indices is None
-        return
-    assert qsa_indices is not None
-    assert qsa_indices is dummy_again.chunk.attn_ctx.qsa_raw_ring_indices
-    assert torch.equal(qsa_indices, torch.full((16,), NO_RING_SLOT, dtype=torch.int32))
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "no_qsa",
-        "reuse_chunk",
-        "missing_indices",
-        "shape_mismatch",
-        "dummy_no_slot",
-        "dummy_ignores_chunk_indices",
-    ],
-)
-def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
-    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
-
-    proposer = make_proposer(draft_tp=1, method="mtp")
-    proposer._draft_attn_layer_names = {"draft.attn.0"}
-
-    runner = SimpleNamespace(
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-        _has_mamba_state=False,
-        _unified_kv_layout=True,
-        num_reqs_max_model_len=4,
-        num_reqs_most_model_len=4,
-        device=torch.device("cpu"),
-        _attn_metadata_builder_ctx=None,
-        empty_slot_mappings={},
-        _qsa_side_caches=(
-            None
-            if mode == "no_qsa"
-            else QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3)
-        ),
-    )
-    proposer.runner = runner
-    captured = []
-
-    def fake_build_attention_metadata(**_kwargs):
+    def fake_build_attention_metadata(**kwargs):
         ctx = runner._attn_metadata_builder_ctx
-        captured.append(ctx.qsa_raw_ring_indices)
+        build_calls.append((kwargs, ctx.qsa_raw_ring_indices))
         md = AttentionMetadata(
             input_positions=torch.zeros(2, dtype=torch.int32),
             block_tables=torch.zeros(1, dtype=torch.int32),
@@ -1876,16 +1835,79 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         return {"draft.attn.0": md}, None
 
     runner._build_attention_metadata = fake_build_attention_metadata
-    if mode in ("reuse_chunk", "dummy_ignores_chunk_indices"):
+    proposer.runner = runner
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+    return proposer, runner, build_calls
+
+
+@pytest.mark.parametrize("has_qsa", [False, True])
+def test_build_dp_dummy_draft_sets_no_ring_slot_for_qsa(has_qsa):
+    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT
+
+    proposer, _runner, build_calls = _make_qsa_draft_proposer(
+        has_qsa=has_qsa, max_num_reqs=16
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+
+    qsa_indices = dummy.chunk.attn_ctx.qsa_raw_ring_indices
+    if not has_qsa:
+        assert qsa_indices is None
+    else:
+        assert qsa_indices is not None
+        assert torch.equal(
+            qsa_indices, torch.full((16,), NO_RING_SLOT, dtype=torch.int32)
+        )
+
+    # Producer-to-consumer check: the dummy chunk flows cleanly through
+    # _build_draft_attn_metadata without overriding qsa_raw_ring_indices.
+    md = proposer._build_draft_attn_metadata(
+        dummy.chunk,
+        step_idx=0,
+        seq_lens_delta=0,
+        num_rejected_np=np.zeros(16, dtype=np.int32),
+    )
+    assert len(build_calls) == 1
+    assert build_calls[0][1] is qsa_indices
+    assert md["draft.attn.0"].qsa_raw_ring_indices is qsa_indices
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "no_qsa",
+        "reuse_chunk",
+        "dummy_with_indices",
+        "missing_indices",
+        "shape_mismatch",
+        "2d_shape_mismatch",
+        "dummy_missing_indices",
+        "dummy_shape_mismatch",
+    ],
+)
+def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
+    from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT
+
+    proposer, _runner, build_calls = _make_qsa_draft_proposer(
+        has_qsa=(mode != "no_qsa"), max_num_reqs=4
+    )
+
+    if mode == "reuse_chunk":
         chunk_indices = torch.tensor([2, 4, -1, -1], dtype=torch.int32)
-    elif mode == "shape_mismatch":
+    elif mode == "dummy_with_indices":
+        chunk_indices = torch.full((4,), NO_RING_SLOT, dtype=torch.int32)
+    elif mode in ("shape_mismatch", "dummy_shape_mismatch"):
         chunk_indices = torch.tensor([2, 4], dtype=torch.int32)
+    elif mode == "2d_shape_mismatch":
+        chunk_indices = torch.zeros((4, 1), dtype=torch.int32)
     else:
         chunk_indices = None
+
     pos_override = (
-        torch.zeros(2, dtype=torch.int32)
-        if mode in ("dummy_no_slot", "dummy_ignores_chunk_indices")
-        else None
+        torch.zeros(2, dtype=torch.int32) if mode.startswith("dummy_") else None
     )
     chunk = SimpleNamespace(
         num_reqs=2,
@@ -1902,7 +1924,13 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         ),
     )
 
-    if mode in ("missing_indices", "shape_mismatch"):
+    if mode in (
+        "missing_indices",
+        "shape_mismatch",
+        "2d_shape_mismatch",
+        "dummy_missing_indices",
+        "dummy_shape_mismatch",
+    ):
         with pytest.raises(AssertionError, match="qsa_raw_ring_indices"):
             proposer._build_draft_attn_metadata(
                 chunk,
@@ -1910,7 +1938,7 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
                 seq_lens_delta=0,
                 num_rejected_np=np.zeros(2, dtype=np.int32),
             )
-        assert captured == []
+        assert build_calls == []
         return
 
     md = proposer._build_draft_attn_metadata(
@@ -1920,22 +1948,13 @@ def test_build_draft_attn_metadata_propagates_qsa_raw_ring_indices(mode):
         num_rejected_np=np.zeros(2, dtype=np.int32),
     )
 
-    assert len(captured) == 1
+    assert len(build_calls) == 1
     got = md["draft.attn.0"].qsa_raw_ring_indices
-    assert got is captured[0]
+    assert got is build_calls[0][1]
     if mode == "no_qsa":
         assert got is None
-    elif mode == "reuse_chunk":
-        assert got is chunk_indices
     else:
-        assert torch.equal(got, torch.full((4,), NO_RING_SLOT, dtype=torch.int32))
-        md_again = proposer._build_draft_attn_metadata(
-            chunk,
-            step_idx=0,
-            seq_lens_delta=0,
-            num_rejected_np=np.zeros(2, dtype=np.int32),
-        )
-        assert md_again["draft.attn.0"].qsa_raw_ring_indices is got
+        assert got is chunk_indices
 
 
 @pytest.mark.parametrize("use_target_md", [True, False])
@@ -1943,41 +1962,11 @@ def test_build_draft_attn_metadata_qsa_preserves_ring_indices_across_loop_steps(
     use_target_md,
 ):
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-    from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCaches
 
-    proposer = make_proposer(draft_tp=1, method="mtp")
-    proposer._draft_attn_layer_names = {"draft.attn.0"}
-    ring_indices = torch.tensor([3, 1, -1, -1], dtype=torch.int32)
-    build_calls = []
-
-    runner = SimpleNamespace(
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-        _has_mamba_state=False,
-        _unified_kv_layout=False,
-        num_reqs_max_model_len=4,
-        num_reqs_most_model_len=4,
-        device=torch.device("cpu"),
-        _attn_metadata_builder_ctx=None,
-        empty_slot_mappings={},
-        _qsa_side_caches=QsaSideCaches([], max_num_reqs=4, num_speculative_tokens=3),
+    proposer, _runner, build_calls = _make_qsa_draft_proposer(
+        has_qsa=True, max_num_reqs=4, unified_kv_layout=False
     )
-    proposer.runner = runner
-
-    def fake_build_attention_metadata(**kwargs):
-        build_calls.append(kwargs)
-        ctx = runner._attn_metadata_builder_ctx
-        md = AttentionMetadata(
-            input_positions=torch.zeros(2, dtype=torch.int32),
-            block_tables=torch.zeros(1, dtype=torch.int32),
-            seq_lens=ctx.seq_lens,
-            query_start_loc=ctx.query_start_loc,
-            request_distribution=ctx.request_distribution,
-            qsa_raw_ring_indices=ctx.qsa_raw_ring_indices,
-        )
-        return {"draft.attn.0": md}, None
-
-    runner._build_attention_metadata = fake_build_attention_metadata
+    ring_indices = torch.tensor([3, 1, -1, -1], dtype=torch.int32)
 
     base_seq_lens = torch.tensor([5, 9, 0, 0], dtype=torch.int32)
     target_entry = AttentionMetadata(
