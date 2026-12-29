@@ -108,6 +108,7 @@ class WalkGeometry:
             True,
             runner._mamba_ckpt_window,
             runner.num_reqs_max_model_len,
+            compact_slot_ids=runner._has_mamba_state,
         )
         if plan is None:
             raise RuntimeError(

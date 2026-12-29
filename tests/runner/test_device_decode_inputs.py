@@ -558,6 +558,18 @@ def test_walk_geometry_is_the_serving_walk(geometry_name):
     assert walk.ckpt_window == 1
 
 
+def test_walk_geometry_leaves_compact_slot_ids_to_build():
+    """With compact mamba slot ids on the unified layout, build() takes the
+    compact ids, so the walk derives no mamba indices, as the serving walk
+    with mamba_state_indices set."""
+    runner = make_runner(GEOMETRIES["unified"])
+    runner._has_mamba_state = True
+    walk = WalkGeometry.from_runner(runner)
+    assert walk.gids == (0, 1, 2, 3)
+    assert walk.mamba_geom == ()
+    assert walk.compact_mamba
+
+
 def test_decode_shapes_cover_every_single_chunk_batch():
     runner = make_runner(GEOMETRIES["attention"], target_rows=100)
     shapes = DecodeShape.all_decode_shapes(runner)
