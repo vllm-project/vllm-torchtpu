@@ -94,9 +94,10 @@ def _kernel(
     candidate_block_size=None,
     fp32_head_reduce=False,
     access_hints=True,
+    prefilled=False,
 ):
     mxu_size, sublanes = info.mxu_column_size, info.num_sublanes
-    q, weights, pool, table = inputs
+    q, weights, pool, table = inputs[:4]
     buffers, semaphores = scratch
     queries, keys, scores, counts, pages = buffers[:5]
     read_sem, write_sem, q_sem, page_sem = semaphores[:4]
@@ -573,6 +574,9 @@ def _kernel(
                 publish(tile_count - 1, wait=True)
                 pl.when(tile_count > 1)(lambda: publish(tile_count - 2, wait=True))
 
+            if prefilled:
+                # The aliased output already holds -inf past the live tiles.
+                return
             scores[output_slot(0)] = jnp.full(scores.shape[1:], -jnp.inf, jnp.float32)
             for wait in (False, True):
 
@@ -777,6 +781,16 @@ def fp8_paged_mqa_logits(
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
+    in_specs = (hbm, vmem, tuple(hbm for _ in banks), hbm)
+    # Multi-tile rows publish only their live tiles into an output that starts
+    # at -inf: one dense fill instead of a row DMA per padding tile.
+    prefilled = width > config.key_tile and candidate_block_size is None
+    aliases = {}
+    if prefilled:
+        inputs += (jnp.full((tokens, width), -jnp.inf, jnp.float32),)
+        in_specs += (hbm,)
+        # Operand indices count the three scalar-prefetch arguments first.
+        aliases = {3 + len(jax.tree.leaves(inputs)) - 1: 0}
     kernel = partial(
         _kernel,
         config=config,
@@ -785,6 +799,7 @@ def fp8_paged_mqa_logits(
         reuse_keys=reuse_keys and width == config.key_tile,
         fp32_head_reduce=fp32_head_reduce,
         access_hints=not interpret,
+        prefilled=prefilled,
     )
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     out_specs = hbm
@@ -821,7 +836,7 @@ def fp8_paged_mqa_logits(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(1,),
-            in_specs=((hbm, vmem, tuple(hbm for _ in banks), hbm),),
+            in_specs=(in_specs,),
             out_specs=out_specs,
             scratch_shapes=(scratch,),
         ),
@@ -831,6 +846,7 @@ def fp8_paged_mqa_logits(
             disable_bounds_checks=True,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
+        input_output_aliases=aliases,
         name="fp8_paged_mqa_logits_dense",
     )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
     if candidate_block_size is not None:
