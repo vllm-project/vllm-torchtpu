@@ -15,7 +15,8 @@
 
 import enum
 import functools
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -23,6 +24,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
@@ -37,13 +39,14 @@ from vllm_torchtpu.moe_reference_parity import (
     SILU_BF16_KEY,
     get_moe_reference_parity,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -242,6 +245,37 @@ def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
     return _unpack_packed_fp4_kmajor_op(w_u8)
 
 
+def fill_dummy_fp4_experts(layer, weights: Sequence[torch.Tensor], seed: int) -> None:
+    """Fill packed FP4 experts ``[local experts, N, K/2]`` (uint8) with random
+    signed E2M1 half-units for ``--load-format dummy``.
+
+    The checkpoint expert in each local slot draws from its own CPU generator,
+    seeded by ``seed``, the layer name and the expert id, so it gets the same
+    values under any EP size or expert placement. Each weight is generated on
+    the host, so no second weight buffer is needed on TPU.
+    """
+    seed += zlib.crc32(layer.layer_name.encode())
+    # The checkpoint expert in each local slot.
+    start = moe_routing.get_experts_start(layer) or 0
+    slots = range(start, start + weights[0].shape[0])
+    order = expert_placement.expert_order(layer)
+    experts = slots if order is None else [order[s] for s in slots]
+    generators = [
+        torch.Generator(device="cpu").manual_seed(seed + e * 104729) for e in experts
+    ]
+    for weight in weights:
+        values = torch.empty(weight.shape, dtype=torch.uint8, device="cpu")
+        for i, generator in enumerate(generators):
+            torch.randint(0, 256, weight.shape[1:], generator=generator, out=values[i])
+        # Each E2M1 nibble is independently +0.5 (1) or -0.5 (9).
+        values.bitwise_and_(0x88).bitwise_or_(0x11)
+        weight.copy_(values)
+        if weight.device.type == "tpu":
+            synchronize_tensors([weight])
+        # Free this host copy before the next weight allocates its own.
+        del values
+
+
 def _allocate_kernel_instance_id() -> int:
     global _kernel_instance_counter
     kernel_instance_id = _kernel_instance_counter
@@ -258,9 +292,13 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
-    op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
+    if has_global_scale:
+        op_name = f"pallas::fused_moe_global_scale_{kernel_instance_id}"
+    else:
+        op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
 
     # TODO: once the pod's vLLM includes --moe-backend (added upstream in
     # vLLM PR #33807, 2026-03-01; absent in the 0.19.0 we run), register the
@@ -310,6 +348,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row padding mask) is a separate op.
@@ -322,6 +361,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        has_global_scale,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -333,6 +373,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            has_global_scale=has_global_scale,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -348,6 +389,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -365,6 +407,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
 
 
@@ -386,6 +429,8 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    w1_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -409,7 +454,13 @@ def fused_moe_gmm(
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    if (w1_global_scale is None) != (w2_global_scale is None):
+        raise ValueError(
+            "w1_global_scale and w2_global_scale must either both be provided "
+            "or both be None."
+        )
     use_ep = experts_start is not None
+    has_global_scale = w1_global_scale is not None
     fused_moe = _get_fused_moe_custom_op(
         topk=topk,
         activation=activation,
@@ -419,12 +470,29 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
         # (see the `if use_ep:` guard in fused_moe_func), but the custom op
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
+    if has_global_scale:
+        return fused_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            row_info,
+            w1_global_scale,
+            w2_global_scale,
+        )
     return fused_moe(
         hidden_states,
         w1,

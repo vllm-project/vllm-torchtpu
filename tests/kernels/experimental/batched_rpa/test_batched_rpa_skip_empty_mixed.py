@@ -83,8 +83,8 @@ def _traced(
     _trace's call, whose sequence `distribution` places."""
     rng = np.random.default_rng(0)
     q = jnp.asarray(rng.standard_normal((tokens, _Q_HEADS, _HEAD_DIM)), jnp.bfloat16)
-    k = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), jnp.bfloat16)
-    v = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), dtype_kv)
+    v = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), dtype_kv)
     kv_cache = jnp.zeros(
         wrapper.get_kv_cache_shape(
             _SEQS * _PAGES_PER_SEQ + 4,

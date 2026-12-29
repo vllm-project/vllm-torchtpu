@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-import zlib
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -26,6 +25,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
+    fill_dummy_fp4_experts,
     fused_moe_gmm,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
@@ -91,25 +91,19 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         load_format = getattr(load_format, "value", load_format)
         if str(load_format).lower() != "dummy":
             return
-        seed = zlib.crc32(str(getattr(layer, "layer_name", "experts")).encode())
-        seed += 1234 + int(self.moe.ep_rank) * 104729 + int(self.moe.tp_rank)
-        generator = torch.Generator(device="cpu").manual_seed(seed)
+        fill_dummy_fp4_experts(
+            layer,
+            [
+                self._loaded_data(layer.w13_weight_packed),
+                self._loaded_data(layer.w2_weight_packed),
+            ],
+            vllm_config.model_config.seed + int(self.moe.tp_rank),
+        )
         for packed_param, scale_param in (
             (layer.w13_weight_packed, layer.w13_weight_scale),
             (layer.w2_weight_packed, layer.w2_weight_scale),
         ):
-            packed = self._loaded_data(packed_param)
-            value = torch.randint(
-                0,
-                256,
-                packed.shape,
-                dtype=torch.uint8,
-                device="cpu",
-                generator=generator,
-            )
-            value.bitwise_and_(0x88).bitwise_or_(0x11)
-            packed.copy_(value)
-            fan_in = packed.shape[-1] * 2
+            fan_in = self._loaded_data(packed_param).shape[-1] * 2
             scale_code = 127 - round(0.5 * math.log2(fan_in))
             self._loaded_data(scale_param).fill_(scale_code)
 
