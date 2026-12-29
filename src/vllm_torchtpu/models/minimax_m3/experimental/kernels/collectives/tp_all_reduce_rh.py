@@ -50,10 +50,6 @@ Modes (numerics):
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
 receiver consumes them (the ones it forwards first).
-
-`all_reduce_add_norm` fuses the decoder's residual add + RMSNorm into the
-epilogue: r = bf16(res + y), normed = bf16(r * rsqrt(mean(r^2) + eps) * w),
-computed in VMEM after the all-gather.
 """
 
 import functools
@@ -135,57 +131,36 @@ def parts_for(w: int, parts: int) -> int:
     return next(p for p in range(max(parts, 1), 0, -1) if w % (p * _LANES) == 0)
 
 
-def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
+def vmem_bytes(m: int, h: int, mode: str) -> int:
     w = h // _N
     a = 4 if mode == "f32" else 2
     total = 2 * m * h * 2  # x, y
     total += 4 * m * w * 2  # stage-1 receive slots
     total += 6 * m * w * a + 3 * m * w * a  # stage 2 (src, keep, in) and 3
     total += m * w * 2  # red
-    if fused:
-        total += 3 * m * h * 2 + h * 4  # res, normed, r, w
     return total
 
 
 @functools.cache
-def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
+def _call(m: int, h: int, mode: str, parts: int):
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
     acc_t = F32 if mode == "f32" else BF16
-    rb = 16 if m % 16 == 0 else 8  # epilogue row block
 
     def kernel(rank_ref, tab_ref, x_ref, *refs):
-        if fused:
-            (
-                res_ref,
-                w_ref,
-                n_out,
-                r_out,
-                y_ref,
-                s1_in,
-                s2_src,
-                s2_keep,
-                s2_in,
-                s3_src,
-                s3_keep,
-                s3_in,
-                red,
-                *sems,
-            ) = refs
-        else:
-            (
-                y_ref,
-                s1_in,
-                s2_src,
-                s2_keep,
-                s2_in,
-                s3_src,
-                s3_keep,
-                s3_in,
-                red,
-                *sems,
-            ) = refs
+        (
+            y_ref,
+            s1_in,
+            s2_src,
+            s2_keep,
+            s2_in,
+            s3_src,
+            s3_keep,
+            s3_in,
+            red,
+            *sems,
+        ) = refs
         (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send, ag_recv) = sems
         me = rank_ref[0]
         sib = tab_ref[SIB, me]
@@ -316,22 +291,6 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
             for p in range(parts):
                 got = col(y_ref, k, p)
                 wait(got, ag_recv.at[k, p])
-        if fused:
-            # pyrefly: ignore[unbound-name]
-            wv = w_ref[...]
-
-            def norm_block(b, carry):
-                rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-                r = (res_ref[rows, :].astype(F32) + y_ref[rows, :].astype(F32)).astype(
-                    BF16
-                )
-                r_out[rows, :] = r
-                rf = r.astype(F32)
-                inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
-                n_out[rows, :] = (rf * inv * wv).astype(BF16)
-                return carry
-
-            lax.fori_loop(0, m // rb, norm_block, 0)
         for c in sends:
             c.wait_send()
 
@@ -355,29 +314,20 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
     ]
-    if fused:
-        in_specs = [vmem, vmem, vmem]
-        out_specs = (vmem, vmem)
-        out_shapes = (out_shape, out_shape)
-        scratch = [pltpu.VMEM((m, h), BF16)] + scratch
-    else:
-        in_specs = [vmem]
-        out_specs = vmem
-        out_shapes = out_shape
     return pl.pallas_call(
         kernel,
-        out_shape=out_shapes,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=in_specs,
-            out_specs=out_specs,
+            in_specs=[vmem],
+            out_specs=vmem,
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=vmem_bytes(m, h, mode, fused) + (4 << 20),
+            vmem_limit_bytes=vmem_bytes(m, h, mode) + (4 << 20),
         ),
-        name=f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}-m_{m}-h_{h}-p_{parts}",
+        name=f"tp_all_reduce_rh_{mode}-m_{m}-h_{h}-p_{parts}",
     )
 
 
@@ -392,32 +342,6 @@ def all_reduce(
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    return _call(rows, hidden, mode, parts, False, 0.0)(
+    return _call(rows, hidden, mode, parts)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x
-    )
-
-
-def all_reduce_add_norm(
-    x: jax.Array,
-    res: jax.Array,
-    w: jax.Array,
-    rank: jax.Array,
-    tab: np.ndarray,
-    eps: float,
-    mode: str = "f32",
-    parts: int = 1,
-) -> tuple[jax.Array, jax.Array]:
-    """(normed, r): r = bf16(res + all_reduce(x)), normed = RMSNorm(r) * w
-    (f32 math, rounded to bf16), in one Pallas call."""
-    if mode not in MODES:
-        raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
-    rows, hidden = x.shape
-    if not supported(rows, hidden):
-        raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    return _call(rows, hidden, mode, parts, True, float(eps))(
-        rank.reshape(1).astype(jnp.int32),
-        jnp.asarray(tab),
-        x,
-        res.astype(BF16),
-        w.reshape(1, hidden).astype(F32),
     )

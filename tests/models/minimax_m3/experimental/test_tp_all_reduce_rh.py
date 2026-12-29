@@ -25,7 +25,6 @@ import pytest
 jax = pytest.importorskip("jax")
 
 import jax.numpy as jnp  # noqa: E402
-from jax import lax  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
@@ -239,49 +238,6 @@ def test_rh_precision_at_large_rows(interpret, rows):
         np.max(np.abs(got[0] - flat_out[0]) / np.maximum(np.abs(flat_out[0]), 2.0**-8))
         <= 2.0**-7
     )
-
-
-def _add_norm_ref(y, res, w, eps):
-    r = (res.astype(jnp.float32) + y.astype(jnp.float32)).astype(jnp.bfloat16)
-    rf = r.astype(jnp.float32)
-    inv = lax.rsqrt(jnp.mean(rf * rf, -1, keepdims=True) + eps)
-    return (rf * inv * w).astype(jnp.bfloat16), r
-
-
-@pytest.mark.parametrize("rows", [8, 96])
-def test_rh_add_norm(interpret, rows):
-    """The fused epilogue: r is bitwise res + AR; normed within 1 bf16 ulp of
-    the XLA formula on the same r."""
-    eps = 1e-6
-    tab = rh.layout_table(_devices(ORDERS[1]))
-    parts = _random_parts(rows, H, seed=5)
-    rng = np.random.default_rng(1)
-    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
-    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
-    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
-
-    def fn(x, r, res_, w_):
-        normed, rr = rh.all_reduce_add_norm(x, res_, w_, r, tab, eps, "f32", 2)
-        y = rh.all_reduce(x, r, tab, "f32", 2)
-        rn, rr_ref = _add_norm_ref(y, res_, w_, eps)
-        return normed, rr, rn, rr_ref
-
-    f = jax.jit(
-        jax.shard_map(
-            fn,
-            mesh=mesh,
-            in_specs=(P("x"), P("x"), P(), P()),
-            out_specs=(P("x"),) * 4,
-            check_vma=False,
-        )
-    )
-    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
-    normed, rr, rn, rr_ref = (
-        np.asarray(a.astype(jnp.float32)) for a in f(x, _ranks(), res, w)
-    )
-    np.testing.assert_array_equal(rr, rr_ref)
-    ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
-    assert np.all(np.abs(normed - rn) <= ulp)
 
 
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16)])
