@@ -86,11 +86,11 @@ vllm-torchtpu is a **vLLM platform plugin, not a fork**. vLLM installs as a
 plain wheel; this repo injects TPU behavior through vLLM's
 [plugin entry points](https://docs.vllm.ai/en/latest/design/plugin_system/)
 (`vllm.platform_plugins`, `vllm.general_plugins`). Model execution is
-**torch** (`TPUModelRunner` subclasses vLLM's `GPUModelRunner`, running under
+**torch** (`TPUModelRunner` subclasses the V1 `GPUModelRunner` kept in
+`runner/vllm_v1/`, see R-3.1, running under
 `torch.compile(backend="tpu", fullgraph=True)`); kernels are **JAX/Pallas**,
-bridged into torch as custom ops via `torch_tpu._internal.pallas.jax_op`
-(plus the sharded variant, `distributed/sharded_jax_op.py`). This is **one
-example** of the bridge pattern — there are many call sites
+bridged into torch as custom ops via `torch.tpu.pallas.jax_op`.
+This is **one example** of the bridge pattern — there are many call sites
 (`layers/adapter/custom_ops/*_op.py`, `fused_moe.py`, `linear_common.py`, …),
 not a single entry point:
 
@@ -107,6 +107,10 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | `kernels/` | JAX/Pallas kernels, tuned tables, kernel-eligibility predicates | jax/pallas + small pure helpers (`utils.py`, `logger.py`). **No vLLM imports, no torch** (torch only inside dedicated adapter files, e.g. `vllm_adapter.py`, that bridge a kernel to the torch side), no env reads |
   | `layers/core/` | Shared numeric/layout logic usable from any front-end | jax first; keep torch and vLLM imports at the boundary and minimal |
   | `layers/adapter/` | The vLLM/torch-facing layer: quant methods, fused-MoE wiring, attention backends, `custom_ops/` jax_op bridges | torch, vLLM, layers/core, kernels |
+  | `megakernel/core/` | The megakernel library and its framework-free runtime contract (`megakernel/core/runtime/contract.py`) | Use relative imports within core. Limit absolute imports to the standard library, JAX/Pallas and NumPy. Do not import `vllm_torchtpu`, vLLM or torch. |
+  | `megakernel/advisor/` | Offline fusion and memory estimates | No torch. Only `chips.py` and `spec_bridge.py` may import JAX. |
+  | `roofline/` | Offline serving estimates | No vLLM, torch, `torch_tpu`, NumPy or absolute `vllm_torchtpu` imports. The only parent import is `from ..kernels.gdn.head_geometry import derive_gdn_head_geometry`. |
+  | `megakernel/adapter/` | The torch / vLLM bridge for megakernel plugins: config and plugin loading, runner views, startup guards, agreements, the per-step driver | torch, vLLM, jax, `megakernel/core/`; the modules a model folder's `SPEC` imports (`plugin`, `hooks`, `errors`) stay stdlib-only at import |
   | `platforms/`, `runner/`, `worker/`, `executors/` | vLLM integration surface | thin translation only |
 
 - **R-2.2** **Interface files stay thin.** `platforms/`, `runner/`, and the
@@ -123,9 +127,14 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
 - **R-2.4** Name kernels and modules by **functionality, not by model**
   (`ragged_paged_attention/`, `quantized_matmul/`, `kernel_hd64.py`). A
   functional name states what it does, when it is useful, and what can be
-  deleted without collateral damage. A model-named kernel directory is only
-  acceptable for a genuinely model-specific architecture component, and it
-  must not become the home for reusable pieces — factor those out.
+  deleted without collateral damage. Under `kernels/` and other shared
+  directories, a model-named directory is only acceptable for a genuinely
+  model-specific architecture component, and it must not become the home for
+  reusable pieces — factor those out. A model directory (`models/<model>/`) may
+  hold that model's own code and its copies (R-3.2), even when another model
+  could use it later. When a second model needs it, the model's own code moves
+  to a shared home; a copy does not move, its changes merge into the shared
+  original it came from and the copy is deleted.
 - **R-2.5** **Write against the pinned versions.** The JAX / libtpu /
   torch-tpu / vLLM pins in `pyproject.toml` are load-bearing (startup patches
   in `env_override.py` and `__init__.py` depend on them). No `hasattr`/
@@ -144,9 +153,27 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | Area | Read first |
   |---|---|
   | `kernels/` | R-2.3, R-2.4, and §1 (Performance) of [optimization_best_practices.md](optimization_best_practices.md) (perf evidence, tuned tables, envelopes) |
+  | `megakernel/` and model-specific megakernel code | R-2.8 (fusion and reuse), R-3.2 (model-owned copies) |
   | `layers/adapter/quantization/`, `layers/core/quantization.py` | §2 (Quantization) of [optimization_best_practices.md](optimization_best_practices.md) (numeric verification, memory validation) |
   | `env_override.py`, `__init__.py` startup patches, version pins in `pyproject.toml` | R-2.5, R-2.6 (pins are load-bearing) |
   | `platforms/`, `runner/`, `custom_ops/*_op.py` bridges | R-2.2 (interface files stay thin) |
+  | `models/` (adding a new model) | [model_directories.md](model_directories.md#adding-a-model-directory) (tracking issue or PR description with executable plan, target date, and DRI; PR description note asking a `models/` code owner to add the model to the model tracker; `@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li` approval) |
+
+- **R-2.8** **Megakernel owns how operations run together, not what they mean.**
+    - Reuse shared math primitives when the fused schedule and R-2.1 permit.
+      Otherwise, explain the constraint in the PR and test both implementations
+      against the same reference.
+    - Share hardware facts, layout contracts, memory accounting and validation
+      across serving, `roofline/` and `megakernel/advisor/`. When core cannot
+      import a helper, pass the result through `megakernel/adapter/`. For
+      example, derive GDN head splits with `derive_gdn_head_geometry` from
+      `kernels/gdn/head_geometry.py` outside core and pass in the local counts.
+    - Keep fusion-specific DMA scheduling, VMEM allocation and operation ordering
+      in `megakernel/`. In `megakernel/advisor/`, report fusion scratch space
+      separately from the standalone operation's memory requirements.
+    - For a model-specific copy of shared megakernel code, follow R-3.2 and
+      include a consolidation plan in the PR. Name the owner, the shared target
+      and the condition for removing the copy.
 
 ## 3. Reuse upstream first
 
@@ -171,10 +198,45 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
             ...  # dispatch to the Pallas kernel
     ```
 
-- **R-3.2** **No per-model forks of shared layers.** New models extend or
-  subclass the common attention/MoE/RoPE implementation — never carry private
-  copies. If the common path can't express what a model needs, extend the
-  common path.
+    **Exception: `src/vllm_torchtpu/runner/vllm_v1/`.** vLLM v0.34.0 removed
+    Model Runner V1 ([vllm#63373](https://github.com/vllm-project/vllm/pull/63373)),
+    which `TPUModelRunner` is built on. This package keeps copies of the V1
+    pieces it still uses, taken from vLLM v0.33.0 with the code TPU never
+    reaches removed. Rules for edits there:
+
+    - Change a copy only to keep it working against the pinned vLLM, to
+      remove code TPU no longer reaches, or to fix a TPU bug, and say which
+      in the PR.
+    - Add new TPU behavior to `TPUModelRunner` and its helpers, not to the
+      copies.
+    - A method vLLM looks up by name (for example, `WorkerBase` calls
+      `getattr(self.model_runner, "reset_mm_cache", None)`) counts as
+      reached; check before removing one.
+
+    Moving `TPUModelRunner` onto Model Runner V2 retires the package
+    ([tracking issue](https://github.com/vllm-project/vllm-torchtpu/issues/3723)).
+
+- **R-3.2** **Shared code is extended, not forked; model directories copy on
+  write.** In shared code, extend the common attention/MoE/RoPE layer or kernel
+  when it can't express what a model needs; do not add a near-copy next to it.
+  A model that needs to specialize a shared layer, op or kernel for itself may
+  copy it into its model directory (`models/<model>/`, or
+  `models/<model>/experimental/` while it is still being measured) and change
+  the copy there. A model directory is defined in [Model
+  directories](model_directories.md); the legacy `models/vllm/` package is not
+  one and takes no copies. Each copy that runs behind a `jax_op` (a kernel, op
+  or layer copy) goes under a `kernels/`, `ops/` or `adapter/` folder there
+  (for example `models/<model>/experimental/kernels/`), or the model directory
+  registers its path with `register_compile_cache_key`, because the compile
+  cache key hashes model-directory files only under those three folders and the
+  registered paths. The copy's header records the source path and commit. The
+  model owners own the copy from then on, including keeping it working when the
+  pinned vLLM changes, and the shared original stays unchanged for other
+  models. A change that helps other models goes into the shared original, and
+  when a second model needs a copy's changes they merge into the shared
+  original instead of the copy moving next to it (a near-copy); a bug fix in a
+  shared original or in one copy is checked against every copy made from the
+  same source.
 - **R-3.3** Shared logic has a designated home (`layers/core/quantization.py`,
   `layers/core/utils.py`, `utils.py`). When flagging duplication, name the
   exact target file, not just "dedupe".
@@ -188,6 +250,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   before use. Resolve backend class paths via the registry, never hard-coded
   module strings. Backend names describe functionality (mla/mha), not
   implementation tech.
+
+- **R-3.6** **Compile a plain TPU function with `tpu_compile`.** A new
+  compiled helper, that is, a plain function or method compiled with
+  `torch.compile(backend="tpu", fullgraph=True, dynamic=False)`, uses
+  `@tpu_compile` (or `tpu_compile(fn)`) from `compilation/decorators.py`.
+  It passes exactly those arguments and lets the `tpu_compile` options of
+  `--additional-config` act on the function
+  ([Compilation cache](../user_guide/compilation_cache.md)). A runner helper
+  whose graphs the helper cache keeps uses `@helper_compile(name)` from
+  `compilation/helper_cache.py`, which calls `tpu_compile` with its caching
+  backend. Exceptions:
+  `kernels/` (R-2.1 keeps it free of `compilation/`), a compile of a bound
+  method or module (the decorator takes plain functions), and a call that
+  needs more arguments, such as backend `options=`; name such a call in
+  `NAMED_EXCEPTIONS` of `tests/compilation/test_tpu_compile_sites.py`, with
+  the reason. A function whose signature takes `*args` or `**kwargs` is never
+  dispatched directly; list it in that test's `THROUGH_DYNAMO`. The test
+  fails on any other `torch.compile` call that passes those three arguments.
 
 ## 4. Derive, don't declare
 
@@ -341,12 +421,20 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
 
 ## 7. Diff discipline
 
-- **R-7.1** **Small, single-purpose PRs.** Kernel changes get their own PR.
-  Reviewers may refuse oversized diffs outright ("oversized" is reviewer
-  judgment, not a fixed line count); very large designs need an RFC/design
-  doc first. Stacked PRs cite their base explicitly.
+- **R-7.1** **Small, single-purpose PRs**
+  ([Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html)).
+  Small, focused PRs get faster, more thorough reviews, make bugs easier to
+  spot, conflict less, and are safer to revert. Aim for a soft target of ≤ 300
+  changed lines (excluding baselines and lockfiles) doing one self-contained
+  logical change. Carve-outs: pure deletions, atomic renames/moves with their
+  caller updates, tiny dependent follow-ups, and larger cohesive diffs where
+  splitting would be artificial may stay in one PR; reviewers may still ask to
+  split smaller multi-purpose diffs. Very large designs need an RFC/design doc
+  first. Each PR in a stack must pass tests on its own and cite its base PR
+  explicitly.
 - **R-7.2** **Refactor first, feature second.** Land the enabling refactor or
-  cleanup as its own PR before the feature/optimization PR that needs it.
+  cleanup as its own behavior-preserving PR before the feature/optimization PR
+  that needs it.
 - **R-7.3** **Do not include changes unrelated to the PR's purpose.** If a
   hunk is not needed for what the PR is about — reformatting of lines the
   change didn't touch, a rename done in passing, an unrelated typo fix —
@@ -397,8 +485,12 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   compressed-tensors MoE"), not the model that prompted it; the body is a
   terse bullet list of mechanisms; fix PRs state the original bug and the
   fix mechanism; perf PRs carry per-mode speedups and every PR carries an
-  honest Limitations section when limitations exist (PR-1 and PR-4 in
-  the optimization doc).
+  honest Limitations section when limitations exist (PR-1 and PR-4 in the
+  optimization doc). When measurements cover non-public hardware or
+  unreleased models (R-7.13), omit raw timings, traces, slice topologies,
+  unreleased model names, and repro commands; state that results were
+  verified privately by a reviewer and omitted per R-7.13, adding relative
+  deltas if publishable.
 - **R-7.12** **No internal-only references anywhere that lands in the public
   repo** — code, comments, yml, scripts, commit messages, PR text alike: no
   `go/` links, no `b/` bug numbers in comments (public issue trackers are
@@ -406,6 +498,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   notes. When code needs to cite the reasoning behind a design, inline the
   reasoning in the comment or cite a public source (vLLM source path, HF
   model card, published paper).
+- **R-7.13** **No non-public TPU hardware, compiler internals, or
+  unreleased-model results in code, comments, or PR text.** Do not include
+  unreleased or internal TPU codenames, undocumented TPU ISA, low-level
+  assembly, or microarchitecture claims with no public source (and no
+  `pltpu.get_tpu_info()` or self-measured evidence), or closed-source Mosaic
+  TPU or XLA compiler lowering passes or raw internal compiler error strings
+  that have no public source. Public upstream sources (such as ops and
+  errors in public `openxla/xla` or pinned `jax`, e.g., `tpu.matmul` in
+  `jax/_src/pallas/mosaic/lowering.py`, and errors observable from pinned
+  public PyPI `libtpu`), executable calls to public OpenXLA ops, and HLO or
+  trace evidence from public hardware and released models that another rule
+  asks for are allowed. Do not post raw timings, load times, slice
+  topologies, traces, HBM logs, evals, unreleased model names, or repro
+  commands from non-public hardware or unreleased models in code comments or
+  PR text. When another rule asks for benchmark, eval, or memory evidence
+  (PR-1, P-1, R-8.10, Q-3, Q-6), state in the PR description which results
+  were verified privately by a reviewer and omitted per R-7.13, adding
+  relative deltas if publishable. Reviewers trust this statement.
 
 ## 8. Tests
 
@@ -448,7 +558,9 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   change that can affect output, accuracy, or serving behavior ships with
   eval/benchmark results in the PR description — don't wait for a reviewer
   to ask. (Quantization changes follow the stricter Q-3 standard in the
-  optimization doc.)
+  optimization doc.) When eval or benchmark results come from non-public
+  hardware or unreleased models (R-7.13), verify them privately with a
+  reviewer and note in the PR description that they are omitted per R-7.13.
 
 ---
 
@@ -460,6 +572,8 @@ Background material for the rules above.
   the entry points and registration hooks §2 and R-3.5 build on.
 - [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html):
   the style baseline for R-1.1.
+- [Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html):
+  how and why to split changes into small, single-purpose PRs (R-7.1, R-7.2).
 - [optimization_best_practices.md](optimization_best_practices.md): PR
   discipline (PR-x), performance (P-x), and quantization (Q-x) rules, and its
   own reference list for TPU hardware and kernel material.
@@ -467,8 +581,8 @@ Background material for the rules above.
 ## Author checklist (run before sending a PR)
 
 1. **Scope** — duplicate-work check done, not busywork (R-7.8, R-7.9);
-   single purpose; kernel changes separated; refactor pre-landed; stacked
-   base cited; no drive-by reformatting. (R-7.x)
+   single purpose; refactor pre-landed; stacked base cited; no drive-by
+   reformatting. (R-7.x)
 2. **Reuse & placement** — nothing reimplements a vLLM / vllm-torchtpu /
    Pallas utility; code sits in the right directory per R-2.1; interface
    files thin; kernels dependency-free; no model-specific logic in shared
@@ -481,8 +595,10 @@ Background material for the rules above.
 4. **Evidence** — xprof trace for hot-path claims; before/after eval on the
    same rig for numerics; eval results attached for any model-affecting
    change (R-8.10); HLO diff for "no compiler impact" claims; before/after
-   HBM logs for weight-loading changes. (Optimization doc: P-1–P-4,
-   Q-3, Q-6)
+   HBM logs and load times for weight-loading changes. For non-public
+   hardware or unreleased models, any of these is instead noted as verified
+   privately by a reviewer and omitted per R-7.13. (Optimization doc:
+   P-1–P-4, Q-3, Q-6)
 5. **No new knobs** unless one of R-6.2's three cases applies; tuning values
    are tabled or derived, never knobs.
 6. **Derived values** — nothing hard-coded that `pltpu.get_tpu_info()`,
@@ -495,7 +611,8 @@ Background material for the rules above.
 9. **Thresholds** — CI perf thresholds updated in the same PR if performance
    moved. (PR-1, optimization doc)
 10. **Hygiene** — `pre-commit run --all-files` clean; 88 columns; license
-    headers; explicit imports; no internal links. (R-1.x, R-7.12)
+    headers; explicit imports; no internal links or non-public compiler
+    internals. (R-1.x, R-7.12, R-7.13)
 11. **Lifecycle** — WIP as Draft; branch updated by rebase, never merge;
     nothing merges until CI is green on the current head; every changed line
     read and defensible by the human submitter (R-7.7).

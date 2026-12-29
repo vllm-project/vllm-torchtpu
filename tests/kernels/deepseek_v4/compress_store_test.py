@@ -25,6 +25,7 @@ from jax._src import test_util as jtu
 from vllm_torchtpu.kernels.deepseek_v4 import csa_cache_layout, streamindex_topk
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     compress_store_ref,
+    compressor_v1,
     config,
 )
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
@@ -33,8 +34,6 @@ from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     project_and_save_state_ref as proj_and_save_state_ref,
 )
-
-pytestmark = pytest.mark.tpu_test
 
 
 def generate_kv_slot_mapping(
@@ -114,6 +113,7 @@ def normalize_bf16_words_zero_sign(words):
     return jax.lax.bitcast_convert_type(lo | (hi << 16), jnp.int32)
 
 
+@pytest.mark.tpu_test
 class CompressStoreTest(jtu.JaxTestCase):
     def run_compress_store_correctness(
         self,
@@ -135,6 +135,7 @@ class CompressStoreTest(jtu.JaxTestCase):
         hidden_size=7168,
         block_table_rows=1,
         block_table_max_model_len=None,
+        poisoned_state_tokens=0,
     ):
         # Create config first
         if head_dim == 128:
@@ -304,8 +305,10 @@ class CompressStoreTest(jtu.JaxTestCase):
         rms_weight = jax.random.normal(k4, (head_dim,))
 
         max_pos = int(jnp.max(positions)) + 1 if len(positions) > 0 else 0
-        cos_sin_cache_len = max(max_pos, num_tokens)
+        cos_sin_cache_len = max(max_pos, num_tokens, 1)
         cos_sin_cache = jax.random.normal(k5, (cos_sin_cache_len, rope_head_dim))
+        compressed_pos = (positions // compress_ratio) * compress_ratio
+        cos_sin = cos_sin_cache[compressed_pos]
 
         if cfgs.dims.has_rope_cache:
             num_rope_pages, rope_rows, _, lanes = cfgs.rope_cache_shape(num_pages)
@@ -345,7 +348,7 @@ class CompressStoreTest(jtu.JaxTestCase):
             token_to_req_indices=token_to_req_indices,
             kv_slot_mapping=kv_slot_mapping,
             rms_weight=rms_weight,
-            cos_sin_cache=cos_sin_cache,
+            cos_sin=cos_sin,
             block_table_stride=block_table_stride,
             state_block_size=state_block_size,
             head_dim=head_dim,
@@ -374,7 +377,7 @@ class CompressStoreTest(jtu.JaxTestCase):
             state_block_size=state_block_size,
             state_cache=(jnp.copy(populated_state_cache) if separate_state else None),
             rope_cache=jnp.copy(init_rope_cache),
-            cos_sin_cache=cos_sin_cache,
+            cos_sin=cos_sin,
             compress_ratio=cfgs.dims.compress_ratio,
             overlap=cfgs.dims.overlap,
             quant_block=cfgs.dims.quant_block,
@@ -402,6 +405,45 @@ class CompressStoreTest(jtu.JaxTestCase):
             self.assertArraysEqual(pallas_rope_normalized, ref_rope_normalized)
 
         self.assertArraysEqual(pallas_cache_normalized, ref_cache_normalized)
+
+        if poisoned_state_tokens:
+            # A prefix hit leaves the state of the tokens before it as
+            # whatever the reused pages hold (RunLocalStateSpec does not cache
+            # it). Fill those rows with NaN bytes: a kernel that reads them,
+            # even under a zero mask, changes the output.
+            assert separate_state, "only the HCA state is not prefix-cached"
+            rows = np.concatenate(
+                [
+                    np.arange(slot, slot + slots_per_token)
+                    for slot in state_slot(np.arange(poisoned_state_tokens))
+                ]
+            )
+            state_shape = populated_state_cache.shape
+            poisoned_state_cache = (
+                populated_state_cache.reshape(-1, *state_shape[2:])
+                .at[rows]
+                .set(0xFF)
+                .reshape(state_shape)
+            )
+            poisoned_out = compress_store.compress_norm_rope_store(
+                jnp.copy(populated_cache),
+                positions,
+                block_table,
+                token_to_req_indices,
+                kv_slot_mapping,
+                rms_weight,
+                block_table_stride=block_table_stride,
+                state_block_size=state_block_size,
+                state_cache=poisoned_state_cache,
+                rope_cache=jnp.copy(init_rope_cache),
+                cos_sin=cos_sin,
+                compress_ratio=cfgs.dims.compress_ratio,
+                overlap=cfgs.dims.overlap,
+                quant_block=cfgs.dims.quant_block,
+                rms_eps=cfgs.dims.rms_eps,
+                interpret=interpret,
+            )
+            self.assertArraysEqual(poisoned_out[0], pallas_cache_output)
 
     @parameterized.named_parameters(
         (
@@ -518,6 +560,23 @@ class CompressStoreTest(jtu.JaxTestCase):
                 state_physical_page_size=256,
                 positions=np.array([383, 127, 511, 255], dtype=np.int32),
                 prefill_len=512,
+            ),
+        ),
+        (
+            # A prefix hit at a run start (token 128): run 2's compressed entry
+            # must not read run 1's state, which is not prefix-cached.
+            "hca_run_after_prefix_hit",
+            dict(
+                num_tokens=4,
+                head_dim=512,
+                rope_head_dim=64,
+                compress_ratio=128,
+                overlap=False,
+                physical_page_size=16,
+                state_physical_page_size=256,
+                positions=np.array([255, 254, 253, 252], dtype=np.int32),
+                prefill_len=256,
+                poisoned_state_tokens=128,
             ),
         ),
         (
@@ -791,6 +850,9 @@ class CompressStoreTest(jtu.JaxTestCase):
         cos_sin_cache = jax.random.normal(
             k5, (max(int(positions_np.max()) + 1, num_tokens), rope_head_dim)
         )
+        boundary_cos_sin = cos_sin_cache[
+            (boundary_positions // compress_ratio) * compress_ratio
+        ]
 
         def run(cache, seq_along_lane):
             out, _ = compress_store.compress_norm_rope_store(
@@ -803,7 +865,7 @@ class CompressStoreTest(jtu.JaxTestCase):
                 block_table_stride=table.shape[1],
                 state_block_size=state_block_size,
                 rope_cache=jnp.zeros((num_pages, 1, 1, 128), dtype=jnp.uint8),
-                cos_sin_cache=cos_sin_cache,
+                cos_sin=boundary_cos_sin,
                 compress_ratio=compress_ratio,
                 overlap=True,
                 quant_block=quant_block,
@@ -862,6 +924,123 @@ class CompressStoreTest(jtu.JaxTestCase):
     )
     def test_compress_store_seq_along_lane(self, cfg):
         self.run_seq_along_lane_matches_head_along_sublane(**cfg)
+
+
+class CompressStoreCosSinCpuTest(jtu.JaxTestCase):
+    def test_prepare_boundary_batch_scatters_cos_sin(self):
+        # Token 0: decode boundary -> dest 0 (K=1 -> K_aligned=4, pads 1..3).
+        # Token 1: non-boundary decode -> dropped.
+        # Tokens 2, 3: prefill same tile (kv 0, 1) -> dest 4, 5.
+        # Token 4: prefill next tile (kv 4) -> dest 8 (pads 6..7).
+        # Token 5: prefill kv row 3 (kv 12) -> dest 12 (pads 9..11, 13..).
+        positions = jnp.array([3, 1, 7, 3, 7, 11], dtype=jnp.int32)
+        token_to_req = jnp.array([0, 1, 2, 2, 2, 2], dtype=jnp.int32)
+        kv_slot_mapping = jnp.array([8, -1, 0, 1, 4, 12], dtype=jnp.int32)
+        is_boundary = jnp.array([True, False, True, True, True, True])
+        is_decode_token = jnp.array([True, True, False, False, False, False])
+        cos_sin = jnp.arange(1, 6 * 8 + 1, dtype=jnp.float32).reshape(6, 8) / 10.0
+
+        _, _, _, boundary_cos_sin = compressor_v1.prepare_boundary_batch(
+            positions=positions,
+            token_to_req_indices=token_to_req,
+            kv_slot_mapping=kv_slot_mapping,
+            is_boundary=is_boundary,
+            is_decode_token=is_decode_token,
+            compress_ratio=4,
+            num_reqs=3,
+            rope_pack=4,
+            cos_sin=cos_sin,
+        )
+        assert boundary_cos_sin is not None
+        expected_dest = {0: 0, 4: 2, 5: 3, 8: 4, 12: 5}
+        for row_idx in range(boundary_cos_sin.shape[0]):
+            if row_idx in expected_dest:
+                self.assertArraysEqual(
+                    boundary_cos_sin[row_idx], cos_sin[expected_dest[row_idx]]
+                )
+            else:
+                self.assertArraysEqual(
+                    boundary_cos_sin[row_idx], jnp.zeros((8,), dtype=jnp.float32)
+                )
+
+    def test_prepare_boundary_batch_cos_sin_avoids_2d_scatter_and_zeros_empty(self):
+        # Empty-boundary batch (all-padding dummy run) must return all-zero
+        # cos_sin and emit only 1D scatters (a 2D mode="drop" scatter halts
+        # TPU v7x SparseCore in the full DeepSeek-V4 graph at num_tokens=512).
+        num_tokens = 16
+        positions = jnp.zeros((num_tokens,), dtype=jnp.int32)
+        token_to_req = jnp.zeros((num_tokens,), dtype=jnp.int32)
+        kv_slot_mapping = jnp.full((num_tokens,), -1, dtype=jnp.int32)
+        is_boundary = jnp.zeros((num_tokens,), dtype=jnp.bool_)
+        is_decode_token = jnp.arange(num_tokens) < 8
+        cos_sin = jnp.ones((num_tokens, 64), dtype=jnp.float32)
+
+        def fn(p, r, k, b, d, cs):
+            return compressor_v1.prepare_boundary_batch(
+                positions=p,
+                token_to_req_indices=r,
+                kv_slot_mapping=k,
+                is_boundary=b,
+                is_decode_token=d,
+                compress_ratio=4,
+                num_reqs=8,
+                rope_pack=4,
+                cos_sin=cs,
+            )
+
+        jaxpr = jax.make_jaxpr(fn)(
+            positions,
+            token_to_req,
+            kv_slot_mapping,
+            is_boundary,
+            is_decode_token,
+            cos_sin,
+        )
+        scatter_ranks = [
+            len(eqn.outvars[0].aval.shape)
+            for eqn in jaxpr.jaxpr.eqns
+            if eqn.primitive.name == "scatter"
+        ]
+        self.assertTrue(scatter_ranks)
+        self.assertTrue(all(rank == 1 for rank in scatter_ranks), scatter_ranks)
+
+        _, _, _, boundary_cos_sin = fn(
+            positions,
+            token_to_req,
+            kv_slot_mapping,
+            is_boundary,
+            is_decode_token,
+            cos_sin,
+        )
+        assert boundary_cos_sin is not None
+        self.assertArraysEqual(boundary_cos_sin, jnp.zeros_like(boundary_cos_sin))
+
+    def test_compress_norm_rope_store_rejects_bad_cos_sin(self):
+        cache = jnp.zeros((2, 16, 4, 128), dtype=jnp.uint8)
+        positions = jnp.arange(4, dtype=jnp.int32)
+        block_table = jnp.zeros((2,), dtype=jnp.int32)
+        token_to_req = jnp.zeros((4,), dtype=jnp.int32)
+        kv_slots = jnp.full((4,), -1, dtype=jnp.int32)
+        rms_weight = jnp.ones((128,), dtype=jnp.float32)
+
+        for bad_cos_sin in (
+            jnp.zeros((4, 64), dtype=jnp.bfloat16),
+            jnp.zeros((3, 64), dtype=jnp.float32),
+        ):
+            with self.assertRaisesRegex(AssertionError, "cos_sin must have shape"):
+                compress_store.compress_norm_rope_store(
+                    cache,
+                    positions,
+                    block_table,
+                    token_to_req,
+                    kv_slots,
+                    rms_weight,
+                    block_table_stride=2,
+                    state_block_size=4,
+                    cos_sin=bad_cos_sin,
+                    compress_ratio=4,
+                    overlap=True,
+                )
 
 
 if __name__ == "__main__":

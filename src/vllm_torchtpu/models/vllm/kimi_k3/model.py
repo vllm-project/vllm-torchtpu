@@ -23,7 +23,7 @@ import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -57,7 +57,6 @@ from vllm.model_executor.models.kimi_k25_vit import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    _flatten_embeddings,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -75,10 +74,11 @@ from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import isolated_all_gather
+from vllm_torchtpu.layers.adapter.kda_attention import kda_state_dtype, kda_state_shape
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
-from .attention import KimiDeltaAttention, MultiHeadLatentAttention, kda_state_dtype
+from .attention import KimiDeltaAttention, MultiHeadLatentAttention
 from .collective_ops import TokenShardCollectives
 from .kimi_vit import KimiK3MoonViT3dPretrainedModel
 from .layers import AttentionResidual, KimiMLP
@@ -398,15 +398,13 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def process_weights_after_loading(self) -> None:
-        """Fold every AttentionResidual's norm and projection weights.
+        """Finish the MoE routers and the SP-MLA gates after loading.
 
-        The generic loader hook fires per module only for attention layers,
-        so the residuals are folded from here instead.
+        vLLM runs every module's own hook, children first, so each
+        AttentionResidual folds its weights in its own hook before this one.
         """
         for module in self.modules():
-            if isinstance(module, AttentionResidual):
-                module.process_weights_after_loading()
-            elif isinstance(module, KimiMoE):
+            if isinstance(module, KimiMoE):
                 module.initialize_dummy_router()
             elif isinstance(module, MultiHeadLatentAttention):
                 module.prepare_sp_mla_gate()
@@ -428,16 +426,14 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         config = cast(KimiLinearConfig, vllm_config.model_config.hf_text_config)
         kda_config = config.linear_attn_config
         assert kda_config is not None
-        local_heads = (
-            kda_config["num_heads"] // vllm_config.parallel_config.tensor_parallel_size
-        )
-        return (
-            (
-                kda_config["short_conv_kernel_size"] - 1,
-                1,
-                3 * local_heads * kda_config["head_dim"],
+        return kda_state_shape(
+            num_heads=(
+                kda_config["num_heads"]
+                // vllm_config.parallel_config.tensor_parallel_size
             ),
-            (local_heads, kda_config["head_dim"], kda_config["head_dim"]),
+            head_k_dim=kda_config["head_dim"],
+            head_v_dim=kda_config["head_dim"],
+            conv_kernel_size=kda_config["short_conv_kernel_size"],
         )
 
     @classmethod
@@ -527,15 +523,6 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # loaded_experts is complete when the union is taken.
         ordinary_loaded = loader.load_weights(_ordinary_weights(), mapper=skip_mapper)
         return loaded_experts | ordinary_loaded
-
-
-def _tpu_tp_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Gather a materialized encoder output without leaving the TPU."""
-    materialized = fresh_buffer(input_)
-    synchronize_tensors(materialized)
-    gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
-    synchronize_tensors(gathered)
-    return gathered
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -679,7 +666,7 @@ class KimiK3ForConditionalGeneration(
             with patch.object(
                 vision_utils,
                 "tensor_model_parallel_all_gather",
-                _tpu_tp_all_gather,
+                isolated_all_gather,
             ):
                 return vision_tower_forward(
                     self.vision_tower,
@@ -918,52 +905,6 @@ class KimiK3ForConditionalGeneration(
         outputs = mm_projector_forward(self.mm_projector, list(vt_outputs))
         return torch.cat(list(outputs), dim=0)
 
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: NestedTensors | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        inputs_embeds = self._embed_text_input_ids(
-            input_ids,
-            self.get_language_model().embed_input_ids,
-            is_multimodal=is_multimodal,
-        )
-        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
-            return inputs_embeds
-        if is_multimodal is None:
-            raise ValueError("is_multimodal is required when merging vision embeddings")
-
-        mm_embeds = _flatten_embeddings(multimodal_embeddings).to(
-            device=inputs_embeds.device, dtype=inputs_embeds.dtype
-        )
-        mask_cpu = is_multimodal.detach().reshape(-1).to(device="cpu", dtype=torch.bool)
-        expected = int(mask_cpu.sum().item())
-        actual = mm_embeds.shape[0]
-        if actual != expected:
-            raise ValueError(
-                f"Attempted to assign {actual} multimodal tokens to "
-                f"{expected} placeholders"
-            )
-        if actual == 0:
-            return inputs_embeds
-
-        media_indices_cpu = mask_cpu.to(torch.int64).cumsum(0).sub_(1)
-        media_indices_cpu.clamp_(min=0)
-        media_indices = media_indices_cpu.to(device=inputs_embeds.device)
-        aligned_media = mm_embeds.index_select(0, media_indices)
-        mask = is_multimodal.reshape(-1, 1).to(
-            device=inputs_embeds.device, dtype=torch.bool
-        )
-        merged = torch.where(mask, aligned_media, inputs_embeds)
-        if merged.device.type != "tpu":
-            return merged
-
-        materialized = fresh_buffer(merged)
-        synchronize_tensors(materialized)
-        return materialized
-
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -985,10 +926,6 @@ class KimiK3ForConditionalGeneration(
     ) -> torch.Tensor | None:
         del kwargs
         return self.language_model.compute_logits(hidden_states)
-
-    def process_weights_after_loading(self) -> None:
-        # The language model walks its own AttentionResidual modules.
-        self.language_model.process_weights_after_loading()
 
     @classmethod
     def get_mamba_state_dtype_from_config(

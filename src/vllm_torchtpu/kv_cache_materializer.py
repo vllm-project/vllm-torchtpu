@@ -13,22 +13,32 @@
 # limitations under the License.
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import torch
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
+from vllm_torchtpu.core.kv_cache_compat import (
+    group_block_size,
+    group_layer_page_size_bytes,
+    group_representative_entry,
+    group_representative_spec,
+    group_spec_for_builder,
+    is_encoder_only_spec,
+    is_full_attention_entry,
+    is_mamba_entry,
+    is_uniform_type_spec,
+    iter_leaf_specs,
+)
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
@@ -105,14 +115,14 @@ def format_kv_cache_layout_summary(
         )
 
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
+        spec = group_representative_spec(group)
         spec_name = type(spec).__name__
         backend_name = group_backend_names.get(gid, "<none>")
         lines.append(
             f"  group[{gid}]: spec={spec_name} "
             f"backend={backend_name} "
-            f"block_size={spec.block_size} "
-            f"page_size_bytes={spec.page_size_bytes} "
+            f"block_size={group_block_size(group)} "
+            f"page_size_bytes={group_layer_page_size_bytes(group)} "
             f"layers={list(group.layer_names)}"
         )
         for layer_name in group.layer_names:
@@ -135,6 +145,39 @@ def format_kv_cache_layout_summary(
     return "\n".join(lines)
 
 
+def compresses_rows(spec: KVCacheSpec) -> bool:
+    """Whether ``spec``'s page stores ``block_size // tokens_per_state`` rows.
+
+    True for a non-MLA full-attention spec with an int ``tokens_per_state``
+    above 1, whatever packs several tokens into one stored row (a KV split
+    over rank pairs, or a compressed cache). MLA specs are left out: their
+    page geometry comes from the MLA backend.
+    """
+    if is_uniform_type_spec(spec):
+        return any(compresses_rows(leaf) for leaf in iter_leaf_specs(spec))
+    return (
+        is_full_attention_entry(spec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and isinstance(spec.tokens_per_state, int)
+        and spec.tokens_per_state > 1
+    )
+
+
+def stored_rows(spec: AttentionSpec) -> int:
+    """Rows a page of ``spec`` stores: ``block_size``, or vLLM's
+    ``spec.num_states`` (``block_size // tokens_per_state``) when
+    :func:`compresses_rows`."""
+    if not compresses_rows(spec):
+        return spec.block_size
+    tokens_per_state = cast(int, spec.tokens_per_state)
+    if spec.block_size % tokens_per_state:
+        raise ValueError(
+            f"block_size {spec.block_size} is not a multiple of "
+            f"tokens_per_state {tokens_per_state}"
+        )
+    return spec.num_states
+
+
 def _pool_attention_geometry(
     kv_cache_config: KVCacheConfig,
     attn_groups: Sequence[Sequence[AttentionGroup]],
@@ -143,22 +186,57 @@ def _pool_attention_geometry(
     """(attention spec, backend, kernel block size) of the unified pool,
     or None when the config has no hybrid attention+mamba sharing."""
     has_mamba = any(
-        isinstance(group.kv_cache_spec, MambaSpec)
+        is_mamba_entry(group_representative_entry(group))
         for group in kv_cache_config.kv_cache_groups
     )
     if not has_mamba:
         return None
-    for group_list in attn_groups:
-        for group in group_list:
-            spec = group.kv_cache_spec
-            if isinstance(spec, AttentionSpec) and not isinstance(
-                spec, EncoderOnlyAttentionSpec
-            ):
-                kernel_block_size = kernel_block_size_by_gid.get(
-                    group.kv_cache_group_id, spec.block_size
-                )
-                return spec, group.backend, kernel_block_size
-    return None
+    candidates = [
+        group
+        for group_list in attn_groups
+        for group in group_list
+        if isinstance(group.kv_cache_spec, AttentionSpec)
+        and not is_encoder_only_spec(group.kv_cache_spec)
+    ]
+    if not candidates:
+        return None
+
+    geometry_group = candidates[0]
+    spec = cast(AttentionSpec, geometry_group.kv_cache_spec)
+    kernel_block_size = kernel_block_size_by_gid.get(
+        geometry_group.kv_cache_group_id, spec.block_size
+    )
+    if compresses_rows(spec):
+        # Describe the page by a one-row-per-token full-attention group if
+        # there is one (for example an unsplit draft group), else by the
+        # spec's stored rows.
+        unsplit = next(
+            (
+                g
+                for g in candidates
+                if is_full_attention_entry(g.kv_cache_spec)
+                and not isinstance(g.kv_cache_spec, MLAAttentionSpec)
+                and g.kv_cache_spec.tokens_per_state == 1
+            ),
+            None,
+        )
+        if unsplit is not None:
+            geometry_group = unsplit
+            spec = cast(AttentionSpec, unsplit.kv_cache_spec)
+            kernel_block_size = kernel_block_size_by_gid.get(
+                unsplit.kv_cache_group_id, spec.block_size
+            )
+        else:
+            # The runner's kernel block size counts tokens; the page stores
+            # one row per `tokens_per_state` tokens of a block.
+            tokens_per_state = cast(int, spec.tokens_per_state)
+            assert kernel_block_size % tokens_per_state == 0, (
+                kernel_block_size,
+                tokens_per_state,
+            )
+            kernel_block_size = spec.get_num_kernel_states(kernel_block_size)
+            spec = replace(spec, block_size=stored_rows(spec), tokens_per_state=1)
+    return spec, geometry_group.backend, kernel_block_size
 
 
 def layer_to_pool_index(kv_cache_config: KVCacheConfig) -> dict[str, int]:
@@ -176,7 +254,7 @@ def layer_to_pool_index(kv_cache_config: KVCacheConfig) -> dict[str, int]:
       region occupies a `page_bytes` slot within every scheduler block row.
     """
     page_bytes = max(
-        group.kv_cache_spec.page_size_bytes for group in kv_cache_config.kv_cache_groups
+        group_layer_page_size_bytes(group) for group in kv_cache_config.kv_cache_groups
     )
     pool_bytes = kv_cache_config.num_blocks * page_bytes
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
@@ -214,11 +292,20 @@ def resolve_block_major_pool_layout(
     pool registration so that the scheduler process (which never allocates
     device memory) and worker processes agree on exact pool geometry.
     """
-    spec = next(
-        group.kv_cache_spec
+    attention_specs = [
+        rep
         for group in kv_cache_config.kv_cache_groups
-        if isinstance(group.kv_cache_spec, AttentionSpec)
-    )
+        if isinstance(rep := group_representative_spec(group), AttentionSpec)
+    ]
+    # This layout is derived from the first attention spec's block size, while
+    # a pool with a row-compressing spec is allocated from its stored rows
+    # (_pool_attention_geometry); the two would disagree on `split`.
+    if any(compresses_rows(s) for s in attention_specs):
+        raise NotImplementedError(
+            "the block-major pool does not support attention specs whose page "
+            "stores block_size // tokens_per_state rows"
+        )
+    spec = attention_specs[0]
     assert spec.block_size % kernel_block_size == 0, (
         spec.block_size,
         kernel_block_size,
@@ -244,7 +331,7 @@ def allocate_raw_kv_cache_tensors(
     layer_to_raw: dict[str, torch.Tensor] = {}
     raw_tensors: list[torch.Tensor] = []
     pool_page_bytes = max(
-        group.kv_cache_spec.page_size_bytes for group in kv_cache_config.kv_cache_groups
+        group_layer_page_size_bytes(group) for group in kv_cache_config.kv_cache_groups
     )
     pool_indices = layer_to_pool_index(kv_cache_config)
     pool_bytes = kv_cache_config.num_blocks * pool_page_bytes
@@ -273,9 +360,9 @@ def allocate_raw_kv_cache_tensors(
     if fa_page_bytes * split != pool_page_bytes:
         group_pages = [
             (
-                type(g.kv_cache_spec).__name__,
-                g.kv_cache_spec.block_size,
-                g.kv_cache_spec.page_size_bytes,
+                type(group_representative_spec(g)).__name__,
+                group_block_size(g),
+                group_layer_page_size_bytes(g),
             )
             for g in kv_cache_config.kv_cache_groups
         ]
@@ -330,25 +417,40 @@ def make_attention_cache_tensor(
 def can_share_attention_cache(
     specs: Sequence[KVCacheSpec],
     attn_backend: Any,
+    kernel_block_size: int | None = None,
 ) -> bool:
+    """Return whether `AttentionSpec`s can share one 4D region tensor.
+
+    `kernel_block_size` is the page size the pool is built with; `None` uses
+    the smallest `block_size` in `specs`. Specs may differ in `block_size`
+    when each one is a multiple of `kernel_block_size` and `split` native
+    kernel pages divide `page_size_bytes`.
+    """
     if not specs:
         return False
     first = specs[0]
     if not isinstance(first, AttentionSpec):
         return False
+    attn_specs: list[AttentionSpec] = []
     for spec in specs:
         if (
             not isinstance(spec, AttentionSpec)
             or isinstance(spec, MLAAttentionSpec)
             or spec.dtype != first.dtype
-            or spec.block_size != first.block_size
             or spec.page_size_bytes != first.page_size_bytes
         ):
             return False
+        attn_specs.append(spec)
+    if kernel_block_size is None:
+        kernel_block_size = min(s.block_size for s in attn_specs)
+    for spec in attn_specs:
+        if spec.block_size % kernel_block_size != 0:
+            return False
+        split = spec.block_size // kernel_block_size
         shape = attn_backend.get_kv_cache_shape(
-            1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            1, kernel_block_size, spec.num_kv_heads, spec.head_size, spec.dtype
         )
-        if spec.page_size_bytes % (math.prod(shape) * spec.dtype.itemsize):
+        if spec.page_size_bytes % (split * math.prod(shape) * spec.dtype.itemsize):
             return False
     return True
 
@@ -358,10 +460,15 @@ def materialize_shared_attention_cache(
     layer_specs: Sequence[tuple[str, AttentionSpec]],
     tensor_size: int,
     num_blocks: int,
+    kernel_block_size: int,
     attn_backend: Any,
     device: torch.device,
 ) -> torch.Tensor:
-    """Allocate one tensor for attention groups sharing scheduler pages."""
+    """Allocate one tensor for attention groups sharing scheduler pages.
+
+    Axis 1 (or the last axis under `SEQ_ALONG_LANE`) is `kernel_block_size`,
+    the page size the block tables index.
+    """
     if not layer_specs:
         raise ValueError("layer_specs must contain an attention layer")
     spec = layer_specs[0][1]
@@ -370,20 +477,21 @@ def materialize_shared_attention_cache(
     for name, layer_spec in layer_specs:
         if (
             layer_spec.dtype != spec.dtype
-            or layer_spec.block_size != spec.block_size
+            or layer_spec.block_size % kernel_block_size != 0
             or layer_spec.page_size_bytes * num_blocks != tensor_size
         ):
             raise ValueError(f"Incompatible shared KV cache spec for {name}")
+        split = layer_spec.block_size // kernel_block_size
         shape = tuple(
             attn_backend.get_kv_cache_shape(
-                num_blocks,
-                spec.block_size,
+                num_blocks * split,
+                kernel_block_size,
                 layer_spec.num_kv_heads,
                 layer_spec.head_size,
                 spec.dtype,
             )
         )
-        if page_elements % math.prod(shape[1:]):
+        if page_elements % (split * math.prod(shape[1:])):
             raise ValueError(
                 f"Shared pool page must contain whole native pages for {name}"
             )
@@ -391,15 +499,17 @@ def materialize_shared_attention_cache(
     pool_shape = shapes[0]
     if (
         any(shape != pool_shape for shape in shapes)
-        or math.prod(pool_shape[1:]) != page_elements
+        or math.prod(pool_shape) != num_blocks * page_elements
     ):
         # Keep the packed dtype axis separate when reinterpreting head shapes.
         packing = 4 // spec.dtype.itemsize
-        pool_shape = (
+        words_per_token = page_elements // (kernel_block_size * packing)
+        pool_shape = attn_backend.get_shared_pool_shape(
             num_blocks,
-            spec.block_size,
+            kernel_block_size,
             packing,
-            page_elements // (spec.block_size * packing),
+            words_per_token,
+            [layer_spec.head_size for _, layer_spec in layer_specs],
         )
     return torch.zeros(pool_shape, dtype=spec.dtype, device=device)
 
@@ -407,21 +517,13 @@ def materialize_shared_attention_cache(
 def _can_allocate_attention_cache_directly(
     kv_cache_config: KVCacheConfig,
 ) -> bool:
-    return all(
-        isinstance(group.kv_cache_spec, AttentionSpec)
-        for group in kv_cache_config.kv_cache_groups
-    )
-
-
-def _select_representative_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        try:
-            return next(iter(kv_cache_spec.kv_cache_specs.values()))
-        except StopIteration as exc:
-            raise ValueError(
-                "UniformTypeKVCacheSpecs must contain at least one KV cache spec"
-            ) from exc
-    return kv_cache_spec
+    for group in kv_cache_config.kv_cache_groups:
+        rep = group_representative_spec(group)
+        if not isinstance(rep, AttentionSpec):
+            return False
+        if is_uniform_type_spec(group_spec_for_builder(group)):
+            return False
+    return True
 
 
 def build_kernel_block_size_by_group_id(
@@ -432,13 +534,11 @@ def build_kernel_block_size_by_group_id(
     kernel_block_size_by_gid: dict[int, int] = {}
     next_kernel_block_size_index = 0
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = _select_representative_kv_cache_spec(group.kv_cache_spec)
-        if isinstance(spec, EncoderOnlyAttentionSpec):
+        spec = group_representative_spec(group)
+        if is_encoder_only_spec(spec):
             continue
         if not isinstance(spec, (AttentionSpec, MambaSpec)):
-            raise NotImplementedError(
-                f"Unsupported KV cache spec: {type(group.kv_cache_spec)!r}"
-            )
+            raise NotImplementedError(f"Unsupported KV cache spec: {type(spec)!r}")
         if next_kernel_block_size_index >= len(kernel_block_sizes):
             raise ValueError(
                 f"kernel_block_sizes is missing an entry for KV cache group {gid}"

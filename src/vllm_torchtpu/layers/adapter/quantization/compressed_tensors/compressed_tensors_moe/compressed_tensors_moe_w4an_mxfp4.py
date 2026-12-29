@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-import zlib
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -26,6 +25,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
+    fill_dummy_fp4_experts,
     fused_moe_gmm,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
@@ -39,7 +39,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     get_cpu_weight_loader_hook,
     release_memory_to_os,
 )
-from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32
+from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 if TYPE_CHECKING:
@@ -91,25 +91,19 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         load_format = getattr(load_format, "value", load_format)
         if str(load_format).lower() != "dummy":
             return
-        seed = zlib.crc32(str(getattr(layer, "layer_name", "experts")).encode())
-        seed += 1234 + int(self.moe.ep_rank) * 104729 + int(self.moe.tp_rank)
-        generator = torch.Generator(device="cpu").manual_seed(seed)
+        fill_dummy_fp4_experts(
+            layer,
+            [
+                self._loaded_data(layer.w13_weight_packed),
+                self._loaded_data(layer.w2_weight_packed),
+            ],
+            vllm_config.model_config.seed + int(self.moe.tp_rank),
+        )
         for packed_param, scale_param in (
             (layer.w13_weight_packed, layer.w13_weight_scale),
             (layer.w2_weight_packed, layer.w2_weight_scale),
         ):
-            packed = self._loaded_data(packed_param)
-            value = torch.randint(
-                0,
-                256,
-                packed.shape,
-                dtype=torch.uint8,
-                device="cpu",
-                generator=generator,
-            )
-            value.bitwise_and_(0x88).bitwise_or_(0x11)
-            packed.copy_(value)
-            fan_in = packed.shape[-1] * 2
+            fan_in = self._loaded_data(packed_param).shape[-1] * 2
             scale_code = 127 - round(0.5 * math.log2(fan_in))
             self._loaded_data(scale_param).fill_(scale_code)
 
@@ -184,8 +178,8 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         w2_weight_scale = self._loaded_data(layer.w2_weight_scale).to("tpu")
 
         # Convert e8m0 scales to fp32
-        w13_scale = e8m0_to_fp32(w13_weight_scale)
-        w2_scale = e8m0_to_fp32(w2_weight_scale)
+        w13_scale = e8m0_to_fp32_bits(w13_weight_scale)
+        w2_scale = e8m0_to_fp32_bits(w2_weight_scale)
 
         requant_block = envs.MOE_REQUANTIZE_BLOCK_SIZE
         if requant_block is not None:
@@ -266,6 +260,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=use_ep,
@@ -282,7 +277,12 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
 
         return self.apply_with_routing(
             layer,
@@ -313,13 +313,19 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         )
         # Ensure correct type for routing inputs
         topk_ids = topk_ids.to(torch.int32)
-        topk_weights = topk_weights.to(x.dtype)
+        topk_weights = topk_weights.to(
+            torch.float32 if self._tpu_topk_weights_float32 else x.dtype
+        )
 
         topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
-            topk_ids, topk_weights, is_local_tensor=pipelined
+            topk_ids,
+            topk_weights,
+            is_local_tensor=pipelined,
+            is_sequence_parallel=layer.moe_config.is_sequence_parallel,
         )
 
         kwargs = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,
@@ -336,7 +342,10 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             "skip_padded_tokens": True,
         }
         if pipelined:
-            return pipelined_fused_moe_gmm(**kwargs)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         # Execute GMM Kernel with native fp4 weights and scales
         return fused_moe_gmm(**kwargs)

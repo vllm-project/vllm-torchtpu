@@ -19,8 +19,8 @@ about the model's hybrid layout is derived HERE, on the vLLM side, from the
 **live materialization** (the typed KV cache tensors bound into the forward
 context plus their kv-cache-group specs) — never from pinned constants.
 
-Binding resolution follows the storage-pointer rule used by the working ZMQ
-transfer path (``_register_named_region``):
+Binding resolution classifies how logical KV caches alias the raw unified
+storage tensors:
 
 - every logical cache shares storage with a raw unified tensor →
   ``aliased_raw``: pools reference the raw storages with interior offsets;
@@ -51,6 +51,8 @@ import dataclasses
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
@@ -401,31 +403,14 @@ def _gdn_conv_regions(
     row_stride = local_dim * itemsize
     key_bytes = geometry.key_head_dim * itemsize
     value_bytes = geometry.value_head_dim * itemsize
-    qk_bytes = 2 * geometry.local_key_heads * key_bytes
     if tpu_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT:
-        # QK pair-blocked layout: the rank-local Q and K rows share whole
-        # pool tokens ([Q-pair, K-pair] per token), so the transferable
-        # unit is the combined QK block followed by the V block — two
-        # contiguous extents per tap.  Full-width states store the rank
-        # blocks in rank order, which the pooled kernel's rows_perm maps
-        # back to the logical [Q | K | V] row order.
-        return (
-            RegionSpec(
-                name="gdn_conv_qk",
-                offset_bytes=0,
-                stride_bytes=row_stride,
-                unit_bytes=qk_bytes,
-                num_units=taps,
-                units_per_stride=1,
-            ),
-            RegionSpec(
-                name="gdn_conv_v",
-                offset_bytes=qk_bytes,
-                stride_bytes=row_stride,
-                unit_bytes=value_bytes,
-                num_units=taps,
-                units_per_stride=geometry.local_value_heads,
-            ),
+        # The pooled GDN kernel reads conv rows in [Q | K | V] order with
+        # no row permutation, so a pair-blocked transfer would mix up Q and
+        # K channels. With fp32 conv, each rank's Q and K slices are whole
+        # 1,024-B tiles up to an 8-way head split.
+        raise ManifestError(
+            "TPU_GDN_CONV_QK_PAIR_LAYOUT is not readable by the pooled GDN "
+            "kernel; unset it to use the per-segment conv layout"
         )
     q_offset = 0
     k_offset = geometry.local_key_heads * key_bytes
@@ -479,6 +464,29 @@ def _gdn_ssm_regions(
     )
 
 
+def gdn_state_unit_bytes(manifest: PoolManifest) -> dict[str, int]:
+    """Per-head byte width of each GDN state region, keyed by region name.
+
+    A region's unit is one head's slice (per tap for the conv regions), so
+    the widths follow the state dtypes and head dims but not how the heads
+    are sharded: a producer and its differently sharded consumers agree,
+    while peers on different conv or SSM state dtypes do not. Empty when the
+    manifest holds no GDN state.
+    """
+    widths: dict[str, int] = {}
+    for pool in manifest.pools:
+        if not pool.tag.startswith((TAG_GDN_CONV, TAG_GDN_SSM)):
+            continue
+        for region in pool.regions:
+            width = int(region.unit_bytes)
+            if widths.setdefault(region.name, width) != width:
+                raise ManifestError(
+                    f"GDN pools disagree on the {region.name} unit width: "
+                    f"{widths[region.name]} vs {width}"
+                )
+    return dict(sorted(widths.items()))
+
+
 # ---------------------------------------------------------------------------
 # Manifest builder.
 # ---------------------------------------------------------------------------
@@ -503,7 +511,7 @@ def _pooled_gdn_state_views(
     """Derive logical ``(conv, ssm)`` descriptors from a unified raw pool.
 
     The state geometry is tied to the pooled GDN kernel's byte model
-    (``gdn_pool_layout`` — the same helpers ``_build_v3_pool_state_plan``
+    (``gdn_pool_layout`` — the same helpers the pooled slot sizing
     uses), NOT to the layer's declared MambaSpec shapes or Conv dtype.  The
     pooled kernel never reads those declarations, so only the kernel model
     describes the geometry and Conv bytes that actually move; a declaration
@@ -1456,14 +1464,15 @@ def _dsv4_row_region(*, row_bytes: int, num_rows: int) -> tuple[RegionSpec, ...]
 def _dsv4_layer_spec(group_spec: Any, layer_name: str) -> Any:
     """The per-layer spec behind a DSv4 cache group.
 
-    The group's spec is a `UniformTypeKVCacheSpecs` wrapper whose `block_size`
-    is the uncompressed page and which has no `tokens_per_state`, so reading
-    role geometry off it reports every layer as an uncompressed HCA page.
-    `TPUModelRunner._per_layer_spec` unwraps the same way before allocating.
+    The group's spec is a `UniformTypeKVCacheSpecs` wrapper. Role geometry
+    (`tokens_per_state`, `num_states`) is defined on its per-layer specs only;
+    the wrapper raises `NotImplementedError` for both. The `_per_layer_spec`
+    closure in `KVCacheManager.initialize_kv_cache`
+    (`runner/kv_cache_manager.py`) unwraps the same way before allocating.
     """
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs is None:
+    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
         return group_spec
+    specs = group_spec.kv_cache_specs
     try:
         return specs[layer_name]
     except KeyError:

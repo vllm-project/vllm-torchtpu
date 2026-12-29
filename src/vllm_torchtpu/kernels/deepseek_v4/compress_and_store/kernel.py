@@ -70,6 +70,7 @@ def inner_kernel(
     kv_window_u8 = window_u8.at[0]
     score_window_u8 = window_u8.at[1]
 
+    token_valid = [kv_slot_mapping_ref[global_idx + i] >= 0 for i in range(tile_n)]
     compute.gather_from_page_buffer(
         page_buffer=page_buffer_vmem,
         positions_ref=positions_ref,
@@ -83,6 +84,7 @@ def inner_kernel(
         field_rows=cfgs.field_rows,
         state_rows_per_token=cfgs.state_rows_per_token,
         overlap=cfgs.dims.overlap,
+        token_valid=token_valid,
         is_indexer=cfgs.dims.mode == config.Mode.CSA_INDEXER,
     )
 
@@ -217,7 +219,7 @@ def kernel_fn(
     grid_size_ref,
     rms_weight_ref,
     # HBM inputs (dynamic access)
-    cos_sin_cache_ref,
+    cos_sin_ref,
     cache_ref,
     rope_cache_ref,
     state_cache_ref,
@@ -250,8 +252,7 @@ def kernel_fn(
         cache_ref=cache_ref,
         rope_cache_ref=rope_cache_ref,
         state_cache_ref=state_cache_ref,
-        cos_sin_cache_ref=cos_sin_cache_ref,
-        positions_ref=positions_ref,
+        cos_sin_ref=cos_sin_ref,
         token_pages_ref=token_pages_ref,
         kv_slot_mapping_ref=kv_slot_mapping_ref,
         is_first_mask_ref=is_first_mask_ref,
@@ -383,7 +384,7 @@ def compress_norm_rope_store(
     state_block_size: int,
     state_cache: jax.Array | None = None,
     rope_cache: jax.Array | None = None,
-    cos_sin_cache: jax.Array | None = None,
+    cos_sin: jax.Array | None = None,
     compress_ratio: int,
     overlap: bool,
     quant_block: int = 64,
@@ -393,6 +394,11 @@ def compress_norm_rope_store(
     seq_along_lane: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Compresses, normalizes, applies RoPE and stores to cache.
+
+    When ``cos_sin`` is provided, row ``t`` must hold the FP32 cos/sin values
+    for the block-start position ``(positions[t] // compress_ratio) *
+    compress_ratio`` (not raw ``positions[t]``), matching the compressed-block
+    RoPE position applied to each boundary record.
 
     With `seq_along_lane` (CSA indexer only), `cache` is the SEQ_ALONG_LANE
     `[num_pages, SAL_SUBLANE_GROUPS, SLOT_PACK, SAL_PAGE_SIZE]` =
@@ -406,7 +412,18 @@ def compress_norm_rope_store(
 
     num_tokens = positions.shape[0]
     head_dim = rms_weight.shape[0]
-    rope_head_dim = cos_sin_cache.shape[1] if cos_sin_cache is not None else 0
+    if cos_sin is not None:
+        assert (
+            cos_sin.ndim == 2
+            and cos_sin.shape[0] == num_tokens
+            and cos_sin.dtype == jnp.float32
+        ), (
+            f"cos_sin must have shape ({num_tokens}, rope_head_dim) and dtype "
+            f"float32, got shape={cos_sin.shape}, dtype={cos_sin.dtype}"
+        )
+        rope_head_dim = cos_sin.shape[1]
+    else:
+        rope_head_dim = 0
 
     state_operand = None if state_cache is None or state_cache is cache else state_cache
     state_source = cache if state_operand is None else state_operand
@@ -425,6 +442,11 @@ def compress_norm_rope_store(
         quant_block=quant_block,
         seq_along_lane=seq_along_lane,
     )
+    if cos_sin is not None:
+        tile_n = cfgs.tile_sizes.tile_n
+        pad_len = (tile_n - (cos_sin.shape[0] % tile_n)) % tile_n
+        if pad_len > 0:
+            cos_sin = jnp.pad(cos_sin, ((0, pad_len), (0, 0)))
     if seq_along_lane and cache.shape[-1] != config.SAL_PAGE_SIZE:
         raise ValueError(
             f"SEQ_ALONG_LANE indexer cache {cache.shape} must have "
@@ -484,7 +506,7 @@ def compress_norm_rope_store(
         is_first_mask_rope,
         grid_size,
     )
-    cos_sin_operand = cos_sin_cache if cfgs.dims.has_rope else None
+    cos_sin_operand = cos_sin if cfgs.dims.has_rope else None
     rope_operand = rope_cache if cfgs.dims.has_rope_cache else None
 
     in_specs = (

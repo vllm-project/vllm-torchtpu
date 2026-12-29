@@ -186,6 +186,7 @@ def test_kda_reshard_matches_rank_blocked_kernel_layout(
                 page_tokens=manifest.storages[0].shape[1] * packing,
                 state_fragment_heads=local_heads,
                 state_fragments=fragments,
+                rope_in_graph=True,
                 layout_getter=lambda tensor: (
                     [3, 2, 1, 0],
                     [[packing, 128], [packing, 1]],
@@ -253,6 +254,7 @@ def _kimi_fingerprint(kv_dtype):
         page_tokens=manifest.storages[0].shape[1] * packing,
         state_fragment_heads=3,
         state_fragments=1,
+        rope_in_graph=True,
         layout_getter=lambda tensor: (
             [3, 2, 1, 0],
             [[packing, 128], [packing, 1]],
@@ -302,7 +304,7 @@ def test_kimi_fa_row_spans_trim_the_tail_to_the_dtype_row(
     )
 
     full_page, tail = registration.spans
-    assert full_page.size_bytes == fa.live_bytes_per_block == 207360
+    assert full_page.size_bytes == fa.live_bytes_per_block == 217600
     assert tail.size_bytes == tail_rows * 2560
 
 

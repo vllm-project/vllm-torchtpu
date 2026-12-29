@@ -29,13 +29,11 @@ steps:
             - exit_status: 1
               limit: 1
 
-      - label: ":docker: Build and Push Omni CI Image"
-        key: "build_docker_omni"
-        # Empty, and so not skipped, unless bootstrap.sh uploads no tests lane,
-        # the only lane that runs on this image.
-        skip: "${OMNI_IMAGE_SKIP:-}"
+      - label: ":docker: Build and Push Prod CI Image"
+        key: "build_docker_prod"
+        if: 'build.env("NIGHTLY") == "1"'
         agents:
           queue: cpu_64_core
         commands:
-          - bash .buildkite/scripts/setup_docker_env.sh omni
+          - bash .buildkite/scripts/setup_docker_env.sh prod
         retry: *image_build_retry

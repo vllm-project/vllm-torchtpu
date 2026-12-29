@@ -18,12 +18,20 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as moe_runner_mod
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
+    vllm_adapter as adaptive_moe,
+)
+from vllm_torchtpu.layers.adapter import moe_routing_counts, moe_tp_decode
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
+from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
 
 
 class _QuantMethod:
@@ -120,7 +128,14 @@ def test_direct_forward_entry():
 
 
 @pytest.mark.parametrize(
-    ("fused_ep_kernel", "armed", "expected"),
+    ("kernel_flag", "op_attr"),
+    [
+        ("USE_MOE_FUSED_EP_KERNEL", FUSED_MOE_EP_OP_ATTR),
+        ("TPU_USE_ROUTING_MOE", ROUTING_MOE_OP_ATTR),
+    ],
+)
+@pytest.mark.parametrize(
+    ("flag_on", "armed", "expected"),
     [
         (False, False, False),
         (False, True, False),
@@ -128,7 +143,9 @@ def test_direct_forward_entry():
         (True, True, True),
     ],
 )
-def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, expected):
+def test_fused_output_is_reduced_under_torch_compile(
+    kernel_flag, op_attr, flag_on, armed, expected
+):
     """The MoE forward is traced by dynamo with fullgraph=True, as vLLM
     compiles it. Read through super(), the upstream answer compiles to a
     truthy value and skips the routed output's TP all-reduce; eager tests,
@@ -136,7 +153,7 @@ def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, exp
     """
     quant_method = SimpleNamespace(moe_kernel=None)
     if armed:
-        setattr(quant_method, FUSED_MOE_EP_OP_ATTR, "op")
+        setattr(quant_method, op_attr, "op")
     runner = VllmMoERunner.__new__(VllmMoERunner)
     torch.nn.Module.__init__(runner)
     runner.routed_experts = SimpleNamespace(quant_method=quant_method)
@@ -146,7 +163,95 @@ def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, exp
         return x if runner._fused_output_is_reduced else x * 2
 
     x = torch.ones(2)
-    with patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", fused_ep_kernel):
+    with patch.object(envs, kernel_flag, flag_on):
         torch._dynamo.reset()
         compiled = torch.compile(reduce_unless_reduced, backend="eager", fullgraph=True)
         torch.testing.assert_close(compiled(x), x if expected else x * 2)
+
+
+@pytest.mark.parametrize(
+    ("armed_attr", "expected"),
+    [
+        (None, True),
+        (FUSED_MOE_EP_OP_ATTR, False),
+        (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
+        (moe_tp_decode._OP_ATTR, False),
+        # Routing MoE takes the shared router's top-k.
+        (ROUTING_MOE_OP_ATTR, True),
+    ],
+)
+def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
+    quant_method = SimpleNamespace()
+    if armed_attr is not None:
+        setattr(quant_method, armed_attr, "op")
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace(quant_method=quant_method)
+
+    assert runner.picks_experts_in_route is expected
+
+
+def test_routing_simulation_keeps_real_logits_for_tpu_methods(monkeypatch):
+    """The TPU MoE methods simulate routing from the real router logits, so
+    vLLM's simulator must not replace (or reject) them first."""
+    router = RoutingSimulatorRouter.__new__(RoutingSimulatorRouter)
+
+    def base_init(self, *args, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.router = router
+        self.routed_experts = SimpleNamespace(
+            _ensure_moe_quant_config_init=lambda: None
+        )
+
+    monkeypatch.setattr(MoERunner, "__init__", base_init)
+    runner = VllmMoERunner()
+    logits = torch.randn(3, 8)
+    assert runner.router.prepare_monolithic_logits(logits) is logits
+
+
+@pytest.fixture
+def capture_runner(monkeypatch):
+    """A runner built through VllmMoERunner.__init__, monolithic quant method."""
+
+    def base_init(self, *args, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.router = None
+        self.routed_experts = _RoutedExperts(_QuantMethod(is_monolithic=True))
+        self.layer_name = "model.layers.7.mlp.experts"
+
+    monkeypatch.setattr(MoERunner, "__init__", base_init)
+    return VllmMoERunner()
+
+
+def test_binder_hooks_the_layer_route_reads(capture_runner):
+    """vLLM's binder reaches the layer `moe_routing.route` reads.
+
+    The quant method is monolithic with no `moe_kernel`, so a binder that
+    missed the runner's `capture_fn` would raise instead.
+    """
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        bind_routed_experts_capturer,
+    )
+
+    assert capture_runner.routed_experts.capture_fn is None
+    calls = []
+    capturer = SimpleNamespace(
+        capture=lambda layer_id, ids: calls.append((layer_id, ids))
+    )
+
+    bind_routed_experts_capturer(capture_runner, capturer)
+    ids = torch.zeros(3, 2, dtype=torch.int32)
+    capture_runner.routed_experts.capture_fn(ids)
+
+    assert len(calls) == 1
+    assert calls[0][0] == 7 and calls[0][1] is ids
+
+
+def test_routing_counts_are_declared_unset(capture_runner):
+    """`route()` reads every layer's counts; a layer the runner builds counts
+    nothing until `moe_routing_counts.setup` fills them."""
+    layer = capture_runner.routed_experts
+    assert moe_routing_counts.routing_counts(layer) is None
+    assert getattr(layer, moe_routing_counts.DP_RANK_ATTR) is None
+    # Returns before any tensor op.
+    moe_routing_counts.count(layer, object())

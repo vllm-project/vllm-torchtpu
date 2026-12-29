@@ -24,6 +24,7 @@ holding it breaks every later test that starts a worker or an engine core. Same
 reason, and same shape, as tests/distributed/tpu_test_utils.py.
 """
 
+import contextlib
 import dataclasses
 import importlib
 import multiprocessing
@@ -72,6 +73,13 @@ torch.library.register_fake(
 )
 WAVE = torch.ops.tpu_shape_variants_test.wave
 
+_lib.define("split(Tensor x) -> Tensor")
+_lib.impl("split", lambda x: x + 1.0, "CPU")
+torch.library.register_fake(
+    "tpu_shape_variants_test::split", lambda x: torch.empty_like(x)
+)
+SPLIT = torch.ops.tpu_shape_variants_test.split
+
 
 @support_torch_compile(dynamic_arg_dims={"x": 0})
 class WaveModel(nn.Module):
@@ -81,6 +89,19 @@ class WaveModel(nn.Module):
         super().__init__()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        waves = (x.shape[0] + 2047) // 2048
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class SplitWaveModel(nn.Module):
+    """Two subgraphs separated by a fixed split op; the second specializes."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = SPLIT(x + 1.0)
         waves = (x.shape[0] + 2047) // 2048
         return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
 
@@ -109,6 +130,24 @@ class FlatModel(nn.Module):
         return WAVE(x)
 
 
+@support_torch_compile(dynamic_arg_dims={"x": 0, "y": 0})
+class ReplicaModel(nn.Module):
+    """Large buckets also read a second weight, as a sequence-parallel variant
+    reads its weight replica, and split ``y`` rather than adding it to ``x``,
+    so their trace keeps a size of its own for ``y``."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(HIDDEN), requires_grad=False)
+        self.replica = nn.Parameter(torch.ones(3, HIDDEN), requires_grad=False)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] >= 2048:
+            y_half = y.unflatten(0, (2, -1))[0].sum()
+            return WAVE(x * self.replica.sum(0) * self.weight + y_half)
+        return WAVE(x * self.weight + y)
+
+
 @dataclasses.dataclass
 class FakeExecutable:
     """Picklable stand-in for torch_tpu's compiled executable.
@@ -122,6 +161,12 @@ class FakeExecutable:
 
     def __call__(self, *args):
         CALLS.append((self.rows, self.waves))
+        ARGS.append(
+            [
+                (tuple(a.shape), a.flatten()[0].item()) if torch.is_tensor(a) else a
+                for a in args
+            ]
+        )
         return (torch.zeros(self.rows, HIDDEN),)
 
     def serialize(self):
@@ -136,6 +181,7 @@ class FakeExecutable:
 
 
 CALLS: list[tuple[int, int]] = []
+ARGS: list[list] = []  # inputs per call; a tensor as (shape, first element)
 
 
 class FakeTpuBackend:
@@ -250,6 +296,7 @@ def prepare(cache_root: str, splitting_ops=None):
     # torch's bundled-entry deserializer either; it is already the runnable.
     tpu_compiler._deserialize_entry = lambda entry: entry
     CALLS.clear()
+    ARGS.clear()
     return make_config(splitting_ops), backend
 
 
@@ -305,19 +352,25 @@ def run(model: nn.Module, config: VllmConfig, num_tokens: int):
         return model(torch.zeros(num_tokens, HIDDEN))
 
 
-def warm(model, config, buckets=BUCKETS) -> int:
+def run_xy(model: nn.Module, config: VllmConfig, num_tokens: int):
+    with set_forward_context({}, config):
+        return model(torch.ones(num_tokens, HIDDEN), 2 * torch.ones(num_tokens, HIDDEN))
+
+
+def warm(model, config, buckets=BUCKETS, step=run, trace_first=False) -> int:
     """What TPUModelRunner._precompile_backbone does, minus the runner.
 
     Returns the number of extra traces the ladder needed.
     """
-    retraces = 0
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
-        for num_tokens in buckets:
-            if tracked.needs_retrace(num_tokens):
-                shape_variants.retrace(model, config)
-                retraces += 1
-            run(model, config, num_tokens)
-    return retraces
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model,
+            config,
+            buckets,
+            partial(step, model, config),
+            trace_first=trace_first,
+        )
+    return session.traces
 
 
 def _one_graph_when_shape_free(cache_root):
@@ -413,6 +466,113 @@ def test_three_tiers_each_keep_their_own_structure(tmp_path):
     in_child(partial(_three_tiers_keep_their_structure, str(tmp_path)))
 
 
+def _superset_trace_serves_handed_buckets(cache_root, start):
+    if start == "trace_first":
+        os.environ.update(
+            TPU_PARALLEL_PRECOMPILE="1", TPU_PRECOMPILE_PEER_REPLAY="0", LOCAL_RANK="0"
+        )
+    config, backend = prepare(cache_root)
+    if start == "trace_first":
+        vllm_torchtpu._patch_vllm_compile_all_ranges()
+    starts = count_starts()
+    model = build(ReplicaModel, config)
+    assert warm(model, config, step=run_xy, trace_first=start == "trace_first") == 1
+    assert sorted(backend.compiled) == [(16, 1), (2048, 1), (4096, 1)]
+    if start == "warm":
+        # Both graphs come back from their artifacts, which must still name
+        # each input for the hand-over to match them.
+        torch._dynamo.reset()
+        model = build(ReplicaModel, config)
+        starts.traced = starts.loaded = 0
+        assert warm(model, config, step=run_xy) == 1
+        assert (starts.traced, starts.loaded) == (0, 2)
+
+    # The live graph takes y, a size for y and the replica first; the bucket
+    # handed to it from the first trace still gets that trace's inputs, in its
+    # order. x is ones and y twos, so a pick that swaps them shows.
+    ARGS.clear()
+    for num_tokens in BUCKETS:
+        assert run_xy(model, config, num_tokens).shape[0] == num_tokens
+    weight, replica = ((HIDDEN,), 1.0), ((3, HIDDEN), 1.0)
+    x, y = [[((n, HIDDEN), value) for n in BUCKETS] for value in (1.0, 2.0)]
+    assert [
+        [x[0], 16, weight, y[0]],
+        [y[1], 2048, replica, x[1], 2048, weight],
+        [y[2], 4096, replica, x[2], 4096, weight],
+    ] == ARGS, ARGS
+
+
+@pytest.mark.parametrize("start", ["cold", "warm", "trace_first"])
+def test_trace_with_more_weights_serves_handed_buckets(tmp_path, start):
+    in_child(partial(_superset_trace_serves_handed_buckets, str(tmp_path), start))
+
+
+def _subset_trace_cannot_serve_handed_buckets(cache_root):
+    config, _ = prepare(cache_root)
+    # Biggest first: the small-bucket trace, which lacks the replica, ends live.
+    with pytest.raises(Exception, match="but not fewer"):
+        warm(build(ReplicaModel, config), config, BUCKETS[::-1], step=run_xy)
+
+
+def test_trace_with_fewer_weights_cannot_serve_handed_buckets(tmp_path):
+    in_child(partial(_subset_trace_cannot_serve_handed_buckets, str(tmp_path)))
+
+
+_W = (("tensor", "l_self_parameters_weight_"), ("torch.float32", (8,)))
+_X = (("tensor", "l_x_"), ("torch.float32", ("?", 8)))
+_SIZE = (("size", frozenset({"L['x'].size()[0]"}), "root"), "SymInt")
+
+
+@pytest.mark.parametrize(
+    ("live_weight", "error"),
+    [
+        (_W, None),
+        # The handed graph's weight, under the same name, with another shape.
+        ((_W[0], ("torch.float32", (16,))), "inputs differ"),
+    ],
+)
+def test_one_input_handed_graph_gets_its_input_from_a_wider_live_graph(
+    monkeypatch, live_weight, error
+):
+    """A handed graph with one input is called with that input alone, not
+    with the input unpacked."""
+    graphs = {"handed": (_W,), "live": (_X, _SIZE, live_weight)}
+    monkeypatch.setattr(shape_variants, "_inputs", graphs.__getitem__)
+    # The exact, permuted and bound checks miss: the live graph is wider.
+    signatures = {g: tuple(sig for _, sig in v) for g, v in graphs.items()}
+    nones = {g: (None,) * len(v) for g, v in graphs.items()}
+    monkeypatch.setattr(shape_variants, "_signature", signatures.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_sources", nones.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_exprs", nones.__getitem__)
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", "handed", lambda *args: args)
+    if error is not None:
+        with pytest.raises(shape_variants.ShapeSpecializationError, match=error):
+            session.get(None, "key", "live")
+        return
+    weight = torch.zeros(2, 8)
+    (got,) = session.get(None, "key", "live")(torch.ones(4, 8), 4, weight)
+    assert got is weight
+
+
+_HALF = (("size", _SIZE[0][1], "(root//2)"), "SymInt")
+
+
+@pytest.mark.parametrize(
+    ("handed_size", "live", "picks"),
+    [
+        # The same expression in a root of the same source.
+        (_HALF, (_X, _HALF), (0, 1)),
+        # Same root, another expression: n // 4 is not n // 2.
+        ((("size", _SIZE[0][1], "(root//4)"), "SymInt"), (_X, _HALF), None),
+        # Unbacked or in two symbols: no identity, and no position either.
+        ((None, "SymInt"), (_X, _HALF, (None, "SymInt")), None),
+    ],
+)
+def test_a_size_matches_only_its_own_expression_by_source(handed_size, live, picks):
+    assert shape_variants._pick_inputs((_X, handed_size), live) == picks
+
+
 def _split_graph_is_refused(cache_root):
     config, _ = prepare(cache_root, splitting_ops=["tpu_shape_variants_test::wave"])
     model = build(WaveModel, config)
@@ -438,7 +598,7 @@ def _warm_start_reuses_the_cache(cache_root):
     # Second start, same cache dir: nothing is compiled, and the ladder still
     # splits at the same bucket -- the first graph must refuse 4096 on the load
     # path too, or it would adopt an executable it cannot call (on TPU:
-    # "Donation requested for invalid buffer", job j-14584b09).
+    # "Donation requested for invalid buffer").
     torch._dynamo.reset()
     backend.compiled.clear()
     model = build(WaveModel, config)
@@ -457,6 +617,27 @@ def test_warm_start_reuses_the_cache_without_compiling(tmp_path):
     in_child(partial(_warm_start_reuses_the_cache, str(tmp_path)))
 
 
+def _fresh_aot_compile_skips_the_guard_check(cache_root):
+    from vllm_torchtpu.compilation import aot_guard_skip
+
+    config, _ = prepare(cache_root)
+    aot_guard_skip.patch_aot_guard_skip()
+    starts = count_starts()
+    model = build(FlatModel, config)
+    assert warm(model, config) == 0
+    # A cold start: the function comes from aot_compile, not from the cache,
+    # and vLLM evaluates no guards for this config.
+    assert (starts.traced, starts.loaded) == (1, 0)
+    assert not config.compilation_config.dynamic_shapes_config.evaluate_guards
+    assert model.aot_compiled_fn._guard_check_enabled is False
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+
+
+def test_fresh_aot_compile_skips_the_guard_check(tmp_path):
+    in_child(partial(_fresh_aot_compile_skips_the_guard_check, str(tmp_path)))
+
+
 def _session_does_not_outlive_warmup(cache_root):
     config, _ = prepare(cache_root)
     warm(build(FlatModel, config), config)
@@ -470,21 +651,47 @@ def test_nothing_survives_warmup(tmp_path):
 def _refused_bucket_never_retraced_raises(cache_root):
     config, _ = prepare(cache_root)
     model = build(WaveModel, config)
-    warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="uncompiled"):
+        warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
     with pytest.raises(shape_variants.ShapeSpecializationError, match="never compiled"):
         run(model, config, BUCKETS[-1])  # the poisoned runnable is invoked
 
 
 def test_a_refused_bucket_nobody_retraced_raises(tmp_path):
-    """The closure left behind has to raise, not return something plausible."""
+    """The _UncompiledRunnable left behind has to raise, not return something
+    plausible."""
     in_child(partial(_refused_bucket_never_retraced_raises, str(tmp_path)))
+
+
+def _warmup_pass_returns_closed_session(cache_root):
+    config, _ = prepare(cache_root)
+    model = build(WaveModel, config)
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model, config, BUCKETS, partial(run, model, config)
+        )
+    assert isinstance(session, shape_variants.BucketExecutables)
+    assert session.traces == 1
+    assert session.refused == set()
+    assert len(session._runnables) == len(BUCKETS)
+    assert shape_variants._session is None
+
+
+def test_warmup_pass_returns_closed_session(tmp_path):
+    """warmup_pass returns the populated BucketExecutables after closing the session."""
+    in_child(partial(_warmup_pass_returns_closed_session, str(tmp_path)))
 
 
 def test_warmup_scope_survives_a_failure():
     """A failed warmup must not leave the session pinned for the next one."""
-    with pytest.raises(RuntimeError), shape_variants.warmup():
+    with (
+        pytest.raises(RuntimeError),
+        shape_variants.warmup(),
+        shape_variants.trace_only(),
+    ):
         raise RuntimeError("boom")
     assert shape_variants._session is None
+    assert shape_variants._deferred is None
 
 
 def test_a_guard_the_range_cannot_express_still_refuses():
@@ -523,3 +730,196 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
     delattr(env if field == "guards" else guard, field)
     with pytest.raises(AttributeError, match=field):
         unsupported_reason(env, 2048)
+
+
+def _trace_first_compiles_after_every_trace(cache_root):
+    os.environ.update(
+        TPU_PARALLEL_PRECOMPILE="1",
+        TPU_PRECOMPILE_BIGGEST_FIRST="1",
+        TPU_PRECOMPILE_PEER_REPLAY="0",
+        LOCAL_RANK="0",
+    )
+    buckets = [16, 2048, 4096, 8192]
+    config, backend = prepare(cache_root)
+    config.compilation_config.compile_sizes = buckets
+    vllm_torchtpu._patch_vllm_compile_all_ranges()
+    model = build(TieredModel, config)
+
+    retraces = 0
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in buckets:
+                if tracked.needs_retrace(num_tokens):
+                    shape_variants.retrace(model, config)
+                    retraces += 1
+                # The warmup forward runs the placeholder: right shape, zeros.
+                out = run(model, config, num_tokens)
+                assert out.shape == (num_tokens, HIDDEN)
+            assert not tracked.refused
+        # Every trace exists before anything compiles.
+        assert retraces == 2
+        assert backend.compiled == []
+        deferred.compile()
+
+    # One compile per bucket, biggest first, each with its own trace's structure.
+    assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
+    CALLS.clear()
+    for num_tokens in buckets:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 1), (2048, 1), (4096, 2), (8192, 4)]
+
+
+def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
+    """TPU_PRECOMPILE_TRACE_FIRST: the same executables as the serial ladder,
+    built in one pass once every bucket group has been traced."""
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
+
+
+def _trace_first_compiles_every_subgraph_across_traces(cache_root):
+    os.environ.update(
+        TPU_PARALLEL_PRECOMPILE="1",
+        TPU_PRECOMPILE_BIGGEST_FIRST="1",
+        TPU_PRECOMPILE_PEER_REPLAY="0",
+        LOCAL_RANK="0",
+    )
+    config, backend = prepare(
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"]
+    )
+    vllm_torchtpu._patch_vllm_compile_all_ranges()
+    model = build(SplitWaveModel, config)
+
+    retraces = 0
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in BUCKETS:
+                if tracked.needs_retrace(num_tokens):
+                    shape_variants.retrace(model, config)
+                    retraces += 1
+                out = run(model, config, num_tokens)
+                assert out.shape == (num_tokens, HIDDEN)
+            assert not tracked.refused
+        assert retraces == 1
+        assert backend.compiled == []
+        deferred.compile()
+
+    # Subgraph 0 has 0 waves; subgraph 1 has 1 wave up to 2048 and 2 at 4096.
+    assert backend.compiled == [
+        (4096, 0),
+        (4096, 2),
+        (2048, 0),
+        (2048, 1),
+        (16, 0),
+        (16, 1),
+    ]
+    CALLS.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 0), (16, 1), (2048, 0), (2048, 1), (4096, 0), (4096, 2)]
+
+    # Repeat session on a fresh model: no stale accepted/refused state carries over.
+    backend.compiled.clear()
+    flat = build(FlatModel, config)
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in BUCKETS[:2]:
+                run(flat, config, num_tokens)
+            assert not tracked.refused
+        deferred.compile()
+    assert backend.compiled == [(4096, 1), (2048, 1), (16, 1)]
+
+
+def test_trace_first_splits_each_subgraph_across_traces(tmp_path):
+    """DeferredTraces.accepted is keyed by (piecewise_compile_index, size), so
+    splitting_ops subgraphs do not mask one another across or within traces."""
+    in_child(partial(_trace_first_compiles_every_subgraph_across_traces, str(tmp_path)))
+
+
+@pytest.mark.parametrize(
+    "trace_first, parallel, mega_aot, expected_error",
+    [
+        ("1", "0", "0", "TPU_PARALLEL_PRECOMPILE=1"),
+        ("1", "1", "1", "VLLM_USE_MEGA_AOT_ARTIFACT"),
+        ("0", "0", "1", None),
+        ("1", "1", "0", None),
+    ],
+)
+def test_precompile_backbone_trace_first_env_guards(
+    monkeypatch, trace_first, parallel, mega_aot, expected_error
+):
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setenv("TPU_PRECOMPILE_TRACE_FIRST", trace_first)
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    compiled_batches = []
+    monkeypatch.setattr(shape_variants, "_deferred_compiler", compiled_batches.append)
+
+    dummy_runs = []
+    runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32],
+        model=None,
+        vllm_config=None,
+        _pp_handoff=None,
+        pcp_manager=None,
+        _backbone_dummy_runs=dummy_runs.append,
+    )
+    runner._backbone_token_paddings = TPUModelRunner._backbone_token_paddings.__get__(
+        runner
+    )
+    if expected_error is not None:
+        with pytest.raises(ValueError, match=expected_error):
+            TPUModelRunner._precompile_backbone(runner)
+        assert dummy_runs == []
+    else:
+        TPUModelRunner._precompile_backbone(runner)
+        if trace_first == "1":
+            assert dummy_runs == [16, 32, 16, 32]
+            assert compiled_batches == [[]]
+        else:
+            assert dummy_runs == [16, 32]
+            assert compiled_batches == []
+
+
+@pytest.mark.parametrize(("enabled", "tag"), [(True, "trace0"), (False, None)])
+def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
+    monkeypatch, enabled, tag
+):
+    """That feature's profile compile takes the token-count branch its bucket
+    serves with; without it (the default hooks, as for every other model) the
+    compile stays outside a warmup."""
+    from vllm.compilation import wrapper
+
+    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu.layers.adapter import linear_common
+    from vllm_torchtpu.models.qwen3_vl import hooks
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setattr(wrapper, "reset_compile_wrapper", lambda model: None)
+    monkeypatch.setattr(tpu_runner, "synchronize_device", lambda: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_op", lambda: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_fp4_op", lambda: None)
+    runner = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cache_dir="", local_cache_dir="", compile_sizes=[16, 32]
+        ),
+        additional_config={
+            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY: enabled
+        },
+    )
+    runner.model_hooks = hooks.make(runner)
+    runner.model = None
+    runner.enforce_eager = True  # No sampling or pooler precompile after it.
+    runner.num_reqs_max_model_len = runner.max_num_blocks_per_req = 1
+    runner._initialize_attention_kernels = lambda: None
+    runner._backbone_token_paddings = lambda: [16, 32]
+    runner._profile_isolated_cache = contextlib.nullcontext
+    seen = []
+    runner._dummy_run = lambda num_tokens, *_: seen.append(
+        (num_tokens, shape_variants.aot_cache_tag())
+    )
+
+    runner.profile_run(64)
+
+    assert seen == [(32, tag)]
+    assert not shape_variants.in_warmup()

@@ -19,42 +19,27 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
+from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.model_executor.layers import logits_processor as lp_module
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
-    SequenceLayoutPlan,
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
+from vllm_torchtpu.spec_decode import mtp_fused_loop
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
-    Eagle3Proposer,
     _force_draft_tp1,
     _maybe_pad_dim0,
-    _static_shape_args,
 )
 
-
-def _make_proposer(
-    draft_tp: int | None = 1, target_tp: int = 1, method: str = "eagle3"
-) -> Eagle3Proposer:
-    speculative_config = SimpleNamespace(
-        draft_tensor_parallel_size=draft_tp, method=method, draft_model_config=None
-    )
-    parallel_config = SimpleNamespace(
-        tensor_parallel_size=target_tp, pipeline_parallel_size=1
-    )
-    vllm_config = SimpleNamespace(
-        speculative_config=speculative_config, parallel_config=parallel_config
-    )
-    return Eagle3Proposer(
-        runner=mock.MagicMock(
-            _pcp_enabled=False, _mtp_enabled=method == "mtp", _mtp_prefill_only=False
-        ),
-        vllm_config=vllm_config,
-    )
+from .proposer_test_utils import make_proposer
 
 
 def _make_vocab_models():
@@ -72,6 +57,8 @@ def _make_vocab_models():
         logits_processor=SimpleNamespace(_gather_logits=lambda logits: logits.clone()),
         has_own_embed_tokens=False,
         has_own_lm_head=False,
+        # load_model looks for a vocab-parallel LM head among these.
+        modules=lambda: iter(()),
     )
     return draft, target
 
@@ -134,14 +121,14 @@ def test_draft_tp_defaults_to_target_tp():
     # vLLM's _verify_and_get_draft_tp already resolves an unset eagle3 draft
     # tp to target_tp; Eagle3Proposer sets it explicitly too (defensive +
     # self-documenting).
-    proposer = _make_proposer(draft_tp=None, target_tp=8)
+    proposer = make_proposer(draft_tp=None, target_tp=8)
     assert proposer.speculative_config.draft_tensor_parallel_size == 8
     assert proposer._draft_replicated is False
 
 
 @pytest.mark.parametrize("draft_tp,target_tp", [(1, 1), (1, 8), (8, 8)])
 def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypatch):
-    proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
     draft, target = _make_vocab_models()
     draft_head = draft.lm_head
     original_gather_logits = draft.logits_processor._gather_logits
@@ -176,11 +163,269 @@ def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypa
         assert draft.logits_processor._gather_logits is original_gather_logits
 
 
+class _ShardHead(torch.nn.Module):
+    """TP rank `rank` of a vocab-parallel LM head over `weight`'s rows, whose
+    last shard ends in padding rows of 1e4, with the shard bounds the TPU
+    VocabParallelEmbedding patch registers as buffers."""
+
+    def __init__(self, weight: torch.Tensor, rank: int, tp_size: int) -> None:
+        super().__init__()
+        vocab, hidden = weight.shape
+        per_rank = -(-vocab // tp_size)
+        pad = torch.full((per_rank * tp_size - vocab, hidden), 1e4)
+        start = rank * per_rank
+        self.weight = torch.cat([weight, pad])[start : start + per_rank]
+        self.tp_size = tp_size
+        self.num_embeddings = self.org_vocab_size = vocab
+        self.shard_indices = SimpleNamespace(num_added_elements=0)
+        self.register_buffer(
+            "org_vocab_start_index", torch.tensor(start), persistent=False
+        )
+        self.register_buffer(
+            "num_org_vocab_padding",
+            torch.tensor(max(0, start + per_rank - vocab)),
+            persistent=False,
+        )
+        self.quant_method = SimpleNamespace(
+            apply=lambda layer, x, bias=None: x @ layer.weight.T
+        )
+
+
+class _PassthroughDraft(torch.nn.Module):
+    """A draft whose compute_logits is its logits processor over its head,
+    sharing the target's head and keeping its own embedding."""
+
+    has_own_embed_tokens = True
+    has_own_lm_head = False
+
+    def __init__(self, head: torch.nn.Module, vocab: int) -> None:
+        super().__init__()
+        self.lm_head = head
+        with mock.patch.object(
+            lp_module,
+            "get_current_vllm_config",
+            return_value=SimpleNamespace(model_config=None),
+        ):
+            self.logits_processor = LogitsProcessor(vocab)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states)
+
+
+def _forbid_logits_gathers(monkeypatch):
+    def gather(*_args, **_kwargs):
+        raise AssertionError("the draft gathered its logits")
+
+    for name in ("tensor_model_parallel_all_gather", "tensor_model_parallel_gather"):
+        monkeypatch.setattr(lp_module, name, gather)
+
+
+@pytest.mark.parametrize("case", ["pairs", "replicated", "draft_vocab_map"])
+def test_load_model_resolves_the_draft_greedy_head(case):
+    """load_model hands _draft_propose_token the draft's head owner when the
+    per-shard pairs can replace the logits gather: a passthrough head sharded
+    over the TP group. A replicated draft, whose head lives on every rank
+    whole, and a draft mapping its ids to the target's keep the logits."""
+    draft_tp = 1 if case == "replicated" else 2
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=2, method="mtp")
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None),
+        lm_head=_ShardHead(torch.zeros(37, 8), 0, 2),
+    )
+    draft = _PassthroughDraft(_ShardHead(torch.zeros(37, 8), 0, draft_tp), 37)
+    if case == "draft_vocab_map":
+        draft.register_buffer("draft_id_to_target_id", torch.zeros(37))
+
+    def load_draft_model(_target):
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    if case == "pairs":
+        assert draft.lm_head is target.lm_head
+        assert proposer._draft_greedy_owner is draft
+    else:
+        assert proposer._draft_greedy_owner is None
+
+
+def test_draft_propose_token_gathers_shard_pairs_not_logits(monkeypatch):
+    """With a greedy head, the draft LM head all-gathers one int32 (max, id)
+    pair per row and rank over TP, never the logits, and returns the int32
+    argmax over the vocabulary, skipping the padding that ends the last
+    shard. Eager and compiled alike."""
+    torch.manual_seed(0)
+    vocab, tp_size, rank, rows = 37, 2, 1, 5
+    weight = torch.randn(vocab, 8)
+    proposer = make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+    proposer.draft_model = _PassthroughDraft(_ShardHead(weight, rank, tp_size), vocab)
+    proposer._draft_greedy_owner = proposer.draft_model
+    gathers = []
+
+    def gather(t, dim=-1):
+        gathers.append((tuple(t.shape), t.dtype))
+        # Every rank holds this rank's pair, so the first one, this rank's, wins.
+        return torch.cat([t] * tp_size, dim=dim)
+
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+    )
+    _forbid_logits_gathers(monkeypatch)
+    # Positive rows give the 1e4 padding row of this shard the largest logit.
+    hidden = torch.rand(rows, 8)
+    start = rank * 19
+    expected = ((hidden @ weight[start:].T).argmax(dim=-1) + start).to(torch.int32)
+
+    raw = type(proposer)._draft_propose_token.__wrapped__.__wrapped__
+    compiled = torch.compile(raw, backend="eager", fullgraph=True, dynamic=False)
+    for propose_token in (raw, compiled):
+        gathers.clear()
+        tokens = propose_token(proposer, hidden)
+        assert tokens.dtype == torch.int32
+        assert torch.equal(tokens, expected)
+        assert gathers == [((rows, 2), torch.int32)]
+
+
+class _MtpPassthroughDraft(_PassthroughDraft):
+    """An MTP draft over a passthrough head whose step `i` adds `i` to its
+    hidden input, so each step picks other tokens."""
+
+    _dynamic_arg_dims = {"input_ids": 0}
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        spec_step_idx=0,
+    ):
+        return hidden_states + spec_step_idx
+
+
+def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
+    """With a greedy head, the fused MTP loop load_model builds takes each of
+    steps 1..K-1 from the per-shard pairs, as _draft_propose_token does: one
+    [p, 2] int32 gather over TP per step, never the logits, and the argmax
+    over the vocabulary. Eager, and compiled with a dynamic batch dim as
+    support_torch_compile compiles it, where one trace serves two batch sizes."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    torch.manual_seed(0)
+    vocab, tp_size, rank, rows, K = 37, 2, 1, 5, 3
+    weight = torch.randn(vocab, 8)
+    draft = _MtpPassthroughDraft(_ShardHead(weight, rank, tp_size), vocab)
+    proposer = make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+    proposer.draft_model = draft
+    proposer._draft_greedy_owner = draft
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer.draft_vllm_config = None
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_current_vllm_config", lambda _cfg: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    # The loop module without support_torch_compile; compiled below.
+    monkeypatch.setattr(
+        mtp_fused_loop,
+        "build_mtp_fused_loop",
+        lambda *, dynamic_arg_dims, **kwargs: mtp_fused_loop._MtpFusedLoop(**kwargs),
+    )
+    gathers = []
+
+    def gather(t, dim=-1):
+        gathers.append((tuple(t.shape), t.dtype))
+        # Every rank holds this rank's pair, so the first one, this rank's, wins.
+        return torch.cat([t] * tp_size, dim=dim)
+
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+    )
+    _forbid_logits_gathers(monkeypatch)
+
+    proposer._build_mtp_fused_loop()
+    assert proposer._mtp_fused_loop is not None
+    start = rank * 19
+
+    def check(loop, num_rows):
+        gathers.clear()
+        hidden = torch.rand(num_rows, 8)
+        tokens = loop(
+            torch.zeros(num_rows, dtype=torch.int32),
+            torch.zeros(num_rows, dtype=torch.int64),
+            hidden,
+            torch.ones(num_rows, dtype=torch.int32),
+        )
+        expected = []
+        for step in range(1, K):
+            hidden = hidden + step
+            expected.append(((hidden @ weight[start:].T).argmax(dim=-1) + start).int())
+        assert len(tokens) == K - 1
+        for got, want in zip(tokens, expected, strict=True):
+            assert got.dtype == torch.int32
+            assert torch.equal(got, want)
+        assert gathers == [((num_rows, 2), torch.int32)] * (K - 1)
+
+    check(proposer._mtp_fused_loop, rows)
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(
+        proposer._mtp_fused_loop, backend=counter, fullgraph=True, dynamic=True
+    )
+    for num_rows in (rows, rows + 2):
+        check(compiled, num_rows)
+    assert counter.frame_count == 1
+
+
+def test_fused_mtp_loop_registers_the_greedy_owner_once(monkeypatch):
+    """The greedy owner is the MTP draft or one of its modules: the loop
+    registers it only as `mtp`, so its parameters and state appear once,
+    while every step still takes its token from the owner."""
+    draft = _MtpPassthroughDraft(_ShardHead(torch.randn(37, 8), 0, 2), 37)
+    # A parameter, so the loop's parameters and state show the head.
+    draft.lm_head.weight = torch.nn.Parameter(draft.lm_head.weight, requires_grad=False)
+    loop = mtp_fused_loop._MtpFusedLoop(
+        vllm_config=None, mtp=draft, num_steps=2, greedy_owner=draft
+    )
+    params = [name for name, _ in loop.named_parameters(remove_duplicate=False)]
+    assert params == [
+        f"mtp.{name}" for name, _ in draft.named_parameters(remove_duplicate=False)
+    ]
+    assert "mtp.lm_head.weight" in params
+    assert list(loop.state_dict()) == [f"mtp.{name}" for name in draft.state_dict()]
+    modules = loop.named_modules(remove_duplicate=False)
+    assert {name.split(".")[0] for name, _ in modules} == {"", "mtp"}
+
+    owners = []
+
+    def greedy(owner, hidden):
+        owners.append(owner)
+        return torch.zeros(hidden.shape[0], 1, dtype=torch.int64)
+
+    monkeypatch.setattr(mtp_fused_loop, "greedy_tokens", greedy)
+    rows = 3
+    tokens = loop(
+        torch.zeros(rows, dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int64),
+        torch.rand(rows, 8),
+        torch.ones(rows, dtype=torch.int32),
+    )
+    assert len(tokens) == len(owners) == 2
+    assert all(owner is draft for owner in owners)
+
+
 @pytest.mark.parametrize("draft_tp", [2, 4])
 def test_draft_tp_invalid_raises(draft_tp):
     # Only replicated (1) or fully sharded (== target tp) are supported.
     with pytest.raises(ValueError):
-        _make_proposer(draft_tp=draft_tp, target_tp=8)
+        make_proposer(draft_tp=draft_tp, target_tp=8)
 
 
 class TestDpLockstepSharded:
@@ -193,7 +438,7 @@ class TestDpLockstepSharded:
     """
 
     def _proposer(self, *, target_tp, lockstep, has_moe, loaded=True):
-        proposer = _make_proposer(draft_tp=None, target_tp=target_tp)
+        proposer = make_proposer(draft_tp=None, target_tp=target_tp)
         proposer.runner._dp_lockstep_enabled = lambda: lockstep
         proposer.draft_model = object() if loaded else None
         return proposer, mock.patch(
@@ -256,13 +501,22 @@ def _make_chunk(
     attn_ctx=None,
     hidden_states=None,
     draft_lengths=None,
-    sequence_layout_plan=None,
+    pcp_draft_layout=None,
+    aux_hidden_states=None,
 ):
     """Build a DraftChunkInputs for tests. aux/attn_ctx are only needed by
     paths that consume them; _prepare_draft_inputs does not touch attn_ctx, so
     it defaults to an inert placeholder. Pass a real attn_ctx for the propose
-    loop, which reads attn_ctx.use_max_model_len."""
+    loop, which reads attn_ctx.use_max_model_len. aux_hidden_states defaults
+    to eagle3's three; an MTP chunk passes what its target returns."""
     padded_tokens = padded_tokens or input_ids.shape[0]
+    if aux_hidden_states is None:
+        # Eagle3 always exposes exactly 3 aux hidden states (the draft combine
+        # consumes 3 * hidden); the compiled _draft_combine_hidden_states wrapper
+        # takes them positionally, so provide 3.
+        aux_hidden_states = [
+            torch.zeros((padded_tokens, hidden), device=device) for _ in range(3)
+        ]
     chunk = DraftChunkInputs(
         input_ids=input_ids,
         position_ids=position_ids,
@@ -270,37 +524,21 @@ def _make_chunk(
         attn_ctx=attn_ctx,
         start_index=start_index,
         num_reqs=num_reqs,
-        # Eagle3 always exposes exactly 3 aux hidden states (the draft combine
-        # consumes 3 * hidden); the compiled _draft_combine_hidden_states wrapper
-        # takes them positionally, so provide 3.
-        aux_hidden_states=[
-            torch.zeros((padded_tokens, hidden), device=device) for _ in range(3)
-        ],
+        aux_hidden_states=aux_hidden_states,
         hidden_states=hidden_states,
         draft_lengths=draft_lengths,
     )
-    if sequence_layout_plan is not None:
-        chunk.sequence_layout_plan = sequence_layout_plan
+    if pcp_draft_layout is not None:
+        chunk.pcp_draft_layout = pcp_draft_layout
     return chunk
 
 
-def _rank0_pcp_plan() -> SequenceLayoutPlan:
-    return SequenceLayoutPlan(
-        descriptor=SequenceLayoutDescriptor(
-            kind=SequenceLayoutKind.PARTIAL,
-            protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-        ),
-        token_slice=slice(0, 3),
-        global_num_tokens=5,
-        global_padded_num_tokens=6,
-        local_num_tokens=3,
-        local_padded_num_tokens=3,
-        _packed_to_request_major_token_indices=np.array(
-            [0, 2, 4, 1, 3, -1], dtype=np.int64
-        ),
-        _request_major_to_packed_token_indices=np.array(
-            [0, 3, 1, 4, 2], dtype=np.int64
-        ),
+def _rank0_pcp_draft_layout() -> PcpDraftLayout:
+    return PcpDraftLayout(
+        local_to_request_major=np.array([0, 2, 4], dtype=np.int64),
+        padded_request_to_packed=np.array([0, 3, 1, 4, 2, -1], dtype=np.int64),
+        local_start=0,
+        local_end=3,
     )
 
 
@@ -318,7 +556,7 @@ class _CarryAggregationAfterGatherPlan:
 
 @pytest.mark.tpu_test
 def test_prepare_draft_inputs(device):
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
@@ -370,7 +608,7 @@ def test_prepare_draft_inputs(device):
 def test_prepare_draft_inputs_chunk_offset(device):
     """A non-zero start_index must slice the batch-level sampled tokens and
     rejection counts by the chunk's offset."""
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(req_ids=["r0", "r1", "r2", "r3"]),
         device=device,
@@ -421,15 +659,17 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
 ):
     """The seed scatter stays in request-major coordinates; only the final
     draft input and gather values cross the chunk-local PCP layout boundary."""
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
     )
-    plan = _rank0_pcp_plan()
+    layout = _rank0_pcp_draft_layout()
     request_major = torch.tensor(
         [10, 11, 20, 21, 22, 0], dtype=torch.int32, device=device
     )
@@ -444,7 +684,7 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         attn_ctx=SimpleNamespace(
             query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
         ),
-        sequence_layout_plan=plan,
+        pcp_draft_layout=layout,
     )
 
     kwargs = {}
@@ -490,8 +730,10 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
 def test_prepare_draft_inputs_all_layout_keeps_device_seed_gathers(device, monkeypatch):
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -531,12 +773,150 @@ def test_prepare_draft_inputs_all_layout_keeps_device_seed_gathers(device, monke
     )
     assert positions is chunk.position_ids
     assert gather_indices.cpu()[:2].tolist() == [1, 4]
-    assert gather_indices.cpu()[2:].eq(0).all()
+    # Padded to the loop bucket by repeating the last request, as the sync
+    # path does.
+    assert gather_indices.cpu()[2:].eq(4).all()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("discard", [[], [1]])
+def test_prepare_draft_inputs_device_seed_pads_to_loop_bucket(device, discard):
+    """The bootstrap seed scatter runs at the loop bucket, like the
+    host-seeded path's: padded rows repeat the last request, and a request in
+    partial prefill seeds from its next prompt token, not its sample."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={
+            "r1": SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.arange(16, dtype=torch.int32, device=device),
+        position_ids=torch.arange(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+    )
+    seeds = []
+    seed_input_ids = proposer._draft_seed_input_ids
+
+    def recorded(input_ids, last_token_indices, next_token_ids):
+        seeds.append(next_token_ids.cpu().tolist())
+        return seed_input_ids(input_ids, last_token_indices, next_token_ids)
+
+    proposer._draft_seed_input_ids = recorded
+    draft_input_ids, _, _, _ = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        # r1's next prompt token is the one at 0 computed + 3 scheduled.
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={"r1": 3}),
+        device_seed=torch.tensor([101, 999], dtype=torch.int32, device=device),
+    )
+    r1_seed = 303 if discard else 999
+    assert seeds == [[101] + [r1_seed] * 15]
+    # [0..15] left shift, then the seeds at the last slots [1, 4].
+    expected = list(range(1, 16)) + [15]
+    expected[1], expected[4] = 101, r1_seed
+    assert draft_input_ids.cpu().tolist() == expected
+
+
+class _RecordOpShapes(TorchDispatchMode):
+    """Records every aten op dispatched while active, with the shapes and
+    dtypes of its tensor inputs and outputs."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        tensors = [
+            (tuple(t.shape), t.dtype)
+            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
+            if isinstance(t, torch.Tensor)
+        ]
+        self.ops.append((str(func.overloadpacket), tensors))
+        return out
+
+
+@pytest.mark.parametrize("seed_source", ["device_seed", "next_tokens_device"])
+def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
+    """torch-tpu compiles its deferred eager ops per op sequence and shapes,
+    so on the device-seeded paths the seed ops are the same for any request
+    count within a bucket and whether or not a request is in partial
+    prefill; the compiled scatter itself is precompiled per bucket."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(8)]
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+
+    def seed_ops(num_reqs, discard):
+        # Requests 1.. of the batch, two tokens each: start_index offsets
+        # every host lookup.
+        qsl = np.arange(0, 2 * num_reqs + 1, 2, dtype=np.int32)
+        chunk = _make_chunk(
+            input_ids=torch.arange(32, dtype=torch.int32),
+            position_ids=torch.arange(32, dtype=torch.int32),
+            query_start_loc_np=qsl,
+            start_index=1,
+            num_reqs=num_reqs,
+            device=device,
+            # Padded to the sampler width + 1 by repeating the last end, as
+            # the runner uploads it.
+            attn_ctx=SimpleNamespace(
+                query_start_loc=torch.from_numpy(np.pad(qsl, (0, 8 - num_reqs), "edge"))
+            ),
+        )
+        kwargs = (
+            {"device_seed": torch.arange(100, 108, dtype=torch.int32)}
+            if seed_source == "device_seed"
+            else {"next_tokens_device": torch.full((8, 4), 7, dtype=torch.int32)}
+        )
+        with _RecordOpShapes() as rec:
+            proposer._prepare_draft_inputs(
+                chunk,
+                sampled_token_ids=None,
+                discard_sampled_tokens_req_indices=discard,
+                num_rejected_tokens_np=None,
+                scheduler_output=SimpleNamespace(
+                    num_scheduled_tokens=dict.fromkeys(req_ids, 2),
+                    scheduled_spec_decode_tokens={},
+                ),
+                **kwargs,
+            )
+        return rec.ops
+
+    # The first call also imports modules that build tensors at import time.
+    seed_ops(5, [])
+    baseline = seed_ops(5, [])
+    assert seed_ops(6, []) == baseline
+    assert seed_ops(6, [6]) == baseline
 
 
 def test_propose_delegates_carry_aggregation_after_gather():
     device = torch.device("cpu")
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = 1
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
@@ -557,7 +937,8 @@ def test_propose_delegates_carry_aggregation_after_gather():
         device=device,
         hidden_states=torch.zeros((3, 1), device=device),
         attn_ctx=SimpleNamespace(use_max_model_len=True),
-        sequence_layout_plan=_CarryAggregationAfterGatherPlan(events),
+        pcp_draft_layout=_CarryAggregationAfterGatherPlan(events),
+        aux_hidden_states=[],
     )
     proposer.draft_chunks = [chunk]
     proposer.draft_model = SimpleNamespace(
@@ -579,7 +960,7 @@ def test_propose_delegates_carry_aggregation_after_gather():
         assert gather_indices.cpu().tolist() == [0, 2]
         return (hidden[:2], positions[:2], last_hidden[gather_indices])
 
-    proposer._draft_gather_carries = record_gather
+    proposer._draft_gather_rows = record_gather
 
     def record_token(last_hidden):
         events.append("propose_token")
@@ -596,13 +977,254 @@ def test_propose_delegates_carry_aggregation_after_gather():
     assert events == ["gather", "aggregate", "propose_token"]
 
 
+def test_propose_multi_chunk_pcp_mtp_localizes_and_aggregates_per_chunk(monkeypatch):
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 1
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16],
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    # Chunk 0 (2 reqs, 5 tokens): rank 0 owns req 1's last token (row 2), not req 0's.
+    layout0 = _rank0_pcp_draft_layout()
+    chunk0 = _make_chunk(
+        input_ids=torch.tensor([10, 11, 20, 21, 22, 0], dtype=torch.int32),
+        position_ids=torch.tensor([0, 2, 4], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=1,
+        device=device,
+        padded_tokens=3,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        ),
+        pcp_draft_layout=layout0,
+        aux_hidden_states=[],
+    )
+    # Chunk 1 (1 req, 2 tokens): rank 0 owns req 2's last token at local row 1.
+    layout1 = PcpDraftLayout(
+        local_to_request_major=np.array([0, 1, -1], dtype=np.int64),
+        padded_request_to_packed=np.array([0, 1, -1, -1, -1, -1], dtype=np.int64),
+        local_start=0,
+        local_end=3,
+    )
+    chunk1 = _make_chunk(
+        input_ids=torch.tensor([30, 31, 0, 0, 0, 0], dtype=torch.int32),
+        position_ids=torch.tensor([0, 1, 0], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        start_index=2,
+        num_reqs=1,
+        hidden=1,
+        device=device,
+        padded_tokens=3,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        ),
+        pcp_draft_layout=layout1,
+        aux_hidden_states=[],
+    )
+    proposer.draft_chunks = [chunk0, chunk1]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+
+    seen_draft_inputs: list[list[int]] = []
+
+    def fake_forward_draft(*, input_ids, **_kw):
+        seen_draft_inputs.append(input_ids.tolist())
+        return input_ids.to(torch.float32).unsqueeze(-1), torch.zeros((3, 1))
+
+    proposer._draft_seed_input_ids = type(
+        proposer
+    )._draft_seed_input_ids.__wrapped__.__wrapped__.__get__(proposer)
+    proposer._forward_draft = fake_forward_draft
+    proposer._draft_gather_rows = type(
+        proposer
+    )._draft_gather_rows.__wrapped__.__wrapped__.__get__(proposer)
+    proposer._draft_propose_token = lambda last_h: last_h[:, 0].to(torch.int32)
+
+    reduced_masks: list[list[float]] = []
+
+    def fake_reduce(masked: torch.Tensor) -> torch.Tensor:
+        reduced_masks.append(masked[:, 0].tolist())
+        remote = torch.zeros_like(masked)
+        if len(reduced_masks) == 1:
+            remote[0, 0] = 101.0
+        return masked + remote
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.pcp.sharding_plan.all_reduce_sum", fake_reduce
+    )
+    draft_tokens = proposer.propose(
+        sampled_token_ids=[[101], [202], [303]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens={}, scheduled_spec_decode_tokens={}
+        ),
+    )
+
+    assert seen_draft_inputs == [[11, 21, 202], [31, 303, 0]]
+    assert reduced_masks == [
+        [0.0, 202.0] + [0.0] * 14,
+        [303.0] + [0.0] * 15,
+    ]
+    assert np.asarray(draft_tokens).tolist() == [[101], [202], [303]]
+
+
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_args: None
+    )
+
+    def run_precompile(pcp_size: int | None) -> list[tuple[int, int]]:
+        proposer = make_proposer(draft_tp=1, method="mtp")
+        proposer.runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            num_tokens_paddings=[16, 32],
+            num_reqs_paddings=[8, 16, 32],
+            max_num_reqs=32,
+            pcp_manager=(
+                SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
+                if pcp_size is not None
+                else None
+            ),
+            _precompile_timed=lambda _name: contextlib.nullcontext(),
+        )
+        seen: list[tuple[int, int]] = []
+
+        def record_seed(ids, lti, nti):
+            assert lti.shape == nti.shape
+            seen.append((int(ids.shape[0]), int(lti.shape[0])))
+            return ids
+
+        proposer._draft_seed_input_ids = record_seed
+        proposer._precompile_draft_seed()
+        return seen
+
+    assert run_precompile(pcp_size=None) == [
+        (16, 8),
+        (16, 16),
+        (32, 8),
+        (32, 16),
+        (32, 32),
+    ]
+    assert run_precompile(pcp_size=2) == [
+        (32, 8),
+        (32, 16),
+        (32, 32),
+        (64, 8),
+        (64, 16),
+        (64, 32),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "uses_target_aux", "num_aux"),
+    [
+        ("mtp", True, 0),
+        ("mtp", True, 1),
+        ("mtp", True, 2),
+        ("mtp", False, 0),
+        ("mtp", False, 1),
+        ("draft_model", True, 1),
+    ],
+)
+def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
+    method, uses_target_aux, num_aux
+):
+    """An MTP draft declaring uses_target_aux_hidden_states requires exactly one
+    aux hidden state; other drafts keep the final hidden state."""
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method=method)
+    proposer.speculative_config.num_speculative_tokens = 1
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    final_hidden = torch.full((3, 2), 222.0, device=device)
+    # Wider than the final hidden state, as residual streams are.
+    aux = [torch.full((3, 8), 111.0 + i, device=device) for i in range(num_aux)]
+    chunk = _make_chunk(
+        input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=2,
+        device=device,
+        hidden_states=final_hidden,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        aux_hidden_states=aux,
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False),
+        uses_target_aux_hidden_states=uses_target_aux,
+    )
+    proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        chunk.position_ids,
+        torch.tensor([0, 2], dtype=torch.int64, device=device),
+        np.zeros(2, dtype=np.int32),
+    )
+    draft_inputs = []
+
+    def forward_draft(*, target_hidden_states, **_kwargs):
+        draft_inputs.append(target_hidden_states)
+        return torch.zeros((3, 2), device=device), torch.zeros((3, 8), device=device)
+
+    proposer._forward_draft = forward_draft
+    proposer._draft_gather_rows = lambda hidden, positions, last, indices: (
+        hidden[:2],
+        positions[:2],
+        last[indices],
+    )
+    proposer._draft_propose_token = lambda last: last[:, 0].to(torch.int32)
+
+    def propose():
+        proposer.propose(
+            sampled_token_ids=[[101], [202]],
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        )
+
+    if method == "mtp" and uses_target_aux and num_aux != 1:
+        with pytest.raises(
+            ValueError,
+            match="uses_target_aux_hidden_states expects exactly 1 aux hidden state",
+        ):
+            propose()
+        return
+    propose()
+    assert len(draft_inputs) == 1
+    starts_from_aux = method == "mtp" and uses_target_aux
+    assert draft_inputs[0] is (aux[0] if starts_from_aux else final_hidden)
+
+
 @pytest.mark.tpu_test
 def test_prepare_draft_inputs_async_device(device):
     """Async device path derives the seed token, the seed *position*
     (last_token_indices) and the rejected count from the on-device rejection
     output — matching the host path fed the equivalent num_rejected."""
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -671,8 +1293,10 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
     scatter result equals the host path's, and they report no rejections.
     A last request still in partial prefill seeds from its known next prompt
     token, and the padding rows repeat that token, not its sampled one."""
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={
@@ -751,9 +1375,11 @@ def test_propose(num_speculative_tokens, chunk_sizes, return_device, device):
     # Distinct base token per request so cross-chunk ordering is checkable.
     base_token_ids = [40 + 10 * i for i in range(num_reqs)]
 
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = num_speculative_tokens
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=num_reqs),
         max_num_reqs=16,
         num_reqs_max_model_len=16,
@@ -874,7 +1500,7 @@ def test_propose(num_speculative_tokens, chunk_sizes, return_device, device):
 
 
 def test_draft_combine_input_size_no_aux_hidden_state():
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.draft_model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=8192),
         model=SimpleNamespace(use_aux_hidden_state=False),
@@ -884,7 +1510,7 @@ def test_draft_combine_input_size_no_aux_hidden_state():
 
 
 def test_draft_combine_input_size_with_aux_hidden_state():
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.draft_model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=8192),
         model=SimpleNamespace(use_aux_hidden_state=True, fc_input_size=24576),
@@ -896,7 +1522,7 @@ def test_draft_combine_input_size_with_aux_hidden_state():
 @pytest.mark.tpu_test
 def test_propose_without_aux_hidden_state(device):
     hidden_size = 8
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 1
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=1),
@@ -972,27 +1598,34 @@ def test_propose_without_aux_hidden_state(device):
 
 
 def test_propose_empty_batch():
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=0))
     assert (
         proposer.propose([], [], None, SimpleNamespace(num_scheduled_tokens={})) == []
     )
 
 
-def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
+def _lockstep_draft_trace(
+    monkeypatch, method, K, num_chunks, num_real, greedy_owner=None
+):
     """The draft programs one EP-DP lockstep rank emits in a step whose
     coordinated chunk bound is `num_chunks`: propose() with `num_real` real
-    chunks, or the idle-rank replay when it has none."""
+    chunks, or the idle-rank replay when it has none. With `greedy_owner`, the
+    LM head runs the real `_draft_propose_token` with that owner, and the
+    trace records its TP gathers."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
     bucket, reqs = 64, 16
-    proposer = _make_proposer(draft_tp=1, method=method)
+    proposer = make_proposer(draft_tp=1, method=method)
     proposer.speculative_config.num_speculative_tokens = K
     proposer._draft_has_moe_cache = True
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=num_real * reqs),
         _dp_target_bucket=bucket,
+        _dp_step_max_reqs=reqs,
         _dp_step_num_chunks=num_chunks,
         num_reqs_max_model_len=reqs,
         num_reqs_most_model_len=None,
@@ -1001,6 +1634,8 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1019,14 +1654,30 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         hidden = torch.zeros((num_tokens_padded, 8))
         return hidden, hidden
 
+    raw_propose_token = type(proposer)._draft_propose_token.__wrapped__.__wrapped__
+
     def propose_token(hidden):
         trace.append(("lm_head", tuple(hidden.shape)))
+        if greedy_owner is not None:
+            return raw_propose_token(proposer, hidden)
         return torch.zeros(hidden.shape[0], dtype=torch.int32)
+
+    if greedy_owner is not None:
+        proposer._draft_greedy_owner = greedy_owner
+        tp_size = greedy_owner.lm_head.tp_size
+
+        def gather(t, dim=-1):
+            trace.append(("gather", tuple(t.shape), t.dtype))
+            return torch.cat([t] * tp_size, dim=dim)
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+        )
 
     proposer._draft_combine_hidden_states = combine
     proposer._forward_draft = forward
     proposer._draft_propose_token = propose_token
-    proposer._draft_gather_carries = lambda h, pos, lh, _idx: (
+    proposer._draft_gather_rows = lambda h, pos, lh, _idx: (
         h[:reqs],
         pos[:reqs],
         lh[:reqs],
@@ -1051,6 +1702,7 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
             device=torch.device("cpu"),
             hidden_states=torch.zeros((bucket, 8)),
             attn_ctx=SimpleNamespace(use_max_model_len=True),
+            aux_hidden_states=[] if method == "mtp" else None,
         )
         for ci in range(num_real)
     ]
@@ -1082,22 +1734,56 @@ def test_dp_lockstep_draft_trace_independent_of_real_chunk_count(
         assert padded == full, f"{num_real} of {num_chunks} chunks real"
 
 
-def test_loop_bucket_constant_under_sharded_lockstep():
-    """Sharded EP-DP lockstep pins the loop bucket to pad(max_num_reqs) so
-    collective shapes match across DP ranks regardless of per-rank load;
-    the replicated draft keeps the per-chunk bucket."""
-    proposer = _make_proposer(draft_tp=2, target_tp=2)
+@pytest.mark.parametrize("method", ["eagle3", "mtp"])
+@pytest.mark.parametrize("K", [1, 3])
+@pytest.mark.parametrize("num_chunks", [1, 2])
+def test_dp_lockstep_draft_pair_gathers_match_on_padding_and_idle_ranks(
+    monkeypatch, method, K, num_chunks
+):
+    """With the draft tokens taken from per-shard pairs, every LM-head call of
+    a step, on real chunks, padding chunks and an idle rank's replay alike,
+    gathers [p, 2] int32 pairs over TP and never the logits, so each rank's
+    gathers pair with every other rank's."""
+    _forbid_logits_gathers(monkeypatch)
+    owner = _PassthroughDraft(_ShardHead(torch.randn(37, 8), 0, 2), 37)
+    full = _lockstep_draft_trace(
+        monkeypatch, method, K, num_chunks, num_chunks, greedy_owner=owner
+    )
+    lm_heads = [e for e in full if e[0] == "lm_head"]
+    gathers = [e for e in full if e[0] == "gather"]
+    assert len(lm_heads) == K * num_chunks
+    assert gathers == [("gather", (16, 2), torch.int32)] * len(lm_heads)
+    for num_real in range(num_chunks):
+        padded = _lockstep_draft_trace(
+            monkeypatch, method, K, num_chunks, num_real, greedy_owner=owner
+        )
+        assert padded == full, f"{num_real} of {num_chunks} chunks real"
+
+
+def test_loop_bucket_follows_dp_step_max_reqs_under_sharded_lockstep():
+    """Sharded EP-DP lockstep sizes the loop bucket from the step's DP-wide max
+    per-chunk request count, not max_num_reqs; the replicated draft keeps the
+    per-chunk bucket."""
+    proposer = make_proposer(draft_tp=2, target_tp=2)
     proposer.runner = SimpleNamespace(
         num_tokens_paddings=[16, 32, 64, 128],
-        max_num_reqs=50,
+        max_num_reqs=128,
+        _dp_step_max_reqs=10,
         _dp_lockstep_enabled=lambda: True,
     )
+    assert proposer._loop_bucket(1) == 16
+    assert proposer._loop_bucket(10) == 16
+    assert proposer._loop_bucket(0) == 16
+    proposer.runner._dp_step_max_reqs = 50
     assert proposer._loop_bucket(1) == 64
     assert proposer._loop_bucket(33) == 64
+    with pytest.raises(AssertionError, match="DP-coordinated"):
+        proposer._loop_bucket(51)
 
-    rep = _make_proposer(draft_tp=1, target_tp=2)
+    rep = make_proposer(draft_tp=1, target_tp=2)
     rep.runner = SimpleNamespace(
-        num_tokens_paddings=[16, 32, 64, 128], _dp_lockstep_enabled=lambda: False
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
     )
     assert rep._loop_bucket(1) == 16
     assert rep._loop_bucket(33) == 64
@@ -1112,16 +1798,21 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
 
-    proposer = _make_proposer(draft_tp=2, target_tp=2)
+    proposer = make_proposer(draft_tp=2, target_tp=2)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
         max_num_reqs=16,
         num_tokens_paddings=[16, 32, 64],
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1151,7 +1842,7 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
     assert len(combine) == 2
     assert all(t.shape == (64, 8) for t in combine[0])
     # Both chunks' first passes @bucket=64, then each of the K-1 loop steps
-    # @p=16 across both (constant loop bucket = pad(max_num_reqs)).
+    # @p=16 across both (p = pad(_dp_step_max_reqs)).
     assert [f["num_tokens_padded"] for f in fwd] == [64, 64, 16, 16, 16, 16]
     assert [f["step_idx"] for f in fwd] == [0, 0, 1, 1, 2, 2]
     # Loop steps carry the loop metadata tensors (shape parity with propose).
@@ -1175,16 +1866,21 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
 
-    proposer = _make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
         max_num_reqs=16,
         num_tokens_paddings=[16, 32, 64],
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
         _dp_lockstep_enabled=lambda: True,
     )
     # A real Qwen3_5MoeMTP has no combine_hidden_states attribute at all;
@@ -1217,8 +1913,64 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
     assert tok_shapes == [(16, 8)] * 6
 
 
+def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch):
+    """An idle rank's loop steps run at the peers' coordinated p, which can be
+    below num_reqs_max_model_len; the loop metadata must fit inside p."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=5,
+        num_reqs_max_model_len=64,
+        max_num_reqs=64,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+    proposer._draft_has_moe_cache = True
+
+    fwd, tok_shapes = [], []
+
+    def fake_forward(**kw):
+        fwd.append(kw)
+        return (torch.zeros((kw["num_tokens_padded"], 8)), None)
+
+    proposer._forward_draft = fake_forward
+
+    def fake_propose_token(h):
+        tok_shapes.append(tuple(h.shape))
+        return torch.zeros(h.shape[0], dtype=torch.int32)
+
+    proposer._draft_propose_token = fake_propose_token
+
+    proposer.run_dp_dummy_draft(1)
+
+    assert [f["num_tokens_padded"] for f in fwd] == [64, 16]
+    assert tok_shapes == [(16, 8)] * 2
+    loop = fwd[1]
+    assert int(loop["loop_query_start_loc"].max()) == 16
+    assert loop["loop_request_distribution"].tolist() == [16, 16, 16]
+
+
 @pytest.mark.parametrize("uses_mrope", [False, True])
-def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_mrope):
+@pytest.mark.parametrize("use_pcp_streaming", [False, True])
+def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
+    monkeypatch, uses_mrope, use_pcp_streaming
+):
     """Dummy positions must carry the rank the draft graph was compiled for.
 
     The draft's compiled graph marks `positions` dim -1 dynamic, so on an
@@ -1231,16 +1983,23 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_m
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
 
-    proposer = _make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
         max_num_reqs=16,
         num_tokens_paddings=[16, 32, 64],
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=uses_mrope,
+        pcp_manager=(
+            SimpleNamespace(uses_pcp_streaming=True) if use_pcp_streaming else None
+        ),
+        kv_cache_config=None,
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1268,8 +2027,9 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_m
     else:
         assert first["positions"].shape == (64,)
         assert loop["positions"].shape == (16,)
-    # The attn-metadata override stays 1-D either way.
+    # The attn-metadata override stays 1-D either way and mirrors PCP streaming.
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
+    assert first["chunk"].attn_ctx.use_pcp_streaming is use_pcp_streaming
 
 
 @pytest.mark.tpu_test
@@ -1280,9 +2040,11 @@ def test_build_draft_attn_metadata_loop_cache(device):
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer._draft_attn_layer_names = {"draft.attn.0"}
     runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _has_mamba_state=False,
         _unified_kv_layout=False,
         num_reqs_max_model_len=8,
@@ -1308,7 +2070,7 @@ def test_build_draft_attn_metadata_loop_cache(device):
             query_start_loc="QSL",
             request_distribution="RD",
             position_ids_override=None,
-            sequence_layout_descriptor=SequenceLayoutDescriptor(),
+            use_pcp_streaming=False,
         ),
     )
 
@@ -1362,14 +2124,13 @@ def test_build_draft_attn_metadata_loop_cache(device):
 
 
 @pytest.mark.tpu_test
-def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
-    """Rebuilding draft metadata must preserve the target chunk's PCP
-    descriptor; defaulting it to ALL selects an incompatible attention path."""
+def test_build_draft_attn_metadata_propagates_chunk_use_pcp_streaming(device):
+    """Rebuilding draft metadata must preserve the target chunk's PCP streaming
+    flag; defaulting it to False selects an incompatible attention path."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer._draft_attn_layer_names = {"draft.attn.0"}
-    descriptor = _rank0_pcp_plan().descriptor
     runner = SimpleNamespace(
         _has_mamba_state=False,
         _unified_kv_layout=False,
@@ -1380,17 +2141,18 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
         empty_slot_mappings={},
     )
     proposer.runner = runner
-    captured_descriptors = []
+    captured_flags = []
 
     def fake_build_attention_metadata(**_kwargs):
         ctx = runner._attn_metadata_builder_ctx
-        captured_descriptors.append(ctx.sequence_layout_descriptor)
+        captured_flags.append(ctx.use_pcp_streaming)
         md = AttentionMetadata(
             input_positions=torch.zeros(3, device=device),
             block_tables=torch.zeros(1, dtype=torch.int32, device=device),
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         return {"draft.attn.0": md}, None
 
@@ -1409,7 +2171,7 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=None,
-            sequence_layout_descriptor=descriptor,
+            use_pcp_streaming=True,
         ),
     )
 
@@ -1421,7 +2183,7 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
         num_tokens_padded=3,
     )
 
-    assert captured_descriptors == [descriptor]
+    assert captured_flags == [True]
 
 
 def _target_md_chunk(device, attn_metadata, position_ids_override=None):
@@ -1442,7 +2204,7 @@ def _target_md_chunk(device, attn_metadata, position_ids_override=None):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=position_ids_override,
-            sequence_layout_descriptor=SequenceLayoutDescriptor(),
+            use_pcp_streaming=False,
         ),
         attn_metadata=attn_metadata,
     )
@@ -1472,7 +2234,7 @@ def test_build_draft_attn_metadata_reuses_target_metadata(device):
     which disable the rebuild-path loop cache, do not matter here."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer._draft_attn_layer_names = {"draft.attn.0", "draft.attn.1"}
     proposer.runner = _md_reuse_runner(device)
     chunk = _target_md_chunk(device, None)
@@ -1546,7 +2308,7 @@ def test_build_draft_attn_metadata_rebuilds_without_target_coverage(device, gap)
     metadata is rebuilt."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer._draft_attn_layer_names = {"draft.attn.0"}
     runner = _md_reuse_runner(device)
     runner._has_mamba_state = False
@@ -1587,7 +2349,7 @@ def test_build_draft_attn_metadata_loop_cache_follows_seq_lens_delta(device, kv_
     seq_lens stay at step 1's."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer._draft_attn_layer_names = {"draft.attn.0"}
     proposer._draft_kv_shared = kv_shared
     runner = _md_reuse_runner(device)
@@ -1631,7 +2393,7 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
     an equivalent contract."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(mesh=object())
     proposer.vllm_config.load_config = object()
     proposer.vllm_config.compilation_config = SimpleNamespace(
@@ -1668,13 +2430,78 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
     assert wrapper_configs == [proposer.draft_vllm_config]
 
 
+@pytest.mark.parametrize(
+    "draft_tp, target_tp, draft_filter",
+    [
+        (1, 8, False),
+        (8, 8, True),
+        (1, 1, True),
+    ],
+)
+def test_replicated_draft_load_disables_ep_weight_filter(
+    monkeypatch, draft_tp, target_tp, draft_filter
+):
+    """A draft replicated below target TP (draft_tp=1, target_tp>1) forces tp=1
+    while parallel_config stays at target TP, so loading must disable
+    enable_ep_weight_filter on the active draft config without mutating the
+    target config. Sharded drafts and target_tp=1 drafts keep the filter."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+    proposer.runner = SimpleNamespace(mesh=object())
+    proposer.vllm_config.load_config = object()
+    proposer.vllm_config.compilation_config = SimpleNamespace(
+        inductor_compile_config={}
+    )
+    proposer.speculative_config.draft_model_config = SimpleNamespace(runner_type=None)
+    active_config = [None]
+    observed = {}
+
+    @contextlib.contextmanager
+    def _fake_set_current_vllm_config(cfg):
+        prev = active_config[0]
+        active_config[0] = cfg
+        try:
+            yield
+        finally:
+            active_config[0] = prev
+
+    class _Loader:
+        def load_model(self, *, vllm_config, model_config):
+            observed["current_vllm_config"] = active_config[0]
+            observed["arg_vllm_config"] = vllm_config
+            return object()
+
+    monkeypatch.setattr(e3, "get_model_loader", lambda _cfg: _Loader())
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(e3, "set_current_vllm_config", _fake_set_current_vllm_config)
+    monkeypatch.setattr(
+        e3,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(e3, "_force_draft_tp1", lambda: contextlib.nullcontext())
+
+    proposer._load_draft_model()
+
+    # Both model loaders read enable_ep_weight_filter via get_current_vllm_config().
+    assert observed["current_vllm_config"] is not None
+    assert observed["current_vllm_config"] is observed["arg_vllm_config"]
+    assert (
+        observed["current_vllm_config"].parallel_config.enable_ep_weight_filter
+        is draft_filter
+    )
+    assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
+
+
 @pytest.mark.tpu_test
 def test_forward_draft_uses_saved_draft_config_in_both_contexts(monkeypatch, device):
     """Both vLLM forward metadata and the TPU wrapper must observe the saved
     draft config so PCP descriptor and interleave configuration agree."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     draft_config = object()
     proposer.draft_vllm_config = draft_config
     proposer.runner = SimpleNamespace(
@@ -1725,7 +2552,7 @@ def test_forward_draft_uses_saved_draft_config_in_both_contexts(monkeypatch, dev
 def test_prefill_only_mtp_draft_cache_specs_require_full_attention():
     """A prefill-only producer rejects draft cache specs that need
     unsupported routing."""
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     draft_attn_layer_names = {"draft.attn"}
     full_spec = FullAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
@@ -1748,7 +2575,7 @@ def test_prefill_only_mtp_draft_cache_specs_require_full_attention():
 def test_build_draft_attn_metadata_cache_cleared_per_propose(device):
     """A new propose() run must not reuse a previous step's cached metadata
     for a recycled chunk id — the cache is cleared at propose entry."""
-    proposer = _make_proposer(draft_tp=1)
+    proposer = make_proposer(draft_tp=1)
     proposer._draft_md_cache[12345] = ("stale", None)
     proposer.runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=0))
     assert proposer.propose([], [], None, None) == []
@@ -1773,8 +2600,10 @@ class _FakeMtpLayer:
 
 
 class _FakeMtpModel:
-    """Stands in for DeepSeekMultiTokenPredictor: one shared buffer, front
-    anchored compaction, and a runtime skip_topk toggle."""
+    """Stands in for DeepSeekMultiTokenPredictor: one shared buffer, vLLM's own
+    front-anchored compaction, and a runtime skip_topk toggle."""
+
+    compact_topk_indices = DeepSeekMultiTokenPredictor.compact_topk_indices
 
     def __init__(self, buf, num_layers: int = 1):
         self.layers = {str(78 + i): _FakeMtpLayer(buf) for i in range(num_layers)}
@@ -1782,12 +2611,6 @@ class _FakeMtpModel:
 
     def set_skip_topk(self, skip: bool):
         self.skip_topk = skip
-
-    def compact_topk_indices(self, slot_ids):
-        num_slots = slot_ids.numel()
-        for layer in self.layers.values():
-            buf = layer.mtp_block.self_attn.mla_attn.topk_indices_buffer
-            buf[:num_slots] = buf[slot_ids]
 
 
 def _mtp_proposer_with_buffer(
@@ -1797,7 +2620,7 @@ def _mtp_proposer_with_buffer(
     max_num_reqs: int = 2,
     num_tokens_paddings=(2, 4, 6, 8),
 ):
-    proposer = _make_proposer(method="mtp")
+    proposer = make_proposer(method="mtp")
     proposer.draft_model = SimpleNamespace(model=_FakeMtpModel(buf, num_layers))
     proposer.speculative_config.draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(index_share_for_mtp_iteration=share)
@@ -1876,6 +2699,45 @@ def test_second_chunk_step0_clobbers_first_chunk_rows_and_restore_fixes_it():
     assert torch.equal(live[:2], torch.full((2, 4), 99, dtype=torch.int32))
 
 
+@pytest.mark.parametrize("clobber", ["next_chunk", "dp_padding_chunk"])
+# full_buffer is the case the fix is for (the aliasing clone covers the whole
+# table); sub_slice passes with or without it and only checks coverage.
+@pytest.mark.parametrize("num_rows", [6, 2], ids=["full_buffer", "sub_slice"])
+def test_snapshot_is_a_buffer_of_its_own_when_clone_aliases(
+    monkeypatch, aliasing_clone, num_rows, clobber
+):
+    """Another step-0 forward -- the next chunk's, or an EP-DP padding chunk's
+    under DP lockstep -- writes the buffer between a chunk's snapshot and its
+    restore, and on TPU that write donates the buffer. torch_tpu may satisfy
+    a clone of a view that covers its whole base by aliasing the base's
+    buffer; CPU torch always copies, so mimic that, and replace fresh_buffer
+    by its TPU branch (`+ 0`). The snapshot must keep the chunk's rows."""
+    buf = torch.zeros(6, 4, dtype=torch.int32)
+    proposer = _mtp_proposer_with_buffer(buf)
+    live = proposer._mtp_topk_buffers[0]
+    live.copy_(torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4))
+    gather = torch.arange(num_rows).flip(0)
+    chunk0_rows = live[gather]  # advanced indexing: a copy
+    aliasing_clone()
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.fresh_buffer", lambda t: t + 0
+    )
+
+    saved0 = proposer._mtp_compact_and_save(gather)
+    live.fill_(99)  # the other step-0 forward's write
+    saved1 = None
+    if clobber == "next_chunk":
+        # Chunk 1 compacts and snapshots its own rows from the same buffer.
+        saved1 = proposer._mtp_compact_and_save(torch.arange(num_rows))
+
+    assert saved0[0].untyped_storage().data_ptr() != live.untyped_storage().data_ptr()
+    proposer._mtp_restore_topk(saved0)
+    assert torch.equal(live[:num_rows], chunk0_rows)
+    if saved1 is not None:
+        proposer._mtp_restore_topk(saved1)
+        assert torch.equal(live[:num_rows], torch.full_like(chunk0_rows, 99))
+
+
 def test_skip_topk_toggle_is_noop_without_sharing():
     buf = torch.zeros(8, 4, dtype=torch.int32)
     proposer = _mtp_proposer_with_buffer(buf, share=False)
@@ -1899,9 +2761,11 @@ def test_propose_index_share_order_across_two_chunks():
     _forward_draft and tested through it below."""
     device = torch.device("cpu")
     K = 3
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = K
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=4, req_ids=["r0", "r1", "r2", "r3"]),
         device=device,
         requests={},
@@ -1935,6 +2799,7 @@ def test_propose_index_share_order_across_two_chunks():
                 device=device,
                 hidden_states=torch.zeros((2, 1), device=device),
                 attn_ctx=SimpleNamespace(use_max_model_len=True),
+                aux_hidden_states=[],
             )
         )
     proposer.draft_chunks = chunks
@@ -1966,7 +2831,7 @@ def test_propose_index_share_order_across_two_chunks():
         return (torch.zeros((2, 1), device=device), torch.zeros((2, 1), device=device))
 
     proposer._forward_draft = fake_forward
-    proposer._draft_gather_carries = lambda h, p, lh, gi: (h[:2], p[:2], lh[:2])
+    proposer._draft_gather_rows = lambda h, p, lh, gi: (h[:2], p[:2], lh[:2])
     proposer._draft_propose_token = lambda lh: torch.zeros(
         2, dtype=torch.int32, device=device
     )
@@ -1996,10 +2861,12 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
     device = torch.device("cpu")
     K = 3
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = K
     proposer._draft_has_moe_cache = True
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
         device=device,
         num_tokens_paddings=[2, 4, 8],
@@ -2008,9 +2875,12 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         num_reqs_max_model_len=2,
         num_reqs_most_model_len=None,
         _hidden_states_dtype=torch.float32,
+        pcp_manager=None,
+        kv_cache_config=None,
         _dp_lockstep_enabled=lambda: True,
         _dp_step_num_chunks=2,
         _dp_target_bucket=2,
+        _dp_step_max_reqs=2,
     )
     proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=8)
 
@@ -2034,6 +2904,7 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         device=device,
         hidden_states=torch.zeros((2, 1), device=device),
         attn_ctx=SimpleNamespace(use_max_model_len=True),
+        aux_hidden_states=[],
     )
     proposer.draft_chunks = [chunk]
     proposer._prepare_draft_inputs = lambda *_a, **_k: (
@@ -2057,7 +2928,7 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         return (torch.zeros((2, 1), device=device), torch.zeros((2, 1), device=device))
 
     proposer._forward_draft = fake_forward
-    proposer._draft_gather_carries = lambda h, p, lh, gi: (h[:2], p[:2], lh[:2])
+    proposer._draft_gather_rows = lambda h, p, lh, gi: (h[:2], p[:2], lh[:2])
     proposer._draft_propose_token = lambda lh: torch.zeros(
         lh.shape[0], dtype=torch.int32, device=device
     )
@@ -2096,7 +2967,7 @@ def _dsa_layer_classes():
 
 
 def _dsa_draft_proposer(layers, specs, draft_tp=8, target_tp=8):
-    proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
     proposer.runner.get_kv_cache_spec.return_value = specs
     return proposer, set(layers)
 
@@ -2104,7 +2975,7 @@ def _dsa_draft_proposer(layers, specs, draft_tp=8, target_tp=8):
 def test_validate_dsa_draft_is_a_noop_for_a_non_sparse_draft():
     """An eagle3 / plain-MTP draft has no lightning indexer, so the check must
     not even ask the runner for specs (it is called on every load)."""
-    proposer = _make_proposer(method="eagle3")
+    proposer = make_proposer(method="eagle3")
     layers = {"draft.attn": torch.nn.Module()}
     proposer._validate_dsa_draft(layers, {"draft.attn"})
     proposer.runner.get_kv_cache_spec.assert_not_called()
@@ -2194,7 +3065,7 @@ def _nextn_layers(num_layers: int, with_shared_head: bool):
 def test_validate_mtp_layer_count_rejects_multi_layer_per_layer_heads():
     """DeepSeek-style: the proposer reads logits off layer 0's head at every
     step, and only the layer that ran at step 0 has its top-k buffer written."""
-    proposer = _make_proposer(method="mtp")
+    proposer = make_proposer(method="mtp")
     proposer.draft_model = SimpleNamespace(
         model=SimpleNamespace(
             num_mtp_layers=2, layers=_nextn_layers(2, with_shared_head=True)
@@ -2208,7 +3079,7 @@ def test_validate_mtp_layer_count_allows_multi_layer_single_head():
     """Qwen3.5-style: several nextn layers under one top-level lm_head and no
     indexer. Neither failure mode applies, so the count alone must not refuse
     it."""
-    proposer = _make_proposer(method="mtp")
+    proposer = make_proposer(method="mtp")
     proposer.draft_model = SimpleNamespace(
         model=SimpleNamespace(
             num_mtp_layers=3, layers=_nextn_layers(3, with_shared_head=False)
@@ -2218,7 +3089,7 @@ def test_validate_mtp_layer_count_allows_multi_layer_single_head():
 
 
 def test_validate_mtp_layer_count_accepts_a_single_layer_checkpoint():
-    proposer = _make_proposer(method="mtp")
+    proposer = make_proposer(method="mtp")
     proposer.draft_model = SimpleNamespace(
         model=SimpleNamespace(
             num_mtp_layers=1, layers=_nextn_layers(1, with_shared_head=True)
@@ -2229,7 +3100,7 @@ def test_validate_mtp_layer_count_accepts_a_single_layer_checkpoint():
 
 def test_validate_mtp_layer_count_is_a_noop_for_a_non_mtp_draft():
     """An eagle3 draft has no nextn layers to count."""
-    proposer = _make_proposer(method="eagle3")
+    proposer = make_proposer(method="eagle3")
     proposer.draft_model = SimpleNamespace(model=SimpleNamespace())
     proposer._validate_mtp_layer_count()
 
@@ -2257,7 +3128,7 @@ def _forward_draft_harness(monkeypatch):
     test. Which program a step runs does not depend on the device."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.draft_vllm_config = object()
     proposer.runner = SimpleNamespace(
         mesh=object(), _dp_num_tokens_across_dp=lambda n: n, num_tokens_paddings=[2]
@@ -2491,7 +3362,7 @@ def _kv_sharing_proposer(
         ),
     )
 
-    proposer = _make_proposer(method="mtp")
+    proposer = make_proposer(method="mtp")
     draft_text_config = SimpleNamespace(layer_types=list(draft_layer_types or []))
     proposer.draft_model = SimpleNamespace(
         config=SimpleNamespace(get_text_config=lambda: draft_text_config),
@@ -2654,7 +3525,7 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
 
     seen: list[frozenset | None] = []
 
-    @_static_shape_args
+    @static_shape_args_owned
     def region(a, b, *, c):
         for t in (a, b, c):
             seen.append(getattr(t, "_dynamo_dynamic_indices", None))
@@ -2671,9 +3542,10 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
     assert seen == [None, None, None], (
         f"a dynamic-dim mark reached the compiled region: {seen}"
     )
-    # Aliased, not copied, and the caller's own marks are left intact so the
-    # model's next forward still sees what it marked.
-    assert out.data_ptr() == marked.data_ptr()
+    # Aliased, not copied (the caller gets its own tensor back), and the
+    # caller's own marks are left intact so the model's next forward still
+    # sees what it marked.
+    assert out is marked
     assert getattr(marked, "_dynamo_dynamic_indices", None) == {0}
     assert getattr(marked_kw, "_dynamo_dynamic_indices", None) == {0}
 
@@ -2681,7 +3553,7 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
 def test_static_shape_args_passes_non_tensors_through():
     """Ints, None and other non-tensor args must survive unchanged."""
 
-    @_static_shape_args
+    @static_shape_args_owned
     def region(t, step_idx, flag=None):
         return t, step_idx, flag
 
@@ -2704,7 +3576,7 @@ def test_mtp_draft_borrows_target_head_before_loading_weights(
 
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(mesh=object())
     proposer.vllm_config.load_config = SimpleNamespace(device=None)
     proposer.vllm_config.device_config = SimpleNamespace(device="cpu")
@@ -2797,3 +3669,87 @@ def test_mtp_draft_borrows_target_head_before_loading_weights(
     assert seen["names"] == expected
     assert processed == [proposer.draft_model]
     assert "load_weights" not in proposer.draft_model.__dict__
+
+
+def _loop_inputs_proposer():
+    proposer = make_proposer(method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=4,
+        device=torch.device("cpu"),
+        num_tokens_paddings=[16, 32, 64, 128],
+        max_num_reqs=20,
+    )
+    return proposer
+
+
+@pytest.mark.parametrize("use_max_model_len", [False, True])
+@pytest.mark.parametrize("rejected", ["tensor", "array", "zeros", "none"])
+def test_chunk_loop_inputs(use_max_model_len, rejected):
+    """One query per request, padded to the chunk's kernel_num_reqs: the
+    query_start_loc stops at num_reqs, and the rejected counts (device
+    tensor or host array) are padded to kernel_num_reqs with zeros; an
+    all-zero or missing count is None."""
+    proposer = _loop_inputs_proposer()
+    knr = 8 if use_max_model_len else 4
+    chunk = SimpleNamespace(
+        num_reqs=3, attn_ctx=SimpleNamespace(use_max_model_len=use_max_model_len)
+    )
+    num_rejected = {
+        # Async: at the sampler's request-padding width, above knr.
+        "tensor": torch.tensor([1, 0, 2] + [0] * 7, dtype=torch.int32),
+        "array": np.array([1, 0, 2], dtype=np.int64),
+        "zeros": np.zeros(3, dtype=np.int64),
+        "none": None,
+    }[rejected]
+    inputs = proposer._chunk_loop_inputs(chunk, num_rejected)
+    assert inputs.query_start_loc.tolist() == [min(i, 3) for i in range(knr + 1)]
+    assert inputs.request_distribution.tolist() == [3, 3, 3]
+    if rejected in ("zeros", "none"):
+        assert inputs.rejected_dev is None
+    else:
+        assert inputs.rejected_dev.dtype == torch.int32
+        assert inputs.rejected_dev.tolist() == [1, 0, 2] + [0] * (knr - 3)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        lambda mp: test_chunk_loop_inputs(True, "tensor"),
+        lambda mp: test_build_draft_attn_metadata_loop_cache(torch.device("cpu")),
+        lambda mp: test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+            "device_seed"
+        ),
+        lambda mp: test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+            "next_tokens_device"
+        ),
+        lambda mp: test_run_dp_dummy_draft_sharded_replays_propose_trace(mp),
+    ],
+    ids=["loop", "loop_metadata", "device_seed", "async_seed", "dp_dummy"],
+)
+def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_copies):
+    """The drafter moves its per-step host-built inputs to the device through
+    `stage_h2d_upload`, so the host does not wait for the device's queued
+    work."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/eagle3.py")
+    scenario(monkeypatch)
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged
+
+
+def test_max_loop_bucket_is_the_padded_max_num_reqs():
+    """The loop bucket p for max_num_reqs requests: the token padding that
+    holds them, not max_num_reqs itself."""
+    assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def test_max_loop_bucket_clamps_to_largest_token_padding():
+    """Interleaved PCP narrows num_tokens_paddings below max_num_reqs;
+    _max_loop_bucket caps at the largest compiled padding instead of raising."""
+    proposer = _loop_inputs_proposer()
+    proposer.runner.num_tokens_paddings = [512]
+    proposer.runner.max_num_reqs = 1024
+    assert proposer._max_loop_bucket() == 512
