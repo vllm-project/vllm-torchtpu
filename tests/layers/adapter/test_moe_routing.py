@@ -465,3 +465,14 @@ def test_route_with_a_capture_fn_traces_fullgraph(monkeypatch):
 
     assert torch.equal(table[:4], topk_ids.to(torch.int32))
     assert torch.equal(table[4:], torch.full((4, 2), -1, dtype=torch.int32))
+
+
+def test_route_accepts_weights_dtype_override_for_prequantized_inputs(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    layer = _routing_layer(topk=2)
+    x_q = torch.zeros((4, 8), dtype=torch.uint8)
+    logits = torch.randn(4, 8)
+    w, ids = moe_routing.route(layer, x_q, logits, weights_dtype=torch.bfloat16)
+    assert w.dtype == torch.bfloat16
+    assert ids.dtype == torch.int32

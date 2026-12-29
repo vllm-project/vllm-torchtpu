@@ -503,3 +503,119 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def test_fast_metadata_ctx_switches_only_large_1d_sort_is_stable():
+    seen = []
+
+    class _FakeLax:
+        def sort_key_val(self, keys, values, *args, **kwargs):
+            seen.append((keys.size, kwargs.get("is_stable")))
+            return keys, values
+
+    orig_jax = bridge.tk_modular.jax
+    fake_orig = SimpleNamespace(lax=_FakeLax())
+    with patch.object(bridge.tk_modular, "jax", fake_orig):
+        with bridge._tokamax_fast_metadata_ctx():
+            bridge.tk_modular.jax.lax.sort_key_val(
+                jnp.zeros((2048,), dtype=jnp.int32),
+                jnp.zeros((2048,), dtype=jnp.int32),
+                is_stable=True,
+            )
+            bridge.tk_modular.jax.lax.sort_key_val(
+                jnp.zeros((512,), dtype=jnp.int32),
+                jnp.zeros((512,), dtype=jnp.int32),
+                is_stable=True,
+            )
+        assert bridge.tk_modular.jax is fake_orig
+    assert bridge.tk_modular.jax is orig_jax
+    assert seen == [(2048, False), (512, True)]
+
+
+def test_sparse_output_reduce_ctx_arms_and_restores_combine_kernel():
+    tk_combine = getattr(bridge.tk_modular, "combine", None)
+    assert tk_combine is not None
+    orig_kernel = tk_combine._kernel
+    with bridge._tokamax_output_reduce_sparse_ctx():
+        assert tk_combine._kernel is not orig_kernel
+    assert tk_combine._kernel is orig_kernel
+
+    with (
+        patch.object(tk_combine, "_kernel", None),
+        bridge._tokamax_output_reduce_sparse_ctx(),
+    ):
+        assert tk_combine._kernel is None
+
+
+def test_prebuild_routing_moe_dequant_gates_and_hidden_size():
+    layer = _layer()
+    with patch.object(envs, "TPU_MOE_DEQUANT_TO_COMPACT", False):
+        assert bridge.prebuild_routing_moe_dequant(layer, "silu", hidden_size=8) is None
+
+    with patch.object(envs, "TPU_MOE_DEQUANT_TO_COMPACT", True):
+        # Without unreduced overlap flag -> None.
+        assert bridge.prebuild_routing_moe_dequant(layer, "silu", hidden_size=8) is None
+
+        layer._tpu_routing_moe_unreduced_overlap = True
+        mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+        vllm_config = SimpleNamespace(additional_config={})
+        seen = []
+        with (
+            patch.object(envs, "TPU_ROUTING_MOE_UNREDUCED", True, create=True),
+            patch.object(
+                bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+            ),
+            patch.object(bridge, "build_ep_mesh", return_value=mesh),
+            patch.object(bridge, "ep_rank_order", return_value=(0, 1)),
+            patch.object(
+                bridge,
+                "_build_dq_op",
+                side_effect=lambda *a, **k: seen.append(a) or "dq_op",
+            ),
+        ):
+            got = bridge.prebuild_routing_moe_dequant(layer, "silu", hidden_size=128)
+        assert got == "dq_op"
+        assert seen == [(mesh, "silu", None, False, False, None, False, 128)]
+
+
+def test_build_dq_op_fake_uses_hidden_size_and_forward_supports_nvfp4():
+    moe_dq_fn = MagicMock(return_value="moe_dq")
+    jax_op = MagicMock()
+    op_mock = MagicMock()
+    jax_op.return_value = op_mock
+    with (
+        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
+        patch.object(bridge, "_moe_dq_fn", moe_dq_fn),
+        patch.object(bridge.pallas, "jax_op", jax_op),
+    ):
+        built = bridge._build_dq_op.__wrapped__(
+            "mesh", "silu", None, False, False, None, False, 256
+        )
+    assert built is op_mock
+    assert jax_op.call_args.args[0].endswith("_unreduced_h256")
+    fake_fn = op_mock.register_fake.call_args.args[0]
+    fake_out = fake_fn(torch.empty((4, 384), dtype=torch.uint8))
+    assert fake_out.shape == (4, 256)
+    assert fake_out.dtype == torch.bfloat16
+
+    layer = _layer()
+    del layer.w13_weight_scale_inv
+    del layer.w2_weight_scale_inv
+    layer.w13_weight_scale = torch.ones(4, 1, 1, 32)
+    layer.w2_weight_scale = torch.ones(4, 1, 1, 8)
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([1], dtype=torch.int32)
+    )
+    calls = []
+    owner = SimpleNamespace()
+    setattr(owner, bridge.ROUTING_MOE_DQ_OP_ATTR, lambda *a: calls.append(a) or a[0])
+    x_q = torch.zeros((3, 8), dtype=torch.uint8)
+    x_s = torch.ones((3, 1), dtype=torch.float32)
+    w = torch.ones((3, 2), dtype=torch.bfloat16)
+    ids = torch.ones((3, 2), dtype=torch.int64)
+    bridge.routing_moe_dequant(owner, layer, x_q, x_s, w, ids)
+    (args,) = calls
+    assert args[0] is x_q and args[1] is x_s and args[2] is w
+    assert args[3].dtype == torch.int32 and torch.equal(args[3], ids.int())
+    assert args[6] is layer.w13_weight_scale and args[7] is layer.w2_weight_scale
+    assert args[8].tolist() == [1]
