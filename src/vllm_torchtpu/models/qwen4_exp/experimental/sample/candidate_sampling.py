@@ -37,7 +37,9 @@ The runner keeps each rank's logits shard instead of all-gathering the
 vocabulary, and one program per verify chunk picks the bonus tokens and the
 per-slot accept/recover decisions; ``assemble_rejection_output`` turns those
 into the rejection sampler's output. Every rank of the TP group runs the same
-program on the same random draws, so the decisions are replicated.
+program on the same random draws, so the decisions are replicated. Each
+candidate width ``kc`` (candidates per shard) is a program of its own, named
+``..._k{kc}_...``.
 """
 
 import functools
@@ -47,6 +49,7 @@ import jax
 import torch
 from jax.sharding import PartitionSpec
 
+from vllm_torchtpu.layers.core.candidate_sampling import NUM_RESULTS
 from vllm_torchtpu.logger import init_logger
 
 from .. import plan
@@ -56,20 +59,17 @@ from ..ops.jax_ops import qwen4_exp_op
 logger = init_logger(__name__)
 
 TP_AXIS = "tp"
-# Candidates each vocabulary shard contributes per row.
-CANDIDATES_PER_SHARD = 64
-# Rows whose top_k leaves at least 16 candidates of slack per shard; exactness
-# is checked per step regardless (ties at the cutoff fall back in-program).
-MAX_TOP_K = 48
 NUM_OPERANDS = 16
 
 
 class VocabShardLogits(NamedTuple):
-    """This rank's [rows, vocab shard] logits, standing in for full logits.
-    With VLLM_TPU_CANDIDATE_VERIFY_LOGITS `local` is None and the verify
-    program projects `hidden[indices]` itself."""
+    """This rank's [rows, vocab shard] logits, standing in for full logits,
+    and the candidates per shard its step samples from. With
+    VLLM_TPU_CANDIDATE_VERIFY_LOGITS `local` is None and the verify program
+    projects `hidden[indices]` itself."""
 
     local: torch.Tensor | None
+    width: int
     hidden: torch.Tensor | None = None
     indices: torch.Tensor | None = None
 
@@ -101,18 +101,18 @@ def get_tp_mesh():
 
 
 @functools.cache
-def candidate_verify_op(vocab_size: int, synthetic: bool):
-    """The candidate verify program as a torch op: the operands of
-    `candidate_verify_decisions` in its order, each with a leading rank axis
-    ([1, ...]); returns its six outputs with that axis kept. Callable inside a
-    compiled region."""
+def candidate_verify_op(vocab_size: int, kc: int, synthetic: bool):
+    """The candidate verify program at ``kc`` candidates per shard, merged to
+    ``kc``, as a torch op: the operands of `candidate_verify_decisions` in
+    its order, each with a leading rank axis ([1, ...]); returns its four
+    outputs with that axis kept. Callable inside a compiled region."""
     mesh = get_tp_mesh()
     oneshot = plan.value("VLLM_TPU_CANDIDATE_ONESHOT_GATHER")
     run = functools.partial(
         candidate_verify,
         mesh=mesh,
         axis=TP_AXIS,
-        kc=CANDIDATES_PER_SHARD,
+        kc=kc,
         vocab_size=vocab_size,
         synthetic=synthetic,
         oneshot_gather=oneshot,
@@ -136,7 +136,7 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
         recover_u: jax.Array,
         rates: jax.Array,
         seed: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         return run(
             logits,
             bonus_rows,
@@ -158,28 +158,23 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
 
     spec = PartitionSpec(TP_AXIS)
     op = qwen4_exp_op(
-        f"candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
+        f"candidate_verify_v{vocab_size}_tp{mesh.size}_k{kc}_s{int(synthetic)}"
         f"_o{int(oneshot)}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,) * NUM_OPERANDS,
-        output_partition_specs=(spec,) * 6,
+        output_partition_specs=(spec,) * NUM_RESULTS,
     )
     logger.info(
         "Candidate sampling armed | vocab=%d tp=%d candidates per shard=%d "
-        "max top_k=%d synthetic=%s one-shot gather=%s",
+        "synthetic=%s one-shot gather=%s",
         vocab_size,
         mesh.size,
-        CANDIDATES_PER_SHARD,
-        MAX_TOP_K,
+        kc,
         synthetic,
         oneshot,
     )
     return op
-
-
-def candidate_width(tp_size: int) -> int:
-    return CANDIDATES_PER_SHARD * tp_size
 
 
 def candidate_verify_decisions(
@@ -201,13 +196,15 @@ def candidate_verify_decisions(
     seed: torch.Tensor,
     *,
     vocab_size: int,
+    kc: int,
     synthetic: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bonus ids [B], accepted [T] (int32), recovered ids [T] and the
     candidates-exact flag [] for one verify chunk, from this rank's shard of
     the logits rows [N, Vl] and the rows of its bonus [B] and verified [T]
-    positions."""
-    op = candidate_verify_op(vocab_size, synthetic)
+    positions; ``kc`` candidates per shard, merged to ``kc``, whose draws
+    are bonus_u [B, kc] and recover_u [T, kc]."""
+    op = candidate_verify_op(vocab_size, kc, synthetic)
     operands = (
         logits,
         bonus_rows,
@@ -227,5 +224,5 @@ def candidate_verify_decisions(
         seed,
     )
     outs = op(*(t.reshape(1, *t.shape) for t in operands))
-    bonus, accepted, recovered, exact = (o[0] for o in outs[:4])
+    bonus, accepted, recovered, exact = (o[0] for o in outs)
     return bonus, accepted, recovered, exact

@@ -30,6 +30,7 @@ turns on (`plan.shared_features`); what stays here is model-owned:
 - the one-shot TP all-reduce (`get_model_all_reduce`).
 """
 
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -43,6 +44,9 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_torchtpu.compilation import decorators
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
+    shard_width_supported,
+)
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.layers.core.attention_metadata import retain_h2d_source
 from vllm_torchtpu.logger import init_logger
@@ -59,9 +63,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     main_features as model_features,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
-    MAX_TOP_K,
     VocabShardLogits,
-    candidate_width,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     Eagle3Proposer as FolderEagle3Proposer,
@@ -70,6 +72,7 @@ from vllm_torchtpu.runner import (
     greedy_top_tokens,
     token_id_logprobs,
 )
+from vllm_torchtpu.runner.candidate_sampling import CANDIDATE_WIDTHS
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, VerifyChunk
 from vllm_torchtpu.runner.tpu_runner import (
     _get_padded_token_len,
@@ -223,8 +226,9 @@ class RunnerSteps(ModelHooks):
         self._fused_read_offsets: tuple = (None, 0)
         self._fused_read_offsets_applied = False
         self._fused_row_offsets: torch.Tensor | None = None
-        # (scheduler output, whether its verify chunks sample candidates).
-        self._candidates_step: tuple = (None, False)
+        # (scheduler output, the candidates per shard its verify chunks
+        # sample from, or None for the full logits).
+        self._candidates_step: tuple = (None, None)
         # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (on_load). The
         # adapter owns it: `runner._megakernel` is the shared megakernel
         # adapter's slot, which the runner and worker call with that
@@ -402,16 +406,16 @@ class RunnerSteps(ModelHooks):
         verify program exchanges per-shard candidates instead of the full
         logits. Takes the shared hook's ``md`` and row range, which it does
         not need."""
-        step, candidates = self._candidates_step
+        step, width = self._candidates_step
         if step is not scheduler_output:
-            candidates = self._samples_candidates(scheduler_output)
-            self._candidates_step = (scheduler_output, candidates)
-        if not candidates:
+            width = self._step_width(scheduler_output)
+            self._candidates_step = (scheduler_output, width)
+        if width is None:
             return None
         if self._verify_projects_logits(hidden_states, logits_indices):
-            return VocabShardLogits(None, hidden_states, logits_indices)
+            return VocabShardLogits(None, width, hidden_states, logits_indices)
         return VocabShardLogits(
-            self.compute_selected_local_logits(hidden_states, logits_indices)
+            self.compute_selected_local_logits(hidden_states, logits_indices), width
         )
 
     def precompile(self, runner) -> None:
@@ -644,6 +648,10 @@ class RunnerSteps(ModelHooks):
                 reason = "TP size 1"
             elif si.org_vocab_start_index != head.tp_rank * width:
                 reason = f"vocab shard {si.org_vocab_start_index} not at rank x {width}"
+            elif not all(
+                shard_width_supported(width, kc) for kc, _ in CANDIDATE_WIDTHS
+            ):
+                reason = f"vocab shard of {width} columns"
             elif head.num_embeddings != vocab or vocab > 2**24:
                 reason = "added vocabulary or vocab above 2**24"
             elif (
@@ -662,20 +670,21 @@ class RunnerSteps(ModelHooks):
             [si.org_vocab_start_index, si.org_vocab_end_index], dtype=torch.int32
         ).to(self.runner.device)
         logger.info(
-            "VLLM_TPU_CANDIDATE_SAMPLING: on | vocab %d over %d shards, %d "
-            "candidates per row, top_k <= %d",
+            "VLLM_TPU_CANDIDATE_SAMPLING: on | vocab %d over %d shards, "
+            "candidates per shard by the step's largest top_k: %s",
             head.org_vocab_size,
             head.tp_size,
-            candidate_width(head.tp_size),
-            MAX_TOP_K,
+            ", ".join(f"{kc} for top_k <= {cap}" for kc, cap in CANDIDATE_WIDTHS),
         )
 
-    def _samples_candidates(self, scheduler_output: "SchedulerOutput") -> bool:
-        """Whether this step's non-greedy verify chunks sample from per-shard
-        candidates: not all greedy, every request greedy or keeping at most
-        MAX_TOP_K tokens, and nothing needs the full logits: logprobs
-        (top-n or token-id), grammar, min_tokens masking or a thinking
-        budget (the candidate path applies neither)."""
+    def _step_width(self, scheduler_output: "SchedulerOutput") -> int | None:
+        """The candidates per shard this step's non-greedy verify chunks
+        sample from, as the shared `candidate_sampling.step_width` picks it:
+        the narrowest of CANDIDATE_WIDTHS whose top_k cap holds every sampled
+        request's top_k. None for the full logits: all greedy, a sampled
+        request without top_k or above every cap, or what needs the full
+        logits: logprobs (top-n or token-id), grammar, min_tokens masking or
+        a thinking budget (the candidate path applies neither)."""
         runner = self.runner
         batch = runner.input_batch
         thinking = runner._thinking_budget
@@ -691,19 +700,23 @@ class RunnerSteps(ModelHooks):
                 and any(r in batch.req_id_to_index for r in thinking.requests)
             )
         ):
-            return False
+            return None
         n = self.runner.input_batch.num_reqs
         # The numpy views of the host sampling arrays: a few us per step
         # where the CPU tensor ops cost tens.
         temps = self.runner.input_batch.temperature_cpu[:n]
-        top_k = self.runner.input_batch.top_k_cpu[:n]
-        ok = bool(((temps == 0) | ((top_k >= 1) & (top_k <= MAX_TOP_K))).all())
-        if ok:
-            logger.info_once(
-                "VLLM_TPU_CANDIDATE_SAMPLING: a verify step sampled from "
-                "vocab-shard candidates"
-            )
-        return ok
+        top_k = self.runner.input_batch.top_k_cpu[:n][temps != 0]
+        if not (top_k >= 1).all():
+            return None
+        max_top_k = int(top_k.max()) if top_k.size else 0
+        for kc, cap in CANDIDATE_WIDTHS:
+            if max_top_k <= cap:
+                logger.info_once(
+                    "VLLM_TPU_CANDIDATE_SAMPLING: a verify step sampled from "
+                    "vocab-shard candidates"
+                )
+                return kc
+        return None
 
     def _local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's [rows, vocab shard] logits: the LM head projection that
@@ -1014,6 +1027,7 @@ class RunnerSteps(ModelHooks):
     def _sample_spec_verify_candidates(
         self,
         local_logits: torch.Tensor | None,
+        width: int,
         md: "SpecDecodeMetadata",
         cur_start_idx: int,
         cur_end_idx: int,
@@ -1023,8 +1037,9 @@ class RunnerSteps(ModelHooks):
         seed_args: tuple | None = None,
     ) -> torch.Tensor | tuple:
         """`_sample_spec_verify_chunk` for a non-greedy step from this rank's
-        logits shard: the same distributions, drawn over per-shard top-64
-        candidates (kernels/candidate_sampling.py); the draws differ from the
+        logits shard: the same distributions, drawn over the ``width``
+        largest logits of every shard, merged to as many
+        (layers/core/candidate_sampling.py); the draws differ from the
         gathered-logits path. With `read_offsets` (see
         `_candidate_read_offsets`) the program also scatters the chunk's
         mamba read offsets and returns them after the tokens; with
@@ -1049,10 +1064,9 @@ class RunnerSteps(ModelHooks):
         temps, top_k, top_p = self._candidate_sampling_params(
             cur_start_idx, cur_end_idx, num_bonus, dtype_source.dtype, device
         )
-        width = candidate_width(head.tp_size)
         # One draw for the bonus, accept and recover uniforms and the key of
         # the full-vocabulary draws (a step whose candidates are not exact:
-        # ties at the cutoff that fill one shard's candidates).
+        # ties at the cutoff that fill the merged candidates).
         u = torch.rand(
             (
                 candidate._candidate_uniforms_count(
@@ -1080,13 +1094,12 @@ class RunnerSteps(ModelHooks):
             if synthetic
             else None,
             u,
-            width,
             self.runner.speculative_config.num_speculative_tokens,
         )
         if read_offsets is None and hidden_rows is None and seed_args is None:
-            return candidate._candidate_verify_program(head.org_vocab_size, synthetic)(
-                *args
-            )
+            return candidate._candidate_verify_program(
+                head.org_vocab_size, width, synthetic
+            )(*args)
         ro_args: tuple = (None, None, None)
         if read_offsets is not None:
             # VLLM_TPU_CANDIDATE_VERIFY_RO: `read_offsets` is (buffer, slot
@@ -1113,7 +1126,7 @@ class RunnerSteps(ModelHooks):
             # program does not see it twice).
             assert seed_args[0] is md.draft_lengths
         return candidate._candidate_verify_fused_program(
-            head.org_vocab_size, synthetic
+            head.org_vocab_size, width, synthetic
         )(*ro_args, *logits_args, *(seed_args or (None,) * 7)[1:], *args)
 
     def _folder_async_drafter(self) -> FolderEagle3Proposer | None:
@@ -1256,6 +1269,7 @@ class RunnerSteps(ModelHooks):
             seed_args = self._candidate_seed_args(md, scheduler_output)
         out = self._sample_spec_verify_candidates(
             logits.local,
+            logits.width,
             md,
             cur_start_idx,
             cur_end_idx,
@@ -1290,7 +1304,8 @@ class RunnerSteps(ModelHooks):
         group_indices: torch.Tensor,
     ) -> None:
         """Warm the candidate verify program (VLLM_TPU_CANDIDATE_SAMPLING) at
-        one (padded_logits_length, padded_num_reqs) bucket."""
+        one (padded_logits_length, padded_num_reqs) bucket, at every width of
+        CANDIDATE_WIDTHS."""
         from vllm_torchtpu.runner.speculative_decoding_manager import (
             SpecDecodeMetadata,
         )
@@ -1371,12 +1386,13 @@ class RunnerSteps(ModelHooks):
                     num_tokens, bonus_logits_indices.shape[0]
                 )
             ]
-        for hidden_rows in projections:
+        for (kc, _), hidden_rows in itertools.product(CANDIDATE_WIDTHS, projections):
             plain = hidden_rows is None and read_offsets[0] is not None
             for ro in [None, *read_offsets] if plain else read_offsets:
                 for seed in seeds if hidden_rows is not None else [None]:
                     out = self._sample_spec_verify_candidates(
                         warm_local if hidden_rows is None else None,
+                        kc,
                         warm_md,
                         0,
                         0,
