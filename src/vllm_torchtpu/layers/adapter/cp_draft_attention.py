@@ -986,6 +986,7 @@ def _attend_step(
         for req in range(min(nbuf - 1, num_steps) * group):
             fetch(req)
 
+    assert phase in ("step", "prologue", "steps"), phase
     if phase == "prologue":
         prologue()
         return
@@ -2954,14 +2955,15 @@ def arm_attend_merge(model: torch.nn.Module) -> int:
     try:
         for (key, akey), layer in sorted(configs.items(), key=lambda kv: repr(kv[0])):
             op = _attend_merge_op(armed.mesh, key, akey)
-            try:
-                passed = all(
-                    _selftest_attend_merge(op, layer, meta, head_group, gen, reqs)
-                    for reqs in (2, (max_rows - 2) // q_block)
-                )
-            except Exception as e:  # noqa: BLE001 - every rank raises below
-                passed = repr(e)
-            results.append(passed)
+            # Every test on every rank: each one exchanges with the peer.
+            for reqs in (2, (max_rows - 2) // q_block):
+                try:
+                    passed = _selftest_attend_merge(
+                        op, layer, meta, head_group, gen, reqs
+                    )
+                except Exception as e:  # noqa: BLE001 - every rank raises below
+                    passed = repr(e)
+                results.append(passed)
             built[(key, akey)] = op
     finally:
         faulthandler.cancel_dump_traceback_later()
