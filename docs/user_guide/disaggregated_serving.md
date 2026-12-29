@@ -176,10 +176,24 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 * **Runs decoding requests before partial prefills.** Each step moves the decoding requests (those vLLM does not mark `is_prefill_chunk`) ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
 * **Promotes in both waiting queues.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting` and of `waiting` moves to the head of its queue. `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) is not reordered.
-* **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's `prefix_change_log` entry keeps the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own.
+* **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's `prefix_change_log` entry keeps the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own, and when `tpu_scheduler.promote_warmest` is false.
 * **Logs telemetry** once a minute (below).
 
-Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
+Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone, unless `tpu_scheduler.promote_warmest` is false (below).
+
+### Options (`tpu_scheduler`)
+
+The `tpu_scheduler` section of `--additional-config` (`vllm_torchtpu/core/scheduler_options.py`) takes three booleans. Each defaults to the behaviour without it, and an unknown key or a non-boolean value is refused at startup.
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `promote_warmest` | `true` | `false` turns the warmest-first promotion off on every engine, so requests are admitted in FCFS order. On a decode instance it also keeps the lookup memo off, since only the promotion reads it. |
+| `kv_prefetch` | `false` | On a decode instance with a KV connector (refused elsewhere), starts remote KV loads for the head of `waiting` while the running set is full, holding at most 8 such requests and keeping 512 blocks free for the running set. Refused together with vLLM's `--max-num-inflight-kv-loads`. |
+| `decode_inflight_throttle` | `false` | On a decode instance with decode context parallelism > 1 (refused elsewhere), refuses a new remote load while 16 are in flight, and otherwise reserves the largest of vLLM's own async-load reservation, 128 blocks and 8 blocks per running or in-flight request. |
+
+```bash
+--additional-config '{"tpu_scheduler": {"kv_prefetch": true, "decode_inflight_throttle": true}}'
+```
 
 Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform then keeps the configured class and turns its pipeline chunk sizing off. Leave `--scheduler-cls` unset there, so that the platform installs its pipeline chunk scheduler.
 
@@ -188,7 +202,7 @@ Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform
 On a decode instance the scheduler logs one line a minute:
 
 ```text
-prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<reason> min_steps=<n> min_small_steps_waiting=<n> min_stops=<reason>:<count>,...
+prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<reason> inflight_reserved=<n> min_steps=<n> min_small_steps_waiting=<n> min_stops=<reason>:<count>,...
 ```
 
 | Field | Meaning |
@@ -196,11 +210,12 @@ prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<r
 | `decoding`, `prefilling` | Running requests that decode, or still prefill, after the sampled step. |
 | `sched_tokens` | Tokens scheduled in the sampled step. |
 | `stop` | What ended vLLM's waiting scan in the sampled step: `align0` (the head request's Mamba block-aligned chunk came out 0 tokens), `idle` (nothing waited), `preempted`, `max_running`, `budget` (no token budget left), `drained` (every waiting request was admitted or deferred) or `other`. |
+| `inflight_reserved` | Blocks a new remote load must leave free: vLLM's own async-load reservation, or the `decode_inflight_throttle` reservation when that option is on (`1 << 30` or more means new loads are refused). |
 | `min_steps` | Steps since the previous line. |
 | `min_small_steps_waiting` | Steps that started with requests waiting, scheduled at most two KV cache blocks of tokens, and left a request that vLLM has not deferred waiting. |
 | `min_stops` | The `stop` of each step that started with requests waiting, counted by reason. |
 
-A second line, `paw-memo telemetry: xstep=<on> xstep_hits=<n> computes=<n> verified=<n>`, reports the memo's counters. Running and waiting request counts and KV cache usage are in vLLM's own stats log.
+A second line, `paw-memo telemetry: xstep=<on> xstep_hits=<n> computes=<n> verified=<n>`, reports the memo's counters. With `kv_prefetch` on, a third line once a minute, `kv-prefetch telemetry: started_at_cap=<n> lifted_steps=<n> held_skips=<n> full_refusals=<n> held=<n> running=<n> waiting=<n>`, reports the loads started while the running set was full, the steps that ran with the cap lifted, the KV-holding requests skipped at the cap, the loads refused because 8 requests were held, and the current held, running and waiting counts; the first four are totals since startup. Running and waiting request counts and KV cache usage are in vLLM's own stats log.
 
 ---
 
