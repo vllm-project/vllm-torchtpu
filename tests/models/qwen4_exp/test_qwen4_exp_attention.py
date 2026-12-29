@@ -282,7 +282,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         }
 
     # 2. Strict top-down and sibling independence within qwen4_exp.
-    assert local("layers/ple.py") <= {"ops.ple", "adapter.ple_state"}
+    assert local("layers/ple.py") <= {"ops.ple", "adapter.ple"}
     assert local("layers/attention/layout.py") == set()
     assert local("layers/attention/metadata.py") == set()
     assert local("layers/attention/qsa.py") <= {
@@ -318,6 +318,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "layers.ple",
         "distributed.sequence_parallel",
     }
+    assert local("mtp.py") <= {"model"}
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────
