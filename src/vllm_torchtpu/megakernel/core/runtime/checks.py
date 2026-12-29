@@ -26,14 +26,16 @@ import numpy as np
 from jax.sharding import NamedSharding
 
 from .. import cache
+from ..cache_common import require_pool_backend
 from ..cache_hlo import ir_dtype_names
 from ..errors import MegakernelConfigError, MegakernelLayoutError
 from ..exec_spec import ExecSpec
 from ..ops import FP8, kv_page_shape
 from ..planner import extra_inputs
-from ..pool.config import cache_exec
 from ..spec import ModelSpec
-from .policy import MTP_VERIFY_TOKENS
+from .constants import MTP_VERIFY_TOKENS
+from .contract import Bucket
+from .layout_facts import dtype_name
 
 
 @dataclass(frozen=True)
@@ -47,33 +49,30 @@ class PoolScheduleInfo:
     slots_per_pool: int
     rec_pages_per_slot: int
 
-    def expected_pool_shape(
-        self, num_pages: int, kvh: int, hd: int, page_size: int
-    ) -> tuple[int, int, int, int, int]:
-        """Return the expected 5-D `(num_pages, 2*kvh, hd//4, 4, page_size)` shape."""
-        return (num_pages, 2 * kvh, hd // 4, 4, page_size)
-
 
 def pool_schedule_info(spec: ModelSpec) -> PoolScheduleInfo:
     """Extract `PoolScheduleInfo` from `spec.cache_backend`."""
-    pb = getattr(spec, "cache_backend", None)
-    lay = getattr(pb, "layout", None) if pb is not None else None
-    if pb is None or lay is None:
+    # A named layout decline (not require_pool_backend's ValueError), so the
+    # driver records a named layout decline instead of bind_error.
+    pb = spec.cache_backend
+    if pb is None:
         raise MegakernelLayoutError(
-            f"MegakernelDriver: ModelSpec {getattr(spec, 'name', '')!r} has no pool "
-            "backend layout"
+            f"MegakernelDriver: ModelSpec {spec.name!r} has no pool backend layout"
         )
+    lay = pb.layout
     rec, npools = pb.recurrent_slots_per_pool, pb.num_pools
     pps, spp = lay.pages_per_slot, lay.slots_per_pool
-    return PoolScheduleInfo(npools, rec, rec + 1, pps, spp, lay.rec_pages_per_slot)
+    # `att_every` counts real recurrent layers (`rec` is at least 1, for the
+    # leading `ckpt_indices` dim, also on a KV-only pool).
+    return PoolScheduleInfo(npools, rec, spp + 1, pps, spp, lay.rec_pages_per_slot)
 
 
-def check_compile_hlo_mesh(mesh: Any, compile_hlo_check: bool) -> None:
+def check_compile_hlo_mesh(mesh: jax.sharding.Mesh, compile_hlo_check: bool) -> None:
     """Fail at config time if `compile_hlo_check=1` cannot work on `mesh`."""
     if not compile_hlo_check:
         return
-    devs = getattr(mesh, "devices", None)
-    first = devs.flat[0] if devs is not None and devs.size > 0 else None
+    devs = mesh.devices
+    first = devs.flat[0] if devs.size > 0 else None
     if not isinstance(first, jax.Device):
         raise MegakernelConfigError(
             "MegakernelDriver: compile_hlo_check=1 requires a mesh of real "
@@ -82,26 +81,13 @@ def check_compile_hlo_mesh(mesh: Any, compile_hlo_check: bool) -> None:
         )
 
 
-_KNOWN_DTYPES = (
-    *("float8_e4m3fn", "bfloat16", "float32", "float16"),
-    *("int32", "int64", "uint8", "bool"),
-)
 _Sds = jax.ShapeDtypeStruct
 _BktMap = Mapping[tuple[int, int], bool]
 
 
 def _any_dtype_to_jax(dt: Any) -> Any:
-    if isinstance(dt, np.dtype):
-        try:
-            return jnp.dtype(dt)
-        except TypeError:
-            pass
-    s = str(dt).strip()
-    for pfx in ("torch.", "jax.numpy.", "numpy."):
-        s = s.removeprefix(pfx)
-    if s in _KNOWN_DTYPES:
-        return getattr(jnp, "bool_" if s == "bool" else s)
-    raise TypeError(f"Unsupported dtype for megakernel HLO check: {dt!r}")
+    """`dt` (torch / jax / numpy / str) as a jax dtype."""
+    return jnp.dtype(dtype_name(dt))
 
 
 def build_global_avals(
@@ -117,9 +103,12 @@ def build_global_avals(
     """Global `jax.ShapeDtypeStruct`s of the `make_flat_pooled_step` arguments."""
     r_cnt, g = mesh.devices.size, spec.config
     k_ckpt = ckpt_cols if ckpt_cols is not None else ex.T
-    g_per_att = max(1, pool_schedule_info(spec).recurrent_slots_per_pool)
+    g_per_att = pool_schedule_info(spec).recurrent_slots_per_pool
     i32 = jnp.int32
-    avals = [((ex.B,), i32), ((r_cnt * ex.M, g.H), jnp.bfloat16)]
+    avals: list[tuple[tuple[int, ...], Any]] = [
+        ((ex.B,), i32),
+        ((r_cnt * ex.M, g.H), jnp.bfloat16),
+    ]
     for t in (*w_flat, *raw_pools):
         sh = (r_cnt * int(t.shape[0]), *t.shape[1:])
         avals.append((sh, _any_dtype_to_jax(t.dtype)))
@@ -165,14 +154,19 @@ def verify_pooled_step_hlo(
     j_kw = dict(in_shardings=in_sh, out_shardings=out_sh, donate_argnums=don)
     lowered = jax.jit(step_fn, **j_kw, keep_unused=True).lower(*avals)
     hlo_text = lowered.compile().as_text() if do_comp else lowered.as_text("hlo")
+    if hlo_text is None:
+        raise MegakernelConfigError("pooled step HLO text is unavailable")
     num_pages, page_size = int(raw_pools[0].shape[0]), int(raw_pools[0].shape[-1])
-    pb = spec.cache_backend
-    def_k = ("gather_gdn_states", "scatter_pool_states")
-    k_names = pb.kernel_names if pb is not None else def_k
-    hlo_kw = dict(layout=pb.layout, min_pool_pages=max(16, num_pages))
-    fio = cache_exec(ex).FUSED
+    pb = require_pool_backend(spec)
+    # The fused-I/O decision `make_flat_pooled_step` made for this `ex`.
+    fio = cache.should_fuse_pool_io(spec, ex, fused_pool_io=None)
     return cache.check_pooled_step_hlo(
-        hlo_text, page_size, fused_pool_io=fio, kernel_names=k_names, **hlo_kw
+        hlo_text,
+        page_size,
+        layout=pb.layout,
+        min_pool_pages=max(16, num_pages),
+        fused_pool_io=fio,
+        kernel_names=pb.kernel_names,
     )
 
 
@@ -210,13 +204,17 @@ def verify_compiled_step_ir(
         if main_m is None:
             return False, "missing func.func @main signature in compiled MLIR"
         pool_sh = f"{num_pages}x{page_x}x{mlir_dt}"
-        pool_pat = re.compile(rf"%arg\d+\s*:\s*tensor<{pool_sh}>(?:\s*(\{{[^}}]*\}}))?")
+        pool_pat = re.compile(rf"%arg\d+\s*:\s*tensor<{pool_sh}>")
         don_pat = re.compile(r"jax\.buffer_donor = true|tf\.aliasing_output\s*=\s*\d+")
-        matches = pool_pat.finditer(main_m.group(1))
-        n_don = sum(bool(don_pat.search(m.group(1) or "")) for m in matches)
+        # One chunk per argument: its attribute dict may nest braces (sharding).
+        args = re.split(r"(?=%arg\d+\s*:)", main_m.group(1))
+        n_don = sum(bool(pool_pat.match(a) and don_pat.search(a)) for a in args)
         if n_don < num_pools:
-            msg = f"(jax.buffer_donor = true) on @main in compiled IR, found {n_don}"
-            return False, f"expected >= {num_pools} donated pool arguments {msg}"
+            msg = "(jax.buffer_donor / tf.aliasing_output) on @main in compiled IR"
+            return (
+                False,
+                f"expected >= {num_pools} donated pool arguments {msg}, found {n_don}",
+            )
 
     extra_hlo = [hlo_text] if hlo_text and hlo_text.strip() else []
     for hlo_src in ([ir_text] if has_hlo else []) + extra_hlo:
@@ -316,7 +314,6 @@ def build_warmup_plan(
     is_eager: bool = False,
 ) -> tuple[list[WarmupStepPlan], list[tuple[int, int]], int]:
     """Build `(warmup_steps, warmed_buckets, n_save)` for `warmup()`."""
-    ckpt_cols = max(1, ckpt_window)
     pinfo = pool_schedule_info(spec)
     pps, spp = pinfo.pages_per_slot, pinfo.slots_per_pool
     all_bkts = list(bucket_keys)
@@ -336,13 +333,13 @@ def build_warmup_plan(
         if eager_skip and v_key in checked:
             continue
         warmed_buckets.append(bkt)
-        if runner_tok_pads and req_block_pairs:
-            pads = [p for p in runner_tok_pads if p >= b]
-            tok_pad = pads[0] if pads else runner_tok_pads[-1]
-            shapes = [(tok_pad, r, k) for r, k in req_block_pairs]
-        else:
-            shapes = [(b, b // T, max_pages_per_seq)]
-        for tok_pad, req_pad, blk_pad in shapes:
+        shapes = Bucket(T, b).runner_shapes(
+            runner_tok_pads,
+            req_block_pairs,
+            ckpt_window=ckpt_window,
+            max_pages_per_seq=max_pages_per_seq,
+        )
+        for shape in shapes:
             if eager_skip and v_key in checked:
                 break
             v_idx, has_t1 = len(checked), any(k[0] == 1 for k in checked)
@@ -360,8 +357,8 @@ def build_warmup_plan(
                 sub_s, gdn_p0 = (T if disjoint else 0), pps * gdn_base
                 s_args = (v_key, kv_page, gdn_base, gdn_p0, sub_s, disjoint)
                 sent = SentinelVariantPlan(*s_args)
-            w_args = (T, b, tok_pad, req_pad, blk_pad, max(T, ckpt_cols), sent)
-            steps.append(WarmupStepPlan(*w_args))
+            pads = (shape.tok_pad, shape.req_pad, shape.blk_pad, shape.ckpt_cols)
+            steps.append(WarmupStepPlan(T, b, *pads, sent))
     return steps, warmed_buckets, n_save
 
 
@@ -376,17 +373,25 @@ def verify_sentinel_step(
     bucket_t: int,
     variant_key: tuple[int, bool, bool],
 ) -> None:
-    """Verify that a sentinel warmup step wrote finite outputs and updated pools."""
+    """Verify that a sentinel warmup step wrote finite outputs and changed the
+    bytes of every pool's sentinel KV page and recurrent slot."""
+    n_pools = len(kv_before)
+    if {len(kv_after), len(gdn_before), len(gdn_after)} != {n_pools}:
+        raise ValueError("verify_sentinel_step: pool lists differ in length")
     out_arr = np.asarray(out_b, dtype=np.float32)
     out_fin_ok = bool(np.isfinite(out_arr).all())
 
     def _nz(x: Any) -> int:
         return int(np.count_nonzero(np.asarray(x)))
 
-    for idx in range(len(kv_before)):
-        k0, k1 = np.asarray(kv_before[idx]), np.asarray(kv_after[idx])
-        g0, g1 = np.asarray(gdn_before[idx]), np.asarray(gdn_after[idx])
-        kv_ok, gdn_ok = not np.array_equal(k1, k0), not np.array_equal(g1, g0)
+    def _changed(before: Any, after: Any) -> bool:
+        # Bytes, not values: a NaN pattern left unchanged compares unequal.
+        b0, b1 = np.asarray(before), np.asarray(after)
+        return b0.shape != b1.shape or b0.tobytes() != b1.tobytes()
+
+    for idx in range(max(n_pools, 1)):
+        kv_ok = n_pools == 0 or _changed(kv_before[idx], kv_after[idx])
+        gdn_ok = n_pools == 0 or _changed(gdn_before[idx], gdn_after[idx])
         if not (kv_ok and gdn_ok and out_fin_ok):
             out_nz, out_fin = _nz(out_arr), int(np.isfinite(out_arr).sum())
             n_diag = min(4, len(kv_after))

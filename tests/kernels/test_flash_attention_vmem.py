@@ -67,7 +67,7 @@ def test_tuned_entries_use_valid_blocks() -> None:
 def test_tuning_table_has_requested_vision_grids() -> None:
     kimi_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 67328)
     qwen_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-    cosmos3_seq_lens = (4096, 8192, 16384, 32768)
+    cosmos3_seq_lens = range(4096, 32769, 4096)
     expected = (
         {(12, 128, seq_len) for seq_len in kimi_seq_lens}
         | {(16, 80, seq_len) for seq_len in qwen_seq_lens}

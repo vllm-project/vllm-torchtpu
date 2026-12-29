@@ -15,23 +15,31 @@
 
 from __future__ import annotations
 
-from typing import Any
+import dataclasses
 
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
-from .ops import kv_page_shape
 from .pool import POOL_KERNEL_NAMES, PoolLayout
 
-# KV page dtype -> its name in StableHLO / MLIR and in HLO text.
-IR_DTYPE_NAMES: dict[str, tuple[str, str]] = {
-    "float8_e4m3fn": ("f8E4M3FN", "f8e4m3fn"),
-    "bfloat16": ("bf16", "bf16"),
-}
+# HLO primitive type names of the non-fp8 page dtypes (fp8 maps by prefix).
+_HLO_DTYPES = {"bfloat16": "bf16", "float16": "f16", "float32": "f32"}
 
 
-def ir_dtype_names(dtype: Any) -> tuple[str, str]:
-    """`(mlir, hlo)` element type names of a KV page `dtype`."""
-    return IR_DTYPE_NAMES[jnp.dtype(dtype).name]
+def _hlo_dtype(dtype: DTypeLike) -> str:
+    """HLO primitive type name for supported page dtypes (`fp8`/`bf16`/`f16`/`f32`);
+    unmapped dtypes fall back to `jnp.dtype(dtype).name`."""
+    name = jnp.dtype(dtype).name
+    if name.startswith("float8_"):
+        return "f8" + name.removeprefix("float8_")
+    return _HLO_DTYPES.get(name, name)
+
+
+def ir_dtype_names(dtype: DTypeLike) -> tuple[str, str]:
+    """`(mlir, hlo)` element type names of a page `dtype` (StableHLO / MLIR
+    spells fp8 types `f8E4M3FN`, HLO text `f8e4m3fn`)."""
+    hlo = _hlo_dtype(dtype)
+    return ("f8" + hlo.removeprefix("f8").upper() if hlo.startswith("f8") else hlo), hlo
 
 
 def check_fused_pooled_step_hlo(
@@ -76,11 +84,24 @@ def check_pooled_step_hlo(
     checkpoint-slot (`pages_per_slot`-page) staging slices materialized in CPU
     interpret mode while flagging any full-pool HBM copy
     (`num_pages >= min_pool_pages`).
+
+    `hlo_text` must be XLA HLO text (`HloModule ...`), preferably the compiled
+    module (`jax.jit(...).lower(...).compile().as_text()`); StableHLO MLIR text
+    (`.lower(...).as_text()`) is rejected, since its pool copies cannot be matched.
     """
+    if "HloModule" not in hlo_text:
+        return (
+            False,
+            "not XLA HLO text (no 'HloModule'); pass the compiled module "
+            "text, `jax.jit(...).lower(...).compile().as_text()`",
+        )
     lay = PoolLayout() if layout is None else layout
-    page_size = lay.page_size if page_size is None else page_size
-    kvh = lay.kvh if kvh is None else kvh
-    hd = lay.hd if hd is None else hd
+    lay = dataclasses.replace(
+        lay,
+        page_size=lay.page_size if page_size is None else page_size,
+        kvh=lay.kvh if kvh is None else kvh,
+        hd=lay.hd if hd is None else hd,
+    )
     if kernel_names is None:
         kernel_names = POOL_KERNEL_NAMES
     n_tpu_cc = hlo_text.count("tpu_custom_call")
@@ -109,17 +130,21 @@ def check_pooled_step_hlo(
         or ("pallas_call" in hlo_text and "_body" in hlo_text)
     )
     if not has_mk:
+        cc_cnt, cc_name = (
+            (n_cpu_cc, "xla_ffi_python_cpu_callback")
+            if is_cpu_interp
+            else (n_tpu_cc, "tpu_custom_call")
+        )
         msg = (
             f"missing megakernel call in HLO "
-            f"(found {n_tpu_cc} tpu_custom_call, need >={min_cc})"
+            f"(found {cc_cnt} {cc_name}, need >={min_cc})"
         )
         return False, msg
-    page = kv_page_shape(kvh, hd, page_size, lay.page_dtype)
-    pool_suffix = f",{','.join(map(str, page))}]"
-    hlo_dt = ir_dtype_names(lay.page_dtype)[1]
+    pool_suffix = "," + ",".join(map(str, lay.kv_page_shape)) + "]"
+    page_ty = f"= {_hlo_dtype(lay.page_dtype)}["
     for line in hlo_text.splitlines():
         if pool_suffix in line and (
-            "copy-start(" in line or (f"= {hlo_dt}[" in line and "copy(" in line)
+            "copy-start(" in line or (page_ty in line and "copy(" in line)
         ):
             prefix = line.split(pool_suffix, 1)[0]
             dim_str = prefix.rsplit("[", 1)[-1].rsplit(",", 1)[-1].strip()

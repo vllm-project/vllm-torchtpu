@@ -14,6 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import jax
@@ -47,7 +48,11 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
 )
-from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
+from vllm_torchtpu.kernels.mla.v2.tuned_params import (
+    TuningKey,
+    get_decode_tuned_params,
+    get_tuned_params,
+)
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_megacore
@@ -109,6 +114,16 @@ def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
         q_pe.dtype,
     )
     return False
+
+
+def _sparse_mla_gather_kwargs(sparsecore_gather_ring: bool) -> dict[str, int]:
+    """Kernel kwargs for the sparse MLA SparseCore KV gather.
+
+    `sparsecore_gather_ring` serves it with the kernel's DMA ring; off stands
+    the ring down to the nested `emit_pipeline` gather. Output is bit-identical.
+    """
+    slots = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS
+    return {"sparsecore_gather_ring_slots": slots if sparsecore_gather_ring else 0}
 
 
 def sharded_flash_attention(
@@ -191,7 +206,7 @@ def sharded_paged_attention(
     )
 
 
-# TODO(xiangxu): merge this with sharded_paged_attention
+# TODO: merge this with sharded_paged_attention
 @functools.partial(jax.jit, static_argnums=[0])
 def paged_attention_with_guarded_smem(
     paged_attention_kernel: Callable,
@@ -284,7 +299,7 @@ def update_cache(
             start_index = jax.lax.max(0, prefill_seq_len - sliding_window)
             operand = jax.lax.dynamic_slice_in_dim(
                 operand, start_index, sliding_window, axis=2
-            )  # TODO: @pooyam Perf check this.
+            )  # TODO: Perf check this.
             T = sliding_window
 
         I = B * T // S
@@ -428,8 +443,20 @@ def sharded_ragged_paged_attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ):
-    """Shards along KV heads."""
+    """Shards along KV heads.
+
+    `chunk_prefill_size` enables the fixed-length PREFILL stage of RPA v3 (and
+    of the hd64 kernel for head_dim 64) for the requests in [distribution[0],
+    distribution[1]); each must hold exactly that many query tokens. When it
+    is None, RPA v3 skips those requests and the hd64 kernel runs them as
+    MIXED.
+
+    `kv_update_only` writes the new K/V into the cache and skips the attention;
+    the returned output is unspecified. Only RPA v3 has this mode.
+    """
 
     qkv_spec = P(None, "model", None)
     use_hd64 = q.shape[-1] == 64
@@ -464,6 +491,12 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None and not use_hd64:
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
+        )
+    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+        # TODO: add kv_update_only to the hd64 and batched RPA kernels.
+        raise NotImplementedError(
+            "kv_update_only is only implemented in the RPA v3 kernel with "
+            "head_dim != 64; run a normal attention call to write the K/V."
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -506,8 +539,13 @@ def sharded_ragged_paged_attention(
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
-        if attention_chunk_size is not None:
+        # RPA v3 reads p_block_sizes only when chunk_prefill_size is set.
+        if chunk_prefill_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
+    if chunk_prefill_size is not None:
+        block_kwargs["chunk_prefill_size"] = chunk_prefill_size
+    if kv_update_only:
+        block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -689,6 +727,8 @@ def attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -698,7 +738,7 @@ def attention(
     # L: num_blocks
     # S: block_size
 
-    # TODO(jevinjiang, cuiq): transpose q weight offline.
+    # TODO: transpose q weight offline.
     # q: (T, N, H)
     # k,v: (T, K, H)
 
@@ -734,6 +774,8 @@ def attention(
         shard=shard,
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
+        chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
     return kv_cache, output
@@ -834,7 +876,6 @@ def mla_attention(
             actual_r_dim=actual_r_dim,
             kv_dtype=kv_dtype_str,
         )
-        decode_tuned = get_tuned_params(decode_key)
 
         _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         max_num_seqs = seq_lens.shape[0]
@@ -852,6 +893,9 @@ def mla_attention(
             pages_per_seq=block_tables.shape[0] // max_num_seqs,
         )
         mixed_tuned = get_tuned_params(mixed_key)
+        decode_tuned = get_decode_tuned_params(
+            replace(mixed_key, case="batched_decode"), decode_key
+        )
 
         # Pass explicit block ratio tuples for (decode, prefill, mixed) stages
         num_kv_pages_per_blocks = (
@@ -928,6 +972,74 @@ def mla_attention(
     return kv_cache, output_TNA
 
 
+def sparse_mla_cache_partition_spec(
+    dcp_size: int = 1, dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME
+) -> P:
+    """Partition spec of a sparse MLA layer's nope and rope caches.
+
+    Replicated without DCP; under DCP, each rank holds its position shard
+    along `dcp_axis_name`. Every `shard_map` that writes these caches with
+    `sparse_mla_write_kv_shard` uses it for both caches.
+    """
+    return P(dcp_axis_name) if dcp_size > 1 else P(None)
+
+
+def sparse_mla_write_kv_shard(
+    kv_cache_nope: jax.Array,
+    kv_cache_rope: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+    rope_spec: SparseMLAKVCacheSpec,
+    dcp_size: int = 1,
+    interleave_size: int = 1,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    num_seqs: jax.Array | int | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Write one step's latents into this shard's nope and rope caches.
+
+    Runs inside a `shard_map` body whose caches are partitioned with
+    `sparse_mla_cache_partition_spec(dcp_size)` and whose latents and
+    metadata are replicated. Under DCP, the rank comes from `cp_rank_as_data`
+    and each rank keeps only the rows it owns.
+
+    Returns the updated `(kv_cache_nope, kv_cache_rope)`.
+    """
+    if dcp_size > 1:
+        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
+        return update_sparse_mla_kv_cache_dcp(
+            kv_cache_nope,
+            kv_cache_rope,
+            kv_c_normed,
+            k_pe,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            nope_spec=nope_spec,
+            rope_spec=rope_spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            num_seqs=num_seqs,
+        )
+    return update_sparse_mla_kv_cache(
+        kv_cache_nope,
+        kv_cache_rope,
+        kv_c_normed,
+        k_pe,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        nope_spec=nope_spec,
+        rope_spec=rope_spec,
+        num_seqs=num_seqs,
+    )
+
+
 def sparse_mla_attention(
     ql_nope: jax.Array,
     q_pe: jax.Array,
@@ -947,6 +1059,7 @@ def sparse_mla_attention(
     k_scale: float | None = None,
     *,
     allow_masked_dense: bool = False,
+    sparsecore_gather_ring: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
@@ -973,6 +1086,8 @@ def sparse_mla_attention(
       allow_masked_dense: Whether masked-dense routing admitted this layer
         (`kernels.mla.dispatch.admit_layer`). A static Python bool; when false
         the layer compiles only the original sparse call.
+      sparsecore_gather_ring: Whether the SparseCore KV gather uses its DMA
+        ring; false serves it with the nested `emit_pipeline` gather.
 
     Returns:
       A tuple containing:
@@ -1009,13 +1124,14 @@ def sparse_mla_attention(
         f"{rope_dim}"
     )
 
+    cache_spec = sparse_mla_cache_partition_spec()
     in_specs = (
         P(None, None, None),  # ql_nope
         P(None, None, None),  # q_pe
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
-        P(None),  # kv_cache_nope
-        P(None),  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         P(None),  # topk_indices
         P(None),  # seq_lens
         P(None),  # block_tables
@@ -1024,8 +1140,8 @@ def sparse_mla_attention(
     )
     out_specs = (
         P(None, None, None),  # attn output (T, N, D)
-        P(None),  # updated nope cache
-        P(None),  # updated rope cache
+        cache_spec,  # updated nope cache
+        cache_spec,  # updated rope cache
     )
 
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
@@ -1035,7 +1151,10 @@ def sparse_mla_attention(
             f"got {nope_spec.layout.value} and {rope_spec.layout.value}"
         )
     cache_layout = nope_spec.layout.value
-    chunk_kwargs = sparse_mla_chunk_kwargs()
+    chunk_kwargs = {
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+    }
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
 
     def _sparse_mla_ragged_paged_attention(
@@ -1051,7 +1170,7 @@ def sparse_mla_attention(
         query_start_loc_,
         request_distribution_,
     ):
-        kv_cache_nope, kv_cache_rope = update_sparse_mla_kv_cache(
+        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             kv_c_normed,
@@ -1061,6 +1180,7 @@ def sparse_mla_attention(
             query_start_loc_,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
+            num_seqs=request_distribution_[2],
         )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
@@ -1152,6 +1272,7 @@ def sparse_mla_attention_dcp(
     dcp_size: int,
     interleave_size: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1168,6 +1289,7 @@ def sparse_mla_attention_dcp(
         sequence coordinates, replicated. `block_tables` holds virtual page
         ordinals, resolved per rank exactly as on the indexer side.
       dcp_size, interleave_size: the shard layout.
+      sparsecore_gather_ring: as in `sparse_mla_attention`.
 
     Returns:
       `(kv_cache_nope, kv_cache_rope, output, lse)`. `output` is
@@ -1212,13 +1334,14 @@ def sparse_mla_attention_dcp(
     )
 
     replicated_3d = P(None, None, None)
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
     in_specs = (
         replicated_3d,  # ql_nope
         replicated_3d,  # q_pe
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
-        P(dcp_axis_name),  # kv_cache_nope
-        P(dcp_axis_name),  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         P(dcp_axis_name, None),  # local_topk_indices
         P(None),  # seq_lens
         P(None),  # block_tables
@@ -1226,8 +1349,8 @@ def sparse_mla_attention_dcp(
         P(None),  # request_distribution
     )
     out_specs = (
-        P(dcp_axis_name),  # nope cache shard
-        P(dcp_axis_name),  # rope cache shard
+        cache_spec,  # nope cache shard
+        cache_spec,  # rope cache shard
         P(dcp_axis_name, None, None),  # partial output
         P(dcp_axis_name, None),  # partial lse
     )
@@ -1240,6 +1363,7 @@ def sparse_mla_attention_dcp(
         )
     cache_layout = nope_spec.layout.value
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    gather_kwargs = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
 
     def _local(
         ql_nope,
@@ -1254,8 +1378,7 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
-        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
-        kv_cache_nope, kv_cache_rope = update_sparse_mla_kv_cache_dcp(
+        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             kv_c_normed,
@@ -1263,11 +1386,12 @@ def sparse_mla_attention_dcp(
             seq_lens_,
             block_tables_,
             query_start_loc_,
-            dcp_rank,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
+            num_seqs=request_distribution_[2],
         )
 
         # A rank owning none of a token's top-k still has to be handed one
@@ -1319,6 +1443,7 @@ def sparse_mla_attention_dcp(
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
             **chunk_kwargs,
+            **gather_kwargs,
             **split_kwargs,
         )
         lse = jnp.where(owns[:, None], lse, -jnp.inf)
@@ -1373,11 +1498,14 @@ def sparse_mla_pcp_write_split(
     """
     from vllm_torchtpu.layers.core import pcp_workspace as ws
 
+    # The same cache layout and DCP write step as `sparse_mla_attention_dcp`,
+    # which writes rows into these caches in the same step.
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
     sharded = P(dcp_axis_name)
     replicated = P()
     in_specs = (
-        sharded,  # kv_cache_nope
-        sharded,  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         sharded,  # kv_c_normed
         sharded,  # k_pe
         replicated,  # restore_idx
@@ -1385,7 +1513,7 @@ def sparse_mla_pcp_write_split(
         replicated,  # split_block_tables
         replicated,  # split_query_start_loc
     )
-    out_specs = (sharded, sharded)
+    out_specs = (cache_spec, cache_spec)
 
     def _local(
         kv_cache_nope,
@@ -1400,7 +1528,7 @@ def sparse_mla_pcp_write_split(
         gather = functools.partial(
             ws.pcp_gather_rows, dcp_axis_name=dcp_axis_name, pcp_size=pcp_size
         )
-        return update_sparse_mla_kv_cache_dcp(
+        return sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             gather(kv_c_normed, restore_idx_),
@@ -1408,11 +1536,11 @@ def sparse_mla_pcp_write_split(
             split_seq_lens_,
             split_block_tables_,
             split_qsl_,
-            streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size),
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
         )
 
     return jax.jit(
@@ -1455,6 +1583,7 @@ def sparse_mla_attention_pcp_prefill(
     interleave_size: int,
     chunk_pages: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
 ) -> jax.Array:
     """PCP manager sparse MLA for the split prefill rows (read-only).
 
@@ -1462,6 +1591,8 @@ def sparse_mla_attention_pcp_prefill(
     a fixed-size workspace, `chunk_pages` pages per DCP all-gather and only as
     many chunks as in use, then attends the local queries' top-k (global
     positions) over it in one call.
+
+    `sparsecore_gather_ring` is as in `sparse_mla_attention`.
 
     Returns `[local_tokens, local_heads, lkv_dim]`; zeros when nothing is split.
     """
@@ -1558,7 +1689,7 @@ def sparse_mla_attention_pcp_prefill(
                 return buf_nope, buf_rope
 
             num_chunks = (ws_used_pages_[0] + chunk_pages - 1) // chunk_pages
-            # TODO(weiyulin): This line zero entire workspace, we should benchmark
+            # TODO: This line zero entire workspace, we should benchmark
             # if this time-consuming.
             init = (
                 jnp.zeros((ws_rows, *nope.shape[1:]), nope.dtype),
@@ -1578,6 +1709,7 @@ def sparse_mla_attention_pcp_prefill(
                 sm_scale=sm_scale or 1.0,
                 k_scale=dequant_scale,
                 cache_layout=cache_layout,
+                **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
             )
             # Drop the rope tail: only the nope part is the MLA value.
             return output[..., :lkv_dim].astype(ql_nope.dtype)

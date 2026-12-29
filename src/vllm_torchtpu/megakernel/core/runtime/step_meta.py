@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Framework-free step metadata packing and position resolution."""
+"""Framework-free step metadata packing."""
 
 from __future__ import annotations
 
@@ -19,10 +19,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-import jax
 import jax.numpy as jnp
-import numpy as np
-from jax.experimental import pallas as pl
+
+from ..errors import MegakernelConfigError
 
 
 @dataclass(frozen=True)
@@ -52,13 +51,10 @@ class StepMetaOps(Protocol):
     def slice_or_pad_2d(self, x: Any, target_rows: int, target_cols: int) -> Any: ...
     def zeros_i32(self, shape: tuple[int, ...], *, like: Any) -> Any: ...
     def zeros_like_i32(self, x: Any) -> Any: ...
-    def arange_i32(self, start: int, stop: int, *, like: Any) -> Any: ...
-    def clip(self, x: Any, lo: int, hi: int | None = None) -> Any: ...
+    def clip(self, x: Any, lo: int, hi: int) -> Any: ...
     def take_1d(self, table_1d: Any, idx_1d: Any) -> Any: ...
     def take_col_2d(self, table_2d: Any, col_idx_1d: Any) -> Any: ...
-    def expand_1d_to_2d(
-        self, x_1d: Any, cols: int, *, contiguous: bool = True
-    ) -> Any: ...
+    def expand_1d_to_2d(self, x_1d: Any, cols: int) -> Any: ...
     def concat_cols(self, col0: Any, col1: Any) -> Any: ...
     def stack_dim0(self, xs: Sequence[Any]) -> Any: ...
     def where(self, cond: Any, x: Any, y: Any) -> Any: ...
@@ -105,13 +101,8 @@ class JaxStepMetaOps:
     def zeros_like_i32(self, x: Any) -> Any:
         return jnp.zeros_like(jnp.asarray(x, dtype=jnp.int32))
 
-    def arange_i32(self, start: int, stop: int, *, like: Any) -> Any:
-        del like
-        return jnp.arange(start, stop, dtype=jnp.int32)
-
-    def clip(self, x: Any, lo: int, hi: int | None = None) -> Any:
-        arr = jnp.asarray(x, dtype=jnp.int32)
-        return jnp.maximum(arr, lo) if hi is None else jnp.clip(arr, lo, hi)
+    def clip(self, x: Any, lo: int, hi: int) -> Any:
+        return jnp.clip(jnp.asarray(x, dtype=jnp.int32), lo, hi)
 
     def take_1d(self, table_1d: Any, idx_1d: Any) -> Any:
         t_arr = jnp.asarray(table_1d, dtype=jnp.int32).reshape(-1)
@@ -122,8 +113,7 @@ class JaxStepMetaOps:
         idx = jnp.asarray(col_idx_1d, dtype=jnp.int32)[:, None]
         return jnp.take_along_axis(t_arr, idx, axis=1)
 
-    def expand_1d_to_2d(self, x_1d: Any, cols: int, *, contiguous: bool = True) -> Any:
-        del contiguous
+    def expand_1d_to_2d(self, x_1d: Any, cols: int) -> Any:
         arr = jnp.asarray(x_1d).reshape(-1, 1)
         return jnp.broadcast_to(arr, (arr.shape[0], cols))
 
@@ -156,139 +146,58 @@ class JaxStepMetaOps:
 _JAX_STEP_META_OPS = JaxStepMetaOps()
 
 
-def resolve_step_positions(
-    positions: Any | None,
-    seq_lens: Any | None,
-    *,
-    num_reqs: int,
-    tokens_per_seq: int,
-    like: Any,
-    ops: StepMetaOps | None = None,
-) -> Any:
-    """Resolve flat per-token step positions from `positions` or `seq_lens`."""
-    eff_ops = _JAX_STEP_META_OPS if ops is None else ops
-    T = tokens_per_seq
-    active_rows = num_reqs * T
-    fb_1d = (
-        eff_ops.zeros_i32((max(1, num_reqs),), like=like)
-        if seq_lens is None
-        else seq_lens
-    )
-    if positions is not None:
-        pos_flat = (
-            positions[0]
-            if eff_ops.ndim(positions) == 2
-            else eff_ops.reshape(positions, (-1,))
-        )
-        if eff_ops.numel(pos_flat) >= active_rows:
-            return pos_flat[:active_rows]
-    seq_l = eff_ops.slice_or_pad_1d(fb_1d, num_reqs)
-    if T > 1:
-        offsets = eff_ops.reshape(eff_ops.arange_i32(1 - T, 1, like=like), (1, T))
-        return eff_ops.reshape(
-            eff_ops.clip(eff_ops.reshape(seq_l, (-1, 1)) + offsets, 0),
-            (-1,),
-        )
-    return eff_ops.clip(seq_l - 1, 0)
-
-
-def check_ckpt_write_cols_distinct(ckpt_2d: Any, tokens_per_seq: int) -> None:
-    """Raise `ValueError` if any active row lacks `T` distinct positive slots."""
-    T = tokens_per_seq
-    if T <= 1:
-        return
-    rows = (
-        ckpt_2d.tolist() if hasattr(ckpt_2d, "tolist") else np.asarray(ckpt_2d).tolist()
-    )
-    for row in rows:
-        r_t = [int(x) for x in row[:T]]
-        if r_t[0] > 0 and (any(x <= 0 for x in r_t) or len(set(r_t)) < T):
-            raise ValueError(
-                f"pack_step_meta requires {T} distinct positive checkpoint "
-                f"slots per active sequence when tokens_per_seq={T} > 1 "
-                f"(got row {r_t})"
-            )
-
-
-def _assert_distinct_ckpt_cols_if_host(
-    ckpt_g: Any, T: int, eff_ops: Any, *, validate: bool
-) -> None:
-    chk = getattr(eff_ops, "check_distinct_cols_2d", None)
-    if chk is not None:
-        chk(ckpt_g, T)
-        return
-    if not (validate or pl.enable_debug_checks.value):
-        return
-    if isinstance(ckpt_g, jax.core.Tracer) or not isinstance(
-        ckpt_g, (np.ndarray, jax.Array)
-    ):
-        return
-    check_ckpt_write_cols_distinct(np.asarray(ckpt_g), T)
-
-
 def pack_step_meta(
     input_ids: Any,
     positions: Any,
     block_tables: Any,
-    recurrent_groups: Sequence[tuple[Any, Any, Any]],
+    recurrent_groups: Sequence[tuple[Any, Any | None, Any | None]],
     *,
     bucket_t: int,
     tokens_per_seq: int,
     max_pages_per_seq: int,
-    has_roff: bool,
-    use_ckpt_2d: bool,
     ops: StepMetaOps | None = None,
-    validate: bool = False,
 ) -> StepMeta:
     """Pack `(ids_b, pos_b, pt_b, ckpt_b, roff_b)` for a bucket of `bucket_t` tokens."""
     eff_ops = _JAX_STEP_META_OPS if ops is None else ops
     T, B = tokens_per_seq, bucket_t
+    if T <= 0:
+        raise MegakernelConfigError(f"tokens_per_seq must be > 0, got {T}")
+    if B <= 0:
+        raise MegakernelConfigError(f"bucket_t must be > 0, got {B}")
     if B % T != 0:
         raise ValueError(f"bucket_t={B} must be divisible by tokens_per_seq={T}")
     nseq_bkt = B // T
 
-    bt = block_tables
-    if eff_ops.ndim(bt) == 1:
-        n_rows_bt = eff_ops.shape(recurrent_groups[0][0])[0] if recurrent_groups else 0
-        total_bt = eff_ops.numel(bt)
-        if n_rows_bt > 0 and total_bt % n_rows_bt == 0:
-            bt = eff_ops.reshape(bt, (n_rows_bt, total_bt // n_rows_bt))
-        elif max_pages_per_seq > 0 and total_bt % max_pages_per_seq == 0:
-            bt = eff_ops.reshape(bt, (total_bt // max_pages_per_seq, max_pages_per_seq))
-        else:
-            raise ValueError(
-                f"1-D block_tables of length {total_bt} is not divisible by "
-                f"s0.shape[0]={n_rows_bt} or max_pages_per_seq={max_pages_per_seq}"
-            )
-    pt_b = eff_ops.slice_or_pad_2d(bt, nseq_bkt, max_pages_per_seq)
+    if eff_ops.ndim(block_tables) != 2:
+        raise ValueError(
+            "pack_step_meta requires 2-D block_tables (num_reqs, blocks_per_req), "
+            f"got shape {eff_ops.shape(block_tables)}"
+        )
+    pt_b = eff_ops.slice_or_pad_2d(block_tables, nseq_bkt, max_pages_per_seq)
 
     ckpt_rows: list[Any] = []
     roff_rows: list[Any] = []
     for s_raw, c_raw, r_raw in recurrent_groups:
         s_src = s_raw[:, 0] if eff_ops.ndim(s_raw) == 2 else s_raw
         s_b = eff_ops.slice_or_pad_1d(s_src, nseq_bkt)
-        if has_roff:
+        if r_raw is not None:
             r_1d = eff_ops.reshape(r_raw, (-1,))
             s_idx = eff_ops.clip(s_b, 0, eff_ops.numel(r_1d) - 1)
             roff_g = eff_ops.take_1d(r_1d, s_idx)
         else:
             roff_g = eff_ops.zeros_i32((nseq_bkt,), like=s_b)
         if T > 1:
-            if (
-                not use_ckpt_2d
-                or eff_ops.ndim(c_raw) != 2
-                or eff_ops.shape(c_raw)[1] < T
-            ):
+            if c_raw is None or eff_ops.ndim(c_raw) != 2 or eff_ops.shape(c_raw)[1] < T:
+                c_sh = None if c_raw is None else eff_ops.shape(c_raw)
                 raise ValueError(
                     f"pack_step_meta requires 2-D ckpt_indices with >= T={T} "
-                    f"columns when tokens_per_seq={T} > 1 (got shape "
-                    f"{eff_ops.shape(c_raw)}, use_ckpt_2d={use_ckpt_2d})"
+                    f"columns when tokens_per_seq={T} > 1 (got shape {c_sh})"
                 )
             ckpt_g = eff_ops.slice_or_pad_2d(c_raw, nseq_bkt, T)
         else:
             if (
-                use_ckpt_2d
-                and has_roff
+                r_raw is not None
+                and c_raw is not None
                 and eff_ops.ndim(c_raw) == 2
                 and eff_ops.shape(c_raw)[1] > 1
             ):
@@ -310,8 +219,6 @@ def pack_step_meta(
             ckpt_g,
             eff_ops.zeros_like_i32(ckpt_g),
         )
-        if T > 1:
-            _assert_distinct_ckpt_cols_if_host(ckpt_g, T, eff_ops, validate=validate)
         roff_g = eff_ops.where(act_g, roff_g, eff_ops.zeros_like_i32(roff_g))
         ckpt_rows.append(ckpt_g)
         roff_rows.append(roff_g)
@@ -323,9 +230,7 @@ def pack_step_meta(
         ckpt_b = eff_ops.stack_dim0(ckpt_rows)
         roff_b = eff_ops.stack_dim0(roff_rows)
         act_seq = eff_ops.gt_zero(ckpt_b[0, :, 0])
-        act_tok = eff_ops.reshape(
-            eff_ops.expand_1d_to_2d(act_seq, T, contiguous=False), (B,)
-        )
+        act_tok = eff_ops.reshape(eff_ops.expand_1d_to_2d(act_seq, T), (B,))
         zero_b = eff_ops.zeros_i32((B,), like=ids_padded)
         ids_b = eff_ops.where(act_tok, ids_padded, zero_b)
         pos_b = eff_ops.where(act_tok, pos_padded, zero_b)

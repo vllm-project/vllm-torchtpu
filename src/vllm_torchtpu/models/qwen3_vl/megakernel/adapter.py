@@ -101,7 +101,7 @@ def create(view: RunnerView, options: Mapping[str, Any]) -> Qwen3VLProgram | Dec
             f"Qwen3VLProgram: unknown option {bad[0]!r}; known: {sorted(OPTION_KEYS)}"
         )
     register()
-    cfg = mk_rt.parse_runtime_config(options)
+    cfg = mk_rt.parse_runtime_options(options)
     res = Qwen3VLText.validate_hf_config(view.hf_config)
     if not res.eligible:
         return Decline(res.code, res.message, res.level)
@@ -295,7 +295,7 @@ class Qwen3VLProgram:
     # --- buckets and build ----------------------------------------------------
 
     def _policy(self, token_paddings: Sequence[int]) -> mk_rt.BucketPolicy:
-        verify = {"verify_tokens": self.verify_tokens} if self.verify_buckets else {}
+        verify = {"verify_tokens": (self.verify_tokens,)} if self.verify_buckets else {}
         return mk_rt.BucketPolicy(
             self.decode_buckets, self.verify_buckets, tuple(token_paddings), **verify
         )
@@ -464,11 +464,13 @@ class Qwen3VLProgram:
     def warmup_session(self) -> Iterator[None]:
         """On CPU, restore the page warmup writes; on TPU, require the compiled
         IR check of every bucket afterwards."""
+        assert self.view is not None, "bind() must run before warmup"
+        view = self.view
         dev = self.raw_pools[0].device
         saved = [p[1].clone() for p in self.raw_pools] if dev.type != "tpu" else None
         try:
             yield
-            if dev.type == "tpu" and not self.view.enforce_eager:
+            if dev.type == "tpu" and not view.enforce_eager:
                 buckets = self.bucket_policy.iter_buckets()
                 missing = [k for k in buckets if k not in self._ir_checked]
                 if self._ir_error is not None or missing:
@@ -486,6 +488,7 @@ class Qwen3VLProgram:
         """One step at KV slots `[0, T)` of page 1 (free during warmup). The
         output must be finite, and the first call must change that page in
         every layer's KV cache (the pools alias the runner's)."""
+        assert self.view is not None, "bind() must run before warmup"
         dev = self.raw_pools[0].device
         i32 = dict(dtype=torch.int32, device=dev)
         ids = torch.zeros((shape.tok_pad,), **i32)

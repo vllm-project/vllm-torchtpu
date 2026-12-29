@@ -15,9 +15,9 @@
 
 With every `vllm_torchtpu.megakernel.core` module blocked except the package, its
 errors and the framework-free `runtime.contract` / `runtime.stats`, the
-adapter modules that land first (config, fingerprint, salt, plugin, hooks,
-testing, agreement, guards, driver, the generic jax bridge and weight source,
-the plugin test kit and scaffold) import fine. The library-bound pieces
+adapter modules that land first (config, fingerprint, plugin, hooks, testing,
+agreement, guards, driver, the generic jax bridge and weight source, the
+plugin test kit and scaffold) import fine. The library-bound pieces
 (`exported_bridge`, `weight_collector`, `step_meta_ops`, `pool_facts`) are not
 covered.
 """
@@ -48,7 +48,6 @@ _RUNTIME = (
     "vllm_torchtpu.megakernel.core.runtime.stats",
     "vllm_torchtpu.megakernel.adapter.config",
     "vllm_torchtpu.megakernel.adapter.fingerprint",
-    "vllm_torchtpu.megakernel.adapter.salt",
     "vllm_torchtpu.megakernel.adapter.plugin",
     "vllm_torchtpu.megakernel.adapter.hooks",
     "vllm_torchtpu.megakernel.adapter.testing",

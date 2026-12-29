@@ -16,7 +16,7 @@
 
 A model folder imports its own files relatively (so a copy under another
 package name works), uses only the adapter's public surface (not the driver,
-config, fingerprint or salt modules, nor the vLLM runner), imports no private
+config or fingerprint modules, nor the vLLM runner), imports no private
 library names, and registers nothing at import time.
 """
 
@@ -32,7 +32,6 @@ _FORBIDDEN_MODULES = (
     "vllm_torchtpu.megakernel.adapter.driver",
     "vllm_torchtpu.megakernel.adapter.config",
     "vllm_torchtpu.megakernel.adapter.fingerprint",
-    "vllm_torchtpu.megakernel.adapter.salt",
     "vllm_torchtpu.runner",
 )
 
@@ -73,8 +72,30 @@ def _surface_violations(path: Path, package: str) -> list[str]:
     return bad
 
 
+def _defines_spec(folder: Path) -> bool:
+    """Whether `folder/__init__.py` declares a megakernel plugin `SPEC`."""
+    init = folder / "__init__.py"
+    if not init.is_file():
+        return False
+    tree = ast.parse(init.read_text(encoding="utf-8"), filename=str(init))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "SPEC" for t in node.targets
+        ):
+            return True
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "SPEC"
+        ):
+            return True
+    return False
+
+
 def _model_folders() -> list[Path]:
-    return sorted(p for p in _MODELS.glob("*/megakernel") if p.is_dir())
+    return sorted(
+        p for p in _MODELS.glob("*/megakernel") if p.is_dir() and _defines_spec(p)
+    )
 
 
 def test_model_folders_use_only_the_public_surface() -> None:

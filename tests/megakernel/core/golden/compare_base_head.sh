@@ -21,13 +21,13 @@
 #   tests/megakernel/core/golden/compare_base_head.sh <base-ref> [-n N] [pytest-args...]
 #
 # The golden cases live with the model folder's tests: GOLDEN_TEST (default
-# tests/models/qwen3_5/megakernel/test_golden_bitexact.py, relative to the repo
-# root) on the current tree; on <base-ref>, the same path, or
-# test_golden_bitexact.py in the megakernel tests' root directory where the
-# base predates the move to the model folder.
+# tests/models/qwen3_5/megakernel/test_qwen35_golden_bitexact.py, relative to
+# the repo root) on the current tree; on <base-ref>, the same path, or the
+# older test_golden_bitexact.py locations where the base predates the rename
+# or the move to the model folder.
 #
 # Note: <base-ref> must already include MK_GOLDEN_JSON support in its
-# test_golden_bitexact.py. When <base-ref> predates the
+# golden test module. When <base-ref> predates the
 # `ref_tiny_*` reference_step cases, this script runs HEAD's `ref_tiny_*`
 # test definitions against `<base-ref>`'s `src/` so those cases are also
 # compared base-vs-head. Cases that exist only on one side (base-only or
@@ -37,7 +37,7 @@ set -euo pipefail
 
 if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   echo "Usage: $0 <base-ref> [-n N] [pytest-args...]" >&2
-  echo "Note: <base-ref> must already support MK_GOLDEN_JSON in test_golden_bitexact.py." >&2
+  echo "Note: <base-ref> must already support MK_GOLDEN_JSON in its golden test module." >&2
   exit 2
 fi
 
@@ -87,12 +87,18 @@ BASE_SHA="$(git -C "$REPO_ROOT" rev-parse --verify "$BASE_REF")"
 echo "=== [1/2] Generating base golden at $BASE_REF ($BASE_SHA) ==="
 git -C "$REPO_ROOT" worktree add --detach "$WT_DIR" "$BASE_SHA" >/dev/null
 
-GOLDEN_REL="${GOLDEN_TEST:-tests/models/qwen3_5/megakernel/test_golden_bitexact.py}"
+GOLDEN_REL="${GOLDEN_TEST:-tests/models/qwen3_5/megakernel/test_qwen35_golden_bitexact.py}"
 HEAD_TEST="$REPO_ROOT/$GOLDEN_REL"
 BASE_TEST="$WT_DIR/$GOLDEN_REL"
 if [[ ! -f "$BASE_TEST" ]]; then
-  OLD_MK_TESTS="tests/megakernel"
-  BASE_TEST="$WT_DIR/$OLD_MK_TESTS/test_golden_bitexact.py"
+  for cand in \
+    "$WT_DIR/tests/models/qwen3_5/megakernel/test_golden_bitexact.py" \
+    "$WT_DIR/tests/megakernel/test_golden_bitexact.py"; do
+    if [[ -f "$cand" ]]; then
+      BASE_TEST="$cand"
+      break
+    fi
+  done
 fi
 if [[ ! -f "$BASE_TEST" ]] || ! grep -q "MK_GOLDEN_JSON" "$BASE_TEST"; then
   echo "Error: <base-ref> ($BASE_REF) does not support MK_GOLDEN_JSON in $BASE_TEST." >&2

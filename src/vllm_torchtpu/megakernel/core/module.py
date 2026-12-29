@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -48,6 +47,8 @@ class Module:
     name: str = "module"
     reduction: Literal["allreduce", "none", "custom"] = "allreduce"
     input_norm: str | None = None
+    owns_part: bool = False
+    emits_xlayer_prefetch: bool = False
     Tunables: ClassVar[type | None] = None
     Debug: ClassVar[type | None] = None
     GEOMETRY_FIELDS: ClassVar[dict[str, tuple[str, Any]]] = {}
@@ -172,6 +173,16 @@ class Module:
             if od.name in raw_outputs
         }
 
+    def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
+        """Optional hook run before a wrapper's pre-mix (e.g. HCSublayer)."""
+
+    def prefetch_next(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """Optionally prefetch layer `l` inputs during layer `l - 1`'s AR tail."""
+
+    def prefetch_next_for(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """Dispatch `prefetch_next`, allowing wrappers to adapt `ctx`."""
+        self.prefetch_next(ctx, l)
+
     @classmethod
     def _validate_options(cls, options: Mapping[str, Any]) -> None:
         """Hook for subclasses to reject unsupported option values."""
@@ -273,13 +284,9 @@ class Module:
         return None
 
     def with_cache_layout(self, layout: Any) -> Module:
-        """Return this module bound to `layout`: a shallow copy with its
-        `pool_layout` replaced (itself when it has none or already has `layout`)."""
-        if getattr(self, "pool_layout", layout) is layout:
-            return self
-        cloned = copy.copy(self)
-        cloned.pool_layout = layout
-        return cloned
+        """Return this module bound to `layout` (identity by default)."""
+        del layout
+        return self
 
     def init_logical_states(
         self, key: Any, g: Any, ex: ExecSpec, n_layers: int

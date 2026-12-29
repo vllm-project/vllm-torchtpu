@@ -16,8 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .decls import REQUIRED, FrozenDict, _resolve_field_spec
@@ -25,7 +24,7 @@ from .errors import MegakernelConfigError
 from .exec_spec import MAX_BATCH_ROWS, ExecSpec
 from .modules.gdn import GDNModule
 from .modules.gdn.gate import validate_gdn_gate
-from .ops import col_chunk
+from .modules.moe.params import MAX_SEEN_EXPERTS, validate_moe_geometry
 from .pool.config import cache_exec, resolved_max_pages_per_seq
 
 _KNOWN_FROM_HF_KEYS = frozenset(
@@ -50,11 +49,29 @@ class LMHead:
     tied_to: str | None = None
 
 
-@dataclass(frozen=True)
-class FromHF:
-    """Strict model-level geometry declaration from HuggingFace config fields."""
+def _rebuild_from_hf(items: tuple[tuple[str, Any], ...]) -> FromHF:
+    return FromHF(**dict(items))
 
-    fields: Mapping[str, Any] = field(default_factory=FrozenDict)
+
+def _infer_ep_base_er(E: int, e_slots: int) -> int:
+    """Infer primary `E // r` (largest power-of-2 split `<= e_slots`)."""
+    r = 1
+    while E > 0 and E % (r * 2) == 0 and E // r > e_slots:
+        r *= 2
+    return E // r
+
+
+class FromHF:
+    """Strict model-level geometry declaration from HuggingFace config fields.
+
+    Each keyword maps a canonical key to an HF field name (`str`), `(field, default)`
+    pair, or numeric/bool literal (`int | float | bool`). Bare `str` values are
+    always resolved as HF config keys (use `(field, default)` for string defaults
+    such as `gdn_gate`).
+    """
+
+    __slots__ = ("fields",)
+    fields: FrozenDict
 
     def __init__(self, **fields: Any) -> None:
         if not fields:
@@ -66,18 +83,52 @@ class FromHF:
                 f"supported: {sorted(_KNOWN_FROM_HF_KEYS)}"
             )
         for k, v in fields.items():
-            if not (
-                isinstance(v, (str, int, float, bool))
-                or (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str))
-            ):
+            if isinstance(v, str):
+                if not v.strip():
+                    raise MegakernelConfigError(
+                        f"FromHF field {k!r} HF key must be a non-empty string, "
+                        f"got {v!r}"
+                    )
+            elif isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str):
+                if not v[0].strip():
+                    raise MegakernelConfigError(
+                        f"FromHF field {k!r} HF key must be a non-empty string, "
+                        f"got {v!r}"
+                    )
+            elif not isinstance(v, (int, float, bool)):
                 raise MegakernelConfigError(
                     f"FromHF field {k!r} must be an HF field name, (field, default), "
-                    f"or scalar literal, got {v!r}"
+                    f"or numeric/bool literal, got {v!r}"
                 )
         object.__setattr__(self, "fields", FrozenDict(fields))
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> Any:
+        if isinstance(other, FromHF):
+            return self.fields == other.fields
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.fields)
+
+    def __repr__(self) -> str:
+        args = ", ".join(f"{k}={v!r}" for k, v in self.fields.items())
+        return f"FromHF({args})"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_rebuild_from_hf, (tuple(self.fields.items()),))
+
     def resolve(self, hf_config: Any) -> FrozenDict:
-        """Resolve all declared fields strictly from `hf_config`."""
+        """Resolve all declared fields strictly from `hf_config`.
+
+        Delegates to `_resolve_field_spec` (raises `ValueError` on missing keys,
+        matching `ModuleBinding.resolve`).
+        """
         return FrozenDict(
             {
                 name: _resolve_field_spec(
@@ -176,71 +227,100 @@ class ModelGeometry:
 
     def check(self, ex: ExecSpec) -> None:
         R, B, T, M = ex.R, ex.B, ex.T, ex.M
-        pc = col_chunk(self.H) if self.H > 0 and self.H % 128 == 0 else 1024
-        min_slots = self.E if self.moe_tp else self.ER(R)
         for cond, msg in (
             (
-                self.L % self.att_every == 0,
+                self.att_every >= 1 and self.L >= 1 and self.L % self.att_every == 0,
                 f"L={self.L} must be divisible by att_every={self.att_every}",
             ),
             (
-                self.NH % R == 0 and R % self.NKV == 0,
+                0 < self.ROT <= self.HD
+                and self.ROT % 2 == 0
+                and R >= 1
+                and (R & (R - 1) == 0),
+                f"ROT={self.ROT} must be a positive even integer <= HD ({self.HD}) "
+                f"and R={R} a power of 2",
+            ),
+            (
+                self.NH >= 1
+                and self.NKV >= 1
+                and self.NH % R == 0
+                and R % self.NKV == 0,
                 f"NH={self.NH} and NKV={self.NKV} incompatible with R={R}",
             ),
             (
-                # Routing tables are sized from B and MR; the hard walls are the
-                # 128-lane rows-on-lanes top-k and hits table (TOPK <= 128) and
-                # the paged scatter's `page_size >= MR` (asserted there).
-                (self.E == 0 or (self.E % R == 0 and self.TOPK <= 128))
-                and 1 <= B <= M <= MAX_BATCH_ROWS,
-                f"Invalid E={self.E}, R={R}, B={B}, M={M}, TOPK={self.TOPK}",
-            ),
-            (
-                (self.E == 0 or (self.E % 128 == 0 and self.E <= 1024))
-                and self.H % pc == 0
-                and self.nh(R) <= 8,
-                f"Invalid E={self.E}, H={self.H}, nh={self.nh(R)}",
-            ),
-            (
-                self.ROT % 2 == 0 and (R & (R - 1) == 0),
-                f"ROT={self.ROT} must be even and R={R} a power of 2",
+                1 <= B <= M <= MAX_BATCH_ROWS,
+                f"Invalid B={B}, M={M} (expected 1 <= B <= M <= {MAX_BATCH_ROWS})",
             ),
             (T >= 1 and B % T == 0, f"Invalid B={B}, T={T}"),
-            (
-                self.e_slots == 0 or self.e_slots >= min_slots,
-                f"e_slots={self.e_slots} must be 0 or >= {min_slots}",
-            ),
         ):
             if not cond:
                 raise MegakernelConfigError(msg)
-        cx = cache_exec(ex)
-        if cx.paged_kv and not (
-            cx.page_size > 0
-            and cx.page_size % 128 == 0
-            and ex.ctx % cx.page_size == 0
-            and cx.num_pages >= 1
-            and resolved_max_pages_per_seq(ex) >= ex.ctx // cx.page_size
-        ):
-            raise MegakernelConfigError(
-                f"Invalid paged_kv config: page_size={cx.page_size}, ctx={ex.ctx}, "
-                f"num_pages={cx.num_pages}, max_pages={resolved_max_pages_per_seq(ex)}"
+        isr = ir = 0
+        if self.E:  # `E == 0`: a dense FFN, no MoE
+            _, isr, ir, _ = validate_moe_geometry(
+                E=self.E,
+                R=R,
+                TOPK=self.TOPK,
+                IS=self.IS,
+                I=self.I,
+                moe_tp=self.moe_tp,
+                e_slots=self.e_slots,
             )
-        for n in (self.H, self.HD, self.IR(R), self.ISR(R), self.FFR(R)):
-            if n % 128 != 0:
-                raise MegakernelConfigError(f"Dimension {n} must be a multiple of 128")
+        if not (
+            (self.E == 0 or (self.E % 128 == 0 and self.E <= MAX_SEEN_EXPERTS))
+            and self.nh(R) <= 8
+        ):
+            raise MegakernelConfigError(f"Invalid E={self.E}, nh={self.nh(R)}")
+        cx = cache_exec(ex)
+        if cx.paged_kv:
+            if not (
+                cx.page_size > 0
+                and cx.page_size % 128 == 0
+                and ex.ctx > 0
+                and ex.ctx % cx.page_size == 0
+                and cx.num_pages >= 1
+                and resolved_max_pages_per_seq(ex) >= ex.ctx // cx.page_size
+            ):
+                max_p = resolved_max_pages_per_seq(ex) if cx.page_size > 0 else None
+                raise MegakernelConfigError(
+                    f"Invalid paged_kv config: page_size={cx.page_size}, "
+                    f"ctx={ex.ctx}, num_pages={cx.num_pages}, max_pages={max_p}"
+                )
+        elif ex.ctx <= 0:
+            raise MegakernelConfigError(f"Invalid ctx={ex.ctx} (expected ctx > 0)")
+        ffn_dims = (("IR", ir), ("ISR", isr)) if self.E else ()
+        if self.FF:
+            ffn_dims += (("FFR", self.FFR(R)),)
+        for dim_name, n in (("H", self.H), ("HD", self.HD), *ffn_dims):
+            if n <= 0 or n % 128 != 0:
+                raise MegakernelConfigError(
+                    f"Dimension {dim_name}={n} must be a positive multiple of 128"
+                )
         if self.NGDN > 0:
             validate_gdn_gate(self.gdn_gate, MegakernelConfigError)
-            if not (self.KH % R == 0 and self.VH % R == 0 and self.VH % self.KH == 0):
+            if not (
+                self.KH > 0
+                and self.VH > 0
+                and self.KH % R == 0
+                and self.VH % R == 0
+                and self.VH % self.KH == 0
+            ):
                 raise MegakernelConfigError(
                     f"Invalid GDN heads KH={self.KH}, VH={self.VH}, R={R}"
                 )
             lay = GDNModule.lin_in_layout(self, R)
             if lay.vh > 64:
                 raise MegakernelConfigError(f"GDN vh={lay.vh} exceeds 64")
-            for n in (lay.KD, lay.VD, lay.QKV, lay.Z):
-                if n % 128 != 0:
+            for dim_name, n in (
+                ("KD", lay.KD),
+                ("VD", lay.VD),
+                ("QKV", lay.QKV),
+                ("Z", lay.Z),
+            ):
+                if n <= 0 or n % 128 != 0:
                     raise MegakernelConfigError(
-                        f"GDN dimension {n} must be a multiple of 128"
+                        f"GDN dimension {n} must be a positive "
+                        f"multiple of 128 ({dim_name})"
                     )
 
     def shrink(
@@ -280,11 +360,13 @@ class ModelGeometry:
         if self.e_slots == 0:
             e_slots = 0
         elif self.moe_tp:
-            e_slots = e_tiny + max(0, self.e_slots - self.E)
+            e_slots = e_tiny
         else:
-            base_er = self.E // R if self.e_slots >= self.E // R else self.E // 8
-            e_slots = e_tiny // R + max(0, self.e_slots - base_er)
+            base_er = _infer_ep_base_er(self.E, self.e_slots)
+            extra = min(max(0, self.e_slots - base_er), e_tiny - e_tiny // R)
+            e_slots = e_tiny // R + extra
         i_min = 128 * R if self.moe_tp else 128
+        is_min = 128 * R
         shrunk = dataclasses.replace(
             self,
             L=periods * self.att_every,
@@ -295,11 +377,15 @@ class ModelGeometry:
             VH=vh,
             E=e_tiny,
             TOPK=min(self.TOPK, 4),
-            I=max(i_min, min(self.I, 512)) if self.E else 0,
-            IS=max(128 * R, min(self.IS, 512)) if self.E else 0,
-            FF=max(128 * R, min(self.FF, 512)) if self.FF else 0,
+            I=max(i_min, min(self.I, 512) // i_min * i_min) if self.E else 0,
+            IS=max(is_min, min(self.IS, 512) // is_min * is_min) if self.E else 0,
+            FF=max(128 * R, min(self.FF, 512) // (128 * R) * (128 * R))
+            if self.FF
+            else 0,
             e_slots=e_slots,
         )
+        # Preserve non-field metadata attached by callers (e.g. model owner class);
+        # never store geometry-derived caches in instance `__dict__`.
         for k, v in vars(self).items():
             if k not in shrunk.__dict__:
                 object.__setattr__(shrunk, k, v)

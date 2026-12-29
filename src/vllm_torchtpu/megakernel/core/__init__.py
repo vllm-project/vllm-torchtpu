@@ -79,6 +79,11 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     from .dma.vmem import fit_default_tiles, fitted_plan
     from .errors import EligibilityResult, MegakernelConfigError, MegakernelLayoutError
     from .exec_spec import DebugOptions, ExecSpec, Tiles, default_tiles
+    from .geometry import (
+        FromHF,
+        LMHead,
+        ModelGeometry,
+    )
     from .kernel import (
         KernelContext,
         build,
@@ -87,14 +92,7 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         unfold,
     )
     from .model_def import (
-        Every,
-        FromHF,
-        FromHFLayerTypes,
-        LMHead,
         ModelDef,
-        ModelGeometry,
-        ResolvedSchedule,
-        Schedule,
         find_model,
         get_model,
         list_models,
@@ -149,6 +147,7 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         model_default_profile,
         register_profile,
     )
+    from .schedule import Every, FromHFLayerTypes, ResolvedSchedule, Schedule
     from .spec import (
         REQUIRED,
         CompareMode,
@@ -175,11 +174,13 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     )
     from .verify import (
         ModuleOracle,
-        ToleranceSpec,
-        VerificationReport,
         auto_model,
         verify_model,
         verify_module,
+    )
+    from .verify_metrics import (
+        ToleranceSpec,
+        VerificationReport,
     )
     from .weights import (
         ArrayOps,
@@ -266,14 +267,14 @@ _LAZY: dict[str, str] = {
     "fold": ".kernel",
     "make_step": ".kernel",
     "unfold": ".kernel",
-    "Every": ".model_def",
-    "FromHF": ".model_def",
-    "FromHFLayerTypes": ".model_def",
-    "LMHead": ".model_def",
+    "Every": ".schedule",
+    "FromHF": ".geometry",
+    "FromHFLayerTypes": ".schedule",
+    "LMHead": ".geometry",
     "ModelDef": ".model_def",
-    "ModelGeometry": ".model_def",
-    "ResolvedSchedule": ".model_def",
-    "Schedule": ".model_def",
+    "ModelGeometry": ".geometry",
+    "ResolvedSchedule": ".schedule",
+    "Schedule": ".schedule",
     "find_model": ".model_def",
     "get_model": ".model_def",
     "list_models": ".model_def",
@@ -346,11 +347,11 @@ _LAZY: dict[str, str] = {
     "WeightDecl": ".spec",
     "TwoRing": ".dma.stream",
     "ModuleOracle": ".verify",
-    "ToleranceSpec": ".verify",
-    "VerificationReport": ".verify",
     "auto_model": ".verify",
     "verify_model": ".verify",
     "verify_module": ".verify",
+    "ToleranceSpec": ".verify_metrics",
+    "VerificationReport": ".verify_metrics",
     "fit_default_tiles": ".dma.vmem",
     "fitted_plan": ".dma.vmem",
     "pool_alias": ".dma",

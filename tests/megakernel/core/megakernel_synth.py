@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from tests.megakernel.core.megakernel_fakes import (
@@ -52,6 +53,8 @@ def synth_hybrid_spec(
             | overrides
         )
         g = FakeGeometry(**base)
+    elif overrides:
+        g = replace(g, **overrides)
     gqa, gdn, moe = GQAModule(), GDNModule(), MoEModule()
     decls = [
         gqa.cache_decl(g) if (i + 1) % g.att_every == 0 else gdn.cache_decl(g)
@@ -65,7 +68,7 @@ def synth_hybrid_spec(
     mixer = SwitchSlot("mixer", br, cnt)
     pb = pool.make_pool_backend(
         play,
-        check=getattr(g, "check", None),
+        check=g.check,
         rec_chunk=GDNModule.chunk_rows,
     )
     return ModelSpec(
@@ -87,10 +90,19 @@ EXACT_FLIPS: list[tuple[str, str, Any, tuple[int, int], dict[str, Any]]] = [
     ("kv_ering", "gqa.kv_ering", True, (2, 4), {}),
     ("gqa_qv", "gqa.gqa_qv", True, (2, 4), {}),
     ("rel_fetch", "rel_fetch", True, (2, 4), {}),
+    ("hbm_io", "hbm_io", True, (2, 4), {}),
+    ("io_chunk", "io_chunk", 8, (2, 4), {}),
+    ("acc_fit", "acc_fit", True, (2, 4), {}),
+    ("scratch_alias", "scratch_alias", True, (2, 4), {}),
+    ("ar2d_single_slot", "ar2d_single_slot", True, (2, 4), {}),
+    ("xlayer_prefetch", "xlayer_prefetch", True, (2, 4), {}),
     ("bounds_checks", "bounds_checks", True, (2, 4), {}),
     ("vmem_mib", "vmem_mib", 48, (2, 4), {}),
     ("smem_mib", "smem_mib", 2, (2, 4), {}),
     ("moe_group_rows", "moe.moe_group_rows", 0, (2, 4), {"moe.moe_unroll": True}),
+    ("moe_dedup_vec", "moe.dedup_vec", True, (2, 4), {}),
+    ("moe_rb_hoist", "moe.rb_hoist", True, (2, 4), {}),
+    ("moe_kern_route_vec", "moe.kern_route_vec", True, (2, 4), {}),
     (
         "moe_group_rows-pipe_ep",
         "moe.moe_group_rows",

@@ -86,7 +86,7 @@ def test_the_guard_sees_model_folder_imports(tmp_path: Path) -> None:
         "from vllm_torchtpu.models.qwen3_5 import megakernel\n"
         "from ...models.qwen3_5.megakernel import adapter\n"
         "from .models import qwen35\n"
-        "from tests.models.qwen3_5.megakernel.test_vllm_qwen35_e2e import _cpu_mesh\n"
+        "from tests.models.qwen3_5.megakernel.test_qwen35_vllm_e2e import _cpu_mesh\n"
         'SHORTHAND = "vllm_torchtpu.models.qwen3_5.megakernel"\n',
         encoding="utf-8",
     )

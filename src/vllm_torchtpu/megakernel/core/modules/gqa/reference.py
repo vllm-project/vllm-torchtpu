@@ -182,7 +182,7 @@ def gqa_reference(
             probs = jax.nn.softmax(scores, axis=-1)
             out_b = probs @ vals
             oh = round_bf16(out_b).reshape(nh * HD)
-            if output_gate:
+            if gate is not None:
                 oh = round_bf16(oh * round_bf16(jax.nn.sigmoid(gate[b])))
             mix_r.append(oh)
         mix_r_arr = jnp.stack(mix_r, axis=0).astype(BF16).astype(F32)

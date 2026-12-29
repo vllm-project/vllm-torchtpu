@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -32,22 +33,16 @@ from .spec import ModelSpec, StateDecl
 class ToleranceSpec:
     """Numerical tolerance specification for `verify_model`.
 
-    Per-field comparison vs `tests/megakernel/core/test_model_def.py:979-998` and
-    `tests/megakernel/core/test_m3_cache_eplb.py`:
-    - `hidden`: `atol=4e-2, rtol=2e-2, min_cos=0.9999` (`atol=4e-2` tightens
-      `test_model_def.py`'s `5e-2`; `rtol=2e-2` is looser than `1e-2` for
-      near-zero elements; seed-0 measured `max_abs`: primary hybrid model
-      `0.039` at `T=4` / `0.019` at `T=1`, `SynthHybrid` `0.0156`).
-    - `kv`: `atol=3.5e-2, rtol=1.5e-2` (looser than `test_model_def.py`'s
-      `2e-2/1e-2` at `T=1` because `DirectHBM` at `T=4` has `kc` `max_abs =
-      0.03125 = 1` bf16 ULP).
-    - `paged_kv`: `atol=2.5e-1, rtol=1.5e-1` (matches `test_m3_cache_eplb.py`
-      for FP8 `PallasWriter`, 1 FP8 ULP).
-    - `conv`: `atol=1e-2, rtol=1e-2` (matches `test_model_def.py`).
-    - `rec`: `atol=5e-2, rtol=2e-2` (matches `test_model_def.py`).
+    Per-field defaults:
+    - `hidden`: `atol=4e-2, rtol=2e-2, min_cos=0.9999` (covers bf16 rounding on
+      multi-layer hybrid decode/verify steps, including near-zero elements).
+    - `kv`: `atol=3.5e-2, rtol=1.5e-2` (`DirectHBM` at `T=4` can differ by
+      `0.03125 = 1` bf16 ULP).
+    - `paged_kv`: `atol=2.5e-1, rtol=1.5e-1` (allows 1 FP8 ULP for FP8
+      paged-pool KV writes).
+    - `conv`: `atol=1e-2, rtol=1e-2`; `rec`: `atol=5e-2, rtol=2e-2`.
     - `approx_*`: governs `approx_profiles`; `hf_hidden_*`: `atol=4e-2,
-      rtol=2e-2, min_cos=0.9999` (measured `max_abs ~0.0156`, `min_cos
-      ~0.999998`); `max_ulp_diff` is in relative bf16 steps
+      rtol=2e-2, min_cos=0.9999`; `max_ulp_diff` is in relative bf16 steps
       (`ldexp(1.0, floor(log2(max(|got|, |ref|, 1.0))) - 7)`).
     """
 
@@ -143,15 +138,31 @@ def err_metrics(got: Any, ref: Any) -> tuple[float, float, int, float]:
     r_f = np.asarray(jnp.asarray(ref).astype(F32)).ravel()
     if g_f.size == 0:
         return 0.0, 0.0, 0, 1.0
-    diff = np.abs(g_f - r_f)
-    max_abs = float(np.max(diff))
-    max_rel = float(np.max(diff / np.maximum(np.abs(r_f), 1.0)))
-    scale = np.maximum(np.maximum(np.abs(g_f), np.abs(r_f)), 1.0)
-    ulp_step = np.ldexp(1.0, np.floor(np.log2(scale)).astype(np.int32) - 7)
-    ulp = int(np.max(np.rint(diff / ulp_step))) if max_abs > 0.0 else 0
-    gn, rn = float(np.linalg.norm(g_f)), float(np.linalg.norm(r_f))
-    dot = float(np.dot(g_f, r_f))
-    cos = 1.0 if gn == 0.0 and rn == 0.0 else dot / max(gn * rn, 1e-12)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        diff = np.abs(g_f - r_f)
+        max_abs = float(np.max(diff))
+        max_rel = float(np.max(diff / np.maximum(np.abs(r_f), 1.0)))
+    fin = np.isfinite(g_f) & np.isfinite(r_f) & np.isfinite(diff)
+    if np.any(fin):
+        f_diff = diff[fin]
+        if float(np.max(f_diff)) > 0.0:
+            scale = np.maximum(np.maximum(np.abs(g_f[fin]), np.abs(r_f[fin])), 1.0)
+            ulp_step = np.ldexp(1.0, np.floor(np.log2(scale)).astype(np.int32) - 7)
+            ulp = int(np.max(np.rint(f_diff / ulp_step)))
+        else:
+            ulp = 0
+    else:
+        ulp = 0
+    g_64, r_64 = g_f.astype(np.float64), r_f.astype(np.float64)
+    gn, rn = float(np.linalg.norm(g_64)), float(np.linalg.norm(r_64))
+    if not (math.isfinite(gn) and math.isfinite(rn)):
+        cos = math.nan
+    elif gn == 0.0 and rn == 0.0:
+        cos = 1.0
+    elif gn == 0.0 or rn == 0.0:
+        cos = 0.0
+    else:
+        cos = float(np.dot(g_64, r_64)) / (gn * rn)
     return max_abs, max_rel, ulp, cos
 
 
@@ -209,20 +220,27 @@ def _compare_state_dict(
             m_out[f"{sk}_max_abs"] = 0.0
         elif cmp_mode == "exact":
             eq = bool(np.array_equal(np.asarray(g_v), np.asarray(r_v)))
-            g_64 = np.asarray(g_v, dtype=np.float64)
-            r_64 = np.asarray(r_v, dtype=np.float64)
-            s_ab = 0.0 if eq else float(np.max(np.abs(g_64 - r_64)))
-            m_out[f"{sk}_max_abs"] = s_ab
-            if not eq:
+            if eq:
+                s_ab = 0.0
+            else:
+                g_64 = np.asarray(g_v, dtype=np.float64)
+                r_64 = np.asarray(r_v, dtype=np.float64)
+                s_ab = float(np.max(np.abs(g_64 - r_64)))
                 failed.append(f"{tag} {sk} exact mismatch (max_diff={s_ab})")
+            m_out[f"{sk}_max_abs"] = s_ab
         else:
             s_ab, _, _, s_cs = err_metrics(g_v, r_v)
             m_out[f"{sk}_max_abs"] = s_ab
+            if not (_check_finite(g_v) and _check_finite(r_v)):
+                if cmp_mode == "cos":
+                    m_out[f"{sk}_min_cos"] = s_cs
+                failed.append(f"{tag} {sk} non-finite")
+                continue
             def_h_cos = getattr(tol, f"{pfx}hidden_min_cos")
             if cmp_mode == "cos":
                 min_c = def_h_cos if (sd is None or sd.min_cos is None) else sd.min_cos
                 m_out[f"{sk}_min_cos"] = s_cs
-                if s_cs < min_c:
+                if not (s_cs >= min_c):
                     failed.append(f"{tag} {sk} cos={s_cs:.6f} < {min_c}")
                 continue
             is_tap = sd is not None and sd.role in ("tap", "residual")
@@ -250,7 +268,7 @@ def _compare_state_dict(
             s_min_cos = def_cos if (sd is None or sd.min_cos is None) else sd.min_cos
             if not _allclose(g_v, r_v, atol=satol, rtol=srtol):
                 failed.append(f"{tag} {sk} abs={s_ab:.4g} > {satol}")
-            elif s_min_cos is not None and s_cs < s_min_cos:
+            elif s_min_cos is not None and not (s_cs >= s_min_cos):
                 failed.append(f"{tag} {sk} cos={s_cs:.6f} < {s_min_cos}")
 
 

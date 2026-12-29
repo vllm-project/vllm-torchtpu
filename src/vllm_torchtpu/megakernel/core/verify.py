@@ -130,16 +130,18 @@ def verify_model(
     moe_tp: bool | None = None,
     profile: str | Profile | None = None,
     tolerances: ToleranceSpec = DEFAULT_TOLERANCES,
+    geometry: ModelGeometry | None = None,
 ) -> VerificationReport:
     """Run the end-to-end generic verification suite for a registered `ModelDef`.
 
-    Executes on `ModelDef.shrink(periods=periods, R=R)` across `R` JAX devices:
-    `derived_artifacts` (VMEM/SMEM chip fit + pool layout), `loader_parity` (exact
-    0-ULP parity across `load_hf`, `MappingWeightSource`, `SyntheticVLLMWeightSource`
-    for `moe_tp=True` and `False`), `kernel_vs_reference` (`DirectHBM` and
-    `PallasWriter` vs `reference_step` across `T_values`, checking hidden + all
-    reference/pool states), `approx_profiles` (`numerics="approx"` profiles), and
-    `reference_vs_hf` (when `hf=True` or `oracle is not None`).
+    Executes on `geometry` when supplied, or `ModelDef.shrink(periods=periods, R=R)`
+    across `R` JAX devices: `derived_artifacts` (VMEM/SMEM chip fit + pool layout),
+    `loader_parity` (exact 0-ULP parity across `load_hf`, `MappingWeightSource`,
+    `SyntheticVLLMWeightSource` for `moe_tp=True` and `False`),
+    `kernel_vs_reference` (`DirectHBM` and `PallasWriter` vs `reference_step` across
+    `T_values`, checking hidden + all reference/pool states), `approx_profiles`
+    (`numerics="approx"` profiles), and `reference_vs_hf` (when `hf=True` or
+    `oracle is not None`).
     """
     m_name = str(getattr(target, "name", target))
     m_def: Any = None
@@ -158,7 +160,10 @@ def verify_model(
         m_def = get_model(target)
         m_name = m_def.name
         eff_mtp = True if moe_tp is None else bool(moe_tp)
-        g = dataclasses.replace(m_def.shrink(periods=periods, R=R), moe_tp=eff_mtp)
+        base_g = m_def.shrink(periods=periods, R=R) if geometry is None else geometry
+        g = dataclasses.replace(base_g, moe_tp=eff_mtp)
+        if getattr(g, "_model_def", None) is None:
+            object.__setattr__(g, "_model_def", m_def)
         spec = m_def.to_model_spec(g, moe_tp=eff_mtp, R=R)
         all_have_hf = all(m.has_hf_params for m in spec.all_modules())
         all_have_ref = all(m.has_reference for m in spec.all_modules())
@@ -169,16 +174,23 @@ def verify_model(
         t_v = (v_b if len(v_b) > 1 else (1, 2)) if T_values is None else tuple(T_values)
         ex_t1 = prof_exec(prof, g, R=R, B=max(1, B_per_T), T=1, ctx=ctx, interp=True)
         in_by_t: dict[int, tuple[Any, Any, Any, Any]] = {}
+        make_in: Callable[[int, int], tuple[Any, Any, Any, Any]] | None = None
         if all_have_hf:
-            for i, T in enumerate(t_v):
-                b_i = max(1, B_per_T * int(T))
-                ex_i = prof_exec(prof, g, R=R, B=b_i, T=int(T), ctx=ctx, interp=True)
-                in_by_t[int(T)] = w_mod.random_logical_inputs(
-                    jax.random.key(seed + 100 + i), g, ex_i, model_def=m_def
-                )
             w_hf = w_mod.random_hf_weights(jax.random.key(seed), g, model_def=m_def)
             w_hf_q = w_mod.normalize_hf_for_vllm(m_def, ex_t1, w_hf, g=g)
+            del w_hf
             w_log = w_mod.load_logical_weights(m_def, ex_t1, w_hf_q, g=g)
+
+            def _make_hf_inputs(idx: int, t_val: int) -> tuple[Any, Any, Any, Any]:
+                b_i = max(1, B_per_T * int(t_val))
+                ex_i = prof_exec(
+                    prof, g, R=R, B=b_i, T=int(t_val), ctx=ctx, interp=True
+                )
+                return w_mod.random_logical_inputs(
+                    jax.random.key(seed + 100 + idx), g, ex_i, model_def=m_def
+                )
+
+            make_in = _make_hf_inputs
         else:
             w_hf_q = None
             w_log = w_mod.random_spec_logical_weights(jax.random.key(seed), spec, ex_t1)
@@ -188,7 +200,9 @@ def verify_model(
                 in_by_t[int(T)] = w_mod.random_spec_inputs(
                     jax.random.key(seed + 100 + i), spec, ex_i, logical_weights=w_log
                 )
-        vc = VerifyCtx(m_def, g, R, B_per_T, t_v, ctx, seed, tolerances, in_by_t)
+        vc = VerifyCtx(
+            m_def, g, R, B_per_T, t_v, ctx, seed, tolerances, in_by_t, make_in
+        )
         return CheckResult("setup", "passed", details={"T_values": t_v, "R": R})
 
     setup_res = _safe_run("setup", _run_setup)
@@ -216,6 +230,9 @@ def verify_model(
             )
         ),
     ]
+    if all_have_hf and all_have_ref and not (hf or oracle is not None):
+        w_hf_q = None
+        w_log = None
     if all_have_ref:
         checks.append(
             _safe_run(

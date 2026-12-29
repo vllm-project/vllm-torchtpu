@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.partial_kv_update import pallas_index_copy_
 from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
@@ -160,9 +161,8 @@ def propose_step(
     return torch.where(keep, drafts, FILLER_TOKEN_ID).long(), num_drafts, next_meta
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_write_row_compiled = _tpu_compile(_write_row_impl)
-_propose_compiled = _tpu_compile(propose_step)
+_write_row_compiled = tpu_compile(_write_row_impl)
+_propose_compiled = tpu_compile(propose_step)
 
 
 class DeviceNgramProposer:
@@ -395,9 +395,10 @@ class DeviceNgramProposer:
         drafts = []
         for chunk, chunk_tokens in zip(chunks, new_tokens, strict=True):
             start, num_reqs = chunk.start_index, chunk.num_reqs
-            key = (start, num_reqs, chunk_tokens.shape[0])
+            rows, steps = chunk_tokens.shape
+            key = (start, num_reqs, rows)
             meta, width = self._chunk_meta(
-                start, num_reqs, *chunk_tokens.shape, carried.get(key)
+                start, num_reqs, rows, steps, carried.get(key)
             )
             chunk_drafts, _, next_meta = self._step(meta, chunk_tokens, width)
             drafts.append(chunk_drafts)

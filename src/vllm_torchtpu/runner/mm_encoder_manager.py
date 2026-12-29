@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import dataclasses
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import numpy as np
 import torch
@@ -22,6 +23,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
 )
+from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.utils.jsontree import json_map_leaves
 from vllm.v1.worker.encoder_cudagraph import (
     CaptureAxisKeys,
@@ -30,43 +32,88 @@ from vllm.v1.worker.encoder_cudagraph import (
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import isolated_collective
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.mm_host_copy_patch import copy_bytes_
+from vllm_torchtpu.multimodal.mm_host_copy_patch import concat_rows
 from vllm_torchtpu.platforms.tpu_platform import _get_linear_token_paddings
-from vllm_torchtpu.runner.mm_encoder_rows import split_batch_output
+from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
 from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
     get_video_chunk_patch_size,
 )
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
-from vllm_torchtpu.utils import align_to, synchronize_tensors
+from vllm_torchtpu.utils import align_to, override_attribute, synchronize_tensors
 
 logger = init_logger(__name__)
 
 
-# The optional model hook that builds a budget graph's inputs at the budget's
-# template shapes (see `MMEncoderManager._run_budget_graph`).
-BUDGET_INPUTS_HOOK = "prepare_encoder_budget_inputs"
-# The optional model hook that ends an embedding merge run without a forward
-# (warm-up, `TPUModelRunner._precompile_layout_free_embeds`): it handles what
-# the merge staged for the forward as the forward would, then drops it.
-MERGE_WARMUP_HOOK = "finish_warmup_merge"
-_UNSET = object()
+@runtime_checkable
+class SupportsAudioEncoderWarmup(Protocol):
+    """Capability of a model whose audio encoder runs bucketed shapes, which
+    the runner's warmup compiles before serving."""
+
+    def precompile_audio_encoder(self, max_step_tokens: int) -> None:
+        """Run every audio shape reachable within ``max_step_tokens``."""
+        ...
 
 
-def _to_device(mm_kwargs: dict[str, Any], device: torch.device) -> dict[str, Any]:
-    """Host `mm_kwargs` on `device`, with the per-item pixel slices of a host
-    selection (`_select_encoder_items`) joined as upstream's selection joins
-    them."""
-    joined = {
-        key: torch.cat(value)
-        if isinstance(value, list) and value and isinstance(value[0], torch.Tensor)
-        else value
+@dataclasses.dataclass(frozen=True)
+class HostRowSlices:
+    """Items' host rows in item order, which `rows_to_device` uploads in chunks
+    of the budget instead of joining them on the host."""
+
+    parts: tuple[torch.Tensor, ...]
+
+    def joined(self) -> torch.Tensor:
+        """The rows as one host tensor, as upstream's item selection joins them."""
+        return concat_rows(self.parts)
+
+
+@runtime_checkable
+class SupportsEncoderBudgetInputs(Protocol):
+    """Capability of a model that builds a budget graph's inputs at the
+    budget's shapes, so their device ops compile once per budget, not once
+    per item layout (see `MMEncoderManager._run_budget_graph`). It also
+    declares that every encoder output comes from the budget graphs, which
+    row handles need (`row_handles_reason`)."""
+
+    def prepare_encoder_budget_inputs(
+        self,
+        mm_kwargs: dict[str, Any] | None,
+        template: dict[str, torch.Tensor],
+        upload: Callable[[torch.Tensor], torch.Tensor],
+    ) -> Mapping[str, torch.Tensor | HostRowSlices | None]:
+        """The vision tower's inputs at `template`'s shapes.
+
+        - Pixels may stay on the host as `HostRowSlices`, which the manager
+          uploads; other host tensors reach the device by `upload`.
+        - `mm_kwargs=None` builds a stand-in that fills the budget (warm-up).
+        """
+        ...
+
+
+def _joined(mm_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """`mm_kwargs` with each `HostRowSlices` joined, as upstream's item
+    selection gives it."""
+    return {
+        key: value.joined() if isinstance(value, HostRowSlices) else value
         for key, value in mm_kwargs.items()
     }
-    return json_map_leaves(
-        lambda x: x.to(device) if isinstance(x, torch.Tensor) else x, joined
-    )
+
+
+def _to_device(
+    mm_kwargs: Mapping[str, Any], device: torch.device, keep_on_cpu: Collection[str]
+) -> dict[str, Any]:
+    """A host batch as vLLM uploads it: `_joined`, and every tensor on
+    `device` except the fields vLLM keeps on the CPU."""
+    return {
+        key: value
+        if key in keep_on_cpu
+        else json_map_leaves(
+            lambda x: x.to(device) if isinstance(x, torch.Tensor) else x, value
+        )
+        for key, value in _joined(mm_kwargs).items()
+    }
 
 
 # Host rows reach the device as ROW_CHUNKS chunks of 1/ROW_CHUNKS of a budget's
@@ -78,20 +125,21 @@ ROW_CHUNKS = 2
 
 
 def rows_to_device(
-    parts: Sequence[torch.Tensor],
+    slices: HostRowSlices,
     template: torch.Tensor,
     upload: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    """The concatenated host rows of `parts`, zero-padded to `template`'s shape
-    and dtype, on its device, uploaded by `upload` (see `MMEncoderManager.upload`).
+    """The rows of `slices`, zero-padded to `template`'s shape and dtype, on its
+    device, uploaded by `upload` (see `MMEncoderManager.upload`).
 
-    The span of host memory holding the parts uploads as ROW_CHUNKS views,
-    spread evenly over it (overlapping when it is shorter than the budget),
-    and a gather by a host-built index picks each part's rows in order, and
-    the padding rows from a zero row. The device ops then have the budget's
-    shapes only, and fuse with the budget-inputs hook's into one program per
-    budget (compiled by `MMEncoderManager._capture_budget_graph`).
+    - The host span holding the parts uploads as ROW_CHUNKS views spread
+      evenly over it, overlapping when it is shorter than the budget.
+    - A gather by a host-built index picks each part's rows in order, and the
+      padding rows from a zero row.
+    - The device ops so have the budget's shapes only, and fuse with the
+      budget-inputs hook's into one program per budget.
     """
+    parts = slices.parts
     rows, rest = template.shape[0], tuple(template.shape[1:])
     size = -(-rows // ROW_CHUNKS)
     span, offsets = _span(parts, rows)
@@ -112,7 +160,7 @@ def rows_to_device(
     return source[upload(torch.from_numpy(index))].to(template.dtype)
 
 
-def _span(parts: Sequence[torch.Tensor], rows: int) -> tuple[torch.Tensor, list[int]]:
+def _span(parts: tuple[torch.Tensor, ...], rows: int) -> tuple[torch.Tensor, list[int]]:
     """A host tensor holding every part, and each part's first row in it: a
     view of the parts' own storage when they are row slices of one tensor
     within `rows` rows of each other, else a concatenation."""
@@ -131,40 +179,43 @@ def _span(parts: Sequence[torch.Tensor], rows: int) -> tuple[torch.Tensor, list[
             span = first.as_strided(shape, first.stride(), base)
             return span, [(p.storage_offset() - base) // row for p in parts]
     starts = np.cumsum([0] + [p.shape[0] for p in parts[:-1]])
-    out = first.new_empty((int(starts[-1]) + parts[-1].shape[0], *first.shape[1:]))
-    flat = out.view(-1).view(torch.uint8)
-    pairs, at = [], 0
-    for part in parts:
-        src = part.contiguous().view(-1).view(torch.uint8)
-        pairs.append((flat[at : at + src.numel()], src))
-        at += src.numel()
-    copy_bytes_(pairs)
-    return out, [int(s) for s in starts]
+    return concat_rows(parts), [int(s) for s in starts]
 
 
+# TODO(https://github.com/vllm-project/vllm/issues/74364):
+# replace this module-global patch of the V1 runner copy with an opt-in
+# host-input seam on vLLM's encoder runner.
 @contextmanager
 def host_encoder_batches(runner: Any) -> Iterator[None]:
     """Hand the encoder manager this step's batches on the host.
 
-    Its model's budget-inputs hook (`BUDGET_INPUTS_HOOK`) then returns each
-    budget graph's pixels as host rows, which reach the device in chunks of
-    the budget (`rows_to_device`), so no device program takes an item's patch
-    count. A step with a modality the manager does not encode keeps the
-    upload; so does a manager without a layout-free path (see `layout_free`).
+    - Only for a manager that takes them (`MMEncoderManager.enable_host_batches`)
+      and a step whose modalities it all encodes; others upload as before.
+    - The model's `prepare_encoder_budget_inputs` gives each budget graph the
+      pixels as `HostRowSlices`, which reach the device in chunks of the
+      budget (`rows_to_device`): no device program takes an item's patch count.
     """
     manager = runner.encoder_cudagraph_manager
-    if not isinstance(manager, MMEncoderManager) or not manager.layout_free:
+    if not isinstance(manager, MMEncoderManager) or not manager.takes_host_batches:
         yield
         return
     upstream = gpu_model_runner.group_and_batch_mm_kwargs
 
     def group_and_batch(mm_kwargs, *, device=None, pin_memory=False):
-        if all(manager.supports_modality(modality) for modality, _ in mm_kwargs):
-            return upstream(mm_kwargs)
-        return upstream(mm_kwargs, device=device, pin_memory=pin_memory)
+        manager.host_batches = all(
+            manager.supports_modality(modality) for modality, _ in mm_kwargs
+        )
+        if not manager.host_batches:
+            return upstream(mm_kwargs, device=device, pin_memory=pin_memory)
+        manager.keep_on_cpu = {
+            key
+            for _, item in mm_kwargs
+            for key, elem in item.items()
+            if elem.field.keep_on_cpu
+        }
+        return upstream(mm_kwargs)
 
     gpu_model_runner.group_and_batch_mm_kwargs = group_and_batch
-    manager.host_batches = True
     try:
         yield
     finally:
@@ -202,18 +253,6 @@ def _group_encoder_items(
     return groups
 
 
-def _power_of_two_budgets(min_budget: int, max_budget: int) -> list[int]:
-    """vLLM v0.33.0's power-of-2 budgets from `min_budget`, ending at `max_budget`."""
-    budgets: list[int] = []
-    b = min_budget
-    while b <= max_budget:
-        budgets.append(b)
-        b *= 2
-    if not budgets or budgets[-1] < max_budget:
-        budgets.append(max_budget)
-    return budgets
-
-
 def _pack_encoder_items(
     tokens: list[int], budgets: list[int], max_items: int
 ) -> list[tuple[list[int], int]]:
@@ -230,6 +269,18 @@ def _pack_encoder_items(
         (group, next(b for b in budgets if b >= sum(tokens[i] for i in group)))
         for group in groups
     ]
+
+
+def _power_of_two_budgets(min_budget: int, max_budget: int) -> list[int]:
+    """`min_budget` doubled up to `max_budget`, which is always the last."""
+    budgets: list[int] = []
+    b = min_budget
+    while b <= max_budget:
+        budgets.append(b)
+        b *= 2
+    if not budgets or budgets[-1] < max_budget:
+        budgets.append(max_budget)
+    return budgets
 
 
 class MMEncoderManager(EncoderCudaGraphManager):
@@ -282,12 +333,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
         if self._capture_axes:
             raise ValueError("TPU encoder budget templates do not support capture axes")
 
-        encoder_use_dp = getattr(vllm_model, "use_data_parallel", None)
-        if isinstance(encoder_use_dp, bool):
-            tp_size = vllm_config.parallel_config.tensor_parallel_size
-            self.use_dp = encoder_use_dp and tp_size > 1
-        elif encoder_use_dp is not None:
-            logger.warning("Ignoring non-boolean use_data_parallel=%r", encoder_use_dp)
+        self.use_dp = encodes_data_parallel(vllm_config, vllm_model)
 
         # Create dummy input templates for every budget size and path directly
         # from self.path_token_budgets prepared by EncoderCudaGraphManager.
@@ -320,20 +366,26 @@ class MMEncoderManager(EncoderCudaGraphManager):
                         for key, val in capture.values.items()
                     }
                 self.budget_templates[path] = templates
-        # Whether the model builds its inputs at each budget's shapes.
-        self.has_budget_inputs_hook = callable(
-            getattr(type(self.model), BUDGET_INPUTS_HOOK, None)
+        self.budget_inputs = (
+            self.model
+            # pyrefly: ignore[unsafe-overlap]
+            if isinstance(self.model, SupportsEncoderBudgetInputs)
+            else None
         )
         # How the hook's host tensors reach the device. TorchTPU holds no
         # reference to a non-blocking upload's source, so this blocks unless
         # the runner installs its input staging (`stage_h2d_upload`), which
         # keeps the sources until its next fence.
         self.upload: Callable[[torch.Tensor], torch.Tensor] = self._upload_blocking
-        # The layout-free path (`enable_layout_free`): encoder outputs as row
-        # handles into their batch output, and this step's batches on the
-        # host (`host_batches`, see `host_encoder_batches`).
-        self.layout_free = False
+        # Whether this config's batches may stay on the host
+        # (`enable_host_batches`); whether this step's do, with the fields
+        # vLLM keeps on the CPU (see `host_encoder_batches`).
+        self.takes_host_batches = False
         self.host_batches = False
+        self.keep_on_cpu: Collection[str] = ()
+        # Whether outputs are row handles (`runner.mm_encoder_rows`), which
+        # the runner decides and reserves HBM for; else vLLM's per-item outputs.
+        self.row_handles = False
         # Each warmed budget's output rows: the sources row handles index.
         self.output_rows: dict[int, int] = {}
         # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
@@ -397,7 +449,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
 
     def _pad_to_template(
         self,
-        replay_values: Mapping[str, torch.Tensor | list[torch.Tensor] | None],
+        replay_values: Mapping[str, torch.Tensor | HostRowSlices | None],
         budget: int,
         path: str = "default",
         upload: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -413,8 +465,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 padded[key] = tmpl
                 continue
 
-            if isinstance(src, list):
-                # Host rows from the budget-inputs hook (`host_encoder_batches`).
+            if isinstance(src, HostRowSlices):
                 padded[key] = rows_to_device(src, tmpl, upload or self.upload)
                 continue
 
@@ -457,28 +508,28 @@ class MMEncoderManager(EncoderCudaGraphManager):
         # Pass a copy of template so models calling values.pop() don't mutate
         # the stored template.
         try:
-            out = self._compiled_budget_forward(dict(template), path=path)
-            synchronize_tensors(out, wait=True)
-            if self.has_budget_inputs_hook:
-                # The hook's device ops have the budget's shapes: compile them
-                # now. Warm-up waits right after, so its uploads may block.
-                values = getattr(self.model, BUDGET_INPUTS_HOOK)(
+            inputs: Mapping[str, torch.Tensor] = template
+            if self.budget_inputs is not None:
+                # The inputs `_run_budget_graph` builds, from a stand-in that
+                # fills the budget. Warm-up waits right after, so uploads block.
+                values = self.budget_inputs.prepare_encoder_budget_inputs(
                     None, template, self._upload_blocking
                 )
-                if self.layout_free:
-                    # With the upload of its host rows, as `_run_budget_graph`
-                    # runs them: one program.
-                    padded = self._pad_to_template(
-                        values, token_budget, path=path, upload=self._upload_blocking
-                    )
-                    out = self._compiled_budget_forward(dict(padded), path=path)
-                    synchronize_tensors(out, wait=True)
-                    self.output_rows[token_budget] = out.shape[0]
-                else:
-                    synchronize_tensors(
-                        [v for v in values.values() if isinstance(v, torch.Tensor)],
-                        wait=True,
-                    )
+                if not self.takes_host_batches:
+                    # Served pixels arrive as vLLM uploads them; the hook's
+                    # other values stay where it puts them, as when serving.
+                    values = {
+                        key: value.joined().to(self.device)
+                        if isinstance(value, HostRowSlices)
+                        else value
+                        for key, value in values.items()
+                    }
+                inputs = self._pad_to_template(
+                    values, token_budget, path=path, upload=self._upload_blocking
+                )
+            out = self._compiled_budget_forward(dict(inputs), path=path)
+            synchronize_tensors(out, wait=True)
+            self.output_rows[token_budget] = out.shape[0]
             self.compiled_budgets[path].add(token_budget)
         except Exception as e:
             logger.warning(
@@ -510,13 +561,12 @@ class MMEncoderManager(EncoderCudaGraphManager):
             self.graph_misses += num_items
             return None
 
-        # Prepare dynamic inputs. A model with the budget-inputs hook builds its
-        # layout-derived inputs at the template's shapes, so their device ops
-        # are the same for every item layout that fits the budget; upstream's
-        # replay buffers compile them for each new layout. The hook gets the
-        # path's template, not the path: it serves one-path models (Qwen3-VL).
-        if self.has_budget_inputs_hook:
-            values = getattr(self.model, BUDGET_INPUTS_HOOK)(
+        # Prepare dynamic inputs. Upstream's replay buffers compile their
+        # layout-derived ops for each new item layout; a model with the
+        # budget-inputs hook builds them at the template's shapes. The hook
+        # gets the path's template, not the path: it serves one-path models.
+        if self.budget_inputs is not None:
+            values = self.budget_inputs.prepare_encoder_budget_inputs(
                 mm_kwargs, self.budget_templates[path][token_budget], self.upload
             )
         else:
@@ -544,29 +594,58 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 e,
             )
             self.graph_misses += num_items
-            if self.host_batches:
-                mm_kwargs = _to_device(mm_kwargs, self.device)
             with torch.inference_mode():
-                return self.model.encoder_eager_forward(mm_kwargs, path=path)
+                return self.model.encoder_eager_forward(
+                    self._eager_inputs(mm_kwargs), path=path
+                )
 
-    def enable_layout_free(self) -> str | None:
-        """Hold encoder outputs as row handles into their batch output
-        (`runner.mm_encoder_rows`); None if enabled, else why this manager
-        keeps vLLM's per-item tensors."""
-        if not self.has_budget_inputs_hook:
-            return f"{type(self.model).__name__} has no {BUDGET_INPUTS_HOOK}"
-        postprocess = type(self.model).postprocess_encoder_output
-        if postprocess is not SupportsEncoderCudaGraph.postprocess_encoder_output:
-            owner = postprocess.__qualname__
-            return f"the model post-processes encoder outputs ({owner})"
-        if tuple(self.path_token_budgets) != ("default",) or self.use_dp:
-            return "it has several encoder paths or encodes data-parallel"
-        self.layout_free = True
-        return None
+    def _eager_inputs(self, mm_kwargs: dict[str, Any]) -> dict[str, Any]:
+        """`mm_kwargs` as `encoder_eager_forward` takes them: a host batch as
+        vLLM uploads it."""
+        if not self.host_batches:
+            return mm_kwargs
+        return _to_device(mm_kwargs, self.device, self.keep_on_cpu)
 
+    def enable_host_batches(self) -> str | None:
+        """Take batches on the host (`host_encoder_batches`); None if enabled,
+        else why this manager keeps per-batch uploads."""
+        if self.budget_inputs is None:
+            return f"{type(self.model).__name__} has no prepare_encoder_budget_inputs"
+        reason = _local_path_reason(self.vllm_config, self.model)
+        self.takes_host_batches = reason is None
+        return reason
+
+    def own_rows(self, item: EncoderRows) -> EncoderRows:
+        """`item` in an output of the smallest warmed size that holds it: its
+        batch output if that is the size, else a copy, flushed alone so that
+        its program depends on the two sizes only, which warm-up compiles. A
+        live item thus keeps that size in HBM, and merges run warmed programs.
+
+        That size is at most twice the item's rows, which bounds the padding
+        cached items hold by the encoder cache size (`hbm_reserve_bytes`). An
+        item without one (under half the smallest warmed output, or between
+        budgets more than double apart) is copied at its own size instead, as
+        vLLM keeps it: its copy and merges compile per size, at serving time.
+        """
+        size = min((n for n in self.output_rows.values() if n >= len(item)), default=0)
+        if not size or size > 2 * len(item):
+            size = len(item)
+        if size == item.source.shape[0]:
+            return item
+        table = np.zeros(size, dtype=np.int64)
+        table[: len(item)] = item.rows
+        source = item.source[self.upload(torch.from_numpy(table))]
+        synchronize_tensors([source], wait=False)
+        return EncoderRows(source, np.arange(len(item)))
+
+    # TODO(https://github.com/vllm-project/vllm/issues/74364):
+    # override upstream's scatter step instead of the model's
+    # `postprocess_encoder_output` once `EncoderCudaGraphManager` has one.
     def _execute_rows(self, mm_kwargs: dict[str, Any]) -> list[Any]:
-        """Upstream's `_execute_local` with outputs as row handles into the
-        batch output (`runner.mm_encoder_rows`)."""
+        """Upstream's `_execute_local` with outputs as row handles
+        (`runner.mm_encoder_rows`), each in an output of its own size
+        (`own_rows`): an item does not keep its whole batch output in HBM.
+        """
 
         def to_rows(
             outputs: dict[str, torch.Tensor],
@@ -576,22 +655,17 @@ class MMEncoderManager(EncoderCudaGraphManager):
             clone: bool = False,
             batch_mm_kwargs: dict[str, Any] | None = None,
         ) -> None:
-            items = split_batch_output(
-                outputs["default"], [per_item_out_tokens[i] for i in indices]
-            )
-            for index, item in zip(indices, items, strict=True):
-                # Row handles stand in for vLLM's per-item tensors.
-                cast(Any, dest)[index] = item
+            output = outputs["default"]
+            # A budget graph returns a fresh output per call, so the handles
+            # alias no replay buffer (upstream's reason to `clone`).
+            handles: Any = EncoderRows(output, np.arange(output.shape[0]))
+            items = cast(Any, dest)
+            scatter_output_slices(handles, indices, per_item_out_tokens, items)
+            for index in indices:
+                items[index] = self.own_rows(items[index])
 
-        previous = self.model.__dict__.get("postprocess_encoder_output", _UNSET)
-        self.model.postprocess_encoder_output = to_rows
-        try:
+        with override_attribute(self.model, "postprocess_encoder_output", to_rows):
             return super()._execute_local(mm_kwargs)
-        finally:
-            if previous is _UNSET:
-                self.model.__dict__.pop("postprocess_encoder_output", None)
-            else:
-                self.model.postprocess_encoder_output = previous
 
     def _execute_local(
         self,
@@ -636,16 +710,6 @@ class MMEncoderManager(EncoderCudaGraphManager):
         """Execute one item group, temporally chunking videos over max budget."""
         total_tokens = sum(spec.output_tokens for spec in item_specs)
         max_budget = max(self.token_budgets, default=0)
-        if total_tokens > max_budget > 0 and self.host_batches:
-            # A group past the largest budget (a video to chunk) takes the
-            # device path: the layout-free path serves budget graphs only.
-            self.host_batches = False
-            try:
-                return self._execute_group(
-                    _to_device(mm_kwargs, self.device), item_specs
-                )
-            finally:
-                self.host_batches = True
         # When total batch tokens exceed the largest compiled bucket
         # (max_budget), embed_multimodal_chunked temporally splits oversized
         # videos so each call to upstream _execute_local fits in a compiled
@@ -658,14 +722,26 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 default_max_patches=max_budget * total_patches // total_tokens,
             )
             if max_patches > 0:
+
+                def execute_chunk(**chunk: Any) -> list[torch.Tensor]:
+                    # A host chunk's budget graph uploads its rows alone
+                    # (`rows_to_device`); one past the largest budget (an item
+                    # no chunk fits) runs eagerly.
+                    if self.host_batches and max_budget < sum(
+                        spec.output_tokens for spec in self._get_item_specs(chunk)
+                    ):
+                        chunk = self._eager_inputs(chunk)
+                    return super(MMEncoderManager, self)._execute_local(chunk)
+
+                # The chunker slices the pixels as one tensor, on the host for
+                # a host batch.
                 return list(
                     embed_multimodal_chunked(
-                        lambda **kw: super(MMEncoderManager, self)._execute_local(kw),
-                        mm_kwargs,
-                        max_patches,
+                        execute_chunk, _joined(mm_kwargs), max_patches
                     )
                 )
-        if self.layout_free:
+            mm_kwargs = self._eager_inputs(mm_kwargs)
+        if self.row_handles:
             return self._execute_rows(mm_kwargs)
         return super()._execute_local(mm_kwargs)
 
@@ -791,10 +867,12 @@ class MMEncoderManager(EncoderCudaGraphManager):
         for output in local_outputs:
             padded[offset : offset + len(output)].copy_(output)
             offset += len(output)
-        synchronize_tensors(padded, wait=True)
-        gathered = get_tp_group().all_gather(padded, dim=0)
-        # Empty engines must materialize the collective before discarding its output.
-        synchronize_tensors(gathered, wait=True)
+        # `padded` is a fresh buffer; empty engines must still materialize output.
+        gathered = isolated_collective(
+            padded,
+            lambda x: get_tp_group().all_gather(x, dim=0),
+            copy_input=False,
+        )
         outputs: dict[int, torch.Tensor] = {}
         start = 0
         for rank, count in enumerate(images_per_rank):
@@ -863,11 +941,70 @@ def maybe_create_mm_encoder_manager(
         the runner falls back to the eager multimodal path
         (``model.embed_multimodal(**mm_kwargs)``) without budget padding.
     """
+    reason = encoder_replay_reason(vllm_config, vllm_model)
+    if reason is None:
+        return MMEncoderManager(vllm_config, device, vllm_model)
+    if vllm_config.compilation_config.cudagraph_mm_encoder:
+        logger.info("Multimodal encoder runs eagerly: %s.", reason)
+    return None
+
+
+def encoder_replay_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+    """Why `model` encodes eagerly, without an `MMEncoderManager`; None if it
+    replays budget graphs."""
     if not vllm_config.compilation_config.cudagraph_mm_encoder:
-        return None
-    if not supports_encoder_cudagraph(vllm_model):
-        return None
-    if vllm_model.get_encoder_cudagraph_config().capture_axes:
-        logger.info("Using eager encoding for a model with encoder capture axes.")
-        return None
-    return MMEncoderManager(vllm_config, device, vllm_model)
+        return "cudagraph_mm_encoder is off"
+    # Upstream keeps the flag under enforce_eager; capture_model then returns
+    # before it builds a manager.
+    if vllm_config.model_config.enforce_eager:
+        return "enforce_eager is set"
+    if not supports_encoder_cudagraph(model):
+        return "the model has no encoder replay"
+    config = model.get_encoder_cudagraph_config()
+    if config.capture_axes:
+        return "the encoder has capture axes"
+    # With every replayed modality disabled (--limit-mm-per-prompt 0 or
+    # --language-model-only), the model may not have built that encoder.
+    mm_config = vllm_config.model_config.get_multimodal_config()
+    if all(mm_config.get_limit_per_prompt(m) == 0 for m in config.modalities):
+        return f"its modalities {config.modalities} are disabled"
+    return None
+
+
+def encodes_data_parallel(vllm_config: VllmConfig, model: Any) -> bool:
+    """Whether the encoder splits a batch's items over the TP ranks: upstream's
+    `use_dp`, unless the model sets a bool `use_data_parallel`."""
+    use_dp = getattr(model, "use_data_parallel", None)
+    if not isinstance(use_dp, bool):
+        if use_dp is not None:
+            logger.warning_once("Ignoring non-boolean use_data_parallel=%r", use_dp)
+        mm_config = vllm_config.model_config.multimodal_config
+        use_dp = mm_config is not None and mm_config.mm_encoder_tp_mode == "data"
+    return use_dp and vllm_config.parallel_config.tensor_parallel_size > 1
+
+
+def _local_path_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+    """Why the encoder's batches do not all run one local path, or None."""
+    paths = tuple(model.get_encoder_cudagraph_config().paths)
+    if paths != ("default",) or encodes_data_parallel(vllm_config, model):
+        return "it has several encoder paths or encodes data-parallel"
+    return None
+
+
+def row_handles_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+    """Why the encoder's outputs stay vLLM's per-item tensors, or None if they
+    can be row handles (`runner.mm_encoder_rows`).
+
+    The config and the loaded model decide it, so profiling reserves their HBM
+    (`mm_encoder_rows.hbm_reserve_bytes`) before a manager exists.
+    """
+    reason = encoder_replay_reason(vllm_config, model)
+    if reason is not None:
+        return reason
+    postprocess = type(model).postprocess_encoder_output
+    if postprocess is not SupportsEncoderCudaGraph.postprocess_encoder_output:
+        return f"the model post-processes encoder outputs ({postprocess.__qualname__})"
+    # pyrefly: ignore[unsafe-overlap]
+    if not isinstance(model, SupportsEncoderBudgetInputs):
+        return "not every encoder output comes from the budget graphs"
+    return _local_path_reason(vllm_config, model)

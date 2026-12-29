@@ -128,7 +128,7 @@ def _prompt_left(runner: Any) -> bool | None:
     start = getattr(bctx, "start_index", None)
     if batch is None or start is None:
         return None
-    lo, hi = int(start), int(start) + int(bctx.num_reqs)
+    lo, hi = int(start), int(start) + int(getattr(bctx, "num_reqs", 0))
     done = batch.num_computed_tokens_cpu[lo:hi]
     return bool((done < batch.num_prompt_tokens[lo:hi]).any())
 
@@ -145,14 +145,14 @@ def runner_shapes(
     ckpt_window: int,
     max_pages_per_seq: int,
 ) -> list[RunnerShape]:
-    """The runner input shapes a bucket is warmed up with (one graph each)."""
-    T, B = bucket.T, bucket.B
-    cols = max(T, max(1, ckpt_window))
-    if token_paddings and req_block_pairs:
-        pads = [p for p in token_paddings if p >= B]
-        tok = pads[0] if pads else token_paddings[-1]
-        return [RunnerShape(tok, r, k, cols) for r, k in req_block_pairs]
-    return [RunnerShape(B, B // T, max_pages_per_seq, cols)]
+    """The runner input shapes a bucket is warmed up with (one graph each):
+    `Bucket.runner_shapes`, which the library's warmup plan also uses."""
+    return bucket.runner_shapes(
+        token_paddings,
+        req_block_pairs,
+        ckpt_window=ckpt_window,
+        max_pages_per_seq=max_pages_per_seq,
+    )
 
 
 def _log_step_mix(name: str, summary: Any) -> None:
@@ -317,8 +317,9 @@ class StepRouting:
         ):
             self._pending = None
             return None
-        decision, fwd, _ = self._pending
-        self._pending = None
+        pending, self._pending = self._pending, None
+        assert pending is not None, "a routed step leaves its decision pending"
+        decision, fwd, _ = pending
         fwd = dataclasses.replace(fwd, steps=self._token_steps)
         return self.program.forward_tokens(decision, ctx, fwd)
 
@@ -331,8 +332,9 @@ class StepRouting:
         Always `(False, None)` inside `megakernel.adapter.suppressed(runner)`
         (dummy / precompile / profile runs), so those runs compile the stock
         graphs, and when `ctx.model_kwargs` is non-empty: the program doesn't
-        consume extra model inputs. The runner's stock forward passes none
-        today, so this only guards a runner that starts to.
+        consume extra model inputs. The runner passes them only on a model
+        adapter's path, which `check_runner_features` already declines at
+        startup (`model_adapter_unsupported`).
         """
         if is_suppressed(runner) or ctx.model_kwargs:
             self._pending = None

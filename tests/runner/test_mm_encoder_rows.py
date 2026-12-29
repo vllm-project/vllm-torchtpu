@@ -17,8 +17,11 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds, split_batch_output
-from vllm_torchtpu.runner.tpu_runner import _concat_mm_embeds
+from vllm_torchtpu.runner.mm_encoder_rows import (
+    EncoderEmbeds,
+    EncoderRows,
+    concat_embeds,
+)
 
 FIRST = torch.arange(24, dtype=torch.float32).reshape(6, 4)  # 2 items + pad
 SECOND = -torch.arange(12, dtype=torch.float32).reshape(3, 4)
@@ -26,10 +29,8 @@ THIRD = 100 + torch.arange(8, dtype=torch.float32).reshape(2, 4)
 
 
 def _items():
-    a, b = split_batch_output(FIRST, [3, 2])
-    (c,) = split_batch_output(SECOND, [3])
-    (d,) = split_batch_output(THIRD, [2])
-    return a, b, c, d
+    a, b = EncoderRows(FIRST, np.arange(3)), EncoderRows(FIRST, np.arange(3, 5))
+    return a, b, EncoderRows(SECOND, np.arange(3)), EncoderRows(THIRD, np.arange(2))
 
 
 def test_row_handles_read_back_their_rows():
@@ -54,13 +55,24 @@ def test_row_handles_gather_a_steps_tokens_at_the_bucket(order, window):
     parts = [items[name] for name in order]
     want = torch.cat([part.source[part.rows] for part in parts])[window]
     embeds = EncoderEmbeds(parts)[window]
-    got = embeds.gather(len(want) + 2, max_rows=16, upload=torch.clone)
+    uploads = []
+    got = embeds.gather(
+        len(want) + 2,
+        max_rows=16,
+        upload=lambda t: uploads.append(tuple(t.shape)) or t.clone(),
+    )
     assert len(embeds) == len(want) and got.shape == (len(want) + 2, 4)
     assert torch.equal(got[: len(want)], want)
+    # One output's indices span the token bucket; with several, each output's
+    # span `max_rows`, so their gathers never take the step's bucket.
+    num_sources = len({id(part.source) for part in embeds.parts})
+    assert uploads == (
+        [(len(want) + 2,)] if num_sources == 1 else [(16,)] * num_sources
+    )
 
 
 def test_mixed_row_handles_and_tensors_concatenate_in_order():
     a, _, c, _ = _items()
     loose = torch.full((2, 4), 7.0)
-    got = _concat_mm_embeds([a, loose, c], torch.clone)
+    got = concat_embeds([a, loose, c], torch.clone)
     assert torch.equal(got, torch.cat([FIRST[:3], loose, SECOND]))

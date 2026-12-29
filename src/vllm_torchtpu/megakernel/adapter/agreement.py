@@ -191,8 +191,13 @@ class DeclinedDriver:
     def reset_stats(self) -> None:
         self.step_mix_tracker.reset()
 
+    def hbm_reserve_bytes(self, runner: Any) -> int:
+        del runner
+        return 0  # no compiled programs or bind buffers
+
     def on_warmup_done(self, runner: Any) -> None:
         del runner
+        self.reset_stats()  # the warmups' synthetic steps aren't serving
 
     def try_greedy_tokens(self, runner: Any, ctx: StepContext) -> None:
         """No token step: the runner's `try_forward` path counts the step."""

@@ -65,12 +65,13 @@ from vllm_torchtpu.megakernel.core.ops import (
 )
 from vllm_torchtpu.megakernel.core.pool.config import resolved_max_pages_per_seq
 from vllm_torchtpu.megakernel.core.spec import SwitchSlot, combined_hf_param_shapes
+from vllm_torchtpu.megakernel.core.weights import JaxArrayOps, slice_alias_targets
 from vllm_torchtpu.megakernel.core.weights.logical import (
     resolve_spec_and_norms,
     switch_branch_for_layer,
 )
 from vllm_torchtpu.megakernel.core.weights.spec_inputs import (
-    pack_spec_logical_weights,
+    draw_hf_param,
     random_spec_inputs,
 )
 
@@ -154,6 +155,10 @@ _SYNTH_TINY = dataclasses.replace(
     _SynthModel.shrink(_SYNTH_DEFAULT_HF_CONFIG, periods=1), moe_tp=True
 )
 _SYNTH_TINY_EP = dataclasses.replace(_SYNTH_TINY, moe_tp=False)
+_SYNTH_COMPACT = dataclasses.replace(
+    _SYNTH_TINY, H=256, NH=4, NKV=2, KH=2, VH=4, I=256, IS=256, moe_tp=True
+)
+_SYNTH_COMPACT_EP = dataclasses.replace(_SYNTH_COMPACT, moe_tp=False)
 
 
 def _synth_layer_cache_decls(g: mk.ModelGeometry):
@@ -185,26 +190,14 @@ def _draw_synth_hf_weights(
     total_decls = 3 + sum(len(m.hf_params(g=geom)) for m, _ in active_mods)
     it = iter(jax.random.split(key, max(16, total_decls)))
 
-    def _draw(d: Any, lead: tuple[int, ...]) -> jax.Array:
-        hf_sh = d.shape if d.hf_shape is None else d.hf_shape
-        sh = (*lead, *hf_sh)
-        if d.transform.scale_for is not None:
-            return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
-        if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
-        mean = 0.0 if d.init is None else float(d.init.mean)
-        std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
-
     hf: dict[str, jax.Array] = {}
     for nm in (pre_n, post_n):
         if nm is not None:
             nd = nm.hf_params(g=geom)[0]
-            hf[nd.name] = _draw(nd, (L_,))
+            hf[nd.name] = draw_hf_param(next(it), nd, (L_,))
     if final_n is not None:
         fd = final_n.hf_params(g=geom)[0]
-        hf[fd.name] = _draw(fd, ())
+        hf[fd.name] = draw_hf_param(next(it), fd, ())
 
     split_sources: dict[tuple[str, str], jax.Array] = {}
     for mod, n_l in active_mods:
@@ -214,10 +207,10 @@ def _draw_synth_hf_weights(
             if d.transform.split_from is not None:
                 src_key = (mod.name, d.transform.split_from)
                 if src_key not in split_sources:
-                    split_sources[src_key] = _draw(d, (n_l,))
+                    split_sources[src_key] = draw_hf_param(next(it), d, (n_l,))
                 hf[d.name] = split_sources[src_key]
             else:
-                hf[d.name] = _draw(d, (n_l,))
+                hf[d.name] = draw_hf_param(next(it), d, (n_l,))
     return hf
 
 
@@ -299,7 +292,8 @@ def test_derive_pool_layout_from_module_cache_decls():
 
 def test_hf_params_transforms_and_vllm_aliases():
     """`hf_params` transforms, `load_logical_weights`, `load_hf`, and `VLLMAlias`."""
-    hf_cfg_tp = _make_mock_hf_config(_SYNTH_TINY)
+    g_c = _SYNTH_COMPACT
+    hf_cfg_tp = _make_mock_hf_config(g_c)
     in_norm_mod = Norm.bind("input_layernorm", zero_centered=True).resolve(hf_cfg_tp)
     post_norm_mod = Norm.bind("post_attention_layernorm", zero_centered=True).resolve(
         hf_cfg_tp
@@ -312,10 +306,10 @@ def test_hf_params_transforms_and_vllm_aliases():
 
     # Check HF checkpoint names, shapes, hf_shapes, and derived pads.
     gqa_by_name = {d.name: d for d in gqa_mod.hf_params("self_attn")}
-    assert gqa_by_name["qn"].shape == (_SYNTH_TINY.NH, _SYNTH_TINY.HD)
-    assert gqa_by_name["qn"].hf_shape == (_SYNTH_TINY.HD,)
-    assert gqa_by_name["kn"].shape == (_SYNTH_TINY.NKV, _SYNTH_TINY.HD)
-    assert gqa_by_name["kn"].hf_shape == (_SYNTH_TINY.HD,)
+    assert gqa_by_name["qn"].shape == (g_c.NH, g_c.HD)
+    assert gqa_by_name["qn"].hf_shape == (g_c.HD,)
+    assert gqa_by_name["kn"].shape == (g_c.NKV, g_c.HD)
+    assert gqa_by_name["kn"].hf_shape == (g_c.HD,)
     assert gqa_by_name["k_proj"].transform.transpose == (0, 2, 1)
 
     gdn_by_name = {d.name: d for d in gdn_mod.hf_params("linear_attn")}
@@ -356,7 +350,7 @@ def test_hf_params_transforms_and_vllm_aliases():
     assert set(moe_fused.keys()) == {"sh13", "sh13_s", "e13", "e13_s"}
 
     # Verify _draw_synth_hf_weights draws at d.hf_shape and emits only decl names.
-    hf_decl_only = _draw_synth_hf_weights(jax.random.PRNGKey(0), _SYNTH_TINY)
+    hf_decl_only = _draw_synth_hf_weights(jax.random.PRNGKey(0), g_c)
     expected_decl_names = {
         d.name
         for mod in (
@@ -371,53 +365,188 @@ def test_hf_params_transforms_and_vllm_aliases():
     }
     assert set(hf_decl_only) == expected_decl_names
     for d in gqa_mod.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.NATT, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.NATT, *d.hf_shape)
     for d in gdn_mod.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.NGDN, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.NGDN, *d.hf_shape)
     for d in moe_mod_tp.hf_params():
-        assert hf_decl_only[d.name].shape == (_SYNTH_TINY.L, *d.hf_shape)
+        assert hf_decl_only[d.name].shape == (g_c.L, *d.hf_shape)
+    del hf_decl_only
 
-    # Verify load_logical_weights + pack_logical_weights match load_hf bitwise
-    # across TP, EP, and EPLB geometries and stack_e=False/True.
+    # Verify `load_logical_weights` and `load_hf` against independent NumPy
+    # references built directly from `hf` across TP, EP, and EPLB geometries.
     ex_base = ExecSpec(R=2, B=2, T=1, ctx=2048)
-    g_eplb = dataclasses.replace(_SYNTH_TINY_EP, e_slots=72)
-    e_cores_eplb = mk.default_eplb_cores(g_eplb, ex_base.R)
+    R = ex_base.R
+    g_eplb = dataclasses.replace(_SYNTH_COMPACT_EP, e_slots=72)
+    er_eplb = g_eplb.ER(R)
+    p0 = list(range(0, er_eplb))
+    p1 = list(range(er_eplb, g_eplb.E))
+    # Non-default per-layer placement distinct on every layer.
+    e_cores_eplb = [
+        [
+            p0 + [er_eplb + ((7 * lyr + 3 * k + 5) % er_eplb) for k in range(8)],
+            p1 + [(11 * lyr + 5 * k + 2) % er_eplb for k in range(8)],
+        ]
+        for lyr in range(g_eplb.L)
+    ]
+    assert e_cores_eplb != mk.default_eplb_cores(g_eplb, R)
+
     for g_case, e_cores in (
-        (_SYNTH_TINY, None),
-        (_SYNTH_TINY_EP, None),
+        (_SYNTH_COMPACT, None),
+        (_SYNTH_COMPACT_EP, None),
         (g_eplb, e_cores_eplb),
     ):
         hf = _draw_synth_hf_weights(jax.random.PRNGKey(0), g_case)
         w_l = mk.load_logical_weights(
             _SynthModel, ex_base, hf, g=g_case, e_cores=e_cores
         )
-        ms, _, pre_n, post_n, final_n = resolve_spec_and_norms(
-            _SynthModel, ex_base, g=g_case
+        ms, _, _, _, _ = resolve_spec_and_norms(_SynthModel, ex_base, g=g_case)
+
+        # Independent NumPy references for `in_norm`, `sh13`, `sh2`, `e13`, `e2`.
+        exp_in_norm = np.asarray(hf["in_norm"], dtype=np.float32)
+        np.testing.assert_array_equal(
+            np.asarray(w_l["in_norm"], dtype=np.float32), exp_in_norm
         )
+
+        isr = g_case.IS // R
+        sh_gate_kn = np.transpose(
+            np.asarray(hf["sh_gate_proj"]).view(np.uint8), (0, 2, 1)
+        )
+        sh_up_kn = np.transpose(np.asarray(hf["sh_up_proj"]).view(np.uint8), (0, 2, 1))
+        exp_sh13 = np.stack(
+            [
+                np.concatenate(
+                    [
+                        sh_gate_kn[:, :, r * isr : (r + 1) * isr],
+                        sh_up_kn[:, :, r * isr : (r + 1) * isr],
+                    ],
+                    axis=-1,
+                )
+                for r in range(R)
+            ],
+            axis=0,
+        )
+        sh2_kn = np.transpose(np.asarray(hf["sh2"]).view(np.uint8), (0, 2, 1))
+        exp_sh2 = np.stack(
+            [sh2_kn[:, r * isr : (r + 1) * isr, :] for r in range(R)], axis=0
+        )
+        np.testing.assert_array_equal(np.asarray(w_l["sh13"]).view(np.uint8), exp_sh13)
+        np.testing.assert_array_equal(np.asarray(w_l["sh2"]).view(np.uint8), exp_sh2)
+
+        e_gate_kn = np.transpose(
+            np.asarray(hf["e_gate_proj"]).view(np.uint8), (0, 1, 3, 2)
+        )
+        e_up_kn = np.transpose(np.asarray(hf["e_up_proj"]).view(np.uint8), (0, 1, 3, 2))
+        e2_kn = np.transpose(np.asarray(hf["e2"]).view(np.uint8), (0, 1, 3, 2))
+        exp_ecopy: np.ndarray | None = None
+        if g_case.moe_tp:
+            ir = g_case.I // R
+            exp_e13 = np.stack(
+                [
+                    np.concatenate(
+                        [
+                            e_gate_kn[:, :, :, r * ir : (r + 1) * ir],
+                            e_up_kn[:, :, :, r * ir : (r + 1) * ir],
+                        ],
+                        axis=-1,
+                    )
+                    for r in range(R)
+                ],
+                axis=0,
+            )
+            exp_e2 = np.stack(
+                [e2_kn[:, :, r * ir : (r + 1) * ir, :] for r in range(R)], axis=0
+            )
+        elif e_cores is None:
+            er = g_case.ER(R)
+            e13_full = np.concatenate([e_gate_kn, e_up_kn], axis=-1)
+            exp_e13 = np.stack(
+                [e13_full[:, r * er : (r + 1) * er] for r in range(R)], axis=0
+            )
+            exp_e2 = np.stack(
+                [e2_kn[:, r * er : (r + 1) * er] for r in range(R)], axis=0
+            )
+        else:
+            e13_full = np.concatenate([e_gate_kn, e_up_kn], axis=-1)
+            e13_s_full = np.concatenate(
+                [
+                    np.asarray(hf["e_gate_proj_s"], dtype=np.float32),
+                    np.asarray(hf["e_up_proj_s"], dtype=np.float32),
+                ],
+                axis=-1,
+            )
+            idx_np = np.asarray(e_cores, dtype=np.int32)
+            l_idx = np.arange(g_case.L, dtype=np.int32)[:, None, None]
+            exp_e13 = np.transpose(e13_full[l_idx, idx_np], (1, 0, 2, 3, 4))
+            exp_e2 = np.transpose(e2_kn[l_idx, idx_np], (1, 0, 2, 3, 4))
+            exp_e13_s = np.transpose(e13_s_full[l_idx, idx_np], (1, 0, 2, 3))
+            np.testing.assert_array_equal(
+                np.asarray(w_l["e13_s"], dtype=np.float32), exp_e13_s
+            )
+            assert w_l["e_cores"] == e_cores
+            exp_ecopy = np.asarray(
+                [
+                    planner.encode_ecopy(
+                        g_case.E, g_case.ER(R), g_case.EW(R), False, e_cores[lyr]
+                    )
+                    for lyr in range(g_case.L)
+                ],
+                dtype=np.float32,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(w_l["ecopy"], dtype=np.float32), exp_ecopy
+            )
+        np.testing.assert_array_equal(np.asarray(w_l["e13"]).view(np.uint8), exp_e13)
+        np.testing.assert_array_equal(np.asarray(w_l["e2"]).view(np.uint8), exp_e2)
+
+        # Verify `load_hf` packs those same reference bytes for `stack_e=False/True`.
         for stack_e in (False, True):
             ex_c = mk.fit_default_tiles(
                 ms, dataclasses.replace(ex_base, stack_e=stack_e)
             )
             w_mk = mk.load_hf(_SynthModel, ex_c, hf, g=g_case, e_cores=e_cores)
-            w_mk_direct = pack_spec_logical_weights(
-                ms, ex_c, w_l, pre_norm=pre_n, post_norm=post_n, final_norm=final_n
-            )
             p = planner.plan(ms, ex_c)
             assert set(w_mk.keys()) == set(p.w_names)
-            for k in p.w_names:
-                v_a, v_b = w_mk[k], w_mk_direct[k]
-                if isinstance(v_a, tuple):
-                    assert len(v_a) == len(v_b)
-                    for xa, xb in zip(v_a, v_b):
+            for name, ref in (
+                ("sh13", exp_sh13),
+                ("sh2", exp_sh2),
+                ("e13", exp_e13),
+                ("e2", exp_e2),
+            ):
+                actual = w_mk[name]
+                tiled = ref.reshape(
+                    *ref.shape[:-2], p.nt[name], p.tk[name], ref.shape[-1]
+                )
+                if not stack_e and name in ("e13", "e2"):
+                    assert isinstance(actual, tuple) and len(actual) == g_case.L
+                    for lyr, layer in enumerate(actual):
                         np.testing.assert_array_equal(
-                            np.asarray(xa).view(np.uint8),
-                            np.asarray(xb).view(np.uint8),
+                            np.asarray(layer).view(np.uint8), tiled[:, lyr]
                         )
                 else:
                     np.testing.assert_array_equal(
-                        np.asarray(v_a).view(np.uint8),
-                        np.asarray(v_b).view(np.uint8),
+                        np.asarray(actual).view(np.uint8), tiled
                     )
+            sm_np = np.asarray(w_mk["smalls"], dtype=np.float32)
+            in_o, in_w = p.smalls_layout["in_norm"]
+            for r in range(R):
+                np.testing.assert_array_equal(
+                    sm_np[r, :, 0, in_o : in_o + in_w], exp_in_norm
+                )
+                if exp_ecopy is not None:
+                    ec_o, ec_w = p.smalls_layout["ecopy"]
+                    np.testing.assert_array_equal(
+                        sm_np[r, :, 0, ec_o : ec_o + ec_w], exp_ecopy
+                    )
+            del w_mk
+        ex_mt = mk.fit_default_tiles(ms, dataclasses.replace(ex_base, stack_e=True))
+        w_mk_mt = mk.load_hf(
+            _SynthModel, ex_mt, hf, g=g_case, e_cores=e_cores, merged_tiles=True
+        )
+        assert w_mk_mt["sh13"].shape == exp_sh13.shape
+        np.testing.assert_array_equal(
+            np.asarray(w_mk_mt["sh13"]).view(np.uint8), exp_sh13
+        )
+        del hf, w_l, w_mk_mt
 
     # Verify apply_hf_transforms rejects wrong shapes and unsupported transform fields.
     q_decl = gqa_by_name["q_proj"]
@@ -730,7 +859,7 @@ class _SingleLayerGDNGeometry(mk.ModelGeometry):
 @pytest.mark.parametrize("T", [1, 2])
 def test_gqa_module_reference_matches_kernel_make_step_cpu(T: int, paged_kv: bool):
     """`GQAModule.reference` matches `kernel.make_step` on a 1-module GQA model."""
-    g = dataclasses.replace(_SYNTH_TINY, L=1, att_every=1)
+    g = dataclasses.replace(_SYNTH_COMPACT, L=1, att_every=1)
     cache_cfg = (
         CacheExec(paged_kv=True, num_pages=64)
         if paged_kv
@@ -826,26 +955,26 @@ def test_gdn_module_reference_matches_kernel_make_step_cpu(T: int):
     ex = ExecSpec(R=2, B=2, T=T, ctx=128, interpret=True, tiles=_TINY_STEP_TILES)
     mesh = _cpu_mesh(ex.R)
 
-    spec_full = _SynthModel.to_model_spec(_SYNTH_TINY, R=ex.R)
+    spec_full = _SynthModel.to_model_spec(_SYNTH_COMPACT, R=ex.R)
     pos, hid_l, w_l4, st_l4 = random_spec_inputs(
         jax.random.PRNGKey(20 + T), spec_full, ex
     )
     g = _SingleLayerGDNGeometry(
         L=1,
         att_every=2,
-        H=_SYNTH_TINY.H,
-        NH=_SYNTH_TINY.NH,
-        NKV=_SYNTH_TINY.NKV,
-        HD=_SYNTH_TINY.HD,
-        ROT=_SYNTH_TINY.ROT,
-        KH=_SYNTH_TINY.KH,
-        VH=_SYNTH_TINY.VH,
-        KD=_SYNTH_TINY.KD,
-        VD=_SYNTH_TINY.VD,
-        E=_SYNTH_TINY.E,
-        TOPK=_SYNTH_TINY.TOPK,
-        I=_SYNTH_TINY.I,
-        IS=_SYNTH_TINY.IS,
+        H=_SYNTH_COMPACT.H,
+        NH=_SYNTH_COMPACT.NH,
+        NKV=_SYNTH_COMPACT.NKV,
+        HD=_SYNTH_COMPACT.HD,
+        ROT=_SYNTH_COMPACT.ROT,
+        KH=_SYNTH_COMPACT.KH,
+        VH=_SYNTH_COMPACT.VH,
+        KD=_SYNTH_COMPACT.KD,
+        VD=_SYNTH_COMPACT.VD,
+        E=_SYNTH_COMPACT.E,
+        TOPK=_SYNTH_COMPACT.TOPK,
+        I=_SYNTH_COMPACT.I,
+        IS=_SYNTH_COMPACT.IS,
     )
     w_l: dict[str, Any] = {
         "in_norm": w_l4["in_norm"][:1],
@@ -919,7 +1048,7 @@ def test_gdn_module_reference_matches_kernel_make_step_cpu(T: int):
 @pytest.mark.parametrize("moe_tp", [True, False])
 def test_moe_module_reference_matches_kernel_make_step_cpu(moe_tp: bool):
     """`MoEModule.reference` matches `kernel.make_step` on a 1-module MoE model."""
-    g = dataclasses.replace(_SYNTH_TINY, L=1, att_every=1, moe_tp=moe_tp)
+    g = dataclasses.replace(_SYNTH_COMPACT, L=1, att_every=1, moe_tp=moe_tp)
     ex = ExecSpec(R=2, B=2, T=1, ctx=128, interpret=True, tiles=_TINY_STEP_TILES)
     mesh = _cpu_mesh(ex.R)
 
@@ -968,13 +1097,8 @@ def test_moe_module_reference_matches_kernel_make_step_cpu(moe_tp: bool):
 
 def test_slice_alias_targets_jax_array_ops_and_loader_validations():
     """Unit test `slice_alias_targets` (`JaxArrayOps`) and loader validations."""
-    from vllm_torchtpu.megakernel.core.weights import (
-        JaxArrayOps,
-        slice_alias_targets,
-    )
-
     ops = JaxArrayOps()
-    g = _SYNTH_TINY
+    g = _SYNTH_COMPACT
     ex = ExecSpec(R=2, B=2, T=1, ctx=128)
     moe_decls = {d.name: d for d in MoEModule(geometry=g).hf_params("mlp")}
     gdn_decls = {d.name: d for d in GDNModule(geometry=g).hf_params("linear_attn")}
@@ -1090,6 +1214,7 @@ def test_slice_alias_targets_jax_array_ops_and_loader_validations():
     hf_bad = dict(hf_valid, sh2=jnp.zeros((g.L, g.H * g.IS, 1), dtype=FP8))
     with pytest.raises(ValueError, match="trailing shape"):
         mk.load_logical_weights(_SynthModel, ex, hf_bad, g=g)
+    del hf_valid, hf_bad
 
     # Transposed 2D hf_shape (L, H, IS) on sh2 (shape=(IS, H), transpose=(1, 0)) works
     g_rect = dataclasses.replace(g, IS=512)
@@ -1105,9 +1230,10 @@ def test_slice_alias_targets_jax_array_ops_and_loader_validations():
         np.asarray(w_l_trans["sh2"]).view(np.uint8),
         np.asarray(w_l_canon["sh2"]).view(np.uint8),
     )
+    del hf_rect, sh2_kn, w_l_trans, w_l_canon
 
     # 6. EPLB branch validates expert dtype/shape
-    g_eplb = dataclasses.replace(_SYNTH_TINY_EP, e_slots=72)
+    g_eplb = dataclasses.replace(_SYNTH_COMPACT_EP, e_slots=72)
     hf_ep = _draw_synth_hf_weights(jax.random.PRNGKey(4), g_eplb)
     with pytest.raises(ValueError, match="dtype"):
         mk.load_logical_weights(

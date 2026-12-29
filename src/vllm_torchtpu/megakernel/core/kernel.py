@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,7 @@ from jax.sharding import PartitionSpec as P
 
 from . import token_io as tio_mod
 from .collectives import AllReduceRing
+from .dma import pool_alias
 from .dma.stream import TwoRing
 from .dma.vmem import CorePlan, build_scratch, fit_default_tiles
 from .errors import MegakernelConfigError
@@ -42,6 +44,7 @@ from .planner import (
 from .pool.config import POOL_STATE_NAME, cache_exec
 from .spec import ModelSpec, SwitchSlot
 
+logger = logging.getLogger(__name__)
 ABLATIONS = ("dense", "experts", "kv", "gdn_state", "attn", "gdn", "comm")
 
 
@@ -68,6 +71,7 @@ class KernelContext:
     sc: Any
     norm_x: Any = None
     raw_refs: Any = None
+    xlayer_prefetch: Any = None
     rope_pos: Any = None  # SMEM `[B]` RoPE positions (token step I/O)
 
     def module_params(self, name: str) -> Any:
@@ -97,6 +101,11 @@ class KernelContext:
             self.norm_x = x
 
 
+def is_tupled_weight(wsh_entry: Any) -> bool:
+    """Return True if a `wshape[k]` entry describes a per-layer weight tuple."""
+    return isinstance(wsh_entry, tuple) and hasattr(wsh_entry[0], "shape")
+
+
 def build(
     model_spec: ModelSpec,
     ex: ExecSpec,
@@ -107,8 +116,7 @@ def build(
     (`vmem.fit_default_tiles`); `info["exec"]` is the `ExecSpec` actually built.
     """
     g = model_spec.config
-    if hasattr(g, "check"):
-        g.check(ex)
+    g.check(ex)
     ex = fit_default_tiles(model_spec, ex)
     skip = ex.skip
     assert set(skip) <= set(ABLATIONS), skip
@@ -138,6 +146,27 @@ def build(
     x_names = [x.name for x in extras]
     tio = tio_mod.token_io(ex)
 
+    # `tiles.hbm_io` needs output rows == activation rows (no zero tail to write).
+    if tiles.hbm_io and ex.MB != ex.M:
+        raise MegakernelConfigError(
+            f"Tiles.hbm_io=True requires MB == M, got MB={ex.MB}, M={ex.M}"
+        )
+    if tiles.io_chunk < 0:
+        raise MegakernelConfigError(
+            f"Tiles.io_chunk must be non-negative, got {tiles.io_chunk}"
+        )
+    if tiles.io_chunk and ex.MB % tiles.io_chunk != 0:
+        logger.warning(
+            "Tiles.io_chunk=%d does not divide MB=%d; falling back to io_chunk=%d",
+            tiles.io_chunk,
+            ex.MB,
+            ex.MB,
+        )
+        io_c = ex.MB
+    else:
+        io_c = tiles.io_chunk or ex.MB
+    io_chunks = [(r0, io_c) for r0 in range(0, ex.MB, io_c)]
+
     def kernel(*refs):
         pos_ref, hid_ref = refs[:2]
         W = dict(zip(w_names, refs[2 : 2 + n_w]))
@@ -145,16 +174,20 @@ def build(
         k_ = 2 + n_w + n_s
         extra = dict(zip(x_names, refs[k_ : k_ + len(x_names)]))
         k_ += len(x_names)
+        seq_ref = None
         if tio is not None:
             seq_ref = refs[k_]
             k_ += 1
         O = dict(zip(o_names, refs[k_ : k_ + len(o_names)]))  # noqa: E741
         out_ref = O[o_names[0]]
         scr = dict(zip(s_names, refs[k_ + len(o_names) :]))
+        for _aname, _pkey, _roff, _nr, _ash, _adt in core_plan.scratch_aliases:
+            scr[_aname] = pool_alias.view(scr[_pkey].at[pl.ds(_roff, _nr)], _ash, _adt)
+        # The step tensors as the runner passes them; the modules read the
+        # staged KV indices and page-table rows.
+        tio_refs = None
         if tio is not None:
-            # The step tensors as the runner passes them; the modules read the
-            # staged KV indices and page-table rows.
-            ids_ref, posn_ref, bt_ref = pos_ref, hid_ref, ST["page_table"]
+            tio_refs = (pos_ref, hid_ref, ST["page_table"], seq_ref)
             pos_ref, ST["page_table"] = scr["tio_kv"], scr["tio_pt"]
         pool_key = POOL_STATE_NAME
         raw_refs = (
@@ -169,6 +202,43 @@ def build(
 
         stream = TwoRing(sp, W, scr, interpret=bool(ex.interpret), skip=skip, sc=sc)
         comm = AllReduceRing(cp, scr, me, skip=skip, sc=sc)
+        xlayer_on = (
+            bool(tiles.xlayer_prefetch)
+            and g.L > 1
+            and not skip
+            and any(
+                m.emits_xlayer_prefetch
+                for sl in model_spec.layer_type.slots
+                for m in (sl.active_branches if isinstance(sl, SwitchSlot) else (sl,))
+            )
+        )
+
+        def _xlayer_prefetch(_caller_ctx: Any, l: Any) -> None:  # noqa: E741
+            slot0 = model_spec.layer_type.slots[0]
+
+            @pl.when(l + 1 < g.L)
+            def _():
+                nl = l + 1
+                with sc("xlayer_prefetch", 2):
+                    if isinstance(slot0, SwitchSlot):
+                        active = slot0.active_branches
+                        if len(active) == 1:
+                            active[0].prefetch_next_for(ctx, nl)
+                        elif len(active) == 2:
+                            c0 = slot0.active_counts[0]
+                            is_b1 = (nl % slot0.period) >= c0
+                            b0, b1 = active[0], active[1]
+
+                            @pl.when(is_b1)
+                            def _():
+                                b1.prefetch_next_for(ctx, nl)
+
+                            @pl.when(jnp.logical_not(is_b1))
+                            def _():
+                                b0.prefetch_next_for(ctx, nl)
+                    else:
+                        slot0.prefetch_next_for(ctx, nl)
+
         ctx = KernelContext(
             g=g,
             ex=ex,
@@ -188,6 +258,7 @@ def build(
             skip=skip,
             sc=sc,
             raw_refs=raw_refs,
+            xlayer_prefetch=_xlayer_prefetch if xlayer_on else None,
             rope_pos=scr["tio_rpos"] if tio is not None else None,
         )
 
@@ -219,6 +290,9 @@ def build(
                     m.on_layer_start(ctx, l, slot)
 
             stream.begin_layer(l)
+            # With one AR slot per layer, alternate slots by layer parity so
+            # layer l+1's remote copy cannot overwrite a peer's recv buffer
+            # while that peer is still reading layer l.
             ar_parity = (
                 sum(1 for a in p.slot_ar_index if a is not None) == 1
                 and ex.R > 1
@@ -277,7 +351,8 @@ def build(
 
         # ------------------------------ step prologue ------------------------------
         if tio is not None:
-            tio_mod.stage_inputs(ctx, ids_ref, posn_ref, bt_ref, seq_ref)
+            assert tio_refs is not None
+            tio_mod.stage_inputs(ctx, *tio_refs)
 
             def _issue_head(j, bank):
                 pltpu.make_async_copy(
@@ -313,7 +388,24 @@ def build(
             # write slot 1 again before every rank has read this one.
             tio_mod.embed(ctx, W[tio_mod.EMBED_WEIGHT], ar_slot=1)
         else:
-            scr["res"][...] = jnp.where(live, hid_ref[: ex.MB].astype(F32), 0.0)
+            if tiles.hbm_io:
+                # Hidden input in HBM: stage through `xb` (free until layer 0).
+                hio = pltpu.make_async_copy(
+                    hid_ref.at[pl.ds(0, ex.MB)], scr["xb"], scr["hio_sem"]
+                )
+                hio.start()
+                hio.wait()
+                hid_src = scr["xb"]
+            else:
+                hid_src = hid_ref
+            if tiles.io_chunk:
+                for r0, c in io_chunks:
+                    rows = lax.broadcasted_iota(I32, (c, 1), 0) + r0
+                    scr["res"][r0 : r0 + c] = jnp.where(
+                        rows < ex.B, hid_src[r0 : r0 + c].astype(F32), 0.0
+                    )
+            else:
+                scr["res"][...] = jnp.where(live, hid_src[: ex.MB].astype(F32), 0.0)
         scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
         for m in modules:
             with mod_sc(m, "init_buffers"):
@@ -330,17 +422,31 @@ def build(
         fn_cp = pltpu.make_async_copy(W["final_norm"], scr["fn"], scr["fn_sem"])
         fn_cp.start()
         fn_cp.wait()
-        normed = rmsnorm(
-            scr["res"][...],
-            scr["fn"][...],
-            g.eps,
-            zero_centered=bool(g.zero_centered_norm),
-        ).astype(BF16)
         if tio is not None:
+            normed = rmsnorm(
+                scr["res"][...],
+                scr["fn"][...],
+                g.eps,
+                zero_centered=bool(g.zero_centered_norm),
+            ).astype(BF16)
             tio_mod.head(ctx, normed, out_ref)
             return
-        out_ref[: ex.MB] = normed
-        if ex.MB < ex.M:
+        # hbm_io: final norm goes to `xb` (free after module epilogues), then one DMA.
+        dst = scr["xb"] if tiles.hbm_io else out_ref
+        for r0, c in io_chunks:
+            dst[r0 : r0 + c] = rmsnorm(
+                scr["res"][r0 : r0 + c],
+                scr["fn"][...],
+                g.eps,
+                zero_centered=bool(g.zero_centered_norm),
+            ).astype(BF16)
+        if tiles.hbm_io:
+            hio = pltpu.make_async_copy(
+                scr["xb"], out_ref.at[pl.ds(0, ex.MB)], scr["hio_sem"]
+            )
+            hio.start()
+            hio.wait()
+        elif ex.MB < ex.M:
             out_ref[ex.MB :] = jnp.zeros((ex.M - ex.MB, g.H), BF16)
 
     wsh = weight_shapes(model_spec, ex, p)
@@ -356,7 +462,7 @@ def build(
 
     w_specs = [
         tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in wsh[k])
-        if isinstance(wsh[k], tuple) and hasattr(wsh[k][0], "shape")
+        if is_tupled_weight(wsh[k])
         else pl.BlockSpec(memory_space=pltpu.HBM)
         for k in w_names
     ]
@@ -376,12 +482,13 @@ def build(
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     # Token step I/O: `(input_ids, positions, ..., block_tables, ..., seq_lens)`
     # as the runner holds them, read in-kernel (`token_io.stage_inputs`).
+    io_space = pltpu.HBM if tiles.hbm_io else pltpu.VMEM
     head_specs = (
         [hbm, hbm]
         if tio is not None
         else [
             pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=io_space),
         ]
     )
     in_specs = (
@@ -398,7 +505,7 @@ def build(
         for k in o_names
     ]
     out_specs = [
-        pl.BlockSpec(memory_space=pltpu.SMEM if tio is not None else pltpu.VMEM)
+        pl.BlockSpec(memory_space=pltpu.SMEM if tio is not None else io_space)
         if k == o_names[0]
         else tuple(
             pl.BlockSpec(memory_space=_mem_space(p.output_decls[k].memory_space))
@@ -409,12 +516,7 @@ def build(
         for k in o_names
     ]
 
-    n_w_leaves = sum(
-        len(wsh[k])
-        if (isinstance(wsh[k], tuple) and hasattr(wsh[k][0], "shape"))
-        else 1
-        for k in w_names
-    )
+    n_w_leaves = sum(len(wsh[k]) if is_tupled_weight(wsh[k]) else 1 for k in w_names)
     pool_key = POOL_STATE_NAME
     aliases: dict[int, int] = {}
     if (
@@ -435,16 +537,24 @@ def build(
         for a_i in range(n_raw):
             aliases[2 + n_w_leaves + raw_s_offset + a_i] = raw_o_offset + a_i
     elif tiles.inplace:
-        assert ex.R == 1, (
-            "tiles.inplace cannot alias rw states inside a communicating "
-            "R > 1 pallas_call"
-        )
+        if ex.R > 1:
+            raise MegakernelConfigError(
+                "tiles.inplace cannot alias rw states inside a communicating "
+                f"R > 1 pallas_call (got R={ex.R})"
+            )
         s_leaf_offset = 0
         for k in st_names:
             st = p.state_decls[k]
             n_s_leaves = len(ssh[k]) if st.tupled else 1
             if st.access == "rw" and k in o_names:
-                aliases[2 + n_w_leaves + s_leaf_offset] = o_names.index(k)
+                o_leaf_offset = sum(
+                    len(osh[ok])
+                    if (ok != o_names[0] and p.output_decls[ok].tupled)
+                    else 1
+                    for ok in o_names[: o_names.index(k)]
+                )
+                for a_i in range(n_s_leaves):
+                    aliases[2 + n_w_leaves + s_leaf_offset + a_i] = o_leaf_offset + a_i
             s_leaf_offset += n_s_leaves
 
     coll_id = 0 if ex.R > 1 else None
@@ -489,6 +599,7 @@ def build(
         "wshape": wsh,
         "sshape": ssh,
         "oshape": osh,
+        "input_output_aliases": dict(aliases),
     }
     return call, info
 
@@ -499,12 +610,8 @@ def fold(x):
 
 
 def unfold(x, R: int):
+    """`[R * N0, ...] -> [R, N0, ...]`: inverse of `fold` across `R` ranks."""
     return x.reshape((R, x.shape[0] // R) + x.shape[1:])
-
-
-def is_tupled_weight(wsh_entry: Any) -> bool:
-    """Return True if a `wshape[k]` entry describes a per-layer weight tuple."""
-    return isinstance(wsh_entry, tuple) and hasattr(wsh_entry[0], "shape")
 
 
 def target_weight_shape(wsh_entry: Any) -> tuple[int, ...]:
@@ -524,9 +631,12 @@ def unpack_local_weight(
     """Unpack a shard_map-local weight shard to `target_sh`, validating its shape.
 
     With `allow_merged_tiles`, a rank-3+ weight may also arrive with its two
-    tile dims merged (`[..., nt * tk, N]`) and is reshaped here, a free XLA
-    bitcast: torch_tpu passes rank-3 operands as they are but re-lays out
-    rank-4 bf16 operands in an `execute_as_strided` program on every call.
+    tile dims merged (`[..., nt * tk, N]`) and is reshaped here. For planned
+    tiled weights, `planner.k_tile` forces `tk` to a multiple of 128 — a
+    multiple of the TPU HBM sublane tile (8 for f32, 8/16 for bf16, 32 for
+    fp8) — so XLA:TPU lowers the reshape to a zero-copy `bitcast`; torch_tpu
+    passes rank-3 operands as they are but re-lays out rank-4 bf16 operands in
+    an `execute_as_strided` program on every call.
     """
     if x.shape == (1, *target_sh):
         return x[0]
@@ -606,7 +716,16 @@ def make_step(
         raw_outs = dict(zip(o_names[1:], out_vals[1:]))
         new_states = {k: v for k, v in states.items() if _is_mutable_state(k)}
         for m in modules:
-            new_states.update(m.host_update_states(g, ex, pos, new_states, raw_outs))
+            upd = m.host_update_states(g, ex, pos, new_states, raw_outs)
+            if "kv" in ex.skip:
+                upd = {k: v for k, v in upd.items() if k not in ("kc", "vc")}
+            if "gdn_state" in ex.skip:
+                upd = {
+                    k: v
+                    for k, v in upd.items()
+                    if k not in ("conv", "rec", "conv_ckpt", "rec_ckpt")
+                }
+            new_states.update(upd)
         return hid, new_states
 
     def _is_mutable_state(k: str) -> bool:

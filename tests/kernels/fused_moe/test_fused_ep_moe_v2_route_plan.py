@@ -45,6 +45,8 @@ from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, layer, route_plan  # noqa: E402
 
+pytestmark = pytest.mark.nightly
+
 # (ep, g_local, t_local, topk)
 GEOMETRIES = [
     pytest.param(32, 24, 16, 10, id="ep32_g24_t16"),

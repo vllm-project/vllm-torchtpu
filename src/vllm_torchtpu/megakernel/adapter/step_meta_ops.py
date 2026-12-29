@@ -22,10 +22,6 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
-from vllm_torchtpu.megakernel.core.runtime.step_meta import (
-    check_ckpt_write_cols_distinct,
-)
-
 
 class TorchStepMetaOps:
     """`StepMetaOps` primitives over `torch.Tensor` (Dynamo `fullgraph=True` safe)."""
@@ -62,13 +58,10 @@ class TorchStepMetaOps:
         return torch.zeros(shape, dtype=torch.int32, device=like.device)
 
     def zeros_like_i32(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.zeros_like(x)
+        return torch.zeros_like(x, dtype=torch.int32)
 
-    def arange_i32(self, start: int, stop: int, *, like: torch.Tensor) -> torch.Tensor:
-        return torch.arange(start, stop, dtype=torch.int32, device=like.device)
-
-    def clip(self, x: torch.Tensor, lo: int, hi: int | None = None) -> torch.Tensor:
-        return x.clamp(min=lo) if hi is None else x.to(torch.long).clamp(min=lo, max=hi)
+    def clip(self, x: torch.Tensor, lo: int, hi: int) -> torch.Tensor:
+        return x.to(torch.long).clamp(min=lo, max=hi)
 
     def take_1d(self, table_1d: torch.Tensor, idx_1d: torch.Tensor) -> torch.Tensor:
         return table_1d[idx_1d].to(torch.int32)
@@ -78,11 +71,8 @@ class TorchStepMetaOps:
     ) -> torch.Tensor:
         return table_2d.gather(1, col_idx_1d.unsqueeze(1))
 
-    def expand_1d_to_2d(
-        self, x_1d: torch.Tensor, cols: int, *, contiguous: bool = True
-    ) -> torch.Tensor:
-        out = x_1d.unsqueeze(1).expand(x_1d.shape[0], cols)
-        return out.contiguous() if contiguous else out
+    def expand_1d_to_2d(self, x_1d: torch.Tensor, cols: int) -> torch.Tensor:
+        return x_1d.unsqueeze(1).expand(x_1d.shape[0], cols)
 
     def concat_cols(self, col0: torch.Tensor, col1: torch.Tensor) -> torch.Tensor:
         return torch.cat([col0, col1], dim=1)
@@ -103,11 +93,6 @@ class TorchStepMetaOps:
 
     def logical_and(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return a & b
-
-    def check_distinct_cols_2d(self, ckpt_g: torch.Tensor, T: int) -> None:
-        if torch.compiler.is_compiling() or ckpt_g.device.type != "cpu":
-            return
-        check_ckpt_write_cols_distinct(ckpt_g, T)
 
 
 __all__ = ["TorchStepMetaOps"]

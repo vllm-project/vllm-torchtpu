@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The runtime config parser and per-bucket `ExecSpec` setup: profile
+"""The runtime options parser and per-bucket `ExecSpec` setup: profile
 resolution (the profile registry) and the cache-planner decisions per bucket.
 The bucket lists and `BucketPolicy` are in `policy`.
 """
@@ -19,29 +19,35 @@ The bucket lists and `BucketPolicy` are in `policy`.
 from __future__ import annotations
 
 import dataclasses
-import json
 from collections.abc import Mapping
 from typing import Any
 
 from ..cache import should_fuse_pool_io, should_use_pool_gather
+from ..cache_common import require_pool_backend
 from ..exec_spec import ExecSpec
 from ..modules.gqa import GQAModule, GQATunables
-from ..pool.config import with_cache
+from ..pool.config import FUSED_POOL_IO_MAX_B, FUSED_POOL_IO_MIN_B_HI, with_cache
 from ..profile import Profile, get_profile, model_default_profile
 from ..spec import ModelSpec
-from .policy import (
-    _FALSE_STRS,
+from ._parsing import _parse_bucket_list
+from .constants import (
     DEFAULT_BUCKETS,
     DEFAULT_VERIFY_BUCKETS,
-    _need,
-    parse_mk_buckets,
-    parse_mk_verify_buckets,
+    FALSE_STRS,
+    MAX_BUCKET_ROWS,
+    MIN_VERIFY_TOKENS,
 )
+from .policy import parse_mk_buckets
 
 _TRUE_STRS = ("1", "true", "yes", "on")
-DEFAULT_FUSED_POOL_IO_MAX_B: int = 24
-DEFAULT_FUSED_POOL_IO_MIN_B_HI: int = 56
-_SPLIT_STRS = (*_FALSE_STRS, "split", "3stage")
+DEFAULT_FUSED_POOL_IO_MAX_B: int = FUSED_POOL_IO_MAX_B
+DEFAULT_FUSED_POOL_IO_MIN_B_HI: int = FUSED_POOL_IO_MIN_B_HI
+_SPLIT_STRS = (*FALSE_STRS, "split", "3stage")
+
+
+def _need(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(f"Megakernel: {msg}")
 
 
 def _parse_bool(val: Any) -> bool:
@@ -49,9 +55,9 @@ def _parse_bool(val: Any) -> bool:
     if isinstance(val, (bool, int, float)):
         return bool(val)
     s = str(val).strip().lower()
-    if s in _TRUE_STRS or s in _FALSE_STRS:
+    if s in _TRUE_STRS or s in FALSE_STRS:
         return s in _TRUE_STRS
-    raise ValueError(f"MegakernelDriver: invalid boolean value {val!r}")
+    raise ValueError(f"Megakernel: invalid boolean value {val!r}")
 
 
 def _parse_tri_flag(val: Any, *, true_extra: str, name: str) -> bool | str:
@@ -63,7 +69,29 @@ def _parse_tri_flag(val: Any, *, true_extra: str, name: str) -> bool | str:
     if s in (*_TRUE_STRS, true_extra) or s in _SPLIT_STRS:
         return s in (*_TRUE_STRS, true_extra)
     raise ValueError(
-        f"MegakernelDriver: invalid {name}={val!r}; expected 'auto', 'true', or 'false'"
+        f"Megakernel: invalid {name}={val!r}; expected 'auto', 'true', or 'false'"
+    )
+
+
+def _parse_int(val: Any, name: str) -> int:
+    # A JSON bool or float is rejected like the string "4.5" is.
+    if isinstance(val, (bool, float)):
+        raise ValueError(f"Megakernel: invalid {name}={val!r}; expected an integer")
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Megakernel: invalid {name}={val!r}; expected an integer"
+        ) from None
+
+
+def _parse_verify_rows(val: Any) -> tuple[int, ...]:
+    """Verify bucket rows, range-checked only: `BucketPolicy.resolve` checks
+    them against the program's verify widths (`verify_tokens`)."""
+    return _parse_bucket_list(
+        val,
+        valid_fn=lambda b: MIN_VERIFY_TOKENS <= b <= MAX_BUCKET_ROWS,
+        label="verify_buckets",
     )
 
 
@@ -74,8 +102,6 @@ def _parse_fused_pool_io(val: Any) -> bool | str:
 
 def _parse_pool_gather(val: Any) -> bool | str:
     """Parse `pool_gather` to `True`, `False`, or `'auto'` (empty string: off)."""
-    if val is None:
-        return "auto"
     return _parse_tri_flag(val, true_extra="gpr", name="pool_gather")
 
 
@@ -85,7 +111,7 @@ def _apply_profile_defaults(cfg: dict[str, Any], explicit: set[str]) -> None:
     try:
         prof = get_profile(cfg["profile"])
     except KeyError as exc:
-        raise ValueError(f"MegakernelDriver: {exc.args[0]}") from None
+        raise ValueError(f"Megakernel: {exc.args[0]}") from None
     cfg["profile"] = prof.name
     for k in ("fused_pool_io", "fused_pool_io_max_b", "fused_pool_io_min_b_hi"):
         if k not in explicit:
@@ -96,11 +122,23 @@ def _apply_profile_defaults(cfg: dict[str, Any], explicit: set[str]) -> None:
     if not cfg["buckets_explicit"] and prof.buckets is not None:
         cfg["buckets"] = parse_mk_buckets(prof.buckets)
     if not cfg["verify_buckets_explicit"] and prof.verify_buckets is not None:
-        cfg["verify_buckets"] = parse_mk_verify_buckets(prof.verify_buckets)
+        cfg["verify_buckets"] = _parse_verify_rows(prof.verify_buckets)
 
 
-_DEFAULT_CFG: dict[str, Any] = {
-    "enabled": False,
+RUNTIME_OPTION_KEYS = frozenset(
+    {
+        "profile",
+        "mode",
+        "buckets",
+        "verify_buckets",
+        "fused_pool_io",
+        "fused_pool_io_max_b",
+        "fused_pool_io_min_b_hi",
+        "pool_gather",
+        "compile_hlo_check",
+    }
+)
+_DEFAULT_OPTIONS: dict[str, Any] = {
     "mode": "",
     "profile": None,
     "buckets": DEFAULT_BUCKETS,
@@ -111,75 +149,49 @@ _DEFAULT_CFG: dict[str, Any] = {
     "fused_pool_io_max_b": DEFAULT_FUSED_POOL_IO_MAX_B,
     "fused_pool_io_min_b_hi": DEFAULT_FUSED_POOL_IO_MIN_B_HI,
     "pool_gather": False,
-    "ab": False,
-    "stats_period_s": 60.0,
     "compile_hlo_check": False,
 }
 
 
-def parse_runtime_config(*sources: Any) -> dict[str, Any]:
-    """Parse one or more runtime config sources (str, bool, or mapping) into a dict."""
-    cfg: dict[str, Any] = dict(_DEFAULT_CFG)
+def parse_runtime_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Type a program's runtime `options` (`RUNTIME_OPTION_KEYS`; others raise).
+
+    `options` is what the adapter's config parser resolved from
+    `VLLM_TPU_MEGAKERNEL` / `additional_config` (it owns that grammar and
+    `enabled`); this parses each value (bucket lists, `auto` / on / off flags,
+    ints) and fills the named profile's defaults for keys left unset.
+    """
+    if bad := sorted(set(options) - RUNTIME_OPTION_KEYS):
+        raise ValueError(
+            f"Megakernel: unknown runtime option {bad[0]!r}; known: "
+            f"{sorted(RUNTIME_OPTION_KEYS)}"
+        )
+    cfg: dict[str, Any] = dict(_DEFAULT_OPTIONS)
     explicit: set[str] = set()
-
-    def _apply_dict(d: Mapping[str, Any]) -> None:
-        cfg["enabled"] = _parse_bool(d.get("enabled", True))
-        if d.get("profile") is not None:
-            cfg["profile"] = str(d["profile"]).strip() or None
-        if d.get("mode") is not None:
-            m = str(d["mode"]).strip().lower()
-            _need(m in ("", "auto", "ep", "tp"), f"invalid mode={d['mode']!r}")
-            cfg["mode"] = "" if m == "auto" else m
-        if d.get("buckets") is not None:
-            cfg["buckets"] = parse_mk_buckets(d["buckets"])
-            cfg["buckets_explicit"] = True
-        if d.get("verify_buckets") is not None:
-            cfg["verify_buckets"] = parse_mk_verify_buckets(d["verify_buckets"])
-            cfg["verify_buckets_explicit"] = True
-        for k, fn in (
-            ("fused_pool_io", _parse_fused_pool_io),
-            ("pool_gather", _parse_pool_gather),
-            ("fused_pool_io_max_b", int),
-            ("fused_pool_io_min_b_hi", int),
-        ):
-            if d.get(k) is not None:
-                cfg[k], _ = fn(d[k]), explicit.add(k)
-        for k in ("ab", "compile_hlo_check"):
-            if d.get(k) is not None:
-                cfg[k] = _parse_bool(d[k])
-        if d.get("stats_period_s") is not None:
-            cfg["stats_period_s"] = float(d["stats_period_s"])
-
-    for src in sources:
-        if src is None:
-            continue
-        if isinstance(src, bool):
-            cfg["enabled"] = src
-        elif isinstance(src, Mapping):
-            _apply_dict(src)
-        else:
-            s, sl = str(src).strip(), str(src).strip().lower()
-            if sl in _FALSE_STRS:
-                cfg["enabled"] = False
-            elif sl in _TRUE_STRS:
-                cfg["enabled"] = True
-            elif sl in ("ep", "tp"):
-                cfg["enabled"], cfg["mode"] = True, sl
-            elif s.startswith("{"):
-                parsed = json.loads(s)
-                _need(isinstance(parsed, dict), f"expected JSON object in {s!r}")
-                _apply_dict(parsed)
-            else:
-                kv_dict: dict[str, Any] = {}
-                for part in (p.strip() for p in s.split(",") if p.strip()):
-                    if "=" not in part:
-                        raise ValueError(
-                            f"Invalid megakernel config entry {part!r} in {s!r}"
-                        )
-                    k, v = part.split("=", 1)
-                    kv_dict[k.strip()] = v.strip()
-                _apply_dict(kv_dict)
-
+    d = {k: v for k, v in options.items() if v is not None}
+    if "profile" in d:
+        cfg["profile"] = str(d["profile"]).strip() or None
+    if "mode" in d:
+        m = str(d["mode"]).strip().lower()
+        _need(m in ("", "auto", "ep", "tp"), f"invalid mode={d['mode']!r}")
+        cfg["mode"] = "" if m == "auto" else m
+    if "buckets" in d:
+        cfg["buckets"] = parse_mk_buckets(d["buckets"])
+        cfg["buckets_explicit"] = True
+    if "verify_buckets" in d:
+        cfg["verify_buckets"] = _parse_verify_rows(d["verify_buckets"])
+        cfg["verify_buckets_explicit"] = True
+    for k, fn in (
+        ("fused_pool_io", _parse_fused_pool_io),
+        ("pool_gather", _parse_pool_gather),
+        ("fused_pool_io_max_b", lambda v: _parse_int(v, "fused_pool_io_max_b")),
+        ("fused_pool_io_min_b_hi", lambda v: _parse_int(v, "fused_pool_io_min_b_hi")),
+    ):
+        if k in d:
+            cfg[k] = fn(d[k])
+            explicit.add(k)
+    if "compile_hlo_check" in d:
+        cfg["compile_hlo_check"] = _parse_bool(d["compile_hlo_check"])
     _apply_profile_defaults(cfg, explicit)
     cfg["explicit"] = frozenset(explicit)
     return cfg
@@ -216,7 +228,7 @@ def resolve_driver_profile(
     try:
         prof = get_profile(profile) if profile else model_default_profile(model_name)
     except KeyError as exc:
-        raise ValueError(f"MegakernelDriver: {exc.args[0]}") from None
+        raise ValueError(f"Megakernel: {exc.args[0]}") from None
     _need(
         prof.model is None or prof.model == model_name,
         f"profile {prof.name!r} targets model {prof.model!r}, not {model_name!r}",
@@ -278,10 +290,7 @@ def bucket_exec_spec(
         spec, ex_cand, fused_pool_io=eff_fused, max_b_low=max_b, min_b_hi=min_b
     )
     ex_cand2 = with_cache(ex_cand, fused_pool_io=use_fused)
-    pb = spec.cache_backend
-    use_gpr = (
-        False
-        if (use_fused or pb is None)
-        else should_use_pool_gather(spec, pb, ex_cand2, use_fused=use_fused)
+    use_gpr = not use_fused and should_use_pool_gather(
+        spec, require_pool_backend(spec), ex_cand2, use_fused=False
     )
     return with_cache(ex_cand2, pool_gather=use_gpr), use_fused, use_gpr

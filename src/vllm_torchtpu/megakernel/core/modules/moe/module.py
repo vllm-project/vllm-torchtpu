@@ -34,6 +34,7 @@ from ...decls import (
 )
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
+from ...live_rows import live_on, row_live
 from ...module import Module
 from ...ops import BF16, F32, FP8, I32, round_up
 from ...spec import ExtraInput, SmallField, WeightDecl
@@ -50,10 +51,36 @@ from .decls import (
     resolve_moe_binding,
     validate_moe_options,
 )
-from .experts import expert, experts_piped, experts_piped_ep
-from .params import MoEDebug, MoEParams, MoETunables, derive_moe_params
+from .experts import (
+    ar0s_supported,
+    expert,
+    experts_ar0s,
+    experts_piped,
+    experts_piped_ep,
+)
+from .params import (
+    MAX_SEEN_EXPERTS,
+    MoEDebug,
+    MoEParams,
+    MoETunables,
+    derive_moe_params,
+    validate_moe_geometry,
+)
 from .reference import moe_reference
 from .routing import route
+from .rowbucket import experts_piped_ep_rb, rb_scratch
+
+_SEEN_ROWS = MAX_SEEN_EXPERTS // 128
+
+
+def _check_geom_e_slots(g_slots: Any) -> int:
+    if g_slots is None:
+        return 0
+    if isinstance(g_slots, bool) or not isinstance(g_slots, int) or g_slots < 0:
+        raise MegakernelConfigError(
+            f"MoEModule geometry e_slots must be a non-negative int, got {g_slots!r}"
+        )
+    return int(g_slots)
 
 
 class MoEModule(Module):
@@ -80,11 +107,22 @@ class MoEModule(Module):
         e_slots: int | None = None,
         weight_dtypes: Mapping[str, str] | None = None,
     ) -> None:
+        self._validate_options(
+            {
+                "shared_gate": shared_gate,
+                "moe_tp": moe_tp,
+                "e_slots": e_slots,
+                "weight_dtypes": weight_dtypes,
+            }
+        )
         self.geometry = geometry
         self.prefix = prefix
         self.shared_gate = bool(shared_gate)
         self._explicit_moe_tp = None if moe_tp is None else bool(moe_tp)
         self._explicit_e_slots = None if e_slots is None else int(e_slots)
+        g_slots_val = _check_geom_e_slots(
+            None if geometry is None else getattr(geometry, "e_slots", None)
+        )
         self.moe_tp = (
             self._explicit_moe_tp
             if self._explicit_moe_tp is not None
@@ -93,20 +131,17 @@ class MoEModule(Module):
         self.e_slots = (
             self._explicit_e_slots
             if self._explicit_e_slots is not None
-            else int(getattr(geometry, "e_slots", 0))
+            else g_slots_val
         )
         self.weight_dtypes = normalize_weight_dtypes(
             weight_dtypes, MOE_WEIGHT_NAMES, "MoEModule", MegakernelConfigError
         )
-        self._validate_options(
-            {"shared_gate": self.shared_gate, "weight_dtypes": weight_dtypes}
-        )
         if geometry is not None:
             self._check_option_consistency(geometry)
         opts: dict[str, Any] = {"shared_gate": self.shared_gate}
-        if self._explicit_moe_tp is not None or geometry is not None:
+        if self._explicit_moe_tp is not None or not self.moe_tp:
             opts["moe_tp"] = self.moe_tp
-        if self._explicit_e_slots is not None or geometry is not None:
+        if self._explicit_e_slots is not None or self.e_slots != 0:
             opts["e_slots"] = self.e_slots
         if weight_dtypes is not None:
             opts["weight_dtypes"] = self.weight_dtypes
@@ -129,10 +164,11 @@ class MoEModule(Module):
                 f"geometry moe_tp={g_tp}"
             )
         g_slots = getattr(g, "e_slots", None)
+        g_slots_val = _check_geom_e_slots(g_slots)
         if (
             self._explicit_e_slots is not None
             and g_slots is not None
-            and int(g_slots) != self._explicit_e_slots
+            and g_slots_val != self._explicit_e_slots
         ):
             raise MegakernelConfigError(
                 f"MoEModule(e_slots={self._explicit_e_slots}) disagrees with "
@@ -146,9 +182,22 @@ class MoEModule(Module):
         e_slots = (
             self._explicit_e_slots
             if self._explicit_e_slots is not None
-            else (int(g_slots) if g_slots is not None else self.e_slots)
+            else (g_slots_val if g_slots is not None else self.e_slots)
         )
         return moe_tp, e_slots
+
+    def _validated_dims(self, g: Any, ex: ExecSpec) -> tuple[bool, int, int, int, int]:
+        moe_tp, e_slots = self._check_option_consistency(g)
+        er, isr, ir, ew = validate_moe_geometry(
+            E=int(g.E),
+            R=ex.R,
+            TOPK=int(g.TOPK),
+            IS=int(g.IS),
+            I=int(g.I),
+            moe_tp=moe_tp,
+            e_slots=e_slots,
+        )
+        return moe_tp, er, isr, ir, ew
 
     @classmethod
     def _validate_options(cls, options: Mapping[str, Any]) -> None:
@@ -163,22 +212,24 @@ class MoEModule(Module):
         )
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
-        """Debug routing inputs: `rbias` (HBM, `forced_routing`) and `moe_rows`
-        (SMEM `[B]` int32 row mask, `row_mask`)."""
+        """Routing inputs: `rbias` (HBM, `forced_routing`), `moe_rows`
+        (SMEM `[B]` int32 row mask, `row_mask`), and `moe_valid_rows`
+        (SMEM `[1]` int32 active token count, `skip_pad`; assumes contiguous
+        suffix padding `[0, n_valid)` valid, `[n_valid, B)` pad — use
+        `ExecSpec.live_rows` for mid-batch pad rows)."""
         dbg: MoEDebug = self.debug_flags(ex)
+        tt: MoETunables = self.tunables(ex)
         out = []
         if dbg.forced_routing:
             out.append(ExtraInput("rbias", "hbm"))
         if dbg.row_mask:
             out.append(ExtraInput("moe_rows", "smem", (ex.B,), I32))
+        if tt.skip_pad:
+            out.append(ExtraInput("moe_valid_rows", "smem", (1,), I32))
         return out
 
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
-        moe_tp, e_slots = self._check_option_consistency(g)
-        er = g.E // ex.R
-        isr = g.IS // ex.R
-        ir = g.I // ex.R if moe_tp else g.I
-        ew = e_slots if e_slots > 0 else (g.E if moe_tp else er)
+        moe_tp, er, isr, ir, ew = self._validated_dims(g, ex)
         layout_e = "stacked" if ex.stack_e else "per_layer"
         e13_dt = FP8 if self.weight_dtypes["e13"] == "fp8" else BF16
         e2_dt = FP8 if self.weight_dtypes["e2"] == "fp8" else BF16
@@ -219,22 +270,18 @@ class MoEModule(Module):
         return w_list
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        moe_tp, e_slots = self._check_option_consistency(g)
-        er = g.E // ex.R
-        isr = g.IS // ex.R
+        moe_tp, er, isr, _, ew = self._validated_dims(g, ex)
         fields = [
             SmallField("post_norm", g.H),
             *self._shared.smalls(g.H, isr),
             SmallField("sh_gate", g.H),
         ]
-        if not moe_tp and e_slots > er:
+        if not moe_tp and ew > er:
             fields.append(SmallField("ecopy", g.E))
         return fields
 
     def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
-        moe_tp, _ = self._check_option_consistency(g)
-        isr = g.IS // ex.R
-        ir = g.I // ex.R if moe_tp else g.I
+        _, _, isr, ir, _ = self._validated_dims(g, ex)
         return {"acc": max(g.H, g.E, 2 * isr, 2 * ir), "xb2": max(isr, ir)}
 
     def plan_params(self, g: Any, ex: ExecSpec, plan: Any) -> MoEParams:
@@ -255,13 +302,14 @@ class MoEModule(Module):
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
         mp: MoEParams = plan.module_params[self.name]
         nb_picks = round_up(ex.B * mp.TOPK, 128)
+        wn_cols = 128 if mp.local_wn else mp.E
         scr: dict[str, Any] = {
-            "wn": pltpu.VMEM((ex.MR, mp.E), F32),
+            "wn": pltpu.VMEM((ex.MR, wn_cols), F32),
             "sg": pltpu.VMEM((ex.MB, 128), F32),
             "hitv": pltpu.VMEM((ex.MR, 128), I32),
             "hits": pltpu.SMEM((ex.MR, 128), I32),
             "elist": pltpu.SMEM((nb_picks,), I32),
-            "seen": pltpu.SMEM((8, 128), I32),
+            "seen": pltpu.SMEM((_SEEN_ROWS, 128), I32),
             "misc_sem": pltpu.SemaphoreType.DMA(()),
             "st": pltpu.SMEM((1,), I32),
         }
@@ -270,6 +318,8 @@ class MoEModule(Module):
             scr["es_sem"] = pltpu.SemaphoreType.DMA((mp.NSS,))
         if mp.PIPE_EP:
             scr["acc13"] = pltpu.VMEM((ex.MB, 2 * mp.IR), F32)
+        if mp.RB:
+            scr.update(rb_scratch(ex, mp))
         if mp.ECOPY:
             scr.update(
                 {
@@ -295,7 +345,7 @@ class MoEModule(Module):
         scr, W = ctx.scr, ctx.W
         scr["hitv"][...] = jnp.zeros((ex.MR, 128), I32)
         pltpu.make_async_copy(
-            scr["hitv"].at[pl.ds(0, 8)], scr["seen"], scr["misc_sem"]
+            scr["hitv"].at[pl.ds(0, _SEEN_ROWS)], scr["seen"], scr["misc_sem"]
         ).start()
         if mp.ECOPY:
             o_ec = ctx.stream.sp.lay["ecopy"][0]
@@ -313,7 +363,7 @@ class MoEModule(Module):
         """Wait for initial `seen` zeroing DMA to complete."""
         scr = ctx.scr
         pltpu.make_async_copy(
-            scr["hitv"].at[pl.ds(0, 8)], scr["seen"], scr["misc_sem"]
+            scr["hitv"].at[pl.ds(0, _SEEN_ROWS)], scr["seen"], scr["misc_sem"]
         ).wait()
 
     def on_layer_start(self, ctx: Any, lyr: Any, slot: Any) -> None:
@@ -351,9 +401,31 @@ class MoEModule(Module):
                     "MoEModule requires input_norm='post_norm' to populate ctx.norm_x"
                 )
                 x = ctx.norm_x
+                n_valid: Any = ex.B
+                row_mb: Any = None
+                if mp.skip_pad:
+                    n_valid = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, ex.B)
+                    row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
+                if mp.skip_pad or (mp.RB and live_on(ctx)):
+                    if row_mb is None:
+                        row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
+                    xb_keep = row_mb < n_valid
+                    if mp.RB and live_on(ctx):
+                        for b in range(ex.B):
+                            xb_keep = jnp.where(
+                                row_mb == b,
+                                jnp.logical_and(xb_keep, row_live(ctx, b)),
+                                xb_keep,
+                            )
+                    scr["xb"][...] = jnp.where(xb_keep, scr["xb"][...], 0.0).astype(
+                        BF16
+                    )
                 logits = stream.dmatmul("router", scr["xb"], E)[0:MR]
                 glog = jnp.sum(x * ctx.sm(slot, "sh_gate"), axis=-1, keepdims=True)
-                scr["sg"][...] = jnp.broadcast_to(jax.nn.sigmoid(glog), (MB, 128))
+                sg_val = jax.nn.sigmoid(glog)
+                if mp.skip_pad:
+                    sg_val = jnp.where(row_mb < n_valid, sg_val, 0.0)
+                scr["sg"][...] = jnp.broadcast_to(sg_val, (MB, 128))
                 mx = jnp.max(logits, axis=-1, keepdims=True)
                 pexp = jnp.exp(logits - mx)
             with sc("moe_route"):
@@ -361,14 +433,25 @@ class MoEModule(Module):
             with sc("moe_shared"):
                 shared = SwiGLU("sh13", "sh2", mp.sh13_scaled, mp.sh2_scaled)
                 ysh = shared.emit(ctx, slot, ISR, H)
-                scr["part"][...] = ysh * scr["sg"][:, 0:1]
+                part_sh = ysh * scr["sg"][:, 0:1]
+                scr["part"][...] = (
+                    jnp.where(row_mb < n_valid, part_sh, 0.0)
+                    if mp.skip_pad
+                    else part_sh
+                )
             with sc("moe_experts"):
                 if PIPE:
                     experts_piped(m, l, n_hit)
+                elif PIPE_EP and mp.RB:
+                    experts_piped_ep_rb(m, l, n_hit)
                 elif PIPE_EP:
                     experts_piped_ep(m, l, n_hit)
+                elif ar0s_supported(mp) and ctx.extra.get("_hxs_ar0s") is not None:
+                    experts_ar0s(m, l, n_hit, ctx.extra["_hxs_ar0s"])
                 else:
                     lax.fori_loop(0, n_hit, functools.partial(expert, m, l), 0)
+            if mp.skip_pad:
+                scr["part"][...] = jnp.where(row_mb < n_valid, scr["part"][...], 0.0)
         return scr["part"][...]
 
     def hf_params(self, prefix: str | None = None, g: Any = None) -> list[HFParamDecl]:
@@ -381,9 +464,6 @@ class MoEModule(Module):
             moe_tp=moe_tp,
             weight_dtypes=self.weight_dtypes,
         )
-
-    def cache_decl(self, g: Any = None) -> None:
-        return None
 
     def reference(
         self,

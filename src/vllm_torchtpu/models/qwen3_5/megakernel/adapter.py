@@ -118,7 +118,7 @@ def parse_options(options: Mapping[str, Any]) -> dict[str, Any]:
             f"Qwen35Program: unknown option {bad[0]!r}; known: {sorted(OPTION_KEYS)}"
         )
     register()  # profile names resolve through the library registry
-    return mk_rt.parse_runtime_config(options)
+    return mk_rt.parse_runtime_options(options)
 
 
 _TORCH_STEP_META_OPS = TorchStepMetaOps()
@@ -129,32 +129,29 @@ def prepare_step_inputs_eager(
     positions: torch.Tensor,
     block_tables: torch.Tensor,
     s0: torch.Tensor,
-    c0: torch.Tensor,
-    r0: torch.Tensor,
+    c0: torch.Tensor | None,
+    r0: torch.Tensor | None,
     s1: torch.Tensor,
-    c1: torch.Tensor,
-    r1: torch.Tensor,
+    c1: torch.Tensor | None,
+    r1: torch.Tensor | None,
     s2: torch.Tensor,
-    c2: torch.Tensor,
-    r2: torch.Tensor,
+    c2: torch.Tensor | None,
+    r2: torch.Tensor | None,
     bucket_t: int,
     tokens_per_seq: int,
     max_pages_per_seq: int,
-    has_roff: bool,
-    use_ckpt_2d: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack `(ids_b, pos_b, pt_b, ckpt_b, roff_b)` for a bucket of `bucket_t` tokens."""
     groups = ((s0, c0, r0), (s1, c1, r1), (s2, c2, r2))
-    kw = dict(
+    return mk_rt.pack_step_meta(
+        input_ids,
+        positions,
+        block_tables,
+        groups,
         bucket_t=bucket_t,
         tokens_per_seq=tokens_per_seq,
         max_pages_per_seq=max_pages_per_seq,
-        has_roff=has_roff,
-        use_ckpt_2d=use_ckpt_2d,
         ops=_TORCH_STEP_META_OPS,
-    )
-    return mk_rt.pack_step_meta(
-        input_ids, positions, block_tables, groups, **kw
     ).as_tuple()
 
 
@@ -217,6 +214,8 @@ def create(view: RunnerView, options: Mapping[str, Any]) -> Qwen35Program | Decl
         speculative_tokens=view.speculative_tokens,
         buckets_explicit=cfg["buckets_explicit"],
         verify_buckets_explicit=cfg["verify_buckets_explicit"],
+        # The program compiles only the MTP `T=4` verify step.
+        verify_tokens=(mk_rt.MTP_VERIFY_TOKENS,),
     )
     el_post = mk_rt.check_post_mesh_eligibility(
         tp_size=view.tp_size, bucket_policy=b_policy
@@ -467,9 +466,7 @@ class Qwen35Program:
         num_pages = pools[0].shape[0]
         page_size = pools[0].shape[-1]
         kvh_expected = max(1, self.geom.NKV // self.base_exec.R)
-        expected_shape = pinfo.expected_pool_shape(
-            num_pages, kvh_expected, self.geom.HD, page_size
-        )
+        expected_shape = (num_pages, 2 * kvh_expected, self.geom.HD // 4, 4, page_size)
         for r, pool in enumerate(pools):
             _need_layout(
                 isinstance(pool, torch.Tensor) and pool.dtype == torch.float8_e4m3fn,
@@ -520,13 +517,13 @@ class Qwen35Program:
     def _framework_slot_facts(
         self, view: RunnerView, linear_attn: Any, pool: torch.Tensor
     ) -> mk_rt.PoolLayoutFacts:
-        block = view.cache_block_size
-        if block is None:
-            raise ValueError("runner has no cache_config.block_size")
+        cfg = view.vllm_config
         return framework_pool_layout_facts(
             pool=pool,
             linear_attn=linear_attn,
-            block_size=block,
+            block_size=view.cache_block_size,
+            kv_layout=cfg.cache_config.get_resolved_kv_cache_layout(),
+            pcp_size=cfg.parallel_config.prefill_context_parallel_size,
             conv_qk_pair=conv_qk_pair_layout_enabled(),
         )
 
@@ -578,6 +575,8 @@ class Qwen35Program:
             return
         try:
             fw_facts = self._framework_slot_facts(view, linear_attn, pool)
+        except LayoutDecline:  # already a named decline
+            raise
         except (AttributeError, TypeError, ValueError) as exc:
             msg = (
                 "can't derive the framework's recurrent pool slot layout "
@@ -682,6 +681,11 @@ class Qwen35Program:
             weights: list[torch.Tensor],
             pools: list[torch.Tensor],
         ) -> torch.Tensor:
+            bt_2d = (
+                block_tables
+                if block_tables.ndim == 2
+                else block_tables.reshape(s0.shape[0], -1)
+            )
             c0_2d = c0 if c0.ndim == 2 else c0.reshape(-1, 1)
             c1_2d = c1 if c1.ndim == 2 else c1.reshape(-1, 1)
             c2_2d = c2 if c2.ndim == 2 else c2.reshape(-1, 1)
@@ -689,7 +693,7 @@ class Qwen35Program:
             p_args = (
                 input_ids,
                 positions,
-                block_tables,
+                bt_2d,
                 s0,
                 c0_2d,
                 r_1d,
@@ -702,8 +706,6 @@ class Qwen35Program:
                 bucket_t,
                 tokens_per_seq,
                 max_pages,
-                True,
-                c0_2d.shape[1] > 1,
             )
             ids_b, pos_b, pt_b, ckpt_b, roff_b = prepare_step_inputs_eager(*p_args)
             hid = embed(ids_b).to(torch.bfloat16)
@@ -909,7 +911,7 @@ class Qwen35Program:
                 meta_s = mk_rt.pack_step_meta(
                     ids_b.cpu(),
                     pos_b.cpu(),
-                    bt_b.cpu(),
+                    bt_b.cpu().reshape(req_pad, blk_pad),
                     tuple(
                         (s_t.cpu(), c_t.cpu(), r_call.cpu())
                         for s_t, c_t in zip(s_list, c_list, strict=True)
@@ -917,8 +919,6 @@ class Qwen35Program:
                     bucket_t=b,
                     tokens_per_seq=T,
                     max_pages_per_seq=self.max_pages_per_seq,
-                    has_roff=True,
-                    use_ckpt_2d=c_cols > 1,
                     ops=TorchStepMetaOps(),
                 )
                 ex_s, _, _ = mk_rt.bucket_exec_spec(
@@ -1074,8 +1074,10 @@ class Qwen35Program:
         ):
             pos_in = positions
         elif tokens_per_seq > 1:
+            # `seq_lens` is `num_computed_tokens + T` (the length after this
+            # step), so a sequence's `T` tokens sit at `seq_len - T .. seq_len - 1`.
             offsets = torch.arange(
-                1 - tokens_per_seq, 1, dtype=torch.int32, device=fb_1d.device
+                -tokens_per_seq, 0, dtype=torch.int32, device=fb_1d.device
             ).unsqueeze(0)
             pos_in = (fb_1d.unsqueeze(1) + offsets).clamp(min=0).reshape(-1)
         else:

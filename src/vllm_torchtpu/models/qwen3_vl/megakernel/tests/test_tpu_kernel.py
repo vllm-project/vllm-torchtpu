@@ -28,6 +28,7 @@ step's output for every row, ties going to the lowest id.
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -50,13 +51,15 @@ from .tiny import tiny_geom, tiny_tiles
 
 R = 8
 
-pytestmark = pytest.mark.skipif(
-    jax.default_backend() != "tpu" or jax.device_count() < R,
-    reason="needs a TPU v7x-8",
-)
+
+@pytest.fixture(autouse=True)
+def _needs_v7x8() -> None:
+    # In a fixture: a JAX backend initialized at collection claims the TPU.
+    if jax.default_backend() != "tpu" or jax.device_count() < R:
+        pytest.skip("needs a TPU v7x-8")
 
 
-def _rope_table(g: object, pos: jax.Array, mr: int) -> jax.Array:
+def _rope_table(g: Any, pos: jax.Array, mr: int) -> jax.Array:
     """`(2, MR, ROT // 2)` cos / sin of each row's position, bf16-rounded like
     vLLM's rotary cache."""
     half = g.ROT // 2
@@ -163,7 +166,7 @@ def test_kernel_matches_model_reference(page_size: int, kv_blk: int, T: int) -> 
         _check_close(got, np.asarray(ref_st[k], np.float32), atol=3.5e-2, rtol=1.5e-2)
 
 
-def _flat_weights(spec: object, ex: ExecSpec, w: dict) -> list:
+def _flat_weights(spec: Any, ex: ExecSpec, w: dict) -> list:
     names = planner.plan(spec, cache.with_cache(ex, paged_kv=True)).w_names
     return [x for n in names for x in (w[n] if isinstance(w[n], tuple) else (w[n],))]
 

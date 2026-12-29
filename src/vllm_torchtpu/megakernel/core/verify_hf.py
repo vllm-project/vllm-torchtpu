@@ -311,11 +311,11 @@ def run_kernel_vs_oracle(
         w_hf_q if (all_have_hf and w_hf_q is not None) else {}
     )
 
-    for T in vc.t_vals:
+    for i, T in enumerate(vc.t_vals):
         B = max(1, vc.B_per_T * int(T))
         ex_b = prof_exec(prof, g, R=R, B=B, T=int(T), ctx=vc.ctx, interp=True)
         ex_d = with_cache(ex_b, paged_kv=False, fused_pool_io=False, pool_gather=False)
-        pos, hid, w_l, st_l = vc.inputs_by_t[int(T)]
+        pos, hid, w_l, st_l = vc.inputs_for_t(i, int(T))
         ora_in = OracleInputs(
             pos=pos, hidden=hid, states=st_l, g=g, ex=ex_d, w_logical=w_l
         )

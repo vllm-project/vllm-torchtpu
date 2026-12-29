@@ -2431,6 +2431,11 @@ COMBINE_PARITIES = 4
 # more lead keeps descriptors in flight across it. Must divide the rotation:
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
 COMBINE_LEAD = 2
+# landed=True (build arg, default off): land the whole arrival buffer in
+# VMEM with a few contiguous DMAs and reduce from there (see landed_call),
+# where it fits in this share of VMEM.
+COMBINE_LAND_CHUNKS = 8
+COMBINE_LAND_VMEM_FRACTION = 0.85
 
 
 def combine_prefetch_bytes(t_local: int, topk: int) -> int:
@@ -2491,7 +2496,9 @@ def combine_step_tokens(t_local):
     return 0
 
 
-def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype):
+def _build_combine_kernel(
+    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, landed=False
+):
     """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
@@ -2506,6 +2513,9 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     therefore runs in the ROW's layout and only its bf16 result is relaid out,
     so the sublane shuffle sees one bf16 token per group instead of topk
     packed-f8 rows, and the live accumulator is one token wide.
+
+    ``landed=True`` reduces from a VMEM copy of the whole arrival buffer where
+    it fits (`landed_call`); same output.
     """
     tb = combine_step_tokens(t_local)
     if not tb:
@@ -2631,6 +2641,133 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         ),
         name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
     )
+    landed_calls = {}
+
+    def landed_call(recv_rows):
+        """The landed variant (``landed=True``), or None if it
+        does not fit.
+
+        The whole arrival buffer lands in VMEM in COMBINE_LAND_CHUNKS contiguous
+        DMAs, so the per-row descriptors of the default path disappear; each
+        token then reads its rows by index out of VMEM. The per-token sum is the
+        default path's expression in the same slot order, so the output is
+        bit-identical.
+        """
+        if recv_rows in landed_calls:
+            return landed_calls[recv_rows]
+        row_bytes = (
+            host.align_up(lane_blocks, 32) * lanes * jnp.dtype(wire_dtype).itemsize
+        )
+        need = recv_rows * row_bytes + (COMBINE_PARITIES + 1) * tb * hidden * 4
+        budget = int(host.vmem_limit(info) * COMBINE_LAND_VMEM_FRACTION)
+        if need > budget:
+            logger.info_once(
+                "MoE combine landed=True does not fit for t_local=%d "
+                "recv_rows=%d (need %d B > budget %d B); using the per-row "
+                "DMA combine for this shape.",
+                t_local,
+                recv_rows,
+                need,
+                budget,
+            )
+            landed_calls[recv_rows] = None
+            return None
+        nch = COMBINE_LAND_CHUNKS
+        bounds = [recv_rows * c // nch for c in range(nch + 1)]
+
+        def kernel(
+            pos_sm,
+            coef_sm,
+            arr_hbm,
+            out_hbm,
+            land_vm,
+            tile_vm,
+            out_vm,
+            land_sems,
+            out_sems,
+        ):
+            for c in range(nch):
+                lo, hi = bounds[c], bounds[c + 1]
+                pltpu.make_async_copy(
+                    arr_hbm.at[pl.ds(lo, hi - lo)],
+                    land_vm.at[pl.ds(lo, hi - lo)],
+                    land_sems.at[c],
+                ).start(priority=c % 2)
+            for c in range(nch):
+                lo, hi = bounds[c], bounds[c + 1]
+                pltpu.make_async_copy(
+                    arr_hbm.at[pl.ds(lo, hi - lo)],
+                    land_vm.at[pl.ds(lo, hi - lo)],
+                    land_sems.at[c],
+                ).wait()
+
+            def reduce_token(base, i):
+                acc = None
+                for k in range(topk):
+                    term = (
+                        land_vm[pos_sm[(base + i) * topk + k]].astype(jnp.float32)
+                        * coef_sm[(base + i) * topk + k]
+                    )
+                    acc = term if acc is None else acc + term
+                tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+
+            def one_step(step, parity):
+                base = step * tb
+
+                @pl.when(step >= COMBINE_PARITIES)
+                def _():
+                    pltpu.make_async_copy(
+                        out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
+                    ).wait()
+
+                def one_chunk(chunk, carry):
+                    for u in range(COMBINE_CHUNK):
+                        reduce_token(base, chunk * COMBINE_CHUNK + u)
+                    return carry
+
+                lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
+                for g in range(groups):
+                    out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[
+                        pl.ds(g * gt, gt)
+                    ].reshape(gt, hidden)
+                pltpu.make_async_copy(
+                    out_vm.at[parity],
+                    out_hbm.at[pl.ds(step * tb, tb)],
+                    out_sems.at[parity],
+                ).start()
+
+            def step_group(sg, carry):
+                for parity in range(COMBINE_PARITIES):
+                    one_step(sg * COMBINE_PARITIES + parity, parity)
+                return carry
+
+            lax.fori_loop(0, steps // COMBINE_PARITIES, step_group, jnp.int32(0))
+            for p in range(COMBINE_PARITIES):
+                pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
+
+        c = pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                in_specs=[hbm],
+                out_specs=hbm,
+                scratch_shapes=(
+                    pltpu.VMEM((recv_rows, lane_blocks, lanes), wire_dtype),
+                    pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
+                    pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
+                    pltpu.SemaphoreType.DMA((nch,)),
+                    pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                ),
+                grid=(),
+            ),
+            out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=host.vmem_limit(info), disable_bounds_checks=True
+            ),
+            name=f"moe_v2_combine_landed_t{t_local}_k{topk}_b{tb}",
+        )
+        landed_calls[recv_rows] = c
+        return c
 
     def fn(arrivals, coef, pos):
         # Both tables flatten TOKEN-major, so a token's topk entries are one
@@ -2643,7 +2780,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"[{t_local}, {topk}] tables, got pos "
                 f"{pos.shape} and coef {coef.shape}"
             )
-        return call(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
+        use = call
+        if landed:
+            use = landed_call(arrivals.shape[0]) or call
+        return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 
     return fn
 
@@ -2671,13 +2811,13 @@ def build_combine_kernel(**kwargs):
 # computes. The XLA form scatters every routed pair's scale onto its slab row,
 # and every shard does that for ALL T * topk pairs, though only the ~1/ep that
 # land on it are kept; on a chip whose compiler leaves the scatter on the
-# TensorCore (TPU8i), that is the single largest piece of glue around the
-# kernel. Once the token-gather table exists, the slab is a lookup through it:
+# TensorCore, that is the single largest piece of glue around the kernel.
+# Once the token-gather table exists, the slab is a lookup through it:
 # row r gets scale[token_gather[r]]. A shard's live rows are one contiguous
 # range, [0, sum of its experts' rows), so the lookup walks only those -- about
 # T * topk / ep rows rather than T * topk pairs -- on the scalar core, with the
 # per-token scales resident in SMEM. XLA's own gather costs more than the
-# scatter it would replace on TPU8i, which is why this is a kernel.
+# scatter it would replace there, which is why this is a kernel.
 SCALE_SLAB_WINDOW = 512
 # SMEM the per-token scale table may take: half of the 1 MiB SMEM of every
 # current chip, which leaves the rest to the two windows and Mosaic's scalar
@@ -2824,11 +2964,9 @@ def build_act_scale_slab(**kwargs):
 # run of a shard -- g_local * ep = e_total of them -- one at a time, each in at
 # least one 128-lane chunk, so its cost follows e_total. The sort + lookup it
 # replaces sorts all T * topk pairs on every shard, so theirs follows T * topk.
-# Measured on TPU8i 4x4x1 at Qwen3.8's shape (top-10 of 512, 32 shards)
-# against the sort + lookup: -102 us per layer at 320 pairs per expert (16384
-# tokens), -14 us at 160 (8192), +33 us at 80 (4096) and below. Only that
-# shape has been measured; the lookup and the copy's sender sort work on a
-# shard's own pairs, so ep moves the break-even a little too.
+# Cutoff calibrated on a single 32-shard, top-10-of-512 MoE shape; other
+# shapes have not been evaluated. Because the lookup and the copy's sender
+# sort work on a shard's own pairs, ep shifts the crossover point slightly too.
 SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT = 160
 
 

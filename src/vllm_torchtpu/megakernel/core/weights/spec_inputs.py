@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import jax
@@ -26,8 +26,9 @@ from jax.sharding import PartitionSpec as P
 
 from .. import kernel
 from ..decls import HFParamDecl
+from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec
-from ..modules.transforms import apply_hf_transforms
+from ..modules.transforms import _validate_decl_and_array, apply_hf_transforms
 from ..ops import BF16, F32, FP8, I32
 from ..pool.config import POOL_STATE_NAME
 from ..spec import ModelSpec, SwitchSlot
@@ -53,7 +54,8 @@ def _coerce_canonical_hf_entry(
         arr = jnp.asarray(hf[d.name])
     elif d.transform.fuse_into and d.transform.fuse_into in hf:
         f_arr = jnp.asarray(hf[d.transform.fuse_into])
-        ax, off, arr = d.transform.fuse_axis % f_arr.ndim, 0, f_arr
+        ax = int(has_layer_dim) + (d.transform.fuse_axis % len(d.shape))
+        off, arr = 0, f_arr
         for m in fuse_members[d.transform.fuse_into]:
             w = int(m.shape[d.transform.fuse_axis % len(m.shape)])
             if m.name == d.name:
@@ -130,6 +132,69 @@ def _module_layer_counts(ms: Any, L: int) -> dict[str, int]:
     return counts
 
 
+def _require_full_eplb_layers(mod_name: str, n_l: int, L: int) -> None:
+    if n_l != L:
+        raise MegakernelConfigError(
+            f"EPLB redundant expert placement on module {mod_name!r} "
+            f"requires all L={L} layers, got {n_l}"
+        )
+
+
+def draw_hf_param(key: jax.Array, d: HFParamDecl, lead: tuple[int, ...]) -> jax.Array:
+    """Draw a synthetic HF tensor for `d` at `(*lead, *(d.hf_shape or d.shape))`."""
+    hf_sh = d.shape if d.hf_shape is None else d.hf_shape
+    sh = (*lead, *hf_sh)
+    if d.transform.scale_for is not None:
+        return jnp.abs(jax.random.normal(key, sh, dtype=F32)) * 0.02 + 0.01
+    if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
+        return (jax.random.normal(key, sh, dtype=F32) * 0.25).astype(FP8)
+    mean = 0.0 if d.init is None else float(d.init.mean)
+    std = 0.05 if d.init is None else float(d.init.std)
+    raw = jax.random.normal(key, sh, dtype=d.dtype) * std
+    return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
+
+
+def shard_eplb_hf_params(
+    decls: Sequence[HFParamDecl],
+    canon_hf: Mapping[str, jax.Array],
+    geom: Any,
+    R: int,
+    *,
+    e_cores: list[list[list[int]]] | None = None,
+) -> dict[str, Any]:
+    """Shard non-expert decls and EPLB-gather expert decls across `R` ranks."""
+    L = int(geom.L)
+    resolved_cores = default_eplb_cores(geom, R) if e_cores is None else e_cores
+    known_names = {d.name for d in decls}
+    non_exp = [d for d in decls if d.transform.expert_axis is None]
+    exp_decls = [d for d in decls if d.transform.expert_axis is not None]
+    out: dict[str, Any] = apply_hf_transforms(non_exp, canon_hf, R=R)
+    idx = jnp.maximum(jnp.asarray(resolved_cores, dtype=I32), 0)
+    l_idx = jnp.arange(L, dtype=I32)[:, None, None]
+    exp_sharded: dict[str, jax.Array] = {}
+    exp_fuse: dict[str, list[HFParamDecl]] = {}
+    for d in exp_decls:
+        arr_d = canon_hf[d.name]
+        _validate_decl_and_array(d, arr_d, known_names)
+        if arr_d.shape != (L, *d.shape):
+            raise ValueError(f"EPLB {d.name!r} shape {arr_d.shape} != {(L, *d.shape)}")
+        gathered = arr_d[l_idx, idx]
+        exp_sharded[d.name] = jnp.transpose(gathered, (1, 0, *range(2, gathered.ndim)))
+        if d.transform.fuse_into is not None:
+            exp_fuse.setdefault(d.transform.fuse_into, []).append(d)
+        else:
+            out[d.name] = exp_sharded[d.name]
+    for target, members in exp_fuse.items():
+        ms_sorted = sorted(members, key=lambda m: m.transform.fuse_order)
+        out[target] = jnp.concatenate(
+            [exp_sharded[m.name] for m in ms_sorted],
+            axis=ms_sorted[0].transform.fuse_axis,
+        )
+    out["e_cores"] = resolved_cores
+    out["ecopy"] = encode_eplb_ecopy(geom, R, resolved_cores)
+    return out
+
+
 def random_spec_logical_weights(
     key: jax.Array, model_spec: ModelSpec, ex: ExecSpec
 ) -> dict[str, Any]:
@@ -144,33 +209,22 @@ def random_spec_logical_weights(
         if counts.get(m.name, 0) > 0
     ]
     n_keys = 32 + sum(
-        (len(m.hf_params(g=geom)) if m.has_hf_params else 0)
-        + 4 * len(m.weights(geom, ex))
+        (
+            len(m.hf_params(g=geom))
+            if m.has_hf_params
+            else sum(
+                len(w.fuse_from or (w.name,)) * (1 if w.layout == "stacked" else nl)
+                for w in m.weights(geom, ex)
+            )
+        )
         + len(m.smalls(geom, ex))
-        for m, _ in active_mods
+        for m, nl in active_mods
     )
     it = iter(jax.random.split(key, max(32, n_keys)))
 
-    def _draw_hf(d: HFParamDecl, lead: tuple[int, ...]) -> jax.Array:
-        hf_sh = d.shape if d.hf_shape is None else d.hf_shape
-        sh = (*lead, *hf_sh)
-        if d.transform.scale_for is not None:
-            return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
-        if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
-        mean = 0.0 if d.init is None else float(d.init.mean)
-        std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
-
     logical_weights: dict[str, Any] = {}
-    moe_tp = bool(getattr(geom, "moe_tp", True))
-    has_eplb = (
-        not moe_tp
-        and hasattr(geom, "EW")
-        and hasattr(geom, "ER")
-        and int(geom.EW(R)) > int(geom.ER(R))
-    )
+    moe_tp = bool(geom.moe_tp)
+    has_eplb = not moe_tp and int(geom.E) > 0 and int(geom.EW(R)) > int(geom.ER(R))
 
     for mod, n_l in active_mods:
         if mod.has_hf_params:
@@ -183,10 +237,12 @@ def random_spec_logical_weights(
                     fuse_members.setdefault(d.transform.fuse_into, []).append(d)
                 if d.transform.split_from is not None:
                     if d.transform.split_from not in split_sources:
-                        split_sources[d.transform.split_from] = _draw_hf(d, (n_l,))
+                        split_sources[d.transform.split_from] = draw_hf_param(
+                            next(it), d, (n_l,)
+                        )
                     hf_mod[d.name] = split_sources[d.transform.split_from]
                 else:
-                    hf_mod[d.name] = _draw_hf(d, (n_l,))
+                    hf_mod[d.name] = draw_hf_param(next(it), d, (n_l,))
             for grp in fuse_members.values():
                 grp.sort(key=lambda m: m.transform.fuse_order)
             canon_hf = {
@@ -196,31 +252,8 @@ def random_spec_logical_weights(
                 for d in decls
             }
             if has_eplb and any(d.transform.expert_axis is not None for d in decls):
-                e_cores = default_eplb_cores(geom, R)
-                non_exp = [d for d in decls if d.transform.expert_axis is None]
-                exp_decls = [d for d in decls if d.transform.expert_axis is not None]
-                logical_weights.update(apply_hf_transforms(non_exp, canon_hf, R=R))
-                idx = jnp.maximum(jnp.asarray(e_cores, dtype=I32), 0)
-                l_idx = jnp.arange(n_l, dtype=I32)[:, None, None]
-                exp_sharded: dict[str, jax.Array] = {}
-                exp_fuse: dict[str, list[HFParamDecl]] = {}
-                for d in exp_decls:
-                    gathered = canon_hf[d.name][l_idx, idx]
-                    exp_sharded[d.name] = jnp.transpose(
-                        gathered, (1, 0, *range(2, gathered.ndim))
-                    )
-                    if d.transform.fuse_into is not None:
-                        exp_fuse.setdefault(d.transform.fuse_into, []).append(d)
-                    else:
-                        logical_weights[d.name] = exp_sharded[d.name]
-                for target, members in exp_fuse.items():
-                    ms_s = sorted(members, key=lambda m: m.transform.fuse_order)
-                    logical_weights[target] = jnp.concatenate(
-                        [exp_sharded[m.name] for m in ms_s],
-                        axis=ms_s[0].transform.fuse_axis,
-                    )
-                logical_weights["e_cores"] = e_cores
-                logical_weights["ecopy"] = encode_eplb_ecopy(geom, R, e_cores)
+                _require_full_eplb_layers(mod.name, n_l, L)
+                logical_weights.update(shard_eplb_hf_params(decls, canon_hf, geom, R))
             else:
                 logical_weights.update(apply_hf_transforms(decls, canon_hf, R=R))
         else:
@@ -256,10 +289,11 @@ def random_spec_logical_weights(
             if mod.has_hf_params
             else set()
         )
-        norm_base = 0.0 if getattr(geom, "zero_centered_norm", False) else 1.0
+        norm_base = 0.0 if geom.zero_centered_norm else 1.0
         for sf in mod.smalls(geom, ex):
             if sf.name == "ecopy":
                 if "ecopy" not in logical_weights and has_eplb:
+                    _require_full_eplb_layers(mod.name, n_l, L)
                     e_cores = default_eplb_cores(geom, R)
                     logical_weights["e_cores"] = e_cores
                     logical_weights["ecopy"] = encode_eplb_ecopy(geom, R, e_cores)
@@ -289,7 +323,7 @@ def random_spec_logical_weights(
                 )
 
     if "final_norm" not in logical_weights:
-        fn_base = 0.0 if getattr(geom, "zero_centered_norm", False) else 1.0
+        fn_base = 0.0 if geom.zero_centered_norm else 1.0
         logical_weights["final_norm"] = (
             fn_base + jax.random.normal(next(it), (int(geom.H),), dtype=F32) * 0.05
         )
@@ -311,7 +345,8 @@ def random_spec_inputs(
     keys = jax.random.split(key, 2 + len(mods))
     k_w, k_hid, *k_mods = keys
 
-    base_pos = jnp.arange(1, ex.NS + 1, dtype=I32) * min(16, max(1, ex.ctx // 4))
+    raw_base = jnp.arange(1, ex.NS + 1, dtype=I32) * min(16, max(1, ex.ctx // 4))
+    base_pos = raw_base % max(1, ex.ctx - ex.T + 1)
     pos = (
         base_pos
         if ex.T == 1
@@ -390,7 +425,10 @@ def pack_spec_inputs(
 
 
 __all__ = [
+    "coerce_canonical_hf_entry",
+    "draw_hf_param",
     "pack_spec_inputs",
     "random_spec_inputs",
     "random_spec_logical_weights",
+    "shard_eplb_hf_params",
 ]

@@ -21,7 +21,7 @@ LoRA, no added vocabulary. Anything else keeps the hidden step only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import dataclasses
 from typing import Any
 
 import torch
@@ -29,7 +29,7 @@ import torch
 from vllm_torchtpu.megakernel.core.token_io import TokenIO, head_tile
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class GreedyHead:
     """One rank's embedding and LM head rows (vLLM's own tensors)."""
 
@@ -41,7 +41,7 @@ class GreedyHead:
 
 def _shard_of(layer: Any, tp_rank: int) -> int | str:
     w = getattr(layer, "weight", None)
-    if not isinstance(w, torch.Tensor) or w.ndim != 2:
+    if w is None or not isinstance(w, torch.Tensor) or w.ndim != 2:
         return "no [shard, H] weight"
     if getattr(layer, "bias", None) is not None:
         return "has a bias"
@@ -88,15 +88,14 @@ def greedy_head(model: Any, embed: Any, tp_rank: int) -> GreedyHead | str:
 def token_io_for(gh: GreedyHead, bank: int, rope_cache: torch.Tensor | None) -> TokenIO:
     """The kernel's `TokenIO` for `gh`, LM head tiles sized to `bank`."""
     H = int(gh.head.shape[1])
-    rope = {}
-    if rope_cache is not None:
-        rope = dict(
-            rope_rows=int(rope_cache.shape[0]),
-            rope_cols=int(rope_cache.shape[1]),
-            rope_dtype=_jax_dtype(rope_cache.dtype),
-        )
-    return TokenIO(
-        vocab=gh.vocab, shard=gh.shard, tile=head_tile(H, gh.shard, bank), **rope
+    tio = TokenIO(vocab=gh.vocab, shard=gh.shard, tile=head_tile(H, gh.shard, bank))
+    if rope_cache is None:
+        return tio
+    return dataclasses.replace(
+        tio,
+        rope_rows=int(rope_cache.shape[0]),
+        rope_cols=int(rope_cache.shape[1]),
+        rope_dtype=_jax_dtype(rope_cache.dtype),
     )
 
 

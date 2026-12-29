@@ -11,68 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The runner and worker call sites: the dummy-run suppression scope, the
-megakernel step inside `forward_model`, the weight-update guard in
-`sync_weights` and the post-warmup hook in `compile_or_warm_up_model`."""
+"""The runner call sites, run on the real `TPUModelRunner` methods with small
+stand-ins: the megakernel step inside `forward_model`, the bind in
+`capture_model`, and the startup decline of a runner subclass whose
+`forward_model` never reaches the megakernel. The worker's post-warmup hook is
+run in `tests/worker/test_tpu_worker.py`, the dummy-run suppression scope in
+`tests/runner/test_tpu_runner.py` and the weight-update guard in
+`tests/worker/test_tpu_worker_weight_conversion.py`."""
 
 from __future__ import annotations
 
+import inspect
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
+from vllm_torchtpu.megakernel.adapter import guards, testing
 
-def test_runner_dummy_run_forward_is_suppressed() -> None:
-    """`TPUModelRunner._dummy_run` calls `forward_model` inside `suppressed(self)`."""
-    import ast
-    from pathlib import Path
-
-    import vllm_torchtpu
-
-    src = (Path(vllm_torchtpu.__file__).parent / "runner" / "tpu_runner.py").read_text(
-        encoding="utf-8"
-    )
-    tree = ast.parse(src)
-    fn = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "_dummy_run"
-    )
-
-    def _is_suppress(item: ast.withitem) -> bool:
-        call = item.context_expr
-        return (
-            isinstance(call, ast.Call)
-            and ast.unparse(call.func) == "megakernel_adapter.suppressed"
-            and [ast.unparse(a) for a in call.args] == ["self"]
-        )
-
-    def _calls_forward(node: ast.AST) -> bool:
-        return any(
-            isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-            for c in ast.walk(node)
-        )
-
-    fwd_calls = [
-        c
-        for c in ast.walk(fn)
-        if isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-    ]
-    assert fwd_calls, "_dummy_run no longer calls self.forward_model"
-    guarded = [
-        w
-        for w in ast.walk(fn)
-        if isinstance(w, ast.With)
-        and any(_is_suppress(i) for i in w.items)
-        and _calls_forward(w)
-    ]
-    n_guarded = sum(
-        1
-        for w in guarded
-        for c in ast.walk(w)
-        if isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-    )
-    assert n_guarded == len(fwd_calls)
+tpu_runner = pytest.importorskip(
+    "vllm_torchtpu.runner.tpu_runner", reason="needs vLLM and torch_tpu"
+)
+TPUModelRunner = tpu_runner.TPUModelRunner
 
 
 class _FakeIntermediateTensors(list):
@@ -81,40 +42,7 @@ class _FakeIntermediateTensors(list):
     returns it whole: the list unwrapping after it would return its element."""
 
 
-def _runner_forward_model() -> Any:
-    """`TPUModelRunner.forward_model`; compiled from source without torch_tpu."""
-    try:
-        from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-    except ImportError:
-        pass
-    else:
-        return TPUModelRunner.forward_model
-    import ast
-    import textwrap
-    from pathlib import Path
-
-    import vllm_torchtpu
-    from vllm_torchtpu.megakernel import adapter as megakernel_adapter
-
-    path = Path(vllm_torchtpu.__file__).parent / "runner" / "tpu_runner.py"
-    src = path.read_text(encoding="utf-8")
-    fn = next(
-        n
-        for n in ast.walk(ast.parse(src))
-        if isinstance(n, ast.FunctionDef) and n.name == "forward_model"
-    )
-    fn_src = textwrap.dedent(ast.get_source_segment(src, fn) or "")
-    ns: dict[str, Any] = {
-        "megakernel_adapter": megakernel_adapter,
-        "IntermediateTensors": _FakeIntermediateTensors,
-    }
-    exec(compile(fn_src, str(path), "exec"), ns)
-    return ns["forward_model"]
-
-
 def _raw_outputs() -> list[Any]:
-    import torch
-
     h = torch.arange(6.0).reshape(3, 2)
     aux = [torch.ones(3, 2)]
     return [h, [h], (h,), (h, aux), [h, aux], _FakeIntermediateTensors([h])]
@@ -125,16 +53,9 @@ def test_runner_normalizes_megakernel_output_like_stock(
     raw_idx: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A megakernel step's output goes through the stock normalization."""
-    from types import SimpleNamespace
-
-    import torch
-
-    forward_model = _runner_forward_model()
-    # The name `forward_model` checks against, whether it's the real runner
-    # (vLLM's class) or compiled from source.
-    monkeypatch.setitem(
-        forward_model.__globals__, "IntermediateTensors", _FakeIntermediateTensors
-    )
+    forward_model = TPUModelRunner.forward_model
+    # The name `forward_model` checks against.
+    monkeypatch.setattr(tpu_runner, "IntermediateTensors", _FakeIntermediateTensors)
     raw = _raw_outputs()[raw_idx]
     stock_calls: list[dict[str, Any]] = []
 
@@ -152,7 +73,9 @@ def test_runner_normalizes_megakernel_output_like_stock(
 
     ids = torch.zeros((3,), dtype=torch.int32)
     pos = torch.zeros((3,), dtype=torch.int32)
-    stock = forward_model(SimpleNamespace(_megakernel=None, model=model), ids, pos)
+    stock = forward_model(
+        SimpleNamespace(_megakernel=None, _token_lookback=None, model=model), ids, pos
+    )
     assert len(stock_calls) == 1
     drv = _Driver(hit=True)
     mk = forward_model(SimpleNamespace(_megakernel=drv, model=model), ids, pos)
@@ -179,12 +102,7 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     """A declined step calls the stock model exactly as without a megakernel:
     the runner passes no extra model kwargs (`StepContext.model_kwargs` stays
     `None`), only the intermediate tensors."""
-    import inspect
-    from types import SimpleNamespace
-
-    import torch
-
-    forward_model = _runner_forward_model()
+    forward_model = TPUModelRunner.forward_model
     assert "model_kwargs" not in inspect.signature(forward_model).parameters
     stock_calls: list[dict[str, Any]] = []
     h = torch.zeros(2, 2)
@@ -201,7 +119,7 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
             return False, None
 
     drv = _Decline()
-    runner = SimpleNamespace(_megakernel=drv, model=model)
+    runner = SimpleNamespace(_megakernel=drv, _token_lookback=None, model=model)
     ids = torch.zeros((2,), dtype=torch.int32)
     pos = torch.zeros((2,), dtype=torch.int32)
     it = object()
@@ -214,80 +132,88 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     ]
 
 
-def test_worker_sync_weights_runs_the_weight_update_guard() -> None:
-    """`TPUWorker.sync_weights` runs the guard before syncing."""
-    import ast
-    from pathlib import Path
+def test_runner_passes_model_adapter_kwargs_to_the_megakernel_and_stock() -> None:
+    """Model-adapter kwargs reach the megakernel as `StepContext.model_kwargs`
+    (so it can decline them) and, on a declined step, the stock model."""
+    fwd = TPUModelRunner._forward_model_with_kwargs
+    stock_calls: list[dict[str, Any]] = []
+    h = torch.zeros(2, 2)
 
-    import vllm_torchtpu
+    def model(**kw: Any) -> Any:
+        stock_calls.append(kw)
+        return h
 
-    src = (Path(vllm_torchtpu.__file__).parent / "worker" / "tpu_worker.py").read_text(
-        "utf-8"
+    class _Decline:
+        ctx: Any = None
+
+        def try_forward(self, runner: Any, ctx: Any) -> tuple[bool, Any]:
+            self.ctx = ctx
+            return False, None
+
+    drv = _Decline()
+    runner = SimpleNamespace(
+        _megakernel=drv, _token_lookback=None, model=model, supports_mm_inputs=False
     )
-    fn = next(
-        n
-        for n in ast.walk(ast.parse(src))
-        if isinstance(n, ast.FunctionDef) and n.name == "sync_weights"
+    ids = torch.zeros((2,), dtype=torch.int32)
+    pos = torch.zeros((2,), dtype=torch.int32)
+    extra = {"adapter_state": object()}
+    out = fwd(runner, ids, pos, None, None, extra)
+    assert out[0] is h and out[1] is None
+    assert drv.ctx.model_kwargs == extra
+    assert stock_calls == [
+        dict(input_ids=ids, positions=pos, inputs_embeds=None, **extra)
+    ]
+
+    class _Hit:
+        def try_forward(self, runner: Any, ctx: Any) -> tuple[bool, Any]:
+            return True, h
+
+    hit = fwd(
+        SimpleNamespace(_megakernel=_Hit(), model=model), ids, pos, None, None, extra
     )
-    first = ast.unparse(fn.body[0])
-    assert first == "megakernel_adapter.guard_weight_update(self.model_runner)"
+    assert hit[0] is h and len(stock_calls) == 1, "a hit never runs the stock model"
 
 
-def _worker_compile_or_warm_up_model() -> Any:
-    """`TPUWorker.compile_or_warm_up_model`; compiled from source with stand-ins
-    for the global-state, thread, cache and GC helpers it calls."""
-    import ast
-    import contextlib
-    import textwrap
-    import time
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    import vllm_torchtpu
-
-    path = Path(vllm_torchtpu.__file__).parent / "worker" / "tpu_worker.py"
-    src = path.read_text(encoding="utf-8")
-    fn = next(
-        n
-        for n in ast.walk(ast.parse(src))
-        if isinstance(n, ast.FunctionDef) and n.name == "compile_or_warm_up_model"
-    )
-    fn_src = textwrap.dedent(ast.get_source_segment(src, fn) or "")
-    ns: dict[str, Any] = {
-        "time": time,
-        "CompilationTimes": lambda **kw: SimpleNamespace(**kw),
-        "CacheArtifactManager": SimpleNamespace(clear=lambda: None),
-        "_serving_global_state": contextlib.nullcontext,
-        "set_torch_threads_for_runtime": lambda: None,
-        "freeze_gc_heap": lambda: None,
-        "maybe_attach_gc_debug_callback": lambda: None,
-        "_release_free_host_heap": lambda: None,
-    }
-    exec(compile(fn_src, str(path), "exec"), ns)
-    return ns["compile_or_warm_up_model"]
-
-
-@pytest.mark.parametrize("with_megakernel", [False, True])
-def test_worker_warmup_calls_on_warmup_done_after_capture_model(
+@pytest.mark.parametrize("with_megakernel", [True, False])
+def test_capture_model_binds_and_warms_up_the_megakernel(
     with_megakernel: bool,
 ) -> None:
-    """`TPUWorker.compile_or_warm_up_model` calls the megakernel's
-    `on_warmup_done(runner)` once, after `capture_model()`."""
-    from types import SimpleNamespace
-
+    """`TPUModelRunner.capture_model` binds and warms up the megakernel once,
+    before the stock precompile (an eager runner stops right after it)."""
     events: list[Any] = []
-    runner = SimpleNamespace(capture_model=lambda: events.append("capture"))
+    runner = SimpleNamespace(
+        _add_pipeline_chunk_buckets=lambda: events.append("buckets"),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _pp_handoff=None,
+        enforce_eager=True,
+    )
     runner._megakernel = (
-        SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+        SimpleNamespace(bind_and_warmup=lambda r: events.append(("bind", r)))
         if with_megakernel
         else None
     )
-    worker = SimpleNamespace(
-        model_runner=runner,
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        speculative_config=None,
-    )
+    TPUModelRunner.capture_model(runner)
+    want = ["buckets", ("bind", runner)] if with_megakernel else ["buckets"]
+    assert events == want
 
-    _worker_compile_or_warm_up_model()(worker)
 
-    assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+def test_runner_overriding_forward_model_declines_the_megakernel() -> None:
+    """`megakernel_forward` is derived from the class: a runner subclass that
+    overrides `forward_model` (so never calls `try_forward`) declines at
+    startup with `runner_forward_unsupported`; one that inherits it doesn't."""
+
+    class _OwnForward(TPUModelRunner):
+        def forward_model(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+    class _Inherits(TPUModelRunner):
+        pass
+
+    assert object.__new__(TPUModelRunner).megakernel_forward is True
+    assert object.__new__(_Inherits).megakernel_forward is True
+    own = object.__new__(_OwnForward)
+    assert own.megakernel_forward is False
+    runner = testing.fake_runner(megakernel_forward=own.megakernel_forward)
+    res = guards.check_runner_features(runner, frozenset())
+    assert res is not None and res.code == "runner_forward_unsupported"
+    assert guards.check_runner_features(testing.fake_runner(), frozenset()) is None
