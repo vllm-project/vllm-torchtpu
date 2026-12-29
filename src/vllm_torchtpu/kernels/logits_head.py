@@ -92,11 +92,91 @@ def _slice_logits(hidden_ref, weight_ref, scale_refs):
     return logits * scale_refs[0][...] * scale_refs[1][...]
 
 
-def _slice_kernel(hidden_ref, weight_ref, *refs):
-    *scale_refs, logits_ref = refs
-    logits_ref[...] = _slice_logits(hidden_ref, weight_ref, scale_refs).astype(
-        logits_ref.dtype
-    )
+# Weight tile buffers of the slice kernels. A BlockSpec pipeline double-buffers,
+# so one tile's copy is in flight at a time; with three, two are. On tpu7x,
+# 13 tiles of an FP8 slice (85 MB): records at 128 rows 37.4 -> 33.4 us, the
+# DSpark draft head at 80 / 320 rows 34.0 -> 31.3 / 40.2 -> 35.4 us. A fourth
+# buffer adds nothing.
+WEIGHT_SLOTS = 3
+
+
+class _WeightRing:
+    """``num_tiles`` weight tiles from tile ``first`` of the [S, K] slice in
+    HBM, through WEIGHT_SLOTS VMEM buffers: `start` before the tile loop,
+    `wait` for tile ``n``'s buffer, `release` it once its reads are done."""
+
+    def __init__(self, weight_hbm, buf, sems, first: int, num_tiles: int):
+        self.weight_hbm, self.buf, self.sems = weight_hbm, buf, sems
+        self.first, self.num_tiles = first, num_tiles
+
+    def _copy(self, n):
+        slot, tile = n % WEIGHT_SLOTS, self.buf.shape[1]
+        return pltpu.make_async_copy(
+            self.weight_hbm.at[pl.ds((self.first + n) * tile, tile)],
+            self.buf.at[slot],
+            self.sems.at[slot],
+        )
+
+    def start(self):
+        for n in range(min(WEIGHT_SLOTS, self.num_tiles)):
+            self._copy(n).start()
+
+    def wait(self, n):
+        self._copy(n).wait()
+        return self.buf.at[n % WEIGHT_SLOTS]
+
+    def release(self, n):
+        @pl.when(n + WEIGHT_SLOTS < self.num_tiles)
+        def _():
+            self._copy(n + WEIGHT_SLOTS).start()
+
+
+def _weight_ring_scratch(tile: int, width: int, dtype) -> list:
+    return [
+        pltpu.VMEM((WEIGHT_SLOTS, tile, width), dtype),
+        pltpu.SemaphoreType.DMA((WEIGHT_SLOTS,)),
+    ]
+
+
+def _tile_scales(scale_refs, n, tile: int):
+    """The rows' scales and tile ``n``'s slice of the columns' (FP8)."""
+    if not scale_refs:
+        return ()
+    rows, cols = scale_refs
+    return rows, cols.at[:, pl.ds(pl.multiple_of(n * tile, tile), tile)]
+
+
+def _slice_kernel(hidden_ref, weight_hbm, *refs, tile_start, num_tiles):
+    *scale_refs, logits_hbm, weight_buf, weight_sems, out_buf, out_sems = refs
+    block, tile = out_buf.shape[1:]
+    rows = pl.ds(pl.program_id(0) * block, block)
+    ring = _WeightRing(weight_hbm, weight_buf, weight_sems, tile_start, num_tiles)
+    ring.start()
+
+    def write(n):  # tile n's logits out, double-buffered
+        return pltpu.make_async_copy(
+            out_buf.at[n % 2],
+            logits_hbm.at[rows, pl.ds(pl.multiple_of(n * tile, tile), tile)],
+            out_sems.at[n % 2],
+        )
+
+    def step(n, carry):
+        weight = ring.wait(n)
+        scales = _tile_scales(scale_refs, tile_start + n, tile)
+        logits = _slice_logits(hidden_ref, weight, scales)
+
+        @pl.when(n >= 2)
+        def _():
+            write(n - 2).wait()
+
+        out_buf[n % 2] = logits.astype(out_buf.dtype)
+        ring.release(n)
+        write(n).start()
+        return carry
+
+    jax.lax.fori_loop(0, num_tiles, step, 0)
+    for n in range(max(0, num_tiles - 2), num_tiles):
+        write(n).wait()
 
 
 def _check_slice_operands(hidden, weight, scales):
@@ -131,23 +211,28 @@ def logits_head_slice(
     block = min(rows, SLICE_BLOCK_ROWS)
     in_specs = [
         # One buffer: a row block is fetched once per pass over the tiles.
-        pl.BlockSpec((block, width), lambda r, n: (r, 0), pipeline_mode=pl.Buffered(1)),
-        pl.BlockSpec((tile, width), lambda r, n: (n + tile_start, 0)),
+        pl.BlockSpec((block, width), lambda r: (r, 0), pipeline_mode=pl.Buffered(1)),
+        pl.BlockSpec(memory_space=pl.ANY),
     ]
     if scales is not None:
         in_specs += [
-            pl.BlockSpec((block, 1), lambda r, n: (r, 0)),
-            pl.BlockSpec((1, tile), lambda r, n: (0, n + tile_start)),
+            pl.BlockSpec((block, 1), lambda r: (r, 0)),
+            pl.BlockSpec((1, weight.shape[0]), lambda r: (0, 0)),
         ]
     fp8 = "_fp8" if scales is not None else ""
     return pl.pallas_call(
-        _slice_kernel,
+        functools.partial(_slice_kernel, tile_start=tile_start, num_tiles=num_tiles),
         out_shape=jax.ShapeDtypeStruct((rows, num_tiles * tile), jnp.bfloat16),
-        grid=(rows // block, num_tiles),
+        grid=(rows // block,),
         in_specs=in_specs,
-        out_specs=pl.BlockSpec((block, tile), lambda r, n: (r, n)),
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        scratch_shapes=[
+            *_weight_ring_scratch(tile, width, weight.dtype),
+            pltpu.VMEM((2, block, tile), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary", "arbitrary"),
+            dimension_semantics=("arbitrary",),
             vmem_limit_bytes=SLICE_VMEM_LIMIT_BYTES,
         ),
         name=f"logits_head_slice{fp8}_m{rows}_t{num_tiles}",
@@ -162,79 +247,86 @@ _NO_COLUMN = 2**30
 def _records_kernel(
     scalars_ref,
     hidden_ref,
-    weight_ref,
+    weight_hbm,
     temperature_ref,
     excluded_ref,
     *refs,
     vocab_size,
+    num_tiles,
 ):
-    *scale_refs, records_ref, best_ref, best_col_ref, drawn_ref, drawn_col_ref = refs
-    row_block, n = pl.program_id(0), pl.program_id(1)
+    *scale_refs, records_ref, weight_buf, weight_sems = refs[:-4]
+    best_ref, best_col_ref, drawn_ref, drawn_col_ref = refs[-4:]
+    row_block = pl.program_id(0)
+    tile = weight_buf.shape[1]
+    ring = _WeightRing(weight_hbm, weight_buf, weight_sems, 0, num_tiles)
+    ring.start()
+    for value, col in ((best_ref, best_col_ref), (drawn_ref, drawn_col_ref)):
+        value[...] = jnp.full(value.shape, -jnp.inf, jnp.float32)
+        col[...] = jnp.zeros(col.shape, jnp.int32)
 
-    @pl.when(n == 0)
-    def _():
-        for value, col in ((best_ref, best_col_ref), (drawn_ref, drawn_col_ref)):
-            value[...] = jnp.full(value.shape, -jnp.inf, jnp.float32)
-            col[...] = jnp.zeros(col.shape, jnp.int32)
-
-    # The BF16 logits `logits_head_slice` writes, so argmaxes agree with it.
-    logits = (
-        _slice_logits(hidden_ref, weight_ref, scale_refs)
-        .astype(jnp.bfloat16)
-        .astype(jnp.float32)
-    )
-    col = n * weight_ref.shape[0] + jax.lax.broadcasted_iota(jnp.int32, logits.shape, 1)
-    valid = scalars_ref[1] + col < vocab_size
-
-    def keep_max(scores, value_ref, col_ref):
-        # Earlier tiles hold lower columns: a tie keeps the earlier winner.
-        top = jnp.max(scores, axis=1, keepdims=True)
-        at = jnp.min(jnp.where(scores == top, col, _NO_COLUMN), axis=1, keepdims=True)
-        take = top > value_ref[...]
-        value_ref[...] = jnp.where(take, top, value_ref[...])
-        col_ref[...] = jnp.where(take, at, col_ref[...])
-
-    # NaN logits come out of a broken model either way; they rank first, as
-    # in an argmax over the row, for both records.
-    logits = jnp.where(jnp.isnan(logits), jnp.inf, logits)
-    keep_max(jnp.where(valid, logits, -jnp.inf), best_ref, best_col_ref)
-    pltpu.prng_seed(scalars_ref[0], row_block * 256 + n)
-    bits = pltpu.prng_random_bits(logits.shape)
-    uniform = (
-        jax.lax.bitcast_convert_type(
-            jax.lax.shift_right_logical(bits, 9) | 0x3F800000, jnp.float32
+    def step(n, carry):
+        weight = ring.wait(n)
+        # The BF16 logits `logits_head_slice` writes, so argmaxes agree with it.
+        logits = (
+            _slice_logits(hidden_ref, weight, _tile_scales(scale_refs, n, tile))
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
         )
-        - 1.0
-    )
-    finfo = jnp.finfo(jnp.float32)
-    gumbel = -jnp.log(-jnp.log(jnp.clip(uniform, finfo.tiny, 1.0 - finfo.eps)))
-    keep_max(
-        jnp.where(
-            valid & (col != excluded_ref[...]),
-            logits / temperature_ref[...] + gumbel,
-            -jnp.inf,
-        ),
-        drawn_ref,
-        drawn_col_ref,
-    )
+        ring.release(n)
+        col = n * tile + jax.lax.broadcasted_iota(jnp.int32, logits.shape, 1)
+        valid = scalars_ref[1] + col < vocab_size
 
-    @pl.when(n == pl.num_programs(1) - 1)
-    def _():
-        lane = jax.lax.broadcasted_iota(jnp.int32, records_ref.shape, 1)
-        start = scalars_ref[1]
-        records_ref[...] = jnp.where(
-            lane == 0,
-            jax.lax.bitcast_convert_type(best_ref[...], jnp.int32),
+        def keep_max(scores, value_ref, col_ref):
+            # Earlier tiles hold lower columns: a tie keeps the earlier winner.
+            top = jnp.max(scores, axis=1, keepdims=True)
+            at = jnp.min(
+                jnp.where(scores == top, col, _NO_COLUMN), axis=1, keepdims=True
+            )
+            take = top > value_ref[...]
+            value_ref[...] = jnp.where(take, top, value_ref[...])
+            col_ref[...] = jnp.where(take, at, col_ref[...])
+
+        # NaN logits come out of a broken model either way; they rank first, as
+        # in an argmax over the row, for both records.
+        logits = jnp.where(jnp.isnan(logits), jnp.inf, logits)
+        keep_max(jnp.where(valid, logits, -jnp.inf), best_ref, best_col_ref)
+        pltpu.prng_seed(scalars_ref[0], row_block * 256 + n)
+        bits = pltpu.prng_random_bits(logits.shape)
+        uniform = (
+            jax.lax.bitcast_convert_type(
+                jax.lax.shift_right_logical(bits, 9) | 0x3F800000, jnp.float32
+            )
+            - 1.0
+        )
+        finfo = jnp.finfo(jnp.float32)
+        gumbel = -jnp.log(-jnp.log(jnp.clip(uniform, finfo.tiny, 1.0 - finfo.eps)))
+        keep_max(
             jnp.where(
-                lane == 1,
-                best_col_ref[...] + start,
-                jnp.where(
-                    lane == 2,
-                    jax.lax.bitcast_convert_type(drawn_ref[...], jnp.int32),
-                    jnp.where(lane == 3, drawn_col_ref[...] + start, 0),
-                ),
+                valid & (col != excluded_ref[...]),
+                logits / temperature_ref[...] + gumbel,
+                -jnp.inf,
             ),
+            drawn_ref,
+            drawn_col_ref,
         )
+        return carry
+
+    jax.lax.fori_loop(0, num_tiles, step, 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, records_ref.shape, 1)
+    start = scalars_ref[1]
+    records_ref[...] = jnp.where(
+        lane == 0,
+        jax.lax.bitcast_convert_type(best_ref[...], jnp.int32),
+        jnp.where(
+            lane == 1,
+            best_col_ref[...] + start,
+            jnp.where(
+                lane == 2,
+                jax.lax.bitcast_convert_type(drawn_ref[...], jnp.int32),
+                jnp.where(lane == 3, drawn_col_ref[...] + start, 0),
+            ),
+        ),
+    )
 
 
 def logits_head_slice_records(
@@ -266,23 +358,22 @@ def logits_head_slice_records(
     tile = SLICE_TILE
     num_tiles = weight.shape[0] // tile
     block = min(rows, SLICE_BLOCK_ROWS)
-    per_row = pl.BlockSpec((block, 1), lambda r, n, _: (r, 0))
+    per_row = pl.BlockSpec((block, 1), lambda r, _: (r, 0))
     in_specs = [
-        pl.BlockSpec(
-            (block, width), lambda r, n, _: (r, 0), pipeline_mode=pl.Buffered(1)
-        ),
-        pl.BlockSpec((tile, width), lambda r, n, _: (n, 0)),
+        pl.BlockSpec((block, width), lambda r, _: (r, 0), pipeline_mode=pl.Buffered(1)),
+        pl.BlockSpec(memory_space=pl.ANY),
         per_row,
         per_row,
     ]
     if scales is not None:
-        in_specs += [per_row, pl.BlockSpec((1, tile), lambda r, n, _: (0, n))]
+        in_specs += [per_row, pl.BlockSpec((1, weight.shape[0]), lambda r, _: (0, 0))]
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1,
-        grid=(rows // block, num_tiles),
+        grid=(rows // block,),
         in_specs=in_specs,
-        out_specs=pl.BlockSpec((block, RECORD_LANES), lambda r, n, _: (r, 0)),
+        out_specs=pl.BlockSpec((block, RECORD_LANES), lambda r, _: (r, 0)),
         scratch_shapes=[
+            *_weight_ring_scratch(tile, width, weight.dtype),
             pltpu.VMEM((block, 1), jnp.float32),
             pltpu.VMEM((block, 1), jnp.int32),
             pltpu.VMEM((block, 1), jnp.float32),
@@ -291,11 +382,11 @@ def logits_head_slice_records(
     )
     fp8 = "_fp8" if scales is not None else ""
     return pl.pallas_call(
-        functools.partial(_records_kernel, vocab_size=vocab_size),
+        functools.partial(_records_kernel, vocab_size=vocab_size, num_tiles=num_tiles),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((rows, RECORD_LANES), jnp.int32),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary", "arbitrary"),
+            dimension_semantics=("arbitrary",),
             vmem_limit_bytes=SLICE_VMEM_LIMIT_BYTES,
         ),
         name=f"logits_head_slice_records{fp8}_m{rows}_t{num_tiles}",
