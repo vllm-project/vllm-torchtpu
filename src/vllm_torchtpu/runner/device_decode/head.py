@@ -251,7 +251,7 @@ def decode_head_impl(
     sampled = tokens.view(-1).to(torch.int32)
     columns = [sampled.unsqueeze(1), pos.unsqueeze(1)]
     if num_logprobs >= 0:
-        logprobs = gather_logprobs_impl(logits, tokens, num_logprobs)
+        logprobs = gather_logprobs_impl(logits, tokens, max_logprobs=num_logprobs)
         columns += [
             logprobs.logprob_token_ids,
             logprobs.logprobs.view(torch.int32),

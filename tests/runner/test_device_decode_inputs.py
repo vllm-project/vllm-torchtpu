@@ -436,12 +436,7 @@ def check_equivalence(stock, inputs, metadata, num_reqs):
             "mamba_prefill_ckpt_indices",
         ):
             assert_equal(getattr(got, field), getattr(want, field))
-        for field in (
-            "pcp_metadata",
-            "sequence_layout_kind",
-            "sequence_layout_protocol",
-            "sequence_layout_version",
-        ):
+        for field in ("pcp_metadata", "use_pcp_streaming"):
             assert getattr(got, field) == getattr(want, field), field
 
 
@@ -557,6 +552,18 @@ def test_walk_geometry_is_the_serving_walk(geometry_name):
     assert walk.compact_mamba == (bool(geometry.mamba) and not unified)
     assert walk.single_table == (num_groups == 1)
     assert walk.ckpt_window == 1
+
+
+def test_walk_geometry_leaves_compact_slot_ids_to_build():
+    """With compact mamba slot ids on the unified layout, build() takes the
+    compact ids, so the walk derives no mamba indices, as the serving walk
+    with mamba_state_indices set."""
+    runner = make_runner(GEOMETRIES["unified"])
+    runner._has_mamba_state = True
+    walk = WalkGeometry.from_runner(runner)
+    assert walk.gids == (0, 1, 2, 3)
+    assert walk.mamba_geom == ()
+    assert walk.compact_mamba
 
 
 def test_decode_shapes_cover_every_single_chunk_batch():

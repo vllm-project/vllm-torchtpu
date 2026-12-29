@@ -44,10 +44,6 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     gumbel_noise_from_uniform,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    AllSequenceLayoutPlanner,
-    SequenceLayoutPlan,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -256,11 +252,7 @@ class DeviceDecodeController:
             ("pooling", r.is_pooling_model),
             ("speculative decoding", r.speculative_config is not None),
             ("pipeline parallelism", parallel.pipeline_parallel_size > 1),
-            (
-                "prefill context parallelism",
-                r.pcp_manager is not None
-                or not isinstance(r.sequence_layout_planner, AllSequenceLayoutPlanner),
-            ),
+            ("prefill context parallelism", r.pcp_manager is not None),
             ("decode context parallelism", parallel.decode_context_parallel_size > 1),
             ("M-RoPE", r.uses_mrope),
             ("multimodal", r.supports_mm_inputs),
@@ -448,7 +440,9 @@ class DeviceDecodeController:
                 self._disable(f"verified inputs: {mismatch}")
                 return False
         attn_metadata = build_decode_attention_metadata(r, inputs, shape, offsets)
-        r._last_sequence_layout_plan = self._layout_plan(scheduler_output, shape)
+        # One token per request, as a stock non-PCP step records for
+        # _token_padding_update.
+        r._last_non_pcp_local_num_tokens = num_reqs
         r._collect_mamba_state_seed_copies(scheduler_output, 0, num_reqs)
         r._flush_mamba_state_seed_copies()
         r._record_input_staging_fence()
@@ -680,24 +674,6 @@ class DeviceDecodeController:
         )
         return r._upload_unless_unchanged("prefill_ckpt_offsets", offsets[:target_rows])
 
-    def _layout_plan(
-        self, scheduler_output: Any, shape: DecodeShape
-    ) -> SequenceLayoutPlan:
-        num_reqs = shape.num_reqs
-        plan = self.runner.sequence_layout_planner.prepare_real(
-            runner=self.runner,
-            scheduler_output=scheduler_output,
-            start_index=0,
-            num_reqs=num_reqs,
-            num_scheduled_tokens_per_req=self._ones[:num_reqs],
-            total_num_scheduled_tokens=num_reqs,
-            use_max_model_len=True,
-            target_num_reqs=shape.target_rows,
-            padded_num_reqs=shape.num_reqs_padded,
-        )
-        assert plan.local_padded_num_tokens == shape.num_tokens_padded, (plan, shape)
-        return plan
-
     def _forward(
         self,
         attn_metadata: Any,
@@ -755,7 +731,9 @@ class DeviceDecodeController:
                 attn_metadata = build_decode_attention_metadata(
                     r, inputs, shape, offsets
                 )
-                r._last_sequence_layout_plan = self._layout_plan(None, shape)
+                # One token per request, as a stock non-PCP step records
+                # for _token_padding_update.
+                r._last_non_pcp_local_num_tokens = shape.num_reqs
                 r._record_input_staging_fence()
                 r._token_padding_update(shape.num_tokens_padded)
                 logits = self._forward(

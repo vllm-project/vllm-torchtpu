@@ -542,12 +542,17 @@ def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
         warmed.add((dummy_logits.dtype, dummy_temperatures.dtype))
         return torch.zeros((dummy_logits.shape[0], 1), dtype=torch.int64)
 
-    def gather(dummy_logits, _tokens):
+    def gather(dummy_logits, *_args):
         gathered.add(dummy_logits.dtype)
         return SimpleNamespace(logprobs=torch.zeros(1))
 
     runner.sample_from_logits_func = sample
     runner.gather_logprobs = gather
+    # The logprob_token_ids gathers warm on the same dummy logits; with
+    # max_logprobs > 0 the mixed gather warms too.
+    runner.model_config.max_logprobs = 20
+    runner.gather_logprobs_for_token_ids = gather
+    runner.gather_logprobs_with_token_ids = gather
     runner._precompile_sample_from_logits()
     runner._precompile_gather_logprobs()
     assert warmed == {served}
@@ -568,6 +573,8 @@ def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
     runner.spec_bonus_and_target_logits = bonus_and_target
     runner.spec_gather_bonus_and_target_logits = bonus_and_target
     runner.rejection_sampler = verifier = DtypeRecordingVerifier()
+    # A greedy drafter: the random path warms without draft probabilities.
+    runner.drafter = None
     runner._precompile_rejection_sampler()
     assert gathered == {logits.dtype}
     assert verifier.seen == {(logits.dtype, None), served}
