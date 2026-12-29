@@ -1140,6 +1140,8 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         sched.config = SimpleNamespace(num_workers=num_workers)
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._req_traces = {}
+        sched._in_flight_load_traces = {}
         return sched
 
     def _stock_meta(self, store_jobs=None, load_jobs=None, jobs_to_flush=None):
@@ -1386,6 +1388,8 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
                 return None
 
         sched = object.__new__(_TestTPURaidenOffloadingScheduler)
+        sched._req_traces = {}
+        sched._in_flight_load_traces = {}
         sched.config = SchedulerOffloadConfig(
             kv_group_configs=(
                 GroupOffloadConfig(
@@ -5948,6 +5952,8 @@ class TestExternalPrefixProbe(unittest.TestCase):
         sched = object.__new__(TPURaidenOffloadingScheduler)
         sched.config = SimpleNamespace(kv_group_configs=groups)
         sched._raiden_manager = self.manager
+        sched._req_traces = {}
+        sched._in_flight_load_traces = {}
         return sched
 
     @staticmethod

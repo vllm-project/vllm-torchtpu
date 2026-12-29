@@ -49,6 +49,7 @@ Core mechanisms:
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -126,6 +127,7 @@ from vllm_torchtpu.offload.raiden_store import (
     check_kv_leaves_registered,
     draft_kv_layer_names,
 )
+from vllm_torchtpu.tracing.otel import emit_completed_span, is_otel_sampled
 from vllm_torchtpu.utils import record_fence_event
 
 if TYPE_CHECKING:
@@ -221,6 +223,65 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         )
 
 
+_TRACE_TTL_NS = 120_000_000_000
+_TRACE_INSTRUMENTATION_NAME = "vllm_torchtpu.tracing.offload"
+_SOURCE_TO_OFFLOAD_TIER: dict[CacheHitSource, str] = {
+    CacheHitSource.HOST: "host",
+    CacheHitSource.P2P: "peer",
+    CacheHitSource.DISK: "storage",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ReqTrace:
+    """Trace context snapshotted for a sampled request on arrival."""
+
+    trace_headers: dict[str, str]
+    role: str
+    recorded_mono_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _InFlightLoadTrace:
+    """Per-job trace snapshot surviving ``request_finished`` on mid-load abort."""
+
+    trace_headers: dict[str, str]
+    req_id: str
+    role: str
+    start_wall_ns: int
+    start_mono_ns: int
+    tier: str | None
+    num_blocks: int
+
+
+def derive_vllm_role(kv_transfer_params: Mapping[str, Any] | None) -> str:
+    """Derives ``vllm.role`` ignoring internal ``_``-prefixed parameter keys."""
+    if not isinstance(kv_transfer_params, Mapping):
+        return "unified"
+    public = {k: v for k, v in kv_transfer_params.items() if not str(k).startswith("_")}
+    if public.pop("do_remote_decode", None) is True:
+        return "prefill"
+    if public and public.get("do_remote_prefill") is not False:
+        return "decode"
+    return "unified"
+
+
+def _resolve_offload_tier(src_spec: RaidenLoadStoreSpec) -> str | None:
+    """Resolves ``tpu_raiden.offload.tier`` from pinned ``key_sources``."""
+    if not src_spec.pinned:
+        return None
+    tiers: set[str] = set()
+    for key in src_spec.keys:
+        for source, count in src_spec.key_sources.get(key, ()):
+            if count > 0:
+                tier = _SOURCE_TO_OFFLOAD_TIER.get(source)
+                if tier is not None:
+                    tiers.add(tier)
+    if not tiers:
+        return None
+    return next(iter(tiers)) if len(tiers) == 1 else "mixed"
+
+
 @dataclass
 class _ParkedStore:
     """A store job parked until every worker rank acknowledges the device fence."""
@@ -288,6 +349,43 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 row_bytes,
                 self._staged.max_part_rows,
             )
+        self._req_traces: dict[str, _ReqTrace] = {}
+        self._in_flight_load_traces: dict[int, _InFlightLoadTrace] = {}
+
+    def _evict_stale_traces(self, now_ns: int | None = None) -> None:
+        now = time.perf_counter_ns() if now_ns is None else now_ns
+        stale_reqs = [
+            req_id
+            for req_id, entry in self._req_traces.items()
+            if now - entry.recorded_mono_ns > _TRACE_TTL_NS
+        ]
+        for req_id in stale_reqs:
+            del self._req_traces[req_id]
+        stale_jobs = [
+            job_id
+            for job_id, entry in self._in_flight_load_traces.items()
+            if now - entry.start_mono_ns > _TRACE_TTL_NS
+        ]
+        for job_id in stale_jobs:
+            del self._in_flight_load_traces[job_id]
+
+    def on_new_request(self, request: Request) -> None:
+        super().on_new_request(request)
+        headers = request.trace_headers
+        if headers and is_otel_sampled(headers):
+            now_ns = time.perf_counter_ns()
+            self._evict_stale_traces(now_ns)
+            self._req_traces[request.request_id] = _ReqTrace(
+                trace_headers=dict(headers),
+                role=derive_vllm_role(request.kv_transfer_params),
+                recorded_mono_ns=now_ns,
+            )
+
+    def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
+        try:
+            return super().request_finished(request)
+        finally:
+            self._req_traces.pop(request.request_id, None)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens, *args, **kwargs):
         out = super().get_num_new_matched_tokens(
@@ -396,6 +494,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             if self._restore_log is not None:
                 self._restore_log.record_start(job_id, src_spec.keys, job.req_id)
+            # Snapshot before submit_load_job to latch start timestamps and
+            # handle synchronous pinned=False completion inside submit_load_job.
+            req_trace = self._req_traces.get(job.req_id)
+            if req_trace is not None:
+                self._in_flight_load_traces[job_id] = _InFlightLoadTrace(
+                    trace_headers=req_trace.trace_headers,
+                    req_id=job.req_id,
+                    role=req_trace.role,
+                    start_wall_ns=time.time_ns(),
+                    start_mono_ns=time.perf_counter_ns(),
+                    tier=_resolve_offload_tier(src_spec),
+                    num_blocks=len(device_block_ids),
+                )
             manager.submit_load_job(
                 job_id,
                 src_spec.keys,
@@ -443,6 +554,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 finished_loads[finished_job.job_id] = finished_job.req_id
                 if not finished_job.success:
                     failed_load_req_ids.add(finished_job.req_id)
+                load_trace = self._in_flight_load_traces.pop(finished_job.job_id, None)
+                if load_trace is not None:
+                    attrs: dict[str, Any] = {
+                        "vllm.request.id": load_trace.req_id,
+                        "vllm.role": load_trace.role,
+                        "tpu_raiden.num_blocks": load_trace.num_blocks,
+                    }
+                    if load_trace.tier is not None:
+                        attrs["tpu_raiden.offload.tier"] = load_trace.tier
+                    emit_completed_span(
+                        "kv_offload.load",
+                        start_time_ns=load_trace.start_wall_ns,
+                        end_time_ns=load_trace.start_wall_ns
+                        + max(0, time.perf_counter_ns() - load_trace.start_mono_ns),
+                        attributes=attrs,
+                        trace_headers=load_trace.trace_headers,
+                        is_error=not finished_job.success,
+                        instrumentation_name=_TRACE_INSTRUMENTATION_NAME,
+                    )
+
+        if self._req_traces or self._in_flight_load_traces:
+            self._evict_stale_traces()
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
