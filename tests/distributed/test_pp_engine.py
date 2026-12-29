@@ -133,7 +133,10 @@ def _engine_config(pp, async_scheduling):
     reads."""
     return SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
-        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=async_scheduling,
+            async_scheduling_depth=2,
+        ),
     )
 
 

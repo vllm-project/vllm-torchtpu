@@ -209,6 +209,7 @@ def _batched_rpa_impl() -> Any:
     )
 
     impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+    impl.head_size = 128
     impl.decode_query_size = 8
     impl.initialize_kernel = lambda *args, **kwargs: None
     return impl
@@ -237,6 +238,12 @@ def _runner_bound_draft_impl(draft_tp: int) -> Any:
     )
     runner.drafter = SimpleNamespace(_draft_attn_layer_names={"draft.0"})
     runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=draft_tp)
+    # verify_prefill_stage.stage_len reads these; head_dim 128 keeps MIXED.
+    runner._static_verify_q_len = None
+    runner._static_verify_from_stage = False
+    runner._verify_prefill_stage_refused = False
+    runner.pcp_manager = None
+    runner._megakernel = None
     with (
         patch(
             "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
