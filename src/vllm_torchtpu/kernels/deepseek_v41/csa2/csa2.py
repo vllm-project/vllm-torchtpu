@@ -846,8 +846,14 @@ def _csa2_kernel_impl(
         for j in range(4):
             step(1 + 4 * k + j, steady=True, bank=(1 + j) & 1, input_bank=(1 + j) & 3)
 
-    quartets = (end - 1) // 4
-    lax.fori_loop(0, quartets, quartet, None)
+    if not uniform_tiles and tokens <= 64:
+        # A decode-sized call runs a few tiles. Four inlined tile bodies there
+        # only add code, and the kernel's code size alone decides whether
+        # csa2 runs ~5 or ~11 us at a layer of the served decode program.
+        quartets = 0
+    else:
+        quartets = (end - 1) // 4
+        lax.fori_loop(0, quartets, quartet, None)
     end = 1 + 4 * quartets
     if uniform_tiles:
         for tile in range(end, count - 1):
