@@ -160,3 +160,29 @@ def test_env_default_off(monkeypatch):
     )
     assert envs.TPU_FP8_LM_HEAD is False
     assert envs.TPU_MINIMAX_M3_FP8_DRAFT_LINEARS is False
+
+
+@pytest.mark.parametrize("rows", [8, kernel.BLOCK_M + 8])
+def test_kernel_compiles_for_tpu7x(rows):
+    """Deviceless tpu7x AOT compile (Mosaic lowering of the mixed bf16 x e4m3
+    dot and the VMEM limit) at the served hidden size 6144, a per-rank vocab
+    that is not a multiple of BLOCK_V (200064 / 8), a decode row count and
+    one above BLOCK_M."""
+    import jax
+    from jax.experimental import topologies
+    from jax.sharding import SingleDeviceSharding
+
+    try:
+        topology = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    sharding = SingleDeviceSharding(topology.devices[0])
+    hidden, vocab = 6144, 200064 // 8
+    assert vocab % kernel.BLOCK_V
+    args = (
+        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16, sharding=sharding),
+        jax.ShapeDtypeStruct((vocab, hidden), jnp.float8_e4m3fn, sharding=sharding),
+        jax.ShapeDtypeStruct((1, vocab), jnp.float32, sharding=sharding),
+    )
+    compiled = jax.jit(kernel.fp8_lm_head).lower(*args).compile()
+    assert compiled.out_info.shape == (rows, vocab)
