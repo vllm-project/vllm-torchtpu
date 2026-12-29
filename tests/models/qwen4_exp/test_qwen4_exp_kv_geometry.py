@@ -51,6 +51,7 @@ from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCacheOwner
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -345,10 +346,10 @@ def test_registered_layer_drives_the_block_size_page(
     assert registered == geometry
     assert layer.attn.num_heads == (2 if folded else 1) * layer.num_heads
     if core is CoreAttn.QSA:
-        # Sparse layers stay unfolded, and the index cache keeps main's spec.
+        # Sparse layers attach compact side-cache owners targeting main's pool.
         assert layer.indexer is not None
-        index_cache = layer.indexer.index_cache
-        assert (index_cache.num_kv_heads, index_cache.head_size) == logical
+        assert isinstance(layer.indexer, QsaSideCacheOwner)
+        assert layer.indexer.main_attn_layer_name == layer.attn.layer_name
     else:
         assert layer.indexer is None
 
