@@ -179,7 +179,7 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
         return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
-    if lm_head_top1.draft_head_takes_kernel(processor, head, hidden_states):
+    if lm_head_top1.supports(processor, head, hidden_states, with_logits=False):
         return _kernel_top_tokens(processor, head, hidden_states)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)

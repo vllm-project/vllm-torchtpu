@@ -128,22 +128,68 @@ def test_kernel_dispatch():
 
 
 @pytest.mark.parametrize("draft_rows", [0, 64, 128, 256])
-def test_draft_head_takes_one_path_for_every_bucket(draft_rows):
+def test_draft_head_takes_one_path_for_every_bucket(monkeypatch, draft_rows):
     from vllm_torchtpu.kernels import lm_head_top1 as kernel
     from vllm_torchtpu.layers.adapter import lm_head_top1
+    from vllm_torchtpu.layers.adapter.sample import distributed_sampling
 
     model = _Model(_head(_weight()))
-    processor, head = model.logits_processor, model.lm_head
+    head = model.lm_head
+    head.tp_size = 1
+    head.org_vocab_start_index = torch.tensor(0, dtype=torch.int32)
+    head.num_org_vocab_padding = torch.tensor(0, dtype=torch.int32)
     runner_utils.relayout_lm_heads(model, draft_model=model, draft_top1_rows=draft_rows)
-    takes = {
-        rows: lm_head_top1.draft_head_takes_kernel(
-            processor, head, _TpuHidden(rows, HIDDEN)
-        )
-        for rows in (1, 16, 64, 65, 128)
-        if rows <= max(draft_rows, 1)
-    }
-    expected = 0 < draft_rows <= kernel.MAX_M
-    assert set(takes.values()) == {expected}
+
+    class _FakeTpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return type("Device", (), {"type": "tpu"})()
+
+    kernel_calls: list[tuple[int, bool]] = []
+    xla_calls: list[int] = []
+
+    monkeypatch.setattr(
+        lm_head_top1,
+        "shard_top1",
+        lambda _head, hidden, valid, *, with_logits: (
+            kernel_calls.append((hidden.shape[0], with_logits)),
+            (
+                torch.zeros(hidden.shape[0], 1, dtype=torch.float32),
+                torch.arange(hidden.shape[0], dtype=torch.int32).unsqueeze(-1) % SHARD,
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        distributed_sampling,
+        "_xla_shard_logits",
+        lambda proc, hd, hidden, num_pad: (
+            xla_calls.append(hidden.shape[0]),
+            (
+                None,
+                torch.zeros(hidden.shape[0], 1, dtype=torch.bfloat16),
+                torch.zeros(hidden.shape[0], 1, dtype=torch.int64),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        distributed_sampling,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=-1: x,
+    )
+
+    buckets = [r for r in (1, 16, 64, 65, 128) if r <= max(draft_rows, 1)]
+    for rows in buckets:
+        h = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16).as_subclass(_FakeTpuTensor)
+        out = distributed_sampling.greedy_tokens(model, h)
+        assert out.shape == (rows, 1)
+
+    expect_kernel = 0 < draft_rows <= kernel.MAX_M
+    if expect_kernel:
+        assert kernel_calls == [(r, False) for r in buckets]
+        assert not xla_calls
+    else:
+        assert xla_calls == buckets
+        assert not kernel_calls
 
 
 def test_separate_head_dtype_is_kept():

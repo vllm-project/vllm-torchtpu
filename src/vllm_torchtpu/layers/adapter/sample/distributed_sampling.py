@@ -102,6 +102,34 @@ def _mask_shard_padding(
     )
 
 
+def _xla_shard_logits(
+    processor: LogitsProcessor,
+    head: VocabParallelEmbedding,
+    hidden_states: torch.Tensor,
+    num_padding: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bias = getattr(head, "bias", None)
+    logits = processor(head, hidden_states, bias, skip_gather=True)
+    assert logits is not None
+    logits = _mask_shard_padding(logits, num_padding)
+    shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
+    return logits, shard_max, shard_argmax
+
+
+def _pack_greedy_pair(
+    shard_max: torch.Tensor,
+    shard_argmax: torch.Tensor,
+    vocab_start: torch.Tensor,
+) -> torch.Tensor:
+    return torch.cat(
+        [
+            shard_max.to(torch.float32).view(torch.int32),
+            shard_argmax.to(torch.int32) + vocab_start,
+        ],
+        dim=-1,
+    )
+
+
 def _prepare_shard_logits(
     owner: torch.nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
@@ -116,18 +144,10 @@ def _prepare_shard_logits(
             head, hidden_states, valid, with_logits=True
         )
     else:
-        bias = getattr(head, "bias", None)
-        logits = processor(head, hidden_states, bias, skip_gather=True)
-        assert logits is not None
-        logits = _mask_shard_padding(logits, num_padding)
-        shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
-    greedy_pair = torch.cat(
-        [
-            shard_max.to(torch.float32).view(torch.int32),
-            shard_argmax.to(torch.int32) + vocab_start,
-        ],
-        dim=-1,
-    )
+        logits, shard_max, shard_argmax = _xla_shard_logits(
+            processor, head, hidden_states, num_padding
+        )
+    greedy_pair = _pack_greedy_pair(shard_max, shard_argmax, vocab_start)
     return logits, vocab_start, greedy_pair, int(head.tp_size)
 
 
@@ -224,10 +244,23 @@ def greedy_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.
     each rank's greedy pair. Ties resolve to the lowest token id: the local
     max keeps the first index of the shard and the cross-rank argmax the first
     rank, which owns the lower ids."""
-    _, _, greedy_pair, tp_size = _prepare_shard_logits(owner, hidden_states)
+    processor = cast("LogitsProcessor", owner.logits_processor)
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
+    num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
+    if lm_head_top1.draft_head_takes_kernel(processor, head, hidden_states):
+        valid = head.num_embeddings_per_partition - num_padding
+        shard_max, shard_argmax = lm_head_top1.shard_top1(
+            head, hidden_states, valid, with_logits=False
+        )
+    else:
+        _, shard_max, shard_argmax = _xla_shard_logits(
+            processor, head, hidden_states, num_padding
+        )
+    greedy_pair = _pack_greedy_pair(shard_max, shard_argmax, vocab_start)
     rows = greedy_pair.shape[0]
     gathered = tensor_model_parallel_all_gather(greedy_pair, dim=-1).reshape(
-        rows, tp_size, 2
+        rows, int(head.tp_size), 2
     )
     return _decode_greedy(gathered)
 
