@@ -124,27 +124,34 @@ def calculate_and_store_out(
             q_src, q_sz = schedule_ref.get_dma_q(step_idx, b_idx)
             blk0 = q_src // num_lanes
             off0 = q_src % num_lanes
-            lse_f32 = lse_val.astype(jnp.float32)
-            if kv_h == 1:
-                lse_3d = lse_f32.reshape(cfgs.bq_sz, aq, num_lanes)
-            else:
-                lse_3d = (
-                    lse_f32.reshape(kv_h, cfgs.bq_sz, aq, num_lanes)
-                    .transpose(1, 0, 2, 3)
-                    .reshape(cfgs.bq_sz, kv_h * aq, num_lanes)
-                )
             if cfgs.bq_sz == 1:
+                lse_out = lse_val.astype(cfgs.serve.dtype_out)
+                if kv_h == 1:
+                    lse_3d = lse_out.reshape(1, aq, num_lanes)
+                else:
+                    lse_3d = (
+                        lse_out.reshape(kv_h, 1, aq, num_lanes)
+                        .transpose(1, 0, 2, 3)
+                        .reshape(1, kv_h * aq, num_lanes)
+                    )
                 cols_2d = jax.lax.broadcasted_iota(jnp.int32, (kv_h * aq, num_lanes), 1)
                 mask = cols_2d == off0
 
                 @pl.when((q_sz > 0) & (blk0 < max_blks))
                 def _store_one():
                     cur = lse_o_vref[blk0, :, :]
-                    lse_o_vref[blk0, :, :] = jnp.where(
-                        mask, lse_3d[0].astype(cfgs.serve.dtype_out), cur
-                    )
+                    lse_o_vref[blk0, :, :] = jnp.where(mask, lse_3d[0], cur)
 
             else:
+                lse_f32 = lse_val.astype(jnp.float32)
+                if kv_h == 1:
+                    lse_3d = lse_f32.reshape(cfgs.bq_sz, aq, num_lanes)
+                else:
+                    lse_3d = (
+                        lse_f32.reshape(kv_h, cfgs.bq_sz, aq, num_lanes)
+                        .transpose(1, 0, 2, 3)
+                        .reshape(cfgs.bq_sz, kv_h * aq, num_lanes)
+                    )
                 rows = jax.lax.broadcasted_iota(jnp.int32, (cfgs.bq_sz, num_lanes), 0)
                 cols = jax.lax.broadcasted_iota(jnp.int32, (cfgs.bq_sz, num_lanes), 1)
                 valid = rows < q_sz

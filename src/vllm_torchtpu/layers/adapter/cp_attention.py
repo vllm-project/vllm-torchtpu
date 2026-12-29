@@ -27,6 +27,7 @@ import jax
 import torch
 from torch.tpu import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
@@ -133,6 +134,7 @@ def _pallas_rpa_kernel_dcp(
         attention_scope=attention_scope,
         decode_query_size=decode_query_size,
         return_lse=True,
+        compact_lse="auto" if envs.TPU_BATCHED_RPA_COMPACT_LSE else False,
         kv_layout=kv_layout,
     )
     return new_kv_cache, output, lse

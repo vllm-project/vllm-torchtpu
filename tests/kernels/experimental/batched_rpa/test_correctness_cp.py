@@ -558,8 +558,11 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
     @parameterized.product(
         kv_layout=list(configs.KVLayout),
         q_heads_per_kv=[3, 10],
+        compact_lse=[False, True],
     )
-    def test_return_lse_preserves_gqa_heads(self, kv_layout, q_heads_per_kv):
+    def test_return_lse_preserves_gqa_heads(
+        self, kv_layout, q_heads_per_kv, compact_lse
+    ):
         """LSE writeback preserves GQA head mapping and logical output shapes.
 
         Exercise multiple KV heads, small and non-power-of-two Q groups, and
@@ -591,7 +594,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
         )
 
-        def run(return_lse):
+        def run(return_lse, use_compact=compact_lse):
             return wrapper.ragged_paged_attention(
                 query,
                 key,
@@ -604,10 +607,17 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
                 sm_scale=head_dim**-0.5,
                 kv_layout=kv_layout,
                 return_lse=return_lse,
+                compact_lse=use_compact,
             )
 
-        out_without_lse, cache_without_lse = run(False)
-        output, cache, lse = run(True)
+        out_without_lse, cache_without_lse = run(False, False)
+        output, cache, lse = run(True, compact_lse)
+        if compact_lse:
+            _, _, lse_padded = run(True, False)
+            np.testing.assert_array_equal(
+                np.asarray(lse, np.float32),
+                np.asarray(lse_padded, np.float32),
+            )
         np.testing.assert_allclose(
             np.asarray(output, np.float32),
             np.asarray(out_without_lse, np.float32),
@@ -652,6 +662,63 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             expected_lse,
             atol=4e-2,
             rtol=1e-2,
+        )
+
+    def test_compact_lse_crosses_128_token_lane_boundary(self):
+        """Multi-span _stage_lse handles mid-block start and kv_h > 1 transpose."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+
+        rng = np.random.default_rng(7)
+        q_lens = (100, 200)
+        starts = np.cumsum((0, *q_lens)).astype(np.int32)
+        num_kv_heads, q_heads_per_kv, head_dim = 2, 3, 128
+        num_q_heads = num_kv_heads * q_heads_per_kv
+        num_tokens = sum(q_lens)
+
+        query = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_q_heads, head_dim)), jnp.bfloat16
+        )
+        key = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_kv_heads, head_dim)), jnp.float8_e4m3fn
+        )
+        value = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_kv_heads, head_dim)), jnp.float8_e4m3fn
+        )
+        shape = wrapper.get_kv_cache_shape(
+            8,
+            128,
+            num_kv_heads,
+            head_dim,
+            key.dtype,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        )
+
+        def run(compact_lse):
+            return wrapper.ragged_paged_attention(
+                query,
+                key,
+                value,
+                jnp.zeros(shape, key.dtype),
+                jnp.asarray(q_lens, jnp.int32),
+                jnp.arange(8, dtype=jnp.int32),
+                jnp.asarray(starts),
+                jnp.array([0, 2, 2], jnp.int32),
+                sm_scale=head_dim**-0.5,
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                return_lse=True,
+                compact_lse=compact_lse,
+            )
+
+        out_compact, _, lse_compact = run(True)
+        out_padded, _, lse_padded = run(False)
+        np.testing.assert_array_equal(
+            np.asarray(out_compact, np.float32),
+            np.asarray(out_padded, np.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lse_compact, np.float32),
+            np.asarray(lse_padded, np.float32),
         )
 
 

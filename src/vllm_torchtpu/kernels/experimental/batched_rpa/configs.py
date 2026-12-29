@@ -525,7 +525,7 @@ class RpaConfigs:
     @property
     def lse_compact_shape(self):
         num_lanes = pltpu.get_tpu_info().num_lanes
-        max_blks = (self.serve.total_q_tokens + num_lanes - 1) // num_lanes
+        max_blks = pl.cdiv(self.serve.total_q_tokens, num_lanes)
         return (
             max_blks,
             self.model.num_kv_heads * self.aligned_num_q_heads_per_kv_head,

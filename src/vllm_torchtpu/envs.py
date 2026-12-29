@@ -493,6 +493,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
     # Opt-in compact [blks, kv_h * aq, 128] LSE VMEM/HBM buffer (default off).
+    # Active only for buckets > 512 tokens whose compact buffer fits within the
+    # 2 MiB single-scratch VMEM cap; smaller or oversized buckets use padded LSE.
     "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
         "TPU_BATCHED_RPA_COMPACT_LSE", default=False
     ),
