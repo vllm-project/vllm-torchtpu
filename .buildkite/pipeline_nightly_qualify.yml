@@ -26,7 +26,7 @@ steps:
   # run on its own (by hand or on a schedule). Clicking a tile opens the child
   # build.
   - trigger: vllm-torchtpu-functional
-    label: ":test_tube: Functional (unit, integration, verify, light perf)"
+    label: ":test_tube: Functional (unit, integration, verify)"
     key: qualify_functional
     build:
       commit: "${NIGHTLY_COMMIT}"

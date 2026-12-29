@@ -135,13 +135,16 @@ def test_unconfigured_uses_the_plain_tpu_backend(helpers):
 def test_a_later_start_replays_the_saved_helper_graph(helpers):
     run, compiled, replayed, plain, root = helpers
     first = run()
-    second = run()
-
     assert len(compiled) == 1
+    assert replayed == []
+
+    second = run()
+    assert len(compiled) == 1
+    assert len(replayed) == 1
     assert second() == replayed[-1]
     (digest,) = os.listdir(root)
     assert len(os.listdir(root / digest / "rank_0_0" / "sample")) == 1
-    assert first() is not None
+    assert first() == 0
     assert plain == []
 
 
@@ -166,7 +169,7 @@ def test_kv_cache_size_does_not_change_helper_digest(helpers):
     run(num_gpu_blocks=128, gpu_memory_utilization=0.95)
 
     assert len(compiled) == 1
-    assert len(replayed) == 2
+    assert len(replayed) == 1
 
 
 def test_dense_dp_replicas_use_data_parallel_index(helpers):
@@ -247,7 +250,7 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     torch._dynamo.reset()
     HelperModule().add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 1
+    assert len(fake.replayed) == 0
 
     helper_cache.reset()
     helper_cache.configure(_make_config(cache_dir=custom_cache))
@@ -255,13 +258,13 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     mod2 = HelperModule()
     mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 2
+    assert len(fake.replayed) == 1
     # A grad-mode change (like logits sweep -> execute_model) re-traces in Dynamo
     # but reuses the in-process runnable without calling _replay a second time.
     with torch.no_grad():
         mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 2
+    assert len(fake.replayed) == 1
     assert (tmp_path / "custom_cache" / "tpu_helper_cache").exists()
     helper_cache.reset()
 
@@ -302,14 +305,15 @@ def test_cached_helpers_keep_fast_dispatch_across_starts(tmp_path, monkeypatch):
     fast_dispatch.configure(fast=True)
     try:
         # The first call goes through Dynamo, which compiles and saves the
-        # graph through the helper cache; the next two run it directly.
+        # graph through the helper cache without replaying it back in-process;
+        # the next two run it directly.
         assert start() == (2, 1)
         assert len(fake.compiled) == 1
-        assert len(fake.replayed) == 1
+        assert len(fake.replayed) == 0
         # A later start replays the saved graph instead of compiling it.
         assert start() == (2, 1)
         assert len(fake.compiled) == 1
-        assert len(fake.replayed) == 2
+        assert len(fake.replayed) == 1
         (digest,) = os.listdir(custom_cache / "tpu_helper_cache")
         saved = custom_cache / "tpu_helper_cache" / digest / "rank_0_0" / "scale"
         assert len(os.listdir(saved)) == 1
@@ -374,3 +378,34 @@ def test_helper_compile_cache_switch_and_worker_gate(monkeypatch):
     )
     TPUWorker.initialize_from_config(worker, SimpleNamespace(num_blocks=64))
     assert events == [("configure", cfg), ("kv_transfer",), ("init_kv", 64)]
+
+
+def test_helper_cache_skips_post_save_replay_while_compile_keyed_defaults_to_it(
+    helpers, tmp_path, monkeypatch
+):
+    """`helper_cache.backend` skips post-save `gc.collect()`, while
+    `TpuCompilerAdaptor.compile_keyed()` defaults to `replay_after_save=True`."""
+    run, compiled, replayed, _, _ = helpers
+    gc_calls = []
+    monkeypatch.setattr(
+        tpu_compiler,
+        "gc",
+        SimpleNamespace(collect=lambda *args, **kwargs: gc_calls.append(1) or 0),
+    )
+
+    run()
+    assert gc_calls == []
+
+    keyed_dir = tmp_path / "keyed"
+    adaptor = tpu_compiler.TpuCompilerAdaptor()
+    adaptor.initialize_cache(cache_dir=str(keyed_dir))
+    default_fn = adaptor.compile_keyed(
+        torch.fx.symbolic_trace(lambda x: x * 2 + 1),
+        [torch.zeros(4, 8)],
+        "helper_default",
+    )
+    assert (keyed_dir / "helper_default").exists()
+    assert default_fn() == replayed[-1]
+    assert len(compiled) == 2
+    assert len(replayed) == 1
+    assert len(gc_calls) == 1

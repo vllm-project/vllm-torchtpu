@@ -562,8 +562,8 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
         lambda *a: wrapper.ragged_paged_attention(*a, sm_scale=1 / 16, k_scale=1.0)
     )(
         spec((tokens, 4, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.float8_e4m3fn),
+        spec((tokens, 1, 256), jnp.float8_e4m3fn),
         spec(kv_shape, jnp.float8_e4m3fn),
         spec((num_seqs,), jnp.int32),
         spec((num_seqs * pages_per_seq,), jnp.int32),
@@ -600,8 +600,8 @@ def _traced_configs(num_q_heads, num_seqs, pages_per_seq, tokens, **call_kwargs)
             lambda *a: body(*a, sm_scale=1 / 16, k_scale=1.0, **call_kwargs)
         )(
             spec((tokens, num_q_heads, 256), jnp.bfloat16),
-            spec((tokens, 1, 256), jnp.bfloat16),
-            spec((tokens, 1, 256), jnp.bfloat16),
+            spec((tokens, 1, 256), jnp.float8_e4m3fn),
+            spec((tokens, 1, 256), jnp.float8_e4m3fn),
             spec(kv_shape, jnp.float8_e4m3fn),
             spec((num_seqs,), jnp.int32),
             spec((num_seqs * pages_per_seq,), jnp.int32),
