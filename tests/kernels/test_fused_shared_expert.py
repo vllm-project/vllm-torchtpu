@@ -36,7 +36,9 @@ def _abstract(tokens=288, hidden=HIDDEN, inter=INTER):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("tokens,expected", [(288, True), (240, False), (2048, False)])
+@pytest.mark.parametrize(
+    "tokens,expected", [(16, True), (288, True), (240, False), (2048, False)]
+)
 @pytest.mark.parametrize("generation", [-1, 6, 7])
 def test_envelope(monkeypatch, tokens, expected, generation):
     monkeypatch.setattr(se, "get_tpu_version", lambda: generation)
@@ -103,6 +105,9 @@ def _weights(seed):
         (288, "mixed", 2),
         (288, "zero", 3),
         (256, "random", 4),
+        (16, "random", 5),
+        (16, "mixed", 6),
+        (16, "zero", 7),
     ],
 )
 def test_fused_shared_expert_is_bitwise_equal(compiled, tokens, pattern, seed):
@@ -111,7 +116,7 @@ def test_fused_shared_expert_is_bitwise_equal(compiled, tokens, pattern, seed):
             *_abstract(tokens)
         )
     )
-    assert ("fused_shared_expert_fp8" in graph) is (tokens == 288)
+    assert ("fused_shared_expert_fp8" in graph) is (tokens in (16, 288))
     gen = torch.Generator().manual_seed(100 + seed)
     x = torch.randn(tokens, HIDDEN, generator=gen)
     if pattern == "zero":

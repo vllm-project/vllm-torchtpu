@@ -85,21 +85,30 @@ class DeepseekV4MLP(nn.Module):
             )
         if swiglu_limit is not None:
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
+            # forward() may take the one-op form; dynamo cannot build its op.
+            from vllm_torchtpu.layers.adapter.linear_common import (
+                get_fp8_swiglu_mlp_op,
+            )
+
+            get_fp8_swiglu_mlp_op(float(swiglu_limit))
         else:
             self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fused_form_mismatch() is None:
+            # One op computes all three modules (bitwise); it runs as a single
+            # kernel at the token counts the kernel is tuned for.
+            from vllm_torchtpu.layers.adapter.linear_common import fp8_swiglu_mlp
+
+            return fp8_swiglu_mlp(x, *self.fused_operands())
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
-    def fused_operands(
-        self,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
-        """(w13, s13, w2, s2, swiglu limit) for the one-kernel form of this MLP
-        (`kernels/quantized_matmul/shared_expert.py`); raises where that form
-        would not compute what the three modules do."""
+    def _fused_form_mismatch(self) -> str | None:
+        """Why the one-kernel form of this MLP would not compute what the three
+        modules do, or None when it would."""
         from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 
         act = self.act_fn
@@ -114,7 +123,7 @@ class DeepseekV4MLP(nn.Module):
                 and getattr(layer, "bias", None) is None
                 and getattr(layer, "tp_size", 1) == 1
             ):
-                raise NotImplementedError(
+                return (
                     "the fused shared expert needs unsharded, bias-free, "
                     "per-channel FP8 projections in (k, n) layout"
                 )
@@ -123,10 +132,22 @@ class DeepseekV4MLP(nn.Module):
             and act.alpha == 1.0
             and act.beta == 0.0
         ):
-            raise NotImplementedError(
+            return (
                 "the fused shared expert needs SiluAndMulWithClamp with alpha 1 "
                 "and beta 0"
             )
+        return None
+
+    def fused_operands(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        """(w13, s13, w2, s2, swiglu limit) for the one-kernel form of this MLP
+        (`kernels/quantized_matmul/shared_expert.py`); raises where that form
+        would not compute what the three modules do."""
+        mismatch = self._fused_form_mismatch()
+        if mismatch is not None:
+            raise NotImplementedError(mismatch)
+        act = self.act_fn
         return (
             self.gate_up_proj.weight,
             self.gate_up_proj.weight_scale,
