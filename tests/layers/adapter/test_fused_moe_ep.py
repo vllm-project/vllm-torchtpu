@@ -131,6 +131,28 @@ def test_arms_on_a_supported_layer():
     assert _prebuild(_layer()) == "op"
 
 
+def test_refuses_chip_with_non_matching_sublanes():
+    layer = _layer()
+    fake_info = SimpleNamespace(
+        smem_capacity_bytes=1024 * 1024,
+        get_sublane_tiling=lambda _dt: 16,
+    )
+    with patch.object(bridge, "tpu_info_or_none", return_value=fake_info):
+        assert _prebuild(layer) is None
+        reason = bridge.fused_moe_ep_unsupported_reason(
+            layer,
+            (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+            ),
+            "silu",
+        )
+    assert reason is not None
+    assert "tiles them to 16" in reason
+
+
 def test_native_replica_groups_reach_prebuilt_op():
     groups = ((0, 1),)
     seen = []

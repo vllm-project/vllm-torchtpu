@@ -13,8 +13,11 @@
 # limitations under the License.
 """Utility functions for ragged paged attention."""
 
-import jax
 from jax._src import dtypes
+
+from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (  # noqa: F401
+    get_tpu_version,
+)
 
 
 def cdiv(a, b):
@@ -48,18 +51,3 @@ def next_power_of_2(x: int):
     if x == 1:
         return 1
     return 1 << (x - 1).bit_length()
-
-
-def get_tpu_version() -> int:
-    """Returns the numeric version of the TPU, or -1 if not on TPU."""
-    kind = jax.devices()[0].device_kind
-    if "TPU" not in kind:
-        return -1
-    if kind.endswith(" lite"):
-        kind = kind[: -len(" lite")]
-    if kind.endswith("p") or kind.endswith("e"):
-        kind = kind[:-1]
-    if kind == "TPU7x":
-        return 7
-    assert kind[:-1] == "TPU v", kind
-    return int(kind[-1])
