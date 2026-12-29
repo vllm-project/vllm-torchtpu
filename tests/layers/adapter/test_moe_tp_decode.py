@@ -310,13 +310,31 @@ def test_refused_layer_keeps_its_path(harness, spec, reason):
     assert "armed 0/1 target" in harness.logs[-1] and reason in harness.logs[-1]
 
 
-def test_refuses_silu_bf16(harness):
+@pytest.mark.parametrize("activation", ["silu_bf16", "swiglustep:4.0"])
+def test_refuses_unsupported_activation(harness, activation):
     """The kernel fuses float32 SiLU, so a "silu_bf16" layer keeps gmm_v2."""
     model = harness.model({})
-    model.layers[0].routed_experts.quant_method._tpu_activation_str = "silu_bf16"
+    model.layers[0].routed_experts.quant_method._tpu_activation_str = activation
     assert moe_tp_decode.arm(model) == 0
     assert not _armed(model.layers[0])
-    assert "activation 'silu_bf16' is not silu" in harness.logs[-1]
+    assert f"activation {activation!r} is not silu" in harness.logs[-1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float4_e2m1fn_x2, torch.int8])
+def test_refuses_non_fp8_routed_experts(harness, dtype):
+    """MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 or int8 leaves the FP8 method holding
+    fp4 or int8 experts, which the FP8-only kernel cannot read."""
+    model = harness.model({})
+    routed = model.layers[0].routed_experts
+    e, h, two_i = routed.w13_weight.shape
+    # float4_e2m1fn_x2 packs two values per element along the last axis.
+    n = two_i // 2 if dtype == torch.float4_e2m1fn_x2 else two_i
+    routed.w13_weight = torch.nn.Parameter(
+        torch.empty((e, h, n), dtype=dtype), requires_grad=False
+    )
+    assert moe_tp_decode.arm(model) == 0
+    assert not _armed(model.layers[0])
+    assert "not FP8" in harness.logs[-1]
 
 
 def test_refuses_topk_weights_float32(harness):

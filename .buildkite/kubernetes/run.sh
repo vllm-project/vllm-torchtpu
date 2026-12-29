@@ -57,9 +57,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # shellcheck disable=SC2016
 IN_POD='
   set -o pipefail
+  # Diff-aware recording, off unless CI_DIFF_AWARE_RECORD=1. Sourced, so it
+  # adds no process; see record_env.sh for why that matters.
+  [ "${CI_DIFF_AWARE_RECORD:-}" = 1 ] && . .buildkite/scripts/diff_aware/record_env.sh
   [ -n "${ARTIFACTS_DIR:-}" ] && mkdir -p "$ARTIFACTS_DIR"
   "$@"
   rc=$?
+  # Set by record_env.sh once the recorder is armed. Unlike the artifacts
+  # below, a lost recording only warns: recording must never fail a step.
+  if [ -n "${diff_aware_upload:-}" ]; then
+    diff_aware_upload_recordings
+  fi
   if [ -n "${ARTIFACTS_DIR:-}" ] && [ -n "$(ls -A "$ARTIFACTS_DIR" 2>/dev/null)" ]; then
     # A rig that points a `latest_*` symlink at a run directory leaves it
     # dangling once that directory is gone, and the upload globs it, opens it

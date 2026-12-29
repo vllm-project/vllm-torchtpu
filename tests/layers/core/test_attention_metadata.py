@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -19,20 +20,22 @@ import jax
 import jax.numpy as jnp
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
+    HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
+    block_table_walk_plan,
     stage_block_table_uploads,
     stage_h2d_upload,
-)
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
 )
 
 
@@ -69,6 +72,23 @@ class TestAttentionMetadataBuilderPlumbing:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
+        default_spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=16384,
+        )
+        runner.kv_cache_config = KVCacheConfig(
+            num_blocks=max_num_blocks_per_req,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
+                )
+                for gid in range(num_groups)
+            ],
+        )
         return runner
 
     def _make_builder(self, runner, kv_cache_group_id=0):
@@ -78,6 +98,9 @@ class TestAttentionMetadataBuilderPlumbing:
             head_size=128,
             dtype=torch.bfloat16,
             page_size_padded=16384,
+        )
+        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
+            layer_names=["attn.0"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -94,6 +117,9 @@ class TestAttentionMetadataBuilderPlumbing:
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
+        )
+        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
+            layer_names=["gdn.0"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -130,15 +156,33 @@ class TestAttentionMetadataBuilderPlumbing:
         runner.input_batch.block_table[0].get_cpu_tensor.assert_not_called()
         assert torch.equal(meta.block_tables, torch.zeros(16, dtype=torch.int32))
 
-    def test_build_carries_sequence_layout_metadata(self):
+    def test_dummy_zero_block_table_reaches_device_without_blocking(self, h2d_copies):
+        """Idle EP-DP engines build a dummy forward's metadata every step: its
+        zero block table reaches the device without blocking."""
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=4,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.ones((4,), dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+            position_ids_override=torch.zeros((3, 8), dtype=torch.int32),
+        )
+        copies = h2d_copies("vllm_torchtpu/layers/core/attention_metadata.py")
+
+        builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged
+
+    @pytest.mark.parametrize("use_pcp_streaming", [False, True])
+    def test_build_carries_use_pcp_streaming(self, use_pcp_streaming):
         runner = self._make_runner_mock()
         builder = self._make_builder(runner)
 
-        descriptor = SequenceLayoutDescriptor(
-            kind=SequenceLayoutKind.PARTIAL,
-            protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-            version=7,
-        )
         runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=2,
             start_index=0,
@@ -146,14 +190,60 @@ class TestAttentionMetadataBuilderPlumbing:
             seq_lens=torch.ones((4,), dtype=torch.int32),
             query_start_loc=torch.arange(5, dtype=torch.int32),
             request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
-            sequence_layout_descriptor=descriptor,
+            use_pcp_streaming=use_pcp_streaming,
         )
 
         meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
 
-        assert meta.sequence_layout_kind == SequenceLayoutKind.PARTIAL.value
-        assert meta.sequence_layout_protocol == PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL
-        assert meta.sequence_layout_version == 7
+        assert meta.use_pcp_streaming is use_pcp_streaming
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        assert not any(isinstance(leaf, bool) for leaf in leaves)
+        assert (
+            jax.tree_util.tree_unflatten(treedef, leaves).use_pcp_streaming
+            is use_pcp_streaming
+        )
+        other = builder.build(
+            common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+        )
+        other.use_pcp_streaming = not use_pcp_streaming
+        assert jax.tree_util.tree_flatten(other)[1] != treedef
+
+    def test_build_carries_host_schedule_dropped_in_pytree_and_replace(self):
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+
+        snapshot = HostScheduleSnapshot(
+            query_start_loc=(0, 2, 4, 4, 4),
+            seq_lens=(24, 16, 0, 0),
+            prompt_lens=(20, 16, 0, 0),
+            replay_starts=(8, 0, 0, 0),
+        )
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([24, 16, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+            host_schedule=snapshot,
+        )
+
+        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+        assert meta.host_schedule == snapshot
+
+        # Dropped across JAX pytree flatten/unflatten so host tuples never enter traces.
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        restored = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert restored.host_schedule is None
+
+        # init=False ensures dataclasses.replace() (e.g. Eagle3 draft loops) does not
+        # carry a stale target snapshot into replaced metadata.
+        replaced = dataclasses.replace(
+            meta,
+            seq_lens=torch.tensor([25, 17, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        )
+        assert replaced.host_schedule is None
 
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)
@@ -509,6 +599,60 @@ class TestAttentionMetadataBuilderPlumbing:
         assert ctx.staged_mamba_products is None
         assert ctx.staged_block_tables[0].numel() == 4 * 4
 
+    @pytest.mark.parametrize(
+        "unified_kv_layout,compact_slot_ids,derives",
+        [(True, False, True), (True, True, False), (False, False, False)],
+    )
+    def test_walk_plan_takes_compact_slot_ids_from_its_caller(
+        self, unified_kv_layout, compact_slot_ids, derives
+    ):
+        """The plan batches a mamba group's index derivation exactly when
+        build() would derive the indices: on the unified layout without
+        compact slot ids. It takes compact_slot_ids from the caller and does
+        not read the runner's _has_mamba_state."""
+        runner = self._make_runner_mock(num_groups=2)
+        runner._unified_kv_layout = unified_kv_layout
+        runner._has_mamba_state = not compact_slot_ids
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mamba = self._make_mamba_builder(runner, kv_cache_group_id=1)
+        self._make_attn_groups(runner, [attn, mamba])
+
+        plan = block_table_walk_plan(
+            runner, True, 1, 4, compact_slot_ids=compact_slot_ids
+        )
+
+        assert plan.gids == (0, 1)
+        derived = [plan.gids[entry] for entry, _, _, _ in plan.mamba_geom]
+        assert derived == ([1] if derives else [])
+
+    def test_staged_walk_leaves_compact_slot_ids_to_build(self):
+        """With compact slot ids in the context, the staged walk derives no
+        mamba indices, even on the unified layout, and build() hands out
+        the compact ids."""
+        runner = self._make_runner_mock(num_groups=2)
+        runner._unified_kv_layout = True
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mamba = self._make_mamba_builder(runner, kv_cache_group_id=1)
+        self._make_attn_groups(runner, [attn, mamba])
+        slot_ids = torch.tensor([3, 1, 0, 0], dtype=torch.int32)
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([1, 17, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            mamba_state_indices=slot_ids,
+        )
+        runner._attn_metadata_builder_ctx = ctx
+
+        stage_block_table_uploads(runner, ctx, 4)
+        meta = mamba.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+
+        assert set(ctx.staged_block_tables) == {0, 1}
+        assert ctx.staged_mamba_products is None
+        assert meta.mamba_state_indices is slot_ids
+
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):
         """TorchTPU reads a non-blocking H2D source until the copy drains, so a
@@ -809,6 +953,9 @@ class TestPrefillCheckpointIds:
             num_speculative_blocks=num_speculative_blocks,
             num_prefill_checkpoint_blocks=1 if declares else 0,
             prefill_checkpoint_alignment=64 if declares else None,
+        )
+        runner.kv_cache_config.kv_cache_groups[gid] = KVCacheGroupSpec(
+            layer_names=[f"gdn.{gid}"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,

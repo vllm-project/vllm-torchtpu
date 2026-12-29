@@ -22,3 +22,9 @@ def largest_divisor(x: int, cap: int) -> int:
         if x % candidate == 0:
             return candidate
     return 1
+
+
+def next_power_of_2(x: int) -> int:
+    """Smallest power of 2 that is >= `x` (`x` > 0)."""
+    assert x > 0
+    return 1 << (x - 1).bit_length()

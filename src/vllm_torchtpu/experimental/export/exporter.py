@@ -27,7 +27,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from vllm_torchtpu import env_override
+from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.experimental.export import (
     api,
     case_compose,
@@ -196,19 +196,26 @@ def _debug_tap_modules(
     return forward, drafter
 
 
+def _parse_xla_flag_tokens(
+    tokens: Sequence[str],
+) -> dict[str, bool | int | float | str]:
+    """Parses `--xla_*` flag tokens into `env_option_overrides` entries."""
+    overrides: dict[str, bool | int | float | str] = {}
+    for token in tokens:
+        if not token.startswith("--xla_"):
+            continue
+        name, sep, value = token.removeprefix("--").partition("=")
+        overrides[name] = _option_value(value) if sep else True
+    return overrides
+
+
 def _xla_option_overrides() -> dict[str, bool | int | float | str]:
     """The XLA flags libtpu runs with, for `env_option_overrides`.
 
     A runtime that does not import vLLM compiles with them from
     `metadata.json` instead. Non-XLA libtpu flags are skipped.
     """
-    overrides: dict[str, bool | int | float | str] = {}
-    for token in env_override.experimental_libtpu_init_args():
-        if not token.startswith("--xla_"):
-            continue
-        name, sep, value = token.removeprefix("--").partition("=")
-        overrides[name] = _option_value(value) if sep else True
-    return overrides
+    return _parse_xla_flag_tokens(env_override.experimental_libtpu_init_args())
 
 
 def _option_value(text: str) -> bool | int | float | str:
@@ -326,6 +333,14 @@ def _tensor_layouts(
                     lowered_shape=local,
                 )
             continue
+        if not local and getattr(spec, "sharding", None) in ("model", ["model"]):
+            layouts[name] = _TensorLayout(
+                shape=[tp_size],
+                sharding=["model"],
+                lowered_shape=(1,),
+                reshape=(),
+            )
+            continue
         sharding = _mesh_sharding(
             weight_mapper.infer_weight_sharding(
                 name,
@@ -391,6 +406,10 @@ def _io_entry(
     return entry
 
 
+def _is_mamba_state_blocks_input(name: str) -> bool:
+    return name == "mamba_state_blocks" or name.endswith("_mamba_state_blocks")
+
+
 def _req_dist_len(model: api.ExportableTextOnlyLLM) -> int:
     """Elements of `req_dist`: 3 for the attention kernel, and 3 more for the
     recurrent kernels of a speculating recurrent model.
@@ -400,7 +419,10 @@ def _req_dist_len(model: api.ExportableTextOnlyLLM) -> int:
     and verify windows alike; longer queries and prefill chunks are mixed. The
     recurrent kernels' windowed segment takes each verify window as one
     segment."""
-    recurrent = any(n == "mamba_state_indices" for n, _ in _extra_user_inputs(model))
+    recurrent = any(
+        n == "mamba_state_indices" or _is_mamba_state_blocks_input(n)
+        for n, _ in _extra_user_inputs(model)
+    )
     return 6 if recurrent and model.export_config.recurrent_window > 1 else 3
 
 
@@ -624,15 +646,37 @@ def _attention_decode_query_size(model: api.ExportableTextOnlyLLM) -> int:
 
 
 def _recurrent_serving_config(model: api.ExportableTextOnlyLLM) -> dict[str, int]:
-    """`num_state_slots` for a model with recurrent state, else nothing.
-
-    The runtime tells a recurrent state pool (`[num_state_slots, ...]`) from a
-    paged KV pool (`[num_blocks, ...]`) by its leading dimension, so the two must
-    differ.
+    """Recurrent pool metadata for `serving_config`: either
+    `recurrent_pages_per_slot` (unified hybrid page pool) or `num_state_slots`
+    (legacy separate recurrent state pool), never both.
     """
-    if not any(n == "mamba_state_indices" for n, _ in _extra_user_inputs(model)):
-        return {}
+    extras = _extra_user_inputs(model)
+    has_legacy_slots = any(n == "mamba_state_indices" for n, _ in extras)
+    has_unified_blocks = any(_is_mamba_state_blocks_input(n) for n, _ in extras)
     cfg = model.export_config
+    if cfg.recurrent_pages_per_slot is not None:
+        if cfg.recurrent_pages_per_slot <= 0:
+            raise ValueError(
+                "recurrent_pages_per_slot must be > 0, got "
+                f"{cfg.recurrent_pages_per_slot}"
+            )
+        if has_legacy_slots:
+            raise ValueError(
+                "cannot declare both recurrent_pages_per_slot (unified pool) "
+                "and mamba_state_indices (num_state_slots)"
+            )
+        if not has_unified_blocks:
+            raise ValueError(
+                "recurrent_pages_per_slot requires a mamba_state_blocks control input"
+            )
+        return {"recurrent_pages_per_slot": cfg.recurrent_pages_per_slot}
+    if has_unified_blocks:
+        raise ValueError(
+            "mamba_state_blocks requires export_config.recurrent_pages_per_slot "
+            "to be set"
+        )
+    if not has_legacy_slots:
+        return {}
     if cfg.num_state_slots == cfg.num_blocks:
         raise ValueError(
             f"num_blocks ({cfg.num_blocks}) equals num_state_slots "
@@ -661,28 +705,39 @@ def _main_args_read(mlir_text: str) -> set[int]:
 def _params_read_by_forward(
     model: api.ExportableTextOnlyLLM, params_map: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Drops the forward weights that the forward graph never reads.
+    """Drops the forward weights that no forward bucket or case branch reads.
 
-    Candidates include buffers that only some configurations use (vocabulary
-    shard bounds are read only under tensor parallelism), so the smallest forward
-    bucket is lowered once with every candidate and unread ones are removed.
+    Candidates include buffers used only in some configurations, bucket ranges
+    (e.g. sequence-parallel prefill vs small-batch decode), or composed
+    `forward_case_variants` branches. Both the smallest and largest forward
+    buckets—and every case branch on those buckets—are lowered once and only
+    parameters unread across all of them are removed.
     """
     cfg = model.export_config
     lm_head_name = _lm_head_name(params_map)
     names = [n for n in params_map if n != lm_head_name]
-    bucket = min(cfg.token_buckets)
-    mlir_text = tpu_lowering.lower_torch_forward_to_mlir(
-        model,
-        user_inputs=_user_inputs(
-            cfg, bucket, _req_dist_len(model), _block_tables_name(model)
-        ),
-        forward_names=names,
-        params_map=_norm_params(params_map),
-        state_specs=_state_specs(model),
-        bucket_size=bucket,
-        trailing_user_inputs=_extra_user_inputs(model),
-    )
-    read = _main_args_read(mlir_text)
+    norm_params = _norm_params(params_map)
+    req_dist_len = _req_dist_len(model)
+    block_tables_name = _block_tables_name(model)
+    state_specs = _state_specs(model)
+    trailing_user_inputs = _extra_user_inputs(model)
+    case_fn = getattr(model, "forward_case_variants", None)
+    read: set[int] = set()
+    for bucket in dict.fromkeys((min(cfg.token_buckets), max(cfg.token_buckets))):
+        user_inputs = _user_inputs(cfg, bucket, req_dist_len, block_tables_name)
+        case_spec = case_fn(bucket) if callable(case_fn) else None
+        targets = case_spec[1] if case_spec is not None else [model]
+        for target in targets:
+            mlir_text = tpu_lowering.lower_torch_forward_to_mlir(
+                target,
+                user_inputs=user_inputs,
+                forward_names=names,
+                params_map=norm_params,
+                state_specs=state_specs,
+                bucket_size=bucket,
+                trailing_user_inputs=trailing_user_inputs,
+            )
+            read |= _main_args_read(mlir_text)
     kept = {n for i, n in enumerate(names) if _NUM_USER_INPUTS + i in read}
     return {n: s for n, s in params_map.items() if n == lm_head_name or n in kept}
 
@@ -722,13 +777,16 @@ def _draft_intermediates(
 ) -> list[tuple[str, api.ShapeDtypeStruct]]:
     """The `forward` intermediates `draft_bucket{B}` takes, in order."""
     returned = _forward_intermediates(model, bucket_size)
-    missing = [n for n in drafter.intermediates if n not in returned]
+    override_fn = getattr(model, "drafter_intermediates", None)
+    override = override_fn() if callable(override_fn) else None
+    names = tuple(override) if override is not None else drafter.intermediates
+    missing = [n for n in names if n not in returned]
     if missing:
         raise ValueError(
             f"the drafter reads {missing}, which forward does not return; "
             f"forward returns {list(returned)}"
         )
-    return [(n, returned[n]) for n in drafter.intermediates]
+    return [(n, returned[n]) for n in names]
 
 
 def draft_slot_counts(bucket_size: int, max_num_seqs: int) -> list[int]:
@@ -752,10 +810,19 @@ def _draft_user_inputs(
 ) -> list[tuple[str, tuple[int, ...]]]:
     """`(name, shape)` of the int32 user inputs of `draft_bucket{B}`."""
     cfg = model.export_config
-    return [
+    inputs: list[tuple[str, tuple[int, ...]]] = [
         *_user_inputs(cfg, bucket_size, _req_dist_len(model)),
         (_LAST_TOKEN_INDICES, (cfg.max_num_seqs,)),
     ]
+    spec = cfg.speculative_config or {}
+    drafter = _DRAFTERS.get(spec.get("method", ""))
+    draft_fn = getattr(model, drafter.draft_fn, None) if drafter is not None else None
+    if callable(draft_fn):
+        params = inspect.signature(draft_fn).parameters
+        for name, shape in _extra_user_inputs(model):
+            if name == "mamba_state_indices" and name in params:
+                inputs.append((name, shape))
+    return inputs
 
 
 @trace("export.draft_params")
@@ -787,22 +854,61 @@ def _draft_params(
             "parameters"
         )
     cfg = model.export_config
-    bucket = min(cfg.token_buckets)
-    user_inputs = _draft_user_inputs(model, bucket)
     names = [n for n in params if n not in own] + list(own)
-    mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
-        model,
-        draft_fn=drafter.draft_fn,
-        user_inputs=user_inputs,
-        weight_names=names,
-        params_map=_norm_params(params),
-        state_specs=list(getattr(model, drafter.states_fn)()),
-        intermediates=_draft_intermediates(model, drafter, bucket),
-        bucket_size=bucket,
-    )
-    read = _main_args_read(mlir_text)
-    names = [n for i, n in enumerate(names) if len(user_inputs) + i in read]
+    norm_params = _norm_params(params)
+    state_specs = list(getattr(model, drafter.states_fn)())
+    read: set[int] = set()
+    num_user = 0
+    case_fn = getattr(model, "draft_case_variants", None)
+    for bucket in dict.fromkeys((min(cfg.token_buckets), max(cfg.token_buckets))):
+        user_inputs = _draft_user_inputs(model, bucket)
+        num_user = len(user_inputs)
+        case_spec = case_fn(bucket) if callable(case_fn) else None
+        targets = case_spec[1] if case_spec is not None else [model]
+        for target in targets:
+            mlir_text = tpu_lowering.lower_torch_draft_to_mlir(
+                target,
+                draft_fn=drafter.draft_fn,
+                user_inputs=user_inputs,
+                weight_names=names,
+                params_map=norm_params,
+                state_specs=state_specs,
+                intermediates=_draft_intermediates(model, drafter, bucket),
+                bucket_size=bucket,
+            )
+            read |= _main_args_read(mlir_text)
+    names = [n for i, n in enumerate(names) if num_user + i in read]
     return {n: own[n] for n in names if n in own}, names
+
+
+def _compose_case_variants(
+    branch_mlirs: Sequence[str],
+    selector_fn: Any,
+    user_inputs: Sequence[tuple[str, tuple[int, ...] | int]],
+    module_name: str,
+) -> str:
+    """Composes lowered branch MLIRs with a selector over leading user inputs."""
+    sel_specs = [
+        api.ShapeDtypeStruct((s,) if isinstance(s, int) else tuple(s), "i32")
+        for _, s in user_inputs
+    ]
+    sel_mlir = tpu_lowering.lower_torch_callable_to_mlir(
+        selector_fn,
+        sel_specs,
+        module_name=f"{module_name}_selector",
+    )
+    composed = case_compose.compose_by_selector(
+        branch_mlirs,
+        sel_mlir,
+        selector_args=tuple(range(len(user_inputs))),
+    )
+    return re.sub(
+        r"^module @[\w.$-]+",
+        f"module @{module_name}",
+        composed,
+        count=1,
+        flags=re.M,
+    )
 
 
 def _export_text_only_llm_functions(
@@ -865,16 +971,40 @@ def _export_text_only_llm_functions(
         user_inputs = _user_inputs(
             cfg, bucket_size, _req_dist_len(model), _block_tables_name(model)
         )
-        fwd_mlir = tpu_lowering.lower_torch_forward_to_mlir(
-            model,
-            user_inputs=user_inputs,
-            forward_names=forward_names,
-            params_map=lowered,
-            state_specs=state_specs,
-            bucket_size=bucket_size,
-            weight_reshapes=reshapes,
-            trailing_user_inputs=extra_inputs,
-        )
+        case_fn = getattr(model, "forward_case_variants", None)
+        case_spec = case_fn(bucket_size) if callable(case_fn) else None
+        if case_spec is not None:
+            selector_fn, branch_models = case_spec
+            branch_mlirs = [
+                tpu_lowering.lower_torch_forward_to_mlir(
+                    branch_model,
+                    user_inputs=user_inputs,
+                    forward_names=forward_names,
+                    params_map=lowered,
+                    state_specs=state_specs,
+                    bucket_size=bucket_size,
+                    weight_reshapes=reshapes,
+                    trailing_user_inputs=extra_inputs,
+                )
+                for branch_model in branch_models
+            ]
+            fwd_mlir = _compose_case_variants(
+                branch_mlirs,
+                selector_fn,
+                user_inputs,
+                f"forward_bucket{bucket_size}",
+            )
+        else:
+            fwd_mlir = tpu_lowering.lower_torch_forward_to_mlir(
+                model,
+                user_inputs=user_inputs,
+                forward_names=forward_names,
+                params_map=lowered,
+                state_specs=state_specs,
+                bucket_size=bucket_size,
+                weight_reshapes=reshapes,
+                trailing_user_inputs=extra_inputs,
+            )
         fwd_file = f"forward_bucket{bucket_size}.mlir"
         fwd_rel = f"{subdir}/{fwd_file}" if subdir else fwd_file
         with open(os.path.join(target_dir, fwd_file), "w") as f:
@@ -1055,6 +1185,7 @@ def _export_text_only_llm_functions(
             logits_dtype_str,
             cfg.max_model_len,
             subdir=subdir,
+            topk_candidates=envs.TPU_SAMPLER_TOPK_CANDIDATES,
         )
         for function, variant in samplers.items():
             sampler_variants.setdefault(function, {})[str(req_size)] = variant
@@ -1166,7 +1297,31 @@ def _export_draft(
             weight_reshapes=reshapes,
         )
         counts = draft_slot_counts(bucket_size, cfg.max_num_seqs)
-        if not slot_variants:
+        case_fn = getattr(model, "draft_case_variants", None)
+        case_spec = case_fn(bucket_size) if callable(case_fn) else None
+        if case_spec is not None:
+            selector_fn, branch_models = case_spec
+            branch_mlirs = [
+                tpu_lowering.lower_torch_draft_to_mlir(
+                    branch_model,
+                    draft_fn=drafter.draft_fn,
+                    user_inputs=user_inputs,
+                    weight_names=draft_weight_names,
+                    params_map=lowered,
+                    state_specs=state_specs,
+                    intermediates=intermediates,
+                    bucket_size=bucket_size,
+                    weight_reshapes=reshapes,
+                )
+                for branch_model in branch_models
+            ]
+            mlir = _compose_case_variants(
+                branch_mlirs,
+                selector_fn,
+                user_inputs,
+                f"draft_bucket{bucket_size}",
+            )
+        elif not slot_variants:
             mlir = lower()
         elif len(counts) == 1:
             mlir = lower(draft_slots=counts[0])
@@ -1546,6 +1701,10 @@ def export(
         # How a checkpoint of this artifact is stored (Zarr v2 arrays in OCDBT).
         "checkpoint_config": {"format": checkpoint.CHECKPOINT_FORMAT},
     }
+    if cfg.hbm_reserve_bytes_per_device is not None:
+        serving_config["hbm_reserve_bytes_per_device"] = (
+            cfg.hbm_reserve_bytes_per_device
+        )
     if cfg.speculative_config is not None:
         serving_config["speculative_config"] = cfg.speculative_config
     if cfg.additional_config:
@@ -1568,8 +1727,22 @@ def export(
         },
         "functions": functions_dict,
     }
-    if xla_options := _xla_option_overrides():
+    xla_options = _xla_option_overrides()
+    compile_env_fn = getattr(model, "compile_env", None)
+    if callable(compile_env_fn):
+        xla_options = {**xla_options, **dict(compile_env_fn())}
+    libtpu_args_fn = getattr(model, "libtpu_init_args", None)
+    if callable(libtpu_args_fn):
+        xla_options.update(_parse_xla_flag_tokens(libtpu_args_fn()))
+    if xla_options:
         metadata_doc["compile_options"]["env_option_overrides"] = xla_options
+    device_assignment_fn = getattr(model, "device_assignment", None)
+    if callable(device_assignment_fn):
+        assignment = device_assignment_fn()
+        if assignment is not None:
+            metadata_doc["compile_options"]["device_assignment"] = [
+                int(d) for d in assignment
+            ]
 
     with open(os.path.join(output_dir, "metadata.json"), "w") as f:
         json.dump(metadata_doc, f, indent=2)
