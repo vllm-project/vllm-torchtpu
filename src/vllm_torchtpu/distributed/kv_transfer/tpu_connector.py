@@ -94,6 +94,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     send_completion_enabled,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    _destination_dcp_size,
     is_kimi_architecture,
     raiden_dsv4_admission_topology,
     raiden_qwen35_admission_topology,
@@ -642,11 +643,7 @@ def _raiden_dst_shards() -> int:
 
 def _raiden_dst_dcp_size(vllm_config: VllmConfig) -> int:
     """Destination geometry needed before the producer publishes its spans."""
-    degree = int(
-        _get_extra_config(vllm_config).get(
-            "destination_decode_context_parallel_size", 1
-        )
-    )
+    degree = _destination_dcp_size(vllm_config)
     if degree <= 0 or _raiden_dst_shards() % degree:
         raise ValueError("destination DCP size must divide destination TP size")
     return degree
@@ -682,22 +679,13 @@ def _reshard_service_port(dp_rank: int) -> int:
     return int(tpu_envs.TPU_RAIDEN_RESHARD_PORT_BASE) + int(dp_rank)
 
 
-def _format_host_port(host: str, port: int) -> str:
-    stripped = host.strip()
-    if ":" in stripped and not stripped.startswith("["):
-        return f"[{stripped}]:{port}"
-    return f"{stripped}:{port}"
-
-
 def _reshard_service_address(dp_rank: int) -> str:
-    return _format_host_port(
-        _reshard_advertise_host(dp_rank), _reshard_service_port(dp_rank)
-    )
+    return f"{_reshard_advertise_host(dp_rank)}:{_reshard_service_port(dp_rank)}"
 
 
 def _reshard_dispatch_address(dp_rank: int) -> str:
     port = int(tpu_envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE) + int(dp_rank)
-    return _format_host_port(_reshard_advertise_host(dp_rank), port)
+    return f"{_reshard_advertise_host(dp_rank)}:{port}"
 
 
 def _resolved_reshard_controller_address(dp_rank: int) -> str:
@@ -3775,10 +3763,19 @@ class TPURaidenConnectorWorker:
                     from vllm_torchtpu.distributed.dcp import get_dcp_rank
 
                     src_dcp_rank = get_dcp_rank()
+                    # Validate before computing owned_kps below (seq_on_lane
+                    # validates again after lowering inputs are prepared).
                     if lowering_parallelism != 1:
                         raise ValueError(
                             "Stage-3 DCP producer requires PCP=1, got "
                             f"lowering_parallelism={lowering_parallelism}"
+                        )
+                    if src_dcp_rank != self.tp_rank % src_dcp_size:
+                        raise ValueError(
+                            "Stage-3 DCP producer requires contiguous DCP groups "
+                            "(dcp_rank == tp_rank % src_dcp_size): "
+                            f"dcp_rank={src_dcp_rank}, tp_rank={self.tp_rank}, "
+                            f"src_dcp_size={src_dcp_size}"
                         )
                     kp_tokens = fa_geometry.page_tokens
                     total_kps = (num_tokens + kp_tokens - 1) // kp_tokens
@@ -3789,6 +3786,7 @@ class TPURaidenConnectorWorker:
                     )
                     kps_per_block = page_tokens // kp_tokens
                     owned_blocks = (owned_kps + kps_per_block - 1) // kps_per_block
+                    local_ids = scheduler_ids[:owned_blocks]
                 else:
                     src_dcp_rank = 0
                     owned_tokens = sum(
@@ -3801,7 +3799,7 @@ class TPURaidenConnectorWorker:
                         )
                     )
                     owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
-                local_ids = scheduler_ids[:owned_blocks]
+                    local_ids = scheduler_ids[:owned_blocks]
                 fa_registration = lower_fa_spans_sol(
                     num_tokens=num_tokens,
                     transfer_rank=lowering_rank,
@@ -6883,7 +6881,6 @@ class TPURaidenConnectorWorker:
         import socket
 
         host, port_str = address.rsplit(":", 1)
-        host = host.strip("[]")
         port = int(port_str)
         deadline = time.time() + timeout_s
         while True:

@@ -103,6 +103,16 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
+def _destination_dcp_size(vllm_config: Any) -> int:
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return 1
+    extra = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if not isinstance(extra, Mapping):
+        return 1
+    return int(extra.get("destination_decode_context_parallel_size", 1))
+
+
 def raiden_qwen35_admission_topology(
     vllm_config: Any,
     *,
@@ -125,7 +135,20 @@ def raiden_qwen35_admission_topology(
             raise ValueError("DCP size must divide TP size")
         if is_producer and tp_size > 1 and dcp_size == 1:
             return f"pcp{pcp_size}tp{tp_size}_prefill"
+        if is_producer and pcp_size > 1 and dcp_size > 1:
+            raise ValueError(
+                "Raiden Qwen3.5 HND producer cannot combine PCP and DCP: "
+                f"got prefill_context_parallel_size={pcp_size}, "
+                f"decode_context_parallel_size={dcp_size}"
+            )
         if is_producer and pcp_size == 1 and tp_size > 1 and dcp_size > 1:
+            dst_dcp_size = _destination_dcp_size(vllm_config)
+            if dst_dcp_size != dcp_size:
+                raise ValueError(
+                    "Raiden Qwen3.5 DCP producer requires matching destination "
+                    f"DCP size: set destination_decode_context_parallel_size="
+                    f"{dcp_size}, got {dst_dcp_size}"
+                )
             return f"tp{tp_size}dcp{dcp_size}_prefill"
         if not is_producer and pcp_size == 1 and tp_size > 1:
             return f"tp{tp_size}dcp{dcp_size}_decode"

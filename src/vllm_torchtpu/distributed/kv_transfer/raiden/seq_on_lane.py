@@ -397,6 +397,10 @@ def lower_fa_spans_sol(
     TP1/DCP1 use the same ownership intersection. total_kv_heads is required
     for a TP producer because its local shape cannot distinguish sharding
     from replication.
+
+    When ``src_dcp_size > 1``, source PCP must be 1, ``dst_dcp_size`` must
+    equal ``src_dcp_size``, and ``src_dcp_rank`` selects which kernel-page
+    stripe (`j % src_dcp_size == src_dcp_rank`) this rank holds locally.
     """
     if num_tokens <= 0:
         raise SeqOnLaneError("num_tokens must be positive")

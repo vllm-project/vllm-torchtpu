@@ -257,6 +257,17 @@ def test_gdn_state_routes_tp_major_heads_and_qk_replicas(pcp, tp, k, v, tag):
             },
             "matching",
         ),
+        (
+            {
+                "parallelism": 1,
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 2,
+                "geometry": sol.SolFaGeometry(2, 64, 128),
+            },
+            "identical KV heads",
+        ),
     ],
 )
 def test_fa_rejects_inconsistent_parallel_geometry(kwargs, match):
