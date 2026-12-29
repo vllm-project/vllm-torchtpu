@@ -1130,25 +1130,28 @@ def _random_rejection_sample_with_segment_impl(
     no_draft_tokens = num_draft_tokens == 0
     should_get_bonus = all_accepted | no_draft_tokens
 
-    # Route padding positions to an extra sink row for a safe scatter.
-    selected_tokens = torch.full(
-        (batch_size + 1, max_draft_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.int32,
-        device=device,
-    )
-
-    segment_ids = segment_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
-    scatter_segment_ids = torch.where(
-        valid_slot_mask,
-        segment_ids,
-        torch.full_like(segment_ids, batch_size),
-    )
-    scatter_group_indices = torch.where(
-        valid_slot_mask, group_indices, torch.zeros_like(group_indices)
-    )
-    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
+    # Each valid slot's (request, column) is its own: a masked reduction over
+    # [requests, columns, slots] places the tokens. The scatter it replaces
+    # (into a sink row for the padding slots) and the bonus scatter lowered
+    # to serial loops over their updates: 13.6 us a step at 56 requests x 8
+    # slots in the served tpu7x decode program.
+    column = torch.arange(max_draft_tokens + 1, device=device)
+    if total_tokens > 0:
+        at_column = (match_mask & valid_slot_mask.unsqueeze(0)).unsqueeze(1) & (
+            group_indices.view(1, 1, -1) == column.view(1, -1, 1)
+        )  # [R, 1 + K, T]
+        selected_tokens = torch.where(
+            at_column,
+            main_tokens.view(1, 1, -1),
+            torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
+        ).amax(dim=-1)
+    else:
+        selected_tokens = torch.full(
+            (batch_size, max_draft_tokens + 1),
+            PLACEHOLDER_TOKEN_ID,
+            dtype=torch.int32,
+            device=device,
+        )
 
     accepted_count = torch.where(
         all_accepted,
@@ -1156,15 +1159,12 @@ def _random_rejection_sample_with_segment_impl(
         first_rejection_idx_per_segment,
     ).to(torch.int64)
 
-    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
-    bonus_token_at_accepted_count = torch.where(
-        should_get_bonus,
-        bonus_token_ids.to(torch.int32),
-        selected_tokens[batch_range, accepted_count],
+    return torch.where(
+        (column.unsqueeze(0) == accepted_count.unsqueeze(1))
+        & should_get_bonus.unsqueeze(1),
+        bonus_token_ids.to(torch.int32).view(batch_size, 1),
+        selected_tokens,
     )
-    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
-
-    return selected_tokens[:batch_size]
 
 
 def small_take(values: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
