@@ -27,6 +27,10 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
 from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+    fused_moe_decode_forward,
+    fused_moe_decode_serves,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
 
@@ -90,6 +94,21 @@ class VllmMoERunner(MoERunner):
             upstream_init()
 
         routed_experts._ensure_moe_quant_config_init = ensure_moe_quant_config_init
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # A layer armed for decode steps runs them as one fused kernel call
+        # and every larger step as upstream does (layers/adapter/fused_moe_decode.py).
+        if fused_moe_decode_serves(self, hidden_states):
+            return fused_moe_decode_forward(self, hidden_states, router_logits)
+        return super().forward(
+            hidden_states, router_logits, input_ids, shared_experts_input
+        )
 
     def _select_forward(self) -> Callable:
         # Upstream takes the direct path only when is_tpu(), which is False

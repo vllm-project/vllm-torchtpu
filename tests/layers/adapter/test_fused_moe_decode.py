@@ -102,6 +102,14 @@ class DeepseekV2MLP(torch.nn.Module):
         return torch.full_like(x, 10.0)
 
 
+class GatedSharedMLP(DeepseekV2MLP):
+    """A shared expert gated by sigmoid(x . w_g) (Qwen3.5's `expert_gate`)."""
+
+    def __init__(self, h, i_s):
+        super().__init__(h, i_s)
+        self.expert_gate = SimpleNamespace(weight=torch.zeros((1, h)), bias=None)
+
+
 def _glm_runner(mlp, *, n=2, h=256, i=128, e=4, dtype=torch.bfloat16):
     """A GLM-5.2-like EP layer: ungated shared expert, routed_scaling_factor 2.5."""
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
@@ -337,7 +345,9 @@ def _record_arms(monkeypatch):
     monkeypatch.setattr(
         bridge,
         "arm_fused_moe_decode",
-        lambda model, what="model": armed.append((model, what)) or 1,
+        lambda model, what="model", decode_steps_only=False: (
+            armed.append((model, what, decode_steps_only)) or 1
+        ),
     )
     return armed
 
@@ -353,7 +363,7 @@ def test_arm_runner_models_without_a_draft_model(monkeypatch, drafter):
     armed = _record_arms(monkeypatch)
     runner = _Runner(drafter)
     assert bridge.arm_runner_models(runner) == 1
-    assert armed == [(runner.model, "target model")]
+    assert armed == [(runner.model, "target model", True)]
 
 
 def test_arm_runner_models_arms_the_draft_model(monkeypatch):
@@ -361,9 +371,10 @@ def test_arm_runner_models_arms_the_draft_model(monkeypatch):
     drafter = SimpleNamespace(draft_model=torch.nn.Linear(1, 1))
     runner = _Runner(drafter)
     assert bridge.arm_runner_models(runner) == 2
+    # The drafter compiles one trace, so its op serves every step.
     assert armed == [
-        (runner.model, "target model"),
-        (drafter.draft_model, "draft model"),
+        (runner.model, "target model", True),
+        (drafter.draft_model, "draft model", False),
     ]
 
 
@@ -373,7 +384,7 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
     runner = _Runner(None)
     runner.drafter = SimpleNamespace(draft_model=runner.model)
     assert bridge.arm_runner_models(runner) == 1
-    assert armed == [(runner.model, "target model")]
+    assert armed == [(runner.model, "target model", True)]
 
 
 @pytest.mark.parametrize(
@@ -508,3 +519,160 @@ def test_stands_down_when_fused_ep_serves_layer(
 
     torch.testing.assert_close(out, torch.full_like(x, 20.0))
     assert (ep_calls, shared_mlp.calls, decode_calls) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("tokens", [4, 256, 257])
+def test_decode_steps_arming_hands_larger_steps_to_the_runner(
+    monkeypatch, tokens, gated, fp8_moe_runner_kit
+):
+    """Armed for decode steps (the target model), a GLM-like EP layer keeps its
+    runner's shared expert, routed scale and all-reduce. A step of at most the
+    token cap (256) is one op call (no shared MLP, no runner all-reduce); a
+    larger step runs the runner's own path: shared MLP + routed GMM x 2.5, one
+    all-reduce, and the op is not called."""
+    import vllm.distributed
+
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        VllmMoERunner,  # noqa: F401
+    )
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    n_ranks, h, e, inter, i_s, topk = 8, 1024, 4, 128, 128, 2
+    calls = {"decode": 0, "gmm": 0}
+    operands = []
+
+    def fake_decode_op(x, *args):
+        calls["decode"] += 1
+        operands.extend(args)
+        return torch.full_like(x, 99.0)
+
+    def fake_gmm(**kwargs):
+        calls["gmm"] += 1
+        return torch.ones_like(kwargs["hidden_states"])
+
+    for name, value in {
+        "FUSED_MOE_DECODE_KERNEL": True,
+        "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": 256,
+        "TPU_MOE_SKIP_PADDED_TOKENS": False,
+        "TPU_MOE_FP8_ALL_GATHER": False,
+        "TPU_MOE_COLLECTION_CHUNK_SIZE": 0,
+    }.items():
+        monkeypatch.setitem(vars(envs), name, value)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
+    )
+    mesh = SimpleNamespace(size=n_ranks, shape={EP_AXIS_NAME: n_ranks})
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: mesh)
+    monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
+    monkeypatch.setattr(bridge, "_check_same_arming_on_every_rank", lambda *_a: None)
+    monkeypatch.setattr(
+        bridge, "_build_decode_steps_op", lambda *_a, **_k: fake_decode_op
+    )
+    monkeypatch.setattr(
+        bridge, "_mesh_index_by_expert_block", lambda n, *_a: tuple(range(n))
+    )
+    monkeypatch.setattr(fp8, "fused_moe_gmm", fake_gmm)
+
+    kit = fp8_moe_runner_kit
+    moe_cfg = kit.moe_config(
+        use_ep=True, n_ranks=n_ranks, topk=topk, hidden=h, in_dtype=torch.bfloat16
+    )
+    qm = kit.fp8_method(moe_cfg)
+    routed = kit.routed_experts(
+        moe_cfg,
+        qm,
+        local_experts=e,
+        global_experts=e * n_ranks,
+        hidden=h,
+        inter=inter,
+        scoring_func="softmax",
+        use_grouped_topk=False,
+        random_weights=False,
+    )
+    shared_mlp = (GatedSharedMLP if gated else DeepseekV2MLP)(h, i_s)
+    runner = kit.runner(
+        "model.layers.0.mlp.experts",
+        moe_cfg,
+        routed,
+        shared_experts=shared_mlp,
+        routed_scaling_factor=2.5,
+    )
+    model = torch.nn.Module()
+    model.add_module("moe", runner)
+
+    assert bridge.arm_fused_moe_decode(model, decode_steps_only=True) == 1
+    # apply_monolithic keeps the GMM path; the runner keeps what it owns.
+    assert not bridge.fused_moe_decode_supported(qm)
+    assert runner.shared_experts is not None and runner.routed_scaling_factor == 2.5
+
+    x = torch.ones((tokens, h), dtype=torch.bfloat16)
+    logits = torch.zeros((tokens, e * n_ranks), dtype=torch.float32)
+    out = runner(hidden_states=x, router_logits=logits)
+    if tokens <= 256:
+        torch.testing.assert_close(out, torch.full_like(x, 99.0))
+        assert (calls, shared_mlp.calls, kit.all_reduces) == (
+            {"decode": 1, "gmm": 0},
+            0,
+            0,
+        )
+        # The op reads the tensors the kernel-off path reads, no others: the
+        # routed weights, the shared expert's own linears and experts_start.
+        expected = [
+            routed.w13_weight,
+            routed.w2_weight,
+            routed.w13_weight_scale_inv,
+            routed.w2_weight_scale_inv,
+            shared_mlp.gate_up_proj.weight,
+            shared_mlp.gate_up_proj.weight_scale,
+            shared_mlp.down_proj.weight,
+            shared_mlp.down_proj.weight_scale,
+        ]
+        if gated:  # read last, as the shared MLP's forward reads it
+            expected.append(shared_mlp.expert_gate.weight)
+        assert len(operands) == len(expected) + 3
+        assert all(a is b for a, b in zip(operands[:4], expected[:4]))
+        # The shared tensors arrive aliased (their first use precedes routing).
+        assert all(
+            a.shape == b.shape and a.data_ptr() == b.data_ptr()
+            for a, b in zip(operands[4 : len(expected)], expected[4:])
+        )
+        assert operands[-1] is routed._experts_start
+    else:
+        torch.testing.assert_close(out, torch.full_like(x, 2.5 * 1.0 + 10.0))
+        assert (calls, shared_mlp.calls, kit.all_reduces) == (
+            {"decode": 0, "gmm": 1},
+            1,
+            1,
+        )
+
+
+def test_mesh_index_by_expert_block(monkeypatch):
+    """Each EP rank's (mesh index, experts_start), gathered, gives the mesh
+    index of every expert block; starts that are not whole, distinct blocks
+    raise."""
+    from vllm_torchtpu.distributed import ep_mesh
+
+    group = SimpleNamespace(world_size=4, cpu_group=None)
+    monkeypatch.setattr(ep_mesh, "get_ep_group", lambda: group)
+    monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 2)
+
+    def gather(pairs):
+        def all_gather_object(out, mine, group):
+            assert mine == (2, 0)
+            out[:] = pairs
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    gather([(2, 0), (0, 36), (3, 72), (1, 108)])
+    assert bridge._mesh_index_by_expert_block(4, 0, 36) == (2, 0, 3, 1)
+    for bad in (
+        [(2, 0), (0, 36), (3, 72), (1, 100)],
+        [(2, 0), (0, 0), (3, 72), (1, 108)],
+    ):
+        gather(bad)
+        with pytest.raises(RuntimeError, match="blocks of 36 experts"):
+            bridge._mesh_index_by_expert_block(4, 0, 36)

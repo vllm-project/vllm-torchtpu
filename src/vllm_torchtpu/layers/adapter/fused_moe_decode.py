@@ -22,17 +22,24 @@ layer runs ``fused_moe_decode`` under shard_map over the mesh for up to
 all-reduce in one Pallas call per rank.
 
 Arming happens once after the model is loaded (``arm_fused_moe_decode``), when
-the shared expert's linears have their final FP8 per-channel layout. For an
-armed layer the runner is told it has no shared expert (the kernel owns it),
-and ``MoERunner._fused_output_is_reduced`` reports True (see ``VllmMoERunner``
-in ``layers/adapter/custom_ops/moe_runner.py``), so vLLM issues neither the
-shared MLP nor any all-reduce. Above the token cap the same exported program
-computes what the runner would have with the kernel off: the regular GMM MoE
-(``fused_moe_func``, as the GMM custom op calls it), the shared expert and one
-all-reduce of their sum. The token count is static there, so the branch costs
-nothing at run time; branching in torch instead gives the two sides different
-graph inputs, which vLLM's per-bucket specialization of one traced graph
-refuses (``compilation.shape_variants``).
+the shared expert's linears have their final FP8 per-channel layout, in one of
+two ways:
+
+- Decode steps only (the target model). The runner keeps its shared expert,
+  routed scale and all-reduce, and ``VllmMoERunner.forward`` (in
+  ``layers/adapter/custom_ops/moe_runner.py``) hands a step of at most the
+  token cap to ``fused_moe_decode_forward``. The branch is on the token count,
+  so the backbone warmup traces each side once (``compilation.shape_variants``)
+  and every larger step compiles to the program the kernel-off server runs.
+  Every tensor the kernel side reads is a parameter or buffer of the layer, so
+  both traces take the same graph inputs.
+- Every step (the drafter, whose compile traces one path). The runner is told
+  it has no shared expert (the kernel owns it), and
+  ``MoERunner._fused_output_is_reduced`` reports True, so vLLM issues neither
+  the shared MLP nor any all-reduce. Above the token cap the same exported
+  program computes what the runner would have with the kernel off: the
+  regular GMM MoE (``fused_moe_func``, as the GMM custom op calls it), the
+  shared expert and one all-reduce of their sum.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
@@ -42,8 +49,10 @@ experts on the clamped SwiGLU GMM activation (``silu_and_mul_with_clamp``) are
 served when the shared expert clamps at the same limit. A
 ``runner.routed_scaling_factor`` (GLM-5.2: 2.5) scales the ROUTED output only,
 before the shared output is added (``_maybe_apply_routed_scale_to_output``);
-the op applies it the same way, and arming sets the runner's factor to 1.0,
-since the runner would otherwise scale the op's shared + routed sum.
+the op applies it the same way. Every-step arming sets the runner's factor to
+1.0, since the runner would otherwise scale the op's shared + routed sum;
+decode-steps arming keeps it for the runner's own steps, and
+``fused_moe_decode_forward`` returns the op's output unscaled.
 
 Every rank must arm the same layers: the kernel's collectives start at entry,
 and a rank serving a layer with the GMM path leaves its peers waiting. Arming
@@ -61,6 +70,7 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
@@ -70,6 +80,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     vmem_bytes,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import SILU_AND_MUL_CLAMP_LIMIT
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -79,8 +90,13 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Every-step arming: the op apply_monolithic calls, and the runner's mark.
 FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
 _RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
+# Decode-steps arming: the op fused_moe_decode_forward calls, and the runner's
+# token cap.
+_DECODE_STEPS_OP_ATTR = "_fused_moe_decode_steps_op"
+_RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_max_tokens"
 # The shared expert's tensors become non-persistent buffers of the routed layer,
 # so they stay module state Dynamo traces like any weight (a tensor reached
 # through a plain attribute makes traces of the same graph disagree on inputs).
@@ -91,6 +107,7 @@ _SHARED_BUFFERS = (
     "_fmd_s2s",
     "_fmd_wg",
 )
+
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
@@ -103,7 +120,20 @@ _RANK_BUFFER_INDEX: int | None = None
 
 
 def fused_moe_decode_supported(quant_method: Any) -> bool:
+    """Whether apply_monolithic serves this layer with the op (every-step
+    arming)."""
     return getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR, None) is not None
+
+
+def fused_moe_decode_serves(runner: Any, x: torch.Tensor) -> bool:
+    """Whether the kernel serves this step of a layer armed for decode steps:
+    at most its token cap, in a trace that may branch on the token count."""
+    max_tokens = getattr(runner, _RUNNER_MAX_TOKENS_ATTR, None)
+    return (
+        max_tokens is not None
+        and shape_variants.can_branch_on_token_count()
+        and x.shape[0] <= max_tokens
+    )
 
 
 def _gmm_layer(
@@ -354,6 +384,164 @@ def _build_op(
     return op
 
 
+def _build_decode_steps_op(
+    mesh,
+    n_ranks: int,
+    topk: int,
+    max_tokens: int,
+    shared_gated: bool,
+    routed_scale: float,
+    swiglu_limit: float | None,
+    mesh_index_by_block: tuple[int, ...],
+):
+    """The op of an EP layer armed for decode steps. Its operands are the
+    tensors the kernel-off path reads (see fused_moe_decode_forward): the gate
+    weight only when the shared expert is gated, and, in place of a rank
+    buffer, the layer's 0-d experts_start (each rank's own value, under a
+    replicated spec since it has no axis to shard); the rank's mesh index is
+    that of its expert block, mesh_index_by_block[experts_start // E]."""
+    key = (
+        "decode_steps",
+        id(mesh),
+        n_ranks,
+        topk,
+        max_tokens,
+        shared_gated,
+        routed_scale,
+        swiglu_limit,
+        mesh_index_by_block,
+    )
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def per_rank(start, x, w1, w2, w1s, w2s, sw1, sw1s, sw2, sw2s, gate, tw, ti):
+        first = start.reshape(()).astype(jnp.int32)
+        index = jnp.asarray(mesh_index_by_block, jnp.int32)[first // w2.shape[0]]
+        return _layer(
+            jnp.stack([index, first]).reshape(1, 2),
+            x,
+            w1,
+            w2,
+            w1s,
+            w2s,
+            sw1,
+            sw1s,
+            sw2,
+            sw2s,
+            gate,
+            tw,
+            ti,
+            n_ranks=n_ranks,
+            topk=topk,
+            expert_parallel=True,
+            max_tokens=max_tokens,
+            shared_gated=shared_gated,
+            routed_scale=routed_scale,
+            swiglu_limit=swiglu_limit,
+        )
+
+    # torch_tpu infers static arguments from annotations: every operand is a
+    # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
+    if shared_gated:
+        specs = (spec,) * 9 + (PartitionSpec(), spec, spec, PartitionSpec())
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            experts_start: jax.Array,
+        ) -> jax.Array:
+            body = jax.shard_map(
+                lambda *a: per_rank(a[-1], *a[:-1]),
+                mesh=mesh,
+                in_specs=specs,
+                out_specs=spec,
+                check_vma=False,
+            )
+            return body(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti.astype(jnp.int32),
+                experts_start,
+            )
+
+    else:
+        specs = (spec,) * 11 + (PartitionSpec(),)
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            experts_start: jax.Array,
+        ) -> jax.Array:
+            body = jax.shard_map(
+                lambda *a: per_rank(a[-1], *a[:9], None, *a[9:-1]),
+                mesh=mesh,
+                in_specs=specs,
+                out_specs=spec,
+                check_vma=False,
+            )
+            return body(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                tw,
+                ti.astype(jnp.int32),
+                experts_start,
+            )
+
+    name = "pallas::fused_moe_decode" + (f"_{len(_OPS)}" if _OPS else "")
+    # pyrefly: ignore[no-matching-overload]
+    op = jax_op(
+        name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=spec,
+    )
+
+    def _fake(x, *_args, **_kwargs):
+        return torch.empty_like(x)
+
+    op.register_fake(_fake)
+    _OPS[key] = op
+    return op
+
+
 def _shared_mlp_is_ungated_silu(mlp) -> bool:
     """A shared expert with no gate of its own: gate_up -> SiluAndMul -> down
     (vLLM's DeepseekV2MLP, GLM-5.2's shared expert), nothing else in forward."""
@@ -532,6 +720,9 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float, float | None] | No
         or i_s > i
         or tuple(shared_w1.shape) != (h, 2 * i_s)
         or (shared_gate_weight is not None and shared_gate_weight.numel() != h)
+        # MoERunner pads narrower hidden states to the experts' width; the
+        # decode-steps forward does not.
+        or getattr(cfg, "hidden_dim_unpadded", h) != h
     ):
         return None
     return shared, expert_parallel, routed_scale, swiglu_limit
@@ -573,8 +764,13 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
-def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
+def arm_fused_moe_decode(
+    model: torch.nn.Module, what: str = "model", *, decode_steps_only: bool = False
+) -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
+    decode_steps_only: an EP layer's kernel serves steps up to the token cap
+    and its runner keeps every larger one (see the module docstring); every
+    other layer gets one op for every step.
 
     Collective over the EP group when EP is on: every rank must call it."""
     if not envs.FUSED_MOE_DECODE_KERNEL:
@@ -612,6 +808,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     )
     _check_same_arming_on_every_rank(signature, what)
     armed = 0
+    mesh_index_by_block = None
     for runner, shared, expert_parallel, routed_scale, swiglu_limit in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
@@ -632,6 +829,28 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 f"experts ({_RANK_BUFFER_START} vs {start})"
             )
         shared_gated = shared[4] is not None
+        if decode_steps_only and expert_parallel:
+            if mesh_index_by_block is None:
+                mesh_index_by_block = _mesh_index_by_expert_block(
+                    n_ranks, start, w13_weight.shape[0]
+                )
+            setattr(
+                runner._quant_method,
+                _DECODE_STEPS_OP_ATTR,
+                _build_decode_steps_op(
+                    mesh,
+                    n_ranks,
+                    layer.moe_config.experts_per_token,
+                    max_tokens,
+                    shared_gated,
+                    routed_scale,
+                    swiglu_limit,
+                    mesh_index_by_block,
+                ),
+            )
+            object.__setattr__(runner, _RUNNER_MAX_TOKENS_ATTR, max_tokens)
+            armed += 1
+            continue
         if not shared_gated:
             # Placeholder for the op's fixed gate operand; the program ignores it.
             shared = (
@@ -669,7 +888,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, swiglu_limit %s, up to %d tokens; GMM MoE above)",
+        "routed_scale %s, swiglu_limit %s, up to %d tokens; %s above)",
         armed,
         len(runners),
         what,
@@ -680,6 +899,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         sorted({s[3] for s in signature[1]}),
         sorted({str(s[4]) for s in signature[1]}),
         max_tokens,
+        "the runner's own path" if decode_steps_only else "GMM MoE in the op",
     )
     return armed
 
@@ -687,7 +907,8 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
 def fused_moe_decode(
     quant_method: Any, layer: Any, x: torch.Tensor, topk_weights, topk_ids
 ) -> torch.Tensor:
-    """Forward for an armed layer: the all-reduced (shared + routed) output.
+    """apply_monolithic of a layer armed for every step: the all-reduced
+    (shared + routed) output.
 
     One torch op for every token count; above the cap the exported program
     runs the GMM MoE path (with its own all-reduce), so an armed layer always
@@ -714,11 +935,103 @@ def fused_moe_decode(
     )
 
 
+def fused_moe_decode_forward(
+    runner: Any, x: torch.Tensor, router_logits: torch.Tensor
+) -> torch.Tensor:
+    """MoERunner.forward of a decode step that fused_moe_decode_serves: the
+    all-reduced (shared + routed) output, routed as the GMM path routes. The
+    gate and logits steps are MoERunner._forward_impl's; admission leaves none
+    of its routed transforms, shared-expert gate, SP, DP or PCP collectives,
+    and the op takes the layer's hidden width (no hidden-dim padding).
+
+    Both sides of the token-count branch must take the same graph inputs in
+    the same order (compilation.shape_variants hands buckets between their
+    traces), and a trace's inputs are ordered by their first use in a graph op.
+    So this uses exactly the tensors the kernel-off path uses, in its order:
+    the router gate, the shared expert's linears (MoERunner runs the shared
+    expert before routing; aliasing them here is that first use), the
+    router's state, the routed experts, then experts_start, which the op
+    therefore takes as is (0-d)."""
+    if runner.gate is not None:
+        router_logits, _ = runner.gate(x)
+    router_logits = runner.router.prepare_monolithic_logits(router_logits)
+    mlp = runner.shared_experts._layer
+    shared = [
+        mlp.gate_up_proj.weight,
+        mlp.gate_up_proj.weight_scale,
+        mlp.down_proj.weight,
+        mlp.down_proj.weight_scale,
+    ]
+    if getattr(mlp, "expert_gate", None) is not None:
+        shared.append(mlp.expert_gate.weight)
+    shared = [torch.ops.aten.alias(t) for t in shared]
+    quant_method = runner._quant_method
+    layer = runner.routed_experts
+    topk_weights, topk_ids = moe_routing.route_for_gmm(
+        layer,
+        x,
+        router_logits,
+        topk_weights_float32=quant_method._tpu_topk_weights_float32,
+        is_local_tensor=False,
+    )
+    routed = (
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+    )
+    out = getattr(quant_method, _DECODE_STEPS_OP_ATTR)(
+        x,
+        *routed,
+        *shared,
+        topk_weights,
+        topk_ids,
+        layer._experts_start,
+    )
+    return runner._maybe_add_zero_expert_output(out)
+
+
+def _mesh_index_by_expert_block(
+    n_ranks: int, experts_start: int, local_experts: int
+) -> tuple[int, ...]:
+    """Mesh index of the rank holding each block of local_experts experts, the
+    same on every rank: the decode-steps op names a rank by its experts_start,
+    a tensor the kernel-off path reads, rather than by a rank buffer. Collective
+    over the EP group."""
+    from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+    mine = (ep_mesh_index(), experts_start)
+    group = get_ep_group()
+    pairs: list = [mine]
+    if group is not None:
+        pairs = [None] * int(group.world_size)
+        torch.distributed.all_gather_object(pairs, mine, group=group.cpu_group)
+    table: list = [None] * n_ranks
+    for index, start in pairs:
+        block, rest = divmod(start, local_experts)
+        if rest or not 0 <= block < n_ranks or table[block] is not None:
+            raise RuntimeError(
+                "fused MoE decode kernel: EP ranks do not hold whole, distinct "
+                f"blocks of {local_experts} experts: {sorted(pairs)}"
+            )
+        table[block] = index
+    if None in table:
+        raise RuntimeError(
+            f"fused MoE decode kernel: {len(pairs)} EP ranks for {n_ranks} "
+            f"expert blocks: {sorted(pairs)}"
+        )
+    return tuple(table)
+
+
 def arm_runner_models(model_runner: Any) -> int:
     """Arm the target model and, when it is a separate module, the drafter's
     model (the MTP layer). Called once after the drafter has loaded, when every
     module has its final weight layout."""
-    armed = arm_fused_moe_decode(model_runner.model, "target model")
+    # The backbone warmup traces each side of the target's token-count branch;
+    # the drafter compiles one trace outside it.
+    armed = arm_fused_moe_decode(
+        model_runner.model, "target model", decode_steps_only=True
+    )
     # `drafter` only: the runner's `_async_drafter` is the same object behind an
     # isinstance assert, which raises (not AttributeError, so getattr's default
     # does not catch it) without a DFlash/Eagle3 drafter: no spec decoding, or

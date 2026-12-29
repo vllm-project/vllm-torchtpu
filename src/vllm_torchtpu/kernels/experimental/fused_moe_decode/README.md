@@ -55,13 +55,17 @@ out = fused_moe_decode(
 
 `layers/adapter/fused_moe_decode.py` arms eligible layers once after load. That
 includes the MTP drafter. An armed layer runs this kernel for steps of up to
-`FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens (default 256). Larger steps run the
-regular GMM MoE, the shared expert and one all-reduce, inside the same exported
-program.
+`FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens (default 256). On the target
+model's EP layers larger steps go back to the MoE runner, which runs them
+exactly as with the kernel off (the backbone warmup traces each side of the
+token-count branch). In the drafter, which compiles one trace, and on
+TP-expert layers, larger steps run the regular GMM MoE, the shared expert and
+one all-reduce inside the same exported program.
 
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
-GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. For the
-latter, arming sets the runner's factor to 1.0 because the op applies it.
+GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. The op
+applies the factor to the routed experts only; where the op serves every step,
+arming sets the runner's factor to 1.0.
 GLM-5.3 adds a clamped SwiGLU to GLM-5.2's convention, in the routed experts
 (the GMM path's `silu_and_mul_with_clamp`) and in the shared expert, which
 declares the same `swiglu_limit`; the op applies it to both.

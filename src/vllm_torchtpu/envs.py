@@ -784,8 +784,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Serve eligible MoE layers (TP experts, or EP with TP attention) with the
     # fused MoE decode kernel: routed experts, shared expert and all-reduce in
     # one Pallas call (layers/adapter/fused_moe_decode.py). Armed once after
-    # load. Steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens run the GMM
-    # MoE path; arming refuses a cap whose buffers do not fit in VMEM, and
+    # load. Steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens run as with
+    # the kernel off (in the drafter and on TP-expert layers: the GMM MoE path
+    # in the op); arming refuses a cap whose buffers do not fit in VMEM, and
     # stands down on layers a fused EP MoE kernel serves or that take vLLM's
     # collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER).
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
