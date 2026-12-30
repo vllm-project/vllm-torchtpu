@@ -18,6 +18,30 @@ import jax.numpy as jnp
 from vllm_torchtpu.kernels.gdn.v3 import config
 
 
+def _window_at(lhs: jax.Array, start: jax.Array, num_starts: int, size: int):
+    """lhs[s, start[s] : start[s] + size] for start in [0, num_starts).
+
+    A select tree over the bits of start, highest first: each level keeps
+    the rows the remaining bits can still reach, so it selects
+    O(num_starts + size * log(num_starts)) rows instead of one window per
+    candidate start.
+    """
+    num_bits = max(num_starts - 1, 0).bit_length()
+    rows = (1 << num_bits) - 1 + size
+    if lhs.shape[1] < rows:
+        pad = [(0, 0)] * lhs.ndim
+        pad[1] = (0, rows - lhs.shape[1])
+        lhs = jnp.pad(lhs, pad)
+    window = lhs[:, :rows]
+    for bit in reversed(range(num_bits)):
+        step = 1 << bit
+        rows = step - 1 + size
+        window = jnp.where(
+            (start >> bit) & 1 == 1, window[:, step : step + rows], window[:, :rows]
+        )
+    return window
+
+
 def causal_conv1d(
     real_sizes: jax.Array,  # [seq]
     lhs: jax.Array,  # [seq, chunk, q, dim_size]
@@ -52,26 +76,21 @@ def causal_conv1d(
         out_list.append(out)
 
     # Last prev_kernel_size elements needs to be returned as conv_state. However,
-    # real_sizes may be smaller than chunk_size. Therefore, slicing last
-    # prev_kernel_size elements does not gurantee numeric correctness. Instead,
-    # kernel iterate each rows and perform masking to fetch correct values.
-    # NOTE: lhs[:, : prev_kernel_size] can be skipped since they were loaded from
-    # previous conv states.
+    # real_sizes may be smaller than chunk_size, so the window ends at the
+    # last real token instead. NOTE: lhs[:, : prev_kernel_size] can be skipped
+    # since they were loaded from previous conv states.
     real_sizes = real_sizes.reshape(-1, 1, 1, 1)
     state_list = []
-    # NOTE: Even though for loop is invoked multiple times, since they are
-    # static loops, compiler will perform loop fusion.
     for w_idx in range(cfg.window_size):
         last_row = 1 + cfg.chunk_size - cfg.window_size + w_idx
         # Checkpoint of sequences whose last real token is at or past this
-        # window position; shorter ones are picked by the masking loop below.
+        # window position; shorter ones start their window at real_sizes.
         new_conv_state = lhs[:, last_row : last_row + cfg.prev_kernel_size]
-        for c_idx in range(1, last_row):
-            new_conv_state = jnp.where(
-                c_idx == real_sizes,
-                lhs[:, c_idx : c_idx + cfg.prev_kernel_size],
-                new_conv_state,
-            )
+        if last_row > 1:
+            shorter = (real_sizes >= 1) & (real_sizes < last_row)
+            start = jnp.where(shorter, real_sizes, 0)
+            window = _window_at(lhs, start, last_row, cfg.prev_kernel_size)
+            new_conv_state = jnp.where(shorter, window, new_conv_state)
         state_list.append(new_conv_state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
