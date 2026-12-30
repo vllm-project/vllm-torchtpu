@@ -738,6 +738,7 @@ def _kernel(
     table_copy=None,
     heads_per_step: int = 1,
     head_order: bool = False,
+    step0_rest=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -802,6 +803,7 @@ def _kernel(
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page."""
     assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
+    assert step0_rest is None or pair, "step0_rest: `_pair_loop` waits for it"
     assert not lse_heads or not transposed, "lse_heads: rows on sublanes (`attend`)"
     fp4 = fp4_rows is not None
     assert heads_per_step == 1 or lse_heads, "several heads a step: lse_heads"
@@ -2104,6 +2106,7 @@ def _kernel(
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
         q_ready=q_ready,
+        step0_rest=step0_rest,
         rows=(
             None
             if table_rows is None
@@ -2119,6 +2122,7 @@ def _pair_loop(
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, table_copy=None, cache_head=lambda h: h,
+    step0_rest=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2155,6 +2159,10 @@ def _pair_loop(
 
     `q_ready()` (`_attention_call` `q_manual`) waits for the grid step's
     query block, after the call's first page copies start.
+
+    `step0_rest()` (`_DECODE_WORK_LIST_LATE_UNIONS`) waits for the later
+    grid steps' unions: grid step 0 calls it before the first group of
+    step 1 can start (before its last set), not before its first.
 
     With `table_copy` ``(table_ref, sems)`` (the table not scalar
     prefetched; msa_decode_opt ``tcopy``), `page_table_ref` is
@@ -2321,6 +2329,14 @@ def _pair_loop(
 
     lo, hi = block_start_ref[b], block_start_ref[b + 1]
 
+    def rest_ready():
+        if step0_rest is not None:
+            pl.when(b == 0)(step0_rest)
+
+    sets, rest = divmod(tiles_per_step, n_par)
+    if not sets:  # `_first` starts groups past step 0's
+        rest_ready()
+
     @pl.when(lo == 0)
     def _first():
         if rows is not None:
@@ -2461,11 +2477,15 @@ def _pair_loop(
             store()
 
     def n_at_a_time(i, carry):
+        if sets:
+            # The sets before the last start only step 0's groups.
+            pl.when(i == n_sets - 1)(rest_ready)
         run_set(lo + n_par * i, n_par, i)
         return carry
 
-    sets, rest = divmod(tiles_per_step, n_par)
     if rest % 2 or not sets:  # odd: no sets of 2 tiles to close a step with
+        if sets:
+            rest_ready()
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
@@ -2485,6 +2505,7 @@ def _pair_loop(
         )
         n_sets = jnp.where(paired, sets, singles // n_par)
     jax.lax.fori_loop(0, n_sets, n_at_a_time, 0)
+    pl.when(n_sets == 0)(rest_ready)
 
     @pl.when(paired)
     def _pairs():
@@ -2864,7 +2885,7 @@ def _attention_call(
         wl_scratch = _work_ids_scratch(*wl_rows.shape, wl_table.shape) + [
             pltpu.VMEM((1, wl_length), jnp.int32),
             pltpu.SMEM((1, wl_length), jnp.int32),
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((2,)),
         ]
     groups_per_tile = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
     num_steps = tiles // tiles_per_step
@@ -2947,6 +2968,25 @@ def _attention_call(
             refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
             kwargs["q_ready"] = lambda: q_copy(b).wait()
         if work_in_call is not None:
+            # `_DECODE_WORK_LIST_LATE_UNIONS`: the first grid step's unions
+            # (copied under the group words) and the words after the unions
+            # reach SMEM first; the later steps' unions land under the first
+            # step's sets (`_pair_loop` `step0_rest`).
+            first = tiles_per_step * groups_per_tile * pages_per_step
+            late = (
+                _DECODE_WORK_LIST_LATE_UNIONS and num_steps > 1 and offsets[0] == 0
+                and first < offsets[1]
+            )
+            spans = [(0, first), (offsets[1], wl_length), (first, offsets[1])]
+            wl_copies = [
+                pltpu.make_async_copy(
+                    wl_vmem.at[:, pl.ds(lo, hi - lo)],
+                    wl_smem.at[:, pl.ds(lo, hi - lo)],
+                    wl_sem.at[k // 2],
+                )
+                for k, (lo, hi) in enumerate(spans if late else [(0, wl_length)])
+            ]
+
             # After the first query block's copy starts: it lands under this.
             @pl.when(pl.program_id(0) == 0)
             def _work_list():
@@ -2955,11 +2995,15 @@ def _attention_call(
                     block_q=block_q, pages_per_step=pages_per_step,
                     tiles_per_step=tiles_per_step, offsets=offsets,
                     sort_steps=wl_sort, tokens=packed_ref.shape[0],
+                    unions_done=wl_copies[0].start if late else None,
                 )  # fmt: skip
-                copy = pltpu.make_async_copy(wl_vmem, wl_smem, wl_sem.at[0])
-                copy.start()
-                copy.wait()
+                for copy in wl_copies[1:] if late else wl_copies:
+                    copy.start()
+                for copy in wl_copies[:2]:
+                    copy.wait()
 
+            if late:
+                kwargs["step0_rest"] = wl_copies[2].wait
             packed_ref = wl_smem.at[0]
         _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
@@ -4204,7 +4248,7 @@ _WORK_KERNEL_DECODE_MAX_TILES = 6
 
 def _work_list_kernel(
     rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets, page_ids=None,
-    sort_steps=False, packed_ids=None, union_sub: bool = False,
+    sort_steps=False, packed_ids=None, union_sub: bool = False, unions_done=None,
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
@@ -4219,6 +4263,9 @@ def _work_list_kernel(
     `packed_ids(x)` maps the tiles' keys ``x [tiles_p, Bq * K]`` to `_pack_id`
     words of key and page (-1 none) before the unions are built: the unions
     are then of those words, in the same (key) order.
+
+    `unions_done()` runs once the unions are in ``o_ref``, before the group
+    words are built.
 
     The unions are `msa_attention._sorted_unions` by `_sorted_unions_t`
     over every tile at once: the same ascending distinct pages. The group
@@ -4263,6 +4310,8 @@ def _work_list_kernel(
     for t in range(num_tiles):
         start = offsets[0] + t * union_len
         o_ref[:, start : start + n] = union[t : t + 1, :]
+    if unions_done is not None:
+        unions_done()
     if page_ids is not None:
         windows_ref, tile_base, ids_at, ok_at = page_ids
         _window_page_ids(
@@ -4664,6 +4713,7 @@ def _work_ids_scratch(num_tiles, n, table_shape):
 def _work_ids_body(
     base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
     sem, *, block_q, pages_per_step, tiles_per_step, offsets, sort_steps, tokens,
+    unions_done=None,
 ):  # fmt: skip
     """`_packed_work_ids`' kernel: the work list of the tiles' keys
     ``rows_ref [tiles, Bq * K]`` into ``o_ref [1, L]``, its union slots the
@@ -4783,6 +4833,7 @@ def _work_ids_body(
         offsets=offsets,
         sort_steps=sort_steps,
         packed_ids=pack,
+        unions_done=unions_done,
     )
 
 
@@ -5611,6 +5662,12 @@ def decode_work_list_in_call(num_tokens: int) -> bool:
     return hit and _DECODE_WORK_LIST_IN_CALL
 
 
+# Paired calls that build their work list in the call (`_attention_call`
+# `work_in_call`) copy the later grid steps' unions from VMEM to SMEM under
+# the first step's sets instead of before them (`_pair_loop` `step0_rest`;
+# kernel bench at DCP 8, 448 / 416 / 320 / 256 / 160 tokens: -1.5 / -1.5 /
+# -1.1 / -0.9 / -0.7 us a call, the same bits).
+_DECODE_WORK_LIST_LATE_UNIONS = True
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
