@@ -2358,7 +2358,7 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     assert k0_cfg.num_blocks == 840
     assert k0_tokens == 683853
 
-    # On the released 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
+    # On a 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
     # 6 mamba blocks/req), group_size=37 (407 layer-blocks) beats 26 (442).
     short_config = _kv_grouping_vllm_config(max_model_len=4096, num_spec=3)
     short_specs = _hybrid_kv_specs(
@@ -2374,8 +2374,7 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     )
     assert [len(group.layer_names) for group in short_groups] == [37, 26]
 
-    # When attention outnumbers Mamba, QSA still requires one unsplit attention
-    # group so attn and index_cache share a block table.
+    # When attention outnumbers Mamba, keep one unsplit attention group.
     attn_heavy_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
     attn_heavy_specs = _hybrid_kv_specs(
         num_mamba=2,
@@ -2503,8 +2502,8 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
     ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))
 
 
-def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
-    """QSA addresses a layer's index cache through its main cache's block table."""
+def test_kv_cache_grouping_keeps_distinct_attention_specs_separate() -> None:
+    """Attention specs with equal page sizes may require different groups."""
     config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
     mamba_specs = _hybrid_kv_specs(
         num_mamba=37,
@@ -2520,37 +2519,17 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
         dtype=torch.float8_e4m3fn,
         page_size_padded=917504,
     )
-    qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
-    shared_spec: dict[str, KVCacheSpec] = {
-        **mamba_specs,
-        **{f"{layer}.attn": main_spec for layer in qsa_layers},
-        **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
-    }
-    groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
-    assert [len(group.layer_names) for group in groups] == [19, 18, 26]
-
-    # A second FullAttentionSpec with the same padded page would give the index
-    # caches a group, and so a block table, of their own.
-    index_spec = FullAttentionSpec(
+    other_spec = FullAttentionSpec(
         block_size=896,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.float8_e4m3fn,
         page_size_padded=917504,
     )
-    split_spec: dict[str, KVCacheSpec] = {
-        **shared_spec,
-        **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
-    }
-    with pytest.raises(ValueError, match="different KV cache groups"):
-        Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
-
-    # Unrelated attention layers with different same-page specs may occupy
-    # separate FullAttentionSpec groups without triggering the QSA pair guard.
     unrelated_spec: dict[str, KVCacheSpec] = {
         **mamba_specs,
         **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
-        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},
+        **{f"model.layers.{i + 13}.self_attn": other_spec for i in range(12)},
     }
     unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
         config, dict(unrelated_spec)

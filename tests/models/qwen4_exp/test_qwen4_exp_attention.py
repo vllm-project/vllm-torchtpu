@@ -58,10 +58,8 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     OutProj,
     QKVProj,
 )
-from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
-    Qwen4ExpQSA,
-    dense_max_model_len,
-)
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import Qwen4ExpQSA
+from vllm_torchtpu.models.qwen4_exp.qsa_limits import dense_max_model_len
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -300,6 +298,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "layers.attention.qsa",
         "adapter.dense_attn",
         "ops.dense_attn",
+        "qsa_limits",
     }
     assert local("distributed/sequence_parallel.py") == set()
     assert local("distributed/mesh.py") == set()
@@ -534,32 +533,7 @@ def test_qwen4_exp_qsa_validates_indexer_config() -> None:
             head_dim=128,
             scaling=128**-0.5,
             qkv_layout=unfused_qkv(),
-            cache_config=None,
-            quant_config=None,
-            prefix="layers.0.self_attn",
-        )
-
-    bad_dim = cast(
-        "Qwen4ExpTextConfig",
-        SimpleNamespace(
-            indexer_kv_heads=1,
-            indexer_head_dim=256,
-            indexer_n_heads=4,
-            indexer_budget=16,
-            indexer_compress_ratio=4,
-            hidden_size=256,
-            rms_norm_eps=1e-6,
-        ),
-    )
-    with pytest.raises(NotImplementedError, match="indexer_head_dim"):
-        Qwen4ExpQSA(
-            bad_dim,
-            num_heads=4,
-            num_kv_heads=2,
-            head_dim=128,
-            scaling=128**-0.5,
-            qkv_layout=unfused_qkv(),
-            cache_config=None,
+            main_attn_layer_name="layers.0.self_attn.attn",
             quant_config=None,
             prefix="layers.0.self_attn",
         )

@@ -42,10 +42,8 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     OutProj,
     QKVProj,
 )
-from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
-    Qwen4ExpQSA,
-    dense_max_model_len,
-)
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import Qwen4ExpQSA
+from vllm_torchtpu.models.qwen4_exp.qsa_limits import dense_max_model_len
 
 if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
@@ -156,7 +154,7 @@ class Qwen4ExpAttention(nn.Module):
                 head_dim=self.head_dim,
                 scaling=self.scaling,
                 qkv_layout=self.plan.qkv_layout,
-                cache_config=cache_config,
+                main_attn_layer_name=self.attn.layer_name,
                 quant_config=quant_config,
                 prefix=prefix,
             )
