@@ -132,9 +132,7 @@ def replica_holder_block(block, j, n_ranks):
 _REPLICA_PASSES = 2
 
 
-def _assign_replicas(
-    touched_ref, rank_ref, load_ref, active_ref, load, moved, *, e, r, n
-):
+def _assign_replicas(touched_ref, rank_ref, load_ref, active_ref, moved, *, e, r, n):
     """Which of this rank's e + r expert slots compute this step, into
     active_ref. Every rank runs the same scalar loop on the same inputs, so
     all agree on one holder per touched expert; this needs the routing to be
@@ -146,32 +144,32 @@ def _assign_replicas(
     moved [n r] (scratch): 1 where block b's replicated expert j runs on its
       replica holder instead.
     A replicated expert moves to (or back from) its other holder when that
-    leaves the two holders' loads closer: each move lowers the larger load."""
+    leaves the two holders' loads closer: each move lowers the larger load.
+
+    The passes are unrolled into straight-line scalar code: every visit's
+    expert and holders are static, so the loads stay in scalar registers and
+    a move is a select, with no loop, division or branch per visit (this runs
+    before any routed weight transfer is issued)."""
     me = rank_ref[1]
+    loads = [load_ref[b] for b in range(n)]
+    touched = [[touched_ref[b * e + j] != 0 for j in range(r)] for b in range(n)]
+    flags = [[jnp.int32(0)] * r for _ in range(n)]
+    for _ in range(_REPLICA_PASSES):
+        for b in range(n):
+            for j in range(r):
+                other = replica_holder_block(b, j, n)
+                away = flags[b][j] != 0
+                src = jnp.where(away, loads[other], loads[b])
+                dst = jnp.where(away, loads[b], loads[other])
+                move = touched[b][j] & (dst + 1 < src)
+                # +1 to block b when the expert comes back, -1 when it leaves.
+                delta = jnp.where(move, jnp.where(away, 1, -1), 0).astype(jnp.int32)
+                loads[b] = loads[b] + delta
+                loads[other] = loads[other] - delta
+                flags[b][j] = jnp.where(move, 1 - flags[b][j], flags[b][j])
     for b in range(n):
-        load[b] = load_ref[b]
-    for k in range(n * r):
-        moved[k] = 0
-
-    def visit(step, carry):
-        k = step % (n * r)
-        b, j = k // r, k % r
-
-        @pl.when(touched_ref[b * e + j] != 0)
-        def consider():
-            other = replica_holder_block(b, j, n)
-            src = jnp.where(moved[k] != 0, other, b)
-            dst = jnp.where(moved[k] != 0, b, other)
-
-            @pl.when(load[dst] + 1 < load[src])
-            def move():
-                load[src] = load[src] - 1
-                load[dst] = load[dst] + 1
-                moved[k] = 1 - moved[k]
-
-        return carry
-
-    lax.fori_loop(0, _REPLICA_PASSES * n * r, visit, 0)
+        for j in range(r):
+            moved[b * r + j] = flags[b][j]
     for s in range(e):
         own = touched_ref[me * e + s]
         if s < r:
@@ -214,14 +212,13 @@ def _replica_kernel(
     Scalar prefetch: touched_ref [n E] int32, rank_ref [2] int32 (mesh index,
     expert block), load_ref [n] int32. Inputs as _kernel's, with the replica
     slots' weights rw1/rw2/rw1_scale/rw2_scale [R, ...] after the experts'.
-    Scratch: _kernel's, then active [E + R], load [n], moved [n R] (SMEM)."""
-    *body_scratch, active_ref, load, moved = scratch
+    Scratch: _kernel's, then active [E + R] and moved [n R] (SMEM)."""
+    *body_scratch, active_ref, moved = scratch
     _assign_replicas(
         touched_ref,
         rank_ref,
         load_ref,
         active_ref,
-        load,
         moved,
         e=local_experts,
         r=replicas,
@@ -937,7 +934,6 @@ def fused_moe_decode(
         body = functools.partial(body, replicas=replicas, local_experts=experts)
         replica_scratch = [
             pltpu.SMEM((slots_total,), jnp.int32),
-            pltpu.SMEM((n_ranks,), jnp.int32),
             pltpu.SMEM((n_ranks * replicas,), jnp.int32),
         ]
         replica_operands = tuple(replica_weights)
