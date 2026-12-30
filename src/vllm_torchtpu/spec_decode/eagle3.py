@@ -691,11 +691,6 @@ class Eagle3Proposer:
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
             ),
-            (
-                contextlib.nullcontext()
-                if is_padding is not None
-                else token_padding.suspend_padding_mask()
-            ),
         ):
             if not self._mtp_fused_loop_warm:
                 # The first call traces and compiles; like the loop-step
@@ -2245,11 +2240,6 @@ class Eagle3Proposer:
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
             ),
             self._draft_moe_ctx(),
-            (
-                contextlib.nullcontext()
-                if is_padding is not None
-                else token_padding.suspend_padding_mask()
-            ),
         ):
             if model is self._mtp_loop_model and not self._mtp_loop_model_warm:
                 # This call traces and compiles the loop-step program. Like

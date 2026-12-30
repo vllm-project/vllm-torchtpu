@@ -2096,7 +2096,6 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch):
         def __call__(self, **kwargs):
             mask = get_forward_context().is_padding
             assert mask is not None
-            assert not token_padding.is_padding_mask_suspended()
             active_mask = token_padding.get_padding_mask_for_tokens(
                 mask.shape[0], is_local_tensor=True
             )
@@ -4020,229 +4019,6 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
 
 
-@pytest.mark.parametrize(
-    "sp_rank,tp_size,valid,padded", [(None, 1, 3, 8), (1, 4, 6, 16)]
-)
-@pytest.mark.parametrize("step_idx", [0, 1])
-def test_forward_draft_suspends_target_padding_mask(
-    monkeypatch, sp_rank, tp_size, valid, padded, step_idx
-):
-    """Target MoE masks padded tokens, while Eagle3/MTP draft forwards leave
-    routing weights and router logits untouched even when a stale target
-    TokenPaddingState is active."""
-    import vllm_torchtpu.envs as envs
-    from vllm_torchtpu.layers.adapter import routing_moe, token_padding
-
-    monkeypatch.setitem(vars(envs), "TPU_MOE_SKIP_PADDED_TOKENS", True)
-    is_sp = sp_rank is not None
-    state = token_padding.TokenPaddingState.create(
-        padded,
-        torch.device("cpu"),
-        sequence_parallel_rank=sp_rank,
-        sequence_parallel_size=tp_size,
-    )
-    state.update(valid, padded)
-    token_padding.set_padding_state(state)
-
-    local_rows = padded // tp_size
-    weights = torch.full((local_rows, 2), 0.5, dtype=torch.float32)
-    ids = torch.zeros((local_rows, 2), dtype=torch.int32)
-    logits = torch.ones((local_rows, 3), dtype=torch.float32)
-    stub_layer = SimpleNamespace(
-        moe_config=SimpleNamespace(is_sequence_parallel=is_sp),
-        w13_weight=torch.zeros(1),
-        w2_weight=torch.zeros(1),
-        w13_weight_scale_inv=torch.ones(1),
-        w2_weight_scale_inv=torch.ones(1),
-        routing_moe_ep_shard_idx=torch.tensor([0], dtype=torch.int32),
-    )
-
-    def run_moe_paths():
-        captured = {}
-
-        def _stub_op(x, w, *_rest):
-            captured["routing_moe_weights"] = w.clone()
-            return x
-
-        owner = SimpleNamespace(**{routing_moe.ROUTING_MOE_OP_ATTR: _stub_op})
-        routing_moe.routing_moe(
-            owner,
-            stub_layer,
-            torch.zeros((local_rows, 4), dtype=torch.bfloat16),
-            weights.clone(),
-            ids,
-        )
-        _, captured["zero_weights"] = token_padding.zero_routing_weights_for_padding(
-            ids,
-            weights.clone(),
-            is_local_tensor=True,
-            is_sequence_parallel=is_sp,
-        )
-        captured["router_logits"] = token_padding.mask_router_logits_for_padding(
-            logits.clone(), is_sequence_parallel=is_sp
-        )
-        return captured
-
-    try:
-        target_captured = run_moe_paths()
-
-        proposer, _ = _forward_draft_harness(monkeypatch)
-        proposer.runner._token_padding_state = state
-        draft_captured = {}
-
-        def run_draft(step):
-            return proposer._forward_draft(
-                chunk=SimpleNamespace(pcp_draft_layout=None, num_reqs=valid),
-                input_ids=torch.zeros(padded, dtype=torch.int32),
-                positions=torch.zeros(padded, dtype=torch.int32),
-                target_hidden_states=torch.zeros((padded, 1)),
-                step_idx=step,
-                seq_lens_delta=0,
-                num_rejected_np=None,
-                num_tokens_padded=padded,
-                num_valid_tokens=valid,
-            )
-
-        class _DraftProgram:
-            def __init__(self):
-                self.model = SimpleNamespace(set_skip_topk=lambda _skip: None)
-
-            def __call__(self, **kwargs):
-                draft_captured["suspended"] = token_padding.is_padding_mask_suspended()
-                draft_captured["state_is_none"] = token_padding._padding_state is None
-                draft_captured.update(run_moe_paths())
-                return kwargs["hidden_states"]
-
-        draft_prog = _DraftProgram()
-        proposer.draft_model = draft_prog
-        if step_idx > 0:
-            proposer._share_mtp_indices = True
-            proposer._mtp_loop_model = draft_prog
-            proposer._mtp_loop_model_warm = True
-
-        run_draft(step_idx)
-
-        assert draft_captured["suspended"] is True
-        assert draft_captured["state_is_none"] is True
-        assert not token_padding.is_padding_mask_suspended()
-        assert token_padding._padding_state is state
-        assert torch.equal(draft_captured["routing_moe_weights"], weights)
-        assert torch.equal(draft_captured["zero_weights"], weights)
-        assert torch.equal(draft_captured["router_logits"], logits)
-
-        start = (sp_rank or 0) * local_rows
-        expected_keep = torch.arange(start, start + local_rows) < valid
-        expected_w = torch.where(
-            expected_keep[:, None], weights, torch.zeros_like(weights)
-        )
-        assert torch.equal(target_captured["routing_moe_weights"], expected_w)
-        assert torch.equal(target_captured["zero_weights"], expected_w)
-        assert torch.equal(
-            torch.isnan(target_captured["router_logits"]).all(dim=1), ~expected_keep
-        )
-
-        # State is restored even if the draft forward raises.
-        class _FailingDraft:
-            def __init__(self):
-                self.model = SimpleNamespace(set_skip_topk=lambda _skip: None)
-
-            def __call__(self, **_kwargs):
-                raise RuntimeError("draft failed")
-
-        failing_prog = _FailingDraft()
-        proposer.draft_model = failing_prog
-        proposer._mtp_loop_model = failing_prog
-        with pytest.raises(RuntimeError, match="draft failed"):
-            run_draft(step_idx)
-        assert not token_padding.is_padding_mask_suspended()
-        assert token_padding._padding_state is state
-    finally:
-        token_padding.set_padding_state(None)
-
-
-def test_run_mtp_fused_loop_suspends_target_padding_mask(monkeypatch):
-    """_run_mtp_fused_loop suspends the active target TokenPaddingState and
-    restores it afterward, including when the fused program raises."""
-    import vllm_torchtpu.spec_decode.eagle3 as e3
-    from vllm_torchtpu.layers.adapter import token_padding
-
-    state = token_padding.TokenPaddingState.create(4, torch.device("cpu"))
-    state.update(1, 4)
-    token_padding.set_padding_state(state)
-
-    proposer = make_proposer(draft_tp=1, method="mtp")
-    proposer.draft_vllm_config = object()
-    proposer.runner = SimpleNamespace(
-        mesh=object(),
-        _dp_num_tokens_across_dp=lambda n: n,
-        _token_padding_state=state,
-    )
-    seq_lens = torch.ones(2, dtype=torch.int32)
-    proposer._build_draft_attn_metadata = lambda **_kwargs: {
-        "layer0": SimpleNamespace(seq_lens=seq_lens)
-    }
-
-    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
-    monkeypatch.setattr(
-        e3, "set_forward_context", lambda *_args, **_kw: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
-    )
-
-    weights = torch.full((4, 2), 0.5, dtype=torch.float32)
-    ids = torch.zeros((4, 2), dtype=torch.int32)
-    logits = torch.ones((4, 3), dtype=torch.float32)
-    observed = {}
-
-    def _fused_loop(input_ids, positions, hidden_states, sl):
-        _, observed["weights"] = token_padding.zero_routing_weights_for_padding(
-            ids, weights.clone(), is_local_tensor=True
-        )
-        observed["logits"] = token_padding.mask_router_logits_for_padding(
-            logits.clone()
-        )
-        return (input_ids,)
-
-    proposer._mtp_fused_loop = _fused_loop
-    proposer._mtp_fused_loop_warm = True
-    try:
-        chunk = SimpleNamespace(num_reqs=2, pcp_draft_layout=None)
-        toks = proposer._run_mtp_fused_loop(
-            chunk=chunk,
-            input_ids=torch.zeros(4, dtype=torch.int32),
-            positions=torch.zeros(4, dtype=torch.int32),
-            hidden_states=torch.zeros((4, 2)),
-            num_rejected_np=None,
-            num_rejected_dev=None,
-            loop_query_start_loc=torch.zeros(3, dtype=torch.int32),
-            loop_request_distribution=torch.zeros(3, dtype=torch.int32),
-        )
-        assert len(toks) == 1
-        assert torch.equal(observed["weights"], weights)
-        assert torch.equal(observed["logits"], logits)
-        assert token_padding._padding_state is state
-
-        def _failing_fused_loop(*_args):
-            raise RuntimeError("fused boom")
-
-        proposer._mtp_fused_loop = _failing_fused_loop
-        with pytest.raises(RuntimeError, match="fused boom"):
-            proposer._run_mtp_fused_loop(
-                chunk=chunk,
-                input_ids=torch.zeros(4, dtype=torch.int32),
-                positions=torch.zeros(4, dtype=torch.int32),
-                hidden_states=torch.zeros((4, 2)),
-                num_rejected_np=None,
-                num_rejected_dev=None,
-                loop_query_start_loc=torch.zeros(3, dtype=torch.int32),
-                loop_request_distribution=torch.zeros(3, dtype=torch.int32),
-            )
-        assert token_padding._padding_state is state
-    finally:
-        token_padding.set_padding_state(None)
-
-
 def test_run_mtp_fused_loop_keeps_device_padding_mask(monkeypatch):
     """_run_mtp_fused_loop keeps _padding_state active and exposes
     ForwardContext.is_padding when use_device_qsl_mask=True."""
@@ -4285,12 +4061,10 @@ def test_run_mtp_fused_loop_keeps_device_padding_mask(monkeypatch):
         e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
     )
 
-    observed_suspended: bool | None = None
     observed_mask: torch.Tensor | None = None
 
     def _fused_loop(input_ids, positions, hidden_states, sl):
-        nonlocal observed_suspended, observed_mask
-        observed_suspended = token_padding.is_padding_mask_suspended()
+        nonlocal observed_mask
         observed_mask = token_padding.get_padding_mask_for_tokens(
             4, is_local_tensor=True
         )
@@ -4310,7 +4084,6 @@ def test_run_mtp_fused_loop_keeps_device_padding_mask(monkeypatch):
             loop_request_distribution=torch.zeros(3, dtype=torch.int32),
         )
         assert len(toks) == 1
-        assert observed_suspended is False
         assert observed_mask is not None
         assert observed_mask.tolist() == [False, False, True, True]
     finally:
