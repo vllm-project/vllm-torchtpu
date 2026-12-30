@@ -39,6 +39,8 @@ DEFAULT_LOAD_STALE_S = 10.0
 
 _DECODE_PENDING_KV_WEIGHT = 0.02
 _HASH_CHUNK_CHARS = 65536
+_MAX_HASH_CHARS = 262144
+_MAX_METRICS_BYTES = 4 * 1024 * 1024
 _MAX_STICKY_MESSAGES = 64
 _MAX_CONTENT_PARTS = 64
 
@@ -98,16 +100,29 @@ def _scrape_one_endpoint(
     label: str,
 ) -> tuple[int, dict[str, float]] | None:
     """Scrape one backend ``/metrics`` endpoint, returning ``None`` on error."""
+    buf = bytearray()
     try:
-        resp = client.get(f"{url}/metrics")
+        with client.stream("GET", f"{url}/metrics") as resp:
+            if resp.status_code != 200:
+                logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
+                return None
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > _MAX_METRICS_BYTES:
+                    logger.warning(
+                        "%s[%d] /metrics exceeded %d bytes; dropping",
+                        label,
+                        idx,
+                        _MAX_METRICS_BYTES,
+                    )
+                    return None
+                buf.extend(chunk)
     except (httpx.HTTPError, OSError) as err:
         logger.warning("%s[%d] /metrics scrape failed: %s", label, idx, err)
         return None
-    if resp.status_code != 200:
-        logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
-        return None
     try:
-        row = parse_prom_scalars(resp.text)
+        row = parse_prom_scalars(buf.decode("utf-8", errors="replace"))
     except ValueError as err:
         logger.warning("%s[%d] /metrics parse failed: %s", label, idx, err)
         return None
@@ -158,19 +173,27 @@ def _has_non_empty_text(content: Any) -> bool:
 
 
 def _has_non_delim_text(content: Any) -> bool:
-    return any(
-        _NON_DELIM_RE.search(chunk) is not None for chunk in _iter_content_text(content)
-    )
+    remaining = _MAX_HASH_CHARS
+    for chunk in _iter_content_text(content):
+        if remaining <= 0:
+            break
+        limit = min(len(chunk), remaining)
+        if _NON_DELIM_RE.search(chunk, 0, limit) is not None:
+            return True
+        remaining -= limit
+    return False
 
 
 def _update_hasher_text(hasher: Any, content: Any) -> None:
+    remaining = _MAX_HASH_CHARS
     for chunk in _iter_content_text(content):
-        for start in range(0, len(chunk), _HASH_CHUNK_CHARS):
-            hasher.update(
-                chunk[start : start + _HASH_CHUNK_CHARS].encode(
-                    "utf-8", errors="replace"
-                )
-            )
+        if remaining <= 0:
+            break
+        limit = min(len(chunk), remaining)
+        for start in range(0, limit, _HASH_CHUNK_CHARS):
+            end = min(start + _HASH_CHUNK_CHARS, limit)
+            hasher.update(chunk[start:end].encode("utf-8", errors="replace"))
+        remaining -= limit
 
 
 def hash_sticky_key(payload: Mapping[str, Any]) -> str | None:
@@ -181,8 +204,9 @@ def hash_sticky_key(payload: Mapping[str, Any]) -> str | None:
     ``/v1/completions`` payloads, hashes the exact string ``prompt`` (only
     identical prompts stick). Token-ID ``list[int]`` prompts and empty or
     delimiter-only inputs return ``None``, falling back to round-robin.
-    Streams chunks without materializing full-payload UTF-8 copies and handles
-    unpaired UTF-16 surrogates via ``errors='replace'``.
+    Streams chunks (capped at ``_MAX_HASH_CHARS`` characters per message/prompt)
+    without materializing full-payload UTF-8 copies and handles unpaired UTF-16
+    surrogates via ``errors='replace'``.
     """
     messages = payload.get("messages")
     if isinstance(messages, list) and messages:

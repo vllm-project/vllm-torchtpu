@@ -30,6 +30,16 @@ class _FakeResponse:
     status_code: int
     text: str
 
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def iter_bytes(self):
+        if self.text:
+            yield self.text.encode("utf-8")
+
 
 def _sample_prom(
     *,
@@ -112,7 +122,8 @@ def test_scrape_pool_metrics_preserves_indices_and_handles_errors(
     )
 
     class _FakeSyncClient:
-        def get(self, url: str) -> _FakeResponse:
+        def stream(self, method: str, url: str) -> _FakeResponse:
+            assert method == "GET"
             if "db8::1" in url:
                 return _FakeResponse(status_code=503, text="")
             if "db8::3" in url:
@@ -155,6 +166,50 @@ def test_scrape_pool_metrics_preserves_indices_and_handles_errors(
     assert any("HTTP 503" in rec.message for rec in caplog.records)
     assert any("scrape failed" in rec.message for rec in caplog.records)
     assert any("parse failed" in rec.message for rec in caplog.records)
+
+
+def test_scrape_one_endpoint_rejects_oversized_metrics_stream(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    yielded_chunks = 0
+    chunk = b"# " + b"x" * 1024 + b"\n"
+
+    class _OversizedStreamResponse:
+        status_code = 200
+
+        def __enter__(self) -> "_OversizedStreamResponse":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def iter_bytes(self):
+            nonlocal yielded_chunks
+            total = 0
+            while total < pd_routing._MAX_METRICS_BYTES * 2:
+                yielded_chunks += 1
+                total += len(chunk)
+                yield chunk
+
+    class _OversizedClient:
+        def stream(self, method: str, url: str) -> _OversizedStreamResponse:
+            assert method == "GET"
+            assert url == "http://p0:8400/metrics"
+            return _OversizedStreamResponse()
+
+    with (
+        mock.patch.object(pd_routing, "parse_prom_scalars") as mock_parse,
+        caplog.at_level(logging.WARNING),
+    ):
+        result = pd_routing._scrape_one_endpoint(
+            _OversizedClient(), 0, "http://p0:8400", "prefill"
+        )
+
+    assert result is None
+    mock_parse.assert_not_called()
+    assert any("exceeded" in rec.message for rec in caplog.records)
+    max_chunks_needed = (pd_routing._MAX_METRICS_BYTES // len(chunk)) + 1
+    assert yielded_chunks == max_chunks_needed
 
 
 def test_pool_load_state_update_indexed_and_freshness() -> None:
@@ -294,7 +349,8 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need(
         def __exit__(self, *args: object) -> bool:
             return False
 
-        def get(self, url: str) -> _FakeResponse:
+        def stream(self, method: str, url: str) -> _FakeResponse:
+            assert method == "GET"
             del url
             with tick_lock:
                 tick = scrape_ticks
@@ -598,6 +654,61 @@ def test_sticky_key_streaming_hash_and_surrogates() -> None:
         == hashlib.sha256(
             "prefix-\ud800-suffix".encode("utf-8", errors="replace")
         ).hexdigest()
+    )
+
+    # Inputs exceeding _MAX_HASH_CHARS truncate cleanly per message/prompt,
+    # including across multi-part list content.
+    cap = pd_routing._MAX_HASH_CHARS
+    prefix = "A" * cap
+    assert pd_routing.hash_sticky_key(
+        {"prompt": prefix + "suffix-1"}
+    ) == pd_routing.hash_sticky_key({"prompt": prefix + "suffix-2"})
+    assert (
+        pd_routing.hash_sticky_key({"prompt": prefix + "suffix-1"})
+        == hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+    )
+    half = cap // 2
+    part_a = "B" * half
+    part_b = "C" * (cap - half)
+    multipart_1 = pd_routing.hash_sticky_key(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": part_a},
+                        {"type": "text", "text": part_b + "tail-1"},
+                    ],
+                }
+            ]
+        }
+    )
+    multipart_2 = pd_routing.hash_sticky_key(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": part_a},
+                        {"type": "text", "text": part_b + "tail-2"},
+                    ],
+                }
+            ]
+        }
+    )
+    assert multipart_1 == multipart_2
+    assert (
+        multipart_1 == hashlib.sha256(f"\n---\n{part_a}{part_b}".encode()).hexdigest()
+    )
+    # Delimiter-only prefix of length >= _MAX_HASH_CHARS returns None even if
+    # followed by non-delimiter text.
+    delim_prefix = "-" * cap
+    assert pd_routing.hash_sticky_key({"prompt": delim_prefix + "real"}) is None
+    assert (
+        pd_routing.hash_sticky_key(
+            {"messages": [{"role": "user", "content": delim_prefix + "real"}]}
+        )
+        is None
     )
 
 
