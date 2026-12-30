@@ -845,12 +845,14 @@ def _index_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
 
 
 def _matmul_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-    """``values[rows]`` for finite ``values``, as a 0/1 matmul over every row.
+    """``values[rows]`` as a 0/1 matmul over every row; a value that is not
+    finite becomes the lowest one, as 0 * inf would spoil every row.
 
     A row of a [rows, vocab] array is not contiguous in HBM: gathering 32 of
     them costs more than streaming all 128 through the MXU (35 vs 22 us)."""
     if values.dtype != torch.bfloat16:  # the MXU would round it
         return _index_rows(values, rows)
+    values = torch.where(torch.isfinite(values), values, torch.finfo(values.dtype).min)
     index = torch.arange(values.shape[0], dtype=rows.dtype, device=rows.device)
     return (rows.unsqueeze(1) == index).to(values.dtype) @ values
 

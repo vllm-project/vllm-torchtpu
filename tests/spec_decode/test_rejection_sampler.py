@@ -27,6 +27,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     TEMPERATURE_EPS,
     RejectionSampler,
     SampledDrafts,
+    _matmul_rows,
     _sample_one_row_per_request,
     gumbel_sample,
 )
@@ -984,6 +985,21 @@ def test_sample_and_verify_draws_in_program(device, synthetic, filtered):
     assert torch.equal(actual.cpu(), expected.cpu())
     assert torch.equal(actual_state.cpu(), next_state.cpu())
     assert not torch.equal(next_state.cpu(), state.cpu())
+
+
+def test_matmul_row_gather_keeps_a_broken_row_to_itself():
+    """A request below min_tokens (-inf) or with NaN logits changes no other
+    request's row, and its masked token stays the least likely."""
+    values = torch.randn((6, 32), generator=torch.Generator().manual_seed(5))
+    values = values.to(torch.bfloat16)
+    values[1, 3] = float("-inf")
+    values[4] = float("nan")
+    rows = torch.tensor([0, 1, 2, 5, 4], dtype=torch.int32)
+    got = _matmul_rows(values, rows)
+    assert torch.equal(got[[0, 2, 3]], values[[0, 2, 5]])
+    assert got[1].argmin() == 3
+    kept = torch.arange(32) != 3
+    assert torch.equal(got[1, kept], values[1, kept])
 
 
 @pytest.mark.parametrize("synthetic", [False, True])

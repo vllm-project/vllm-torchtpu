@@ -115,7 +115,11 @@ def _kernel(
         jax.lax.broadcasted_iota(jnp.int32, (rows, 2 * rows), axis) for axis in (0, 1)
     )
     keep = jnp.where(lane == 2 * row + row % 2, 1.0, 0.0).astype(pairs.dtype)
-    piece = jnp.dot(keep, pairs[...], preferred_element_type=jnp.float32)
+    # 0 * inf is NaN: a masked or broken row would spoil every row's sum.
+    # (No Mosaic lowering for `isfinite` on bf16.)
+    limits, live = jnp.finfo(pairs.dtype), pairs[...]
+    live = jnp.where(jnp.abs(live) <= limits.max, live, limits.min)
+    piece = jnp.dot(keep, live, preferred_element_type=jnp.float32)
     lane = jax.lax.broadcasted_iota(jnp.int32, piece.shape, 1)
     at_token = jnp.where(lane == lanes[...], piece, 0.0)
     picked[...] = jnp.broadcast_to(
@@ -130,7 +134,7 @@ def is_supported(shape: tuple[int, ...]) -> bool:
 def softmax_stats(
     logits: jax.Array, temperatures: jax.Array, tokens: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``(top, total, z[token])`` of each row of finite bf16 [rows, vocab]
+    """``(top, total, z[token])`` of each row of bf16 [rows, vocab]
     ``logits`` at its [rows] f32 temperature (> 0), for its int32 token: [rows]
     f32 each, ``top`` and ``z`` before the division by the temperature."""
     rows, vocab = logits.shape
