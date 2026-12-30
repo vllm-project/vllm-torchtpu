@@ -35,23 +35,25 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
-# Bytes down one lane of a tile: 8 sublanes (`num_sublanes` of every chip in
-# `pltpu.get_tpu_info`) of 32 bits.
-_TILE_LANE_BYTES = 32
+from vllm_torchtpu.kernels.pow2_div import floor_div, floor_mod
 
 
 def _block_rows(stack: jax.Array) -> int:
-    """One tile of rows (8 of 32-bit values, 16 of bf16), or all of a shorter
-    stack."""
-    return min(stack.shape[0], _TILE_LANE_BYTES // jnp.dtype(stack.dtype).itemsize)
+    """One tile of rows as XLA lays the stack out in HBM (the chip's sublane
+    tiling for the stack's dtype), or all of a shorter stack."""
+    tile = pltpu.get_tpu_info().get_sublane_tiling(stack.dtype)
+    return min(stack.shape[0], tile)
 
 
 def row_spec(stack: jax.Array, index: Callable[..., jax.Array]) -> pl.BlockSpec:
     """The block of a row stack `[L, d]` that holds row `index(*args)`, for
     the grid indices and scalar-prefetch refs `args` of an index map."""
     rows = _block_rows(stack)
-    return pl.BlockSpec((rows, stack.shape[1]), lambda *args: (index(*args) // rows, 0))
+    return pl.BlockSpec(
+        (rows, stack.shape[1]), lambda *args: (floor_div(index(*args), rows), 0)
+    )
 
 
 def row_block_bytes(stack: jax.Array) -> int:
@@ -64,6 +66,9 @@ def pick_row(block: jax.Array, index: jax.Array) -> jax.Array:
     fetched. Bit for bit: the other rows (padding past the stack's end, if
     the block runs over it) add zero bits."""
     bits = lax.bitcast_convert_type(block.astype(jnp.float32), jnp.int32)
-    at = lax.broadcasted_iota(jnp.int32, block.shape, 0) == index % block.shape[0]
-    row = jnp.sum(jnp.where(at, bits, 0), axis=0, keepdims=True)
+    at = lax.broadcasted_iota(jnp.int32, block.shape, 0) == floor_mod(
+        index, block.shape[0]
+    )
+    # int32 also under jax_enable_x64, so the bitcast keeps the `[1, d]` shape.
+    row = jnp.sum(jnp.where(at, bits, 0), axis=0, keepdims=True, dtype=jnp.int32)
     return lax.bitcast_convert_type(row, jnp.float32)

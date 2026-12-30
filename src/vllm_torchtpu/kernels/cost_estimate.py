@@ -16,10 +16,10 @@
 Observed in xprof traces on a v6e: a `pallas_call` without a
 `pl.CostEstimate` counted as free in XLA's cost analysis, XLA scheduled no
 other work to overlap with it, and XProf's FLOPS utilization and roofline left
-it out. An estimate counts the
-kernel's matmul FLOPs (two per multiply-add) and its larger elementwise work,
-its exp, sigmoid, rsqrt and trigonometric calls as transcendentals, and the
-bytes it moves between HBM and VMEM, each operand counted once.
+it out. An estimate counts the kernel's matmul FLOPs (two per multiply-add)
+and its larger elementwise work, its exp, sigmoid, rsqrt and trigonometric
+calls as transcendentals, and the bytes it moves between HBM and VMEM, each
+operand counted once.
 """
 
 from __future__ import annotations
@@ -27,14 +27,14 @@ from __future__ import annotations
 import math
 
 import jax
-import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 
 def nbytes(*arrays: jax.Array | jax.ShapeDtypeStruct | None) -> int:
-    """Bytes of the arrays' elements; None counts zero."""
+    """Bytes of the arrays' elements; None counts zero. Sub-byte types
+    count their packed size (an int4 element is half a byte)."""
     return sum(
-        math.prod(a.shape) * jnp.dtype(a.dtype).itemsize
+        math.prod(a.shape) * jax.dtypes.itemsize_bits(a.dtype) // 8
         for a in arrays
         if a is not None
     )
@@ -45,12 +45,12 @@ def estimate(
     flops: float = 0,
     transcendentals: float = 0,
     bytes_accessed: float = 0,
-    remote_bytes: float = 0,
+    remote_bytes_transferred: float = 0,
 ) -> pl.CostEstimate:
     """A `pl.CostEstimate` of the rounded counts (they may come as floats)."""
     return pl.CostEstimate(
         flops=round(flops),
         transcendentals=round(transcendentals),
         bytes_accessed=round(bytes_accessed),
-        remote_bytes_transferred=round(remote_bytes),
+        remote_bytes_transferred=round(remote_bytes_transferred),
     )

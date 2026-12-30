@@ -16,15 +16,20 @@ Pallas interpreter."""
 
 import contextlib
 
+import jax
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+
+def v6e_mesh() -> AbstractMesh:
+    """An abstract mesh of one v6e, to trace or lower for on any host."""
+    return AbstractMesh((), (), abstract_device=AbstractDevice("TPU v6e", 1, "tpu"))
 
 
 def v6e_device():
     """A v6e as the device to trace for: under it `pltpu.get_tpu_info()`
     answers with a v6e's sizes on any host."""
-    device = AbstractDevice("TPU v6e", 1, "tpu")
-    return use_abstract_mesh(AbstractMesh((), (), abstract_device=device))
+    return use_abstract_mesh(v6e_mesh())
 
 
 @contextlib.contextmanager
@@ -33,3 +38,12 @@ def v6e_interpreter():
     v6e."""
     with v6e_device(), pltpu.force_tpu_interpret_mode():
         yield
+
+
+def v6e_off_tpu():
+    """Off a TPU, trace for a v6e (as `v6e_device`); on a TPU, change
+    nothing. For a test that runs a kernel in the interpreter off a TPU
+    and compiled on one."""
+    if jax.default_backend() == "tpu":
+        return contextlib.nullcontext()
+    return v6e_device()
