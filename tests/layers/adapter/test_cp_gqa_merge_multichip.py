@@ -33,13 +33,15 @@ Run on one host (4 chips x 2 cores = 8 ranks, 4 lanes x DCP=2).
 import argparse
 import json
 import os
-import signal
-import subprocess
-import sys
 import traceback
 from pathlib import Path
 
 import pytest
+
+from tests.distributed.tpu_test_utils import (
+    launch_torchrun_workers,
+    torchrun_worker_env_in_child,
+)
 
 pytestmark = [pytest.mark.multichip, pytest.mark.spawns_tpu_workers]
 
@@ -51,52 +53,8 @@ TOTAL_HEADS = LOCAL_HEADS * DCP_SIZE
 VDIM = 128
 CHECK_TOKENS = 64
 FALLBACK_TOKENS = 576
-LAUNCH_TIMEOUT_SECONDS = 900
-
-
-def _worker_command(result_dir: Path) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nnodes=1",
-        f"--nproc-per-node={WORLD_SIZE}",
-        str(Path(__file__).resolve()),
-        "--worker",
-        "--result-dir",
-        str(result_dir),
-    ]
-
-
-def _prepare_worker_env() -> dict[str, str]:
-    try:
-        from tests.distributed.tpu_test_utils import prepare_tpu_environment
-    except ImportError as exc:
-        pytest.skip(f"TorchTPU is unavailable: {exc}")
-    keys = (
-        "TORCH_TPU_XPROF_SESSION_ID",
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-        "TORCH_TPU_TOPOLOGY",
-    )
-    saved = {k: os.environ.get(k) for k in keys}
-    try:
-        for k in keys:
-            os.environ.pop(k, None)
-        prepare_tpu_environment(world_size=WORLD_SIZE)
-        env = os.environ.copy()
-    except ValueError as exc:
-        pytest.skip(f"Eight TPU devices are unavailable: {exc}")
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-    env.setdefault("TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", "false")
-    env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
-    env.setdefault("VLLM_USE_AOT_COMPILE", "0")
-    return env
+# Keep under the TPU multichip lanes' pytest --timeout=600.
+LAUNCH_TIMEOUT_SECONDS = 480
 
 
 # --------------------------------------------------------------------- worker
@@ -135,15 +93,18 @@ def _reference(outputs, lses):
     w = np.where(fin, np.exp(lse - shift[None]), 0.0)
     den = w.sum(axis=0)
     w = w / np.where(den > 0.0, den, 1.0)
-    return (out * w[..., None]).sum(axis=0)
+    safe_out = np.where(w[..., None] > 0.0, out, 0.0)
+    terms = safe_out * w[..., None]
+    return terms.sum(axis=0), np.abs(terms).sum(axis=0)
 
 
-def _error_stats(got, ref):
+def _error_stats(got, ref, *, abs_term_sum=None, rel_tol=2.0**-7):
     import numpy as np
 
     got = got.float().numpy().astype(np.float64)
     err = np.abs(got - ref)
-    tol = 2.0**-7 * np.abs(ref) + 1e-5
+    scale = np.abs(ref) if abs_term_sum is None else abs_term_sum
+    tol = rel_tol * scale + 1e-5
     return {
         "finite": bool(np.isfinite(got).all()),
         "within_1ulp": bool(np.isfinite(got).all() and (err <= tol).all()),
@@ -176,7 +137,8 @@ def _check(rank: int, group) -> dict[str, object]:
         for lse_dtype_name in ("float32", "bfloat16"):
             outputs, lses = _global_partials(lane, CHECK_TOKENS, lse_dtype_name)
             head_slice = slice(dcp_rank * LOCAL_HEADS, (dcp_rank + 1) * LOCAL_HEADS)
-            ref = _reference(outputs, lses)[:, head_slice]
+            ref_full, _ = _reference(outputs, lses)
+            ref = ref_full[:, head_slice]
             o_dev = outputs[dcp_rank].to("tpu")
             l_dev = lses[dcp_rank].to("tpu")
 
@@ -230,7 +192,9 @@ def _check(rank: int, group) -> dict[str, object]:
         # Fallback path (> 512 tokens) with bf16 reduce-scatter.
         outputs_fb, lses_fb = _global_partials(lane, FALLBACK_TOKENS, "float32")
         head_slice = slice(dcp_rank * LOCAL_HEADS, (dcp_rank + 1) * LOCAL_HEADS)
-        ref_fb = _reference(outputs_fb, lses_fb)[:, head_slice]
+        ref_fb_full, abs_sum_fb_full = _reference(outputs_fb, lses_fb)
+        ref_fb = ref_fb_full[:, head_slice]
+        abs_sum_fb = abs_sum_fb_full[:, head_slice]
         o_fb = outputs_fb[dcp_rank].to("tpu")
         l_fb = lses_fb[dcp_rank].to("tpu")
         got_fb, got_l_fb = dcp_comm.cp_lse_packed_a2a(
@@ -241,27 +205,50 @@ def _check(rank: int, group) -> dict[str, object]:
             rs_dtype=torch.bfloat16,
             weight_in_out_dtype=True,
         )
+        ref_fb_ag, ref_l_fb_ag = dcp_comm.cp_lse_ag_out_rs(
+            o_fb,
+            l_fb,
+            group,
+            return_lse=True,
+            rs_dtype=torch.bfloat16,
+            weight_in_out_dtype=True,
+        )
         got_fb_cpu = got_fb.cpu()
         got_l_fb_cpu = got_l_fb.cpu()
+        ref_fb_ag_cpu = ref_fb_ag.cpu()
+        ref_l_fb_ag_cpu = ref_l_fb_ag.cpu()
         mask_fb = torch.ones((FALLBACK_TOKENS,), dtype=torch.bool)
         mask_fb[3] = False
         report["fallback_bf16"] = {
             "dtype": str(got_fb_cpu.dtype),
             "shape": list(got_fb_cpu.shape),
+            "matches_ag_out_rs_exact": bool(
+                torch.equal(got_fb_cpu, ref_fb_ag_cpu)
+                and torch.equal(got_l_fb_cpu, ref_l_fb_ag_cpu)
+            ),
             "all_neginf_clean": bool(
                 torch.all(got_fb_cpu[3] == 0).item()
                 and torch.all(torch.isneginf(got_l_fb_cpu[3])).item()
             ),
-            "vs_f64": _error_stats(got_fb_cpu[mask_fb], ref_fb[mask_fb.numpy()]),
+            # weight, product, and reduce-scatter sum each round in bf16
+            # (up to 3 * 2^-8 < 2^-6 relative to sum_r |w_r * o_r|).
+            "vs_f64": _error_stats(
+                got_fb_cpu[mask_fb],
+                ref_fb[mask_fb.numpy()],
+                abs_term_sum=abs_sum_fb[mask_fb.numpy()],
+                rel_tol=2.0**-6,
+            ),
         }
 
-        # Positive (must-fail) control: pass rotated rank partials so rank d
-        # gets another rank's partial and fails the reference check.
+        # Positive (must-fail) control: roll head blocks so rank d merges the
+        # heads meant for rank d-1 and must fail against its own head slice.
         outputs_ctrl, lses_ctrl = _global_partials(lane, CHECK_TOKENS, "float32")
-        ref_ctrl = _reference(outputs_ctrl, lses_ctrl)[:, head_slice]
-        wrong_rank = (dcp_rank + 1) % DCP_SIZE
-        o_ctrl = outputs_ctrl[wrong_rank].to("tpu")
-        l_ctrl = lses_ctrl[wrong_rank].to("tpu")
+        ref_ctrl_full, _ = _reference(outputs_ctrl, lses_ctrl)
+        ref_ctrl = ref_ctrl_full[:, head_slice]
+        o_ctrl = torch.roll(outputs_ctrl[dcp_rank], shifts=LOCAL_HEADS, dims=1).to(
+            "tpu"
+        )
+        l_ctrl = torch.roll(lses_ctrl[dcp_rank], shifts=LOCAL_HEADS, dims=1).to("tpu")
         got_ctrl, _ = dcp_comm.cp_lse_packed_a2a(
             o_ctrl, l_ctrl, group, prebuilt_op=prebuilt_op
         )
@@ -331,26 +318,6 @@ def _run_worker(result_dir: Path) -> None:
 
 
 # --------------------------------------------------------------------- pytest
-def _launch(result_dir: Path) -> subprocess.CompletedProcess[str]:
-    process = subprocess.Popen(
-        _worker_command(result_dir),
-        cwd=Path(__file__).resolve().parents[3],
-        env=_prepare_worker_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
-    try:
-        output, _ = process.communicate(timeout=LAUNCH_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired as exc:
-        os.killpg(process.pid, signal.SIGTERM)
-        output = exc.output or ""
-        process.wait(timeout=60)
-    return subprocess.CompletedProcess(process.args, process.returncode, output, "")
-
-
 def _results(result_dir: Path, world: int) -> list[dict]:
     out = []
     for rank in range(world):
@@ -388,6 +355,7 @@ def assert_merge_results(results: list[dict]) -> None:
                 )
         fb = check["fallback_bf16"]
         assert fb["dtype"] == "torch.bfloat16", (r["rank"], fb)
+        assert fb["matches_ag_out_rs_exact"], (r["rank"], fb)
         assert fb["all_neginf_clean"], (r["rank"], fb)
         assert fb["vs_f64"]["within_1ulp"], (r["rank"], fb)
         ctrl = check["control_wrong_rank"]
@@ -401,7 +369,15 @@ def assert_merge_results(results: list[dict]) -> None:
 def test_gqa_packed_a2a_merge_on_real_collectives(tmp_path):
     result_dir = tmp_path / "dcp_gqa_merge"
     result_dir.mkdir()
-    completed = _launch(result_dir)
+    env = torchrun_worker_env_in_child(WORLD_SIZE, tmp_path)
+    completed = launch_torchrun_workers(
+        Path(__file__).resolve(),
+        result_dir,
+        world_size=WORLD_SIZE,
+        env=env,
+        cwd=Path(__file__).resolve().parents[3],
+        timeout=LAUNCH_TIMEOUT_SECONDS,
+    )
     results = _results(result_dir, WORLD_SIZE)
     assert completed.returncode == 0 or any("error" in r for r in results), (
         completed.stdout[-12000:]

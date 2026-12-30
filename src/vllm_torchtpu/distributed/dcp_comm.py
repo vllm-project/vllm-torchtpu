@@ -356,30 +356,15 @@ def cp_lse_packed_a2a(
         f"Expected output [T, H, D] and lse [T, H], got {tuple(output.shape)} "
         f"and {tuple(lse.shape)}"
     )
-    if prebuilt_op is None:
-        return cp_lse_ag_out_rs(
-            output,
-            lse,
-            group,
-            return_lse=True,
-            rs_dtype=rs_dtype,
-            weight_in_out_dtype=weight_in_out_dtype,
+    supported_dtypes = lse.dtype == output.dtype or (
+        lse.dtype == torch.float32 and output.dtype == torch.bfloat16
+    )
+    if (
+        prebuilt_op is None
+        or not (
+            shape_variants.can_branch_on_token_count() and output.shape[0] <= max_tokens
         )
-
-    if not (
-        shape_variants.can_branch_on_token_count() and output.shape[0] <= max_tokens
-    ):
-        return cp_lse_ag_out_rs(
-            output,
-            lse,
-            group,
-            return_lse=True,
-            rs_dtype=rs_dtype,
-            weight_in_out_dtype=weight_in_out_dtype,
-        )
-    if not (
-        lse.dtype == output.dtype
-        or (lse.dtype == torch.float32 and output.dtype == torch.bfloat16)
+        or not supported_dtypes
     ):
         return cp_lse_ag_out_rs(
             output,
