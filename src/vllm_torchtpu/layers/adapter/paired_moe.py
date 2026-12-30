@@ -14,8 +14,10 @@
 """Select EP4 packed dispatch and the stage's reduction at weight load."""
 
 import functools
+from typing import NamedTuple
 
 import jax
+import numpy as np
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec
@@ -32,6 +34,41 @@ from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage, get_stage_m
 from vllm_torchtpu.layers.core.fused_moe_gmm import resolve_onehot_permute_threshold
 from vllm_torchtpu.layers.core.paired_moe import paired_ep_moe
 from vllm_torchtpu.tpu_info import get_chip_version
+
+
+class PairedMoeOps(NamedTuple):
+    """Stage-aligned ops sharing one EP4 mesh for router logits and MoE."""
+
+    logits_all_gather: torch.library.CustomOpDef
+    moe: torch.library.CustomOpDef
+
+
+@functools.cache
+def _build_logits_ag_op(mesh: jax.sharding.Mesh) -> torch.library.CustomOpDef:
+    from torch.tpu.pallas import jax_op
+
+    spec = PartitionSpec(EP_AXIS_NAME)
+    world_size = mesh.shape[EP_AXIS_NAME]
+    mapped = jax.shard_map(
+        lambda x: jax.lax.all_gather(x, EP_AXIS_NAME, axis=0, tiled=True),
+        mesh=mesh,
+        in_specs=(spec,),
+        out_specs=spec,
+        check_vma=False,
+    )
+
+    def gather(x: jax.Array) -> jax.Array:
+        return mapped(x)
+
+    op = jax_op(
+        "pallas::paired_ep_logits_all_gather",
+        gather,
+        mesh=mesh,
+        input_partition_specs=(spec,),
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x: x.new_empty((x.shape[0] * world_size, *x.shape[1:])))
+    return op
 
 
 @functools.cache
@@ -76,10 +113,22 @@ def _build_op(
 
 def _paired(ids: tuple[int, ...]) -> bool:
     # Check runtime device IDs. PCI enumeration can differ from rank order.
-    return ids[0] ^ 1 == ids[1] and ids[2] ^ 1 == ids[3]
+    return len(ids) == 4 and ids[0] ^ 1 == ids[1] and ids[2] ^ 1 == ids[3]
 
 
-def prebuild_paired_moe(layer, activation: str) -> torch.library.CustomOpDef | None:
+def _canonical_paired_mesh_ids(ids: tuple[int, ...]) -> tuple[int, ...]:
+    """Order a 2-chip x 2-core stage with the higher-ID chip first.
+
+    On TPU v7x 2x2x2 stages, an ascending DeviceAssignment [0, 1, 2, 3]
+    selects XLA's 2DAllGatherOnMajorDim emitter, whereas [2, 3, 0, 1]
+    selects 1DAllGatherNonMajorDimHierarchical.
+    """
+    if _paired(ids) and ids[0] < ids[2]:
+        return (ids[2], ids[3], ids[0], ids[1])
+    return ids
+
+
+def prebuild_paired_moe(layer, activation: str) -> PairedMoeOps | None:
     if (
         not envs.USE_MOE_SPARSE_CORE
         or envs.USE_MOE_FUSED_EP_KERNEL
@@ -124,9 +173,20 @@ def prebuild_paired_moe(layer, activation: str) -> torch.library.CustomOpDef | N
     ids = ep_device_ids()
     if ids is None or len(ids) != 4 or len(set(ids)) != 4:
         return None
-    # Keep rank order so expert ranges agree with the router's global ids.
-    mesh = get_stage_mesh((EP_AXIS_NAME,), (4,), group, ids)
+    ranked = get_stage_mesh((EP_AXIS_NAME,), (4,), group, ids)
     # Packing is row-local. Only the two-hop reduction requires chip pairs
     # and an explicit deployment choice of the BF16 summation tree.
     use_paired_rs = bool(envs.VLLM_TPU_DEVICE_ORDER) and _paired(ids)
-    return _build_op(mesh, threshold, use_paired_rs)
+    mesh_ids = _canonical_paired_mesh_ids(ids) if use_paired_rs else ids
+    if mesh_ids != ids:
+        by_id = {int(d.id): d for d in ranked.devices.flat}
+        mesh = jax.sharding.Mesh(
+            np.asarray([by_id[d] for d in mesh_ids]),
+            axis_names=(EP_AXIS_NAME,),
+        )
+    else:
+        mesh = ranked
+    return PairedMoeOps(
+        logits_all_gather=_build_logits_ag_op(mesh),
+        moe=_build_op(mesh, threshold, use_paired_rs),
+    )
