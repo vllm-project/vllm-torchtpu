@@ -5232,7 +5232,9 @@ _TPU_VOCAB_SIZE = 1024
 def _tpu_sampler_runner(input_batch):
     """A runner built without __init__ that samples on the chip with the
     compiled `sample_from_logits`, holding what
-    `_precompile_sample_from_logits` and `_sample_chunk_logits` read."""
+    `_precompile_sample_from_logits` and `_sample_chunk_logits` read, including
+    the upload staging state (`_registered_h2d_sources`, `_unfenced_h2d_sources`)
+    that `_build_padded_sampling_params` reads through `stage_h2d_upload`."""
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("tpu")
     runner.model_config = SimpleNamespace(seed=0)
@@ -5244,6 +5246,8 @@ def _tpu_sampler_runner(input_batch):
     runner.input_batch = input_batch
     runner._sampling_generator = None
     runner._warmup_sampling_generator = None
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
     # The real one also runs the pass under no_grad, as serving runs.
     runner._precompile_timed = lambda _name: torch.no_grad()
     runner.sample_from_logits_func = runner.sample_from_logits
