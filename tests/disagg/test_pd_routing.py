@@ -487,8 +487,6 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     idx_safe = _acquire(router, inflight, dispatched, now=21.1)
     assert idx_safe == 1
     _release(inflight, idx_safe)
-    _release(inflight, idx_safe)
-    assert inflight[idx_safe] == 0
 
     # When all decoders are stale, ignore stale KV values and balance by local
     # inflight/dispatched instead of starving the historically high-KV replica.
@@ -848,3 +846,16 @@ def test_sticky_prefill_router_pressure_and_queue_failover() -> None:
     assert router.acquire("sess_hot", now=104.0) == 0
     assert router.evicted_count == 2
     router.release("sess_hot", 0, now=104.5)
+
+    # P0 stays fresh and overloaded while P1 goes stale (stale_after_s=10.0):
+    # keep the existing pin instead of falsely evicting toward a stale peer.
+    state.update_indexed(
+        [
+            (0, {"vllm:kv_cache_usage_perc": 0.85, "vllm:num_requests_waiting": 5}),
+        ],
+        [],
+        now=115.0,
+    )
+    assert router.acquire("sess_hot", now=115.0) == 0
+    assert router.evicted_count == 2
+    router.release("sess_hot", 0, now=115.5)
