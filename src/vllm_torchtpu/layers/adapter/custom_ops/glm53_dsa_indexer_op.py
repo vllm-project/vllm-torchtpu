@@ -141,8 +141,13 @@ def _step_rows(
     pages_per_seq = block_tables.shape[0] // num_seqs_cap
     table = block_tables.reshape(num_seqs_cap, pages_per_seq)
     rows_idx = jnp.arange(tokens, dtype=jnp.int32)
+    # One fused compare-and-count; the default binary search lowers to a chain
+    # of tiny gathers that runs once per layer and call.
+    starts = jnp.searchsorted(
+        query_start_loc, rows_idx, side="right", method="compare_all"
+    )
     request = jnp.clip(
-        jnp.searchsorted(query_start_loc, rows_idx, side="right").astype(jnp.int32) - 1,
+        starts.astype(jnp.int32) - 1,
         0,
         num_seqs_cap - 1,
     )
