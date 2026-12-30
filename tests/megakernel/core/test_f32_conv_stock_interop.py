@@ -73,8 +73,8 @@ from jax._src.state import indexing
 from jax._src.state import types as state_types
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
-from kernels.gdn.v3 import gdn_pool_state_utils
 
+from tests.kernels.gdn.v3 import gdn_pool_state_utils
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.gdn.v3 import wrapper
 from vllm_torchtpu.megakernel.core import pool
