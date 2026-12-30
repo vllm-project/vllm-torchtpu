@@ -3216,10 +3216,12 @@ def test_build_padded_sampling_params_skips_unused_masks(
     """top-k/top-p come back as None together only when no request uses
     either, so the sampler programs leave both masks out."""
     vocab_size = 16
+    temperatures = torch.tensor([0.5, 1.0, 0.7])
     input_batch = SimpleNamespace(
         no_top_k=no_top_k,
         no_top_p=no_top_p,
-        temperature_cpu_tensor=torch.tensor([0.5, 1.0, 0.7]),
+        temperature_cpu_tensor=temperatures,
+        temperature_cpu=temperatures.numpy(),
         top_k_cpu_tensor=torch.tensor(
             [vocab_size, vocab_size if no_top_k else 4, vocab_size],
             dtype=torch.int32,
@@ -3227,6 +3229,8 @@ def test_build_padded_sampling_params_skips_unused_masks(
         top_p_cpu_tensor=torch.tensor([1.0, 1.0, 1.0 if no_top_p else 0.9]),
     )
     runner = SimpleNamespace(input_batch=input_batch, vocab_size=vocab_size)
+    for name in ("_temperatures_all_one", "_ones_column"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16)
 
     temps, top_k, top_p = TPUModelRunner._build_padded_sampling_params(
@@ -3243,6 +3247,37 @@ def test_build_padded_sampling_params_skips_unused_masks(
     expected_p = [1.0, 1.0 if no_top_p else 0.9, 1.0, 1.0]
     assert top_k.view(-1).tolist() == expected_k
     torch.testing.assert_close(top_p.view(-1), torch.tensor(expected_p))
+
+
+def test_build_padded_sampling_params_reuses_all_one_temperatures():
+    """An all-1.0 chunk gets the cached device ones column, not a fresh copy."""
+    temperatures = torch.tensor([0.5, 1.0, 1.0])
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            no_top_k=True,
+            no_top_p=True,
+            temperature_cpu_tensor=temperatures,
+            temperature_cpu=temperatures.numpy(),
+        ),
+        vocab_size=16,
+        _ones_columns={},
+    )
+    for name in ("_temperatures_all_one", "_ones_column"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    logits = torch.zeros((4, 16), dtype=torch.bfloat16)
+
+    first, _, _ = TPUModelRunner._build_padded_sampling_params(runner, 1, 3, logits)
+    second, _, _ = TPUModelRunner._build_padded_sampling_params(runner, 1, 3, logits)
+    mixed, _, _ = TPUModelRunner._build_padded_sampling_params(runner, 0, 3, logits)
+
+    assert first is second
+    # Per-token temperatures of the same shape go to the same program: they
+    # must be another tensor, or its alias guard recompiles it.
+    assert runner._ones_column("token", 4, torch.bfloat16, logits.device) is not first
+    torch.testing.assert_close(first, torch.ones((4, 1), dtype=torch.bfloat16))
+    torch.testing.assert_close(
+        mixed, torch.tensor([[0.5], [1.0], [1.0], [1.0]], dtype=torch.bfloat16)
+    )
 
 
 def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
@@ -3303,7 +3338,8 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             bf16_logits,
             bf16_logits,
         ),
-        _build_padded_sampling_params=lambda start, end, logits: sampling_params,
+        _build_padded_sampling_params=lambda start, end, logits, *_: sampling_params,
+        _temperatures_all_one=lambda start, end: False,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
@@ -3381,7 +3417,9 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
                 propose_draft_token_ids=lambda **kw: None
             ),
             _get_sampling_generator=lambda: None,
-            _build_padded_sampling_params=lambda start, end, logits: sampling_params,
+            _build_padded_sampling_params=lambda start, end, logits, *_: (
+                sampling_params
+            ),
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             sample_from_logits_func=fake_sample_from_logits,
             _update_mamba_slot_read_offsets=lambda *_args: None,

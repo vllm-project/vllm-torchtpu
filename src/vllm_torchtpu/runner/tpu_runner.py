@@ -1028,6 +1028,11 @@ class TPUModelRunner(GPUModelRunner):
         # Dedicated RNG for non-greedy sampling, to keep the draws consistent
         # across a replica's TP ranks (else they diverge -> collective hang).
         self._sampling_generator: torch.Generator | None = None
+        # [rows, 1] ones on the device, the temperatures of an all-1.0 batch;
+        # see `_ones_column`.
+        self._ones_columns: dict[
+            tuple[str, int, torch.dtype, torch.device], torch.Tensor
+        ] = {}
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -4506,6 +4511,7 @@ class TPUModelRunner(GPUModelRunner):
         selected tokens for the chunk.
         """
         req_temperatures = req_top_k = req_top_p = None
+        temperatures_all_one = False
         if isinstance(logits, GreedyTokenIds):
             assert all_greedy and grammar_output is None
         if all_greedy and grammar_output is None:
@@ -4568,9 +4574,12 @@ class TPUModelRunner(GPUModelRunner):
             if all_greedy:
                 bonus_token_ids = self._greedy_sample(bonus_logits).view(-1)
             else:
+                temperatures_all_one = self._temperatures_all_one(
+                    cur_start_idx, cur_end_idx
+                )
                 req_temperatures, req_top_k, req_top_p = (
                     self._build_padded_sampling_params(
-                        cur_start_idx, cur_end_idx, bonus_logits
+                        cur_start_idx, cur_end_idx, bonus_logits, temperatures_all_one
                     )
                 )
                 bonus_u = torch.rand_like(
@@ -4610,6 +4619,15 @@ class TPUModelRunner(GPUModelRunner):
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
+        if temperatures_all_one:
+            token_temperatures = self._ones_column(
+                "token",
+                md.segment_ids.shape[0],
+                req_temperatures.dtype,
+                req_temperatures.device,
+            )
+        else:
+            token_temperatures = req_temperatures[md.segment_ids]
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -4618,7 +4636,7 @@ class TPUModelRunner(GPUModelRunner):
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            temperatures=req_temperatures[md.segment_ids],
+            temperatures=token_temperatures,
             top_k=None if req_top_k is None else req_top_k[md.segment_ids],
             top_p=None if req_top_p is None else req_top_p[md.segment_ids],
             accept_u=accept_u,
@@ -7597,17 +7615,41 @@ class TPUModelRunner(GPUModelRunner):
         )
         return output
 
+    def _temperatures_all_one(self, cur_start_idx: int, cur_end_idx: int) -> bool:
+        """Every request of the chunk samples at temperature 1.0 (vLLM's
+        default), so its padded temperature rows are all ones."""
+        temps = self.input_batch.temperature_cpu[cur_start_idx:cur_end_idx]
+        return bool((temps == 1.0).all())
+
+    def _ones_column(
+        self, role: str, rows: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """A [rows, 1] tensor of ones uploaded once and reused, in place of a
+        per-step H2D copy (or device gather) of all-1.0 temperatures. The
+        samplers only read it. One tensor per ``role``: a program given the
+        same tensor for two arguments of equal shape would fail its alias
+        guard and recompile."""
+        key = (role, rows, dtype, device)
+        ones = self._ones_columns.get(key)
+        if ones is None:
+            ones = torch.ones((rows, 1), dtype=dtype).to(device)
+            self._ones_columns[key] = ones
+        return ones
+
     def _build_padded_sampling_params(
         self,
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
+        temperatures_all_one: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Per-row temperature, top-k and top-p for one sampled chunk.
 
         top-k and top-p are None together when no request in the batch uses
         either, so the sampler programs skip both masks. One switch for both
         keeps it to two compiled variants per bucket (see the precompiles).
+        ``temperatures_all_one`` is `_temperatures_all_one` of the chunk when
+        the caller has it.
         """
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
@@ -7630,9 +7672,18 @@ class TPUModelRunner(GPUModelRunner):
         if cached is not None and all(map(np.array_equal, cached[0], host)):
             return cached[1]
 
-        temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
-        temps_cpu[:num_active_reqs].copy_(batch.temperature_cpu_tensor[active])
-        temps = temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
+        if temperatures_all_one is None:
+            temperatures_all_one = self._temperatures_all_one(
+                cur_start_idx, cur_end_idx
+            )
+        if temperatures_all_one:
+            temps = self._ones_column(
+                "request", padded_num_reqs, logits.dtype, logits.device
+            )
+        else:
+            temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
+            temps_cpu[:num_active_reqs].copy_(batch.temperature_cpu_tensor[active])
+            temps = temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
         if batch.no_top_k and batch.no_top_p:
             params = (temps, None, None)
         else:
