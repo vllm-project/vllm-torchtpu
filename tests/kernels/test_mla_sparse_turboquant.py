@@ -472,7 +472,7 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         )
 
 
-def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch):
+def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp_path):
     """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -485,6 +485,8 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch):
     )
 
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    model_dir = str(tmp_path)
 
     def _fake_model_config(self):
         mc = MagicMock(spec=ModelConfig)
@@ -500,8 +502,8 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch):
         mc.max_model_len = 8192
         mc.dtype = torch.bfloat16
         mc.quantization = None
-        mc.model = "dummy-sparse-mla"
-        mc.served_model_name = "dummy-sparse-mla"
+        mc.model = model_dir
+        mc.served_model_name = model_dir
         mc.architectures = ["DeepseekV3ForCausalLM"]
         mc.hf_text_config = SimpleNamespace(
             index_topk=2048,
@@ -540,14 +542,14 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch):
     assert boundary and all(idx.isdigit() for idx in boundary)
 
     args = EngineArgs(
-        model="dummy-sparse-mla",
+        model=model_dir,
         kv_cache_dtype="turboquant_4bit_nc",
     )
     vllm_cfg = args.create_engine_config()
     assert vllm_cfg.cache_config.kv_cache_dtype_skip_layers == []
 
     bad_args = EngineArgs(
-        model="dummy-sparse-mla",
+        model=model_dir,
         kv_cache_dtype="turboquant_4bit_nc",
         kv_cache_dtype_skip_layers=["3"],
     )
