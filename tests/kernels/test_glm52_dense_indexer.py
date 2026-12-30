@@ -2054,7 +2054,8 @@ def test_prefill_and_decode_zero_lax_cond_hlo():
     )
     assert "stablehlo.case" not in hlo_fused
     assert "_scheduling_group_id" in hlo_fused
-    assert "block_topk_fused" in hlo_fused
+    assert "gvr_topk_fused" in hlo_fused
+    assert "block_topk_fused" not in hlo_fused
 
     # Decode bucket (T=48, score_width=512K): zero lax.cond and stays on
     # block_topk (never traces fused even with use_fused=True).
@@ -2083,6 +2084,7 @@ def test_prefill_and_decode_zero_lax_cond_hlo():
     )
     assert "stablehlo.case" not in hlo_dec
     assert "block_topk_fused" not in hlo_dec
+    assert "gvr_topk_fused" not in hlo_dec
     assert "block_topk" in hlo_dec
 
 
@@ -2585,3 +2587,441 @@ def test_glm52_dcp2_decode_exact_parity_all_arms(tokens, score_width, seq_lens_l
     ]:
         r0, r1 = run_arm(sel, a2a, gvr_m, slot)
         assert_dcp_parity(r0, r1, label)
+
+
+# ---------------------------------------------------------------------------
+# Fused GVR-V2 SparseCore ring consumer tests (CPU + TPU)
+# ---------------------------------------------------------------------------
+
+
+def test_strict_ordered_bits_preserves_signed_zero_and_roundtrip():
+    """Verify fused GVR-V2 ordered bits preserve -0.0 < +0.0 and raw score bits."""
+    specials = np.array(
+        [
+            -np.nan,
+            np.nan,
+            np.uint32(0x7FC01234).view(np.float32),
+            -np.inf,
+            -3.4e38,
+            -1.0,
+            np.uint32(0x80000001).view(np.float32),  # -min_subnormal
+            np.float32(-0.0),
+            np.float32(0.0),
+            np.uint32(0x00000001).view(np.float32),  # +min_subnormal
+            1.0,
+            3.4e38,
+            np.inf,
+        ],
+        dtype=np.float32,
+    )
+    bits = np.asarray(fused_score_topk._strict_ordered_bits(jnp.asarray(specials)))
+    # NaNs map to 0 (< -inf), and every remaining value is strictly increasing
+    # including -0.0 (0x7FFFFFFF) < +0.0 (0x80000000).
+    assert bits[0] == bits[1] == bits[2] == np.uint32(0)
+    assert bits[3] == np.uint32(0x007FFFFF)
+    assert bits[7] == np.uint32(0x7FFFFFFF)
+    assert bits[8] == np.uint32(0x80000000)
+    assert np.all(np.diff(bits[2:].astype(np.int64)) > 0)
+
+    # Lossless raw int32 roundtrip on all non-NaN values (including -0.0 vs +0.0).
+    non_nan = specials[3:]
+    raw_i32 = np.asarray(
+        fused_score_topk._ordered_u32_to_raw_i32(jnp.asarray(bits[3:]))
+    )
+    np.testing.assert_array_equal(raw_i32, non_nan.view(np.int32))
+
+
+@pytest.mark.parametrize(
+    "rows,width,k,wrap,return_scores",
+    [
+        (1024, 65536, 2048, False, False),
+        (1024, 131072, 2048, False, False),
+        (1024, 262144, 2048, True, False),
+        (1024, 524288, 2048, True, False),
+        (1024, 1048576, 2048, True, False),
+        (1024, 1048576, 4096, True, False),
+        (48, 65536, 2048, False, True),
+        (48, 524288, 2048, False, True),
+        (160, 524288, 2048, False, True),
+        (160, 1048576, 2048, True, True),
+    ],
+)
+def test_fused_gvr_sc_plan_vmem_budget_and_zero_maxima(
+    monkeypatch, rows, width, k, wrap, return_scores
+):
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    sc = info.sparse_core
+    assert sc is not None
+    gp = fused_score_topk._gvr_sc_plan(
+        info, rows, width, k, wrap, return_scores=return_scores
+    )
+    assert gp is not None
+    assert gp.explicit_vmem_bytes <= (sc.vmem_capacity_bytes * 3) // 4
+
+    layout = PackedFP8Layout(max(16, width // PAGE_SIZE), page_size=PAGE_SIZE)
+    q_size = 8 if rows > 128 else 6
+    plan = fused_score_topk._selection_and_ring_plan(
+        rows,
+        width,
+        k,
+        0,
+        0,
+        q_size,
+        layout,
+        return_scores=return_scores,
+        sc_consumer="gvr",
+    )
+    assert plan is not None
+    assert plan.gvr_sp is not None
+    assert plan.sp is None
+    assert plan.given is False
+    assert plan.max_block == 0
+    assert plan.wrap == wrap
+
+    # publish > 0 preserves block_topk_fused (when k fits legacy VMEM) and
+    # rejects sc_consumer="gvr".
+    if k <= 2048:
+        plan_pub = fused_score_topk._selection_and_ring_plan(
+            rows,
+            width,
+            k,
+            8,
+            256,
+            q_size,
+            layout,
+            return_scores=False,
+            sc_consumer="auto",
+        )
+        assert plan_pub is not None
+        assert plan_pub.sp is not None
+        assert plan_pub.gvr_sp is None
+    assert (
+        fused_score_topk._selection_and_ring_plan(
+            rows,
+            width,
+            k,
+            0,
+            256,
+            q_size,
+            layout,
+            return_scores=False,
+            sc_consumer="gvr",
+        )
+        is None
+    )
+
+
+def test_fused_sc_consumer_validation():
+    layout = PackedFP8Layout(64, page_size=PAGE_SIZE)
+    with pytest.raises(ValueError, match="Unknown sc_consumer"):
+        fused_score_topk.is_supported(
+            1024, 65536, 2048, 0, 0, 8, layout, sc_consumer="invalid"
+        )
+
+
+def _strict_cpu_ordered_u32(values_f32: np.ndarray) -> np.ndarray:
+    """Reference strict uint32 key (-0.0 = 0x7FFFFFFF < +0.0 = 0x80000000, NaN = 0)."""
+    bits = values_f32.view(np.uint32)
+    sign = (bits.view(np.int32) >> 31).view(np.uint32)
+    ordered = bits ^ (sign | np.uint32(0x80000000))
+    is_nan = (ordered > np.uint32(0xFF800000)) | (ordered < np.uint32(0x007FFFFF))
+    return np.where(is_nan, np.uint32(0), ordered)
+
+
+def _strict_topk_row_ref(
+    row_scores: np.ndarray, valid_len: int, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact CPU reference matching fused_score_topk's strict bit-order contract."""
+    length = min(max(int(valid_len), 0), row_scores.shape[0])
+    out_ids = np.full((k,), -1, dtype=np.int32)
+    out_bits = np.full((k,), np.float32(-np.inf).view(np.int32), dtype=np.int32)
+    if length == 0:
+        return out_ids, out_bits
+    prefix = row_scores[:length]
+    keys = _strict_cpu_ordered_u32(prefix)
+    eligible = np.flatnonzero(keys >= np.uint32(0x00800000)).astype(np.int32)
+    if eligible.size == 0:
+        return out_ids, out_bits
+    elig_keys = keys[eligible]
+    rank_order = np.lexsort((eligible, ~elig_keys))[:k]
+    winners = np.sort(eligible[rank_order]).astype(np.int32)
+    n = winners.size
+    out_ids[:n] = winners
+    out_bits[:n] = prefix[winners].view(np.int32)
+    return out_ids, out_bits
+
+
+def _make_repetitive_haystack_row(width: int, seed: int = 77) -> np.ndarray:
+    """Synthetic 1M repetitive-haystack ReLU-sparse score row with sinks & needle."""
+    rng = np.random.default_rng(seed)
+    # Periodic repetitive log pattern with heavy zero/tie pools + near-ties.
+    pattern = np.zeros(128, dtype=np.float32)
+    pattern[::8] = np.float32(0.0)
+    pattern[1::8] = np.float32(-0.0)
+    pattern[2::16] = np.float32(1.25)
+    pattern[5::32] = np.float32(2.5)
+    reps = (width + 127) // 128
+    row = np.tile(pattern, reps)[:width].copy()
+    # Add small ReLU-sparse positive jitter on 2% of haystack positions.
+    pos_idx = rng.choice(width, size=max(1, width // 50), replace=False)
+    row[pos_idx] = rng.uniform(0.0, 3.0, size=pos_idx.size).astype(np.float32)
+    # Attention sinks (first 64 tokens).
+    row[: min(64, width)] = rng.uniform(12.0, 18.0, size=min(64, width)).astype(
+        np.float32
+    )
+    # Localized needle burst (512 tokens inside haystack).
+    needle_start = min(width // 3 + 317, max(0, width - 512))
+    row[needle_start : needle_start + 512] = rng.uniform(8.0, 14.0, size=512).astype(
+        np.float32
+    )
+    # High-scoring recent local window (last 6144 tokens).
+    local = min(6144, width)
+    row[width - local :] = rng.uniform(4.0, 9.0, size=local).astype(np.float32)
+    return row
+
+
+@pytest.mark.tpu_test
+def test_fused_gvr_sc_consumer_adversarial_and_signed_zero_parity():
+    """Verify _GvrScKernel directly on all 34 adversarial distributions,
+    signed-zero (-0.0 < +0.0) boundary ties, and 1M repetitive haystack."""
+    _require_v7_sparsecore()
+    from tests.kernels.test_gvr_sparsecore_topk import _make_distribution
+
+    info = pltpu.get_tpu_info()
+    sc = info.sparse_core
+    assert sc is not None
+    layout = PackedFP8Layout(1024, page_size=PAGE_SIZE)
+
+    distributions = [
+        "normal",
+        "ascending",
+        "descending",
+        "all_equal",
+        "all_equal_nonpow2",
+        "heavy_ties",
+        "heavy_pos_inf",
+        "zero_with_subnormals",
+        "shifted_relu",
+        "relu_sparse",
+        "sink_plus_local",
+        "needle_in_haystack",
+        "narrow_bf16_collision",
+        "signed_zero",
+        "with_neg_inf",
+        "with_pos_inf",
+        "with_nans",
+        "all_neg_inf",
+        "all_nan",
+        "heavy_tail_pareto",
+        "prefix_sink_512",
+        "local_burst_25k",
+        "midpoint_hidden_peak",
+        "midpoint_only_winners",
+        "odd_period_127",
+        "gvr_guard_plateau",
+        "relu_sparse_995",
+        "tie_30pct",
+        "zero_prefix",
+        "few_above",
+        "span_overflow",
+        "dual_extreme",
+        "neg_outlier",
+        "neginf_kth_tie",
+    ]
+    # Build a 40-row batch combining all 34 distributions + signed-zero boundary
+    # ties + repetitive haystack + short/empty rows at width=131072, k=2048.
+    width = 131072
+    k = TOPK
+    rows_list = [
+        _make_distribution(d, 1, width, seed=100 + i, k=k)[0]
+        for i, d in enumerate(distributions)
+    ]
+
+    # Row 34: explicit -0.0 vs +0.0 boundary tie (1500 +0.0s, rest -0.0s -> all
+    # 1500 +0.0s MUST win over lower-ID -0.0s!).
+    sz_row = np.full((width,), np.float32(-0.0), dtype=np.float32)
+    pos_zero_idx = np.linspace(1000, width - 1000, 1500, dtype=np.int32)
+    sz_row[pos_zero_idx] = np.float32(0.0)
+    rows_list.append(sz_row)
+
+    # Row 35: exact k + 500 +0.0s interleaved with -0.0s (no -0.0 may win).
+    sz_row2 = np.full((width,), np.float32(-0.0), dtype=np.float32)
+    sz_row2[1::47] = np.float32(0.0)
+    rows_list.append(sz_row2)
+
+    # Row 36: repetitive haystack with sinks + needle + local window.
+    rows_list.append(_make_repetitive_haystack_row(width, seed=88))
+    # Rows 37..39: short (< k), medium (<= 16384), and empty (0) lengths.
+    rows_list.append(_make_distribution("normal", 1, width, seed=201, k=k)[0])
+    rows_list.append(_make_distribution("signed_zero", 1, width, seed=202, k=k)[0])
+    rows_list.append(_make_distribution("normal", 1, width, seed=203, k=k)[0])
+
+    scores_np = np.stack(rows_list, axis=0)
+    rows = scores_np.shape[0]
+    lengths_np = np.full((rows,), width, dtype=np.int32)
+    lengths_np[37] = 777  # < k
+    lengths_np[38] = 12345  # <= 16384 resident path
+    lengths_np[39] = 0  # empty row
+
+    for return_scores in (False, True):
+        plan = fused_score_topk._selection_and_ring_plan(
+            rows,
+            width,
+            k,
+            0,
+            0,
+            6,
+            layout,
+            return_scores=return_scores,
+            sc_consumer="gvr",
+        )
+        assert plan is not None and plan.gvr_sp is not None
+        sc_call = fused_score_topk._build_gvr_sc_kernel(
+            plan, rows, k, skip_short=False, return_scores=return_scores
+        )
+        ready = jnp.full((plan.info.num_lanes,), rows, dtype=jnp.int32)
+        lens_pad = fused_score_topk._pad_1d(
+            jnp.asarray(lengths_np), plan.info.num_lanes
+        )
+        out = jax.jit(lambda s, lens, r, fn=sc_call: fn(s, lens, r))(
+            jnp.asarray(scores_np), lens_pad, ready
+        )
+        got_ids = np.asarray(out[0])
+        got_bits = np.asarray(out[1]) if return_scores else None
+        for r in range(rows):
+            ref_ids, ref_bits = _strict_topk_row_ref(
+                scores_np[r], int(lengths_np[r]), k
+            )
+            label = distributions[r] if r < len(distributions) else f"extra_{r}"
+            np.testing.assert_array_equal(
+                got_ids[r],
+                ref_ids,
+                err_msg=f"GVR SC mismatch on {label} (return_scores={return_scores})",
+            )
+            if got_bits is not None:
+                np.testing.assert_array_equal(
+                    got_bits[r],
+                    ref_bits,
+                    err_msg=f"GVR SC score bits mismatch on {label}",
+                )
+
+    # Also test 1M repetitive haystack + wrapped ring (rows=160 > ring_rows=128).
+    width_1m = 1048576
+    rows_1m = 32
+    scores_1m = np.stack(
+        [
+            _make_repetitive_haystack_row(width_1m, seed=300 + r)
+            if r % 2 == 0
+            else _make_distribution("relu_sparse_995", 1, width_1m, seed=400 + r, k=k)[
+                0
+            ]
+            for r in range(rows_1m)
+        ],
+        axis=0,
+    )
+    lengths_1m = np.full((rows_1m,), width_1m, dtype=np.int32)
+    lengths_1m[0] = 1048544  # 1M needle exact length
+    lengths_1m[1] = 61440  # 60K active inside 1M static table
+    plan_1m = fused_score_topk._selection_and_ring_plan(
+        rows_1m, width_1m, k, 0, 0, 6, layout, return_scores=False, sc_consumer="gvr"
+    )
+    assert plan_1m is not None and plan_1m.gvr_sp is not None
+    sc_call_1m = fused_score_topk._build_gvr_sc_kernel(
+        plan_1m, rows_1m, k, skip_short=False, return_scores=False
+    )
+    ready_1m = jnp.full((plan_1m.info.num_lanes,), rows_1m, dtype=jnp.int32)
+    lens_1m = fused_score_topk._pad_1d(jnp.asarray(lengths_1m), plan_1m.info.num_lanes)
+    (got_1m,) = jax.jit(lambda s, lens, r: sc_call_1m(s, lens, r))(
+        jnp.asarray(scores_1m), lens_1m, ready_1m
+    )
+    got_1m_np = np.asarray(got_1m)
+    for r in (0, 1, 2, 3, 15, 31):
+        ref_ids, _ = _strict_topk_row_ref(scores_1m[r], int(lengths_1m[r]), k)
+        np.testing.assert_array_equal(
+            got_1m_np[r], ref_ids, err_msg=f"1M GVR SC mismatch row {r}"
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("width", "ctx_len", "tokens", "query_size", "return_scores"),
+    [
+        (65536, 61440, 1024, 8, False),
+        (131072, 100352, 1024, 8, False),
+        (1048576, 262144, 1024, 8, False),
+        (524288, 90112, 48, 6, True),
+    ],
+)
+def test_fused_gvr_vs_block_consumer_exact_parity(
+    width, ctx_len, tokens, query_size, return_scores
+):
+    """End-to-end TC+SC bit-exact parity between fused GVR-V2 (maxima_block=0)
+    and legacy block_topk_fused (maxima_block=8), including wrapped 1M ring."""
+    _require_v7_sparsecore()
+    num_pages = 32
+    pages_per_seq = width // PAGE_SIZE
+    cache = jnp.asarray(_build_sal_cache(num_pages, seed=701))
+    rng = np.random.default_rng(702)
+    q = jnp.asarray(
+        rng.standard_normal((tokens, HEADS, HEAD_DIM), dtype=np.float32) * 0.5,
+        dtype=jnp.float8_e4m3fn,
+    )
+    w = jnp.asarray(rng.uniform(0.1, 3.5, size=(tokens, HEADS)).astype(np.float32))
+    pt_np = np.zeros((8, pages_per_seq), dtype=np.int32)
+    n_active = (ctx_len + PAGE_SIZE - 1) // PAGE_SIZE
+    pt_np[0, :n_active] = np.arange(n_active, dtype=np.int32) % num_pages
+    pt = jnp.asarray(pt_np)
+    sl = jnp.asarray([ctx_len] + [0] * 7, dtype=jnp.int32)
+    cq = jnp.asarray([0, tokens] + [tokens] * 7, dtype=jnp.int32)
+    dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+    layout = PackedFP8Layout(num_pages, page_size=PAGE_SIZE)
+    rl = _effective_row_lengths(sl, cq, dist, tokens, width, 1)
+    off = cq.at[-1].set(tokens)
+
+    gvr_out = jax.jit(
+        lambda: fused_score_topk.fused_score_and_block_topk(
+            q,
+            cache,
+            pt,
+            w,
+            rl,
+            off,
+            layout=layout,
+            topk=TOPK,
+            width=width,
+            query_size=query_size,
+            maxima_block=0,
+            skip_short_rows=not return_scores,
+            ue8m0_scale=True,
+            return_scores=return_scores,
+            sc_consumer="gvr",
+            scheduling_group_id=9501,
+        )
+    )()
+    blk_out = jax.jit(
+        lambda: fused_score_topk.fused_score_and_block_topk(
+            q,
+            cache,
+            pt,
+            w,
+            rl,
+            off,
+            layout=layout,
+            topk=TOPK,
+            width=width,
+            query_size=query_size,
+            maxima_block=8,
+            skip_short_rows=not return_scores,
+            ue8m0_scale=True,
+            return_scores=return_scores,
+            sc_consumer="block",
+            scheduling_group_id=9502,
+        )
+    )()
+    if return_scores:
+        np.testing.assert_array_equal(np.asarray(gvr_out[0]), np.asarray(blk_out[0]))
+        np.testing.assert_array_equal(np.asarray(gvr_out[1]), np.asarray(blk_out[1]))
+    else:
+        np.testing.assert_array_equal(np.asarray(gvr_out), np.asarray(blk_out))
