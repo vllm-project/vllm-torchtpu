@@ -175,6 +175,8 @@ def candidate_block_scores(
         config = tuned_block_sizes.PUBLISH_BLOCK_MAX_CONFIG.get(
             (pltpu.get_tpu_info().generation, rows, width, block_size)
         ) or _block_max_config(rows, width, block_size)
+        if width % pltpu.get_tpu_info().num_lanes:
+            config = None  # Score windows are read in whole lanes.
     if config is not None:
         return _candidate_block_scores(scores, lengths, block_size, config)
     masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
@@ -211,64 +213,138 @@ def _candidate_block_scores(scores, lengths, block_size, config):
     row_tile, block_tile = config
     lanes = pltpu.get_tpu_info().num_lanes
     blocks = pl.cdiv(width, block_size)
-    padded_blocks = pl.cdiv(blocks, block_tile) * block_tile
+    tiles = pl.cdiv(blocks, block_tile)
     token_tile = block_tile * block_size
-    # Score tiles past a row tile's longest row hold no visible key: their
-    # reads repeat the last live tile (Pallas skips an unchanged block) and
-    # their blocks are -inf, so the cost follows the context, not the width.
+    # The final score window can be partial: it is read at its own width and
+    # its columns past the score width are masked like any invisible one.
+    tail = width - (tiles - 1) * token_tile
+    # Score tiles past a row tile's longest row hold no visible key: they are
+    # not read, and their blocks are -inf, so the cost follows the context,
+    # not the width. One grid step per row tile streams its live tiles and
+    # writes every -inf tile with concurrent copies of one buffer.
     longest = lengths.reshape(rows // row_tile, row_tile).max(axis=1)
     live_tiles = pl.cdiv(longest, token_tile)
 
-    def score_block(i, j, _, live):
-        return i, jnp.maximum(jnp.minimum(j, live[i] - 1), 0)
+    def kernel(
+        length_ref,
+        live_ref,
+        score_hbm,
+        out_hbm,
+        inputs,
+        outputs,
+        empty,
+        input_sems,
+        output_sems,
+        fill_sem,
+    ):
+        first_row = pl.multiple_of(pl.program_id(0) * row_tile, row_tile)
+        rows_at = pl.ds(first_row, row_tile)
+        live = live_ref[pl.program_id(0)]
+        limits = jnp.stack([length_ref[first_row + i] for i in range(row_tile)])
 
-    def kernel(length_ref, live_ref, score_ref, out_ref):
-        live = pl.program_id(1) < live_ref[pl.program_id(0)]
+        def output_tile(tile):
+            return out_hbm.at[rows_at, pl.ds(tile * block_tile, block_tile)]
 
-        @pl.when(jnp.logical_not(live))
-        def empty():
-            out_ref[...] = jnp.full(out_ref.shape, -jnp.inf, out_ref.dtype)
+        def score_tile(tile, slot, extent):
+            return pltpu.make_async_copy(
+                score_hbm.at[rows_at, pl.ds(tile * token_tile, extent)],
+                inputs.at[slot, :, pl.ds(0, extent)],
+                input_sems.at[slot],
+            )
 
-        @pl.when(live)
-        def reduce():
-            reduce_blocks(length_ref, score_ref, out_ref)
+        def read(tile, slot, start):
+            def copy(extent):
+                tile_copy = score_tile(tile, slot, extent)
+                if start:
+                    tile_copy.start()
+                else:
+                    tile_copy.wait()
 
-    def reduce_blocks(length_ref, score_ref, out_ref):
-        start = pl.program_id(1) * block_tile
-        limits = jnp.stack(
-            [length_ref[pl.program_id(0) * row_tile + i] for i in range(row_tile)]
-        )
-        columns = jnp.arange(token_tile) + start * block_size
-        values = jnp.where(columns[None, :] < limits[:, None], score_ref[...], -jnp.inf)
-        vectors = values.reshape(row_tile, token_tile // lanes, lanes)
-        # Each lane ending a block receives its maximum; gather those lanes
-        # without expanding the block axis into padded vectors.
-        for bit in range(block_size.bit_length() - 1):
-            vectors = jnp.maximum(vectors, pltpu.roll(vectors, 1 << bit, axis=2))
-        indices = jnp.arange(lanes // block_size) * block_size + block_size - 1
-        indices = jnp.broadcast_to(indices, (*vectors.shape[:-1], indices.size))
-        reduced = jnp.take_along_axis(vectors, indices, axis=2).reshape(
-            row_tile, block_tile
-        )
-        last = (limits - 1) // block_size
-        out_ref[...] = jnp.where(
-            jnp.arange(block_tile)[None, :] + start == last[:, None], jnp.inf, reduced
-        )
+            if tail == token_tile:
+                copy(token_tile)
+            else:
+                pl.when(tile < tiles - 1)(lambda: copy(token_tile))
+                pl.when(tile == tiles - 1)(lambda: copy(tail))
 
-    # The final input window can be partial. Its invisible columns are masked
-    # in the kernel, avoiding a full score-buffer copy to pad the DMA tile.
+        empty[...] = jnp.full(empty.shape, -jnp.inf, empty.dtype)
+
+        @pl.loop(live, tiles)
+        def fill(tile):
+            pltpu.make_async_copy(empty, output_tile(tile), fill_sem).start()
+
+        @pl.when(live > 0)
+        def prefetch():
+            read(0, 0, True)
+
+        @pl.loop(0, live)
+        def reduce(tile):
+            slot = tile % 2
+            read(tile, slot, False)
+
+            @pl.when(tile + 1 < live)
+            def next_tile():
+                read(tile + 1, 1 - slot, True)
+
+            @pl.when(tile >= 2)
+            def reuse_output():
+                pltpu.make_async_copy(
+                    outputs.at[slot], output_tile(tile - 2), output_sems.at[slot]
+                ).wait()
+
+            first_block = tile * block_tile
+            columns = jnp.arange(token_tile) + first_block * block_size
+            values = jnp.where(
+                columns[None, :] < limits[:, None], inputs[slot], -jnp.inf
+            )
+            vectors = values.reshape(row_tile, token_tile // lanes, lanes)
+            # Each lane ending a block receives its maximum; gather those
+            # lanes without expanding the block axis into padded vectors.
+            for bit in range(block_size.bit_length() - 1):
+                vectors = jnp.maximum(vectors, pltpu.roll(vectors, 1 << bit, axis=2))
+            indices = jnp.arange(lanes // block_size) * block_size + block_size - 1
+            indices = jnp.broadcast_to(indices, (*vectors.shape[:-1], indices.size))
+            reduced = jnp.take_along_axis(vectors, indices, axis=2).reshape(
+                row_tile, block_tile
+            )
+            last = (limits - 1) // block_size
+            outputs[slot] = jnp.where(
+                jnp.arange(block_tile)[None, :] + first_block == last[:, None],
+                jnp.inf,
+                reduced,
+            )
+            pltpu.make_async_copy(
+                outputs.at[slot], output_tile(tile), output_sems.at[slot]
+            ).start()
+
+        @pl.loop(jnp.maximum(live - 2, 0), live)
+        def drain(tile):
+            slot = tile % 2
+            pltpu.make_async_copy(
+                outputs.at[slot], output_tile(tile), output_sems.at[slot]
+            ).wait()
+
+        @pl.loop(live, tiles)
+        def filled(tile):
+            pltpu.make_async_copy(empty, output_tile(tile), fill_sem).wait()
+
     result = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((rows, padded_blocks), scores.dtype),
+        out_shape=jax.ShapeDtypeStruct((rows, tiles * block_tile), scores.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(rows // row_tile, padded_blocks // block_tile),
-            in_specs=(pl.BlockSpec((row_tile, token_tile), score_block),),
-            out_specs=pl.BlockSpec((row_tile, block_tile), lambda i, j, *_: (i, j)),
+            grid=(rows // row_tile,),
+            in_specs=(pl.BlockSpec(memory_space=pl.ANY),),
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=(
+                pltpu.VMEM((2, row_tile, token_tile), scores.dtype),
+                pltpu.VMEM((2, row_tile, block_tile), scores.dtype),
+                pltpu.VMEM((row_tile, block_tile), scores.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA,
+            ),
         ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel")
-        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         name="indexer_candidate_block_max",
     )(lengths, live_tiles, scores)
     return result[:, :blocks]
