@@ -980,6 +980,13 @@ def fused_moe_decode(
         compiler_params=pltpu.CompilerParams(
             collective_id=0,
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+            # Every DMA index is bounded by construction (slot ids come from
+            # the compaction over [0, experts), ring slots are taken mod nb,
+            # peers from range(n_ranks)) and every semaphore is waited as
+            # often as it is signalled; the run-time checks are scalar work
+            # in the issue path of every ring transfer.
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
