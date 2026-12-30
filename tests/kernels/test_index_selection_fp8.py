@@ -272,6 +272,32 @@ def test_tpu_streaming_topk_matches_reference(width, k):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("unordered", [False, True])
+def test_tpu_streaming_topk_row_edges(unordered):
+    """Several rows per subcore, empty rows between them, lengths at chunk edges."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("needs a TPU")
+    width, k = 32768, 512
+    edges = [0, 1, 15, 16, 17, 511, 512, 513, 4095, 4096, 4097, 8191, 8192]
+    edges += [8193, 16384, 32767, 32768, 0, 2, 1355]
+    lengths = np.array((edges * 4)[:72], np.int32)
+    rng = np.random.default_rng(5)
+    scores = rng.permutation(72 * width).reshape(72, width).astype(np.float32)
+    got = np.asarray(
+        streaming_topk.streaming_topk(
+            jnp.asarray(scores),
+            valid_lengths=jnp.asarray(lengths),
+            k=k,
+            unordered=unordered,
+        )
+    )
+    want = _numpy_topk_ids(scores, lengths, k)
+    if unordered:
+        got, want = np.sort(got, axis=1), np.sort(want, axis=1)
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("fp32_head_reduce", [True, False])
 def test_tpu_fp8_paged_mqa_logits_matches_reference(fp32_head_reduce):
     if jax.default_backend() != "tpu":

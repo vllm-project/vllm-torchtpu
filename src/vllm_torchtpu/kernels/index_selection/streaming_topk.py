@@ -313,6 +313,8 @@ def streaming_topk(
             (pltpu.VMEM((order_width,), jnp.int32),) if order_width else (),
             pltpu.SemaphoreType.DMA((buffers,)),
             pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
         ),
         compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
         name="streaming_topk",
@@ -337,13 +339,22 @@ def streaming_topk(
             order_scratch,
             block_sems,
             sem,
+            order_sem,
+            length_sem,
         ) = scratch
         candidates = candidate_banks.at[pl.ds(0, capacity)]
         candidate_ids = id_banks.at[pl.ds(0, id_capacity)]
         lane_ids = jnp.arange(lanes, dtype=jnp.int32)
+        subcore = jax.lax.axis_index("subcore")
+        core = jax.lax.axis_index("core")
+        first_row = core * mesh.num_subcores + subcore
+        row_stride = mesh.num_cores * mesh.num_subcores
         if order_width:
             visit_order = order_scratch[0]
-            pltpu.async_copy(order_refs[0], visit_order, sem).wait()
+            # Every row visits block 0 first (order[0] == 0); the table is only
+            # read for later blocks, so its copy overlaps the first row's.
+            order_copy = pltpu.make_async_copy(order_refs[0], visit_order, order_sem)
+            jax.lax.cond(first_row < batch_size, order_copy.start, lambda: None)
         request_start = 0
         if mapped:
             logical_blocks_ref = mapping_refs[0]
@@ -674,27 +685,32 @@ def streaming_topk(
             else:
                 full()
 
-        subcore = jax.lax.axis_index("subcore")
-        core = jax.lax.axis_index("core")
-        first_row = core * mesh.num_subcores + subcore
-        row_stride = mesh.num_cores * mesh.num_subcores
+        def length_copy(row):
+            return pltpu.make_async_copy(
+                lengths_ref.at[pl.ds(row // lanes * lanes, lanes)],
+                row_length,
+                length_sem,
+            )
+
+        def start_row(row):
+            # A row's length and its first block are fetched together, while the
+            # previous row's output is written.
+            length_copy(row).start()
+            transfer(row, jnp.int32(0), jnp.int32(0), wait=False)
+
+        jax.lax.cond(first_row < batch_size, lambda: start_row(first_row), lambda: None)
 
         @pl.loop(first_row, batch_size, step=row_stride)
         def process_row(row):
-            pltpu.async_copy(
-                lengths_ref.at[pl.ds(row // lanes * lanes, lanes)], row_length, sem
-            ).wait()
+            length_copy(row).wait()
             length = plsc.load_gather(row_length, [jnp.full((lanes,), row % lanes)])[0]
             row_blocks = pl.cdiv(length, block_size)
-
-            def prime():
-                position, block_id = next_valid(jnp.int32(0), length)
-                transfer(row, block_id, jnp.int32(0), wait=False)
-                return (position, block_id)
-
-            position, block_id = jax.lax.cond(
-                row_blocks > 0, prime, lambda: (jnp.int32(0), jnp.int32(0))
+            jax.lax.cond(
+                row_blocks == 0,
+                lambda: transfer(row, jnp.int32(0), jnp.int32(0), wait=True),
+                lambda: None,
             )
+            position, block_id = jnp.int32(0), jnp.int32(0)
 
             @plsc.parallel_loop(0, output_width, lanes, unroll=loop_unroll)
             def clear_outputs(i):
@@ -728,6 +744,13 @@ def streaming_topk(
 
                 def scan_chunk(visit, selection: _Selection):
                     chunk = block_size // chunk_size - 1 - visit
+                    return jax.lax.cond(
+                        block_id * block_size + chunk * chunk_size < length,
+                        lambda: scan_live_chunk(chunk, selection),
+                        lambda: selection,
+                    )
+
+                def scan_live_chunk(chunk, selection: _Selection):
                     count, threshold, threshold_id, have_threshold, boundary_ties = (
                         selection
                     )
@@ -910,9 +933,14 @@ def streaming_topk(
             def establish_threshold():
                 transfer(row, block_id, jnp.int32(0), wait=True)
 
+                # Scores past the row are never candidates (block 0 is the first visit).
+                bootstrap_limit = jnp.clip(
+                    pl.cdiv(length, lanes) * lanes, 0, bootstrap_width
+                )
+
                 @plsc.parallel_loop(
                     0,
-                    bootstrap_width,
+                    bootstrap_limit,
                     lanes,
                     carry=jnp.asarray(0, jnp.int32),
                     unroll=loop_unroll,
@@ -944,6 +972,8 @@ def streaming_topk(
                     jnp.bool_(False),
                 ),
             )
+            if order_width:
+                jax.lax.cond(row == first_row, order_copy.wait, lambda: None)
             if bootstrap_width < valid_width:
                 jax.lax.fori_loop(0, row_blocks, scan_block, (seed, position, block_id))
             if mapped:
@@ -967,6 +997,11 @@ def streaming_topk(
                     candidate_ids[pl.ds(i, lanes)] = jnp.where(slots >= 0, logical, -1)
             elif not unordered:
                 sort_selected()
+            jax.lax.cond(
+                row + row_stride < batch_size,
+                lambda: start_row(row + row_stride),
+                lambda: None,
+            )
             pltpu.async_copy(
                 candidate_ids.at[:output_width], out_indices_ref.at[row], sem
             ).wait()
