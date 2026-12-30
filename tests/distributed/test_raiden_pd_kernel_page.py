@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import select_common_block_size
 
 from tests.layers.adapter.kv_cache_layout_test_utils import kv_layout_vllm_config
@@ -553,6 +554,55 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     )
     reason = attention._kv_transfer_page_unused_reason(transfer, layout)
     assert (reason is None) is seq_along_lane
+
+
+_UNMAPPED_LAYOUTS = [
+    layout
+    for layout in VllmKVCacheLayout
+    if layout not in attention.KV_LAYOUT_BY_VLLM_LAYOUT
+]
+
+
+@pytest.mark.parametrize("layout", _UNMAPPED_LAYOUTS, ids=lambda layout: layout.name)
+def test_a_layout_without_a_kernel_page_layout_fails_closed(layout):
+    """A vLLM layout the batched-RPA kernel has no page layout for (LHBNC
+    and BHLNC on vLLM 0.34) raises KeyError, as the kernel's own lookups do,
+    instead of reading as not seq-along-lane: neither the page list nor the
+    kernel page setting runs on a guess."""
+    with pytest.raises(KeyError):
+        attention.is_seq_along_lane_vllm_layout(layout)
+    with pytest.raises(KeyError):
+        attention._batched_rpa_kernel_pages(layout, 2)
+    transfer = SimpleNamespace(
+        kv_transfer_config=Mock(), cache_config=SimpleNamespace(kv_offloading_size=None)
+    )
+    with pytest.raises(KeyError):
+        attention._kv_transfer_page_unused_reason(transfer, layout)
+
+
+@pytest.mark.parametrize("block_major", [False, True])
+def test_every_layout_the_platform_can_resolve_has_a_kernel_page_layout(
+    monkeypatch, block_major
+):
+    """Every layout a TPU attention backend of the adapter declares, and
+    BLHNC, has a kernel page layout. ``TpuPlatform.check_and_update_config``
+    resolves the KV cache layout among the layouts of the backend the engine
+    selects (the batched-RPA backend for ``--attention-backend CUSTOM``,
+    else the Pallas backend; this tree registers no other) or forces BLHNC
+    for DeepSeek-V4, and keeps a layout a model's config hook set first
+    (BLHNC, Qwen4-exp's), so the fail-closed lookup raises on no engine the
+    platform starts."""
+    monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", block_major)
+    backends = [
+        attention.PallasAttentionBackend,
+        attention.PallasBatchedRPAAttentionBackend,
+        attention.PallasMLAttentionBackend,
+        attention.VllmTPUDeepseekV32IndexerBackend,
+    ]
+    layouts = {VllmKVCacheLayout.BLHNC}
+    for backend in backends:
+        layouts.update(backend.supported_kv_cache_layouts())
+    assert layouts <= set(attention.KV_LAYOUT_BY_VLLM_LAYOUT)
 
 
 @pytest.mark.parametrize("page", [512, 4096, 8192])
