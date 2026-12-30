@@ -18,13 +18,13 @@
 # that would run the TPU platform's config checks and fetch the model config,
 # and NgramProposer reads only the fields set here.
 # test_propose_keeps_torch_num_threads and its helper are not from upstream.
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import numba
 import numpy as np
-import pytest
 import torch
 
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import (
@@ -236,9 +236,6 @@ def test_ngram_proposer():
     assert np.array_equal(result[1], np.array([]))
 
 
-_LAYER_PREFIX = "numba threading layer: "
-
-
 def _propose_and_check_torch_num_threads() -> None:
     # Differs from numba's default, the count its pool gives OpenMP.
     expected = numba.config.NUMBA_NUM_THREADS + 1
@@ -256,7 +253,6 @@ def _propose_and_check_torch_num_threads() -> None:
     )
     assert np.array_equal(result, np.array([[4, 1]]))
     assert torch.get_num_threads() == expected, torch.get_num_threads()
-    print(f"{_LAYER_PREFIX}{numba.threading_layer()}")
 
 
 def test_propose_keeps_torch_num_threads():
@@ -264,21 +260,17 @@ def test_propose_keeps_torch_num_threads():
     # and starting numba's thread pool moves torch.get_num_threads().
     # propose must hand torch back the count it found, or every
     # torch.compile graph fails its guards and recompiles. The pool starts
-    # once per process, so the check runs in a fresh one.
+    # once per process, so the check runs in a fresh one. numba prefers tbb
+    # to omp when both load, so ask for omp, the layer that moves torch's
+    # count.
     result = subprocess.run(
-        [sys.executable, __file__], capture_output=True, text=True, timeout=300
+        [sys.executable, __file__],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**os.environ, "NUMBA_THREADING_LAYER": "omp"},
     )
     assert result.returncode == 0, result.stderr
-    layers = [
-        line.removeprefix(_LAYER_PREFIX)
-        for line in result.stdout.splitlines()
-        if line.startswith(_LAYER_PREFIX)
-    ]
-    assert layers, result.stdout
-    if layers[-1] != "omp":
-        # tbb and workqueue keep their own thread counts, so torch's never
-        # moves and the check above proves nothing.
-        pytest.skip(f"numba runs on the {layers[-1]} threading layer, not omp")
 
 
 if __name__ == "__main__":
