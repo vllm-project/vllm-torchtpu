@@ -25,6 +25,7 @@ and emit 2DAllGather across both x and y links while returning exact
 rank-ordered ``[16 * M_loc, K]`` without a transpose.
 """
 
+import hashlib
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -79,17 +80,19 @@ def maybe_subgroup_all_gather_dim0(
     if _subgroup_ag_op is not None and x.ndim == 2:
         from vllm_torchtpu.compilation import shape_variants
 
-        gathered_bytes = int(x.numel()) * int(x.element_size()) * _subgroup_ag_factor
         if (
-            (
-                not torch.compiler.is_compiling()
-                or shape_variants.can_branch_on_token_count()
-            )
-            and x.shape[0] >= _subgroup_ag_min_local_tokens
-            and gathered_bytes >= _subgroup_ag_min_gathered_bytes
-            and (group is None or int(group.world_size) == _subgroup_ag_factor)
+            not torch.compiler.is_compiling()
+            or shape_variants.can_branch_on_token_count()
         ):
-            return _subgroup_ag_op(x)
+            gathered_bytes = (
+                x.shape[0] * x.shape[1] * x.element_size() * _subgroup_ag_factor
+            )
+            if (
+                x.shape[0] >= _subgroup_ag_min_local_tokens
+                and gathered_bytes >= _subgroup_ag_min_gathered_bytes
+                and (group is None or int(group.world_size) == _subgroup_ag_factor)
+            ):
+                return _subgroup_ag_op(x)
     return None
 
 
@@ -210,25 +213,54 @@ def two_stage_all_gather_2d_jax(
     return _run()
 
 
-_OP_CACHE: dict[tuple[Any, str], Any] = {}
+_OP_CACHE: dict[tuple[Any, str, AG2DPlan], Any] = {}
 
 
 def build_subgroup_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     """Build (and cache) a ``pallas.jax_op`` wrapping 16ch 2-stage 2D AG."""
-    n = None if mesh is None else mesh.shape.get(axis_name)
-    if n not in SUPPORTED_AG2D_SIZES:
-        return None
-    raw = getattr(mesh, "devices", ())
-    raw_devices = list(raw.flat) if hasattr(raw, "flat") else list(raw)
-    if len(raw_devices) == n:
-        from vllm_torchtpu.distributed.pallas_all_gather_3d import (
-            resolve_mesh_device_coords,
-        )
+    from vllm_torchtpu.distributed.hier_reduce_scatter import agreed_refusal_reason
 
-        coords, coords_src = resolve_mesh_device_coords(raw_devices)
+    n = None if mesh is None else mesh.shape.get(axis_name)
+    plan: AG2DPlan | None = None
+    coords: list[tuple[int, ...] | None] = []
+    coords_src = ""
+    reason = ""
+    refusal_reason: str | None = None
+
+    if n not in SUPPORTED_AG2D_SIZES:
+        refusal_reason = f"ag2d unsupported size {n}"
     else:
-        coords, coords_src = [None] * n, "size_mismatch"
-    plan, reason = make_ag2d_plan(coords)
+        raw = getattr(mesh, "devices", ())
+        raw_devices = list(raw.flat) if hasattr(raw, "flat") else list(raw)
+        if len(raw_devices) == n:
+            from vllm_torchtpu.distributed.pallas_all_gather_3d import (
+                resolve_mesh_device_coords,
+            )
+
+            coords, coords_src = resolve_mesh_device_coords(raw_devices)
+        else:
+            coords = [None] * n
+            coords_src = "size_mismatch"
+        plan, reason = make_ag2d_plan(coords)
+        if plan is None:
+            refusal_reason = reason
+
+    agreed = agreed_refusal_reason(refusal_reason)
+    if agreed is not None or plan is None:
+        if n in SUPPORTED_AG2D_SIZES:
+            logger.warning(
+                "AG2D topology/rank check failed for TP=EP=%s (%s); "
+                "returning None for stock all-gather fallback.",
+                n,
+                agreed or reason,
+            )
+        return None
+
+    key = (mesh, axis_name, plan)
+    cached = _OP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     logger.info(
         "AG2D plan | n=%d | coords_src=%s | summary=%s | coords=%s",
         n,
@@ -236,18 +268,6 @@ def build_subgroup_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
         reason,
         coords,
     )
-    if plan is None:
-        logger.warning(
-            "AG2D topology check failed for TP=EP=%d (%s); "
-            "returning None for stock all-gather fallback.",
-            n,
-            reason,
-        )
-        return None
-    key = (mesh, axis_name)
-    cached = _OP_CACHE.get(key)
-    if cached is not None:
-        return cached
     from torch.tpu import pallas
 
     spec = P(axis_name, None)
@@ -262,8 +282,12 @@ def build_subgroup_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     def fn(x: jax.Array) -> jax.Array:
         return sharded_ag(x)
 
+    mesh_raw = getattr(mesh, "devices", ())
+    mesh_devs = list(mesh_raw.flat) if hasattr(mesh_raw, "flat") else list(mesh_raw)
+    dev_ids = tuple(getattr(d, "id", repr(d)) for d in mesh_devs)
+    plan_tag = hashlib.sha256(f"{plan!r}|{dev_ids!r}".encode()).hexdigest()
     op = pallas.jax_op(
-        f"pallas::subgroup_all_gather_2d_tp{n}",
+        f"pallas::subgroup_all_gather_2d_tp{n}_{plan_tag}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,),

@@ -518,3 +518,47 @@ def test_build_single_rank_mesh_declines_non_single_rank(
             parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
         )
         assert ep.build_single_rank_mesh() is None
+
+
+def test_ensure_gathered_device_coords_always_gathers_and_caches(monkeypatch):
+    """When TPU_PALLAS_3D_REAL_COORDS=1, every rank enters all_gather_object."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    monkeypatch.setattr(ep, "_GATHERED_DEVICE_COORDS", {})
+    gda_mock = Mock(return_value=[])
+    monkeypatch.setattr(tpu_distributed, "global_device_attributes", gda_mock)
+    monkeypatch.setattr(tpu_distributed, "global_device_id", lambda: 10)
+    monkeypatch.setattr(tpu_distributed, "local_device_coords", lambda: (0, 1, 0))
+
+    gather_calls = []
+
+    def _fake_all_gather(dst, item, group=None):
+        gather_calls.append((item, group))
+        dst[0] = (10, (0, 1, 0))
+        dst[1] = (20, (1, 1, 0))
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather)
+    fake_group = SimpleNamespace(world_size=2, cpu_group="cpu_grp")
+
+    # Disabled: does not gather and leaves cache empty (canonical fallback).
+    monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "0")
+    ep._ensure_gathered_device_coords(fake_group, (10, 20))
+    assert gather_calls == []
+    assert ep.get_gathered_device_coords() == {}
+
+    # Enabled: enters all_gather_object unconditionally and populates cache.
+    monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "1")
+    ep._ensure_gathered_device_coords(fake_group, (10, 20))
+    assert gather_calls == [((10, (0, 1, 0)), "cpu_grp")]
+    assert ep.get_gathered_device_coords() == {10: (0, 1, 0), 20: (1, 1, 0)}
+    gda_mock.assert_not_called()
+
+
+@pytest.mark.tpu_test
+def test_lookup_global_device_coords_real_tpu():
+    """Verify pinned torch_tpu exposes 3D coords for every local JAX TPU id."""
+    devs = jax.devices("tpu")
+    ids = [int(d.id) for d in devs]
+    coords = ep.lookup_global_device_coords(ids)
+    assert set(coords) == set(ids)
+    assert all(len(c) == 3 for c in coords.values())
