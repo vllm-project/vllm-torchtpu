@@ -474,6 +474,10 @@ class DeviceDecodeController:
         thinking_budget = r._thinking_budget
         if thinking_budget and not thinking_budget.requests.keys().isdisjoint(req_ids):
             return UNSUPPORTED_SAMPLING
+        # The stock sampler forces trace_decode_token_ids; the head does not.
+        trace_replay = r._trace_replay
+        if trace_replay is not None and trace_replay.active_in(req_ids):
+            return UNSUPPORTED_SAMPLING
         if scheduler_output.scheduled_encoder_inputs:
             return ENCODER_OR_KV
         if scheduler_output.kv_connector_metadata is not None:

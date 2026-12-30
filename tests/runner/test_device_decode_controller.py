@@ -62,6 +62,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import DeviceDecodeInvariantError
+from vllm_torchtpu.runner.trace_replay import TraceReplayTracker
 
 
 def test_the_flag_creates_the_controller(monkeypatch):
@@ -569,6 +570,43 @@ def test_a_thinking_budget_request_runs_on_the_stock_path(
     assert counters["device_steps"] == 7, counters
 
 
+def _track_traces(runner) -> None:
+    """The runner's trace replay tracker, as __init__ builds it with
+    enable_trace_replay."""
+    runner._trace_replay = TraceReplayTracker(
+        max_num_reqs=runner.max_num_reqs,
+        device=runner.device,
+        upload=lambda key, host: runner._upload_unless_unchanged(
+            key, host, non_blocking=False
+        ),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_a_trace_replay_request_runs_on_the_stock_path(monkeypatch, async_scheduling):
+    """The stock sampler forces a request's trace_decode_token_ids and the
+    head does not: while a request with a trace is in the batch, its steps run
+    on the stock path, so it returns its trace. Once it finishes, the batch
+    decodes on the device again."""
+    trace = [11, 22, 33, 44, 55]
+    device = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    stock = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    monkeypatch.setattr(stock.controller, "try_execute", lambda *_args: False)
+    for engine in (device, stock):
+        _track_traces(engine.runner)
+        engine.add("p", 4, temperature=0.8)
+        # vLLM caps max_tokens at the trace's length.
+        engine.add(
+            "t", 3, temperature=0.8, max_tokens=len(trace), trace_decode_token_ids=trace
+        )
+        engine.run_until_done()
+    assert device.tokens == stock.tokens
+    assert device.tokens["t"] == [trace]
+    counters = device.controller.counters()
+    assert counters["unsupported_sampling"] == 4, counters
+    assert counters["device_steps"] == 7, counters
+
+
 def test_a_step_without_compiled_programs_runs_on_the_stock_path(monkeypatch):
     engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
     engine.add("a", 5, temperature=0.8)
@@ -812,6 +850,23 @@ def test_a_device_step_reads_no_stale_stock_host_inputs(monkeypatch):
         raise AssertionError("requests left after 60 steps")
     assert device.tokens == stock.tokens
     assert device.controller.counters()["device_steps"] >= 8
+
+
+def test_a_device_step_hands_its_request_count_to_the_padding_mask(monkeypatch):
+    """A device step records one token per request for the MoE padding mask
+    (`_token_padding_update`), not the count the last stock step left: here
+    a prefill of 8 tokens, then a device step of 2 requests."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner = engine.runner
+    runner._token_padding_state = SimpleNamespace(update=MagicMock())
+    engine.add("a", 5, temperature=0.8)
+    engine.add("b", 3, temperature=0.8)
+    engine.run(2)
+    assert engine.controller.counters()["device_steps"] == 1
+    shape = DecodeShape.for_batch(runner, 2)
+    calls = [c.args for c in runner._token_padding_state.update.call_args_list]
+    # The prefill's 8 tokens in the 16-token bucket, then the device step's.
+    assert calls == [(8, 16), (2, shape.num_tokens_padded)]
 
 
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
