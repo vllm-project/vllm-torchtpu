@@ -38,11 +38,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.distributed.tpu_test_utils import (
-    launch_torchrun_workers,
-    torchrun_worker_env_in_child,
-)
-
 pytestmark = [pytest.mark.multichip, pytest.mark.spawns_tpu_workers]
 
 WORLD_SIZE = 8
@@ -367,6 +362,11 @@ def assert_merge_results(results: list[dict]) -> None:
 
 
 def test_gqa_packed_a2a_merge_on_real_collectives(tmp_path):
+    from tests.distributed.tpu_test_utils import (
+        launch_torchrun_workers,
+        torchrun_worker_env_in_child,
+    )
+
     result_dir = tmp_path / "dcp_gqa_merge"
     result_dir.mkdir()
     env = torchrun_worker_env_in_child(WORLD_SIZE, tmp_path)
