@@ -354,6 +354,8 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
         return deepseek_v4_mhc_op.MHCGatedOps(pre=_pre, fused=_fused, post=None)
 
     monkeypatch.setattr(deepseek_v4_mhc_op, "get_mhc_gated_ops", _get_mhc_gated_ops)
+    # No TP group here; the row-chunked reduce seam is covered by its own tests.
+    monkeypatch.setattr(glm5_next_model, "ep_group_is_tp_group", lambda: False)
     residual = torch.randn(5, 4, 8, dtype=torch.bfloat16)
 
     assert hc.pre(residual) == ("post0", "comb0", "normed0")
@@ -363,7 +365,10 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
     assert (post, comb, normed) == ("post0+", "comb0+", "normed1")
 
     assert built == [
-        ((1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5), {"operands_in_hbm": follows_moe})
+        (
+            (1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5),
+            {"reduce_fused": False, "operands_in_hbm": follows_moe},
+        )
     ]
     want = (hc.fn_hi, hc.fn_mid, hc.fn_lo, hc.gate_table, hc.sublayer_norm_weight)
     for weights in calls:

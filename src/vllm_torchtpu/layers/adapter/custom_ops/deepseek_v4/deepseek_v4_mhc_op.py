@@ -535,7 +535,9 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
     """``fused`` on the TP all-reduce of `x`, reduced inside the op in row
     chunks, each chunk's seam beside the next chunk's reduction
     (`distributed/row_chunked_all_reduce.py`). Runs over the EP mesh, so the
-    EP group must be the TP group."""
+    EP group must be the TP group. Takes no `operands_in_hbm`: it runs only
+    on steps of at least two 256-row chunks, never on the decode seams that
+    flag is for."""
     mesh = build_ep_mesh()  # collective: every rank builds the op or none does
     if mesh is None or not ep_group_is_tp_group():
         raise ValueError(
