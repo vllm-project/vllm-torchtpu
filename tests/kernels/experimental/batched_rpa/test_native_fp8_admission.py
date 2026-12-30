@@ -32,7 +32,7 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     on_chip,
     rpa_kernel_dots,
 )
