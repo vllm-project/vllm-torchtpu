@@ -44,6 +44,47 @@ NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
 # waited just before its first token, so compute starts after the first piece
 # (decode chunks run one grid step; larger ones also prefetch the next batch).
 NOPE_BKV_DMA_PIECES = 4
+# NoPE-only chunks of at most this many tokens (decode, as the mHC decode
+# seams) declare the VMEM they need and a cost estimate instead of the default
+# budget, which is more than the core has: XLA's memory-space assignment can
+# then keep the weights of the projections after the attention (W_UV, o_proj)
+# in VMEM across the call instead of reading them from HBM. See
+# `_decode_nope_vmem_and_cost`.
+SMALL_CHUNK_VMEM_TOKENS = 64
+
+
+def _decode_nope_vmem_and_cost(
+    scratch_shapes: list[Any],
+    *,
+    chunk_size: int,
+    num_q_heads: int,
+    topk: int,
+    head_dim: int,
+    kv_row_bytes: int,
+    q_row_bytes: int,
+) -> tuple[int, pl.CostEstimate]:
+    """(VMEM to declare, cost estimate) of a decode NoPE attention call.
+
+    The declared VMEM is the scratch plus what the kernel body keeps live per
+    token: the unpacked gathered keys of the current and the previous token
+    (``kv_row_bytes`` each) and their f32 ``[num_q_heads, topk]`` scores,
+    probabilities and exponentials, plus 512 KiB. On tpu7x at 16-64 tokens the
+    least margin that compiled was 2.5 MiB at 8 heads and 3 MiB at 32 heads
+    (topk 2176), against 3.0 and 4.2 MiB from this rule.
+    """
+    scratch = sum(
+        int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
+        for s in scratch_shapes
+        if s.memory_space == pltpu.VMEM
+    )
+    live = 2 * kv_row_bytes + 2 * 3 * num_q_heads * topk * 4 + 512 * 1024
+    # Gathered keys in, queries in and outputs out; QK and PV matmuls.
+    cost = pl.CostEstimate(
+        flops=4 * chunk_size * num_q_heads * topk * head_dim,
+        transcendentals=chunk_size * num_q_heads * topk,
+        bytes_accessed=chunk_size * (kv_row_bytes + 2 * q_row_bytes),
+    )
+    return scratch + live, cost
 
 
 def cdiv(a, b):
@@ -1869,6 +1910,26 @@ def sparse_attention_chunk(
                 pltpu.VMEM((2, batch_size, num_q_heads, q_pe.shape[-1]), q_pe.dtype)
             )
 
+        declared_vmem, cost_estimate = vmem_limit_bytes, None
+        if (
+            nope_only
+            and chunk_size <= SMALL_CHUNK_VMEM_TOKENS
+            and not return_lse
+            and capped_windows is None
+        ):
+            need, cost_estimate = _decode_nope_vmem_and_cost(
+                scratch_shapes,
+                chunk_size=chunk_size,
+                num_q_heads=num_q_heads,
+                topk=topk,
+                head_dim=head_dim,
+                kv_row_bytes=cache_kv_nope.size
+                // cache_kv_nope.shape[0]
+                * cache_kv_nope.dtype.itemsize,
+                q_row_bytes=num_q_heads * q.shape[-1] * q.dtype.itemsize,
+            )
+            declared_vmem = min(vmem_limit_bytes, need)
+
         bounds = [start_seq_idx, end_seq_idx]
         if preserve_suffix:
             bounds.append(token_end)
@@ -1919,9 +1980,10 @@ def sparse_attention_chunk(
                 ),
                 compiler_params=pltpu.CompilerParams(
                     dimension_semantics=("arbitrary",),
-                    vmem_limit_bytes=vmem_limit_bytes,
+                    vmem_limit_bytes=declared_vmem,
                     disable_bounds_checks=True,
                 ),
+                cost_estimate=cost_estimate,
                 out_shape=(
                     [
                         jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),

@@ -29,7 +29,10 @@ import pytest
 from jax._src import tpu_info as src_tpu_info
 from jax._src.pallas.mosaic import tpu_info
 from jax.experimental import pallas as pl
+from jax.experimental import topologies
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
@@ -171,6 +174,64 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(
     # The skip only serves the DMA ring.
     assert ("_skip" in mlir) == (skip and ring_slots > 0)
     assert "MLA-sparsecore-p_nope" in mlir
+
+
+@pytest.mark.parametrize("chunk,decode", [(16, True), (64, True), (256, False)])
+def test_nope_only_decode_chunks_declare_their_cost(chunk, decode):
+    # Decode chunks carry a cost estimate (and right-sized VMEM) so XLA can
+    # prefetch the next projections' weights across the call; larger ones not.
+    def attend(q, nope, topk, pages, cu_q_lens, distribution):
+        return sparse_kernel.sparse_ragged_paged_attention(
+            q,
+            nope,
+            None,
+            topk,
+            pages,
+            cu_q_lens,
+            distribution,
+            sm_scale=0.0625,
+            cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk,
+        )
+
+    mlir = _export(attend, *_seq_inputs(chunk))
+    assert ("cost_estimate" in mlir) == decode
+
+
+@pytest.mark.parametrize("heads", (8, 16, 32))  # per device at TP8, TP4, TP2
+@pytest.mark.parametrize("tokens,chunk", [(16, 16), (32, 16), (64, 64)])
+def test_nope_only_decode_vmem_compiles(heads, tokens, chunk):
+    # The declared VMEM of decode chunks must hold what Mosaic allocates:
+    # compile for tpu7x without a chip, as the warm-up would.
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    rep = NamedSharding(Mesh(topo.devices[:1], ("x",)), P())
+    shapes = (
+        ((tokens, heads, 512), jnp.bfloat16),
+        ((PAGES, PAGE_SIZE, 128), jnp.uint32),
+        ((tokens, GLM_TOPK), jnp.int32),
+        ((4 * PAGES,), jnp.int32),
+        ((5,), jnp.int32),
+        ((3,), jnp.int32),
+    )
+    args = [jax.ShapeDtypeStruct(s, d, sharding=rep) for s, d in shapes]
+
+    def attend(q, nope, topk, pages, cu_q_lens, distribution):
+        return sparse_kernel.sparse_ragged_paged_attention(
+            q,
+            nope,
+            None,
+            topk,
+            pages,
+            cu_q_lens,
+            distribution,
+            sm_scale=0.0625,
+            cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk,
+        )
+
+    with jax.set_mesh(rep.mesh):
+        hlo = jax.jit(attend).lower(*args).compile().as_text()
+    assert "MLA-sparsecore-p_nope" in hlo
 
 
 @pytest.mark.parametrize("chunk", (256, 2048))
