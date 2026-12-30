@@ -731,12 +731,22 @@ def test_assign_row_splits_preserves_color_orders_when_weight_drops(
             },
             id="wave_ack_direct_vmem",
         ),
+        pytest.param(
+            {
+                "wave_ack_override": True,
+                "wave_ack_db_override": True,
+                "wave_ack_early_store_override": True,
+                "wave_ack_rd_override": 2,
+            },
+            id="wave_ack_db_early_rd2",
+        ),
     ],
 )
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.int8])
 def test_pallas_3d_all_gather_interpret_matches_lax(
     path_kwargs: dict[str, object],
     dtype: jnp.dtype,
+    monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> None:
     """Execute each VMEM/direct 3D AG kernel body via Pallas CPU interpreter.
@@ -752,7 +762,9 @@ def test_pallas_3d_all_gather_interpret_matches_lax(
     assert plan is not None
     mesh = Mesh(np.array(devs), ("ep",))
     rng = np.random.default_rng(42)
-    m_loc, k = 192, 128
+    # m_loc=384 gives iters=2 per color (mb_rows=64, 128 rows/color) so
+    # mi=1 exercises _neighbor_wave_sync() and the double-buffered pipeline.
+    m_loc, k = 384, 128
     if dtype == jnp.int8:
         raw = rng.integers(-64, 64, size=(8 * m_loc, k), dtype=np.int8)
     else:
@@ -769,6 +781,8 @@ def test_pallas_3d_all_gather_interpret_matches_lax(
             )
         )(x)
     )
+    fallback_spy = Mock(side_effect=AssertionError("unexpected jax.lax.all_gather"))
+    monkeypatch.setattr(jax.lax, "all_gather", fallback_spy)
     got = np.asarray(
         jax.jit(
             jax.shard_map(
@@ -786,6 +800,7 @@ def test_pallas_3d_all_gather_interpret_matches_lax(
             )
         )(x)
     )
+    fallback_spy.assert_not_called()
     assert np.array_equal(got, ref)
 
 
@@ -805,9 +820,26 @@ def test_build_ag3d_wave_dispatch_plan_causal_and_bounded(
     actions = pag.build_ag3d_wave_dispatch_plan(
         extents, plan.orders, ring_depth=ring_depth, max_group=max_group
     )
+    # Build the complete expected stage/key map per color from orders/extents.
+    stage_keys: list[list[set[tuple[int, int, int, int]]]] = []
+    expected_all: set[tuple[int, int, int, int]] = set()
+    for c, order in enumerate(plan.orders):
+        c_stages: list[set[tuple[int, int, int, int]]] = []
+        held = 1
+        for p, d in enumerate(order):
+            offsets = list(range(0, held, max_group))
+            for s in range(extents[d] - 1):
+                keys = {(c, p, s, g_off) for g_off in offsets}
+                c_stages.append(keys)
+                expected_all.update(keys)
+            held *= extents[d]
+        stage_keys.append(c_stages)
+
     inflight: dict[tuple[int, int, int, int], tuple[int, int, int]] = {}
     axis_inflight = [0, 0, 0]
-    color_phase_done = [set() for _ in plan.orders]
+    drained_by_color: list[set[tuple[int, int, int, int]]] = [
+        set() for _ in plan.orders
+    ]
     completed = []
     for kind, op in actions:
         assert 0 <= op.buf < ring_depth
@@ -815,10 +847,11 @@ def test_build_ag3d_wave_dispatch_plan_causal_and_bounded(
         key = (op.color, op.phase, op.step, op.g_off)
         if kind == "start":
             assert key not in inflight
-            if op.phase > 0:
-                prev_d = plan.orders[op.color][op.phase - 1]
-                assert len(color_phase_done[op.color]) >= op.phase or (
-                    extents[prev_d] == 1
+            for prev_stage in stage_keys[op.color]:
+                if key in prev_stage:
+                    break
+                assert prev_stage <= drained_by_color[op.color], (
+                    f"started {key} before earlier stage {prev_stage} drained"
                 )
             axis_inflight[op.axis] += 1
             assert axis_inflight[op.axis] <= ring_depth
@@ -828,11 +861,12 @@ def test_build_ag3d_wave_dispatch_plan_causal_and_bounded(
             assert key in inflight
             del inflight[key]
             axis_inflight[op.axis] -= 1
-            color_phase_done[op.color].add((op.phase, op.step, op.g_off))
+            drained_by_color[op.color].add(key)
             completed.append(key)
     assert not inflight
     assert axis_inflight == [0, 0, 0]
-    assert len(completed) == len(set(completed)) > 0
+    assert len(completed) == len(expected_all)
+    assert set(completed) == expected_all
 
 
 def test_resolve_mesh_device_coords_real_coords_and_errors(
@@ -949,6 +983,7 @@ def test_build_pallas_3d_all_gather_op_cache_and_rank_agreement(
     op2 = pag.build_pallas_3d_all_gather_op(mesh, "ep")
     assert op2 is not op1
     assert len(created) == 2
+    assert created[0] != created[1]
 
     monkeypatch.setattr(hrs, "agreed_refusal_reason", lambda _r: "ranks disagree")
     assert pag.build_pallas_3d_all_gather_op(mesh, "ep") is None

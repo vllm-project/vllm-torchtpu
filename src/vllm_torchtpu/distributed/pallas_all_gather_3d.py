@@ -33,8 +33,8 @@ row slices of ``out_ref[rank, r0:r1, :]`` so ``out_ref.reshape(N * M_loc, K)``
 returns exact rank order with zero copy and zero transpose.
 """
 
+import hashlib
 import itertools
-import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -2543,12 +2543,9 @@ def resolve_mesh_device_coords(
 
     enabled = force
     if not enabled:
-        try:
-            from vllm_torchtpu import envs
+        from vllm_torchtpu import envs
 
-            enabled = bool(envs.TPU_PALLAS_3D_REAL_COORDS)
-        except Exception:  # noqa: BLE001
-            enabled = False
+        enabled = bool(envs.TPU_PALLAS_3D_REAL_COORDS)
     if not enabled:
         return [None] * n, "disabled_no_coords"
 
@@ -2638,9 +2635,12 @@ def build_pallas_3d_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     def fn(x: jax.Array) -> jax.Array:
         return sharded_ag(x)
 
-    plan_tag = zlib.crc32(plan.summary.encode("utf-8")) & 0xFFFF
+    mesh_raw = getattr(mesh, "devices", ())
+    mesh_devs = list(mesh_raw.flat) if hasattr(mesh_raw, "flat") else list(mesh_raw)
+    dev_ids = tuple(getattr(d, "id", repr(d)) for d in mesh_devs)
+    plan_tag = hashlib.sha256(f"{plan!r}|{dev_ids!r}".encode()).hexdigest()
     op = pallas.jax_op(
-        f"pallas::subgroup_all_gather_3d_tp{n}_{plan_tag:04x}",
+        f"pallas::subgroup_all_gather_3d_tp{n}_{plan_tag}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,),

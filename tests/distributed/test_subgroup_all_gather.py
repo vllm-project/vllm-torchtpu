@@ -206,13 +206,12 @@ def test_maybe_subgroup_all_gather_dim0_torch_compile_dynamic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Under dynamic torch.compile, keep token guards symbolic and skip aux."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
     from vllm_torchtpu.compilation import shape_variants
 
-    called_shapes: list[tuple[int, ...]] = []
-
     def _fake_op(x: torch.Tensor) -> torch.Tensor:
-        called_shapes.append(tuple(x.shape))
-        return x.repeat(16, 1)
+        return x.repeat(16, 1) + 1.0
 
     group = SimpleNamespace(
         world_size=16,
@@ -225,35 +224,45 @@ def test_maybe_subgroup_all_gather_dim0_torch_compile_dynamic(
         min_gathered_bytes=16 * 1024 * 1024,
     )
     try:
-        # 1) Auxiliary compile (can_branch_on_token_count=False) must not
-        # concretize x.numel() or route to _subgroup_ag_op.
+        # 1) Auxiliary compile (can_branch_on_token_count=False) must keep
+        # a single dynamic frame and never route to _subgroup_ag_op.
         monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
+        aux_counter = CompileCounterWithBackend("eager")
         compiled_aux = torch.compile(
             lambda x: sag.tp_all_gather_dim0(x, group),
-            backend="eager",
+            backend=aux_counter,
             dynamic=True,
             fullgraph=True,
         )
-        out_aux = compiled_aux(torch.zeros((512, 8192), dtype=torch.bfloat16))
-        assert out_aux.shape == (16 * 512, 8192)
-        assert called_shapes == []
+        out_aux1 = compiled_aux(torch.zeros((512, 8192), dtype=torch.bfloat16))
+        out_aux2 = compiled_aux(torch.zeros((640, 8192), dtype=torch.bfloat16))
+        assert out_aux1.shape == (16 * 512, 8192)
+        assert out_aux2.shape == (16 * 640, 8192)
+        assert bool((out_aux1 == 0).all())
+        assert bool((out_aux2 == 0).all())
+        assert aux_counter.frame_count == 1
 
         # 2) Main model compile (can_branch_on_token_count=True) compiles once
-        # with symbolic token guards and handles multiple token counts.
+        # across dynamic token counts above threshold without concretizing.
         monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+        main_counter = CompileCounterWithBackend("eager")
         compiled_main = torch.compile(
             lambda x: sag.tp_all_gather_dim0(x, group),
-            backend="eager",
+            backend=main_counter,
             dynamic=True,
             fullgraph=True,
         )
         out_big = compiled_main(torch.zeros((512, 8192), dtype=torch.bfloat16))
         out_big2 = compiled_main(torch.zeros((640, 8192), dtype=torch.bfloat16))
-        out_small = compiled_main(torch.zeros((32, 8192), dtype=torch.bfloat16))
         assert out_big.shape == (16 * 512, 8192)
         assert out_big2.shape == (16 * 640, 8192)
+        assert bool((out_big == 1).all())
+        assert bool((out_big2 == 1).all())
+        assert main_counter.frame_count == 1
+
+        out_small = compiled_main(torch.zeros((32, 8192), dtype=torch.bfloat16))
         assert out_small.shape == (16 * 32, 8192)
-        assert called_shapes == [(512, 8192), (640, 8192)]
+        assert bool((out_small == 0).all())
     finally:
         sag.set_subgroup_ag_op(None)
 
@@ -298,6 +307,7 @@ def test_build_subgroup_all_gather_op_cache_and_rank_agreement(
     op2 = sag.build_subgroup_all_gather_op(mesh, "ep")
     assert op2 is not op1
     assert len(created) == 2
+    assert created[0] != created[1]
 
     monkeypatch.setattr(hrs, "agreed_refusal_reason", lambda _r: "ranks disagree")
     assert sag.build_subgroup_all_gather_op(mesh, "ep") is None

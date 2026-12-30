@@ -25,8 +25,8 @@ and emit 2DAllGather across both x and y links while returning exact
 rank-ordered ``[16 * M_loc, K]`` without a transpose.
 """
 
+import hashlib
 import logging
-import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -282,9 +282,12 @@ def build_subgroup_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     def fn(x: jax.Array) -> jax.Array:
         return sharded_ag(x)
 
-    plan_tag = zlib.crc32(plan.summary.encode("utf-8")) & 0xFFFF
+    mesh_raw = getattr(mesh, "devices", ())
+    mesh_devs = list(mesh_raw.flat) if hasattr(mesh_raw, "flat") else list(mesh_raw)
+    dev_ids = tuple(getattr(d, "id", repr(d)) for d in mesh_devs)
+    plan_tag = hashlib.sha256(f"{plan!r}|{dev_ids!r}".encode()).hexdigest()
     op = pallas.jax_op(
-        f"pallas::subgroup_all_gather_2d_tp{n}_{plan_tag:04x}",
+        f"pallas::subgroup_all_gather_2d_tp{n}_{plan_tag}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,),
