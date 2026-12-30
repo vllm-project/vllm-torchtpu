@@ -2584,8 +2584,9 @@ def test_pooled_gdn_ops_read_seq_along_lane_from_cache_config_without_env(
         ):
             attn = VllmGatedDeltaNetAttention()
             assert attn._seq_along_lane_pool is expected_seq_along_lane
-            # The shared-op key ends with (..., seq_along_lane, kernel_module).
-            assert captured_wrapped["pooled_key"][-2] is expected_seq_along_lane
+            # The shared-op key ends with
+            # (..., seq_along_lane, kernel_module, kernel_options).
+            assert captured_wrapped["pooled_key"][-3] is expected_seq_along_lane
             captured_wrapped["pooled"](*([MagicMock()] * 12))
             captured_wrapped["pcp"](*([MagicMock()] * 14))
 
