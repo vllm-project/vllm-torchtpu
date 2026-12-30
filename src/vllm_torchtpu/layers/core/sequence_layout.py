@@ -102,6 +102,36 @@ class SequenceLayoutPlan:
             return None
         return packed_index - local_start
 
+    def local_indices_for_request_major_tokens(
+        self, request_major_indices: np.ndarray
+    ) -> np.ndarray:
+        """`local_index_for_request_major_token` over an array of indices.
+
+        Tokens that belong to another rank's slice map to -1.
+        """
+        packed = np.asarray(request_major_indices, dtype=np.int64)
+        token_index_remap = self._request_major_to_packed_token_indices
+        if token_index_remap is not None:
+            packed = token_index_remap[packed].astype(np.int64)
+        if self.token_slice.step not in (None, 1):
+            raise RuntimeError(
+                "SequenceLayoutPlan only supports contiguous "
+                "token slices for local index mapping."
+            )
+        if self.token_slice.stop is None:
+            raise RuntimeError(
+                "SequenceLayoutPlan requires a finite "
+                "token_slice stop for local index mapping."
+            )
+        local_start = int(self.token_slice.start or 0)
+        local_end = int(self.token_slice.stop)
+        if packed.size == 0 or (
+            local_start <= packed.min() and packed.max() < local_end
+        ):
+            return packed - local_start
+        inside = (packed >= local_start) & (packed < local_end)
+        return np.where(inside, packed - local_start, -1)
+
     def localize_token_tensor_and_gather_indices(
         self,
         request_major_token_tensor: torch.Tensor,
