@@ -761,7 +761,7 @@ class TestPooledPrefillCheckpoint:
             **kernel_kwargs,
         )
 
-    def _check_off_grid_export(
+    def _check_checkpoint_export(
         self,
         runs,
         state_block,
@@ -770,11 +770,12 @@ class TestPooledPrefillCheckpoint:
         not_ckpt=(),
         ssm_dtype=jnp.float32,
     ):
-        """Checks an export whose row is off the tile grid. `runs` holds the
-        checkpoint run, the run without a checkpoint and the reference run,
-        each as (pool, out). The checkpoint block matches the reference byte
-        for byte, and the rest of the run stays within tolerance of the run
-        without a checkpoint, whose tile schedule does not split there."""
+        """Checks a checkpoint export. `runs` holds the checkpoint run, the
+        run without a checkpoint and the reference run, each as (pool, out).
+        The checkpoint block matches the reference byte for byte. The rest of
+        the run stays within tolerance of the run without a checkpoint, a
+        tolerance that covers an off-grid checkpoint row splitting the tile
+        schedule."""
         (pool_ckpt, out_ckpt), (pool_plain, out_plain), (pool_split, _) = runs
         read = functools.partial(_read_states, ssm_dtype=ssm_dtype)
         np.testing.assert_array_equal(
@@ -934,7 +935,7 @@ class TestPooledPrefillCheckpoint:
                 pool, inputs, 0, offset, ckpt_block, mixed_tile_size=mixed_tile_size
             ),
         )
-        self._check_off_grid_export(runs, state_block, ckpt_block)
+        self._check_checkpoint_export(runs, state_block, ckpt_block)
 
     def test_resume_from_checkpoint_continues_the_sequence(self):
         """A prefix-cache hit on the checkpoint resumes like a real split."""
@@ -1027,7 +1028,7 @@ class TestPooledPrefillCheckpoint:
                 ssm_dtype=ssm_dtype,
             ),
         )
-        self._check_off_grid_export(
+        self._check_checkpoint_export(
             runs, state_block, ckpt_block, not_ckpt=(ssm0,), ssm_dtype=ssm_dtype
         )
 
