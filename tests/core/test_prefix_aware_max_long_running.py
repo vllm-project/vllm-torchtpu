@@ -1519,3 +1519,43 @@ def test_srpf_holds_a_long_prefill_to_one_share_per_step(
     # Beside it, the medium prompt takes its share and then the rest.
     assert steps[2] == {"medium": STEP_BUDGET // 2, "giant": STEP_BUDGET // 2}
     assert trace.computed == {"giant": 100_000, "medium": 10_000}
+
+
+def test_srpf_long_slots_admit_a_shorter_long_prompt_and_run_it_first(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SRPF_LONG_SLOTS", "2")
+    sched = _make_srpf_scheduler(model_dir, monkeypatch, srpf_chunk=0)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 200_000))],
+        2: [_make_request("mid", _prompt(2, 40_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    steps = trace.step_schedules
+    assert steps[1] == {"giant": STEP_BUDGET // 2}
+    # The 40K prompt has fewer tokens left than the giant's remainder: it is
+    # admitted into the second long slot and takes the long share alone.
+    assert steps[2] == {"mid": STEP_BUDGET // 2}
+    assert trace.first_token_step["mid"] < trace.first_token_step["giant"]
+    assert trace.computed == {"giant": 200_000, "mid": 40_000}
+
+
+def test_srpf_without_long_slots_holds_a_shorter_long_prompt(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_srpf_scheduler(model_dir, monkeypatch, srpf_chunk=0)
+    arrivals = {
+        0: [_make_request("giant", _prompt(1, 200_000))],
+        2: [_make_request("mid", _prompt(2, 40_000))],
+    }
+    trace = _run_pipelined(sched, arrivals)
+    assert trace.step_schedules[2] == {"giant": STEP_BUDGET // 2}
+    assert trace.first_token_step["giant"] < trace.first_token_step["mid"]
+
+
+def test_srpf_long_slots_refuse_no_room_above_the_long_cap(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SRPF_LONG_SLOTS", "1")
+    with pytest.raises(NotImplementedError, match="SRPF_LONG_SLOTS"):
+        _make_srpf_scheduler(model_dir, monkeypatch)

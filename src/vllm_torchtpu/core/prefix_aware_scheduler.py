@@ -146,6 +146,18 @@ The long-prefill cap keeps its slots, and every request computes the same
 tokens; only which requests a step's tokens go to, and how many a step holds
 beside long prefills, change.
 
+With TPU_PREFIX_AWARE_SRPF_LONG_SLOTS above TPU_PREFIX_AWARE_MAX_LONG_RUNNING,
+SRPF also orders the long prefills (more than TPU_PREFIX_AWARE_LONG_TOKENS
+left): only the TPU_PREFIX_AWARE_MAX_LONG_RUNNING of them with the fewest
+tokens left take a share of the step, and once every long slot is taken the
+waiting long prompt with the fewest uncached tokens is admitted beside the
+running ones when it has fewer tokens left than each of them, while fewer
+than TPU_PREFIX_AWARE_SRPF_LONG_SLOTS long prefills hold KV blocks. A
+medium-long prompt then no longer waits for the whole prefill of a much longer
+one admitted before it; the longer one keeps its KV blocks and resumes after
+it. A paused long prefill does not age: under a steady stream of shorter long
+prompts it waits, holding its blocks and sequence slot.
+
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
     VLLM_TPU_FOLLOW_SHARED_PREFIX=1 (optional)
@@ -162,6 +174,7 @@ Enable with:
     XCLIMB_PREFIX_AWARE_LONG_SRPT_WEIGHT=0.75 (optional, with LONG_SRPT)
     TPU_PREFIX_AWARE_SRPF=1 (optional, without short prompts first)
     TPU_PREFIX_AWARE_SRPF_CHUNK=0 (optional, with SRPF)
+    TPU_PREFIX_AWARE_SRPF_LONG_SLOTS=3 (optional, with SRPF and MAX_LONG_RUNNING)
 """
 
 import enum
@@ -409,6 +422,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self.srpf_chunk = (
             envs.TPU_PREFIX_AWARE_SRPF_CHUNK or self.max_num_scheduled_tokens // 2
         )
+        self.srpf_long_slots = envs.TPU_PREFIX_AWARE_SRPF_LONG_SLOTS
         self._srpf_caps = None
 
         if self.shorts_take_oldest_chunk and self.short_prompt_tokens is None:
@@ -447,6 +461,13 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
                 "TPU_PREFIX_AWARE_SHORT_PROMPTS=off, and neither "
                 "XCLIMB_PREFIX_AWARE_LONG_SRPT nor "
                 "XCLIMB_PREFIX_AWARE_SRPT_BYPASS_MAX_TOKENS."
+            )
+        if self.srpf_long_slots and not (
+            self.srpf and 0 < self.max_long_running < self.srpf_long_slots
+        ):
+            raise NotImplementedError(
+                "TPU_PREFIX_AWARE_SRPF_LONG_SLOTS needs TPU_PREFIX_AWARE_SRPF and "
+                "TPU_PREFIX_AWARE_MAX_LONG_RUNNING >= 1 below it."
             )
         if self.policy != SchedulingPolicy.FCFS and (
             self.short_prompt_tokens is not None
@@ -507,7 +528,10 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             f"{self.long_srpt_slots} slots, weight {self.long_srpt_weight:g}"
             if self.long_srpt
             else "off",
-            f"up to {self.srpf_chunk} tokens per request" if self.srpf else "off",
+            f"up to {self.srpf_chunk} tokens per request"
+            + (f", {self.srpf_long_slots} long slots" if self.srpf_long_slots else "")
+            if self.srpf
+            else "off",
         )
 
     def _short_prompt_limit(self) -> int:
@@ -1408,6 +1432,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         if not self._srpf_running_only:
             order += self._srpf_waiting_candidates()
         order.sort(key=lambda item: (item[0], item[1], item[2].arrival_time))
+        if self.srpf_long_slots:
+            # The long lanes go to the long prefills with the fewest tokens left.
+            longs = [item for item in order if item[0] > self.long_prefill_tokens]
+            paused = {id(item[2]) for item in longs[self.max_long_running :]}
+            order = [item for item in order if id(item[2]) not in paused]
         caps = {r.request_id: 0 for r in running}
         carriers = [r for r in running if r.request_id in self._carriers]
         for left, request in chain(
@@ -1429,6 +1458,28 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._srpf_planned_waiting = frozenset(
             caps.keys() - {r.request_id for r in running}
         )
+
+    def _srpf_long_preemptor(self, running_long: list[Request]) -> Request | None:
+        """The waiting long prompt admitted beside the running long prefills:
+        the one with the fewest uncached tokens, when fewer than
+        ``srpf_long_slots`` long prefills run, every long slot is taken, and it
+        has fewer tokens left than each of them."""
+        if not self.max_long_running <= len(running_long) < self.srpf_long_slots:
+            return None
+        if self._free_sequence_slots() <= 0:
+            return None
+        best: tuple[int, Request] | None = None
+        waiting = chain(self.skipped_waiting, islice(self.waiting, self.WINDOW))
+        for request in waiting:
+            uncached = self._uncached_prompt_waiting_tokens(request)
+            if uncached is None or uncached <= self.long_prefill_tokens:
+                continue
+            if best is None or uncached < best[0]:
+                best = (uncached, request)
+        if best is None:
+            return None
+        least_left = min(r.num_tokens - r.num_computed_tokens for r in running_long)
+        return best[1] if best[0] < least_left else None
 
     def _srpf_waiting_candidates(self) -> list[tuple[int, int, Request]]:
         """``(tokens left, 1, request)`` of the waiting prompts this step can
@@ -1837,6 +1888,12 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._share_long_budget(admit)
             if admit is not None:
                 srpt_admit_id = self._srpt_pending_admit_id = admit[0].request_id
+                suppress_extra_long = True
+
+        if self.srpf_long_slots and not defer_prefills and srpt_admit_id is None:
+            admit = self._srpf_long_preemptor(running_long)
+            if admit is not None:
+                srpt_admit_id = admit.request_id
                 suppress_extra_long = True
 
         allowed = max(self.max_long_running - len(running_long), 0)
