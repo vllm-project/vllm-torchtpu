@@ -145,6 +145,8 @@ def _pallas_rpa_kernel_dcp(
         attention_scope=attention_scope,
         decode_query_size=decode_query_size,
         return_lse=True,
+        # The metadata rule for unreached LSE rows assumes no window.
+        init_lse=sliding_window is not None,
         compact_lse=compact_lse,
         out_dtype=out_dtype,
         kv_layout=kv_layout,

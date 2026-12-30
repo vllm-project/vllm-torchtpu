@@ -89,7 +89,11 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
         assert load_eqn.primitive.name == "get"
         assert load_eqn.invars[0].aval.shape == (1,)
 
-        false_branch, true_branch = conds[0].params["branches"]
+        init_cond = conds[-1]
+        for c in conds:
+            false_b, _true_b = c.params["branches"]
+            assert not any(e.primitive.name == "swap" for e in false_b.jaxpr.eqns)
+        false_branch, true_branch = init_cond.params["branches"]
         assert not any(e.primitive.name == "swap" for e in false_branch.jaxpr.eqns)
         assert any(e.primitive.name == "swap" for e in true_branch.jaxpr.eqns)
 

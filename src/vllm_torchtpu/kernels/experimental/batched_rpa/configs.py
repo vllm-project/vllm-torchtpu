@@ -180,6 +180,8 @@ class ServingConfigs:
     compact_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    q_resident_enabled: bool = False
+    half_width_decode: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -352,6 +354,26 @@ class RpaConfigs:
         return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
 
     @property
+    def reads_new_kv(self) -> bool:
+        """Whether steps fetch and write back new tokens. A CACHE_ONLY call has
+        none: the wrapper passes zero new tokens per sequence."""
+        return self.serve.attention_scope != AttentionScope.CACHE_ONLY
+
+    @property
+    def stitches_new_kv(self) -> bool:
+        """Whether SEQ_ALONG_LANE steps stitch new tokens into the KV window.
+        Without new tokens the stitch only zero-fills lanes past the cache,
+        which the V mask (mask_invalid_v) already zeroes."""
+        return self.reads_new_kv or not self.serve.mask_invalid_v
+
+    @property
+    def zeroes_kv_window(self) -> bool:
+        """Whether the kernel zeroes its KV window at entry, so window entries
+        a step did not fetch hold no NaN. A CACHE_ONLY call writes nothing
+        back, and with mask_invalid_v every such entry is selected out."""
+        return self.stitches_new_kv
+
+    @property
     def bkv_p_cache(self) -> int:
         if self.mode == RpaCase.PREFILL:
             return 0
@@ -482,6 +504,25 @@ class RpaConfigs:
             * num_lanes
             * jnp.dtype(self.serve.dtype_out).itemsize
         )
+
+    @property
+    def q_resident(self) -> bool:
+        """Whether a decode call fetches the whole query into VMEM once at entry
+        instead of each step's query blocks per step. Taken when opt-in
+        enabled and the query takes at most twice the triple-buffered window."""
+        if not self.serve.q_resident_enabled or self.mode != RpaCase.DECODE:
+            return False
+        q_shape = self.q_resident_shape
+        window = NUM_INPUT_SLOTS * math.prod(self.q_vmem_shape)
+        return 2 * window >= math.prod(q_shape)
+
+    @property
+    def q_resident_shape(self):
+        """The whole query as `q_resident` keeps it: the prepared query's
+        tokens plus a query block of zeroed rows, which a block starting near
+        the end reads past the last token."""
+        _, kv_heads, bq_sz, *minor = self.q_vmem_shape
+        return (kv_heads, self.serve.total_q_tokens + bq_sz, *minor)
 
     @property
     def q_vmem_shape(self):

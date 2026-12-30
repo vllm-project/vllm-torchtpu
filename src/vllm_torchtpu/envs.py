@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_BATCHED_RPA_COMPACT_LSE: bool = False
+    TPU_BATCHED_RPA_Q_RESIDENT: bool = False
+    TPU_BATCHED_RPA_HALF_WIDTH_DECODE: bool = False
+    TPU_BATCHED_RPA_MERGED_PHASES: bool = False
     TPU_DCP_Q_AG_FP8: bool = False
     TPU_DCP_Q_AG_FP8_DIRECT: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
@@ -499,6 +502,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 2 MiB single-scratch VMEM cap; smaller or oversized buckets use padded LSE.
     "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
         "TPU_BATCHED_RPA_COMPACT_LSE", default=False
+    ),
+    # Opt-in resident query buffer for DECODE when the full query fits in 2x
+    # the triple-buffered Q window (default off).
+    "TPU_BATCHED_RPA_Q_RESIDENT": env_bool("TPU_BATCHED_RPA_Q_RESIDENT", default=False),
+    # Opt-in half-width DECODE step when all lanes in the second half are empty
+    # (default off).
+    "TPU_BATCHED_RPA_HALF_WIDTH_DECODE": env_bool(
+        "TPU_BATCHED_RPA_HALF_WIDTH_DECODE", default=False
+    ),
+    # Opt-in single pallas_call executing DECODE then MIXED phases sequentially
+    # (default off).
+    "TPU_BATCHED_RPA_MERGED_PHASES": env_bool(
+        "TPU_BATCHED_RPA_MERGED_PHASES", default=False
     ),
     # Opt-in lossy E4M3FN query quantization before DCP all-gather on CACHE_ONLY
     # GQA when kv_cache is float8_e4m3fn (halves collective bytes; off by default).

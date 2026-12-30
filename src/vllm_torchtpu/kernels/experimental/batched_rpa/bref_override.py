@@ -195,6 +195,8 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
 
             # The new tokens are contiguous in both new_kv_hbm and VMEM, so entry 0
             # carries the single coalesced fetch for all of them.
+            if not self.cfgs.reads_new_kv:
+                continue
             dma_entry = schedule_ref.dma_kv_new[block_idx, b, 0]
             src_new_off = pl.multiple_of(dma_entry.fetch_hbm[...], num_lanes)
             dst_vmem_off = pl.multiple_of(dma_entry.fetch_vmem[...], num_lanes)
@@ -213,6 +215,8 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if not self.cfgs.reads_new_kv:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None
@@ -268,6 +272,8 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if not self.cfgs.reads_new_kv:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         _, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None
@@ -349,6 +355,8 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
                 ).start()
 
             # Contiguous fetch for new KV
+            if not self.cfgs.reads_new_kv:
+                continue
             dma_entry_0 = schedule_ref.dma_kv_new[block_idx, b, 0]
             src_new_off = dma_entry_0.fetch_hbm[...]
             dst_vmem_off = dma_entry_0.fetch_vmem[...]
@@ -369,6 +377,8 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if not self.cfgs.reads_new_kv:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None
@@ -424,6 +434,8 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if not self.cfgs.reads_new_kv:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         _, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None

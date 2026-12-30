@@ -262,11 +262,6 @@
     },
     {
       "path": "src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `tuple[BufferedRef, BufferedRef, BufferedRef, BufferedRef | None]` is not assignable to declared return type `tuple[BatchingQRef, KVBufferedRefHeadAlongSublane | KVBufferedRefSeqAlongLane, BatchingORef, BatchingLSERef | None]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `dict[str, float | int | str]` is not assignable to parameter `metadata` with type `dict[str, str] | None` in function `jax._src.pallas.pallas_call.pallas_call`"
     },

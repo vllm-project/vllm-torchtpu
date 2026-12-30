@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -515,10 +516,34 @@ def calculate_block_sizes(
             decode_bkv_stride,
         )
 
+    # NEW_TOKENS_ONLY tiles attend only this step's new tokens, causally.
+    min_bkv_sz = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+    prefill_max_bkv_sz: int | None = None
+    if serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+        new_tokens_bkv_sz = utils.align_to(
+            max(mxu_column_size, decode_query_size), serve_cfgs.page_size
+        )
+        decode_max_bkv_sz = min(
+            decode_max_bkv_sz or new_tokens_bkv_sz, new_tokens_bkv_sz
+        )
+        prefill_max_bkv_sz = 2 * min_bkv_sz
+
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+    )
+    # The DCP cache pass gathers every rank's q heads, so VMEM may hold only
+    # minimum tiles for prefill_batch_size sequences; one sequence per step with
+    # a larger tile then runs fewer, larger steps.
+    if (
+        serve_cfgs.attention_scope == configs.AttentionScope.CACHE_ONLY
+        and prefill_block_sizes.bkv_sz <= min_bkv_sz
+    ):
+        single = find_best_block_sizes(1, max_bkv_sz=prefill_max_bkv_sz)
+        if single.bkv_sz > prefill_block_sizes.bkv_sz:
+            prefill_block_sizes = single
 
     return decode_block_sizes, prefill_block_sizes
 
@@ -551,6 +576,7 @@ def calculate_block_sizes(
         "compact_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "init_lse",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -597,6 +623,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    init_lse: bool = True,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -824,6 +851,8 @@ def ragged_paged_attention(
         compact_lse=resolved_compact_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        q_resident_enabled=envs.TPU_BATCHED_RPA_Q_RESIDENT,
+        half_width_decode=envs.TPU_BATCHED_RPA_HALF_WIDTH_DECODE,
     )
 
     if prepared_inputs is None:
@@ -899,8 +928,12 @@ def ragged_paged_attention(
     else:
         o_hbm_init = q_hbm
 
+    if not init_lse and sliding_window is not None:
+        raise ValueError("init_lse=False does not support a sliding window.")
+    use_fresh_lse = return_lse and (not init_lse) and (not resolved_compact_lse)
     # Pre-allocate LSE buffer.
-    lse_hbm_init: jax.Array | None = None
+    lse_shape: tuple[int, ...] | None = None
+    lse_hbm_init: jax.Array | jax.ShapeDtypeStruct | None = None
     if return_lse:
         max_tokens = queries.shape[0]
         if resolved_compact_lse:
@@ -911,17 +944,17 @@ def ragged_paged_attention(
                 dtype=out_dtype,
             )
         else:
-            lse_hbm_init = jnp.full(
-                [
-                    num_kv_heads,
-                    max_tokens,
-                    aligned_num_q_heads_per_kv_head_out // out_packing,
-                    out_packing,
-                    num_lanes,
-                ],
-                -jnp.inf,
-                dtype=out_dtype,
+            lse_shape = (
+                num_kv_heads,
+                max_tokens,
+                aligned_num_q_heads_per_kv_head_out // out_packing,
+                out_packing,
+                num_lanes,
             )
+            if use_fresh_lse:
+                lse_hbm_init = jax.ShapeDtypeStruct(lse_shape, out_dtype)
+            else:
+                lse_hbm_init = jnp.full(lse_shape, -jnp.inf, dtype=out_dtype)
 
     # Compute per-sequence length parameters for the kernel.
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -946,15 +979,7 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
-    def run_rpa_kernel(
-        mode: configs.RpaCase,
-        o_hbm_in: jax.Array,
-        kv_cache: jax.Array,
-        lse_hbm_in: jax.Array | None,
-        *,
-        q_hbm_in: jax.Array | None = None,
-        alias_q_hbm: bool = False,
-    ):
+    def build_phase(mode: configs.RpaCase):
         if mode == configs.RpaCase.DECODE:
             effective_blocks = decode_block_sizes or default_decode
         else:
@@ -977,7 +1002,6 @@ def ragged_paged_attention(
             cu_q_lens=cu_q_lens,
             distribution=distribution,
         )
-        # Select metadata computer class.
         if cp_group_size is not None:
             computer_cls = schedule_cp.CPMetadataComputer
             extra_scalars = (cp_rank,) if cp_rank is not None else ()
@@ -996,6 +1020,18 @@ def ragged_paged_attention(
             computer_cls=computer_cls,
             extra_scalars=extra_scalars,
         )
+        return cfgs, computer_cls, schedule_hbm
+
+    def run_rpa_kernel(
+        mode: configs.RpaCase,
+        o_hbm_in: jax.Array,
+        kv_cache: jax.Array,
+        lse_hbm_in: jax.Array | jax.ShapeDtypeStruct | None,
+        *,
+        q_hbm_in: jax.Array | None = None,
+        alias_q_hbm: bool = False,
+    ):
+        cfgs, computer_cls, schedule_hbm = build_phase(mode)
         use_alias_q = alias_q_hbm and separate_o_hbm
         q_cur_in = (
             (q_hbm if q_hbm_in is None else q_hbm_in) if separate_o_hbm else o_hbm_in
@@ -1025,7 +1061,33 @@ def ragged_paged_attention(
         )
         return o_out, kv_out, (lse_out if return_lse else None), q_cur_in
 
-    if separate_o_hbm:
+    if envs.TPU_BATCHED_RPA_MERGED_PHASES:
+        decode_cfgs, decode_computer_cls, decode_schedule = build_phase(
+            configs.RpaCase.DECODE
+        )
+        mixed_cfgs, mixed_computer_cls, mixed_schedule = build_phase(
+            configs.RpaCase.MIXED
+        )
+        assert decode_computer_cls is mixed_computer_cls
+        result = kernel.rpa_kernel(
+            cu_q_lens,
+            q_offsets,
+            kv_cache_lens,
+            kv_new_lens,
+            decode_schedule,
+            q_hbm if separate_o_hbm else o_hbm_init,
+            new_kv_hbm,
+            kv_cache,
+            lse_hbm_init,
+            cfgs=decode_cfgs,
+            computer_cls=decode_computer_cls,
+            o_hbm=o_hbm_init if separate_o_hbm else None,
+            extra_phases=((mixed_cfgs, mixed_schedule),),
+        )
+        o_hbm_alias_q_hbm = result[0]
+        kv_cache = result[1]
+        lse_hbm = result[2] if return_lse else None
+    elif separate_o_hbm:
         o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
             configs.RpaCase.DECODE,
             o_hbm_init,
@@ -1034,17 +1096,24 @@ def ragged_paged_attention(
             q_hbm_in=q_hbm,
             alias_q_hbm=True,
         )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
+            configs.RpaCase.MIXED,
+            o_hbm_alias_q_hbm,
+            kv_cache,
+            lse_hbm,
+            q_hbm_in=q_hbm_cur,
+        )
     else:
         o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
             configs.RpaCase.DECODE, o_hbm_init, kv_cache, lse_hbm_init
         )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
-        configs.RpaCase.MIXED,
-        o_hbm_alias_q_hbm,
-        kv_cache,
-        lse_hbm,
-        q_hbm_in=q_hbm_cur,
-    )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
+            configs.RpaCase.MIXED,
+            o_hbm_alias_q_hbm,
+            kv_cache,
+            lse_hbm,
+            q_hbm_in=q_hbm_cur,
+        )
 
     if return_raw_output:
         o_hbm = o_hbm_alias_q_hbm
@@ -1087,5 +1156,16 @@ def ragged_paged_attention(
             num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head_out, num_lanes
         )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
         lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+    if use_fresh_lse:
+        # A kernel reaches every row of a sequence with KV to attend.
+        token = jnp.arange(max_tokens)[:, None]
+        seq = jnp.arange(kv_lens.shape[0])[None, :]
+        reached = (
+            (cu_q_lens[:-1][None, :] <= token)
+            & (token < cu_q_lens[1:][None, :])
+            & (seq < distribution[2])
+            & (kv_cache_lens + kv_new_lens > 0)[None, :]
+        ).any(axis=1, keepdims=True)
+        lse = jnp.where(reached, lse, -jnp.inf).astype(lse.dtype)
 
     return o_hbm, kv_cache, lse
