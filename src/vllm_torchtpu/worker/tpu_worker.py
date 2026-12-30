@@ -174,8 +174,7 @@ def _barrier_before_kv_connector_registration() -> None:
     `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
     still compiling.
     """
-    if (cpu_group := _world_cpu_group()) is not None:
-        torch.distributed.barrier(group=cpu_group)
+    utils.world_barrier("KV connector registration")
 
 
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
@@ -1210,12 +1209,13 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        if cpu_pinning.enabled(self.vllm_config):
+        pin_opts = cpu_pinning.options(self.vllm_config)
+        if pin_opts.mode != "off":
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+                cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
@@ -1314,16 +1314,19 @@ class TPUWorker(WorkerBase):
     ) -> None:
         """Local test/debug RPC: load converted safetensors and install in place.
 
-        Guards against active megakernels and delegates manifest validation,
-        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        Guards against active megakernels and sequence-parallel weight
+        replicas, and delegates manifest validation, rank slicing, in-place
+        copy, and per-parameter TPU synchronization to
         :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
         """
+        from vllm_torchtpu.distributed import sequence_parallel
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
         from vllm_torchtpu.weight_sync.weight_installer import (
             install_converted_weights,
         )
 
         guard_weight_update(self.model_runner)
+        sequence_parallel.guard_weight_update(self.get_model())
         manifest_str = (
             manifest_json
             if manifest_json is not None
@@ -1369,10 +1372,12 @@ class TPUWorker(WorkerBase):
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         """Initialize the configured ``WeightTransferEngine`` on this worker."""
+        from vllm_torchtpu.distributed import sequence_parallel
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
 
         engine = self._require_weight_transfer_engine()
         guard_weight_update(self.model_runner)
+        sequence_parallel.guard_weight_update(self.get_model())
         engine.set_sharding_coords(_resolve_sharding_coords(self))
         typed_init_info = engine.parse_init_info(init_info or {})
         engine.init_transfer_engine(typed_init_info)
