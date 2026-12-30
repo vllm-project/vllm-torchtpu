@@ -351,7 +351,18 @@ def test_tp_only_lm_head_keeps_the_stock_path():
 
 
 def _config(
-    dp=4, ep=True, pp=1, pcp=1, dcp=1, spec=None, lora=None, runner="generate", mm=False
+    dp=4,
+    ep=True,
+    pp=1,
+    pcp=1,
+    dcp=1,
+    spec=None,
+    lora=None,
+    runner="generate",
+    mm=False,
+    tp=2,
+    tied=False,
+    mm_inputs=None,
 ):
     pc = SimpleNamespace(
         data_parallel_size=dp,
@@ -359,23 +370,39 @@ def _config(
         pipeline_parallel_size=pp,
         prefill_context_parallel_size=pcp,
         decode_context_parallel_size=dcp,
+        tensor_parallel_size=tp,
     )
     return SimpleNamespace(
         parallel_config=pc,
         speculative_config=spec,
         lora_config=lora,
         model_config=SimpleNamespace(
-            runner_type=runner, get_vocab_size=lambda: VOCAB, is_multimodal_model=mm
+            runner_type=runner,
+            get_vocab_size=lambda: VOCAB,
+            is_multimodal_model=mm,
+            supports_multimodal_inputs=mm if mm_inputs is None else mm_inputs,
+            hf_text_config=SimpleNamespace(tie_word_embeddings=tied),
         ),
     )
 
 
+def _spec(method="mtp", draft_tp=None):
+    return SimpleNamespace(method=method, draft_tensor_parallel_size=draft_tp)
+
+
 def _group_for(
-    monkeypatch, config=None, vocab=(VOCAB, None, 64), dp_size=4, ep_rank=None, env=()
+    monkeypatch,
+    config=None,
+    vocab=(VOCAB, None, 64),
+    dp_size=4,
+    ep_rank=None,
+    env=(),
+    lm_head=False,
 ):
-    """group_for_new_layer for a table of `vocab` under `config` (default: an
-    eligible DP x TP 2 layout), at DP rank 1, TP rank 0, with the flag and `env`
-    set, and the EP rank dp-major unless given."""
+    """group_for_new_layer for a table of `vocab` (an lm_head when `lm_head`)
+    under `config` (default: an eligible DP x TP 2 layout), at DP rank 1, TP
+    rank 0, with the flag and `env` set, and the EP rank dp-major unless
+    given."""
     tp_size, dp_rank, tp_rank = 2, 1, 0
     for name in ("TPU_GREEDY_TOP_TOKENS", "TORCH_TPU_DP_SIZE"):
         monkeypatch.delenv(name, raising=False)
@@ -396,23 +423,51 @@ def _group_for(
         patch("vllm.distributed.parallel_state.get_dp_group", return_value=dp),
         patch("vllm.distributed.parallel_state.get_tp_group", return_value=tp),
     ):
-        return ep, dp_vocab_parallel.group_for_new_layer(*vocab)
+        return ep, dp_vocab_parallel.group_for_new_layer(*vocab, lm_head=lm_head)
 
 
 @pytest.mark.parametrize(
     "kwargs, expected",
     [
         pytest.param({}, "ep", id="eligible"),
+        pytest.param({"lm_head": True}, "ep", id="eligible_lm_head"),
         pytest.param({"env": [("TPU_DP_VOCAB_PARALLEL", "0")]}, None, id="flag_off"),
         pytest.param({"config": _config(dp=1)}, None, id="no_dp"),
         pytest.param({"config": _config(ep=False)}, None, id="no_ep"),
         pytest.param({"config": _config(pp=2)}, None, id="pipeline_parallelism"),
         pytest.param({"config": _config(pcp=2)}, None, id="prefill_context_parallel"),
         pytest.param({"config": _config(dcp=2)}, None, id="decode_context_parallel"),
-        pytest.param({"config": _config(spec=object())}, None, id="spec_decoding"),
+        # Under speculative decoding the embedding only, with an EAGLE or MTP
+        # draft sharded over the TP group, whose forwards every engine runs.
+        pytest.param({"config": _config(spec=_spec())}, "ep", id="spec_mtp"),
+        pytest.param({"config": _config(spec=_spec("eagle"))}, "ep", id="spec_eagle"),
+        pytest.param(
+            {"config": _config(spec=_spec("eagle3", draft_tp=2))},
+            "ep",
+            id="spec_eagle3_sharded_draft",
+        ),
+        pytest.param(
+            {"config": _config(spec=_spec()), "lm_head": True},
+            None,
+            id="spec_mtp_lm_head",
+        ),
+        pytest.param(
+            {"config": _config(spec=_spec(draft_tp=1))}, None, id="spec_replicated"
+        ),
+        pytest.param({"config": _config(spec=_spec(), tp=1)}, None, id="spec_tp1"),
+        pytest.param({"config": _config(spec=_spec("ngram"))}, None, id="spec_ngram"),
+        pytest.param(
+            {"config": _config(spec=_spec(), tied=True)}, None, id="spec_tied"
+        ),
         pytest.param({"config": _config(lora=object())}, None, id="lora"),
         pytest.param({"config": _config(runner="pooling")}, None, id="pooling_model"),
         pytest.param({"config": _config(mm=True)}, None, id="multimodal_model"),
+        # --language-model-only: the engine embeds the ids in the forward.
+        pytest.param(
+            {"config": _config(spec=_spec(), mm=True, mm_inputs=False)},
+            "ep",
+            id="spec_mtp_multimodal_language_model_only",
+        ),
         pytest.param(
             {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, None, id="greedy_top_tokens"
         ),
@@ -425,9 +480,10 @@ def _group_for(
 )
 def test_group_for_new_layer(monkeypatch, kwargs, expected):
     """The EP group only for a table over the text vocabulary on an eligible DP
-    + EP layout whose padded vocab splits over DP x TP; else None (vLLM's TP
-    sharding), or an error for an EP group laid out other than ep_rank =
-    dp_rank * tp_size + tp_rank."""
+    + EP layout whose padded vocab splits over DP x TP (the embedding only
+    under speculative decoding); else None (vLLM's TP sharding), or an error
+    for an EP group laid out other than ep_rank = dp_rank * tp_size +
+    tp_rank."""
     if expected is RuntimeError:
         with pytest.raises(RuntimeError, match="dp_rank \\* tp_size"):
             _group_for(monkeypatch, **kwargs)
@@ -476,9 +532,12 @@ def test_patched_init_marks_layers_built_over_the_dp_group(monkeypatch):
         assert getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
         assert layer.parallel_group is ranks[0].ep
     assert flagged.weight.shape[0] == 128
-    # The vocab arguments reach the split check, positional ones included.
+    # The vocab arguments reach the split check, positional ones included, and
+    # whether the layer is an lm_head.
     assert group_for.call_args_list[0].args == (VOCAB, None, 32)
     assert group_for.call_args_list[1].args == (VOCAB, None, 64)
+    assert group_for.call_args_list[0].kwargs == {"lm_head": False}
+    assert group_for.call_args_list[1].kwargs == {"lm_head": True}
     assert group_for.call_count == 2
     for layer in untouched:
         assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
@@ -496,3 +555,10 @@ def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
         layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
     group_for.assert_not_called()
     assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+def test_shards_lm_head_only_without_speculative_decoding():
+    """The runner pads logits batches for an lm_head over DP only where one can
+    be built."""
+    assert dp_vocab_parallel.shards_lm_head(_config())
+    assert not dp_vocab_parallel.shards_lm_head(_config(spec=_spec()))

@@ -122,6 +122,14 @@ def _ineligible_reason(
         return None, "logits_as_input=True requires full logits"
     if processor.soft_cap is not None and processor.soft_cap <= 0.0:
         return None, f"non-positive soft_cap={processor.soft_cap}"
+    # The shard pairs mask only the padding that ends a shard, not head rows
+    # the full logits cut. Global sizes, so every rank gives the same answer.
+    vocab = processor.org_vocab_size
+    if head.num_embeddings != head.org_vocab_size or vocab != head.org_vocab_size:
+        return None, (
+            f"lm_head has {head.num_embeddings} rows over a {head.org_vocab_size}-"
+            f"token vocabulary, and the logits keep {vocab} tokens"
+        )
     vocab_start_buf = getattr(head, "org_vocab_start_index", None)
     if vocab_start_buf is None or not isinstance(vocab_start_buf, torch.Tensor):
         return None, "lm_head shard bounds are not registered as buffers"
@@ -179,6 +187,15 @@ def resolve_greedy_head_owner(
     return owner
 
 
+def draft_greedy_head_owner(
+    draft_model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` when a draft's greedy tokens can come from the shard pairs
+    (``greedy_tokens``), else ``(None, reason)``. EP-DP does not refuse it: idle
+    engines run each draft step's LM head through the same call."""
+    return _ineligible_reason(draft_model, dp_lockstep=False, speculative=False)
+
+
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:
     """Returns ``(tp_size, shard_vocab)`` from ``owner.lm_head``."""
     head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -222,9 +239,10 @@ def select_chunk_mode(
     """Picks the sampling mode for requests ``[start, end)`` from CPU metadata.
 
     An all-greedy chunk inside a mixed multi-chunk step uses ``TOPK_TOPP``,
-    which carries the exact cross-shard argmax for greedy rows. Chunks mixing
-    ``TOPK_TOPP`` and ``PURE_TEMP`` rows return ``MIXED``. ``None`` means
-    full-logits sampling.
+    which carries the exact cross-shard argmax for greedy rows. Every chunk
+    that is neither all ``TOPK_TOPP`` rows nor all ``PURE_TEMP`` rows runs the
+    sharded cutoff search: ``SEARCH_TOPP`` when no row sets ``top_k``, else
+    ``SEARCH_TOPK_TOPP``. Returns ``None`` only for an empty chunk.
     """
     if end <= start:
         return None
@@ -240,14 +258,9 @@ def select_chunk_mode(
         return DistributedSamplingMode.TOPK_TOPP
     if bool(is_pure_temp.all()):
         return DistributedSamplingMode.PURE_TEMP
-    if bool((is_topk_topp | is_pure_temp).all()):
-        return DistributedSamplingMode.MIXED
-    logger.info_once(
-        "%s: slices with top_k > %d or top_p without top_k gather full logits",
-        VOCAB_PARALLEL_SAMPLING_KEY,
-        MAX_DISTRIBUTED_TOPK,
-    )
-    return None
+    if not bool(has_top_k.any()):
+        return DistributedSamplingMode.SEARCH_TOPP
+    return DistributedSamplingMode.SEARCH_TOPK_TOPP
 
 
 def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:

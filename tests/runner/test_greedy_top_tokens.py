@@ -445,6 +445,7 @@ def _runner(weight, speculative_config=None):
     runner.model = SimpleNamespace(compute_logits=lambda h: h @ weight.T)
     runner._greedy_head_owner = owner
     runner.speculative_config = speculative_config
+    runner.drafter = None
     runner._min_tokens = min_tokens.MinTokensTracker()
     runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
     return runner

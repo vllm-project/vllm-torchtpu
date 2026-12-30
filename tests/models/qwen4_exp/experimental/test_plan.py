@@ -27,7 +27,11 @@ from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
     DEFAULT_PROFILE,
     PROFILES,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.variants import DEFAULTS, VARIANTS
+from vllm_torchtpu.models.qwen4_exp.experimental.variants import (
+    DEFAULTS,
+    VARIANTS,
+    Variant,
+)
 
 E = pathlib.Path(plan.__file__).parent
 POINTS = ("c1", "c4", "c8", "c16", "c32", "c48")
@@ -111,9 +115,19 @@ def test_bind_sets_value_and_kernel_options(monkeypatch, unbound):
     plan.bind(_config("agentx-c32"))
     assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 2
     assert calls == [{}, {}]
+    from vllm_torchtpu import model_features
+
+    # Features that only turn on a graph-neutral shared field stay out.
+    neutral = {
+        plan.SHARED_FEATURES[field]
+        for field in model_features.graph_neutral_fields()
+        if field in plan.SHARED_FEATURES
+    }
     assert plan.compile_key_factors() == {
         "model_plan": {"agentx_point": "c32"},
-        "model_plan_features": plan.features(),
+        "model_plan_features": {
+            name: v for name, v in plan.features().items() if name not in neutral
+        },
     }
 
 
@@ -143,6 +157,132 @@ def test_compile_key_tells_profiles_apart(monkeypatch, unbound):
         plan.bind(_config(f"agentx-{point}"))
         keys.append(repr(plan.compile_key_factors()))
     assert len(set(keys)) == len(POINTS)
+
+
+def test_config_overrides_read_only_the_engram_offload():
+    assert plan.config_overrides(_config()) == {"PLE_CPU_OFFLOAD": False}
+    assert plan.config_overrides(NS(additional_config=None)) == {
+        "PLE_CPU_OFFLOAD": False
+    }
+    assert plan.config_overrides(_config(qwen4_exp="x")) == {"PLE_CPU_OFFLOAD": False}
+    on = _config(qwen4_exp={"engram_config": {"cpu_offload": 1}})
+    assert plan.config_overrides(on) == {"PLE_CPU_OFFLOAD": True}
+
+
+def test_profile_name_default_and_errors():
+    assert plan.profile_name(_config()) == DEFAULT_PROFILE
+    assert plan.profile_name(NS(additional_config=None)) == DEFAULT_PROFILE
+    assert plan.profile_name(_config(model_plan={})) == DEFAULT_PROFILE
+    for name in PROFILES:
+        assert plan.profile_name(_config(name)) == name
+    with pytest.raises(ValueError, match="must look like"):
+        plan.profile_name(_config(model_plan="agentx-c32"))
+    with pytest.raises(ValueError, match="Unknown Qwen3.8-Flash profile"):
+        plan.profile_name(_config("agentx-c2"))
+
+
+def test_resolve_plan_raises_without_an_eligible_variant(monkeypatch):
+    never = Variant({}, eligible=lambda cfg: False)
+    monkeypatch.setitem(VARIANTS, "fake_slot", {"never": never})
+    monkeypatch.setitem(
+        PROFILES, "fake", {**PROFILES[DEFAULT_PROFILE], "fake_slot": ("never",)}
+    )
+    with pytest.raises(ValueError, match="no eligible fake_slot variant"):
+        plan.resolve_plan(_config("fake"))
+
+
+def test_shared_features_need_no_bind(unbound):
+    assert set(plan.SHARED_FEATURES.values()) <= set(DEFAULTS)
+    assert not set(plan.SHARED_FEATURES) & set(plan.ALWAYS_SHARED_FEATURES)
+    for name in PROFILES:
+        cfg = _config(name)
+        feats = plan.features(plan.resolve_plan(cfg), cfg)
+        got = plan.shared_features(cfg)
+        assert got == {
+            **{s: feats[f] for s, f in plan.SHARED_FEATURES.items()},
+            **plan.ALWAYS_SHARED_FEATURES,
+        }
+        assert plan.bound_plan() is None
+    with pytest.raises(ValueError):
+        plan.shared_features(_config("nope"))
+
+
+def test_compile_key_factors_unbound(unbound):
+    from vllm_torchtpu import model_features
+
+    # Features that only turn on a graph-neutral shared field stay out.
+    neutral = {
+        plan.SHARED_FEATURES[field]
+        for field in model_features.graph_neutral_fields()
+        if field in plan.SHARED_FEATURES
+    }
+    features = {**DEFAULTS, "PLE_CPU_OFFLOAD": False}
+    assert plan.compile_key_factors() == {
+        "model_plan": None,
+        "model_plan_features": {
+            name: v for name, v in features.items() if name not in neutral
+        },
+    }
+
+
+def test_graph_neutral_shared_features_stay_out_of_the_compile_key(
+    monkeypatch, unbound
+):
+    import dataclasses
+    import hashlib
+    import json
+
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    @dataclasses.dataclass(frozen=True)
+    class Features(model_features.SharedFeatures):
+        segment_tokenize: bool = dataclasses.field(
+            default=False, metadata=model_features.GRAPH_NEUTRAL
+        )
+        paw_skip_full: bool = False
+
+    monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    # The factor `compute_tpu_compilation_hash` hashes once the runner
+    # registers `compile_key_factors` as this model's env_factors.
+    monkeypatch.setattr(
+        tpu_compiler, "_MODEL_ENV_FACTORS", {"qwen4_exp": plan.compile_key_factors}
+    )
+
+    def key():
+        factors = tpu_compiler._model_env_factors(None)
+        return hashlib.sha256(json.dumps(factors, sort_keys=True).encode()).digest()
+
+    default = key()
+    neutral = plan.SHARED_FEATURES["segment_tokenize"]
+    graph = plan.SHARED_FEATURES["paw_skip_full"]
+    assert neutral not in plan.compile_key_factors()["model_plan_features"]
+    with plan.override(**{neutral: not plan.value(neutral)}):
+        assert key() == default
+    with plan.override(**{graph: not plan.value(graph)}):
+        assert key() != default
+
+
+def test_shared_feature_plan_values_only_feed_shared_features():
+    # `compile_key_factors` may leave a graph-neutral field's plan feature out
+    # only because no model code reads it: it only turns on the shared field.
+    names = re.compile(
+        r"\b(?:" + "|".join(map(re.escape, plan.SHARED_FEATURES.values())) + r")\b"
+    )
+    readers = [
+        path.relative_to(E).as_posix()
+        for path in sorted(E.rglob("*.py"))
+        if path.name not in ("plan.py", "variants.py", "profiles.py")
+        and names.search(path.read_text())
+    ]
+    assert not readers
+    # plan.py itself pushes KERNEL_OPTIONS features into kernel, op and
+    # megakernel modules (`configure_kernels`), so none may be a shared one.
+    kernel_features = {
+        f for keys in plan.KERNEL_OPTIONS.values() for f in keys.values()
+    }
+    assert set(plan.SHARED_FEATURES.values()).isdisjoint(kernel_features)
 
 
 def test_configure_kernels_hands_each_module_its_features(monkeypatch, unbound):

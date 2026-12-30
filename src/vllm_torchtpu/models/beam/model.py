@@ -319,7 +319,8 @@ class BeamModel(nn.Module):
         config = _beam_config(vllm_config)
         # Names the compile cache directory (see
         # _patch_vllm_compile_prefix_isolation); without it the plugin falls
-        # back to an order-dependent counter and warns.
+        # back to the class name and the instance's index within its class,
+        # and warns for every instance after the first.
         self.prefix = prefix
         self.rms_norm_eps = config.rms_norm_eps
         self.embed_tokens = VocabParallelEmbedding(
