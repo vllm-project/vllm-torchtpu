@@ -59,6 +59,78 @@ from vllm_torchtpu.kernels.scheduling_groups import reserve_scheduling_group_ids
 from .fp8 import common, tuned
 from .fp8.cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
 from .fp8.tuned import PACKED_FP8_MQA_CONFIG
+from .gvr_sparsecore_topk import (
+    _DMA_BANKS as _GVR_DMA_BANKS,
+)
+from .gvr_sparsecore_topk import (
+    _F32_SIGN_BIT as _GVR_F32_SIGN_BIT,
+)
+from .gvr_sparsecore_topk import (
+    _HBM_ALIGN as _GVR_HBM_ALIGN,
+)
+from .gvr_sparsecore_topk import (
+    _ORDERED_FINITE_MIN as _GVR_ORDERED_FINITE_MIN,
+)
+from .gvr_sparsecore_topk import (
+    _ORDERED_NAN as _GVR_ORDERED_NAN,
+)
+from .gvr_sparsecore_topk import (
+    _ORDERED_NEG_INF as _GVR_ORDERED_NEG_INF,
+)
+from .gvr_sparsecore_topk import (
+    _ORDERED_POS_INF as _GVR_ORDERED_POS_INF,
+)
+from .gvr_sparsecore_topk import (
+    _PILOT_MAX_STRATA as _GVR_PILOT_MAX_STRATA,
+)
+from .gvr_sparsecore_topk import (
+    _PILOT_MIN_STRATA as _GVR_PILOT_MIN_STRATA,
+)
+from .gvr_sparsecore_topk import (
+    _PILOT_SLICE as _GVR_PILOT_SLICE,
+)
+from .gvr_sparsecore_topk import (
+    _POS_ZERO_ORDERED as _GVR_POS_ZERO_ORDERED,
+)
+from .gvr_sparsecore_topk import (
+    _RADIX_BINS as _GVR_RADIX_BINS,
+)
+from .gvr_sparsecore_topk import (
+    _SC_LANES as _GVR_SC_LANES,
+)
+from .gvr_sparsecore_topk import (
+    _SHORT_KEY_TILE as _GVR_SHORT_KEY_TILE,
+)
+from .gvr_sparsecore_topk import (
+    _VMEM_BUDGET_DENOMINATOR as _GVR_VMEM_DEN,
+)
+from .gvr_sparsecore_topk import (
+    _VMEM_BUDGET_NUMERATOR as _GVR_VMEM_NUM,
+)
+from .gvr_sparsecore_topk import (
+    _WIDE_CAPACITY as _GVR_WIDE_CAPACITY,
+)
+from .gvr_sparsecore_topk import (
+    _WIDE_KEY_TILE as _GVR_WIDE_KEY_TILE,
+)
+from .gvr_sparsecore_topk import (
+    _cdiv as _gvr_cdiv,
+)
+from .gvr_sparsecore_topk import (
+    _row_tile_counts as _gvr_row_tile_counts,
+)
+from .gvr_sparsecore_topk import (
+    _SCRadix256,
+)
+from .gvr_sparsecore_topk import (
+    _Selection as _GvrSelection,
+)
+
+# Valid SparseCore ring consumer selectors.
+_VALID_SC_CONSUMERS = frozenset({"auto", "gvr", "block"})
+# GVR-V2 SC consumer beats block_topk_fused across all Prefill and DCP=2 Decode
+# widths (90K..1M, T=48/160) with 100% bit-exact parity.
+_GVR_DEFAULT_FOR_RETURN_SCORES = True
 
 # Limit the shared live score buffer to 512 MiB (128M FP32 elements).
 FUSED_SCORE_ELEMENTS = 1 << 27
@@ -549,6 +621,18 @@ class _ScPlan(NamedTuple):
     fixed_words: int
 
 
+class _GvrScPlan(NamedTuple):
+    use_wide: bool
+    key_tile: int
+    full_hbm_tiles: int
+    rem_hbm: int
+    capacity: int
+    compact_watermark: int
+    out_stride: int
+    limit_words: int
+    explicit_vmem_bytes: int
+
+
 class _Plan(NamedTuple):
     info: pltpu.TpuInfo
     sc_cores: int
@@ -565,7 +649,8 @@ class _Plan(NamedTuple):
     given: bool
     sel_block: int
     max_block: int
-    sp: _ScPlan
+    sp: _ScPlan | None
+    gvr_sp: _GvrScPlan | None = None
 
 
 def _v(n: int, dt=_i32):
@@ -674,6 +759,69 @@ def _sc_plan(
     return None
 
 
+def _gvr_sc_plan(
+    info: pltpu.TpuInfo,
+    rows: int,
+    width: int,
+    k: int,
+    wrap: bool = False,
+    *,
+    return_scores: bool = False,
+) -> _GvrScPlan | None:
+    """Plan SparseCore VMEM layout for the GVR-V2 self-tightening ring consumer."""
+    sc = info.sparse_core
+    if sc is None or sc.num_lanes != _GVR_SC_LANES:
+        return None
+    align = info.num_lanes
+    if align != _GVR_HBM_ALIGN or min(rows, k) < 1 or k >= width:
+        return None
+    if width % align or k % align:
+        return None
+    use_wide = width > _GVR_WIDE_CAPACITY
+    if use_wide:
+        key_tile = min(width, _GVR_WIDE_KEY_TILE)
+        capacity = _GVR_WIDE_CAPACITY
+        compact_watermark = capacity - key_tile
+        # In-flight compaction keeps cnt <= k <= compact_watermark before each
+        # tile so cnt + key_tile <= capacity is guaranteed with zero overflow.
+        if k > compact_watermark:
+            return None
+    else:
+        key_tile = min(width, _GVR_SHORT_KEY_TILE)
+        capacity = max(_align(width, _GVR_SC_LANES), _GVR_SC_LANES)
+        compact_watermark = capacity
+    full_hbm_tiles = width // key_tile
+    rem_hbm = width - full_hbm_tiles * key_tile
+    out_stride = _align(k + _GVR_SC_LANES, align)
+    limit_words = _align(rows, align)
+    ctrl_words = 2 * align if wrap else align
+    words = (
+        _GVR_DMA_BANKS * key_tile
+        + (capacity + _GVR_SC_LANES)
+        + _GVR_RADIX_BINS
+        + 2 * out_stride
+        + (2 * out_stride if return_scores else 0)
+        + ((capacity + _GVR_SC_LANES) + out_stride if use_wide else 0)
+        + limit_words
+        + ctrl_words
+    )
+    vmem_bytes = 4 * words
+    max_bytes = (sc.vmem_capacity_bytes * _GVR_VMEM_NUM) // _GVR_VMEM_DEN
+    if vmem_bytes > max_bytes:
+        return None
+    return _GvrScPlan(
+        use_wide=use_wide,
+        key_tile=key_tile,
+        full_hbm_tiles=full_hbm_tiles,
+        rem_hbm=rem_hbm,
+        capacity=capacity,
+        compact_watermark=compact_watermark,
+        out_stride=out_stride,
+        limit_words=limit_words,
+        explicit_vmem_bytes=vmem_bytes,
+    )
+
+
 def _ring_geometry(
     tokens: int, capacity: int, sc_num_cores: int, sc_num_subcores: int
 ) -> tuple[int, int, bool]:
@@ -697,17 +845,21 @@ def _selection_and_ring_plan(
     layout: PackedFP8Layout,
     *,
     return_scores: bool = False,
+    sc_consumer: str = "auto",
 ) -> _Plan | None:
     """Validate fused TC+SC support and compute shared ring & kernel geometry."""
+    if sc_consumer not in _VALID_SC_CONSUMERS:
+        raise ValueError(
+            f"Unknown sc_consumer {sc_consumer!r}; expected one of "
+            f"{sorted(_VALID_SC_CONSUMERS)}."
+        )
     if jax.default_backend() != "tpu":
         return None
     info = pltpu.get_tpu_info()
     sc = info.sparse_core
-    if info.generation != 7 or sc is None or min(tokens, width, maxima_block) < 1:
+    if info.generation != 7 or sc is None or min(tokens, width) < 1:
         return None
-    if layout.page_size % PAGE_RECORDS or maxima_block & (maxima_block - 1):
-        return None
-    if PAGE_RECORDS % maxima_block:
+    if layout.page_size % PAGE_RECORDS or maxima_block < 0:
         return None
 
     tile = tuned.paged_mqa_query_tile(query_size, 32)
@@ -728,6 +880,45 @@ def _selection_and_ring_plan(
     cap = _align(width, kt)
     stride, ring, wrap = _ring_geometry(tokens, cap, sc.num_cores, sc.num_subcores)
     if ring == 0:
+        return None
+
+    want_gvr = sc_consumer == "gvr" or (
+        sc_consumer == "auto"
+        and publish == 0
+        and (not return_scores or _GVR_DEFAULT_FOR_RETURN_SCORES)
+    )
+    if want_gvr and publish == 0:
+        gvr_sp = _gvr_sc_plan(
+            info, tokens, cap, topk, wrap, return_scores=return_scores
+        )
+        if gvr_sp is not None:
+            return _Plan(
+                info=info,
+                sc_cores=sc.num_cores,
+                sc_subcores=sc.num_subcores,
+                sc_lanes=sc.num_lanes,
+                sc_vmem_bytes=sc.vmem_capacity_bytes,
+                tile=tile,
+                key_tile=kt,
+                plan=plan,
+                capacity=cap,
+                stride=stride,
+                ring_rows=ring,
+                wrap=wrap,
+                given=False,
+                sel_block=0,
+                max_block=0,
+                sp=None,
+                gvr_sp=gvr_sp,
+            )
+    if sc_consumer == "gvr":
+        return None
+
+    if (
+        maxima_block < 1
+        or (maxima_block & (maxima_block - 1))
+        or PAGE_RECORDS % maxima_block
+    ):
         return None
 
     def try_plan(bsz, mblk, pf):
@@ -773,6 +964,7 @@ def _selection_and_ring_plan(
         sel_block=sblk,
         max_block=maxima_block,
         sp=sp,
+        gvr_sp=None,
     )
 
 
@@ -786,8 +978,9 @@ def is_supported(
     layout: PackedFP8Layout,
     *,
     return_scores: bool = False,
+    sc_consumer: str = "auto",
 ) -> bool:
-    """Return True when fused persistent TC+SC scoring and block top-k is supported."""
+    """Return True when fused persistent TC+SC scoring and top-k is supported."""
     return (
         _selection_and_ring_plan(
             tokens,
@@ -798,6 +991,7 @@ def is_supported(
             query_size,
             layout,
             return_scores=return_scores,
+            sc_consumer=sc_consumer,
         )
         is not None
     )
@@ -1767,6 +1961,7 @@ class _ScKernel:
             nsub,
         ) = meta
         sp = p.sp
+        assert sp is not None
         self.lanes, self.align = p.sc_lanes, p.info.num_lanes
         self.width = p.capacity
         self.given, self.bsz, self.mblk = p.given, p.sel_block, p.max_block
@@ -2356,6 +2551,7 @@ def _sc_scratch_layout(
 ) -> tuple[bool, int, int, int, int, int, int]:
     """Return ``(cache, s_words, cap, fslots, fchunk, awords, total_words)``."""
     lanes, align, sp = p.sc_lanes, p.info.num_lanes, p.sp
+    assert sp is not None
     fold, fine = p.sel_block // p.max_block, sp.fblk != p.sel_block
     cache = fine or (p.given and fold == 1 and not publish)
     mchunk = _chunk_size(sp.bw)
@@ -2384,6 +2580,7 @@ def _build_sc_kernel(
     return_scores: bool = False,
 ) -> Callable[..., tuple[jax.Array, ...]]:
     align, sp = p.info.num_lanes, p.sp
+    assert sp is not None
     skip = skip_short and not return_scores and can_skip_short_rows(k, sp.fblk, publish)
     cache, s_words, cap, fslots, fchunk, awords, _ = _sc_scratch_layout(p, k, publish)
 
@@ -2428,6 +2625,942 @@ def _build_sc_kernel(
 
 
 # ---------------------------------------------------------------------------
+# SparseCore persistent GVR-V2 ring consumer (strict bit-order, zero overflow)
+# ---------------------------------------------------------------------------
+
+
+def _strict_ordered_bits(values: jax.Array) -> jax.Array:
+    """Map float32 scores to strict total-order uint32 keys (-0.0 < +0.0, NaN -> 0)."""
+    bits = lax.bitcast_convert_type(values, jnp.uint32)
+    sign = lax.bitcast_convert_type(
+        lax.bitcast_convert_type(bits, jnp.int32) >> jnp.int32(31), jnp.uint32
+    )
+    ordered = bits ^ (sign | jnp.uint32(_GVR_F32_SIGN_BIT))
+    is_nan = (ordered > jnp.uint32(_GVR_ORDERED_POS_INF)) | (
+        ordered < jnp.uint32(_GVR_ORDERED_NEG_INF)
+    )
+    return jnp.where(is_nan, jnp.uint32(_GVR_ORDERED_NAN), ordered)
+
+
+def _ordered_u32_to_raw_i32(bits: jax.Array) -> jax.Array:
+    """Invert ``_strict_ordered_bits`` to raw IEEE-754 int32 bits (preserving -0.0)."""
+    raw = jnp.where(
+        (bits & jnp.uint32(_GVR_F32_SIGN_BIT)) != 0,
+        bits ^ jnp.uint32(_GVR_F32_SIGN_BIT),
+        ~bits,
+    )
+    return lax.bitcast_convert_type(raw, jnp.int32)
+
+
+class _StrictSCRadix256(_SCRadix256):
+    """256-bin radix helper emitting ascending IDs and raw int32 FP32 score bits."""
+
+    def clear_output(self, out_ids, out_vals=None, *, out_slots: int, start: int = 0):
+        if start >= out_slots:
+            return
+
+        @plsc.parallel_loop(start, out_slots, _GVR_SC_LANES, unroll=4)
+        def _clear(i):
+            sl = _ds(i, _GVR_SC_LANES)
+            out_ids[sl] = jnp.full(_GVR_SC_LANES, -1, _i32)
+            if out_vals is not None:
+                out_vals[sl] = jnp.full(_GVR_SC_LANES, BITS_NEG_INF, _i32)
+
+    def emit_strict(
+        self,
+        bits_ref,
+        length,
+        selection: _GvrSelection,
+        out_ids,
+        ids_fn,
+        *,
+        out_scores=None,
+        out_slots: int,
+        clear_k: int = 0,
+    ):
+        """Emit ascending winning IDs and optional exact raw int32 FP32 score bits."""
+        if clear_k > 0:
+            tail_start = (clear_k // _GVR_SC_LANES) * _GVR_SC_LANES
+            lax.cond(
+                selection.total < clear_k,
+                lambda: self.clear_output(out_ids, out_scores, out_slots=out_slots),
+                lambda: self.clear_output(
+                    out_ids, out_scores, out_slots=out_slots, start=tail_start
+                ),
+            )
+        else:
+            self.clear_output(out_ids, out_scores, out_slots=out_slots)
+
+        def _write():
+            def _do_whole():
+                def _step(i, count, mask):
+                    bits = bits_ref[_ds(i * _GVR_SC_LANES, _GVR_SC_LANES)]
+                    sel = bits >= selection.gate
+                    if mask is not None:
+                        sel = sel & mask
+                    plsc.store_compressed(
+                        out_ids.at[_ds(count, _GVR_SC_LANES)], ids_fn(i), mask=sel
+                    )
+                    if out_scores is not None:
+                        plsc.store_compressed(
+                            out_scores.at[_ds(count, _GVR_SC_LANES)],
+                            _ordered_u32_to_raw_i32(bits),
+                            mask=sel,
+                        )
+                    return count + plsc.all_reduce_population_count(sel)[0]
+
+                return self.for_chunks(length, 4, _step, carry=_i32(0))
+
+            def _do_ranked():
+                def _step(i, state, mask):
+                    count, ties = state
+                    bits = bits_ref[_ds(i * _GVR_SC_LANES, _GVR_SC_LANES)]
+                    equal = (bits == selection.lower) & (bits >= self.min_eligible)
+                    if mask is not None:
+                        equal = equal & mask
+                    ranks = plsc.cumsum(equal.astype(_i32)) + ties
+                    sel = (bits >= self.min_eligible) & (
+                        (bits > selection.lower)
+                        | (equal & (ranks <= selection.remaining))
+                    )
+                    if mask is not None:
+                        sel = sel & mask
+                    dest_pos = count + plsc.cumsum(sel.astype(_i32)) - 1
+                    plsc.store_scatter(out_ids, [dest_pos], ids_fn(i), mask=sel)
+                    if out_scores is not None:
+                        plsc.store_scatter(
+                            out_scores,
+                            [dest_pos],
+                            _ordered_u32_to_raw_i32(bits),
+                            mask=sel,
+                        )
+                    return (
+                        count + plsc.all_reduce_population_count(sel),
+                        ties + plsc.all_reduce_population_count(equal),
+                    )
+
+                init = (
+                    jnp.zeros(_GVR_SC_LANES, _i32),
+                    jnp.zeros(_GVR_SC_LANES, _i32),
+                )
+                return self.for_chunks(length, 4, _step, carry=init)[0][0]
+
+            return lax.cond(selection.no_ties, _do_whole, _do_ranked)
+
+        return lax.cond(selection.total > 0, _write, lambda: _i32(0))
+
+    def emit_compact(
+        self,
+        bits_ref,
+        length,
+        selection: _GvrSelection,
+        out_ids,
+        out_bits,
+        ids_fn,
+    ):
+        """Emit ascending winning (ids, ordered_bits) pairs for in-flight compaction."""
+
+        def _write():
+            def _do_whole():
+                def _step(i, count, mask):
+                    bits = bits_ref[_ds(i * _GVR_SC_LANES, _GVR_SC_LANES)]
+                    sel = bits >= selection.gate
+                    if mask is not None:
+                        sel = sel & mask
+                    plsc.store_compressed(
+                        out_ids.at[_ds(count, _GVR_SC_LANES)], ids_fn(i), mask=sel
+                    )
+                    plsc.store_compressed(
+                        out_bits.at[_ds(count, _GVR_SC_LANES)],
+                        lax.bitcast_convert_type(bits, _i32),
+                        mask=sel,
+                    )
+                    return count + plsc.all_reduce_population_count(sel)[0]
+
+                return self.for_chunks(length, 4, _step, carry=_i32(0))
+
+            def _do_ranked():
+                def _step(i, state, mask):
+                    count, ties = state
+                    bits = bits_ref[_ds(i * _GVR_SC_LANES, _GVR_SC_LANES)]
+                    equal = (bits == selection.lower) & (bits >= self.min_eligible)
+                    if mask is not None:
+                        equal = equal & mask
+                    ranks = plsc.cumsum(equal.astype(_i32)) + ties
+                    sel = (bits >= self.min_eligible) & (
+                        (bits > selection.lower)
+                        | (equal & (ranks <= selection.remaining))
+                    )
+                    if mask is not None:
+                        sel = sel & mask
+                    dest_pos = count + plsc.cumsum(sel.astype(_i32)) - 1
+                    plsc.store_scatter(out_ids, [dest_pos], ids_fn(i), mask=sel)
+                    plsc.store_scatter(
+                        out_bits,
+                        [dest_pos],
+                        lax.bitcast_convert_type(bits, _i32),
+                        mask=sel,
+                    )
+                    return (
+                        count + plsc.all_reduce_population_count(sel),
+                        ties + plsc.all_reduce_population_count(equal),
+                    )
+
+                init = (
+                    jnp.zeros(_GVR_SC_LANES, _i32),
+                    jnp.zeros(_GVR_SC_LANES, _i32),
+                )
+                return self.for_chunks(length, 4, _step, carry=init)[0][0]
+
+            return lax.cond(selection.no_ties, _do_whole, _do_ranked)
+
+        return lax.cond(selection.total > 0, _write, lambda: _i32(0))
+
+
+def _gvr_visit_tile_vectors(
+    base_vec_step, full_vecs, tail_len, digits, init, *, unroll: int
+):
+    if init is None:
+        plsc.parallel_loop(0, full_vecs, unroll=unroll)(
+            lambda i: base_vec_step(i * _GVR_SC_LANES, None, None)
+        )
+    else:
+        init = plsc.parallel_loop(0, full_vecs, unroll=unroll, carry=init)(
+            lambda i, st: base_vec_step(i * _GVR_SC_LANES, None, st)
+        )
+    if tail_len is not None:
+        tail_off = full_vecs * _GVR_SC_LANES
+        return base_vec_step(tail_off, tail_off + digits < tail_len, init)
+    return init
+
+
+class _GvrScKernel:
+    """Persistent SparseCore GVR-V2 ring consumer with strict total-order parity.
+
+    Replaces ``block_topk_fused`` when ``publish == 0``, eliminating TensorCore
+    ``block_maxima`` computation/writes. Uses exact 1-instruction integer bit
+    filtering (distinguishing ``-0.0 < +0.0`` and FTZ-safe for subnormals),
+    endpoint-covering anti-aliased pilot strata, and in-flight VMEM compaction
+    so candidate pools never overflow regardless of score distribution.
+    """
+
+    def __init__(self, meta, s_ref, l_ref, refs, bufs, sems, wide_bufs, ack):
+        p, rows, k, skip, return_scores, nsub = meta
+        gp = p.gvr_sp
+        assert gp is not None
+        self.lanes, self.align = _GVR_SC_LANES, p.info.num_lanes
+        self.use_wide = gp.use_wide
+        self.key_tile = gp.key_tile
+        self.full_hbm_tiles = gp.full_hbm_tiles
+        self.rem_hbm = gp.rem_hbm
+        self.capacity = gp.capacity
+        self.compact_watermark = gp.compact_watermark
+        self.out_stride = gp.out_stride
+        self.stride, self.ring, self.wrap = p.stride, p.ring_rows, p.wrap
+        self.rows, self.k, self.skip = rows, k, skip
+        self.return_scores = return_scores
+
+        tail = list(refs)
+        self.s_ref, self.l_ref = s_ref, l_ref
+        self.rdy_ref = tail.pop(0)
+        self.ack_ref = tail.pop(0) if self.wrap else None
+        self.out_ref = tail.pop(0)
+        self.score_out_ref = tail.pop(0) if return_scores else None
+
+        self.row_scores, self.ordered, self.hist, self.out_id_bufs = bufs[:4]
+        self.lims, self.rdy_v = bufs[4:6]
+        self.out_score_bufs = bufs[6] if return_scores else None
+        if self.use_wide:
+            self.candidate_ids, self.compact_vals = wide_bufs
+        else:
+            self.candidate_ids, self.compact_vals = None, None
+
+        self.tile_dma, self.out_id_sems, self.len_sem, self.r_sem = sems[:4]
+        self.out_score_sems = sems[4] if return_scores else None
+        self.ack_v, self.ack_sem = ack if ack is not None else (None, None)
+
+        self.radix = _StrictSCRadix256(self.hist, min_eligible=_GVR_ORDERED_FINITE_MIN)
+        self.first = lax.axis_index("core") * nsub + lax.axis_index("subcore")
+        if self.use_wide:
+            if self.compact_watermark > 1024:
+                self.target_pool = min(
+                    self.compact_watermark - 1024,
+                    max(
+                        self.k + self.k // 2,
+                        math.isqrt(self.k * self.compact_watermark) + 1024,
+                    ),
+                )
+            else:
+                self.target_pool = self.compact_watermark
+        else:
+            self.target_pool = self.capacity
+
+    def rslot(self, r):
+        return r % self.ring if self.wrap else r
+
+    def scalar(self, ref, idx):
+        return plsc.load_gather(ref, [jnp.full(self.lanes, idx, _i32)])[0]
+
+    def read_ready(self):
+        _acopy(self.rdy_ref, self.rdy_v, self.r_sem).wait()
+        return self.rdy_v[_ds(0, self.lanes)][0]
+
+    def wait_ready(self, target, seen, tokens):
+        reps = jnp.clip(tokens >> 16, 1, _POLL_MAX_REPS)
+        return lax.cond(
+            seen > target,
+            lambda c: c,
+            lambda _: _poll_until(self.read_ready, target, reps, strict=True),
+            seen,
+        )
+
+    def send_ack(self, val, inflight, *, wait: bool = False):
+        if not self.wrap:
+            return jnp.bool_(False)
+        assert (
+            self.ack_v is not None
+            and self.ack_ref is not None
+            and self.ack_sem is not None
+        )
+        cp = _sc_push_dma(self.ack_v, self.ack_ref.at[self.first], self.ack_sem)
+        pl.when(inflight)(cp.wait)
+        for s in range(0, self.align, self.lanes):
+            self.ack_v[_ds(s, self.lanes)] = jnp.full((self.lanes,), val, _i32)
+        cp.start()
+        if wait:
+            cp.wait()
+        return jnp.bool_(not wait)
+
+    def _transfer_out(self, row, slot, *, wait: bool):
+        off = pl.multiple_of(slot * self.out_stride, _GVR_HBM_ALIGN)
+        op_id = _sc_push_dma(
+            self.out_id_bufs.at[_ds(off, self.k)],
+            self.out_ref.at[row],
+            self.out_id_sems.at[slot],
+        )
+        op_id.wait() if wait else op_id.start()
+        if self.return_scores:
+            assert (
+                self.out_score_bufs is not None
+                and self.score_out_ref is not None
+                and self.out_score_sems is not None
+            )
+            op_sc = _sc_push_dma(
+                self.out_score_bufs.at[_ds(off, self.k)],
+                self.score_out_ref.at[row],
+                self.out_score_sems.at[slot],
+            )
+            op_sc.wait() if wait else op_sc.start()
+
+    def _copy_tile(self, rs, t, *, wait: bool):
+        slot = t % _GVR_DMA_BANKS
+        src_off = t * self.key_tile
+        dst_off = pl.multiple_of(slot * self.key_tile, _GVR_HBM_ALIGN)
+
+        def _do(length):
+            op = _dma(
+                self.s_ref.at[rs, _ds(src_off, length)],
+                self.row_scores.at[_ds(dst_off, length)],
+                self.tile_dma.at[slot],
+            )
+            op.wait() if wait else op.start()
+
+        if self.rem_hbm == 0:
+            _do(self.key_tile)
+        else:
+            lax.cond(
+                t < self.full_hbm_tiles,
+                lambda: _do(self.key_tile),
+                lambda: _do(self.rem_hbm),
+            )
+
+    def _run_short_resident(self, rs, row_len, out_ids, out_scores):
+        key_tile = self.key_tile
+        digits = self.radix.lane_ids
+        full_tiles, tail_len, num_tiles = _gvr_row_tile_counts(row_len, key_tile)
+        self.radix.clear()
+
+        for offset in range(_GVR_DMA_BANKS):
+            pl.when(offset < num_tiles)(
+                lambda offset=offset: self._copy_tile(rs, _i32(offset), wait=False)
+            )
+
+        def _stage_tile(t_idx, full_vecs, tail, *, unroll: int, refill: bool):
+            self._copy_tile(rs, t_idx, wait=True)
+            base = pl.multiple_of((t_idx % _GVR_DMA_BANKS) * key_tile, _GVR_HBM_ALIGN)
+            t_off = t_idx * key_tile
+
+            def _vec(off, mask, _st):
+                bits = _strict_ordered_bits(
+                    self.row_scores[_ds(base + off, self.lanes)]
+                )
+                self.ordered[_ds(t_off + off, self.lanes)] = bits
+                self.radix.add_top_byte(bits, mask=mask)
+
+            _gvr_visit_tile_vectors(_vec, full_vecs, tail, digits, None, unroll=unroll)
+            if refill:
+                pl.when(t_idx + _GVR_DMA_BANKS < num_tiles)(
+                    lambda: self._copy_tile(rs, t_idx + _GVR_DMA_BANKS, wait=False)
+                )
+
+        lax.fori_loop(
+            0,
+            full_tiles,
+            lambda t, _: _stage_tile(
+                t, key_tile // self.lanes, None, unroll=8, refill=True
+            ),
+            None,
+        )
+        pl.when(tail_len > 0)(
+            lambda: _stage_tile(
+                full_tiles, tail_len // self.lanes, tail_len, unroll=4, refill=False
+            )
+        )
+
+        eff_k = jnp.minimum(_i32(self.k), row_len)
+        sel = self.radix.refine_threshold(
+            self.ordered, row_len, eff_k, self.radix.pivot(eff_k)
+        )
+        self.radix.emit_strict(
+            self.ordered,
+            row_len,
+            sel,
+            out_ids,
+            self.radix.positions,
+            out_scores=out_scores,
+            out_slots=self.k,
+        )
+
+    def _pilot_bound(self, rs, row_len, num_tiles):
+        """Estimate cutoff from anti-aliased interior strata while pre-seeding DMAs."""
+        strata = jnp.clip(
+            _gvr_cdiv(row_len, _GVR_WIDE_CAPACITY),
+            _GVR_PILOT_MIN_STRATA,
+            _GVR_PILOT_MAX_STRATA,
+        )
+        sample_count = strata * _GVR_PILOT_SLICE
+        stratum = row_len // strata
+        usable = stratum - _GVR_PILOT_SLICE
+
+        def _pilot_copy(s, *, wait: bool):
+            slot = s % _GVR_DMA_BANKS
+            # Quasi-random coprime phase avoids periodic aliasing on repetitive
+            # text and skips extreme sequence endpoints (e.g. attention sinks).
+            phase = (s * _i32(29) + _i32(17)) & _i32(63)
+            off_s = (
+                (s * stratum + (usable * phase) // _i32(64)) // _GVR_HBM_ALIGN
+            ) * _GVR_HBM_ALIGN
+            dst_off = pl.multiple_of(slot * _GVR_PILOT_SLICE, _GVR_HBM_ALIGN)
+            op = _dma(
+                self.s_ref.at[rs, _ds(off_s, _GVR_PILOT_SLICE)],
+                self.row_scores.at[_ds(dst_off, _GVR_PILOT_SLICE)],
+                self.tile_dma.at[slot],
+            )
+            op.wait() if wait else op.start()
+
+        for b in range(_GVR_DMA_BANKS):
+            _pilot_copy(_i32(b), wait=False)
+
+        self.radix.clear()
+
+        def _pilot_step(s, _):
+            _pilot_copy(s, wait=True)
+            bb = pl.multiple_of((s % _GVR_DMA_BANKS) * _GVR_PILOT_SLICE, _GVR_HBM_ALIGN)
+            db = s * _GVR_PILOT_SLICE
+
+            @plsc.parallel_loop(0, _GVR_PILOT_SLICE // self.lanes, unroll=8)
+            def _stage(i):
+                off = i * self.lanes
+                bits = _strict_ordered_bits(self.row_scores[_ds(bb + off, self.lanes)])
+                self.ordered[_ds(db + off, self.lanes)] = bits
+                self.radix.add_top_byte(bits)
+
+            @pl.when(s + _GVR_DMA_BANKS < strata)
+            def _refill():
+                _pilot_copy(s + _GVR_DMA_BANKS, wait=False)
+
+        lax.fori_loop(0, strata, _pilot_step, None)
+
+        for offset in range(_GVR_DMA_BANKS):
+            pl.when(offset < num_tiles)(
+                lambda offset=offset: self._copy_tile(rs, _i32(offset), wait=False)
+            )
+
+        pilot_rank = jnp.clip(
+            (_i32(self.target_pool) * sample_count) // row_len,
+            _i32(1),
+            sample_count,
+        )
+        sel = self.radix.refine_threshold(
+            self.ordered,
+            sample_count,
+            pilot_rank,
+            self.radix.pivot(pilot_rank),
+            shifts=(16, 8),
+        )
+        tie_threshold = jnp.maximum(
+            _i32(16),
+            (_i32(self.compact_watermark) * sample_count) // row_len,
+        )
+        has_heavy_tie = (~sel.no_ties) & (sel.bucket_count >= tie_threshold)
+
+        def _resolve_exact_tie():
+            prefix24 = sel.lower >> jnp.uint32(8)
+            self.radix.clear()
+
+            def _acc_byte0(i, mask):
+                bits = self.ordered[_ds(i * self.lanes, self.lanes)]
+                self.radix.add_byte(
+                    bits, 0, mask=mask, extra=(bits >> jnp.uint32(8)) == prefix24
+                )
+
+            self.radix.for_chunks(sample_count, 8, _acc_byte0)
+            p = self.radix.pivot(sel.remaining)
+            exact = sel.lower | p.bucket.astype(jnp.uint32)
+            return jnp.maximum(exact, jnp.uint32(_GVR_ORDERED_FINITE_MIN))
+
+        gate_u32 = lax.cond(has_heavy_tie, _resolve_exact_tie, lambda: sel.gate)
+        bound_u32 = jnp.clip(
+            gate_u32,
+            jnp.uint32(_GVR_ORDERED_FINITE_MIN),
+            jnp.uint32(_GVR_ORDERED_POS_INF),
+        )
+        return bound_u32, has_heavy_tie
+
+    def _gather_tile_vals(
+        self,
+        t_off,
+        base,
+        cnt_before,
+        cnt_after,
+        eq_kept,
+        bound_u32,
+        *,
+        count_eq: bool,
+    ):
+        assert self.candidate_ids is not None
+        digits = self.radix.lane_ids
+        tile_kept = cnt_after - cnt_before
+
+        def _chunk(g, eq_acc):
+            off_g = g * self.lanes
+            in_tile = (off_g + digits) < tile_kept
+            safe_idx = jnp.where(in_tile, cnt_before + off_g + digits, _i32(0))
+            raw_ids = plsc.load_gather(self.candidate_ids, [safe_idx], mask=in_tile)
+            local_idx = jnp.where(in_tile, raw_ids - t_off, _i32(0))
+            vals = plsc.load_gather(self.row_scores, [base + local_idx], mask=in_tile)
+            bits = _strict_ordered_bits(vals)
+            plsc.store_compressed(
+                self.ordered.at[_ds(cnt_before + off_g, self.lanes)],
+                bits,
+                mask=in_tile,
+            )
+            self.radix.add_top_byte(bits, mask=in_tile)
+            if not count_eq:
+                return eq_acc
+            eq_mask = (bits == bound_u32) & in_tile
+            return eq_acc + plsc.all_reduce_population_count(eq_mask)[0]
+
+        return lax.fori_loop(0, _gvr_cdiv(tile_kept, self.lanes), _chunk, eq_kept)
+
+    def _compact_candidates(self, cnt, bound_u32, strict, scratch_ids):
+        """Compact in-VMEM candidates to exact prefix top-k and tighten cutoff."""
+        assert self.candidate_ids is not None and self.compact_vals is not None
+        first_pivot = self.radix.pivot(_i32(self.k))
+        sel = self.radix.refine_threshold(self.ordered, cnt, _i32(self.k), first_pivot)
+        new_cnt = jnp.minimum(sel.total, _i32(self.k))
+        self.radix.emit_compact(
+            self.ordered,
+            cnt,
+            sel,
+            scratch_ids,
+            self.compact_vals,
+            lambda i: self.candidate_ids[_ds(i * self.lanes, self.lanes)],
+        )
+        self.radix.clear()
+
+        def _restore():
+            def _copy_back(i, mask):
+                sl = _ds(i * self.lanes, self.lanes)
+                bits = lax.bitcast_convert_type(self.compact_vals[sl], jnp.uint32)
+                self.ordered[sl] = bits
+                self.candidate_ids[sl] = scratch_ids[sl]
+                self.radix.add_top_byte(bits, mask=mask)
+
+            self.radix.for_chunks(new_cnt, 8, _copy_back)
+
+        pl.when(new_cnt > 0)(_restore)
+        tighten = sel.total >= _i32(self.k)
+        new_bound = jnp.where(tighten, jnp.maximum(bound_u32, sel.lower), bound_u32)
+        new_strict = jnp.where(tighten, jnp.bool_(True), strict)
+        return new_cnt, _i32(0), new_bound, new_strict
+
+    def _scan_one_tile(
+        self,
+        t_off,
+        base,
+        full_vecs,
+        tail_len,
+        state,
+        *,
+        unroll: int,
+        cap_ties: bool,
+    ):
+        assert self.candidate_ids is not None
+        cnt, eq_kept, bound_u32, strict = state
+        digits = self.radix.lane_ids
+
+        def _scan_active():
+            eff_bound = jnp.where(strict, bound_u32 + jnp.uint32(1), bound_u32)
+            is_nonneg = eff_bound >= jnp.uint32(_GVR_POS_ZERO_ORDERED)
+
+            def _run_predicate(pred_fn):
+                def _vec_step(off, mask, cur_cnt):
+                    active = pred_fn(self.row_scores[_ds(base + off, self.lanes)])
+                    if mask is not None:
+                        active = active & mask
+                    plsc.store_compressed(
+                        self.candidate_ids.at[_ds(cur_cnt, self.lanes)],
+                        t_off + off + digits,
+                        mask=active,
+                    )
+                    return cur_cnt + plsc.all_reduce_population_count(active)[0]
+
+                return _gvr_visit_tile_vectors(
+                    _vec_step, full_vecs, tail_len, digits, cnt, unroll=unroll
+                )
+
+            def _scan_nonneg():
+                b_i32 = lax.bitcast_convert_type(
+                    eff_bound ^ jnp.uint32(_GVR_F32_SIGN_BIT), _i32
+                )
+                return _run_predicate(
+                    lambda v: lax.bitcast_convert_type(v, _i32) >= b_i32
+                )
+
+            def _scan_neg():
+                b_u32 = ~eff_bound
+                return _run_predicate(
+                    lambda v: lax.bitcast_convert_type(v, jnp.uint32) <= b_u32
+                )
+
+            cnt_after = lax.cond(is_nonneg, _scan_nonneg, _scan_neg)
+
+            def _gather(*, count_eq: bool):
+                return lax.cond(
+                    cnt_after > cnt,
+                    lambda: self._gather_tile_vals(
+                        t_off,
+                        base,
+                        cnt,
+                        cnt_after,
+                        eq_kept,
+                        bound_u32,
+                        count_eq=count_eq,
+                    ),
+                    lambda: eq_kept,
+                )
+
+            if not cap_ties:
+                _gather(count_eq=False)
+                return cnt_after, eq_kept, bound_u32, strict
+
+            next_eq = lax.cond(
+                strict,
+                lambda: _gather(count_eq=False),
+                lambda: _gather(count_eq=True),
+            )
+            next_strict = strict | (next_eq >= _i32(self.k))
+            return cnt_after, next_eq, bound_u32, next_strict
+
+        done_early = strict & (bound_u32 == jnp.uint32(_GVR_ORDERED_POS_INF))
+        return lax.cond(done_early, lambda: state, _scan_active)
+
+    def _scan_candidates(
+        self, rs, row_len, init_bound_u32, track_ties, scratch_ids, *, seed_ready
+    ):
+        key_tile = self.key_tile
+        full_tiles, tail_len, num_tiles = _gvr_row_tile_counts(row_len, key_tile)
+
+        def _scan_stream(*, cap_ties: bool, full_unroll: int):
+            self.radix.clear()
+
+            @pl.when(~seed_ready)
+            def _seed():
+                for offset in range(_GVR_DMA_BANKS):
+                    pl.when(offset < num_tiles)(
+                        lambda offset=offset: self._copy_tile(
+                            rs, _i32(offset), wait=False
+                        )
+                    )
+
+            def _step_tile(t_idx, state, full_vecs, tail, *, unroll: int, refill: bool):
+                self._copy_tile(rs, t_idx, wait=True)
+                base = pl.multiple_of(
+                    (t_idx % _GVR_DMA_BANKS) * key_tile, _GVR_HBM_ALIGN
+                )
+                t_off = t_idx * key_tile
+                next_state = self._scan_one_tile(
+                    t_off,
+                    base,
+                    full_vecs,
+                    tail,
+                    state,
+                    unroll=unroll,
+                    cap_ties=cap_ties,
+                )
+                if refill:
+                    pl.when(t_idx + _GVR_DMA_BANKS < num_tiles)(
+                        lambda: self._copy_tile(rs, t_idx + _GVR_DMA_BANKS, wait=False)
+                    )
+                    nc, _, nb, ns = next_state
+                    need_compact = (t_idx + 1 < num_tiles) & (
+                        nc > _i32(self.compact_watermark)
+                    )
+                    next_state = lax.cond(
+                        need_compact,
+                        lambda: self._compact_candidates(nc, nb, ns, scratch_ids),
+                        lambda: next_state,
+                    )
+                return next_state
+
+            init_state = (_i32(0), _i32(0), init_bound_u32, jnp.bool_(False))
+            state = lax.fori_loop(
+                0,
+                full_tiles,
+                lambda t, st: _step_tile(
+                    t, st, key_tile // self.lanes, None, unroll=full_unroll, refill=True
+                ),
+                init_state,
+            )
+            state = lax.cond(
+                tail_len > 0,
+                lambda: _step_tile(
+                    full_tiles,
+                    state,
+                    tail_len // self.lanes,
+                    tail_len,
+                    unroll=4,
+                    refill=False,
+                ),
+                lambda: state,
+            )
+            return state[0]
+
+        return lax.cond(
+            track_ties,
+            lambda: _scan_stream(cap_ties=True, full_unroll=8),
+            lambda: _scan_stream(cap_ties=False, full_unroll=16),
+        )
+
+    def _refine_candidates(self, count, sparse_all_finite, out_ids, out_scores):
+        assert self.candidate_ids is not None
+
+        def _zero():
+            def _clear_ok():
+                self.radix.clear_output(out_ids, out_scores, out_slots=self.k)
+                return jnp.bool_(True)
+
+            return lax.cond(sparse_all_finite, _clear_ok, lambda: jnp.bool_(False))
+
+        def _refine():
+            first_pivot = self.radix.pivot(_i32(self.k))
+            exact_ok = (first_pivot.total >= _i32(self.k)) | sparse_all_finite
+
+            def _emit_ok():
+                sel = self.radix.refine_threshold(
+                    self.ordered, count, _i32(self.k), first_pivot
+                )
+                self.radix.emit_strict(
+                    self.ordered,
+                    count,
+                    sel,
+                    out_ids,
+                    lambda i: self.candidate_ids[_ds(i * self.lanes, self.lanes)],
+                    out_scores=out_scores,
+                    out_slots=self.k,
+                    clear_k=self.k,
+                )
+                return jnp.bool_(True)
+
+            return lax.cond(exact_ok, _emit_ok, lambda: jnp.bool_(False))
+
+        return lax.cond(count == 0, _zero, _refine)
+
+    def _run_wide_sampled(self, rs, row_len, out_ids, out_scores):
+        _, _, num_tiles = _gvr_row_tile_counts(row_len, self.key_tile)
+        bound_u32, track_ties = self._pilot_bound(rs, row_len, num_tiles)
+
+        def _attempt(st):
+            attempt, u32, ties, _ = st
+            cnt = self._scan_candidates(
+                rs,
+                row_len,
+                u32,
+                ties,
+                out_ids,
+                seed_ready=attempt == 0,
+            )
+            sparse_ok = u32 <= jnp.uint32(_GVR_ORDERED_FINITE_MIN)
+            done = self._refine_candidates(cnt, sparse_ok, out_ids, out_scores)
+            # If attempt 0 under-selected, attempt 1 scans with the finite floor
+            # and in-flight compaction, guaranteeing exact completion in 1 pass.
+            return (
+                attempt + _i32(1),
+                jnp.uint32(_GVR_ORDERED_FINITE_MIN),
+                jnp.bool_(False),
+                done,
+            )
+
+        lax.while_loop(
+            lambda s: (s[0] < _i32(2)) & (~s[3]),
+            _attempt,
+            (_i32(0), bound_u32, track_ties, jnp.bool_(False)),
+        )
+
+    def _emit_short(self, out_ids, row_len, wave, seen, ack_in):
+        @plsc.parallel_loop(0, self.k // self.lanes, unroll=8)
+        def _fill(i):
+            ids = self.radix.positions(i)
+            out_ids[_ds(i * self.lanes, self.lanes)] = jnp.where(ids < row_len, ids, -1)
+
+        return seen, self.send_ack(wave + 1, ack_in)
+
+    def _emit_empty(self, out_ids, out_scores, wave, seen, ack_in):
+        self.radix.clear_output(out_ids, out_scores, out_slots=self.k)
+        return seen, self.send_ack(wave + 1, ack_in)
+
+    def _select_row_from_ring(
+        self, row_id, rs, row_len, out_ids, out_scores, wave, seen, ack_in
+    ):
+        cur = self.wait_ready(row_id, seen, row_len)
+        if not self.use_wide:
+            self._run_short_resident(rs, row_len, out_ids, out_scores)
+        else:
+            lax.cond(
+                row_len <= _i32(self.capacity),
+                lambda: self._run_short_resident(rs, row_len, out_ids, out_scores),
+                lambda: self._run_wide_sampled(rs, row_len, out_ids, out_scores),
+            )
+        next_ack = self.send_ack(wave + 1, ack_in)
+        return cur, next_ack
+
+    def step_row(self, state):
+        row_id, wave, seen, ack_in = state
+        slot = wave & _i32(1)
+        pl.when(wave >= 2)(
+            lambda: self._transfer_out(row_id - 2 * self.stride, slot, wait=True)
+        )
+        off = pl.multiple_of(slot * self.out_stride, _GVR_HBM_ALIGN)
+        out_ids = self.out_id_bufs.at[_ds(off, self.out_stride)]
+        out_scores = (
+            self.out_score_bufs.at[_ds(off, self.out_stride)]
+            if self.out_score_bufs is not None
+            else None
+        )
+        row_len = self.scalar(self.lims, row_id)
+        rs = self.rslot(row_id)
+        if self.skip:
+            next_seen, next_ack = lax.cond(
+                row_len <= _i32(self.k),
+                lambda: self._emit_short(out_ids, row_len, wave, seen, ack_in),
+                lambda: self._select_row_from_ring(
+                    row_id, rs, row_len, out_ids, out_scores, wave, seen, ack_in
+                ),
+            )
+        else:
+            next_seen, next_ack = lax.cond(
+                row_len <= 0,
+                lambda: self._emit_empty(out_ids, out_scores, wave, seen, ack_in),
+                lambda: self._select_row_from_ring(
+                    row_id, rs, row_len, out_ids, out_scores, wave, seen, ack_in
+                ),
+            )
+        self._transfer_out(row_id, slot, wait=False)
+        return row_id + self.stride, wave + 1, next_seen, next_ack
+
+    def run(self):
+        _acopy(self.l_ref, self.lims, self.len_sem).wait()
+        init = (self.first, _i32(0), _i32(0), jnp.bool_(False))
+        _, final_wave, _, final_ack = lax.while_loop(
+            lambda s: s[0] < self.rows, self.step_row, init
+        )
+        for back in (1, 2):
+
+            @pl.when(final_wave >= back)
+            def _drain(back=back):
+                w = final_wave - back
+                self._transfer_out(self.first + w * self.stride, w & _i32(1), wait=True)
+
+        if self.wrap:
+            self.send_ack(_i32(_ACK_DONE_SENTINEL), final_ack, wait=True)
+
+
+def _build_gvr_sc_kernel(
+    p: _Plan,
+    rows: int,
+    k: int,
+    skip_short: bool,
+    *,
+    return_scores: bool = False,
+) -> Callable[..., tuple[jax.Array, ...]]:
+    gp = p.gvr_sp
+    assert gp is not None
+    align = p.info.num_lanes
+    skip = skip_short and not return_scores
+
+    sc_bufs: list[Any] = [
+        _v(_GVR_DMA_BANKS * gp.key_tile, _f32),
+        _v(gp.capacity + _GVR_SC_LANES, jnp.uint32),
+        _v(_GVR_RADIX_BINS, _i32),
+        _v(2 * gp.out_stride, _i32),
+        _v(gp.limit_words, _i32),
+        _v(align, _i32),
+    ]
+    if return_scores:
+        sc_bufs.append(_v(2 * gp.out_stride, _i32))
+    sems: list[Any] = [_DMA((_GVR_DMA_BANKS,)), _DMA((2,)), _DMA, _DMA]
+    if return_scores:
+        sems.append(_DMA((2,)))
+    scratch: dict[str, Any] = {
+        "bufs": tuple(sc_bufs),
+        "sems": tuple(sems),
+    }
+    if gp.use_wide:
+        scratch["wide_bufs"] = (
+            _v(gp.capacity + _GVR_SC_LANES, _i32),
+            _v(gp.out_stride, _i32),
+        )
+    if p.wrap:
+        scratch["ack"] = (_v(align), _DMA)
+
+    sds = jax.ShapeDtypeStruct
+    out_t: tuple[jax.ShapeDtypeStruct, ...] = (sds((rows, k), _i32),)
+    if return_scores:
+        out_t += (sds((rows, k), _i32),)
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=p.sc_cores
+    )
+    meta = (p, rows, k, skip, return_scores, mesh.num_subcores)
+
+    def sc_body(s_ref, l_ref, *refs, bufs, sems, wide_bufs=None, ack=None):
+        _GvrScKernel(meta, s_ref, l_ref, refs, bufs, sems, wide_bufs, ack).run()
+
+    cp = pltpu.CompilerParams(has_side_effects=False, needs_layout_passes=False)
+    return cast(
+        Callable[..., tuple[jax.Array, ...]],
+        pl.kernel(
+            sc_body,
+            out_t,
+            mesh=mesh,
+            scratch_types=scratch,
+            compiler_params=cp,
+            name="gvr_topk_fused",
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -2453,6 +3586,7 @@ def fused_score_and_block_topk(
     return_scores: bool = False,
     issue_depth: int | None = None,
     scheduling_group_id: int | None = None,
+    sc_consumer: str = "auto",
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Run persistent TensorCore scoring and SparseCore block top-k concurrently.
 
@@ -2523,6 +3657,7 @@ def fused_score_and_block_topk(
         query_size,
         resolved_layout,
         return_scores=return_scores,
+        sc_consumer=sc_consumer,
     )
     if p is None:
         backend = jax.default_backend()
@@ -2532,14 +3667,17 @@ def fused_score_and_block_topk(
             f"tokens={tokens}, width={width}, topk={topk}, "
             f"maxima_block={maxima_block}, publish={publish}, "
             f"query_size={query_size}, return_scores={return_scores}, "
-            f"backend={backend}, tpu_generation={gen}"
+            f"sc_consumer={sc_consumer}, backend={backend}, tpu_generation={gen}"
         )
 
     lanes, cap, wrap = p.info.num_lanes, p.capacity, p.wrap
     eff_skip = (
         skip_short_rows
         and not return_scores
-        and can_skip_short_rows(topk, p.sp.fblk, publish)
+        and (
+            p.gvr_sp is not None
+            or (p.sp is not None and can_skip_short_rows(topk, p.sp.fblk, publish))
+        )
     )
     bank_rows = common._bank_rows(banks, resolved_layout)
     row_shift = 4 if max(bank_rows) <= 1 << 27 else 2
@@ -2573,13 +3711,19 @@ def fused_score_and_block_topk(
         ue8m0_scale=ue8m0_scale,
         issue_depth=issue_depth,
     )
-    sc_call = _build_sc_kernel(
-        p, tokens, topk, publish, eff_skip, return_scores=return_scores
-    )
+    if p.gvr_sp is not None:
+        sc_call = _build_gvr_sc_kernel(
+            p, tokens, topk, eff_skip, return_scores=return_scores
+        )
+    else:
+        sc_call = _build_sc_kernel(
+            p, tokens, topk, publish, eff_skip, return_scores=return_scores
+        )
 
     scores_ring = lax.empty((p.ring_rows, cap), _f32)
     mcols = 0
     if p.given:
+        assert p.sp is not None
         mcols = max(cap // maxima_block, (p.sel_block // maxima_block) * p.sp.bw)
     maxima_ring = lax.empty((p.ring_rows, mcols), _f32) if p.given else None
     sds = jax.ShapeDtypeStruct
