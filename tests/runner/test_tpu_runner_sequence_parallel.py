@@ -137,6 +137,74 @@ def test_each_tp_rank_reads_its_rows_of_the_whole_step_mask(
     assert local == [i >= rank_valid for i in range(128)]
 
 
+@pytest.mark.parametrize(
+    "tp,rows,valids,kept",
+    [
+        (4, 512, [300], list(range(300))),
+        (2, 128, [100, 20], list(range(100)) + list(range(128, 148))),
+    ],
+    ids=["tp4", "dp2xtp2"],
+)
+def test_a_gathered_tensor_of_a_sliced_step_gets_every_ranks_mask(
+    monkeypatch, tp, rows, valids, kept
+):
+    """A sequence-parallel layer that zeroes routing weights after its EP
+    gather holds DP engine blocks in rank order, each one that engine's TP
+    shards in step order. The runner writes each engine's whole step mask on
+    every TP rank, even for a step its caller says is sliced, so the DP
+    gather of those masks lines up with the gathered rows and every rank
+    keeps exactly the real rows: TP4 with 300 of 512, and DP2 x TP2 with 100
+    and 20 of each engine's 128."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed import pcp
+
+    states = {}
+    for engine, valid in enumerate(valids):
+        for tp_rank in range(tp):
+            runner = _padding_runner()
+            runner._token_padding_state = TokenPaddingState.create(
+                1024,
+                device="cpu",
+                track_valid_tokens=True,
+                sequence_parallel_rank=tp_rank,
+                sequence_parallel_size=tp,
+            )
+            TPUModelRunner._token_padding_update(
+                runner, rows, num_valid_tokens=valid, rows_sliced=True
+            )
+            states[engine, tp_rank] = runner._token_padding_state
+    monkeypatch.setattr(sequence_parallel, "_ACTIVE", True)
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: None)
+    num_tokens = rows * len(valids)
+    for (engine, tp_rank), state in states.items():
+
+        def all_gather(x, dim, state=state, tp_rank=tp_rank):
+            own = state.get_local_padding_mask(rows).to(torch.int8)
+            assert torch.equal(x, own)
+            return torch.cat(
+                [
+                    states[e, tp_rank].get_local_padding_mask(rows).to(torch.int8)
+                    for e in range(len(valids))
+                ],
+                dim=dim,
+            )
+
+        dp_group = SimpleNamespace(world_size=len(valids), all_gather=all_gather)
+        monkeypatch.setattr(parallel_state, "get_dp_group", lambda g=dp_group: g)
+        with token_padding.use_padding_state(state):
+            _, weights = token_padding.zero_routing_weights_for_padding(
+                torch.zeros(num_tokens, 2, dtype=torch.int32),
+                torch.ones(num_tokens, 2),
+                is_local_tensor=False,
+                is_sequence_parallel=True,
+            )
+        assert [i for i in range(num_tokens) if bool(weights[i].all())] == kept, (
+            engine,
+            tp_rank,
+        )
+
+
 @pytest.mark.parametrize("rows,valid", [(512, 300), (16, 5)])
 def test_every_rank_gets_the_full_mask(rows, valid):
     """A step's explicit valid count gives the whole step's mask and count:

@@ -40,6 +40,7 @@ from vllm_torchtpu.distributed.hier_reduce_scatter import (
     agreed_refusal_reason,
     moe_combine_reduce_scatter,
 )
+from vllm_torchtpu.distributed.pcp import get_pcp_world_size
 from vllm_torchtpu.layers.adapter import sequence_parallel, small_all_reduce_op
 from vllm_torchtpu.logger import init_logger
 
@@ -202,7 +203,18 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
 
     def _replicated_dp_group(self):
         """The DP group a replicated sequence-parallel step gathers over, or
-        None with a single DP engine."""
+        None with a single DP engine.
+
+        Refuses prefill context parallelism: each PCP rank holds its own
+        tokens, and neither the DP gather nor the combine below covers the
+        PCP ranks. The platform refuses sequence-parallel MoE with PCP > 1 at
+        startup too; this keeps the replicated form from relying on that.
+        """
+        if get_pcp_world_size() > 1:
+            raise NotImplementedError(
+                "A replicated sequence-parallel MoE step does not support "
+                "prefill context parallelism (pcp > 1)."
+            )
         group = get_dp_group()
         return group if group.world_size > 1 else None
 

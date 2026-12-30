@@ -222,6 +222,30 @@ def test_replicated_sequence_parallel_rows_under_data_parallelism(
     ep_group.reduce_scatter.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "method,count", [("dispatch", 3), ("dispatch_router_logits", 2), ("combine", 1)]
+)
+def test_a_replicated_sequence_parallel_step_refuses_prefill_context_parallelism(
+    monkeypatch, communicator, method, count
+):
+    # PCP2: each PCP rank holds its own tokens, which the replicated form's
+    # DP gather and combine do not cover. Refused before any collective.
+    groups = [Mock(world_size=8), Mock(world_size=4), Mock(world_size=2)]
+    monkeypatch.setattr(comm, "get_ep_group", lambda: groups[0])
+    monkeypatch.setattr(comm, "get_dp_group", lambda: groups[1])
+    monkeypatch.setattr(comm, "get_tp_group", lambda: groups[2])
+    monkeypatch.setattr(comm, "get_pcp_world_size", lambda: 2)
+    monkeypatch.setattr(comm.sequence_parallel, "_ACTIVE", False)
+    tensors = [torch.tensor([[i, i + 1]]) for i in range(count)]
+
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        getattr(communicator, method)(*tensors, is_sequence_parallel=True)
+    for group in groups:
+        group.all_gather.assert_not_called()
+        group.all_reduce.assert_not_called()
+        group.reduce_scatter.assert_not_called()
+
+
 def test_all_reduce_goes_through_the_small_collective_bridge(monkeypatch, communicator):
     base = Mock(return_value=torch.tensor([7.0]))
     monkeypatch.setattr(comm.DeviceCommunicatorBase, "all_reduce", base)
