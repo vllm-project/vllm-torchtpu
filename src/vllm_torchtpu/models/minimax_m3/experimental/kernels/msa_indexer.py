@@ -393,6 +393,12 @@ class DecodeOpt(NamedTuple):
     # Classes of at least this many query rows walk 16 chunks per grid step
     # instead of `flat` (0: off).
     flat16_min_rows: int = 0
+    # ``picks<N>`` (``picks``: N = 1): the flat stream picks the decode
+    # candidates from its VMEM scores (`_kernel_v3_flat_picks`) in steps of
+    # at least N query rows, when the caller gives it their pick
+    # (`FlatPicks`), instead of a separate call reading the scores back
+    # (0: off). Its per-step picks pay off over many blocks and steps.
+    picks_min_rows: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -564,6 +570,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(flat4_max_rows=int(item[8:]))
         elif item.startswith("flat16min") and item[9:].isdigit():
             opt = opt._replace(flat16_min_rows=int(item[9:]))
+        elif item.startswith("picks") and (item[5:].isdigit() or item == "picks"):
+            opt = opt._replace(picks_min_rows=int(item[5:] or 1))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
         elif item.startswith("pmin") and item[4:].isdigit():
@@ -587,7 +595,7 @@ def decode_opt() -> DecodeOpt:
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
             "half=%s unpair=%s pmin=%d pp=%d nb=%d cs=%s pair=%s pairt=%d "
-            "flat=%d flatmin=%d flat4max=%d flat16min=%d.",
+            "flat=%d flatmin=%d flat4max=%d flat16min=%d picks=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -617,6 +625,7 @@ def decode_opt() -> DecodeOpt:
             opt.flat_min_rows,
             opt.flat4_max_rows,
             opt.flat16_min_rows,
+            opt.picks_min_rows,
         )
     return opt
 
@@ -2552,6 +2561,7 @@ def _kernel_v3_flat(
     *,
     block_q,
     group,
+    after_wait=None,
 ):
     """`_kernel_v3_table_runs`' lane maxima of the decode tiles as one stream
     of `_FLAT_CHUNK`-page chunks over all work items, a fixed number per
@@ -2566,7 +2576,9 @@ def _kernel_v3_flat(
     copies) and its maxima land in columns past the request's pages, never
     read; the last step's chunks past the last chunk repeat that chunk
     (the same values in the same place). The live pages' maxima are
-    `_kernel_v3`'s, bit for bit."""
+    `_kernel_v3`'s, bit for bit. `after_wait(item)`, if given, runs in each
+    step's body once its pages have landed, with the step's first item: the
+    tiles before that item's are scored."""
     slots, step_pages, rows, head_dim = buf.shape
     ahead = slots - 1
     cps = step_pages // _FLAT_CHUNK
@@ -2682,6 +2694,10 @@ def _kernel_v3_flat(
         wait(step_pages, slot)
         w, k = walk_ref[0], walk_ref[1]
         nw, nk = walk_ref[2], walk_ref[3]
+        if after_wait is not None:
+            # In the chunks' basic block (after the wait), so its work
+            # overlaps their matmuls.
+            after_wait(w)
         lane = jax.lax.broadcasted_iota(jnp.int32, (block_q, 128), 1)
         for pos in range(cps):
             tile, _, first, _ = item(w)
@@ -2722,6 +2738,133 @@ def _kernel_v3_flat(
         walk_ref[3] = nk
 
     run()
+
+
+class FlatPicks(NamedTuple):
+    """``DecodeOpt.picks_min_rows``: the decode tiles' candidates picked by
+    `_kernel_v3_flat_picks` from its VMEM scores, in blocks of
+    `rows_per_block` score rows (built by `msa_dcp._tile_candidates`, the
+    kernel side `msa_dcp._flat_block_picks`)."""
+
+    # (tile_seq, tile_row0, num_tiles, block_q) -> (each score row's
+    # position [tiles * block_q] int32, [2] int32: the rank, the blocks to
+    # pick)
+    rows: Callable
+    # Kernel side: (scores_ref, pos_ref, out_ref, rows_ref, rank, block,
+    # chunks) picks a block's rows from the first `chunks` (an int, or
+    # traced) chunks of `scores_ref` into `out_ref`.
+    pick: Callable
+    rows_per_block: int
+    # Score rows per row of the picks' ``[rows / rows_per_out, out_cols]``
+    # f32 output.
+    rows_per_out: int
+    out_cols: int
+
+
+# Score chunks `_kernel_v3_flat_picks` picks a block from in a step's body;
+# a block of more is picked after the last step.
+_FLAT_PICK_CHUNKS = 2
+
+
+def _kernel_v3_flat_picks(
+    # Scalar prefetch
+    work_ref,
+    tile_seq_ref,
+    seq_pages_ref,
+    counts_ref,  # `_kernel_v3_flat`'s [4], then the rank and the blocks to pick
+    first_pages_ref,
+    # In
+    q_ref,
+    cache_ref,
+    table_hbm,
+    pos_ref,  # [1, rows] each score row's position
+    # Out
+    picks_ref,
+    # Scratch
+    o_ref,  # [tiles * Bq, P] scores, whole in VMEM
+    buf,
+    sems,
+    table_ref,
+    table_sems,
+    walk_ref,
+    picked_ref,  # SMEM [1]: blocks picked so far
+    rows_ref,  # VMEM [rows_per_block, 128] f32, `pick`'s staging
+    *,
+    block_q,
+    group,
+    pick,
+    rows_per_block,
+):
+    """`_kernel_v3_flat` with the candidates picked from its VMEM scores as
+    their tiles complete: each step's body (where its pages have landed)
+    picks the next block of `rows_per_block` score rows over its first
+    `_FLAT_PICK_CHUNKS` chunks, its work beside the step's matmuls, and
+    counts it picked once every tile of the block was scored in earlier
+    steps (before, the same rows are picked again later). After the last
+    step the blocks left, and those whose rows see more chunks, are picked
+    over all of their chunks. The picks are `pick`'s of the finished
+    scores: the same bits as picking them in a separate call."""
+    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    tiles_per_block = rows_per_block // block_q
+    num_blocks = o_ref.shape[0] // rows_per_block
+    chunks = min(_FLAT_PICK_CHUNKS, o_ref.shape[1] // 128)
+    rank, live_blocks = counts_ref[4], counts_ref[5]
+
+    def chunks_of(b):
+        """Block `b`'s 128-column chunks: its tiles' requests' most pages
+        (a row sees at most its request's pages; a tile past the live ones
+        names some request)."""
+        n = 1
+        for t in range(tiles_per_block):
+            seq = tile_seq_ref[b * tiles_per_block + t] & _SEQ_MASK
+            n = jnp.maximum(n, (seq_pages_ref[seq] + 127) // 128)
+        return n
+
+    @pl.when(step == 0)
+    def _():
+        picked_ref[0] = 0
+
+    def pick_next(item):
+        b = picked_ref[0]
+        scored = (work_ref[item] >> _TILE_SHIFT) // tiles_per_block
+        block = jnp.minimum(b, num_blocks - 1)
+        pick(o_ref, pos_ref, picks_ref, rows_ref, rank, block, chunks)
+        picked_ref[0] = b + ((b < scored) & (b < live_blocks)).astype(jnp.int32)
+
+    _kernel_v3_flat(
+        work_ref,
+        tile_seq_ref,
+        seq_pages_ref,
+        counts_ref,
+        first_pages_ref,
+        q_ref,
+        cache_ref,
+        table_hbm,
+        o_ref,
+        buf,
+        sems,
+        table_ref,
+        table_sems,
+        walk_ref,
+        block_q=block_q,
+        group=group,
+        after_wait=pick_next,
+    )
+
+    @pl.when(step == num_steps - 1)
+    def _():
+        picked = picked_ref[0]
+
+        def tail(b, carry):
+            n = chunks_of(b)
+
+            @pl.when((b >= picked) | (n > chunks))
+            def _():
+                pick(o_ref, pos_ref, picks_ref, rows_ref, rank, b, n)
+
+            return carry
+
+        jax.lax.fori_loop(0, live_blocks, tail, 0)
 
 
 def flat_first_pages(
@@ -2841,8 +2984,10 @@ class ClassScores(NamedTuple):
     # the row, where fewer than f32's (the fp8 prefill tiles' bf16 maxima
     # scaled per row, `_chunk_maxima_split`); None otherwise.
     score_bits: int | None = None
-    # indexer_fused_picks: ([topk, tiles * Bq] scores, blocks); scores is None
-    picks: tuple | None = None
+    # indexer_fused_picks: ([topk, tiles * Bq] scores, blocks); flat picks
+    # (`FlatPicks`): the picks' [rows / rows_per_out, out_cols] f32 output.
+    # scores is None with either.
+    picks: tuple | jax.Array | None = None
 
 
 # Significant bits of a bf16 value.
@@ -2875,6 +3020,7 @@ def _class_scores(
     prescaled=0,
     fused_picks=None,
     fp8_scores=0,
+    flat_picks=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -2911,7 +3057,10 @@ def _class_scores(
     ``picks`` the ``[topk, tiles * block_q]`` (scores, blocks).
     `fp8_scores` (indexer_fp8_scores 1 / 2, with `prescaled`): the prescaled
     keys are e4m3 and the unfused kernel scores e4m3 x e4m3
-    (`_kernel_v3`); not bitwise."""
+    (`_kernel_v3`); not bitwise. `flat_picks` (`FlatPicks`, token-major
+    decode tiles): where they score as one flat stream, the kernel picks
+    their candidates too; ``scores`` is then None and ``picks`` the picks'
+    output. Elsewhere it is unused (``picks`` None)."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -3247,6 +3396,7 @@ def _class_scores(
         q_spec = grid_spec.in_specs[0]
         grid = grid_spec.grid
         first_work = work
+        flat_picked = False
         if pair:
             # Two work items per grid step; the item count after the list.
             v3_options.update(
@@ -3367,6 +3517,47 @@ def _class_scores(
                 index_cache,
                 table,
             )
+            flat_picked = flat_picks is not None
+            if flat_picked:
+                per_block = flat_picks.rows_per_block
+                rows, cols = out_shape.shape
+                if rows % per_block or per_block % block_q or cols % 128:
+                    raise ValueError(
+                        f"flat picks need whole {per_block}-row blocks of "
+                        f"{block_q}-row tiles and 128-column chunks, got "
+                        f"{rows} x {cols} scores"
+                    )
+                row_pos, info = flat_picks.rows(
+                    tile_seq, tile_row0, num_tiles, block_q
+                )
+                kernel_fn = functools.partial(
+                    _kernel_v3_flat_picks,
+                    block_q=block_q,
+                    group=pages_per_step,
+                    pick=flat_picks.pick,
+                    rows_per_block=per_block,
+                )
+                in_specs = [*in_specs, pl.BlockSpec(memory_space=pltpu.VMEM)]
+                # The scores stay in VMEM scratch; the picks are the output.
+                scores_bytes = out_shape.shape[0] * out_shape.shape[1] * 4
+                ring_scratch = [
+                    pltpu.VMEM(out_shape.shape, jnp.float32),
+                    *ring_scratch,
+                    pltpu.SMEM((1,), jnp.int32),
+                    pltpu.VMEM((per_block, 128), jnp.float32),
+                ]
+                out_rows = out_shape.shape[0] // flat_picks.rows_per_out
+                out_shape = jax.ShapeDtypeStruct(
+                    (out_rows, flat_picks.out_cols), jnp.float32
+                )
+                # The rank and the blocks to pick after the flat counts.
+                counts = jnp.concatenate([counts, info])
+                operands = (*operands[:3], counts, *operands[4:], row_pos[None])
+                params = pltpu.CompilerParams(
+                    dimension_semantics=("arbitrary",),
+                    disable_bounds_checks=True,
+                    vmem_limit_bytes=ring + scores_bytes + (16 << 20),
+                )
         # Decode tiles copy their table runs; prefill tiles (many work items
         # per run: groups of 32-64 pages, several tiles per request) and
         # tables the runs do not fit scalar-prefetch the whole table.
@@ -3447,6 +3638,11 @@ def _class_scores(
             cost_estimate=cost_hint.estimate("scores", num_tokens),
             name="minimax_m3_msa_block_scores",
         )(*operands)
+        if flat_picked:
+            return _class_result(
+                None, scores_t, cu_q_lens, num_tokens, max_num_seqs, block_q,
+                max_tiles, tile_seq, tile_row0, num_tiles, first_tile, tile_start,
+            )  # fmt: skip
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:

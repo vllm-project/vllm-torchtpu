@@ -730,6 +730,9 @@ KNOBS: dict[str, Knob] = {
             # -s18c2-v12-w8: 16 chunks per flat step from 512 rows.
             "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
             "+flatmin64+flat4max192+flat16min512",
+            # ... with the candidates picked in the flat stream.
+            "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
+            "+flatmin64+flat4max192+flat16min512+picks1024",
         ),
     ),
     # MSA indexer prefill (token-major-reduced kernel v3 tiles, e.g. the

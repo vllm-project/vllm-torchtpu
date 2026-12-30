@@ -220,3 +220,84 @@ def test_token_major_q_rows_match_xla(tokens):
     got = msa_dcp.token_major_q_rows(iq, 64, interpret=True)
     ref = jnp.pad(iq.reshape(tokens * 4, 128).astype(jnp.float32), ((0, 64), (0, 0)))
     np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+
+_FLAT_DECODE_OPT = (
+    "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
+    "+flatmin64+flat4max192"
+)
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        # 12 requests of 1-2 column chunks per rank: blocks picked in the
+        # steps' bodies.
+        [5000, 140000, 9000, 700, 3000, 120000, 70000, 300, 20000, 90000, 9000, 2000],
+        # Rows seeing 3 chunks (picked after the last step), padding tokens.
+        [300000, 9000, 140000, 700, 3000, 200000, 70000, 300, 20000],
+    ],
+)
+@pytest.mark.parametrize("rank", [0, 5])
+def test_flat_picks_match_stream(monkeypatch, ctx, rank):
+    """``indexer_decode_opt`` ``picks``: the candidates picked in the flat
+    scoring kernel (`_kernel_v3_flat_picks`) equal the stream kernel's on
+    the same scores, bit for bit; ``picks<N>`` past the step's rows keeps
+    the separate call."""
+    model_plan.pin_value("dcp_candidates_slots", 6, monkeypatch)
+    model_plan.pin_value("dcp_tile_picks", "1", monkeypatch)
+    model_plan.pin_value("dcp_stream_candidates", "1", monkeypatch)
+    fused = []
+    kernel = msa_indexer._kernel_v3_flat_picks
+    monkeypatch.setattr(
+        msa_indexer,
+        "_kernel_v3_flat_picks",
+        lambda *a, **kw: fused.append(1) or kernel(*a, **kw),
+    )
+    dcp, page, d, topk, g = 8, 128, 128, 16, 4
+    rng = np.random.default_rng(len(ctx) + rank)
+    ctx = np.array(ctx)
+    reqs, max_seqs, pps = len(ctx), 16, 512
+    pad = 0 if reqs == 12 else 5
+    q_lens = np.full(reqs, _DECODE_ROWS)
+    t = int(q_lens.sum()) + pad
+    seq_lens = ctx + q_lens
+    pages = -(-seq_lens // (dcp * page))
+    num_pages = max(int(pages.sum()) + 2, 520)
+    tables = np.zeros((max_seqs, pps), np.int32)
+    perm = rng.permutation(np.arange(1, num_pages))
+    at = 0
+    for j in range(reqs):
+        tables[j, : pages[j]] = perm[at : at + pages[j]]
+        at += pages[j]
+    sl = np.zeros(max_seqs, np.int32)
+    sl[:reqs] = seq_lens
+    cu = np.full(max_seqs + 1, t - pad, np.int32)
+    cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
+    dist = np.array([0, 0, reqs], np.int32)
+    # Coarse scales: many exactly tied block scores.
+    nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
+    scale = (rng.integers(1, 4, (num_pages, page)) / 16).astype(np.float32)
+    idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
+    sc = jnp.asarray(
+        rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32
+    )
+    iq = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
+    meta = [jnp.asarray(x) for x in (sl, tables.reshape(-1), cu, dist)]
+    outs = []
+    for opt in (
+        _FLAT_DECODE_OPT,
+        _FLAT_DECODE_OPT + "+picks",
+        _FLAT_DECODE_OPT + "+picks4096",
+    ):
+        model_plan.pin_value("indexer_decode_opt", opt, monkeypatch)
+        out = msa_dcp.candidates_dcp(
+            iq, idx, *meta, block_size=page, topk=topk, init_blocks=1,
+            local_blocks=2, rank=rank, dcp=dcp, scale_cache=sc, interpret=True,
+            decode_rows=_DECODE_ROWS, index_q_rotated=True,
+        )  # fmt: skip
+        outs.append(np.asarray(out))
+    assert len(fused) == 1
+    assert outs[0].shape == (t, g * 2 * topk)
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out.view(np.uint32), outs[0].view(np.uint32))

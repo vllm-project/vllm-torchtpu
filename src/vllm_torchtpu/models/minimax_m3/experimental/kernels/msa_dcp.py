@@ -1656,6 +1656,84 @@ def _network_sort(vals: list, cols: list) -> tuple[list, list]:
     return v, c
 
 
+def _stream_top_of_both(vals, cols, ov, oc) -> tuple[list, list]:
+    """The top ``len(vals)`` of two sorted lists, sorted: level i against the
+    other list's last-but-i level (a bitonic list), then its sort."""
+    topk = len(vals)
+    v, c = [], []
+    for i in range(topk):
+        j = topk - 1 - i
+        win = _beats(vals[i], cols[i], ov[j], oc[j])
+        v.append(jnp.where(win, vals[i], ov[j]))
+        c.append(jnp.where(win, cols[i], oc[j]))
+    _sort_bitonic(v, c)
+    return v, c
+
+
+def _stream_row_picks(vals, cols, *, rank, dcp) -> jax.Array:
+    """A block's 8 sublane lists (``topk`` levels of ``[8, rows]``) merged
+    across sublanes in 3 rounds, each against the lists `d` sublanes on, ->
+    ``[rows, rows]`` f32: each row's picks then their block ids (-1 for a
+    -inf pick), zeros after."""
+    topk = len(vals)
+    d = _STREAMS // 2
+    while d:
+        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
+        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
+        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
+        vals, cols = _stream_top_of_both(vals, cols, ov, oc)
+        d //= 2
+    # Sublane 0 holds the row's picks.
+    picked = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
+    col = jnp.concatenate([c[:1] for c in cols], axis=0)
+    ids = jnp.where(picked > _NEG_INF, col * dcp + rank, -1)
+    return jnp.concatenate(
+        [
+            picked,
+            ids.astype(jnp.float32),
+            jnp.zeros((_SLOT_ROWS - 2 * topk, _SLOT_ROWS), jnp.float32),
+        ],
+        axis=0,
+    ).T
+
+
+def _stream_masked(s, col, nv, *, rank, dcp, init_blocks, local_blocks):
+    """Scores `s` of columns `col` for rows that see `nv` blocks: invisible
+    blocks -inf, the forced local and initial blocks their forced scores."""
+    blocks = col * dcp + rank
+    visible = blocks < nv
+    s = jnp.where(visible, s, _NEG_INF)
+    s = jnp.where(
+        visible & (blocks >= nv - local_blocks), msa_select._FORCED_LOCAL_SCORE, s
+    )
+    return jnp.where(visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s)
+
+
+def _stream_chunk_lists(scores_t, first_col, nv, masked) -> tuple[list, list]:
+    """A chunk's ``[columns, rows]`` scores (column ``first_col + c`` in row
+    ``c``) as `_STREAMS`-column score vregs and their columns, masked, in
+    column order."""
+    sub = jax.lax.broadcasted_iota(jnp.int32, (_STREAMS, _SLOT_ROWS), 0)
+    vals, cols = [], []
+    for g in range(scores_t.shape[0] // _STREAMS):
+        col = sub + (first_col + g * _STREAMS)
+        vals.append(masked(scores_t[g * _STREAMS : (g + 1) * _STREAMS], col, nv))
+        cols.append(col)
+    return vals, cols
+
+
+def _store_token_rows(out_ref, rows_ref, picks, b, token_rows, topk):
+    """Block `b`'s ``[rows, rows]`` picks as its ``rows / token_rows`` output
+    rows (token_rows consecutive rows per output row)."""
+    out_rows = _SLOT_ROWS // token_rows
+    row0 = b * out_rows
+    if not isinstance(b, int):
+        row0 = pl.multiple_of(row0, out_rows)
+    out_ref[pl.ds(row0, out_rows), :] = _regroup_rows(
+        rows_ref, picks, token_rows, 2 * topk
+    )
+
+
 def _stream_candidates_kernel(
     rank_ref,
     live_ref,
@@ -1705,7 +1783,6 @@ def _stream_candidates_kernel(
     max_chunks = num_cols // _SLOT_CHUNK
     num_blocks = -(-num_rows // _SLOT_ROWS)
     num_live = live_ref[0] if live else num_blocks
-    sub = jax.lax.broadcasted_iota(jnp.int32, (_STREAMS, _SLOT_ROWS), 0)
 
     num_groups = -(-num_blocks // group)
     live_groups = -(-num_live // group) if live else num_groups
@@ -1765,40 +1842,18 @@ def _stream_candidates_kernel(
             new_cols.append(c)
         return new_vals, new_cols
 
-    def top_of_both(vals, cols, ov, oc):
-        """The top `topk` of two sorted lists, sorted: level i against the
-        other list's level topk - 1 - i (a bitonic list), then its sort."""
-        v, c = [], []
-        for i in range(topk):
-            j = topk - 1 - i
-            win = _beats(vals[i], cols[i], ov[j], oc[j])
-            v.append(jnp.where(win, vals[i], ov[j]))
-            c.append(jnp.where(win, cols[i], oc[j]))
-        _sort_bitonic(v, c)
-        return v, c
-
-    def merge(vals, cols, d):
-        """Each sublane's list merged with the list `d` sublanes on."""
-        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
-        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
-        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
-        return top_of_both(vals, cols, ov, oc)
-
+    top_of_both = _stream_top_of_both
     empty = (
         [jnp.full((_STREAMS, _SLOT_ROWS), _NEG_INF, jnp.float32)] * topk,
         [jnp.full((_STREAMS, _SLOT_ROWS), _NO_COLUMN, jnp.int32)] * topk,
     )
-
-    def masked(s, col, nv):
-        blocks = col * dcp + rank
-        visible = blocks < nv
-        s = jnp.where(visible, s, _NEG_INF)
-        s = jnp.where(
-            visible & (blocks >= nv - local_blocks), msa_select._FORCED_LOCAL_SCORE, s
-        )
-        return jnp.where(
-            visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
-        )
+    masked = functools.partial(
+        _stream_masked,
+        rank=rank,
+        dcp=dcp,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+    )
 
     def run_group(gi, carry):
         blocks = [blk(gi, slot) for slot in range(group)]
@@ -1814,13 +1869,9 @@ def _stream_candidates_kernel(
             for slot, b in enumerate(blocks):
                 copy(b, slot, j).wait()
                 scores = raw_ref[slot, j, :, :width].T  # [columns, rows]
-                vals, cols = [], []
-                for g in range(width // _STREAMS):
-                    col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
-                    s = scores[g * _STREAMS : (g + 1) * _STREAMS]
-                    vals.append(masked(s, col, nvs[slot]))
-                    cols.append(col)
-                out.append((vals, cols))
+                out.append(
+                    _stream_chunk_lists(scores, j * _SLOT_CHUNK, nvs[slot], masked)
+                )
             return out
 
         def chunk(j, lists):
@@ -1878,30 +1929,9 @@ def _stream_candidates_kernel(
         elif gi + 1 < num_groups:
             start(gi + 1)
         for b, (vals, cols) in zip(blocks, lists):
-            d = _STREAMS // 2
-            while d:
-                vals, cols = merge(vals, cols, d)
-                d //= 2
-            # Sublane 0 holds the row's picks.
-            picked = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
-            col = jnp.concatenate([c[:1] for c in cols], axis=0)
-            ids = jnp.where(picked > _NEG_INF, col * dcp + rank, -1)
-            picks = jnp.concatenate(
-                [
-                    picked,
-                    ids.astype(jnp.float32),
-                    jnp.zeros((_SLOT_ROWS - 2 * topk, _SLOT_ROWS), jnp.float32),
-                ],
-                axis=0,
-            ).T
+            picks = _stream_row_picks(vals, cols, rank=rank, dcp=dcp)
             if token_rows > 1:
-                out_rows = _SLOT_ROWS // token_rows
-                row0 = b * out_rows
-                if not isinstance(b, int):
-                    row0 = pl.multiple_of(row0, out_rows)
-                out_ref[pl.ds(row0, out_rows), :] = _regroup_rows(
-                    rows_ref[0], picks, token_rows, 2 * topk
-                )
+                _store_token_rows(out_ref, rows_ref[0], picks, b, token_rows, topk)
                 continue
             rows = _SLOT_ROWS if live else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
             out_ref[pl.ds(_block_row(b), rows), :] = picks[:rows, : 2 * topk]
@@ -1913,6 +1943,58 @@ def _stream_candidates_kernel(
     else:  # static groups: the last block may be partial
         for gi in range(num_groups):
             run_group(gi, 0)
+
+
+def _flat_block_picks(
+    scores_ref,
+    pos_ref,
+    out_ref,
+    rows_ref,
+    rank,
+    b,
+    chunks,
+    *,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+    token_rows,
+):
+    """`_stream_candidates_kernel`'s picks of score rows ``[b * 128, (b + 1)
+    * 128)`` (``topk == _CHUNK_STREAM``), read from ``scores_ref [rows, P]``
+    in VMEM over its first `chunks` 128-column chunks (an int: straight-line
+    code; traced: a loop), and stored as that kernel stores them with
+    `token_rows` (`msa_indexer._kernel_v3_flat_picks`). Columns past the
+    rows' visible blocks are masked: any count of chunks holding them gives
+    the same picks."""
+    row0 = pl.multiple_of(b * _SLOT_ROWS, _SLOT_ROWS)
+    nv = pos_ref[:, pl.ds(row0, _SLOT_ROWS)] // block_size + 1
+    masked = functools.partial(
+        _stream_masked,
+        rank=rank,
+        dcp=dcp,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+    )
+
+    def sorted_chunk(j):
+        first = j * _SLOT_CHUNK
+        if not isinstance(j, int):
+            first = pl.multiple_of(first, _SLOT_CHUNK)
+        scores = scores_ref[pl.ds(row0, _SLOT_ROWS), pl.ds(first, _SLOT_CHUNK)].T
+        return _network_sort(*_stream_chunk_lists(scores, first, nv, masked))
+
+    lists = sorted_chunk(0)
+    if isinstance(chunks, int):
+        for j in range(1, chunks):
+            lists = _stream_top_of_both(*lists, *sorted_chunk(j))
+    else:
+        lists = jax.lax.fori_loop(
+            1, chunks, lambda j, top: _stream_top_of_both(*top, *sorted_chunk(j)), lists
+        )
+    picks = _stream_row_picks(*lists, rank=rank, dcp=dcp)
+    _store_token_rows(out_ref, rows_ref, picks, b, token_rows, topk)
 
 
 def stream_candidates_supported(topk: int) -> bool:
@@ -4686,54 +4768,54 @@ def _tile_candidates(
     )
     if not plan.token_major:
         return None
-    small = plan.small()
-    if not slot_candidates_supported(small.scores.shape[-1], topk, depth):
-        return None
     lookup = msa_indexer.lookup
     bq = plan.small_block_q
-    max_tiles = small.tile_seq.shape[0]
-    # Each tile row's position: the tile's request's rows hold its tokens
-    # head by head (token by token with `one_class`), from the request's
-    # first position.
-    seq = small.tile_seq
-    cu0, cu1 = lookup(cu_q_lens, seq), lookup(cu_q_lens, seq + 1)
-    q_len = jnp.maximum(cu1 - cu0, 1)
-    row = small.tile_row0[:, None] + jnp.arange(bq, dtype=jnp.int32)[None, :]
-    rel = row - num_heads * cu0[:, None]
-    own = (
-        (jnp.arange(max_tiles, dtype=jnp.int32) < small.num_tiles)[:, None]
-        & (rel >= 0)
-        & (row < num_heads * cu1[:, None])
-    )
-    first_pos = lookup(seq_lens, seq) - q_len
-    # A row of another request (an aligned tile start) or of no tile sees no
-    # block.
-    row_pos = jnp.where(
-        own,
-        first_pos[:, None] + (rel // num_heads if one_class else rel % q_len[:, None]),
-        -block_size,
-    ).reshape(-1)
-    # Padding tokens pick as a token at position 0 (`msa.token_positions`)
-    # from one spare row past the live tiles, which nothing writes: its one
-    # visible block (block 0 on rank 0) is forced, so its scores are never
-    # read. One-class steps pick so in every row of no request from the
-    # real tokens' G * cu_q_lens[-1] rows through the step's G * T: in token
-    # order those rows are the padding tokens', which then need no select
-    # (`_token_rows`).
-    pad_row = small.num_tiles * bq
     has_pad = cu_q_lens[-1] < num_tokens
-    live_rows = pad_row + has_pad.astype(jnp.int32)
-    row_idx = jnp.arange(row_pos.shape[0])
-    pad_rows = row_idx == pad_row
-    if one_class:
-        step_rows = jnp.where(has_pad, num_heads * num_tokens, 0)
-        pad_rows |= (
-            ~own.reshape(-1)
-            & (row_idx >= num_heads * cu_q_lens[-1])
-            & (row_idx < step_rows)
+
+    def positions(tile_seq, tile_row0, num_tiles):
+        """Each tile row's position and the rows to pick: the tile's
+        request's rows hold its tokens head by head (token by token with
+        `one_class`), from the request's first position."""
+        max_tiles = tile_seq.shape[0]
+        cu0, cu1 = lookup(cu_q_lens, tile_seq), lookup(cu_q_lens, tile_seq + 1)
+        q_len = jnp.maximum(cu1 - cu0, 1)
+        row = tile_row0[:, None] + jnp.arange(bq, dtype=jnp.int32)[None, :]
+        rel = row - num_heads * cu0[:, None]
+        own = (
+            (jnp.arange(max_tiles, dtype=jnp.int32) < num_tiles)[:, None]
+            & (rel >= 0)
+            & (row < num_heads * cu1[:, None])
         )
-        live_rows = jnp.maximum(live_rows, step_rows)
-    row_pos = jnp.where(pad_rows & has_pad, 0, row_pos)
+        first_pos = lookup(seq_lens, tile_seq) - q_len
+        # A row of another request (an aligned tile start) or of no tile sees
+        # no block.
+        row_pos = jnp.where(
+            own,
+            first_pos[:, None]
+            + (rel // num_heads if one_class else rel % q_len[:, None]),
+            -block_size,
+        ).reshape(-1)
+        # Padding tokens pick as a token at position 0 (`msa.token_positions`)
+        # from one spare row past the live tiles, which nothing writes: its
+        # one visible block (block 0 on rank 0) is forced, so its scores are
+        # never read. One-class steps pick so in every row of no request from
+        # the real tokens' G * cu_q_lens[-1] rows through the step's G * T: in
+        # token order those rows are the padding tokens', which then need no
+        # select (`_token_rows`).
+        pad_row = num_tiles * bq
+        live_rows = pad_row + has_pad.astype(jnp.int32)
+        row_idx = jnp.arange(row_pos.shape[0])
+        pad_rows = row_idx == pad_row
+        if one_class:
+            step_rows = jnp.where(has_pad, num_heads * num_tokens, 0)
+            pad_rows |= (
+                ~own.reshape(-1)
+                & (row_idx >= num_heads * cu_q_lens[-1])
+                & (row_idx < step_rows)
+            )
+            live_rows = jnp.maximum(live_rows, step_rows)
+        return jnp.where(pad_rows & has_pad, 0, row_pos), live_rows
+
     # One-class picks come out as token rows (a token's G heads' picks in one
     # row), regrouped in the kernel where they fill its 128 lanes.
     regroups = (
@@ -4743,29 +4825,65 @@ def _tile_candidates(
         and num_heads * 2 * topk == _SLOT_ROWS
     )
     token_rows = num_heads if regroups else 1
-    picks = decode_candidates_packed(
-        small.scores[:, None],
-        row_pos,
-        block_size=block_size,
-        topk=topk,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
-        rank=rank,
-        dcp=dcp,
-        depth=depth,
-        live_rows=live_rows,
-        # A decode step's live rows: its G * T rows, when no tile starts
-        # unaligned (each request's rows a multiple of the alignment), up to
-        # `_SLOT_STATIC_MAX_ROWS`.
-        static_rows=(
-            min(num_heads * num_tokens, _SLOT_STATIC_MAX_ROWS)
-            if model_plan.value(_STREAM_CANDIDATES_SLOT)
-            else num_heads * num_tokens
-        ),
-        step_rows=num_heads * num_tokens,
-        interpret=interpret,
-        token_rows=token_rows,
-    )  # [tiles * bq / token_rows, token_rows * 2 * topk]
+    # Flat picks replace the stream kernel's call below (token rows need it):
+    # its own code, so the same bits.
+    flat_picks = None
+    picks_min = msa_indexer.decode_opt().picks_min_rows
+    if regroups and topk == _CHUNK_STREAM and 0 < picks_min <= num_heads * num_tokens:
+
+        def flat_rows(tile_seq, tile_row0, num_tiles, tile_q):
+            assert tile_q == bq
+            row_pos, live_rows = positions(tile_seq, tile_row0, num_tiles)
+            num_blocks = row_pos.size // _SLOT_ROWS
+            blocks = jnp.clip(-(-live_rows // _SLOT_ROWS), 1, num_blocks)
+            return row_pos, jnp.stack([rank, blocks]).astype(jnp.int32)
+
+        flat_picks = msa_indexer.FlatPicks(
+            rows=flat_rows,
+            pick=functools.partial(
+                _flat_block_picks,
+                block_size=block_size,
+                topk=topk,
+                init_blocks=init_blocks,
+                local_blocks=local_blocks,
+                dcp=dcp,
+                token_rows=token_rows,
+            ),
+            rows_per_block=_SLOT_ROWS,
+            rows_per_out=token_rows,
+            out_cols=token_rows * 2 * topk,
+        )
+    small = plan.small() if flat_picks is None else plan.small(flat_picks=flat_picks)
+    pad_row = small.num_tiles * bq
+    if small.picks is not None:
+        picks = small.picks
+    else:
+        if not slot_candidates_supported(small.scores.shape[-1], topk, depth):
+            return None
+        row_pos, live_rows = positions(small.tile_seq, small.tile_row0, small.num_tiles)
+        picks = decode_candidates_packed(
+            small.scores[:, None],
+            row_pos,
+            block_size=block_size,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            rank=rank,
+            dcp=dcp,
+            depth=depth,
+            live_rows=live_rows,
+            # A decode step's live rows: its G * T rows, when no tile starts
+            # unaligned (each request's rows a multiple of the alignment), up to
+            # `_SLOT_STATIC_MAX_ROWS`.
+            static_rows=(
+                min(num_heads * num_tokens, _SLOT_STATIC_MAX_ROWS)
+                if model_plan.value(_STREAM_CANDIDATES_SLOT)
+                else num_heads * num_tokens
+            ),
+            step_rows=num_heads * num_tokens,
+            interpret=interpret,
+            token_rows=token_rows,
+        )  # [tiles * bq / token_rows, token_rows * 2 * topk]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
     seq_of_token = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
     real = tok < cu_q_lens[-1]

@@ -2294,7 +2294,10 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #   - the attention call sends its partials at 40-160 rows too, in place of
 #     the all-to-all (40 / 56 rows: raw blocks, the same bits) or the
 #     recursive-halving bf16 merge (48, 64-160 rows: pairs, the merge the
-#     192-512-row steps already take).
+#     192-512-row steps already take);
+#   - picks1024: from 1024 query rows the flat stream picks the decode
+#     candidates from its VMEM scores as their tiles complete, beside its
+#     matmuls, instead of a separate candidates call (bit-exact).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2302,7 +2305,9 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         "dcp_send_merge_pairs": "32-32;48-48;64-512",
         "dcp_send_merge_tight_vmem": "16-16;32-512",
         "staging_fused_unpack": "on",
-        "indexer_decode_opt": D_DECODE_V12["indexer_decode_opt"] + "+flat16min512",
+        "indexer_decode_opt": (
+            D_DECODE_V12["indexer_decode_opt"] + "+flat16min512+picks1024"
+        ),
         "dcp_send_merge_pair_defer": "32-32;48-48;64-512",
         "dcp_send_merge_pair_early": "32-32;48-48;64-512",
         "dcp_send_merge_pair_send_first": "288-512",
