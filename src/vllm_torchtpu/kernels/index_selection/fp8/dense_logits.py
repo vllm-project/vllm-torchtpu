@@ -688,6 +688,7 @@ def _kernel_with_block_scores(
         "reuse_keys",
         "candidate_block_size",
         "fp32_head_reduce",
+        "fill_dead_tiles",
         "interpret",
     )
 )
@@ -708,6 +709,7 @@ def fp8_paged_mqa_logits(
     reuse_keys: bool = False,
     candidate_block_size: int | None = None,
     fp32_head_reduce: bool = False,
+    fill_dead_tiles: bool = True,
     interpret: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Return FP32 scores for the query window, with invalid positions set to -inf.
@@ -732,6 +734,11 @@ def fp8_paged_mqa_logits(
         fp32_head_reduce: Keep relu(q.k) and the head weights in FP32 through the
             head sum, with q.k on bf16 MXU operands (exact FP8 upcasts) instead
             of FP8 ones. False rounds both to BF16 and reduces in packed BF16.
+        fill_dead_tiles: False leaves the key tiles past a query tile's
+            context unwritten (their scores are undefined; columns past a row's
+            context inside its live tiles are still -inf), for a consumer that
+            reads no score at or past a row's ``context_lens``. Only multi-tile
+            outputs without ``candidate_block_size`` have dead tiles to fill.
         interpret: Run the kernel in Pallas TPU interpret mode.
     """
     tokens, heads, dim = q.shape
@@ -800,7 +807,7 @@ def fp8_paged_mqa_logits(
     # at -inf: one dense fill instead of a row DMA per padding tile.
     prefilled = width > config.key_tile and candidate_block_size is None
     aliases = {}
-    if prefilled:
+    if prefilled and fill_dead_tiles:
         inputs += (jnp.full((tokens, width), -jnp.inf, jnp.float32),)
         in_specs += (hbm,)
         # The buffer is the last operand, after the scalar-prefetch ones.

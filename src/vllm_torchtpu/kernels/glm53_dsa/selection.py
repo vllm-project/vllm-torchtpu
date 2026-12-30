@@ -150,6 +150,18 @@ def _topk_reference(scores: jax.Array, lengths: jax.Array, k: int) -> jax.Array:
     return jnp.where(ids < lengths[:, None], ids, -1).astype(jnp.int32)
 
 
+def reads_only_visible(width: int, k: int, *, use_sparsecore: bool = True) -> bool:
+    """Whether :func:`select_pools` takes the streaming SparseCore top-k
+    (unordered), which reads no score at or past a row's length; the other
+    paths read the whole row."""
+    return (
+        use_sparsecore
+        and width >= k
+        and jax.default_backend() == "tpu"
+        and streaming_topk.is_supported(width, k)
+    )
+
+
 def select_pools(
     scores: jax.Array,
     lengths: jax.Array,
@@ -173,17 +185,19 @@ def select_pools(
     if width < k:
         padded = jnp.pad(scores, ((0, 0), (0, k - width)), constant_values=-jnp.inf)
         return _topk_reference(padded, lengths, k)
-    if use_sparsecore and jax.default_backend() == "tpu" and rows > 0:
-        if streaming_topk.is_supported(width, k):
-            return streaming_topk.streaming_topk(
-                scores, valid_lengths=lengths, k=k, unordered=True
-            )
-        if (
-            supports_topk_width(k)
-            and width >= _SPARSECORE_MIN_WIDTH
-            and width % 16 == 0
-        ):
-            ids = sparsecore_topk(scores, k, lengths)
-            assert isinstance(ids, jax.Array)
-            return ids
+    if rows > 0 and reads_only_visible(width, k, use_sparsecore=use_sparsecore):
+        return streaming_topk.streaming_topk(
+            scores, valid_lengths=lengths, k=k, unordered=True
+        )
+    if (
+        use_sparsecore
+        and jax.default_backend() == "tpu"
+        and rows > 0
+        and supports_topk_width(k)
+        and width >= _SPARSECORE_MIN_WIDTH
+        and width % 16 == 0
+    ):
+        ids = sparsecore_topk(scores, k, lengths)
+        assert isinstance(ids, jax.Array)
+        return ids
     return _topk_reference(scores, lengths, k)

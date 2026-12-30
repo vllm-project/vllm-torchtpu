@@ -415,6 +415,10 @@ def glm53_dsa_indexer_select(
         scorer_table = jnp.pad(table, ((0, 1), (0, 0)), constant_values=-1)
         scorer_query_size = max(spec.query_size, 4) if tokens > 64 else spec.query_size
         use_sc = not scorer_interpret
+        # Scores past a row's visible pools are never read by the top-k then.
+        fill_dead_tiles = not selection.reads_only_visible(
+            score_width, selected, use_sparsecore=use_sc
+        )
         chunk = max(_PREFILL_QUERY_CHUNK, -(-local // _PREFILL_MAX_CHUNKS))
         chunk = -(-chunk // 16) * 16
 
@@ -433,6 +437,7 @@ def glm53_dsa_indexer_select(
                 query_start=start,
                 query_count=count,
                 fp32_head_reduce=True,
+                fill_dead_tiles=fill_dead_tiles,
                 interpret=scorer_interpret,
             )
             ids = selection.select_pools(
