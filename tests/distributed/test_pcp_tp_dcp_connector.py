@@ -22,7 +22,6 @@ from vllm import envs as vllm_envs
 from vllm.config import CacheConfig
 from vllm.v1.request import RequestStatus
 
-from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
@@ -598,9 +597,7 @@ def test_raiden_worker_seq_on_lane_reads_cache_config_without_env(
         admit_spy.assert_called_once()
 
         # 2. _admit_raiden_hybrid_kv_cache
-        monkeypatch.setattr(
-            tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
-        )
+        monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000")
         admit_worker, runner = _block_major_admission_worker()
         _set_layout(admit_worker, block_size=256)
         if expected_sol:

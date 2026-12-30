@@ -58,7 +58,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
 
-from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kv_cache_materializer import materialize_kv_cache_tensors
 from vllm_torchtpu.layers.adapter import attention as attn_adapter
 from vllm_torchtpu.layers.adapter.attention import (
@@ -135,7 +134,7 @@ def _make_uninitialized_layout_config(
     """Build a `VllmConfig` without running layout resolution under the test env,
     then reset `kv_cache_layout = None` so `check_and_update_config` resolves fresh."""
     with monkeypatch.context() as ctx:
-        ctx.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", False)
+        ctx.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "0")
         ctx.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         cfg = _make_vllm_config(backend=backend, layout=None)
     cfg.cache_config.kv_cache_layout = None
@@ -163,7 +162,7 @@ def _make_uninitialized_layout_config(
 def test_batched_backend_supported_kv_cache_layouts_honors_block_major(
     monkeypatch, block_major, expected
 ):
-    monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", block_major)
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1" if block_major else "0")
     assert PallasBatchedRPAAttentionBackend.supported_kv_cache_layouts() == expected
 
 
@@ -212,7 +211,7 @@ def test_platform_resolves_block_major_and_hnd_layouts(
     vllm_envs.disable_envs_cache()
     try:
         cfg = _make_uninitialized_layout_config(monkeypatch, backend_enum)
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", block_major)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1" if block_major else "0")
         if layout_env is None:
             monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         else:
@@ -244,7 +243,7 @@ def test_platform_rejects_incompatible_layouts_under_block_major(
     vllm_envs.disable_envs_cache()
     try:
         cfg = _make_uninitialized_layout_config(monkeypatch, backend_enum)
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout_env)
         with pytest.raises(ValueError, match="valid layouts"):
             TpuPlatform.check_and_update_config(cfg)
@@ -260,7 +259,7 @@ def test_platform_rejects_hd64_under_blhnc(monkeypatch):
         cfg = _make_uninitialized_layout_config(
             monkeypatch, AttentionBackendEnum.CUSTOM
         )
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
         fake_arch = [SimpleNamespace(head_size=64)]
         cfg.model_config = SimpleNamespace(
@@ -320,8 +319,8 @@ def test_hybrid_unified_block_major_layout_per_backend(
             get_head_size=lambda: 256,
             model_arch_config=_FakeArchConfig(),
         )
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
-        monkeypatch.setattr(tpu_envs, "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", True)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
         if layout_env is None:
             monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         else:
@@ -406,8 +405,8 @@ def test_hybrid_unified_block_major_rejects_explicit_block_outermost_layout(
                 __getitem__=lambda _self, _idx: SimpleNamespace(head_size=256),
             ),
         )
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
-        monkeypatch.setattr(tpu_envs, "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", True)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
         if via_cache_config:
             monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
             cfg.cache_config.kv_cache_layout = "BLNHC"
@@ -713,7 +712,7 @@ def test_kv_cache_manager_dense_block_major_both_pool_modes_and_raiden(
     )
     manager = kcm.KVCacheManager(runner)
 
-    monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
     monkeypatch.setattr(attn_adapter.PallasAttentionBackendImpl, "_kernel_registry", {})
     monkeypatch.setattr(raiden_store, "_all_ranks_leaf_kv_cache_specs", None)
     raiden_store.record_all_ranks_leaf_kv_cache_specs([kv_cfg])
@@ -1073,7 +1072,7 @@ def test_direct_cache_config_nhd_hnd_alias_translated_under_block_major(monkeypa
     was_cached = vllm_envs._is_envs_cache_enabled()
     vllm_envs.disable_envs_cache()
     try:
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         cfg = _make_uninitialized_layout_config(
             monkeypatch, AttentionBackendEnum.CUSTOM
@@ -1147,7 +1146,7 @@ def test_dense_bundle_initialize_kernel_builds_block_major_op_and_distinct_layou
         set_vllm_model_wrapper_context,
     )
 
-    monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
     monkeypatch.setattr(attn_adapter.PallasAttentionBackendImpl, "_kernel_registry", {})
 
     built_calls: list[dict[str, object]] = []
