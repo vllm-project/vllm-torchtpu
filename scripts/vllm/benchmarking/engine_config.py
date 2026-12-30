@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Load `engines/<id>.yaml` and render it for the benchmark shell scripts.
+"""Load `<model>/validation/engines/<id>.yaml` and render it for shell scripts.
 
 `run_benchmarks.sh` and `run_eval_flow.sh` read a run's settings as shell
 variables. A legacy `configs/<id>.sh` sets them directly. For a YAML engine,
@@ -60,7 +60,7 @@ _RESERVED_RENDERED_VARS = frozenset(
 
 @dataclasses.dataclass(frozen=True)
 class EngineSpec:
-    """Parsed engine layer specification (`engines/<id>.yaml`)."""
+    """Parsed engine layer specification (`validation/engines/<id>.yaml`)."""
 
     engine_id: str
     hf_id: str

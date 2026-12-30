@@ -27,7 +27,6 @@ import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
-BASELINES_PREFIX = "scripts/vllm/benchmarking/baselines/"
 BASELINE_SUFFIX = ".baseline.json"
 CHECK_REGRESSION_SCRIPT = Path(__file__).resolve().parent / "check_regression.py"
 
@@ -43,7 +42,7 @@ class BaselineChange(NamedTuple):
 
 def is_baseline_path(path: str) -> bool:
     """Return True when `path` is a tracked benchmark baseline JSON file."""
-    return path.startswith(BASELINES_PREFIX) and path.endswith(BASELINE_SUFFIX)
+    return Path(path).name != BASELINE_SUFFIX and path.endswith(BASELINE_SUFFIX)
 
 
 def _run_git(

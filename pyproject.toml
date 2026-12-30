@@ -317,6 +317,15 @@ py-modules = ["sitecustomize"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["vllm_torchtpu*"]
+exclude = [
+    "vllm_torchtpu.models.*.validation",
+    "vllm_torchtpu.models.*.validation.*",
+    "vllm_torchtpu.models.vllm.*.validation",
+    "vllm_torchtpu.models.vllm.*.validation.*",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["validation/*", "*/validation/*"]
 
 [tool.setuptools_scm]
 

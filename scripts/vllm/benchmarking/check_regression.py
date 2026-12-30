@@ -1333,13 +1333,31 @@ def evaluate_eval_manifest(
         )
 
     required_checks = [c for c in check_entries if c["gate"] == "required"]
+    if not required_checks:
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message="evaluation manifest has no required checks",
+            schemas_dir=contract.schemas_dir,
+        )
     if any(
         c["status"] in ("FAIL", "MISSING_RESULT", "MISSING_GOLDEN")
         for c in required_checks
     ):
         verdict = "FAIL"
-    elif not required_checks:
-        verdict = "NEUTRAL"
+    elif any(
+        c["status"] != "PASS"
+        or not any(m.get("status") in ("PASS", "FAIL") for m in c.get("metrics", []))
+        for c in required_checks
+    ):
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message="required check did not compare any gated metrics",
+            schemas_dir=contract.schemas_dir,
+        )
     else:
         verdict = "PASS"
 
@@ -1437,9 +1455,6 @@ def _run_eval_manifest(
             file=sys.stderr,
         )
         return 1
-    if verdict == "NEUTRAL":
-        print(f"NEUTRAL: eval {payload['eval_id']} has no required checks.")
-        return 0
     print(f"PASS: eval {payload['eval_id']} passed all required checks.")
     return 0
 
@@ -1631,7 +1646,8 @@ def main() -> int:
         "--eval",
         dest="eval_manifest",
         default=None,
-        help="Eval manifest ID or path (evals/<id>.yaml) for unified gating.",
+        help="Eval manifest ID or path (<model>/validation/evals/<id>.yaml) "
+        "for unified gating.",
     )
     parser.add_argument(
         "--output-json",

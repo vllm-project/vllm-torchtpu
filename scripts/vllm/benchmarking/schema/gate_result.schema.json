@@ -22,7 +22,7 @@
     },
     "verdict": {
       "type": "string",
-      "enum": ["PASS", "FAIL", "NEUTRAL", "ERROR"]
+      "enum": ["PASS", "FAIL", "ERROR"]
     },
     "message": {
       "type": ["string", "null"],
@@ -58,7 +58,7 @@
           },
           "gate": {
             "type": "string",
-            "enum": ["required", "advisory", "off"]
+            "enum": ["required", "off"]
           },
           "status": {
             "type": "string",
@@ -134,6 +134,31 @@
             }
           }
         }
+      }
+    }
+  },
+  "if": {
+    "required": ["verdict"],
+    "properties": {
+      "verdict": {
+        "enum": ["PASS", "FAIL"]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "checks": {
+        "minItems": 1,
+        "contains": {
+          "type": "object",
+          "required": ["gate"],
+          "properties": {
+            "gate": {
+              "const": "required"
+            }
+          }
+        },
+        "minContains": 1
       }
     }
   }

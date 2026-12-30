@@ -733,8 +733,18 @@ append_all_eval_suites() {
 # A YAML engine is rendered to the assignments a configs/<name>.sh makes.
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
 ENGINE_EVAL_ARGS=()
-if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
-    CONFIG_FILE="$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml"
+_engine_lookup_rc=0
+_engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
+_engine_kind=""
+_engine_rel=""
+if [ "$_engine_lookup_rc" -eq 0 ]; then
+    IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
+fi
+
+if [ "$_engine_lookup_rc" -eq 2 ]; then
+    exit 1
+elif [ "$_engine_kind" = "yaml" ]; then
+    CONFIG_FILE="$REPO_DIR/$_engine_rel"
     if [ -n "$EVAL_MANIFEST_FILE" ]; then
         ENGINE_EVAL_ARGS=(--eval "$EVAL_MANIFEST_FILE")
     else
@@ -745,7 +755,8 @@ if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
         EVAL_LOAD_PARAMS_JSON=$(extract_eval_load_params_json "$_default_eval_json") || exit 1
     fi
     CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine --engine "$CONFIG_NAME" "${ENGINE_EVAL_ARGS[@]}") || exit 1
-elif [ -f "$CONFIG_FILE" ]; then
+elif [ "$_engine_kind" = "legacy" ]; then
+    CONFIG_FILE="$REPO_DIR/$_engine_rel"
     CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
 else
     echo "ERROR: Config file not found: $CONFIG_FILE"
