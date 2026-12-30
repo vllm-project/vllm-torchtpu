@@ -3915,10 +3915,23 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return impl_fn
 
+    def _warn_if_local_head_swa_ignored(self) -> None:
+        if envs.TPU_GLM_LOOP_LOCAL_HEAD_SWA and (
+            self.dcp_size != 2 or self.pcp_kv_gather
+        ):
+            logger.warning_once(
+                "TPU_GLM_LOOP_LOCAL_HEAD_SWA=1 ignored: local-head SWA merge "
+                "requires dcp_size=2 and pcp_kv_gather=False "
+                "(got dcp_size=%d, pcp_kv_gather=%s).",
+                self.dcp_size,
+                self.pcp_kv_gather,
+            )
+
     def _build_sparse_mla_dcp_prefix_read_lse_op(
         self, layer: Any, dcp_size: int, interleave_size: int
     ):
         """DCP read-only Bank A op returning ``(partial_out, partial_lse)``."""
+        self._warn_if_local_head_swa_ignored()
         from vllm_torchtpu.layers.core.attention_interface import (
             sparse_mla_attention_dcp,
             sparse_mla_attention_dcp_unified,
@@ -4822,6 +4835,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         and self.dcp_size == 2
                         and not self.pcp_kv_gather
                     )
+                    if (
+                        envs.TPU_GLM_LOOP_LOCAL_HEAD_SWA
+                        and not local_head_swa
+                        and not torch.compiler.is_compiling()
+                    ):
+                        self._warn_if_local_head_swa_ignored()
                     if local_head_swa:
                         if not use_qrep:
                             ql_nope_win, q_pe_win = ql_nope_flat, q_pe_flat

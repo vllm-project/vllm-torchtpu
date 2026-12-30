@@ -263,7 +263,8 @@ def _merge_received_with_lse(
     weights = weights / safe_denom
     # The compiler lowers multiply-then-sum to a dot that rounds f32 operands to
     # bf16. Splitting the weights into a bf16 part and a residual keeps it exact.
-    o_f32 = o_recv.to(torch.float32)
+    # An empty rank (l_recv == -inf) may hold NaNs; NaN * 0.0 = NaN.
+    o_f32 = torch.where(finite.unsqueeze(-1), o_recv, 0.0).to(torch.float32)
     w_hi = weights.to(torch.bfloat16).to(torch.float32)
     w_lo = weights - w_hi
     merged = (o_f32 * w_hi.unsqueeze(-1)).sum(dim=0) + (o_f32 * w_lo.unsqueeze(-1)).sum(
@@ -271,12 +272,6 @@ def _merge_received_with_lse(
     )
     merged_lse = torch.where(denom > 0, safe_shift + torch.log(safe_denom), neg_inf[0])
     return merged, merged_lse
-
-
-def _merge_received(o_recv: torch.Tensor, l_recv: torch.Tensor) -> torch.Tensor:
-    """`[R, T, h, V]` partials and `[R, T, h]` lse -> the f32 `[T, h, V]` merge."""
-    merged, _ = _merge_received_with_lse(o_recv, l_recv)
-    return merged
 
 
 def merge_attn_lse_pair(
@@ -289,8 +284,9 @@ def merge_attn_lse_pair(
 
     Computes the exact combined output and log-sum-exp in float32, treating
     non-finite (``-inf``) LSE entries as zero weight (empty bank). Uses the
-    same bf16 hi/lo weight split as ``_merge_received`` to preserve precision
-    when XLA lowers products. Two empty banks yield a zero output and ``-inf`` LSE.
+    same bf16 hi/lo weight split as ``_merge_received_with_lse`` to preserve
+    precision when XLA lowers products. Two empty banks yield a zero output and
+    ``-inf`` LSE.
 
     Args:
       out_a, out_b: ``[T, H, V]`` normalized attention outputs.

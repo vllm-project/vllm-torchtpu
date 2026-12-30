@@ -145,37 +145,38 @@ def _error_stats(got, ref):
     }
 
 
-def _weights(l_recv):
+def _weights_and_lse(l_recv):
     import torch
 
     finite = torch.isfinite(l_recv)
-    shift = torch.where(finite, l_recv, torch.full_like(l_recv, float("-inf"))).amax(
-        dim=0
-    )
+    neg_inf = torch.full_like(l_recv, float("-inf"))
+    shift = torch.where(finite, l_recv, neg_inf).amax(dim=0)
     shift = torch.where(torch.isfinite(shift), shift, torch.zeros_like(shift))
     w = torch.where(finite, torch.exp(l_recv - shift), torch.zeros_like(l_recv))
     den = w.sum(dim=0)
-    return w / torch.where(den > 0, den, torch.ones_like(den))
+    safe_den = torch.where(den > 0, den, torch.ones_like(den))
+    lse = torch.where(den > 0, shift + torch.log(safe_den), neg_inf[0])
+    return w / safe_den, lse
 
 
 def _merge_reduce_sum(o_recv, l_recv):
     """The plain multiply-then-sum form (compiles to a default-precision dot)."""
     import torch
 
-    w = _weights(l_recv)
-    return (o_recv.to(torch.float32) * w.unsqueeze(-1)).sum(dim=0)
+    w, lse = _weights_and_lse(l_recv)
+    return (o_recv.to(torch.float32) * w.unsqueeze(-1)).sum(dim=0), lse
 
 
 def _merge_unrolled(o_recv, l_recv):
     """An explicit elementwise f32 accumulation over the rank axis."""
     import torch
 
-    w = _weights(l_recv)
+    w, lse = _weights_and_lse(l_recv)
     o_f32 = o_recv.to(torch.float32)
     acc = o_f32[0] * w[0].unsqueeze(-1)
     for r in range(1, o_recv.shape[0]):
         acc = acc + o_f32[r] * w[r].unsqueeze(-1)
-    return acc
+    return acc, lse
 
 
 # Local-merge variants measured and checked beside the production one.
@@ -227,18 +228,18 @@ def _check(rank, world, group, cp_mla):
     # explicit per-rank f32 accumulation, and under HIGHEST op precision. They
     # tell a reduce-of-multiply rewritten into a default-precision (bf16) dot
     # apart from any other source of a compiled-only error.
-    real_merge = cp_mla._merge_received
+    real_merge = cp_mla._merge_received_with_lse
 
     _set_arm(cp_mla, "a2a")
     for name, variant in MERGE_VARIANTS.items():
         try:
-            cp_mla._merge_received = variant
+            cp_mla._merge_received_with_lse = variant
             got = _compile(merge)(o_dev, l_dev).cpu()
             report[f"diag/{name}/compiled"] = _error_stats(got, ref)
         except Exception as exc:  # noqa: BLE001 - reported to the parent
             report[f"diag/{name}/compiled"] = {"error": repr(exc)[:400]}
         finally:
-            cp_mla._merge_received = real_merge
+            cp_mla._merge_received_with_lse = real_merge
     try:
         from torch_tpu._internal.precision import Precision, precision
 
@@ -291,10 +292,10 @@ def _bench(rank, cp_mla, tokens_list, reps=10):
         torch.manual_seed(rank)
         o = torch.randn(tokens, HEADS, VDIM).to(torch.bfloat16).to("tpu")
         lse = (torch.randn(tokens, HEADS) * 3).to("tpu")
-        real_merge = cp_mla._merge_received
+        real_merge = cp_mla._merge_received_with_lse
         for arm in ("today", "a2a", *MERGE_VARIANTS):
             _set_arm(cp_mla, "a2a" if arm in MERGE_VARIANTS else arm)
-            cp_mla._merge_received = MERGE_VARIANTS.get(arm, real_merge)
+            cp_mla._merge_received_with_lse = MERGE_VARIANTS.get(arm, real_merge)
             try:
                 times = {}
                 for k in (1, 1 + reps):
@@ -316,7 +317,7 @@ def _bench(rank, cp_mla, tokens_list, reps=10):
             except Exception as exc:  # noqa: BLE001 - reported to the parent
                 out[f"{arm}@{tokens}"] = {"error": repr(exc)[:400]}
             finally:
-                cp_mla._merge_received = real_merge
+                cp_mla._merge_received_with_lse = real_merge
             if rank == 0:
                 print(f"BENCH T={tokens} {arm}: {out[f'{arm}@{tokens}']}", flush=True)
     return out

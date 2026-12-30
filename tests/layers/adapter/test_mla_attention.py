@@ -2371,12 +2371,24 @@ def test_indexer_k_append_xla_writes_every_row_in_place():
     np.testing.assert_array_equal(out, expected)
 
 
-@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize(
+    "dcp_size,local_head_swa,dcp_rank_spec,use_qrep",
+    [
+        (1, False, None, False),
+        (2, False, 0, False),
+        (2, True, 0, False),
+        (2, True, 0, True),
+        (2, True, 1, True),
+        (2, True, "tensor_rank0", True),
+        (2, True, "tensor_rank1", True),
+    ],
+)
 def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
-    monkeypatch, dcp_size
+    monkeypatch, dcp_size, local_head_swa, dcp_rank_spec, use_qrep
 ):
     """Cycle-1 Bank A consumes Cycle-0's captured gathered KV without calling
     the paged source_kv_cache gather op, and falls back when uncaptured."""
+    monkeypatch.setattr(envs, "TPU_GLM_LOOP_LOCAL_HEAD_SWA", local_head_swa)
     impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
     _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
     impl.dcp_size = dcp_size
@@ -2408,8 +2420,13 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
             torch.full((8,), 32, dtype=torch.int32),
         )
     )
-    lse_zeros = torch.zeros((8, src_layer.num_heads * dcp_size), dtype=torch.float32)
+    h_loc = dst_layer.num_heads
+    lse_local = torch.zeros((8, h_loc), dtype=torch.float32)
+    lse_zeros = torch.zeros((8, h_loc * dcp_size), dtype=torch.float32)
     dcp_out = op_out.repeat(1, dcp_size, 1)
+
+    merge_calls: list[dict] = []
+    expected_win_q: tuple[torch.Tensor, torch.Tensor] | None = None
 
     if dcp_size == 1:
         src_layer.sparse_mla_export_gathered_op = MagicMock(
@@ -2436,12 +2453,53 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
                 qp.repeat(1, dcp_size, 1),
             ),
         )
+
+        def fake_merge(partial, lse, **kw):
+            merge_calls.append(kw)
+            if kw.get("return_lse"):
+                return partial[:, :h_loc, :], lse[:, :h_loc]
+            return partial[:, :h_loc, :]
+
         monkeypatch.setattr(
             attention_adapter,
             "merge_lse_partials_scatter_heads",
-            lambda partial, lse, **_kw: partial[:, : src_layer.num_heads, :],
+            fake_merge,
         )
-        dst_layer._dcp_is_rank0 = 0
+        if dcp_rank_spec == "tensor_rank0":
+            dst_layer._dcp_is_rank0 = torch.tensor(True, dtype=torch.bool)
+            rank_idx = 0
+        elif dcp_rank_spec == "tensor_rank1":
+            dst_layer._dcp_is_rank0 = torch.tensor(False, dtype=torch.bool)
+            rank_idx = 1
+        else:
+            dst_layer._dcp_is_rank0 = dcp_rank_spec
+            rank_idx = int(dcp_rank_spec)
+
+        if use_qrep:
+            torch.manual_seed(42)
+            q_nope_r0 = torch.randn(8, h_loc, 128)
+            q_nope_r1 = torch.randn(8, h_loc, 128) + 3.0
+            q_pe_r0 = torch.randn(8, h_loc, 64)
+            q_pe_r1 = torch.randn(8, h_loc, 64) - 3.0
+            q_nope_rep = torch.cat([q_nope_r0, q_nope_r1], dim=1)
+            q_pe_rep = torch.cat([q_pe_r0, q_pe_r1], dim=1)
+            dst_layer.W_UK_T_dcp_qrep = torch.randn(h_loc * dcp_size, 128, 512) * 0.05
+            dst_layer.W_UK_T_dcp_qrep_scale = None
+            dst_inputs["q_dcp_replicated"] = (q_nope_rep, q_pe_rep)
+            ql_nope_rep = torch.einsum(
+                "thd,hdk->thk", q_nope_rep, dst_layer.W_UK_T_dcp_qrep
+            )
+            start = rank_idx * h_loc
+            expected_win_q = (
+                ql_nope_rep[:, start : start + h_loc, :],
+                q_pe_rep[:, start : start + h_loc, :],
+            )
+        elif local_head_swa:
+            ql_nope_loc = torch.einsum(
+                "thd,hdk->thk", dst_inputs["q"][0], dst_layer.W_UK_T
+            )
+            expected_win_q = (ql_nope_loc, dst_inputs["q"][1])
+
         src_layer.sparse_mla_dcp_op = MagicMock(return_value=(dcp_out, lse_zeros))
         src_layer.sparse_mla_dcp_export_gathered_op = MagicMock(
             return_value=(dcp_out, lse_zeros, g_tuple)
@@ -2452,9 +2510,8 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
         dst_layer.sparse_mla_dcp_prefix_read_lse_op = MagicMock(
             return_value=(dcp_out, lse_zeros)
         )
-        dst_layer.sparse_mla_window_lse_op = MagicMock(
-            return_value=(dcp_out, lse_zeros)
-        )
+        win_ret = (op_out, lse_local) if local_head_swa else (dcp_out, lse_zeros)
+        dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=win_ret)
 
     monkeypatch.setattr(
         "vllm.model_executor.layers.attention.attention.get_attention_context",
@@ -2465,6 +2522,7 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
     src_layer.__dict__["_capture_loop_gathered_kv"] = True
     impl.forward(layer=src_layer, **inputs)
     assert src_layer.__dict__.get("_captured_loop_gathered_kv") is g_tuple
+    merge_calls.clear()
     impl.forward(layer=dst_layer, **dst_inputs)
 
     if dcp_size == 1:
@@ -2484,6 +2542,106 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
         dst_layer.sparse_mla_prefix_read_lse_op.assert_called_once()
     else:
         dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_called_once()
+        assert len(merge_calls) == 2
+        if local_head_swa:
+            assert expected_win_q is not None
+            exp_nope, exp_pe = expected_win_q
+            assert dst_layer.sparse_mla_window_lse_op.call_count == 2
+            for call in dst_layer.sparse_mla_window_lse_op.call_args_list:
+                got_nope, got_pe = call.args[1], call.args[2]
+                assert got_nope.shape[1] == h_loc
+                assert got_pe.shape[1] == h_loc
+                torch.testing.assert_close(got_nope, exp_nope, rtol=0, atol=0)
+                torch.testing.assert_close(got_pe, exp_pe, rtol=0, atol=0)
+            for kw in merge_calls:
+                assert kw.get("return_lse") is True
+                assert kw.get("dcp_is_rank0") is dst_layer._dcp_is_rank0
+        else:
+            for call in dst_layer.sparse_mla_window_lse_op.call_args_list:
+                assert call.args[1].shape[1] == h_loc * dcp_size
+            for kw in merge_calls:
+                assert not kw.get("return_lse", False)
+
+
+@pytest.mark.parametrize(
+    "dcp_size,pcp_kv_gather,expect_warn",
+    [
+        (4, False, True),
+        (2, True, True),
+        (2, False, False),
+    ],
+)
+def test_local_head_swa_warns_when_ignored(
+    monkeypatch, dcp_size, pcp_kv_gather, expect_warn
+):
+    """Setting TPU_GLM_LOOP_LOCAL_HEAD_SWA=1 on unsupported DCP/PCP configs
+    emits a clear warning_once naming the flag, dcp_size, and pcp_kv_gather."""
+    monkeypatch.setattr(envs, "TPU_GLM_LOOP_LOCAL_HEAD_SWA", True)
+    impl, dst_layer, dst_inputs, op_out = _make_impl_and_layer(
+        k_scale=1.0, num_tokens=8
+    )
+    impl.dcp_size = dcp_size
+    impl.pcp_kv_gather = pcp_kv_gather
+
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.loop_swa_window = 128
+    dst_layer._dcp_is_rank0 = 0
+
+    unified_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = torch.zeros((8, 32), dtype=torch.int32)
+
+    h_loc = dst_layer.num_heads
+    lse_local = torch.zeros((8, h_loc), dtype=torch.float32)
+    lse_dcp = torch.zeros((8, h_loc * dcp_size), dtype=torch.float32)
+    dcp_out = op_out.repeat(1, dcp_size, 1)
+
+    monkeypatch.setattr(
+        attention_adapter,
+        "all_gather_heads",
+        lambda x, **_kw: x.repeat(1, dcp_size, 1),
+    )
+    monkeypatch.setattr(
+        attention_adapter,
+        "all_gather_q_nope_pe_heads",
+        lambda qn, qp, *_a, **_kw: (
+            qn.repeat(1, dcp_size, 1),
+            qp.repeat(1, dcp_size, 1),
+        ),
+    )
+    monkeypatch.setattr(
+        attention_adapter,
+        "merge_lse_partials_scatter_heads",
+        lambda partial, lse, **kw: (
+            (partial[:, :h_loc, :], lse[:, :h_loc])
+            if kw.get("return_lse")
+            else partial[:, :h_loc, :]
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (dst_inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    dst_layer.sparse_mla_dcp_prefix_read_lse_op = MagicMock(
+        return_value=(dcp_out, lse_dcp)
+    )
+    win_ret = (op_out, lse_local) if not expect_warn else (dcp_out, lse_dcp)
+    dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=win_ret)
+
+    with patch.object(attention_adapter.logger, "warning_once") as warn_once:
+        impl.forward(layer=dst_layer, **dst_inputs)
+
+    if expect_warn:
+        warn_once.assert_called_once()
+        fmt, *args = warn_once.call_args.args
+        msg = fmt % tuple(args)
+        assert "TPU_GLM_LOOP_LOCAL_HEAD_SWA" in msg
+        assert f"dcp_size={dcp_size}" in msg
+        assert f"pcp_kv_gather={pcp_kv_gather}" in msg
+    else:
+        warn_once.assert_not_called()
 
 
 def test_dual_bank_persistent_slot_ctx_dispatches_in_place_ops(monkeypatch):
