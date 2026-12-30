@@ -17,15 +17,16 @@ After `write_kv` the caches must hold a direct quantize-and-store of this
 step's latents at every cached position, with every other page untouched.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_mesh
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
-
-pytestmark = pytest.mark.tpu_test
 
 PAGE = 256
 PAGES_PER_SEQ = 8
@@ -37,12 +38,16 @@ REQUESTS = [(700, 1), (1801, 1), (1500, 300), (1290, 515), (5, 5)]
 NUM_TOKENS = 1152
 
 
-def _fp8_bytes(x):
-    x8 = jnp.asarray(x, jnp.float32).astype(jnp.float8_e4m3fn)
+def _fp8_bytes(x, k_scale=1.0):
+    fp8_max = tensorcore_kv_write.FP8_MAX
+    x = np.clip(np.asarray(x, np.float32) / k_scale, -fp8_max, fp8_max)
+    x8 = jnp.asarray(x).astype(jnp.float8_e4m3fn)
     return np.asarray(jax.lax.bitcast_convert_type(x8, jnp.uint8))
 
 
-def test_write_kv_matches_direct_store():
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("k_scale", [1.0, 0.5])
+def test_write_kv_matches_direct_store(k_scale):
     rng = np.random.default_rng(0)
     seq_lens = np.zeros(SLOTS, np.int32)
     starts = np.zeros(SLOTS + 1, np.int32)
@@ -58,10 +63,18 @@ def test_write_kv_matches_direct_store():
     nope = rng.integers(0, 256, (PAGES, PAGE, 512)).astype(np.uint8)
     rope = rng.integers(0, 256, (PAGES, PAGE, 128)).astype(np.uint8)
     rope[..., 64:] = 0
-    kv_c = jnp.asarray(rng.standard_normal((NUM_TOKENS, 512)) * 2, jnp.bfloat16)
-    k_pe = jnp.asarray(rng.standard_normal((NUM_TOKENS, 64)), jnp.bfloat16)
+    kv_c = rng.standard_normal((NUM_TOKENS, 512)) * 2
+    k_pe = rng.standard_normal((NUM_TOKENS, 64))
+    # A few latents past the FP8 range at this scale, which the clamp holds.
+    kv_c[::97, ::61] = 600 * k_scale
+    k_pe[::89, ::17] = -900 * k_scale
+    kv_c, k_pe = jnp.asarray(kv_c, jnp.bfloat16), jnp.asarray(k_pe, jnp.bfloat16)
 
-    write = jax.jit(tensorcore_kv_write.write_kv, donate_argnums=(0, 1))
+    # The scale is static: the kernel closes over it.
+    write = jax.jit(
+        functools.partial(tensorcore_kv_write.write_kv, k_scale=k_scale),
+        donate_argnums=(0, 1),
+    )
     got_nope, got_rope = write(
         jnp.asarray(nope.reshape(PAGES, PAGE, 4, 128)),
         jnp.asarray(rope.reshape(PAGES, PAGE // 4, 4, 128)),
@@ -79,8 +92,8 @@ def test_write_kv_matches_direct_store():
     for i, (kv, q) in enumerate(REQUESTS):
         for j, pos in enumerate(range(kv - q, kv)):
             page, slot = tables[i, pos // PAGE], pos % PAGE
-            want_nope[page, slot] = _fp8_bytes(kv_c[starts[i] + j])
-            want_rope[page, slot, :64] = _fp8_bytes(k_pe[starts[i] + j])
+            want_nope[page, slot] = _fp8_bytes(kv_c[starts[i] + j], k_scale)
+            want_rope[page, slot, :64] = _fp8_bytes(k_pe[starts[i] + j], k_scale)
     got_nope = np.asarray(got_nope).reshape(PAGES, PAGE, 512)
     got_rope = np.asarray(got_rope).reshape(PAGES, PAGE, 128)
     # Every cached position; slots past a request's length may change (the
@@ -96,6 +109,7 @@ def test_write_kv_matches_direct_store():
 
 
 def test_write_kv_estimates_each_tokens_rows():
+    # Traced for a v6e, on any host.
     i32 = jnp.int32
     got = kernel_cost_estimates(
         tensorcore_kv_write.write_kv,
@@ -107,6 +121,7 @@ def test_write_kv_estimates_each_tokens_rows():
         jnp.zeros((SLOTS * PAGES_PER_SEQ,), i32),
         jnp.zeros((SLOTS + 1,), i32),
         jnp.zeros((3,), i32),
+        mesh=v6e_mesh(),
     )["mla_tensorcore_kv_write"]
     assert got["flops"] == 2 * NUM_TOKENS * (512 + 64)
     meta = 4 * (SLOTS + SLOTS * PAGES_PER_SEQ + SLOTS + 1 + 1)
@@ -114,3 +129,28 @@ def test_write_kv_estimates_each_tokens_rows():
     # 512 nope bytes and a quarter rope tile per token; a tile per request.
     writes = NUM_TOKENS * (512 + 128) + SLOTS * 512
     assert got["bytes_accessed"] == meta + latents + writes
+
+
+def test_write_kv_fits_hy4_flashs_steps_and_refuses_larger():
+    """Hy4-Flash's 2,048-token step on 8 slots fits half of a v7x's 64 MiB;
+    a 16,384-token step on 64 slots needs about 73 MiB and raises, traced for a
+    v6e (a 64 MiB limit) on any host."""
+    tokens, slots = 2048, 8
+    segments = 2 * slots + tokens // PAGE + 2
+    tiles = tokens // 4 + segments * 9
+    assert tensorcore_kv_write.kv_write_vmem_bytes(tokens, segments, tiles) < 32 * 2**20
+    shapes = [
+        jax.ShapeDtypeStruct((PAGES, PAGE, 4, 128), jnp.uint8),
+        jax.ShapeDtypeStruct((PAGES, PAGE // 4, 4, 128), jnp.uint8),
+        jax.ShapeDtypeStruct((16384, 512), jnp.bfloat16),
+        jax.ShapeDtypeStruct((16384, 64), jnp.bfloat16),
+        jax.ShapeDtypeStruct((64,), jnp.int32),
+        jax.ShapeDtypeStruct((64 * PAGES_PER_SEQ,), jnp.int32),
+        jax.ShapeDtypeStruct((65,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+    ]
+    with (
+        jax.sharding.use_abstract_mesh(v6e_mesh()),
+        pytest.raises(NotImplementedError, match="keeps a step's latents in VMEM"),
+    ):
+        jax.eval_shape(tensorcore_kv_write.write_kv, *shapes)
