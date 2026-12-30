@@ -8,7 +8,7 @@
 // with OUT=$CDK_OUTPUT_DIR/outbox/<name>, and writes log and rc there. JAX's compile cache
 // stays in the pod across tasks. torch_tpu's executable cache (run.py's
 // DSV41_BENCH_COMPILE_CACHE_DIR, on disk) also outlives the pod: compile_cache.sh restores it
-// from GCS at start and mirrors it back after each task. The pod exits after
+// from GCS at start and adds new entries after each task. The pod exits after
 // IDLE_MIN minutes without a task.
 //
 // Variables: IDLE_MIN (default 40), TASK_TIMEOUT_S (default 3600), IMAGE, CC_CAP_GB (default 96: two trees passed 32, and a cleared cache costs a start 11 to 14 min).

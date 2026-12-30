@@ -10,7 +10,7 @@
 // DSV41_HEAD_ADDRESS / DSV41_HOST_RANK) or else the tree's decode_dp16 benchmark as the
 // server-steps recipe does, into $CDK_OUTPUT_DIR/outbox/<name> (rc and log there). torch_tpu's
 // executable cache (run.py's DSV41_BENCH_COMPILE_CACHE_DIR, on disk) persists across tasks and
-// pods: compile_cache.sh restores each host's copy from GCS at start and mirrors it back after
+// pods: compile_cache.sh restores each host's copy from GCS at start and adds new entries after
 // each task (a failed task still leaves only whole, content-keyed entries). vLLM's dynamo cache stays per launch. Pods exit after IDLE_MIN
 // minutes without a task. Driver: cdk-tpu/scripts/wb16.
 //
