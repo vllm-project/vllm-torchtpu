@@ -3569,9 +3569,27 @@ def test_subfolder_legacy_config_loads_in_flow_and_benchmarks(flow):
     assert proc_eval.returncode == 1
     assert "ERROR: --eval needs a YAML engine" in proc_eval.stdout
 
-    proc_escape = flow.run_unchecked("--skip-perf-check", config="../configs/fixture")
+    proc_escape = flow.run_unchecked(
+        "--skip-perf-check", config=f"../configs/{_FIXTURE_CONFIG}"
+    )
     assert proc_escape.returncode == 1
     assert "ERROR: Config file not found:" in proc_escape.stdout
+
+    proc_bench_escape = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            f"../configs/{_FIXTURE_CONFIG}",
+            "--dry-run",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bench_escape.returncode == 1
+    assert "ERROR: Config file not found:" in proc_bench_escape.stdout
 
 
 def _split_eval(flow: _Flow, kind: str) -> str:

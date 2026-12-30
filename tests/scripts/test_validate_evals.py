@@ -2474,6 +2474,14 @@ def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp
             "src/vllm_torchtpu/models/demo_model/validation/evals/sub/x.yaml",
             "must be direct '*.yaml' files",
         ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/engines/extra.yml",
+            "must be direct '*.yaml' files",
+        ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/engines/sub/x.yaml",
+            "must be direct '*.yaml' files",
+        ),
     ],
 )
 def test_validate_rejects_undeclared_validation_files(
