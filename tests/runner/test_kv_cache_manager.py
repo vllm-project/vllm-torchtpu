@@ -391,8 +391,7 @@ def test_get_kv_cache_spec_refuses_a_declared_layout_on_one_pinned_page(monkeypa
 def test_a_declared_window_needs_a_common_page_beside_a_drafter():
     """vLLM groups MLA layers with a full-attention drafter layer in one
     group, so their pages need not match. A declared window layer gets a
-    sliding-window group of its own, so the runner then pins a common page,
-    and the spec pass refuses the declared layout as on any pinned page."""
+    sliding-window group of its own, so the runner then pins a common page."""
     draft = MagicMock(spec=Attention)
     draft.sliding_window = None
     split = _declared_sparse_mla(kv_token_shards=8)
@@ -4236,7 +4235,8 @@ def test_sparse_mla_layer_beside_a_drafter_in_one_group_budgets_its_page():
     """A sparse MLA layer whose caches the ranks split by token can share a
     group with a plain-attention drafter layer of the same 1,024-token block.
     The region then budgets the sparse layer's published page plus the
-    drafter's native page, not the MLA backend's 1,024-token page."""
+    drafter's native page, not the MLA backend's 1,024-token page. No other
+    group holds a sparse layer, so only the mixed group budgets that page."""
     page = 128 * 640
     dsa = MLAAttentionSpec(
         block_size=1024,
@@ -4247,16 +4247,6 @@ def test_sparse_mla_layer_beside_a_drafter_in_one_group_budgets_its_page():
         num_head_slots=1,
         state_content_bytes=page // 1024,
     )
-    window = SlidingWindowMLASpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=576,
-        dtype=torch.uint8,
-        page_size_padded=page,
-        num_head_slots=1,
-        state_content_bytes=page // 128,
-        sliding_window=512,
-    )
     draft = FullAttentionSpec(
         block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.uint8
     )
@@ -4264,13 +4254,21 @@ def test_sparse_mla_layer_beside_a_drafter_in_one_group_budgets_its_page():
         block_size=1024,
         kv_cache_specs={"layer.0.attn": dsa, "draft.attn": draft},
     )
-    groups = [(["layer.0.attn", "draft.attn"], mixed), (["layer.1.attn"], window)]
+    dense = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    groups = [(["layer.0.attn", "draft.attn"], mixed), (["layer.1.attn"], dense)]
     draft_page = math.prod(
         PallasAttentionBackend.get_kv_cache_shape(1, 1024, 1, 128, torch.uint8)
     )
+    dense_page = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 576, torch.bfloat16
+    )
 
-    out = _pad_owned_regions(groups, {}, {"layer.0.attn", "layer.1.attn"})
-    assert {spec.page_size_padded for spec in out.values()} == {page + draft_page}
+    out = _pad_owned_regions(groups, {}, {"layer.0.attn"})
+    assert {spec.page_size_padded for spec in out.values()} == {
+        page + draft_page + dense_page
+    }
 
 
 def test_owned_cache_shape_is_budgeted_as_allocated():

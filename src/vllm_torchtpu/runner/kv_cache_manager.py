@@ -1039,12 +1039,12 @@ class KVCacheManager:
             # A group can hold sparse MLA layers next to other layers of the
             # same block size (a plain-attention drafter): each sparse layer
             # budgets the page it publishes, the rest their native arrays.
-            named = group_named_specs(group)
-            for name in group.layer_names:
-                if name in sparse_mla_layers:
-                    page = named[name].page_size_bytes
-                    native_pages["sparse_mla", page] = page
             if any(n in sparse_mla_layers for n in group.layer_names):
+                named = group_named_specs(group)
+                for name in group.layer_names:
+                    if name in sparse_mla_layers:
+                        page = named[name].page_size_bytes
+                        native_pages["sparse_mla", page] = page
                 leaves = tuple(
                     named[n] for n in group.layer_names if n not in sparse_mla_layers
                 )
