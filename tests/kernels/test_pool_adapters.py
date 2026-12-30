@@ -209,16 +209,17 @@ def test_copy_blocks_multi_checks_vmem_budget_and_sets_limit():
 @pytest.mark.parametrize(
     "pairs",
     [
-        pytest.param([(10, 11), (0, 0), (12, 13), (11, 20)], id="raw"),
-        pytest.param([(5, 6), (0, 0), (12, 13), (4, 5)], id="war"),
-        pytest.param([(2, 8), (0, 0), (12, 13), (3, 8)], id="waw"),
+        pytest.param([(10, 11), (11, 20), (0, 0), (12, 13)], id="raw"),
+        pytest.param([(5, 6), (4, 5), (0, 0), (12, 13)], id="war"),
+        pytest.param([(2, 8), (3, 8), (0, 0), (12, 13)], id="waw"),
         pytest.param([(2, 8), (0, 0), (3, 9), (4, 10)], id="no-overlap"),
     ],
 )
 def test_copy_blocks_multi_handles_overlapping_pairs(mode, pairs, monkeypatch):
     """Separate RAW, WAR, WAW, and disjoint live pair sets (each padded with
-    (0, 0) and spanning >1 chunk) copy cleanly with no DMA race, matching
-    sequential copy_blocks semantics."""
+    (0, 0) and spanning >1 chunk, with overlapping pairs placed in the same
+    chunk so disabling hazard detection fails raw and waw) copy cleanly with
+    no DMA race, matching sequential copy_blocks semantics."""
     monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
     interpret = mode == "interpret"
     vmem_budget = (
