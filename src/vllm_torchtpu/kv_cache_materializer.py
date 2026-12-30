@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -435,7 +436,7 @@ def can_share_attention_cache(
     for spec in specs:
         if (
             not isinstance(spec, AttentionSpec)
-            or isinstance(spec, MLAAttentionSpec)
+            or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
             or spec.dtype != first.dtype
             or spec.page_size_bytes != first.page_size_bytes
         ):

@@ -1228,6 +1228,8 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
+    # The model takes no share through its kv_cache_budget hook.
+    assert "kv_cache_budget" not in message
 
 
 def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):

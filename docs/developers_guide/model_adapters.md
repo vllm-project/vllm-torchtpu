@@ -100,6 +100,26 @@ by subclassing `TpuOwnedKVCache`
   and all layers sharing a KV cache group must return the same shape.
   `TpuOwnedKVCache` is not supported in models with Mamba layers.
 
+## Sparse MLA KV layouts (`SparseMLAKVLayout`)
+
+A sparse MLA layer can declare how its KV cache differs from pages of whole
+blocks over the whole context. Its class lists `SparseMLAKVLayout`
+(`src/vllm_torchtpu/runner/model_adapters.py`) as a base and sets three
+attributes:
+
+- `kv_token_shards`: the TP ranks that split the layer's cache by token. A
+  rank's page then holds 1/n of a block. 0 keeps pages of whole blocks.
+- `kv_shard_page_tokens`: with `kv_token_shards`, the tokens a rank's page
+  holds. A block must be `kv_token_shards x kv_shard_page_tokens` tokens,
+  else the spec pass raises.
+- `kv_sliding_window`: the tokens the layer keeps. vLLM gives the layer a
+  sliding-window group, which needs the hybrid KV cache manager. None keeps
+  the whole context.
+
+The runner publishes the page the layer allocates. It raises when it would
+pin one page size for every attention layer, because that page would drop
+the declared split or window.
+
 ## Supported configurations and limits
 
 `TPUModelRunner._check_model_adapter_support` runs in `load_model` and raises

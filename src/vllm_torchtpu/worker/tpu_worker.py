@@ -842,7 +842,7 @@ class TPUWorker(WorkerBase):
         if model_kv_state:
             logger.info(
                 "KV cache budget from the model's kv_cache_budget hook: "
-                "%.2f GiB (measured %.2f GiB)",
+                "%.2f GiB (before the hook %.2f GiB)",
                 local_available / utils.GBYTES,
                 before_hook / utils.GBYTES,
             )
@@ -924,6 +924,12 @@ class TPUWorker(WorkerBase):
                 )
             if reserves.pcp_streaming > 0 and reserves.routed_experts == 0:
                 fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
+            model_state = (
+                ", plus the model's per-block state outside its KV cache spec "
+                f"({model_kv_state_gb=}GiB, from its kv_cache_budget hook)"
+                if model_kv_state
+                else ""
+            )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
@@ -934,9 +940,7 @@ class TPUWorker(WorkerBase):
                 f"{draft_step_hbm_reserve_gb=}GiB, "
                 f"{draft_probs_hbm_reserve_gb=}GiB, "
                 f"{encoder_rows_hbm_reserve_gb=}GiB, "
-                f"{pcp_streaming_hbm_reserve_gb=}GiB), plus the model's "
-                f"per-block state outside its KV cache spec "
-                f"({model_kv_state_gb=}GiB, from its kv_cache_budget hook), "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB){model_state}, "
                 f"exceeds {total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )

@@ -428,7 +428,8 @@ def has_multi_shapes_kv_caches() -> bool:
     is not multi-shape: it goes down the single-shape path of
     `resolve_kernel_geometry`, which rejects it, as on main. The per-array
     path takes full-attention leaves next to MLA-family layers of two or
-    more geometries (MiniMax M3 with its DSpark drafter).
+    more geometries (MiniMax M3 with its DSpark drafter), or of one geometry
+    when the model declares its cache multi-shape (below).
 
     A model directory whose runner splits each sparse-MLA layer's cache into
     (nope, rope) arrays of different shapes declares its cache multi-shape
@@ -2021,8 +2022,9 @@ def _resolve_multi_shapes_kv_geometry(
     leaf per group (#3688).
 
     `resolve_kernel_geometry` calls it only when `has_multi_shapes_kv_caches`
-    holds, so full-attention leaves come here only next to MLA-family
-    layers of two or more geometries.
+    holds, so full-attention leaves come here next to MLA-family layers of
+    two or more geometries, or of one geometry when the model declares its
+    cache multi-shape (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
     """
     leaves = [
         leaf

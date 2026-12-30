@@ -78,6 +78,7 @@ from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    _mla_with_full_attention_only,
     check_kv_caches_cover_block_ids,
     copy_kv_blocks,
     sparse_block_tokens,
@@ -385,6 +386,21 @@ def test_get_kv_cache_spec_refuses_a_declared_layout_on_one_pinned_page(monkeypa
     layers = {"mla_0": _declared_sparse_mla(kv_token_shards=8), "mla_1": dense}
     with pytest.raises(NotImplementedError, match="pins one page size"):
         _sparse_mla_specs(runner, layers)
+
+
+def test_a_declared_window_needs_a_common_page_beside_a_drafter():
+    """vLLM groups MLA layers with a full-attention drafter layer in one
+    group, so their pages need not match. A declared window layer gets a
+    sliding-window group of its own, so the runner then pins a common page,
+    and the spec pass refuses the declared layout as on any pinned page."""
+    draft = MagicMock(spec=Attention)
+    draft.sliding_window = None
+    split = _declared_sparse_mla(kv_token_shards=8)
+    window = _declared_sparse_mla(kv_token_shards=8, kv_sliding_window=512)
+    assert _mla_with_full_attention_only({"mla_0": split, "draft": draft})
+    assert not _mla_with_full_attention_only(
+        {"mla_0": split, "mla_1": window, "draft": draft}
+    )
 
 
 def test_get_kv_cache_spec_refuses_a_window_without_the_hybrid_manager(monkeypatch):
@@ -4037,6 +4053,103 @@ def test_initialize_kv_cache_allocates_split_sparse_mla_pages(
         assert [tuple(nope.shape), tuple(rope.shape)] == want, name
 
 
+@patch("vllm_torchtpu.utils.tpu_bind_kv_cache")
+@patch(
+    "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+    return_value=False,
+)
+@patch("vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch.InputBatch")
+@patch(
+    "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
+    return_value=True,
+)
+def test_initialize_kv_cache_keeps_a_window_layer_out_of_a_shared_region(
+    mock_can_share,
+    mock_input_batch,
+    mock_has_kv_transfer,
+    mock_bind_kv_cache,
+    monkeypatch,
+):
+    """A sparse MLA window layer and a plain-attention drafter layer share one
+    region (two descriptors at offset 0). The window layer keeps its own
+    (nope, rope) arrays, so the region isn't also packed as one shared
+    attention cache: the two layers' arrays fit the region's budget, even
+    with a backend that could pack the region."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+    ):
+        runner = _build_mock_cpu_runner(
+            block_size=1024, kv_cache_dtype=torch.float8_e4m3fn
+        )
+    page, blocks = 128 * 640, 6
+    draft_page = math.prod(
+        PallasAttentionBackend.get_kv_cache_shape(1, 128, 1, 128, torch.float8_e4m3fn)
+    )
+    region = page + draft_page  # each region holds both layers' pages
+    window = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=region,
+        num_head_slots=1,
+        state_content_bytes=page // 128,
+        sliding_window=512,
+    )
+    draft = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=region,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=region * blocks,
+                layers=[name],
+                layer_stride=region * blocks,
+                block_stride=region,
+            )
+            for name in ("layer.1.attn", "draft.attn")
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["layer.1.attn"], kv_cache_spec=window),
+            KVCacheGroupSpec(layer_names=["draft.attn"], kv_cache_spec=draft),
+        ],
+    )
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "layer.1.attn": _declared_sparse_mla(kv_token_shards=8, kv_sliding_window=512),
+    }
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.kv_caches = []
+    mock_bt = MagicMock()
+    mock_bt.max_num_blocks_per_req = 1
+    mock_bt.get_cpu_tensor.return_value = torch.zeros((1, 1), dtype=torch.int32)
+    mock_input_batch.return_value.block_table = [mock_bt, mock_bt]
+    runner.input_batch = mock_input_batch.return_value
+
+    # The drafter's plain-attention arrays come from the dense backend.
+    with patch.object(
+        TpuPlatform,
+        "_find_dense_attention_backend",
+        return_value=PallasAttentionBackend,
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+
+    caches = mock_bind_kv_cache.call_args[0][0]
+    nope, rope = caches["layer.1.attn"]
+    assert [tuple(nope.shape), tuple(rope.shape)] == [
+        (blocks, 128, 4, 128),
+        (blocks, 32, 4, 128),
+    ]
+    arrays = [nope, rope, caches["draft.attn"]]
+    assert sum(a.nbytes for a in arrays) <= region * blocks
+
+
 def _pad_owned_regions(groups, owned_block_shapes, sparse_mla_layers=None):
     """`_pad_native_attention_regions` on `groups` ((layer names, spec) pairs)
     with the pool unshareable, so every group's native geometry is budgeted."""
@@ -4044,7 +4157,16 @@ def _pad_owned_regions(groups, owned_block_shapes, sparse_mla_layers=None):
 
     manager = object.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(vllm_config=None)
-    specs = {name: spec for names, spec in groups for name in names}
+    # A uniform-type group holds each layer's own spec.
+    specs = {
+        name: (
+            spec.kv_cache_specs[name]
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else spec
+        )
+        for names, spec in groups
+        for name in names
+    }
     kv_groups = [KVCacheGroupSpec(list(names), spec) for names, spec in groups]
     with (
         patch(
@@ -4108,6 +4230,47 @@ def test_sparse_mla_groups_budget_their_published_page():
     )
     out = _pad_owned_regions(groups + [(["layer.3.attn"], dense)], {}, names)
     assert {spec.page_size_padded for spec in out.values()} == {page + native}
+
+
+def test_sparse_mla_layer_beside_a_drafter_in_one_group_budgets_its_page():
+    """A sparse MLA layer whose caches the ranks split by token can share a
+    group with a plain-attention drafter layer of the same 1,024-token block.
+    The region then budgets the sparse layer's published page plus the
+    drafter's native page, not the MLA backend's 1,024-token page."""
+    page = 128 * 640
+    dsa = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 1024,
+    )
+    window = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 128,
+        sliding_window=512,
+    )
+    draft = FullAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.uint8
+    )
+    mixed = UniformTypeKVCacheSpecs(
+        block_size=1024,
+        kv_cache_specs={"layer.0.attn": dsa, "draft.attn": draft},
+    )
+    groups = [(["layer.0.attn", "draft.attn"], mixed), (["layer.1.attn"], window)]
+    draft_page = math.prod(
+        PallasAttentionBackend.get_kv_cache_shape(1, 1024, 1, 128, torch.uint8)
+    )
+
+    out = _pad_owned_regions(groups, {}, {"layer.0.attn", "layer.1.attn"})
+    assert {spec.page_size_padded for spec in out.values()} == {page + draft_page}
 
 
 def test_owned_cache_shape_is_budgeted_as_allocated():
@@ -4813,6 +4976,8 @@ def test_override_budget_applies_the_kv_cache_budget_hook():
 
     class Hooks(ModelHooks):
         def kv_cache_budget(self, runner, available):
+            # The post-profile reserves come out before the hook runs.
+            assert available == 10_000 - 500
             return available - 1000
 
     runner = SimpleNamespace(

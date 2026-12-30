@@ -115,6 +115,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_page_runs import bind_kv_page_runs
@@ -231,12 +232,18 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
 
     vLLM groups their `MLAAttentionSpec` and `FullAttentionSpec` (one block
     size) as one `UniformTypeKVCacheSpecs`, so the layers need no common page.
+    A sparse MLA layer that declares a window (`SparseMLAKVLayout`) gets a
+    sliding-window group of its own, so the layers then need a common page.
     """
     attention = [m for m in layers.values() if isinstance(m, Attention)]
     return (
         any(isinstance(m, MLAAttention) for m in layers.values())
         and bool(attention)
         and all(m.sliding_window is None for m in attention)
+        and not any(
+            isinstance(m, SparseMLAKVLayout) and m.kv_sliding_window
+            for m in layers.values()
+        )
         and not any(
             isinstance(m, MambaBase) or is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m)
             for m in layers.values()
@@ -1029,6 +1036,18 @@ class KVCacheManager:
                 "Pure-attention HMA groups must contain only attention specs",
                 leaves,
             )
+            # A group can hold sparse MLA layers next to other layers of the
+            # same block size (a plain-attention drafter): each sparse layer
+            # budgets the page it publishes, the rest their native arrays.
+            named = group_named_specs(group)
+            for name in group.layer_names:
+                if name in sparse_mla_layers:
+                    page = named[name].page_size_bytes
+                    native_pages["sparse_mla", page] = page
+            if any(n in sparse_mla_layers for n in group.layer_names):
+                leaves = tuple(
+                    named[n] for n in group.layer_names if n not in sparse_mla_layers
+                )
             owned = {
                 owned_block_shapes[n]
                 for n in group.layer_names
@@ -2187,10 +2206,6 @@ class KVCacheManager:
         `cpu_bytes_to_use`, which sizes the host blocks from the KV caches
         alone.
         """
-        from vllm_torchtpu.offload.raiden_connector import (
-            TPURaidenOffloadingConnector,
-        )
-
         if not isinstance(kv_connector, TPURaidenOffloadingConnector):
             raise NotImplementedError(
                 f"{type(kv_connector).__name__} doesn't move the model's "
