@@ -6398,19 +6398,27 @@ def test_async_spec_glue_precompile_passes_the_drafters_skipped_mark(monkeypatch
     assert {key[-1] for key in warmed_extract} == {7}
 
 
-def _many_bucket_warmup_runner(execute_model, num_blocks=100_000):
+def _many_bucket_warmup_runner(
+    execute_model,
+    num_blocks=100_000,
+    *,
+    max_model_len=8192,
+    max_num_tokens=8192,
+    paddings=None,
+    K=3,
+):
     """A runner for `_warmup_spec_batch` with 16-token blocks, K=3 and the
     buckets 4 to 8,192: many smaller target buckets give many mixed steps."""
     spec = FullAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     return SimpleNamespace(
-        max_model_len=8192,
-        max_num_tokens=8192,
-        num_tokens_paddings=[4 << i for i in range(12)],
+        max_model_len=max_model_len,
+        max_num_tokens=max_num_tokens,
+        num_tokens_paddings=paddings or [4 << i for i in range(12)],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
-        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
         kv_cache_config=SimpleNamespace(
             num_blocks=num_blocks,
             kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)],
@@ -6452,6 +6460,82 @@ def test_spec_batch_warmup_decoder_blocks_cover_every_verify_step(R):
     for step in steps:
         for rid, nct in step.items():
             assert nct + 1 + K <= 16 * len(blocks[rid]), (rid, nct)
+
+
+def test_spec_batch_warmup_blocks_cover_mixed_steps_without_decode_steps():
+    """With no room for decode steps (max_model_len 32, P 4, K 15), the mixed
+    steps are the decoder's only verify steps. Its blocks still hold every
+    position those steps write (nct to nct + K), past the first block."""
+    blocks: dict[str, list[int]] = {}
+    steps: list[dict[str, int]] = []
+
+    def execute_model(so):
+        for r in so.scheduled_new_reqs:
+            blocks[r.req_id] = r.block_ids[0]
+        cached = so.scheduled_cached_reqs
+        if cached.req_ids:
+            steps.append(dict(zip(cached.req_ids, cached.num_computed_tokens)))
+
+    runner = _many_bucket_warmup_runner(
+        execute_model,
+        max_model_len=32,
+        max_num_tokens=32,
+        paddings=[4, 8, 16, 32],
+        K=15,
+    )
+    TPUModelRunner._warmup_spec_batch(runner, 1, 4, short=True, mixed=True)
+
+    # Every step is a mixed one: the first verifies at nct = P = 4.
+    assert steps and steps[0] == {"__spec_warmup_b1_0__": 4}
+    for step in steps:
+        for rid, nct in step.items():
+            assert nct + 1 + 15 <= 16 * len(blocks[rid]), (rid, nct)
+
+
+def test_spec_batch_warmup_skips_mixed_steps_past_max_model_len():
+    """With max_model_len 20, P 16 and K 7, no mixed step fits (its verify
+    window would pass position 19): the warm-up skips them all, logs it,
+    and schedules only the decoder."""
+    new_reqs: list = []
+    steps: list = []
+
+    def execute_model(so):
+        new_reqs.extend(so.scheduled_new_reqs)
+        if so.scheduled_cached_reqs.req_ids:
+            steps.append(so)
+
+    runner = _many_bucket_warmup_runner(
+        execute_model, max_model_len=20, max_num_tokens=64, paddings=[16, 32, 64], K=7
+    )
+    log = MagicMock()
+    with patch.object(tpu_runner, "logger", log):
+        TPUModelRunner._warmup_spec_batch(runner, 1, 16, short=True, mixed=True)
+
+    assert [r.req_id for r in new_reqs] == ["__spec_warmup_b1_0__"]
+    assert steps == []
+    assert any("mixed steps skipped" in c.args[0] for c in log.warning.call_args_list)
+
+
+def test_execute_model_reads_device_drafts_with_the_drafters_skipped_mark(
+    monkeypatch,
+):
+    """The async path reads the drafts from the substituted `input_ids` with
+    the drafter's skipped mark, the value the precompile warms."""
+    seen = []
+
+    def extract(input_ids, logits_indices, target_logits_indices, skipped_id):
+        seen.append(skipped_id)
+        return logits_indices
+
+    monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", extract)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = 7
+    runner = SimpleNamespace(drafter=drafter)
+    md = SimpleNamespace(
+        final_logits_indices=torch.arange(4), target_logits_indices=torch.arange(3)
+    )
+    TPUModelRunner._device_draft_token_ids(runner, torch.arange(8), md)
+    assert seen == [7]
 
 
 def test_spec_batch_warmup_stops_the_mixed_steps_at_the_block_budget():

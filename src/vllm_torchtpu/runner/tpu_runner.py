@@ -5165,11 +5165,8 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                    skipped_draft_token_id(self),
+                spec_decode_metadata.draft_token_ids = self._device_draft_token_ids(
+                    input_ids, spec_decode_metadata
                 )
             elif (
                 spec_decode_metadata is not None
@@ -10266,6 +10263,19 @@ class TPUModelRunner(GPUModelRunner):
             self.num_xla_graphs - n0,
         )
 
+    def _device_draft_token_ids(
+        self, input_ids: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
+    ) -> torch.Tensor:
+        """The drafts the target verifies, read on the device from the
+        substituted `input_ids`. A draft that holds the drafter's skipped
+        mark (`skipped_draft_token_id`) reads as no draft."""
+        return compiled_extract_draft_token_ids(
+            input_ids,
+            spec_decode_metadata.final_logits_indices,
+            spec_decode_metadata.target_logits_indices,
+            skipped_draft_token_id(self),
+        )
+
     def _warmup_spec_batch(
         self,
         R: int,
@@ -10316,8 +10326,14 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 variants = variants[:fits]
         # The decoders' blocks cover every step they verify in: the decode
-        # steps, then one per mixed variant.
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K) + len(variants))
+        # steps, then one per mixed variant. A verify step at nct writes
+        # positions nct..nct+K and nct moves on by one a step, so the last
+        # step needs K positions past its own; the decode steps' n_decode *
+        # (1 + K) holds them, and mixed steps alone need them added.
+        last_k = K if variants and n_decode == 0 else 0
+        max_pos = min(
+            self.max_model_len, P + n_decode * (1 + K) + len(variants) + last_k
+        )
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); a request's groups take back-to-back
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
