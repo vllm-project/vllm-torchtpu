@@ -13,7 +13,10 @@
 # limitations under the License.
 """TPU roundtrip tests for the unified-pool region adapters."""
 
+import base64
 import contextlib
+import functools
+import re
 
 import jax
 import jax.numpy as jnp
@@ -101,27 +104,47 @@ def test_copy_blocks(debug_checks):
     np.testing.assert_array_equal(after[2], before[2])
 
 
-def test_copy_blocks_multi_interpret_skips_noop_pairs_and_oob(monkeypatch):
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+def test_copy_blocks_multi_skips_noop_pairs_and_oob(mode, monkeypatch):
     """Verify copy_blocks_multi compacts live pairs, skips src==dst pads,
     nulls out-of-range pairs, chunks across staging slots, and copies across
-    multiple pools identically in Pallas TPU interpret mode."""
+    multiple pools identically on TPU and in race-checked interpret mode."""
     monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
-    with jax.default_device(jax.devices("cpu")[0]):
+    interpret = mode == "interpret"
+    vmem_budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+        if interpret
+        else None
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
         rng = np.random.default_rng(3)
         nb = 40
         pools = [
             jnp.asarray(
                 rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
             )
-            for _ in range(3)
+            for _ in range(4)
         ]
         before = [np.asarray(p) for p in pools]
-        live_src = np.array([2, 5, 11, 20, 7], dtype=np.int32)
-        live_dst = np.array([30, 31, 32, 33, 34], dtype=np.int32)
-        src = jnp.asarray([2, 0, 5, 4, 99, 11, -1, 20, 7, 1], dtype=jnp.int32)
-        dst = jnp.asarray([30, 0, 31, 4, 7, 32, 8, 33, 34, 1], dtype=jnp.int32)
-        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-            out = pool_adapters.copy_blocks_multi(pools, src, dst)
+        live_src = np.array([2, 5, 11, 20, 7, 13, 19], dtype=np.int32)
+        live_dst = np.array([30, 31, 32, 33, 34, 35, 36], dtype=np.int32)
+        src = jnp.asarray([2, 0, 5, 4, 99, 11, -1, 20, 7, 1, 13, 19], dtype=jnp.int32)
+        dst = jnp.asarray([30, 0, 31, 4, 7, 32, 8, 33, 34, 1, 35, 36], dtype=jnp.int32)
+        with (
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext()
+        ):
+            out = pool_adapters.copy_blocks_multi(
+                pools, src, dst, vmem_budget_bytes=vmem_budget
+            )
     for got, want in zip(out, before):
         want = want.copy()
         want[live_dst] = want[live_src]
@@ -132,15 +155,51 @@ def test_copy_blocks_multi_interpret_skips_noop_pairs_and_oob(monkeypatch):
 def test_copy_blocks_multi_lowers_for_tpu(debug_checks):
     pools = [jax.ShapeDtypeStruct((64, 16, 2, 2, 128), jnp.bfloat16) for _ in range(3)]
     idx = jax.ShapeDtypeStruct((16,), jnp.int32)
+    budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+    )
+    message = pool_adapters._replaced_pair_message(64).encode()
+    fn = functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
     with pl.enable_debug_checks(debug_checks):
-        lowered = (
-            jax.jit(pool_adapters.copy_blocks_multi)
-            .trace(pools, idx, idx)
-            .lower(lowering_platforms=("tpu",))
-        )
+        lowered = jax.jit(fn).trace(pools, idx, idx).lower(lowering_platforms=("tpu",))
     text = lowered.as_text()
-    assert "_copy_multi_kernel" in text
     assert "callback" not in text
+    kernels = [
+        (
+            name,
+            base64.b64decode(
+                re.search(r"body\\22: \\22([A-Za-z0-9+/=]+)", cfg).group(1)
+            ),
+        )
+        for cfg, name in re.findall(
+            r'backend_config = "(.*?)", kernel_name = "(\w+)"', text
+        )
+    ]
+    assert [name for name, _ in kernels] == ["_copy_multi_kernel"]
+    assert (message in kernels[0][1]) == debug_checks
+
+
+def test_copy_blocks_multi_checks_vmem_budget_and_sets_limit():
+    pools = [jax.ShapeDtypeStruct((16, 16, 2, 2, 128), jnp.bfloat16) for _ in range(2)]
+    idx = jax.ShapeDtypeStruct((4,), jnp.int32)
+    block_bytes = 16 * 2 * 2 * 128 * 2  # 16384 B
+    # Exceeding budget for one ping-pong pair raises with the block size.
+    too_small = functools.partial(
+        pool_adapters.copy_blocks_multi, vmem_budget_bytes=2 * block_bytes - 1
+    )
+    with pytest.raises(ValueError, match=rf"{block_bytes} bytes"):
+        jax.jit(too_small).trace(pools, idx, idx)
+    # Fits 1 pair (2 * block_bytes == budget): vmem_limit_bytes is explicitly set.
+    budget = 2 * block_bytes
+    fn = functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
+    closed = jax.make_jaxpr(fn)(pools, idx, idx)
+    limits = [
+        eqn.params["compiler_params"].vmem_limit_bytes
+        for eqn in closed.jaxpr.eqns
+        if "compiler_params" in eqn.params
+    ]
+    assert limits == [2 * budget]
 
 
 @pytest.mark.parametrize(

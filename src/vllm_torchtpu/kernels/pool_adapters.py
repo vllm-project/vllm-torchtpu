@@ -554,24 +554,53 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     )(src_indices, dst_indices, in_pool.astype(jnp.int32), pool)
 
 
-# VMEM for `copy_blocks_multi`'s staging slots (two buffers of slots).
-_COPY_DEFAULT_RING_BUDGET_BYTES = 32 << 20
-_COPY_MULTI_STAGING_BYTES = 8 << 20
 _COPY_MULTI_MAX_SLOTS = 64
 
 
-def copy_blocks_multi(pools, src_indices, dst_indices):
+def _copy_multi_slots_and_vmem_limit(
+    block_shape: tuple[int, ...],
+    dtype,
+    vmem_budget_bytes: int | None,
+) -> tuple[int, int]:
+    budget = (
+        pltpu.get_tpu_info().vmem_capacity_bytes // 2
+        if vmem_budget_bytes is None
+        else vmem_budget_bytes
+    )
+    if budget <= 0:
+        raise ValueError(f"vmem_budget_bytes must be positive, got {budget}")
+    block_bytes = math.prod(block_shape) * jnp.dtype(dtype).itemsize
+    pair_bytes = 2 * block_bytes
+    if pair_bytes > budget:
+        raise ValueError(
+            f"a block of {block_bytes} bytes needs {pair_bytes} bytes for one "
+            f"ping-pong slot pair, exceeding the {budget}-byte VMEM staging budget"
+        )
+    # Target up to 1/4 of the staging budget (1/8 of chip VMEM, matching
+    # `_copy_step_budget_bytes`); clamp to 1 slot pair if a block is larger.
+    target_staging_bytes = budget // 4
+    slots = min(_COPY_MULTI_MAX_SLOTS, max(1, target_staging_bytes // pair_bytes))
+    scratch_bytes = slots * pair_bytes
+    return slots, scratch_bytes + budget
+
+
+def copy_blocks_multi(
+    pools, src_indices, dst_indices, *, vmem_budget_bytes: int | None = None
+):
     """`pool[dst[i]] = pool[src[i]]` on every pool of `pools`, in one kernel.
 
     Preserves `null_out_of_range_pairs` and `pl.enable_debug_checks`. Pairs
-    with `src == dst` are no-ops and move nothing, so the cost follows the live
-    pairs, not the padded length. Each live block is read into a VMEM slot,
-    with every read of a chunk of slots in flight at once, and written out as
-    soon as it lands. Pools alternate two slot buffers, so one pool's reads
-    overlap the previous pool's writes. The pairs of one call must be
+    with `src == dst` are no-ops and move no blocks, so only live pairs are
+    read and written. Each live block is read into a VMEM slot, with every
+    read of a chunk of slots in flight at once, and written out as soon as it
+    lands. Pools alternate two slot buffers so one pool's chunk reads overlap
+    the previous pool's pending writes. The pairs of one call must be
     independent: no pair may read a block another pair writes.
 
     pools: same-shaped block-major arrays; each output aliases its input.
+    vmem_budget_bytes: staging VMEM byte budget (defaults to half of
+      `pltpu.get_tpu_info().vmem_capacity_bytes`, leaving the other half to
+      the compiler).
     """
     pools = tuple(pools)
     if not pools:
@@ -584,12 +613,17 @@ def copy_blocks_multi(pools, src_indices, dst_indices):
     assert all(p.shape == pools[0].shape and p.dtype == dtype for p in pools), [
         (p.shape, p.dtype) for p in pools
     ]
+    slots, vmem_limit_bytes = _copy_multi_slots_and_vmem_limit(
+        pools[0].shape[1:], dtype, vmem_budget_bytes
+    )
     in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
     src, dst = null_out_of_range_pairs(
         src_indices, dst_indices, num_blocks, in_pool=in_pool
     )
     if not pl.enable_debug_checks.value:
-        return _copy_blocks_multi_unchecked(pools, src, dst)
+        return _copy_blocks_multi_unchecked(
+            pools, src, dst, slots=slots, vmem_limit_bytes=vmem_limit_bytes
+        )
     checked = lax.platform_dependent(
         in_pool,
         src_indices,
@@ -598,25 +632,29 @@ def copy_blocks_multi(pools, src_indices, dst_indices):
         default=lambda *_: jnp.zeros((), jnp.int32),
     )
     return _copy_blocks_multi_unchecked(
-        pools, src + checked.astype(src.dtype), dst, in_pool=in_pool
+        pools,
+        src + checked.astype(src.dtype),
+        dst,
+        in_pool=in_pool,
+        slots=slots,
+        vmem_limit_bytes=vmem_limit_bytes,
     )
 
 
-def _copy_blocks_multi_unchecked(pools, src_indices, dst_indices, in_pool=None):
+def _copy_blocks_multi_unchecked(
+    pools,
+    src_indices,
+    dst_indices,
+    in_pool=None,
+    *,
+    slots: int,
+    vmem_limit_bytes: int,
+):
     num_pools = len(pools)
     num_pairs = src_indices.shape[0]
     block_shape = pools[0].shape[1:]
     dtype = pools[0].dtype
-    block_bytes = math.prod(block_shape) * jnp.dtype(dtype).itemsize
-    slots = max(
-        1, min(_COPY_MULTI_MAX_SLOTS, _COPY_MULTI_STAGING_BYTES // (2 * block_bytes))
-    )
-    scratch_bytes = 2 * slots * block_bytes
-    compiler_params = (
-        pltpu.CompilerParams(vmem_limit_bytes=scratch_bytes * 2)
-        if scratch_bytes > _COPY_DEFAULT_RING_BUDGET_BYTES
-        else None
-    )
+    compiler_params = pltpu.CompilerParams(vmem_limit_bytes=vmem_limit_bytes)
     message = None if in_pool is None else _replaced_pair_message(pools[0].shape[0])
     prefetch_args = (
         (src_indices, dst_indices)

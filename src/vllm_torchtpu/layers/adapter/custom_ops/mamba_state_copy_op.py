@@ -52,10 +52,24 @@ def _fake_copy(pool: torch.Tensor, src: torch.Tensor, dst: torch.Tensor):
 _copy_op.register_fake(_fake_copy)
 
 
+def _copy_multi_vmem_budget_bytes() -> int:
+    """Returns the staging VMEM byte budget for `copy_blocks_multi`.
+
+    Half of the core's VMEM is left to the compiler and the rest is available
+    for the two ping-pong staging buffers. Evaluated at trace time:
+    `get_tpu_info()` initializes the PJRT runtime.
+    """
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 2
+
+
 def _copy_multi_fn(
     pools: list[jax.Array], src: jax.Array, dst: jax.Array
 ) -> list[jax.Array]:
-    return list(pool_adapters.copy_blocks_multi(pools, src, dst))
+    return list(
+        pool_adapters.copy_blocks_multi(
+            pools, src, dst, vmem_budget_bytes=_copy_multi_vmem_budget_bytes()
+        )
+    )
 
 
 _copy_multi_op = pallas.jax_op(

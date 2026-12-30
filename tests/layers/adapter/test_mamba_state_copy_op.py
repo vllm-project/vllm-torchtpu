@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from tests.layers.adapter.mamba_state_copy_test_utils import (
@@ -249,3 +250,108 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
     the test fails. A pair outside the pool is not run here, because the halt
     would fail every later program in the session."""
     run_in_isolated_process(_copies_with_debug_checks_on_tpu)
+
+
+def test_copy_mamba_state_blocks_multi_groups_by_shape_and_writes_back(monkeypatch):
+    """With TPU_MAMBA_COPY_BLOCKS_MULTI=1, copy_mamba_state_blocks groups
+    pools by (shape, dtype), runs _copy_multi_op per group, checks FakeTensor
+    shapes, and copies the results back into the input tensors."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MAMBA_COPY_BLOCKS_MULTI", True)
+    gen = torch.Generator().manual_seed(7)
+    p_a1 = torch.randn((10, 4, 3), generator=gen).to(torch.bfloat16)
+    p_a2 = torch.randn((10, 4, 3), generator=gen).to(torch.bfloat16)
+    p_b = torch.randn((10, 2, 3), generator=gen).to(torch.bfloat16)
+    hosts = [p.clone() for p in (p_a1, p_a2, p_b)]
+    src, dst = (
+        torch.tensor([2, 9, 0], dtype=torch.int32),
+        torch.tensor([7, 5, 0], dtype=torch.int32),
+    )
+
+    with FakeTensorMode():
+        fake_pools = [torch.empty(p.shape, dtype=p.dtype) for p in hosts]
+        fake_out = mamba_state_copy_op._copy_multi_op(
+            fake_pools,
+            torch.empty(src.shape, dtype=src.dtype),
+            torch.empty(dst.shape, dtype=dst.dtype),
+        )
+        assert [tuple(t.shape) for t in fake_out] == [tuple(p.shape) for p in hosts]
+        assert [t.dtype for t in fake_out] == [p.dtype for p in hosts]
+
+    groups = []
+
+    def fake_multi_op(same_shape, s, d):
+        groups.append([tuple(t.shape) for t in same_shape])
+        outs = [t.clone() for t in same_shape]
+        for out in outs:
+            for si, di in zip(s.tolist(), d.tolist()):
+                out[di] = out[si]
+        return outs
+
+    monkeypatch.setattr(mamba_state_copy_op, "_copy_multi_op", fake_multi_op)
+    mamba_state_copy_op.copy_mamba_state_blocks._torchdynamo_orig_callable(
+        [p_a1, p_b, p_a2], src, dst
+    )
+    assert groups == [[(10, 4, 3), (10, 4, 3)], [(10, 2, 3)]]
+    for got, host in zip((p_a1, p_a2, p_b), hosts):
+        want = host.clone()
+        want[7], want[5] = host[2], host[9]
+        assert torch.equal(got, want)
+
+    # Also exercise _copy_multi_fn through copy_blocks_multi in interpret mode.
+    budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+    )
+    monkeypatch.setattr(
+        mamba_state_copy_op, "_copy_multi_vmem_budget_bytes", lambda: budget
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
+    ):
+        jax_pools = [jnp.asarray(np.asarray(h.float())) for h in hosts[:2]]
+        jax_src, jax_dst = (
+            jnp.asarray([2, 9, 0], jnp.int32),
+            jnp.asarray([7, 5, 0], jnp.int32),
+        )
+        jax_out = mamba_state_copy_op._copy_multi_fn(jax_pools, jax_src, jax_dst)
+    for got, host in zip(jax_out, hosts[:2]):
+        want = host.float().numpy().copy()
+        want[7], want[5] = want[2], want[9]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def _multi_copy_on_tpu():
+    from vllm_torchtpu import envs
+
+    envs.TPU_MAMBA_COPY_BLOCKS_MULTI = True
+    gen = torch.Generator().manual_seed(1)
+    hosts = [
+        torch.randn((64, 16, 2, 2, 128), generator=gen).to(torch.bfloat16),
+        torch.randn((64, 8, 2, 2, 128), generator=gen).to(torch.bfloat16),
+        torch.randn((64, 16, 2, 2, 128), generator=gen).to(torch.bfloat16),
+    ]
+    pools = [h.to("tpu") for h in hosts]
+    pairs = [(5, 7), (9, 12), (63, 3), (20, 21), (0, 0)]
+    src = torch.tensor([s for s, _ in pairs], dtype=torch.int32).to("tpu")
+    dst = torch.tensor([d for _, d in pairs], dtype=torch.int32).to("tpu")
+    with torch.no_grad():
+        mamba_state_copy_op.copy_mamba_state_blocks(pools, src, dst)
+    torch.accelerator.synchronize()
+    for pool, host in zip(pools, hosts):
+        want = host.clone()
+        for s, d in pairs:
+            want[d] = host[s]
+        assert torch.equal(pool.cpu(), want)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_copy_mamba_state_blocks_multi_on_tpu():
+    """With TPU_MAMBA_COPY_BLOCKS_MULTI=1, copy_mamba_state_blocks copies pools
+    grouped by (shape, dtype) on TPU and writes every pool back."""
+    run_in_isolated_process(_multi_copy_on_tpu)

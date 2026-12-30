@@ -283,11 +283,9 @@ def _gather_prefill_ckpt_ids(
 
 def _take_along_rows(table: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
     """`torch.gather(table, 1, cols)` for in-range `cols`, as a compare and a
-    sum along each row: exact for an integer table. On TPU XLA lowers the
-    gather element by element (5.2 us for [93, 4] columns of a [93, 413]
-    block table, served decode step), the masked sum in a few vector ops.
-    The compare is [rows, cols, num_blocks]: sized for decode block tables,
-    it grows with max_model_len."""
+    sum along each row: exact for an integer table. Replaces elementwise
+    gather lowering by broadcasting `[rows, cols, num_blocks]` (sized for
+    decode block tables; grows with `max_model_len`)."""
     hit = cols.unsqueeze(-1) == torch.arange(
         table.shape[1], device=table.device, dtype=cols.dtype
     )
