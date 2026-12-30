@@ -619,7 +619,13 @@ def _split_refusal(layer, ep: int, split: int) -> str | None:
         return f"TPU_ROUTING_MOE_EXPERT_SPLIT={split} is not a slice count"
     if split == 1:
         return None
-    w13_scale, w2_scale = _layer_scales(layer)
+    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
+    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
+    if w13_scale is None or w2_scale is None:
+        return (
+            f"TPU_ROUTING_MOE_EXPERT_SPLIT={split} requires FP8 MoE layers "
+            "with w13_weight_scale_inv and w2_weight_scale_inv"
+        )
     inter = layer.w2_weight.shape[1]
     w2_blocks = w2_scale.shape[1]
     if ep % split:
