@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .fp8 import can_gather_candidate_keys, gathered_mqa_vmem_bytes
+from .fp8 import (
+    can_gather_candidate_keys,
+    gathered_mqa_vmem_bytes,
+    gathered_mqa_vmem_limit_bytes,
+)
 
-__all__ = ["can_gather_candidate_keys", "gathered_mqa_vmem_bytes"]
+__all__ = [
+    "can_gather_candidate_keys",
+    "gathered_mqa_vmem_bytes",
+    "gathered_mqa_vmem_limit_bytes",
+]

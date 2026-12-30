@@ -13,6 +13,10 @@
 # limitations under the License.
 
 from .candidates import can_gather_candidate_keys
-from .sparse_logits import gathered_mqa_vmem_bytes
+from .sparse_logits import gathered_mqa_vmem_bytes, gathered_mqa_vmem_limit_bytes
 
-__all__ = ["can_gather_candidate_keys", "gathered_mqa_vmem_bytes"]
+__all__ = [
+    "can_gather_candidate_keys",
+    "gathered_mqa_vmem_bytes",
+    "gathered_mqa_vmem_limit_bytes",
+]

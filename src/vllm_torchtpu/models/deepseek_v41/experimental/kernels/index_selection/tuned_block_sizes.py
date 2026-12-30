@@ -19,13 +19,12 @@ from dataclasses import dataclass
 class StreamingTopKConfig:
     loop_unroll: int = 1
     bootstrap_multiplier: int = 4
-    bitonic_ids: bool = False
 
 
-# (generation, score width, topk): measured scan, bootstrap and output sorting.
+# (generation, score width, topk): measured scan and bootstrap settings.
 # On TPU v7, selection.py pads score widths to 1024-aligned capacities
 # (e.g. 49408 -> 50176, 98816 -> 100352).
 STREAMING_TOPK_CONFIG = {
-    (7, width, 512): StreamingTopKConfig(4, 8, True)
+    (7, width, 512): StreamingTopKConfig(4, 8)
     for width in (16384, 32768, 50176, 100352)
 }

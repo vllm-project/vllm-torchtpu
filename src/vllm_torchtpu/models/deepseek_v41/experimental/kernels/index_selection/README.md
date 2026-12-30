@@ -4,9 +4,9 @@
 entry point for the DeepSeek-V4.1 packed FP8 indexer. It coordinates
 `fp8/dense_logits_v2.py` (TPU v7 paged MQA scoring), `fused_score_topk.py`
 (persistent TensorCore + SparseCore MPMD scoring, block top-k, and candidate
-publication over a bounded 512 MiB HBM ring), `streaming_topk.py` (SparseCore
-DeepSelect-style top-k fallback), and `pipeline.py` (tiled score/select
-overlapping).
+publication over a bounded 512 MiB HBM ring), `streaming_topk.py` (unordered
+SparseCore DeepSelect-style top-k with optional fused `logical_blocks`
+remapping), and `pipeline.py` (tiled score/select overlapping).
 
 For sparse candidate-reusing layers, `fp8/candidates.py` deduplicates and
 gathers each query pair's union of published candidate blocks on SparseCore

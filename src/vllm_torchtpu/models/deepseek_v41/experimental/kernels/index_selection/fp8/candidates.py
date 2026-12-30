@@ -24,7 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
-from .sparse_logits import gathered_mqa_vmem_bytes
+from .sparse_logits import gathered_mqa_vmem_bytes, gathered_mqa_vmem_limit_bytes
 from .tuned import (
     PAGED_MQA_FRAGMENT_GATHER_CONFIG,
     PAGED_MQA_GATHER_CONFIG,
@@ -118,8 +118,8 @@ def can_gather_candidate_keys(
     width: int,
     page_size: int,
     bank_rows: Sequence[int],
+    tokens: int,
     *,
-    tokens: int | None = None,
     table_columns: int | None = None,
     heads: int = 32,
     dim: int = PAGE_RECORDS,
@@ -137,6 +137,8 @@ def can_gather_candidate_keys(
         if jax.default_backend() != "tpu":
             return False
         tpu_info = pltpu.get_tpu_info()
+    if tpu_info is None:
+        return False
     sc = tpu_info.sparse_core
     if sc is None:
         return False
@@ -162,9 +164,7 @@ def can_gather_candidate_keys(
         or q_itemsize != 1
     ):
         return False
-    if (tokens is not None and tokens <= 0) or (
-        table_columns is not None and table_columns <= 0
-    ):
+    if tokens <= 0 or (table_columns is not None and table_columns <= 0):
         return False
     page_rows = pl.cdiv(PAGE_ROWS * page_size, PAGE_RECORDS)
     if len(bank_rows) not in (1, 2) or any(rows < page_rows for rows in bank_rows):
@@ -179,7 +179,7 @@ def can_gather_candidate_keys(
         width,
         block_size,
         cols,
-        0 if tokens is None else tokens,
+        tokens,
         lanes=lanes,
         alignment=alignment,
     )
@@ -214,13 +214,13 @@ def can_gather_candidate_keys(
     vmem_bytes = gathered_mqa_vmem_bytes(
         union_capacity,
         output_width,
+        tokens,
         heads=heads,
         dim=dim,
         q_itemsize=q_itemsize,
-        tokens=tokens,
         mxu_column_size=tpu_info.mxu_column_size,
     )
-    return vmem_bytes <= tpu_info.vmem_capacity_bytes
+    return vmem_bytes <= gathered_mqa_vmem_limit_bytes(tpu_info.vmem_capacity_bytes)
 
 
 class PreparedCandidates(NamedTuple):
