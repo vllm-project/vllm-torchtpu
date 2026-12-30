@@ -17,7 +17,10 @@ passes to XLA."""
 import jax
 import jax.numpy as jnp
 import pytest
+from jax.experimental import pallas as pl
 
+from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_mesh
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 
 
@@ -31,6 +34,11 @@ def test_nbytes_counts_each_operand_once_and_none_as_zero():
     assert nbytes() == 0
 
 
+def test_nbytes_counts_packed_types_at_their_bit_width():
+    assert nbytes(jax.ShapeDtypeStruct((128,), jnp.int4)) == 64
+    assert nbytes(jax.ShapeDtypeStruct((8, 128), jnp.float4_e2m1fn)) == 512
+
+
 @pytest.mark.parametrize(
     "counts,want",
     [
@@ -40,7 +48,7 @@ def test_nbytes_counts_each_operand_once_and_none_as_zero():
             (30, 0, 1024, 0),
         ),
         (
-            {"transcendentals": 7.6, "remote_bytes": 3.5, "flops": 1e9},
+            {"transcendentals": 7.6, "remote_bytes_transferred": 3.5, "flops": 1e9},
             (1_000_000_000, 8, 0, 4),
         ),
     ],
@@ -56,3 +64,27 @@ def test_estimate_rounds_float_counts_into_a_pallas_cost_estimate(counts, want):
     )
     assert got == want
     assert all(type(v) is int for v in got)
+
+
+def _add_kernel(a_ref, b_ref, o_ref):
+    o_ref[...] = a_ref[...] + b_ref[...]
+
+
+def _add(a, b):
+    return pl.pallas_call(
+        _add_kernel,
+        out_shape=jax.ShapeDtypeStruct(a.shape, a.dtype),
+        cost_estimate=estimate(flops=a.size, bytes_accessed=nbytes(a, b, a)),
+        name="add_kernel",
+    )(a, b)
+
+
+def test_the_estimate_reaches_the_kernels_tpu_custom_call():
+    a = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    got = kernel_cost_estimates(_add, a, a, mesh=v6e_mesh())
+
+    assert list(got) == ["add_kernel"]
+    assert got["add_kernel"]["flops"] == 8 * 128
+    assert got["add_kernel"]["bytes_accessed"] == 3 * 8 * 128 * 4
+    assert got["add_kernel"]["transcendentals"] == 0
