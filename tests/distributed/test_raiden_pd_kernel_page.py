@@ -36,6 +36,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.config import CacheConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import select_common_block_size
 
 from tests.layers.adapter.kv_cache_layout_test_utils import kv_layout_vllm_config
@@ -107,7 +109,10 @@ def _engine(
     def configure(config):
         config.parallel_config.prefill_context_parallel_size = pcp
         config.model_config = SimpleNamespace(
-            architectures=[arch], hf_text_config=SimpleNamespace(**shape)
+            architectures=[arch],
+            architecture=arch,
+            is_hybrid=True,
+            hf_text_config=SimpleNamespace(**shape),
         )
         if kv_role is not None:
             config.kv_transfer_config = KVTransferConfig(
@@ -814,6 +819,15 @@ _SPLIT_HYBRID = "NemotronHForCausalLM"
         (True, _POOLED_HYBRID, "0", 128, 4096, True),
         (True, _SPLIT_HYBRID, None, 256, 4096, False),
         (True, _POOLED_HYBRID, "0", 512, 4096, False),
+        # Without --block-size the platform neither rounds the block of a
+        # hybrid model on per-layer KV caches nor asks the backend for one:
+        # it keeps vLLM's default block, raised to the minimum page (128
+        # tokens at 65536, 256 at 131072).
+        (True, _SPLIT_HYBRID, None, None, 65536, True),
+        (True, _POOLED_HYBRID, "0", None, 65536, True),
+        (True, _SPLIT_HYBRID, None, None, 131072, False),
+        # On the unified pool it is rounded up to the page.
+        (True, _POOLED_HYBRID, None, None, 65536, False),
     ],
 )
 def test_a_page_that_does_not_divide_the_block_size_is_refused(
@@ -821,11 +835,12 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
 ):
     """An engine keeps its --block-size, raised at most to the minimum page,
     unless its model is a hybrid model on the unified KV pool, whose block
-    the platform rounds up to the page. A page that does not divide a kept
-    block would leave vLLM's kernel block selection with no size ("No
-    common block size" in each worker after load_model()). The startup check
-    refuses that page; every block it admits is one the selection pages at
-    the pinned page."""
+    the platform rounds up to the page. A hybrid model on per-layer KV
+    caches run without --block-size keeps vLLM's default block the same way.
+    A page that does not divide a kept block would leave vLLM's kernel block
+    selection with no size ("No common block size" in each worker after
+    load_model()). The startup check refuses that page; every block it
+    admits is one the selection pages at the pinned page."""
     section = {"kernel_page_tokens": 256}
     with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
         if pool is None:
@@ -839,21 +854,27 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
         if block is not None:
             config.cache_config.block_size = block
             config.cache_config.user_specified_block_size = True
+        else:
+            assert not config.cache_config.user_specified_block_size
+            assert config.cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE
         layout = config.cache_config.get_resolved_kv_cache_layout()
+        min_page = attention.get_tpu_min_page_size(config)
+        if hybrid or block is not None:
+            # The block update_block_size_for_backend leaves when it does not
+            # round it up to the page.
+            final = max(config.cache_config.block_size, min_page)
+        else:
+            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
         if refused:
-            match = r"=256 does not divide this engine's KV cache block of 128"
+            match = rf"=256 does not divide this engine's KV cache block of {final} "
             with pytest.raises(ValueError, match=match):
                 attention.check_kv_transfer_page(config, layout, BATCHED)
             with pytest.raises(ValueError, match="No common block size"):
-                select_common_block_size(block, [BATCHED])
+                select_common_block_size(final, [BATCHED])
             return
         attention.check_kv_transfer_page(config, layout, BATCHED)
         if hybrid and pool is None and architecture == _POOLED_HYBRID:
             return
-        if block is None:
-            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
-        else:
-            final = max(block, attention.get_tpu_min_page_size(config))
         assert select_common_block_size(final, [BATCHED]) == 256
 
 
@@ -863,8 +884,9 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     """The batched-RPA page list and the kernel page setting key on one
     condition, a seq-along-lane layout (LBHNC or the block-major BLHNC): on
     a PCP engine such a layout lists PCP streaming's pages up to 4096, and
-    the setting applies to it. Any other layout lists 128 and 256, as does
-    an engine without PCP."""
+    the setting is not ignored on it (the startup check refuses it on
+    BLHNC). Any other layout lists 128 and 256, as does an engine without
+    PCP."""
     seq_along_lane = (
         attention.KV_LAYOUT_BY_VLLM_LAYOUT[layout]
         is attention.batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -881,6 +903,76 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     )
     reason = attention._kv_transfer_page_unused_reason(transfer, layout)
     assert (reason is None) is seq_along_lane
+
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_a_page_on_a_block_major_layout_is_refused(monkeypatch, block):
+    """The startup check's block rule is the per-layer layouts' rule, a
+    kernel page that splits the block. No batched-RPA engine resolves a
+    block-major layout, so the check refuses a pinned page on the
+    block-major BLHNC layout whatever the block, a page equal to it
+    included; on the per-layer LBHNC layout the same engine is admitted.
+    Another backend ignores the page on BLHNC, as on any layout."""
+    section = {"kernel_page_tokens": 128}
+    with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
+        config.cache_config.block_size = block
+        config.cache_config.user_specified_block_size = True
+        blhnc, lbhnc = VllmKVCacheLayout.BLHNC, VllmKVCacheLayout.LBHNC
+        with pytest.raises(ValueError, match="block-major BLHNC KV cache layout"):
+            attention.check_kv_transfer_page(config, blhnc, BATCHED)
+        attention.check_kv_transfer_page(config, lbhnc, BATCHED)
+        attention.check_kv_transfer_page(
+            config, blhnc, attention.PallasAttentionBackend
+        )
+
+
+_UNMAPPED_LAYOUTS = [
+    layout
+    for layout in VllmKVCacheLayout
+    if layout not in attention.KV_LAYOUT_BY_VLLM_LAYOUT
+]
+
+
+@pytest.mark.parametrize("layout", _UNMAPPED_LAYOUTS, ids=lambda layout: layout.name)
+def test_a_layout_without_a_kernel_page_layout_fails_closed(layout):
+    """A vLLM layout the batched-RPA kernel has no page layout for (LHBNC
+    and BHLNC on vLLM 0.34) raises KeyError, as the kernel's own lookups do,
+    instead of reading as not seq-along-lane: neither the page list nor the
+    kernel page setting runs on a guess."""
+    with pytest.raises(KeyError):
+        attention.is_seq_along_lane_vllm_layout(layout)
+    with pytest.raises(KeyError):
+        attention._batched_rpa_kernel_pages(layout, 2)
+    transfer = SimpleNamespace(
+        kv_transfer_config=Mock(), cache_config=SimpleNamespace(kv_offloading_size=None)
+    )
+    with pytest.raises(KeyError):
+        attention._kv_transfer_page_unused_reason(transfer, layout)
+
+
+@pytest.mark.parametrize("block_major", [False, True])
+def test_every_layout_the_platform_can_resolve_has_a_kernel_page_layout(
+    monkeypatch, block_major
+):
+    """Every layout a TPU attention backend of the adapter declares, and
+    BLHNC, has a kernel page layout. ``TpuPlatform.check_and_update_config``
+    resolves the KV cache layout among the layouts of the backend the engine
+    selects (the batched-RPA backend for ``--attention-backend CUSTOM``,
+    else the Pallas backend; this tree registers no other) or forces BLHNC
+    for DeepSeek-V4, and keeps a layout a model's config hook set first
+    (BLHNC, Qwen4-exp's), so the fail-closed lookup raises on no engine the
+    platform starts."""
+    monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", block_major)
+    backends = [
+        attention.PallasAttentionBackend,
+        attention.PallasBatchedRPAAttentionBackend,
+        attention.PallasMLAttentionBackend,
+        attention.VllmTPUDeepseekV32IndexerBackend,
+    ]
+    layouts = {VllmKVCacheLayout.BLHNC}
+    for backend in backends:
+        layouts.update(backend.supported_kv_cache_layouts())
+    assert layouts <= set(attention.KV_LAYOUT_BY_VLLM_LAYOUT)
 
 
 @pytest.mark.parametrize("page", [512, 4096, 8192])

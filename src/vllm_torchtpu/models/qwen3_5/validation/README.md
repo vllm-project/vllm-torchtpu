@@ -95,10 +95,17 @@ leg's Mamba block turns off.
 Two serve arguments need a capability that a tree may lack, and
 `not_yet_supported` lists environment values only:
 
-- p01's decode leg passes `--data-parallel-multi-port-external-lb`. On a tree
-  without single-host multi-port DP (the `tpu_multiport_dp` section), the
-  external-LB children pass core-indexed `--device-ids` and enter the
-  cross-host DP rendezvous, so the leg fails at startup: omit the flag there.
+- p01's decode leg, which `gate-dp4tp2-1p1d` also runs, passes
+  `--data-parallel-multi-port-external-lb`, which needs single-host
+  multi-port DP (the `tpu_multiport_dp` section). This tree has the section,
+  but it is opt-in: add `"tpu_multiport_dp": {"enabled": true}` to that
+  leg's `--additional-config` (step 3), as
+  `docs/user_guide/disaggregated_serving.md` does for this flag. Without it,
+  each DP rank enters the cross-host DP rendezvous as a one-rank host, and
+  the leg fails at startup with an error that names the option. On a tree
+  without the section, the external-LB children pass core-indexed
+  `--device-ids` and enter the same rendezvous, so the leg fails at startup
+  there too: omit the flag on such a tree.
 - A leg that names `--scheduler-cls` keeps the pipeline chunk scheduler off
   on a PP > 1 leg, and with it `TPU_PP_CHUNK_SLACK`, on a tree where the two
   schedulers do not compose; the prefill legs therefore name no class.
@@ -172,8 +179,11 @@ its reshard store in-process and does not use
    - `TPU_RAIDEN_ENGINE_ID`, the engine id the deployment assigns.
 3. Run `vllm serve` with the leg's `serve_args`, `$MODEL` and
    `$SERVED_MODEL` replaced, and, if the leg's `additional_config` is not
-   empty, `--additional-config '<that mapping as JSON>'`. Drop the serve
-   arguments that the notes above name for a tree without their capability.
+   empty, `--additional-config '<that mapping as JSON>'`. Add the sections
+   that the notes above name for a serve argument (for p01's decode leg,
+   `tpu_multiport_dp`) to that mapping, passing `--additional-config` for
+   them when the leg's own mapping is empty. Drop the serve arguments that
+   the notes above name for a tree without their capability.
 4. Point the proxy at the prefill and decode engines and run the benchmark at
    the entry's `concurrency`.
 

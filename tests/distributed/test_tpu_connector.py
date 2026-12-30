@@ -21,6 +21,7 @@ TPU.
 """
 
 import contextlib
+import dataclasses
 import sys
 import threading
 import time
@@ -236,7 +237,11 @@ def test_stage3_transfer_groups_rejects_a_plan_it_cannot_serve(
         _stage3_transfer_groups(groups(), multi_group=multi_group)
 
 
-@pytest.mark.parametrize(("num_speculative_blocks", "expected"), ((0, 14), (3, 11)))
+# 1: two-slot GDN checkpoints, whose committed state at a hand-off is the
+# pair's first block.
+@pytest.mark.parametrize(
+    ("num_speculative_blocks", "expected"), ((0, 14), (1, 13), (3, 11))
+)
 def test_select_committed_mamba_blocks(num_speculative_blocks, expected):
     assert _select_committed_mamba_blocks(
         [[10, 11, 12, 13, 14]],
@@ -4408,10 +4413,8 @@ class TestTPURaidenConnectorWorker:
             patch(f"{_MOD}.get_tp_group", return_value=group),
             patch.object(worker, "_stage3_tp_group", return_value=group),
             patch(
-                f"{_MOD}.torch.distributed.all_gather_object",
-                side_effect=lambda outputs, value, group: outputs.__setitem__(
-                    slice(None), [value, value]
-                ),
+                f"{_MOD}.min_over_group",
+                side_effect=lambda value, cpu_group: value,
             ),
             patch.object(
                 worker,
@@ -7291,7 +7294,7 @@ def test_stage3_layout_measures_the_block_major_pool():
     ):
         result = worker._measure_stage3_layout(manifest)
 
-    measure.assert_called_once_with(manifest, block_major=True, rope_in_graph=False)
+    measure.assert_called_once_with(manifest, block_major=True, rope_in_graph=True)
     assert result == ("fingerprint", payload, 256)
 
 
@@ -10030,3 +10033,51 @@ class TestStage3HandoffAlign:
         producer.on_new_request(req)
         assert req.num_prompt_tokens == expected
         assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected
+
+
+def test_release_only_supersedes_parked_destination_wait():
+    worker = _make_raiden_worker(is_producer=False)
+    worker._raiden_transfer_engine = _FakeRaidenEngine()
+    worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+    worker._raiden_controller_address = "decode:27000"
+    worker._raiden_work_unit = SimpleNamespace()
+    worker._stage3_reserve_destination = lambda dest, meta, tp_group: False
+    parked_meta = LoadMeta(
+        uuid=55,
+        source_req_id="src-1",
+        local_block_ids=[1],
+        num_tokens=16,
+        src_controller_address="prefill:27000",
+        src_job_name="prefill",
+        src_engine_id="p0",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    first_meta = TPUConnectorMetadata()
+    first_meta.reqs_to_load["dst-1"] = parked_meta
+    worker._submit_stage3_loads(first_meta, worker._raiden_transfer_engine)
+    assert "dst-1" in worker._stage3_destination_waits
+    assert "dst-1" in worker._stage3_submitted_load_metas
+    assert "dst-1" not in worker._stage3_submitted_loads
+
+    released = []
+
+    def _fake_release(dest, meta, synchronous=False):
+        released.append((dest, meta.uuid))
+        if meta.report_completion:
+            worker._done_recving.add(dest)
+
+    worker._stage3_release_producer_registration = _fake_release
+    settled = []
+    worker._stage3_finish_destination = lambda req_id, ok: settled.append((req_id, ok))
+    meta = TPUConnectorMetadata()
+    meta.reqs_to_load["dst-1"] = dataclasses.replace(
+        parked_meta, release_only=True, report_completion=True
+    )
+    worker._submit_stage3_loads(meta, worker._raiden_transfer_engine)
+    assert "dst-1" not in worker._stage3_destination_waits
+    assert released == [("dst-1", 55)]
+
+    _, done_recving = worker.get_finished(set())
+    assert done_recving == {"dst-1"}
+    assert settled == [("dst-1", False)]

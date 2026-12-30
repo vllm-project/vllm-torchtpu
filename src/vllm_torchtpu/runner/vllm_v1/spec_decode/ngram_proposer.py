@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copied from vLLM v0.33.0 vllm/v1/spec_decode/ngram_proposer.py,
-# unchanged apart from imports; see vllm_torchtpu/runner/vllm_v1/__init__.py.
+# Copied from vLLM v0.33.0 vllm/v1/spec_decode/ngram_proposer.py; apart
+# from imports, batch_propose restores torch's thread count after numba
+# runs. See vllm_torchtpu/runner/vllm_v1/__init__.py.
 import os
 
 import numpy as np
@@ -110,6 +111,12 @@ class NgramProposer:
         # avoid calling numba function with empty list which causes error
         # ValueError: cannot compute fingerprint of empty list
         if num_ngram_requests := len(valid_ngram_requests):
+            # The first numba threading call in a process starts numba's
+            # OpenMP pool, which sets the OpenMP thread count torch shares
+            # to numba's default (the CPU count). torch.compile guards on
+            # torch.get_num_threads(), so a moved count makes every compiled
+            # graph recompile. Put torch's count back when numba is done.
+            original_num_torch_threads = torch.get_num_threads()
             original_num_numba_threads = get_num_threads()
             # Ensure we use at least one thread.
             # If total tokens is small, using multiple threads
@@ -137,6 +144,8 @@ class NgramProposer:
 
             # Restore original number of threads.
             set_num_threads(original_num_numba_threads)
+            if torch.get_num_threads() != original_num_torch_threads:
+                torch.set_num_threads(original_num_torch_threads)
 
         for i in range(num_requests):
             if i in valid_ngram_requests and self.valid_ngram_num_drafts[i] > 0:

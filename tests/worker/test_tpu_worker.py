@@ -36,6 +36,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -1543,7 +1544,9 @@ def test_kv_connector_handshake_metadata_raises_while_registration_pending(
 
 def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     applied = []
-    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    monkeypatch.setattr(
+        cpu_pinning, "apply", lambda *args, **_kwargs: applied.append(args)
+    )
 
     def worker(pin, numa_bind=False):
         return _warmup_worker(
@@ -1725,6 +1728,43 @@ def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
     assert events == ["profile", "leave out"]
 
 
+@pytest.mark.parametrize(
+    "pin_config, numa_bind, expected_mode",
+    [
+        ({"mode": "slice"}, True, None),
+        ({"mode": "slice"}, False, "slice"),
+        ({"mode": "core"}, False, "core"),
+        (True, False, "numa"),
+        (False, False, None),
+        ({"mode": "off"}, False, None),
+    ],
+)
+def test_warmup_cpu_pinning_branches(pin_config, numa_bind, expected_mode):
+    from vllm_torchtpu.worker import cpu_pinning
+
+    worker = _warmup_worker(
+        additional_config={cpu_pinning.KEY: pin_config},
+        parallel_config=SimpleNamespace(numa_bind=numa_bind),
+        rank=2,
+        local_rank=1,
+    )
+    applied: list[tuple[int, int, str]] = []
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.cpu_pinning.apply",
+            side_effect=lambda r, lr, options: applied.append((r, lr, options.mode)),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    if expected_mode is None:
+        assert applied == []
+    else:
+        assert applied == [(2, 1, expected_mode)]
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
@@ -1783,13 +1823,19 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
-def _check_engine_patches():
+def _check_engine_patches(stage: patch_registry.Stage):
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
+    # Engine-core-only patches (e.g. opt-in wait-overlap hooks) do not run at
+    # worker_init; require only engine_core patches registered for this stage.
+    expected = {
+        p.target
+        for p in patch_registry.PATCHES
+        if "engine_core" in p.stages and stage in p.stages
+    }
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
@@ -1803,7 +1849,7 @@ def _check_engine_patches():
 
 
 def _engine_init(self, connection, *, engine_index, vllm_config):
-    _check_engine_patches()
+    _check_engine_patches("engine_core")
     assert engine_index == 0
     connection.send(("engine_core", os.getpid()))
     connection.close()
@@ -1822,7 +1868,7 @@ def _worker_entry(connection):
     )
 
     def before_worker_base(self, **kwargs):
-        _check_engine_patches()
+        _check_engine_patches("worker_init")
         assert (
             "vllm_torchtpu:_patch_vllm_disable_compile_ranges"
             in patch_registry._applied
@@ -1881,11 +1927,12 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     """Deferred KV connector registration runs after capture_model(),
     post-compile heap release, and a world CPU barrier, and before
     freeze_gc_heap()."""
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.worker import tpu_worker
 
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
-    cpu_group = object()
     worker = _warmup_worker(
         capture_model=lambda: events.append("capture_model"),
         register_kv_connector_caches=lambda: events.append(
@@ -1915,20 +1962,21 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
             return_value=True,
         ),
+        patch.object(parallel_state, "_INNER_DP_WORLD", None),
         patch("torch.distributed.is_available", return_value=True),
         patch("torch.distributed.is_initialized", return_value=True),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+        patch.object(
+            parallel_state,
+            "model_parallel_is_initialized",
             return_value=True,
         ),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.get_world_group",
-            return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
-        ),
-        patch(
-            "torch.distributed.barrier",
-            side_effect=lambda group=None: events.append(
-                f"cpu_barrier:{group is cpu_group}"
+        patch.object(
+            parallel_state,
+            "get_world_group",
+            return_value=SimpleNamespace(
+                world_size=8,
+                cpu_timeout=None,
+                barrier=lambda: events.append("cpu_barrier:True"),
             ),
         ),
         patch(
@@ -2602,6 +2650,19 @@ class TestRaidenRLWeightSync:
         mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
         with pytest.raises(MegakernelUnsupported, match="weight_update"):
             mk_worker.init_weight_transfer_engine({})
+
+        # Sequence-parallel linears hold load-time replicas of the other
+        # ranks' shards, which an in-place update would leave stale.
+        _, sp_worker = self._make_raiden_worker(tp_size=2)
+        sp_linear = SequenceParallelLinear.__new__(SequenceParallelLinear)
+        torch.nn.Module.__init__(sp_linear)
+        with (
+            patch.object(
+                sp_worker, "get_model", return_value=torch.nn.Sequential(sp_linear)
+            ),
+            pytest.raises(NotImplementedError, match="stale"),
+        ):
+            sp_worker.init_weight_transfer_engine({})
 
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()
