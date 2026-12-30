@@ -98,7 +98,8 @@ def chunked_kda_per_seq(
     v_large: jax.Array,  # (num_v_heads, chunk, v_head_dim)
     gating_log: jax.Array,  # KDA specific: (num_v_heads, chunk, kq_head_dim)
     beta: jax.Array,  # (1, chunk, num_v_heads)
-    state_prev: jax.Array,  # (num_v_heads, kq_head_dim, v_head_dim)
+    state_prev: jax.Array,  # (num_v_heads, kq_head_dim, v_head_dim), or
+    # (num_v_heads, v_head_dim, kq_head_dim) with cfg.transposed_state
     cfg: config.GDNConfig,
 ) -> tuple[jax.Array, jax.Array]:
     q = jnp.repeat(q_large, cfg.v_per_kq_head, axis=0)
@@ -496,8 +497,8 @@ def recurrent_kda(
     # Flatten `(seq_tile_size, num_v_heads)` into one leading batch axis for
     # rank-3 `[B * n_v, 2, d_k] x [B * n_v, d_k, d_v]` `jax.lax.dot_general`
     # with `dimension_numbers=(((2,), (1,)), ((0,), (0,)))`, fusing
-    # `[k_heads, q_heads]` along the length-2 axis.
-    # A transposed state is [d_v, d_k] (see `recurrent_kda_decode`).
+    # `[k_heads, q_heads]` along the length-2 axis. A transposed state is
+    # [d_v, d_k] (see `recurrent_kda_decode`) and contracts its axis 2.
     transposed = cfg.transposed_state
     out_list = []
     state_list = []
