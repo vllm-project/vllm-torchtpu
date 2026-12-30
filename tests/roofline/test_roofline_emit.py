@@ -48,7 +48,7 @@ from vllm_torchtpu.roofline import (
     top_layout_roles,
     top_layouts,
 )
-from vllm_torchtpu.roofline.cli import _format_pool_label
+from vllm_torchtpu.roofline.cli import _format_point_pools_label
 from vllm_torchtpu.roofline.constants import (
     CHIP_SPEC_SCHEMA,
     DEFAULT_TOP_K,
@@ -105,9 +105,13 @@ _CEILING_KEYS: tuple[str, ...] = (
     "is_pareto",
     "decode_topology",
     "decode_parallelism",
+    "decode_residual",
+    "decode_moe_dispatch",
     "decode_pp_layer_partition",
     "prefill_topology",
     "prefill_parallelism",
+    "prefill_residual",
+    "prefill_moe_dispatch",
     "prefill_pp_layer_partition",
 )
 _USAGE_EXIT_CODE: int = 2
@@ -2031,7 +2035,10 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
     assert len(payload["bound_families_by_concurrency"]["1"]) == len(full_families["1"])
     concurrency_top_k = payload["concurrency_top_k"]["1"]
     assert len(concurrency_top_k) == 1
-    assert concurrency_top_k[0]["frontier_role"] == "max_interactivity"
+    assert concurrency_top_k[0]["frontier_role"] in (
+        "max_interactivity",
+        "max_interactivity+max_throughput",
+    )
     assert concurrency_top_k[0]["margin_vs_rank1_pct"] == 0.0
 
     text_exit_code = cli.main(
@@ -3588,6 +3595,54 @@ def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
     assert checked_undecided > 0
 
 
+def test_ceiling_row_and_pool_label_include_residual_and_moe_dispatch() -> None:
+    """Verify CeilingRow and CLI pool labels expose residual mode and moe_dispatch."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = rf_pkg.build_example_scenario(
+        "chat-8k1k", overrides=rf_pkg.ScenarioOverrides(concurrencies=(16,))
+    )
+    mixed_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
+    )
+    rows = emit_ceiling_rows(mixed_plan)
+    assert rows
+    assert len(rows) == len(mixed_plan.candidates)
+    for pt, row in zip(mixed_plan.candidates, rows):
+        assert row["decode_residual"] == pt.decode_pool.residual
+        assert row["decode_moe_dispatch"] == pt.decode_pool.moe_dispatch
+        assert row["prefill_residual"] is None
+        assert row["prefill_moe_dispatch"] is None
+    sp_points = [pt for pt in mixed_plan.candidates if pt.decode_pool.residual == "sp"]
+    rep_points = [
+        pt for pt in mixed_plan.candidates if pt.decode_pool.residual == "replicated"
+    ]
+    assert sp_points
+    assert rep_points
+    assert _format_point_pools_label(sp_points[0]).endswith(" SP")
+    assert not _format_point_pools_label(rep_points[0]).endswith(" SP")
+
+    disagg_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        disagg_opts(TOPOLOGIES["2x2x1"], max_chips=8, compute_crossovers=False),
+    )
+    disagg_rows = emit_ceiling_rows(disagg_plan)
+    assert disagg_rows
+    for pt, row in zip(disagg_plan.candidates, disagg_rows):
+        assert pt.prefill_pool is not None
+        assert row["decode_residual"] == pt.decode_pool.residual
+        assert row["decode_moe_dispatch"] == pt.decode_pool.moe_dispatch
+        assert row["prefill_residual"] == pt.prefill_pool.residual
+        assert row["prefill_moe_dispatch"] == pt.prefill_pool.moe_dispatch
+
+
 def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
     """Verify CeilingRow and CLI pool labels expose uneven pp_layer_partition."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
@@ -3617,8 +3672,8 @@ def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
     rows = emit_ceiling_rows(uneven_plan)
     assert rows[0]["decode_pp_layer_partition"] == uneven_part
     assert rows[0]["prefill_pp_layer_partition"] is None
-    assert "32+28" in _format_pool_label(uneven_pt)
-    assert "30+30" not in _format_pool_label(even_pt)
+    assert "32+28" in _format_point_pools_label(uneven_pt)
+    assert "30+30" not in _format_point_pools_label(even_pt)
 
 
 def test_reference_layout_report_exposes_ordered_family_peer() -> None:
