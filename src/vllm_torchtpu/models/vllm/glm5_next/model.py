@@ -1120,6 +1120,16 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_model_all_reduce(self) -> Any:
+        """`tpu_communicator.SupportsModelAllReduce`: the decode-sized TP
+        all-reduces run on the Pallas all-reduce."""
+        # Imported here: the model registry inspects this module off the TPU.
+        from vllm_torchtpu.distributed.low_latency_all_reduce import (
+            LowLatencyAllReduce,
+        )
+
+        return LowLatencyAllReduce()
+
     def process_weights_after_loading(self) -> None:
         """Post-load preparation that must happen before any traced forward.
 
