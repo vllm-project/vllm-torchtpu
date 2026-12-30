@@ -96,6 +96,44 @@ class Harness:
             np.testing.assert_array_equal(self.records[(slot, pool)], _bf16_bits(truth))
 
 
+@pytest.mark.parametrize("tokens", [1, 3, 4, 9])
+def test_gather_pool_tokens_matches_per_token_gather(tokens):
+    rng = np.random.default_rng(tokens)
+    ring_size, slots = 8, 3
+    k = rng.standard_normal((tokens, D)).astype(np.float32)
+    gate = rng.standard_normal((tokens, D)).astype(np.float32)
+    ring = rng.standard_normal((slots, 2, ring_size, D)).astype(np.float32)
+    positions = np.arange(10, 10 + tokens, dtype=np.int32)
+    ring_slots = np.full(tokens, 1, np.int32)
+    if tokens > 3:  # a second request and a padding row
+        ring_slots[2:] = 2
+        positions[2:] = np.arange(5, 5 + tokens - 2)
+        ring_slots[-1], positions[-1] = -1, -1
+    bf16 = jnp.bfloat16
+    got_k, got_g = kpool.gather_pool_tokens(
+        jnp.asarray(k, bf16),
+        jnp.asarray(gate, bf16),
+        jnp.asarray(positions),
+        jnp.asarray(ring_slots),
+        jnp.asarray(ring, bf16),
+    )
+
+    def _bf16_round(x):
+        return np.asarray(jnp.asarray(x, bf16).astype(jnp.float32))
+
+    k, gate, ring = _bf16_round(k), _bf16_round(gate), _bf16_round(ring)
+    for t in range(tokens):
+        for j in range(K):
+            back = K - 1 - j
+            pos, slot = positions[t] - back, ring_slots[t]
+            src = t - back
+            in_batch = src >= 0 and ring_slots[src] == slot and positions[src] == pos
+            want_k = k[src] if in_batch else ring[max(slot, 0), 0, pos % ring_size]
+            want_g = gate[src] if in_batch else ring[max(slot, 0), 1, pos % ring_size]
+            np.testing.assert_array_equal(np.asarray(got_k[t, j], np.float32), want_k)
+            np.testing.assert_array_equal(np.asarray(got_g[t, j], np.float32), want_g)
+
+
 @pytest.mark.parametrize("split", range(1, 10))
 def test_prefill_chunk_split_every_offset(split):
     """A 23-token prompt split at ``split`` (pos % 4 = 0..3 at the chunk start),
