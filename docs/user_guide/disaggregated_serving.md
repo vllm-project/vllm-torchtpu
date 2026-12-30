@@ -140,9 +140,11 @@ with prefill context parallelism. The setting below applies only to an engine
 with a KV transfer config (`--kv-transfer-config`, or the one vLLM builds from
 `--kv-offloading-size`), this backend and this layout; any other engine logs a
 warning and keeps vLLM's page. An engine that applies it refuses at startup a
-page outside its list, a page that does not divide the `--block-size` of any
-model but a hybrid model on the unified KV pool (whose block the platform
-rounds up to the page) and, with prefill context parallelism, a page that
+page outside its list, a page that does not divide the block of any model but
+a hybrid model on the unified KV pool (whose block the platform rounds up to
+the page; any other block is the `--block-size`, or vLLM's default of 64
+tokens for a hybrid model on per-layer KV caches run without it, raised to
+the minimum page) and, with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; an engine with prefill
 context parallelism whose Raiden connector is a producer (`kv_producer` or
 `kv_both`, on its own or inside a multi-connector) also needs the page equal to

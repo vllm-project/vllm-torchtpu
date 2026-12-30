@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.config import CacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -487,6 +488,15 @@ _SPLIT_HYBRID = "NemotronHForCausalLM"
         (True, _POOLED_HYBRID, "0", 128, 4096, True),
         (True, _SPLIT_HYBRID, None, 256, 4096, False),
         (True, _POOLED_HYBRID, "0", 512, 4096, False),
+        # Without --block-size the platform neither rounds the block of a
+        # hybrid model on per-layer KV caches nor asks the backend for one:
+        # it keeps vLLM's default block, raised to the minimum page (128
+        # tokens at 65536, 256 at 131072).
+        (True, _SPLIT_HYBRID, None, None, 65536, True),
+        (True, _POOLED_HYBRID, "0", None, 65536, True),
+        (True, _SPLIT_HYBRID, None, None, 131072, False),
+        # On the unified pool it is rounded up to the page.
+        (True, _POOLED_HYBRID, None, None, 65536, False),
     ],
 )
 def test_a_page_that_does_not_divide_the_block_size_is_refused(
@@ -494,11 +504,12 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
 ):
     """An engine keeps its --block-size, raised at most to the minimum page,
     unless its model is a hybrid model on the unified KV pool, whose block
-    the platform rounds up to the page. A page that does not divide a kept
-    block would leave vLLM's kernel block selection with no size ("No
-    common block size" in each worker after load_model()). The startup check
-    refuses that page; every block it admits is one the selection pages at
-    the pinned page."""
+    the platform rounds up to the page. A hybrid model on per-layer KV
+    caches run without --block-size keeps vLLM's default block the same way.
+    A page that does not divide a kept block would leave vLLM's kernel block
+    selection with no size ("No common block size" in each worker after
+    load_model()). The startup check refuses that page; every block it
+    admits is one the selection pages at the pinned page."""
     section = {"kernel_page_tokens": 256}
     with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
         if pool is None:
@@ -512,21 +523,27 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
         if block is not None:
             config.cache_config.block_size = block
             config.cache_config.user_specified_block_size = True
+        else:
+            assert not config.cache_config.user_specified_block_size
+            assert config.cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE
         layout = config.cache_config.get_resolved_kv_cache_layout()
+        min_page = attention.get_tpu_min_page_size(config)
+        if hybrid or block is not None:
+            # The block update_block_size_for_backend leaves when it does not
+            # round it up to the page.
+            final = max(config.cache_config.block_size, min_page)
+        else:
+            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
         if refused:
-            match = r"=256 does not divide this engine's KV cache block of 128"
+            match = rf"=256 does not divide this engine's KV cache block of {final} "
             with pytest.raises(ValueError, match=match):
                 attention.check_kv_transfer_page(config, layout, BATCHED)
             with pytest.raises(ValueError, match="No common block size"):
-                select_common_block_size(block, [BATCHED])
+                select_common_block_size(final, [BATCHED])
             return
         attention.check_kv_transfer_page(config, layout, BATCHED)
         if hybrid and pool is None and architecture == _POOLED_HYBRID:
             return
-        if block is None:
-            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
-        else:
-            final = max(block, attention.get_tpu_min_page_size(config))
         assert select_common_block_size(final, [BATCHED]) == 256
 
 
