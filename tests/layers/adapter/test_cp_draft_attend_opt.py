@@ -164,12 +164,12 @@ def test_valid_rows_matches_positions():
 
 @pytest.mark.parametrize("raw", [False, True])
 def test_many_requests_bitwise(raw):
-    """From `_ATTEND_GROUP3_MIN_REQS` requests on, pagemask's 3 requests per
-    step give the outputs of today's kernel, with contexts both past and
+    """From `_ATTEND_WIDE_GROUP_MIN_REQS` requests on, pagemask's wider steps
+    give the outputs of today's kernel, with contexts both past and
     within a window."""
     dcp, window = 4, 1024
     ctx = [3000, 0, 5, 1500, 4100, 2049, 700, 1025, 9000] * 2
-    ctx = ctx[: cda._ATTEND_GROUP3_MIN_REQS + 2]
+    ctx = ctx[: cda._ATTEND_WIDE_GROUP_MIN_REQS + 2]
     q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
     rank = 2
     cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)
@@ -201,11 +201,11 @@ def test_many_requests_bitwise(raw):
 @pytest.mark.parametrize("raw", [False, True])
 def test_trimmed_block_bitwise(raw):
     """Requests past the window at dcp 2 skip their uncached last page
-    (`trim_ok`), 3 per step in one block, with a short-context and an empty
-    request between them: the outputs of today's kernel."""
+    (`trim_ok`), several per step in one block, with a short-context and an
+    empty request between them: the outputs of today's kernel."""
     dcp, window = 2, 1024
     ctx = [3000, 4100, 2049, 9000, 1500, 5000, 0, 6001, 1100, 7777, 30, 2500]
-    ctx = (ctx * 2)[: cda._ATTEND_GROUP3_MIN_REQS + 3]
+    ctx = (ctx * 2)[: cda._ATTEND_WIDE_GROUP_MIN_REQS + 3]
     q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
     rank = 1
     cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)

@@ -718,9 +718,12 @@ def _valid_rows(block, cache_len, half, *, page_size, num_blocks, halves, head_r
 # Requests per grid step of `attend_pages`: 2 measured -9% at 14 live
 # requests (T=128) and -5% at 4, bit-identical; 3 regressed 4 requests.
 _ATTEND_GROUP = 2
-# With `pagemask`, 3 per step from this many requests on: -2% to -5% more
-# at 13 to 73 (draft rows 96 to 512); +8% at 4, +2% at 9.
-_ATTEND_GROUP3_MIN_REQS = 12
+# With `pagemask`, `_ATTEND_WIDE_GROUP` per step from this many requests
+# on. 3 measured -2% to -5% more than 2 at 13 to 73 (draft rows 96 to 512),
+# +8% at 4, +2% at 9; 4 a further -1.4% to -4.9% at 50 to 56 with 0 to 5
+# padding requests and -0.4% to -6% at 13 to 27 (+0.6% at 22 with 3).
+_ATTEND_WIDE_GROUP = 4
+_ATTEND_WIDE_GROUP_MIN_REQS = 12
 
 
 @dataclasses.dataclass(frozen=True)
@@ -785,8 +788,8 @@ def attend_geom(
     keys = num_cols * page_rows
     nbuf = 4 if "pf4" in opt else 3 if "pf3" in opt else 2
     group = _ATTEND_GROUP
-    if "pagemask" in opt and num_reqs >= _ATTEND_GROUP3_MIN_REQS:
-        group = max(group, 3)
+    if "pagemask" in opt and num_reqs >= _ATTEND_WIDE_GROUP_MIN_REQS:
+        group = max(group, _ATTEND_WIDE_GROUP)
     group = max(min(group, num_reqs), 1)
     num_steps = -(-num_reqs // group)
     # The call reserves its VMEM limit: size it to the buffers plus each
@@ -1467,9 +1470,10 @@ def attend_pages(
     with its rows, so its cached keys are a prefix of its rows of a scalar
     length (`_valid_rows`), which past a window of context ends in those
     rows (a request whose uncached keys start earlier has its values zeroed
-    in the page buffer first); from `_ATTEND_GROUP3_MIN_REQS` requests on, 3
-    per step; a request whose last page is uncached skips it and masks the
-    scores of its first page and last rows only (`trim_ok`). ``pf3`` / ``pf4``
+    in the page buffer first); from `_ATTEND_WIDE_GROUP_MIN_REQS` requests
+    on, `_ATTEND_WIDE_GROUP` per step; a request whose last page is uncached
+    skips it and masks the scores of its first page and last rows only
+    (`trim_ok`). ``pf3`` / ``pf4``
     fetch the pages and query rows two / three grid steps ahead (three / four
     buffers per request of a step) instead of one. Options starting
     with ``x_`` drop work for microbench attribution only (wrong results).
