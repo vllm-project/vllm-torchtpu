@@ -20,10 +20,21 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_off_tpu
 from vllm_torchtpu.models.hy_v4_flash.kernels import hc
+
+
+@pytest.fixture(autouse=True)
+def _v6e_off_tpu():
+    """Off a TPU, the kernels' `row_spec` asks `pltpu.get_tpu_info()` for a
+    v6e's tiling."""
+    with v6e_off_tpu():
+        yield
+
 
 HC, DIM, TOKENS = 4, 384, 40
 EPS, HC_EPS, MAGNITUDE = 1e-6, 1e-6, 2.0
@@ -255,9 +266,11 @@ def test_hc_mix_estimates_three_gate_passes_and_its_streams(add):
     # The gates (three bf16 passes) and the reduction; the add of `out`.
     assert got["flops"] == 6 * TOKENS * width * gates + (4 + 2 * add) * TOKENS * width
     assert got["transcendentals"] == TOKENS * (gates + 2 + add)
-    gate_bytes = 4 * (gates * width + 2 * LAYERS + gates * LAYERS) + 2 * 16 * DIM
+    # A norm's tile is the chip's sublane tiling of bf16 rows.
+    tile = pltpu.get_tpu_info().get_sublane_tiling(bf16)
+    gate_bytes = 4 * (gates * width + 2 * LAYERS + gates * LAYERS) + 2 * tile * DIM
     outputs = TOKENS * (2 * DIM + 4 * HC)  # x and post
     want = 4 * len(args[7]) + 2 * TOKENS * width + gate_bytes + outputs
     if add:  # out and post in, the streams out, the out norm's tile
-        want += 2 * TOKENS * DIM + 4 * TOKENS * HC + 2 * TOKENS * width + 2 * 16 * DIM
+        want += 2 * TOKENS * DIM + 4 * TOKENS * HC + 2 * TOKENS * width + 2 * tile * DIM
     assert got["bytes_accessed"] == want

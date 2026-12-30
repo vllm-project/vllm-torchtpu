@@ -18,9 +18,20 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_off_tpu
 from vllm_torchtpu.models.hy_v4_flash.kernels import engram
+
+
+@pytest.fixture(autouse=True)
+def _v6e_off_tpu():
+    """Off a TPU, the kernels' `row_spec` asks `pltpu.get_tpu_info()` for a
+    v6e's tiling."""
+    with v6e_off_tpu():
+        yield
+
 
 HC, DIM, HEADS, HEAD_DIM, TOKENS = 4, 256, 2, 96, 40
 EPS = float(np.finfo(np.float32).eps)
@@ -160,11 +171,13 @@ def test_engram_estimates_the_projection_and_the_update():
     )["hy4_flash_engram_project"]
     assert got["flops"] == 2 * TOKENS * width * out_width
     assert got["transcendentals"] == TOKENS * HEADS
-    # Rows, weight and output; the lookup norm's tile and one bias entry.
+    # Rows, weight and output; the lookup norm's tile (the chip's sublane
+    # tiling of rows) and one bias entry.
+    tile = pltpu.get_tpu_info().get_sublane_tiling(bf16)
     assert (
         got["bytes_accessed"]
         == 8
-        + 2 * (TOKENS * width + width * out_width + TOKENS * out_width + 16 * width)
+        + 2 * (TOKENS * width + width * out_width + TOKENS * out_width + tile * width)
         + 2 * out_width
     )
 
@@ -188,5 +201,5 @@ def test_engram_estimates_the_projection_and_the_update():
     # The streams in and out, out, post, proj and live; the gamma and out
     # norm tiles; the layer's three [hc, d] entries.
     streams = 2 * TOKENS * (2 * HC * DIM + DIM + out_width + 1) + 4 * TOKENS * HC
-    weights = 2 * 2 * 16 * DIM + 3 * 2 * HC * DIM
+    weights = 2 * 2 * tile * DIM + 3 * 2 * HC * DIM
     assert got["bytes_accessed"] == 20 + streams + weights
