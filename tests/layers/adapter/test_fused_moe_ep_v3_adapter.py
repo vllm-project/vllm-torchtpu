@@ -689,16 +689,22 @@ def test_a_draft_load_checks_the_threshold_for_the_configs_layout(groups, monkey
     """A replicated draft loads with the TP group collapsed to width 1, while
     the config in context keeps the deployment's TP8. The check reads the
     gate and the sequence-parallel threshold for TP8 (33 per rank, 64 rows
-    per rank from a 512-row threshold), as the TP width it is given is;
-    read off the collapsed group they are (1, 1)'s, gate 64 from threshold
-    0, and the check refuses the cap."""
+    per rank from a 512-row threshold), as the TP width it is given is.
+    The collapsed layout (1, 1) has no table entry, so its threshold is
+    STEP_FORM_MIN_ROWS, set to 0 here: read off the collapsed group, the
+    first sliced bucket is one row, below either gate (33, or (1, 1)'s 64),
+    and the check refuses the cap."""
     monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setattr(sequence_parallel, "STEP_FORM_MIN_ROWS", 0)
     monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (1, 8), 512)
     groups(1, 1)
     monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(1, 8))
     v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
-    # Without a config in context the groups decide, as before.
+    # Without a config in context the groups decide, as before: the collapsed
+    # group refuses the cap and TP8's groups meet it.
     monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
     groups(1, 8)
     v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
 

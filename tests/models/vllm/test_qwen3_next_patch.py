@@ -1290,8 +1290,9 @@ def test_fused_norm_quantize_rows_matches_norm_then_quantize(with_residual):
 
 
 def test_fused_norm_gate_and_se_matches_norm_then_gate_and_se():
-    """The fused post-attention op is the
-    GemmaRMSNorm of the residual sum followed by `_fp8_gate_and_se_jax`."""
+    """The fused post-attention op is the GemmaRMSNorm of the residual sum
+    followed by the FP8 router and shared-expert math, checked against the
+    host path's torch implementation of that math."""
     import jax.numpy as jnp
 
     torch.manual_seed(0)
@@ -1328,14 +1329,32 @@ def test_fused_norm_gate_and_se_matches_norm_then_gate_and_se():
     np.testing.assert_allclose(
         np.asarray(h_bf16, np.float32), h_ref.float().numpy(), rtol=2**-7, atol=1e-6
     )
-    ref_logits, ref_se = patch_mod._fp8_gate_and_se_jax(
-        h_bf16, w_gate_gu, s_gate_gu, w_se_gate, w_down, s_down
+
+    # The reference is independent of the op: `_cpu_fp8_gate_and_se`, the
+    # host path's torch version of the math (which
+    # test_cat768_fp8_fusion_and_weight_deletion checks against eager torch),
+    # on the same normed rows. The op itself calls `_fp8_gate_and_se_jax`, so
+    # a comparison with that could not fail.
+    def host(a, dtype):
+        return torch.from_numpy(np.array(a, np.float32)).to(dtype)
+
+    ref_logits, ref_se = patch_mod._cpu_fp8_gate_and_se(
+        host(h_bf16, torch.bfloat16),
+        host(w_gate_gu, torch.float8_e4m3fn),
+        host(s_gate_gu, torch.float32),
+        host(w_se_gate, torch.bfloat16),
+        host(w_down, torch.float8_e4m3fn),
+        host(s_down, torch.float32),
     )
-    np.testing.assert_array_equal(
-        np.asarray(logits, np.float32), np.asarray(ref_logits, np.float32)
+    # JAX and torch may sum in another order: one bf16 ulp at most.
+    np.testing.assert_allclose(
+        np.asarray(logits, np.float32),
+        ref_logits.float().numpy(),
+        rtol=2**-7,
+        atol=1e-3,
     )
-    np.testing.assert_array_equal(
-        np.asarray(se_out, np.float32), np.asarray(ref_se, np.float32)
+    np.testing.assert_allclose(
+        np.asarray(se_out, np.float32), ref_se.float().numpy(), rtol=2**-7, atol=1e-3
     )
 
 
