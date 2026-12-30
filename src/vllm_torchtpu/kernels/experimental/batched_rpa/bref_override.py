@@ -177,6 +177,28 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         sem = self.sem_recvs.at[slot]
         vmem_dst_lane = cast(jax.Ref, self.window_ref.at[slot])
         num_lanes = pltpu.get_tpu_info().num_lanes
+        if self.cfgs.cache_run_coalesced:
+            page_shift = self.cfgs.serve.page_size_log2
+            for b in range(self.cfgs.batch_size):
+                for i in range(self.cfgs.bkv_p_cache):
+                    hbm_p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(
+                        block_idx, b, i
+                    )
+                    sz = jnp.where(is_no_op, 0, sz)
+                    n_pages = sz >> page_shift
+                    dst_p = dst_off >> page_shift
+
+                    @pl.when(n_pages > 0)
+                    def _copy_run(
+                        b=b, hbm_p_idx=hbm_p_idx, dst_p=dst_p, n_pages=n_pages
+                    ):
+                        pltpu.make_async_copy(
+                            kv_cache_hbm.at[pl.ds(hbm_p_idx, n_pages)],
+                            vmem_dst_lane.at[b, pl.ds(dst_p, n_pages)],
+                            sem,
+                        ).start()
+
+            return
         for b in range(self.cfgs.batch_size):
             for i in range(self.cfgs.bkv_p_cache):
                 hbm_p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
@@ -215,7 +237,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
-        if not self.cfgs.reads_new_kv:
+        if self.cfgs.cache_run_coalesced or not self.cfgs.reads_new_kv:
             return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
@@ -260,6 +282,17 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         vmem_u32 = vmem_dst.bitcast(jnp.uint32)
         flat_dst = vmem_u32.reshape((-1, 128))
         # (batch_size, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
+        if self.cfgs.cache_run_coalesced:
+
+            @pl.when(wait_lanes > 0)
+            def _wait_in():
+                pltpu.make_async_copy(
+                    flat_dst.at[pl.ds(0, wait_lanes), :],
+                    flat_dst.at[pl.ds(0, wait_lanes), :],
+                    sem,
+                ).wait()
+
+            return
         pltpu.make_async_copy(
             flat_dst.at[pl.ds(0, wait_lanes), :],
             flat_dst.at[pl.ds(0, wait_lanes), :],
@@ -272,7 +305,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
-        if not self.cfgs.reads_new_kv:
+        if self.cfgs.cache_run_coalesced or not self.cfgs.reads_new_kv:
             return
         is_no_op, block_idx = _step_guard(step, total_steps)
         _, _, schedule_ref = self.dst_ref
@@ -343,6 +376,23 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         #     packing, page_size)
         kv_cache_hbm_flat = kv_cache_hbm.reshape(-1, *kv_cache_hbm.shape[2:])
 
+        if self.cfgs.cache_run_coalesced:
+            for b in range(self.cfgs.batch_size):
+                for i in range(self.cfgs.bkv_p_cache):
+                    p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
+                    sz = jnp.where(is_no_op, 0, sz)
+                    src_off = p_idx * self.cfgs.serve.page_size
+
+                    @pl.when(sz > 0)
+                    def _copy_run(b=b, src_off=src_off, dst_off=dst_off, sz=sz):
+                        pltpu.make_async_copy(
+                            kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
+                            vmem_dst.at[b, pl.ds(dst_off, sz)],
+                            sem,
+                        ).start()
+
+            return
+
         for b in range(self.cfgs.batch_size):
             for i in range(self.cfgs.bkv_p_cache):
                 p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
@@ -377,7 +427,7 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
-        if not self.cfgs.reads_new_kv:
+        if self.cfgs.cache_run_coalesced or not self.cfgs.reads_new_kv:
             return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
@@ -422,6 +472,17 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         vmem_dst: Any = self.window_ref.at[slot]
         vmem_u32 = vmem_dst.bitcast(jnp.uint32)
         flat_dst = vmem_u32.reshape((-1, 128))
+        if self.cfgs.cache_run_coalesced:
+
+            @pl.when(wait_lanes > 0)
+            def _wait_in():
+                pltpu.make_async_copy(
+                    flat_dst.at[pl.ds(0, wait_lanes), :],
+                    flat_dst.at[pl.ds(0, wait_lanes), :],
+                    sem,
+                ).wait()
+
+            return
         pltpu.make_async_copy(
             flat_dst.at[pl.ds(0, wait_lanes), :],
             flat_dst.at[pl.ds(0, wait_lanes), :],
@@ -434,7 +495,7 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
-        if not self.cfgs.reads_new_kv:
+        if self.cfgs.cache_run_coalesced or not self.cfgs.reads_new_kv:
             return
         is_no_op, block_idx = _step_guard(step, total_steps)
         _, _, schedule_ref = self.dst_ref

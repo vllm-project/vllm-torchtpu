@@ -42,6 +42,7 @@ def _run_forward(
     *,
     query: torch.Tensor,
     dcp_world_size: int,
+    fp8_mode: str = "all",
     flag: bool,
     direct_flag: bool = False,
     kv_quant_dtype=torch.float8_e4m3fn,
@@ -51,6 +52,7 @@ def _run_forward(
 ):
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8", flag)
     monkeypatch.setattr(envs, "TPU_DCP_Q_AG_FP8_DIRECT", direct_flag)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_FP8_MODE", fp8_mode)
     group = _FakeDcpGroup(dcp_world_size)
     monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **kw: None)
@@ -170,17 +172,45 @@ def test_dcp_q_ag_fp8_matches_e4m3_quantized_query_reference(
 
 
 @pytest.mark.parametrize(
-    "dcp_world_size,flag,query_dtype,kv_quant_dtype,kv_cache_dtype,k_scale",
+    "fp8_mode,dcp_world_size,flag,query_dtype,kv_quant_dtype,kv_cache_dtype,k_scale",
     [
-        (1, True, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        (2, False, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        (2, True, torch.float32, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
-        (2, True, torch.bfloat16, None, torch.bfloat16, None),
-        (2, True, torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, 0.5),
+        (
+            "prefill",
+            2,
+            True,
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fn,
+            0.5,
+        ),
+        ("off", 2, True, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        ("all", 1, True, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        (
+            "all",
+            2,
+            False,
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fn,
+            0.5,
+        ),
+        ("all", 2, True, torch.float32, torch.float8_e4m3fn, torch.float8_e4m3fn, 0.5),
+        ("all", 2, True, torch.bfloat16, None, torch.bfloat16, None),
+        ("all", 2, True, torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, 0.5),
+        (
+            "all",
+            2,
+            True,
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fn,
+            torch.ones((1,)),
+        ),
     ],
 )
 def test_dcp_q_ag_fp8_fallbacks_to_bf16_all_gather(
     monkeypatch,
+    fp8_mode,
     dcp_world_size,
     flag,
     query_dtype,
@@ -193,6 +223,7 @@ def test_dcp_q_ag_fp8_fallbacks_to_bf16_all_gather(
         monkeypatch,
         query=query,
         dcp_world_size=dcp_world_size,
+        fp8_mode=fp8_mode,
         flag=flag,
         kv_quant_dtype=kv_quant_dtype,
         kv_cache_dtype=kv_cache_dtype,

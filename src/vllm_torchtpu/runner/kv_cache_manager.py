@@ -48,11 +48,13 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
@@ -61,7 +63,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import additional_config_flags, envs, utils
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     BlockMajorPoolLayout,
@@ -115,6 +117,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.runner.kernel_block_table import KernelBlockTable
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
@@ -374,6 +377,75 @@ _COMPACT_MAMBA_FIT_HINT = (
     "run, lowering `max_num_batched_tokens` also shrinks the activations it "
     "measured."
 )
+
+
+def prove_dcp_cache_run_ratio(
+    *,
+    enabled: bool,
+    dcp_size: int,
+    pcp_size: int,
+    block_major: bool,
+    orig_spec: KVCacheSpec,
+    kernel_block_size: int | None,
+    block_table: object,
+    num_manager_blocks: int,
+    builder_block_size: int | None,
+    cache_num_pages: int | None,
+    is_batched_rpa_impl: bool,
+    use_causal_mask: bool,
+    sliding_window: int | None,
+    kv_replicated_over_dcp: bool,
+    is_shared_kv_layer: bool,
+) -> tuple[int, str]:
+    """Prove intra-manager-block contiguity for coalesced DCP CACHE_ONLY reads.
+
+    Returns ``(R, "ok")`` with ``R = manager_block_size // kernel_block_size``
+    when every requirement holds, else ``(1, reason)``.
+    """
+    if not enabled:
+        return 1, "flag_off"
+    if dcp_size <= 1 or pcp_size != 1:
+        return 1, f"parallel_cfg(dcp={dcp_size},pcp={pcp_size})"
+    if block_major:
+        return 1, "block_major_pool"
+    if (
+        not isinstance(orig_spec, FullAttentionSpec)
+        or isinstance(orig_spec, (SlidingWindowSpec, MLAAttentionSpec))
+        or getattr(orig_spec, "sliding_window", None) is not None
+    ):
+        return 1, f"spec={type(orig_spec).__name__}"
+    if kernel_block_size is None or kernel_block_size <= 0:
+        return 1, "missing_kernel_block_size"
+    manager_block_size = int(orig_spec.block_size)
+    if manager_block_size <= kernel_block_size or (
+        manager_block_size % kernel_block_size != 0
+    ):
+        return 1, f"unsplit(mgr={manager_block_size},kern={kernel_block_size})"
+    ratio = manager_block_size // kernel_block_size
+    if not isinstance(block_table, KernelBlockTable):
+        return 1, f"block_table={type(block_table).__name__}"
+    if (
+        block_table.blocks_per_kv_block != ratio
+        or block_table.block_size != kernel_block_size
+        or block_table.kv_cache_block_size != manager_block_size
+    ):
+        return 1, "block_table_mismatch"
+    if block_table.cp_kv_cache_interleave_size not in (None, 1, kernel_block_size):
+        return 1, f"cp_interleave={block_table.cp_kv_cache_interleave_size}"
+    if builder_block_size != kernel_block_size:
+        return 1, f"builder_block_size={builder_block_size}"
+    if cache_num_pages is None or cache_num_pages != num_manager_blocks * ratio:
+        return (
+            1,
+            f"pool_extent(got={cache_num_pages},want={num_manager_blocks * ratio})",
+        )
+    if not is_batched_rpa_impl:
+        return 1, "not_batched_rpa"
+    if not use_causal_mask or sliding_window is not None:
+        return 1, "noncausal_or_swa"
+    if kv_replicated_over_dcp or is_shared_kv_layer:
+        return 1, "replicated_or_shared"
+    return ratio, "ok"
 
 
 class KVCacheManager:
@@ -1822,9 +1894,11 @@ class KVCacheManager:
         )
         self.runner.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
 
+        manager_specs_by_gid: dict[int, KVCacheSpec] = {}
         for group_list in self.runner.attn_groups:
             for group in group_list:
                 kv_cache_spec = group.kv_cache_spec
+                manager_specs_by_gid[group.kv_cache_group_id] = kv_cache_spec
                 kernel_block_size = kernel_block_size_by_gid.get(
                     group.kv_cache_group_id
                 )
@@ -1926,6 +2000,16 @@ class KVCacheManager:
         )
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
+        elif additional_config_flags.additional_config_bool(
+            self.runner.vllm_config,
+            additional_config_flags.DCP_CACHE_RUN_COALESCING_KEY,
+        ):
+            self._bind_dcp_cache_run_ratios(
+                kv_cache_config=kv_cache_config,
+                manager_specs_by_gid=manager_specs_by_gid,
+                kernel_block_size_by_gid=kernel_block_size_by_gid,
+                kv_caches=kv_caches,
+            )
 
         self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
@@ -1972,6 +2056,97 @@ class KVCacheManager:
                 f"VLLM_TPU_BLOCK_MAJOR_KV=1: {unsupported} is not supported "
                 "on the block-major unified pool"
             )
+
+    def _bind_dcp_cache_run_ratios(
+        self,
+        *,
+        kv_cache_config: KVCacheConfig,
+        manager_specs_by_gid: dict[int, KVCacheSpec],
+        kernel_block_size_by_gid: dict[int, int],
+        kv_caches: Mapping[str, LayerKVCache],
+    ) -> None:
+        """Bind proven per-group DCP cache-run ratio onto attention impls."""
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackendImpl,
+        )
+
+        parallel_config = self.runner.parallel_config
+        dcp_size = int(parallel_config.decode_context_parallel_size)
+        pcp_size = int(parallel_config.prefill_context_parallel_size)
+        layers = get_layers_from_vllm_config(
+            self.runner.vllm_config, AttentionLayerBase
+        )
+        changed = False
+        bt_list = self.runner.input_batch.block_table.block_tables
+        for group_list in self.runner.attn_groups:
+            for group in group_list:
+                gid = group.kv_cache_group_id
+                orig_spec = manager_specs_by_gid.get(gid)
+                if orig_spec is None:
+                    continue
+                kbs = kernel_block_size_by_gid.get(gid)
+                bt = bt_list[gid] if gid < len(bt_list) else None
+                builder_bs = (
+                    int(group.metadata_builders[0].kv_cache_spec.block_size)
+                    if len(group.metadata_builders) == 1
+                    else None
+                )
+                for layer_name in group.layer_names:
+                    layer = layers.get(layer_name)
+                    impl = getattr(layer, "impl", None)
+                    if not isinstance(impl, PallasBatchedRPAAttentionBackendImpl):
+                        continue
+                    cache_t = kv_caches.get(layer_name)
+                    cache_pages = (
+                        int(cache_t.shape[0])
+                        if cache_t is not None
+                        and isinstance(cache_t, torch.Tensor)
+                        and cache_t.ndim >= 1
+                        else None
+                    )
+                    ratio, reason = prove_dcp_cache_run_ratio(
+                        enabled=True,
+                        dcp_size=dcp_size,
+                        pcp_size=pcp_size,
+                        block_major=False,
+                        orig_spec=orig_spec,
+                        kernel_block_size=kbs,
+                        block_table=bt,
+                        num_manager_blocks=int(kv_cache_config.num_blocks),
+                        builder_block_size=builder_bs,
+                        cache_num_pages=cache_pages,
+                        is_batched_rpa_impl=True,
+                        use_causal_mask=bool(impl.use_causal_mask),
+                        sliding_window=impl.sliding_window,
+                        kv_replicated_over_dcp=bool(impl.kv_replicated_over_dcp),
+                        is_shared_kv_layer=(
+                            layer_name in self.runner.shared_kv_cache_layers
+                        ),
+                    )
+                    old_ratio = impl._dcp_cache_run_ratio
+                    impl._dcp_cache_run_ratio = ratio
+                    if ratio != old_ratio:
+                        changed = True
+                    if ratio > 1:
+                        logger.info(
+                            "DCP cache-run coalescing enabled for %s (gid=%d, R=%d)",
+                            layer_name,
+                            gid,
+                            ratio,
+                        )
+                    else:
+                        logger.debug(
+                            "DCP cache-run coalescing disabled for %s (gid=%d): %s",
+                            layer_name,
+                            gid,
+                            reason,
+                        )
+        if changed:
+            # Model-load/profile calls initialize_kernel before KV cache
+            # allocation binds _dcp_cache_run_ratio; rebuild custom ops now so
+            # torch.compile never sees a registry miss during forward().
+            with set_current_vllm_config(self.runner.vllm_config):
+                self.runner._initialize_attention_kernels(force=True)
 
     def _bind_block_major_pool_layers(self, layout: BlockMajorPoolLayout) -> None:
         """Binds each unified-pool layer to its region index within the merged pool.

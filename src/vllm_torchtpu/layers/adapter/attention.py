@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import importlib
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -46,7 +47,12 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import additional_config_flags, envs
+
+try:
+    _decode_switches = importlib.import_module("vllm_torchtpu.decode_switches")
+except ImportError:
+    _decode_switches = None
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -89,6 +95,9 @@ from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
+)
+from vllm_torchtpu.layers.adapter.cp_attention import (
+    dcp_cache_decode_block as _dcp_cache_decode_block,
 )
 from vllm_torchtpu.layers.adapter.cp_attention import (
     forward_with_dcp as _forward_with_dcp,
@@ -579,6 +588,98 @@ def _pallas_rpa_kernel_default_bundled(
     return new_bundle, outputs
 
 
+def _with_decode_block_override(rpa_func):
+    """Bind TPU_BATCHED_RPA_DECODE_BLOCK as the one-query decode block, if set."""
+    block = envs.TPU_BATCHED_RPA_DECODE_BLOCK
+    if block is None:
+        return rpa_func
+    bkv, batch, buffers = block
+    logger.info_once(
+        "Batched RPA decode block: bkv %d, batch %d (buffers=%s ignored)",
+        bkv,
+        batch,
+        buffers,
+    )
+    return functools.partial(
+        rpa_func,
+        decode_block_sizes=batched_rpa_configs.BlockSizes(
+            bq_sz=1, bq_c_sz=1, bkv_sz=bkv, batch_size=batch
+        ),
+    )
+
+
+def _kernel_decode_block(
+    queries, keys, kv_cache, kv_lens, page_indices, decode_query_size: int, kwargs
+) -> batched_rpa_configs.BlockSizes:
+    layout = kwargs.get("kv_layout", batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE)
+    page_size = (
+        kv_cache.shape[4]
+        if layout == batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+        else kv_cache.shape[1]
+    )
+    model_cfgs = batched_rpa_configs.ModelConfigs(
+        num_q_heads=queries.shape[1],
+        num_kv_heads=keys.shape[1],
+        head_dim=queries.shape[2],
+        mask_value=0.0,
+    )
+    serve_cfgs = batched_rpa_configs.ServingConfigs(
+        num_seqs=kv_lens.shape[0],
+        page_size=page_size,
+        total_q_tokens=queries.shape[0],
+        num_page_indices=page_indices.shape[0],
+        dtype_q=queries.dtype,
+        dtype_kv=kv_cache.dtype,
+        dtype_out=kwargs.get("out_dtype") or queries.dtype,
+        kv_layout=layout,
+        decode_query_size=decode_query_size,
+    )
+    default, _ = rpa_batched_wrapper.calculate_block_sizes(
+        model_cfgs,
+        serve_cfgs,
+        kwargs.get("vmem_limit_bytes") or pltpu.get_tpu_info().vmem_capacity_bytes,
+        decode_query_size=decode_query_size,
+    )
+    return default
+
+
+def _with_verify_block_override(rpa_func, decode_query_size: int):
+    """Bind TPU_BATCHED_RPA_VERIFY_BLOCK as the verify-window decode block."""
+    block = envs.TPU_BATCHED_RPA_VERIFY_BLOCK
+    if block is None:
+        return rpa_func
+    if isinstance(block, tuple):
+        bkv, batch, buffers = block
+        return functools.partial(
+            rpa_func,
+            decode_block_sizes=batched_rpa_configs.BlockSizes(
+                bq_sz=decode_query_size,
+                bq_c_sz=decode_query_size,
+                bkv_sz=bkv,
+                batch_size=batch,
+            ),
+        )
+
+    def call(queries, keys, values, kv_cache, kv_lens, page_indices, *args, **kwargs):
+        default = _kernel_decode_block(
+            queries, keys, kv_cache, kv_lens, page_indices, decode_query_size, kwargs
+        )
+        block_sizes = dataclasses.replace(default, bq_c_sz=default.bq_sz)
+        return rpa_func(
+            queries,
+            keys,
+            values,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            *args,
+            decode_block_sizes=block_sizes,
+            **kwargs,
+        )
+
+    return call
+
+
 def _pallas_rpa_kernel_batched(
     kv_cache: jax.Array,
     query: jax.Array,
@@ -606,6 +707,29 @@ def _pallas_rpa_kernel_batched(
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
+    rpa_func = (
+        _with_verify_block_override(
+            functools.partial(
+                ragged_paged_attention_batched, decode_query_size=decode_query_size
+            ),
+            decode_query_size,
+        )
+        if decode_query_size > 1
+        else _with_decode_block_override(ragged_paged_attention_batched)
+    )
+    sw = _decode_switches.get() if _decode_switches is not None else None
+    extra_rpa_kwargs: dict[str, Any] = {}
+    if sw is not None:
+        if sw.path("skip_empty_modes"):
+            extra_rpa_kwargs["skip_empty_modes"] = True
+        if sw.path("skip_interior_masks"):
+            extra_rpa_kwargs["skip_interior_masks"] = True
+        if sw.path("defer_v_load"):
+            extra_rpa_kwargs["defer_v_load"] = True
+    if envs.TPU_BATCHED_RPA_TRIM_SCHED_FLUSH:
+        extra_rpa_kwargs["trim_sched_flush"] = True
+    if extra_rpa_kwargs:
+        rpa_func = functools.partial(rpa_func, **extra_rpa_kwargs)
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -622,13 +746,7 @@ def _pallas_rpa_kernel_batched(
         mesh=mesh,
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
-        rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
-            else ragged_paged_attention_batched
-        ),
+        rpa_func=rpa_func,
         sm_scale=sm_scale,
         soft_cap=soft_cap,
         use_causal_mask=use_causal_mask,
@@ -1051,6 +1169,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
+        self.use_dcp_new_decode_window = additional_config_flags.additional_config_bool(
+            vllm_config,
+            additional_config_flags.BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY,
+        )
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1063,6 +1185,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        self.dcp_cache_decode_block = None
+        self.dcp_verify_window = False
+        # Proven intra-manager-block page ratio (manager_block_size //
+        # kernel_block_size) for coalesced DCP CACHE_ONLY reads; defaults to 1.
+        self._dcp_cache_run_ratio = 1
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1458,6 +1585,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            cache_run_ratio=self._dcp_cache_run_ratio,
+            cache_decode_block=self.dcp_cache_decode_block,
+            verify_window=self.dcp_verify_window,
+            use_dcp_new_decode_window=self.use_dcp_new_decode_window,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1699,6 +1830,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                (
+                    self.dcp_cache_decode_block,
+                    self.dcp_verify_window,
+                ) = _dcp_cache_decode_block(self.decode_query_size)
                 dcp_kernel_kwargs = dict(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
@@ -1710,6 +1845,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                    cache_run_ratio=self._dcp_cache_run_ratio,
+                    cache_decode_block=self.dcp_cache_decode_block,
+                    verify_window=self.dcp_verify_window,
+                    use_dcp_new_decode_window=self.use_dcp_new_decode_window,
                 )
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     **dcp_kernel_kwargs
@@ -1717,6 +1856,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 _, direct_fp8_q = _resolve_dcp_q_ag_fp8_mode(
                     dcp_world_size=self.dcp_world_size,
                     kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
+                    q_scale=q_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
                     warn_on_disable=True,
                 )
                 if direct_fp8_q:

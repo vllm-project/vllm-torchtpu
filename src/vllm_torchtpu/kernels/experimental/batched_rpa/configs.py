@@ -180,16 +180,46 @@ class ServingConfigs:
     compact_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    fp8_mode: str = "off"
+    cache_run_ratio: int = 1
+    skip_interior_masks: bool = False
+    defer_v_load: bool = False
+    trim_sched_flush: bool = False
+    dcp_new_partition_bkv: int | None = None
+    mixed_cache_skip_masks: bool = False
+    mixed_cache_carry_only: bool = False
+    mixed_cache_qc64: bool = False
+    direct_fp8_q_qc64: bool = True
     q_resident_enabled: bool = False
     half_width_decode: bool = False
 
     def __post_init__(self):
+        if self.cache_run_ratio < 1:
+            raise ValueError(
+                f"cache_run_ratio must be >= 1, got {self.cache_run_ratio}"
+            )
         if self.mask_invalid_v is None:
             object.__setattr__(
                 self,
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
+        if self.fp8_mode.lower() not in ("off", "prefill", "all"):
+            raise ValueError(
+                f"Unsupported batched_rpa fp8_mode={self.fp8_mode!r}; "
+                "expected 'off', 'prefill', or 'all'"
+            )
+
+    def use_fp8_compute(self, is_decode: bool) -> bool:
+        """True when FP8xFP8 QK and PV compute is active for this phase."""
+        kv_is_fp8 = (
+            jnp.issubdtype(self.dtype_kv, jnp.floating)
+            and jnp.dtype(self.dtype_kv).itemsize == 1
+        )
+        if not kv_is_fp8 or self.per_token_scale:
+            return False
+        mode = self.fp8_mode.lower()
+        return mode == "all" or (mode == "prefill" and not is_decode)
 
     @property
     def max_decode_bkv_p_new(self) -> int:
@@ -269,6 +299,15 @@ class RpaConfigs:
     @property
     def batch_size(self) -> int:
         return self.block.batch_size
+
+    @property
+    def use_fp8_compute(self) -> bool:
+        return self.serve.use_fp8_compute(self.mode == RpaCase.DECODE)
+
+    @property
+    def use_log2_fp8_softmax(self) -> bool:
+        """Fold 256x FP8 P scaling into exp2 softmax when no soft_cap is set."""
+        return self.use_fp8_compute and self.model.soft_cap is None
 
     def seq_range(
         self, distribution: jax.Array | jax.Ref
@@ -374,9 +413,23 @@ class RpaConfigs:
         return self.stitches_new_kv
 
     @property
+    def cache_run_coalesced(self) -> bool:
+        """True when DECODE/CACHE_ONLY DCP coalesces intra-manager-block runs."""
+        return (
+            self.serve.cache_run_ratio > 1
+            and self.mode == RpaCase.DECODE
+            and self.serve.attention_scope == AttentionScope.CACHE_ONLY
+            and self.serve.cp_group_size is not None
+            and self.block.bkv_sz % self.serve.page_size == 0
+        )
+
+    @property
     def bkv_p_cache(self) -> int:
         if self.mode == RpaCase.PREFILL:
             return 0
+        if self.cache_run_coalesced:
+            r = self.serve.cache_run_ratio
+            return pl.cdiv(self.bkv_p + r - 1, r)
         return self.bkv_p
 
     @property
@@ -574,8 +627,109 @@ class RpaConfigs:
         return self.block.bkv_sz + 2 * self.kv_token_align
 
     @property
+    def use_mixed_cache_skip_masks(self) -> bool:
+        """Whether DCP MIXED CACHE_ONLY skips masks on full interior cache tiles."""
+        return (
+            self.serve.mixed_cache_skip_masks
+            and self.mode == RpaCase.MIXED
+            and self.serve.cp_group_size is not None
+            and self.serve.cp_group_size > 1
+            and self.serve.attention_scope == AttentionScope.CACHE_ONLY
+            and self.model.causal
+            and self.model.sliding_window is None
+            and self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+            and self.block.bq_sz > 1
+            and not self.serve.skip_kv_update
+            and not self.serve.per_token_scale
+        )
+
+    @property
+    def use_mixed_cache_carry_only(self) -> bool:
+        """Whether interior DCP MIXED CACHE_ONLY tiles run carry-only updates."""
+        return self.serve.mixed_cache_carry_only and self.use_mixed_cache_skip_masks
+
+    def should_use_mixed_cache_qc64(
+        self, *, prefill_block_sizes_explicit: bool
+    ) -> bool:
+        """Whether to override `bq_c_sz` 128 -> 64 on eligible MIXED FP8 tiles."""
+        block_key = (
+            self.block.batch_size,
+            self.block.bq_sz,
+            self.block.bkv_sz,
+            self.block.bq_c_sz,
+        )
+        matched_block = block_key == (2, 512, 512, 128) or (
+            self.serve.direct_fp8_q_qc64
+            and jnp.dtype(self.serve.dtype_q) == jnp.float8_e4m3fn
+            and block_key == (2, 768, 768, 48)
+        )
+        return (
+            self.serve.mixed_cache_qc64
+            and not prefill_block_sizes_explicit
+            and self.use_mixed_cache_skip_masks
+            and self.use_log2_fp8_softmax
+            and matched_block
+            and (
+                self.model.num_q_heads,
+                self.model.num_kv_heads,
+                self.model.head_dim,
+            )
+            == (16, 1, 256)
+            and jnp.dtype(self.serve.dtype_q) in (jnp.bfloat16, jnp.float8_e4m3fn)
+            and jnp.dtype(self.serve.dtype_out) == jnp.bfloat16
+            and jnp.dtype(self.serve.dtype_kv) == jnp.float8_e4m3fn
+        )
+
+    @property
+    def use_dcp_new_partition_window(self) -> bool:
+        """Whether DCP NEW_TOKENS_ONLY DECODE keeps a legacy logical partition
+        and stores each 512-token page-aligned window origin in ``k_idx``."""
+        return (
+            self.serve.dcp_new_partition_bkv == 4096
+            and self.mode == RpaCase.DECODE
+            and self.serve.cp_group_size is not None
+            and self.serve.attention_scope == AttentionScope.NEW_TOKENS_ONLY
+            and self.model.causal
+            and self.model.sliding_window is None
+            and not self.serve.skip_kv_update
+            and self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+            and self.serve.page_size in (128, 256)
+            and self.serve.decode_query_size <= 8
+            and self.bkv_sz == 512
+        )
+
+    @property
+    def logical_bkv_sz(self) -> int:
+        """Logical KV partition width used for schedule tile indexing."""
+        if self.use_dcp_new_partition_window:
+            assert self.serve.dcp_new_partition_bkv is not None
+            return self.serve.dcp_new_partition_bkv
+        return self.bkv_sz
+
+    def dcp_new_window_origin(
+        self, legacy_k_idx: jax.Array | int, kv_cache_len: jax.Array | int
+    ) -> jax.Array:
+        """Token origin ``O`` of the 512-token window inside legacy tile ``j``."""
+        p_bkv = self.serve.dcp_new_partition_bkv
+        assert p_bkv is not None
+        legacy_start = legacy_k_idx * p_bkv
+        first_new = jnp.maximum(kv_cache_len, legacy_start)
+        page_log2 = self.serve.page_size_log2
+        anchor = (first_new >> page_log2) << page_log2
+        return jnp.clip(anchor, legacy_start, legacy_start + p_bkv - self.bkv_sz)
+
+    @property
     def kv_vmem_shape(self):
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
+            if self.cache_run_coalesced:
+                return (
+                    self.block.batch_size,
+                    self.bkv_p,
+                    self.model.num_kv_heads * 2,
+                    self.aligned_kv_head_dim // self.serve.packing_kv,
+                    self.serve.packing_kv,
+                    self.serve.page_size,
+                )
             return (
                 self.block.batch_size,
                 self.model.num_kv_heads * 2,

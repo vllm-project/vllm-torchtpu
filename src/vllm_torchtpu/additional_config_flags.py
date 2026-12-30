@@ -97,6 +97,19 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in partition-preserving 512-token window for DCP NEW_TOKENS_ONLY decode
+# in batched RPA. Off by default; changes the compiled kernel so it is NOT in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY = "tpu_batched_rpa_dcp_new_decode_window"
+
+# Opt-in intra-manager-block coalesced KV cache reads for pooled DCP
+# DECODE/CACHE_ONLY batched RPA. Only activates when allocation proves
+# contiguous ascending kernel pages per manager block (R = manager_block_size
+# / kernel_block_size >= 2) with no block-major pool translation, sliding
+# window, or sharing; otherwise stays at R=1. Kept in the compile cache key
+# because R alters the DCP kernel schema, VMEM shape, and op name.
+DCP_CACHE_RUN_COALESCING_KEY = "tpu_dcp_cache_run_coalescing"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import dataclasses
 import math
 from typing import Literal, cast
 
@@ -134,7 +135,6 @@ def prepare_inputs(
         actual_kv_head_dim += num_scale_channels
 
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        num_lanes = pltpu.get_tpu_info().num_lanes
         align_tokens = max(num_lanes, page_size)
         padded_total_tokens = utils.align_to(total_q_tokens, align_tokens)
         new_kv_hbm = (
@@ -468,7 +468,11 @@ def calculate_block_sizes(
         # Step 3: Given current tile size, calculate compute tile size.
 
         # Threshold value based on hardware generation and precision.
-        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
+        is_8bit = jnp.dtype(
+            serve_cfgs.dtype_q
+        ).itemsize == 1 or serve_cfgs.use_fp8_compute(
+            is_decode=(fixed_bq_sz is not None)
+        )
 
         match tpu_info.generation:
             case 8 if _is_tpu_8i(tpu_info):
@@ -479,7 +483,14 @@ def calculate_block_sizes(
                 threshold = 1500
 
         if is_8bit:
-            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
+            # Clamp flops_ratio to [1, 3]: prevents threshold=0 on chips without
+            # native FP8 MXU, and avoids collapsing bq_c_sz == bq_sz (losing
+            # QK/PV pipelining and inflating peak VMEM) on high FP8/BF16 ratio
+            # chips where VPU softmax stays at 1x rate.
+            flops_ratio = min(
+                3,
+                max(1, tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second),
+            )
             threshold *= flops_ratio
         num_bq_c = 1
         last_valid_bq_c_sz = bq_c_sz = bq_sz
@@ -577,6 +588,18 @@ def calculate_block_sizes(
         "mask_invalid_v",
         "return_raw_output",
         "init_lse",
+        "fp8_mode",
+        "cache_run_ratio",
+        "skip_empty_modes",
+        "skip_interior_masks",
+        "defer_v_load",
+        "trim_sched_flush",
+        "dcp_new_partition_bkv",
+        "mixed_cache_skip_masks",
+        "mixed_cache_carry_only",
+        "mixed_cache_qc64",
+        "direct_fp8_q_qc64",
+        "q_compute_dtype",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -624,6 +647,18 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     init_lse: bool = True,
+    fp8_mode: str | None = None,
+    cache_run_ratio: int = 1,
+    skip_empty_modes: bool = False,
+    skip_interior_masks: bool = False,
+    defer_v_load: bool = False,
+    trim_sched_flush: bool = False,
+    dcp_new_partition_bkv: int | None = None,
+    mixed_cache_skip_masks: bool = False,
+    mixed_cache_carry_only: bool = False,
+    mixed_cache_qc64: bool = False,
+    direct_fp8_q_qc64: bool = True,
+    q_compute_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -703,6 +738,12 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        fp8_mode: Optional FP8 compute mode override ("off", "prefill",
+            or "all"). Defaults to TPU_BATCHED_RPA_FP8_MODE.
+        dcp_new_partition_bkv: Optional logical KV partition width (4096) for
+            DCP NEW_TOKENS_ONLY decode. When 4096 and all eligibility checks
+            pass, DECODE shrinks its physical KV window to 512 tokens while
+            preserving the 4096 logical partition.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -761,6 +802,29 @@ def ragged_paged_attention(
     head_dim = queries.shape[2]
     num_kv_heads = keys.shape[1]
     num_page_indices = page_indices.shape[0]
+
+    resolved_fp8_mode = envs.TPU_BATCHED_RPA_FP8_MODE if fp8_mode is None else fp8_mode
+
+    if cache_run_ratio < 1:
+        raise ValueError(f"cache_run_ratio must be >= 1, got {cache_run_ratio}")
+    if cache_run_ratio > 1 and attention_scope == configs.AttentionScope.CACHE_ONLY:
+        if mask_invalid_v is False:
+            raise ValueError(
+                "cache_run_ratio > 1 requires mask_invalid_v=True for whole-page "
+                "CACHE_ONLY reads so tail padding cannot propagate NaNs."
+            )
+        mask_invalid_v = True
+
+    resolved_q_compute_dtype = (
+        queries.dtype if q_compute_dtype is None else q_compute_dtype
+    )
+    if utils.get_dtype_bits(resolved_q_compute_dtype) != utils.get_dtype_bits(
+        queries.dtype
+    ):
+        raise ValueError(
+            "q_compute_dtype must have the same bit width as queries.dtype, "
+            f"got {q_compute_dtype=} and {queries.dtype=}"
+        )
 
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
@@ -834,7 +898,7 @@ def ragged_paged_attention(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
         total_q_tokens=total_q_tokens,
-        dtype_q=queries.dtype,
+        dtype_q=resolved_q_compute_dtype,
         dtype_kv=kv_cache.dtype,
         dtype_out=out_dtype,
         page_size=page_size,
@@ -851,6 +915,16 @@ def ragged_paged_attention(
         compact_lse=resolved_compact_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        fp8_mode=resolved_fp8_mode,
+        cache_run_ratio=cache_run_ratio,
+        skip_interior_masks=skip_interior_masks,
+        defer_v_load=defer_v_load,
+        trim_sched_flush=trim_sched_flush,
+        dcp_new_partition_bkv=dcp_new_partition_bkv,
+        mixed_cache_skip_masks=mixed_cache_skip_masks,
+        mixed_cache_carry_only=mixed_cache_carry_only,
+        mixed_cache_qc64=mixed_cache_qc64,
+        direct_fp8_q_qc64=direct_fp8_q_qc64,
         q_resident_enabled=envs.TPU_BATCHED_RPA_Q_RESIDENT,
         half_width_decode=envs.TPU_BATCHED_RPA_HALF_WIDTH_DECODE,
     )
@@ -909,6 +983,8 @@ def ragged_paged_attention(
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
     )
+    decode_fp8 = serve_cfgs.use_fp8_compute(is_decode=True)
+    prefill_fp8 = serve_cfgs.use_fp8_compute(is_decode=False)
     # Separate read-only q_hbm from output o_hbm when their dtypes differ
     # (e.g. direct FP8 E4M3FN queries with BF16 output).
     separate_o_hbm = jnp.dtype(q_hbm.dtype) != jnp.dtype(out_dtype)
@@ -979,19 +1055,67 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
-    def build_phase(mode: configs.RpaCase):
+    def prepare_rpa_mode(mode: configs.RpaCase):
+        effective_serve = serve_cfgs
         if mode == configs.RpaCase.DECODE:
-            effective_blocks = decode_block_sizes or default_decode
+            eligible_4096_window = (
+                serve_cfgs.dcp_new_partition_bkv == 4096
+                and serve_cfgs.pages_per_seq * serve_cfgs.page_size >= 4096
+                and serve_cfgs.cp_group_size is not None
+                and serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY
+                and model_cfgs.causal
+                and model_cfgs.sliding_window is None
+                and not serve_cfgs.skip_kv_update
+                and serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+                and serve_cfgs.page_size in (128, 256)
+                and serve_cfgs.decode_query_size <= 8
+            )
+            if eligible_4096_window and decode_block_sizes is None:
+                effective_blocks = dataclasses.replace(default_decode, bkv_sz=512)
+            elif (
+                eligible_4096_window
+                and decode_block_sizes is not None
+                and decode_block_sizes.bkv_sz == 512
+            ):
+                effective_blocks = decode_block_sizes
+            else:
+                effective_blocks = decode_block_sizes or default_decode
+                if effective_serve.dcp_new_partition_bkv is not None:
+                    effective_serve = dataclasses.replace(
+                        effective_serve, dcp_new_partition_bkv=None
+                    )
         else:
             effective_blocks = prefill_block_sizes or default_prefill
+            if effective_serve.dcp_new_partition_bkv is not None:
+                effective_serve = dataclasses.replace(
+                    effective_serve, dcp_new_partition_bkv=None
+                )
 
         cfgs = configs.RpaConfigs(
             block=effective_blocks,
             model=model_cfgs,
-            serve=serve_cfgs,
+            serve=effective_serve,
             vmem_limit_bytes=vmem_limit_bytes,
             mode=mode,
         )
+        if cfgs.should_use_mixed_cache_qc64(
+            prefill_block_sizes_explicit=prefill_block_sizes is not None
+        ):
+            if (
+                direct_fp8_q_qc64
+                and jnp.dtype(cfgs.serve.dtype_q) == jnp.float8_e4m3fn
+                and cfgs.block.bq_sz == 768
+            ):
+                cfgs = dataclasses.replace(
+                    cfgs,
+                    block=dataclasses.replace(
+                        cfgs.block, bq_sz=512, bkv_sz=512, bq_c_sz=64
+                    ),
+                )
+            else:
+                cfgs = dataclasses.replace(
+                    cfgs, block=dataclasses.replace(cfgs.block, bq_c_sz=64)
+                )
         cfgs.validate_inputs(
             q=queries,
             k=keys,
@@ -1023,7 +1147,9 @@ def ragged_paged_attention(
         return cfgs, computer_cls, schedule_hbm
 
     def run_rpa_kernel(
-        mode: configs.RpaCase,
+        cfgs,
+        computer_cls,
+        schedule_hbm,
         o_hbm_in: jax.Array,
         kv_cache: jax.Array,
         lse_hbm_in: jax.Array | jax.ShapeDtypeStruct | None,
@@ -1031,18 +1157,14 @@ def ragged_paged_attention(
         q_hbm_in: jax.Array | None = None,
         alias_q_hbm: bool = False,
     ):
-        cfgs, computer_cls, schedule_hbm = build_phase(mode)
         use_alias_q = alias_q_hbm and separate_o_hbm
-        q_cur_in = (
-            (q_hbm if q_hbm_in is None else q_hbm_in) if separate_o_hbm else o_hbm_in
-        )
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
             kv_cache_lens,
             kv_new_lens,
             schedule_hbm,
-            q_cur_in,
+            (q_hbm if q_hbm_in is None else q_hbm_in) if separate_o_hbm else o_hbm_in,
             new_kv_hbm,
             kv_cache,
             lse_hbm_in,
@@ -1055,19 +1177,37 @@ def ragged_paged_attention(
             o_out, kv_out, lse_raw, q_out = cast(
                 tuple[jax.Array, jax.Array, jax.Array | None, jax.Array], result
             )
-            return o_out, kv_out, (lse_raw if return_lse else None), q_out
-        o_out, kv_out, lse_out = cast(
-            tuple[jax.Array, jax.Array, jax.Array | None], result
-        )
-        return o_out, kv_out, (lse_out if return_lse else None), q_cur_in
+            return q_out, o_out, kv_out, lse_raw if return_lse else None
+        if return_lse:
+            o_out, kv_out, lse_out = cast(
+                tuple[jax.Array, jax.Array, jax.Array | None], result
+            )
+        else:
+            o_out, kv_out, _ = cast(
+                tuple[jax.Array, jax.Array, jax.Array | None], result
+            )
+            lse_out = None
+        return o_out, kv_out, lse_out
 
+    # Keep schedule generation outside jax.lax.cond so XLA can CSE
+    # rpa_metadata_schedule across layers while still skipping empty kernels.
+    decode_cfgs, decode_computer_cls, decode_schedule = prepare_rpa_mode(
+        configs.RpaCase.DECODE
+    )
+    mixed_cfgs, mixed_computer_cls, mixed_schedule = prepare_rpa_mode(
+        configs.RpaCase.MIXED
+    )
+    if decode_fp8 or prefill_fp8:
+        logger.info_once(
+            "batched_rpa FP8 compute traced: mode=%s decode_fp8=%s "
+            "prefill_fp8=%s decode_blocks=%s prefill_blocks=%s",
+            resolved_fp8_mode,
+            decode_fp8,
+            prefill_fp8,
+            decode_cfgs.block,
+            mixed_cfgs.block,
+        )
     if envs.TPU_BATCHED_RPA_MERGED_PHASES:
-        decode_cfgs, decode_computer_cls, decode_schedule = build_phase(
-            configs.RpaCase.DECODE
-        )
-        mixed_cfgs, mixed_computer_cls, mixed_schedule = build_phase(
-            configs.RpaCase.MIXED
-        )
         assert decode_computer_cls is mixed_computer_cls
         result = kernel.rpa_kernel(
             cu_q_lens,
@@ -1087,32 +1227,136 @@ def ragged_paged_attention(
         o_hbm_alias_q_hbm = result[0]
         kv_cache = result[1]
         lse_hbm = result[2] if return_lse else None
-    elif separate_o_hbm:
-        o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
-            configs.RpaCase.DECODE,
-            o_hbm_init,
-            kv_cache,
-            lse_hbm_init,
-            q_hbm_in=q_hbm,
-            alias_q_hbm=True,
-        )
-        o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
-            configs.RpaCase.MIXED,
-            o_hbm_alias_q_hbm,
-            kv_cache,
-            lse_hbm,
-            q_hbm_in=q_hbm_cur,
+    elif skip_empty_modes:
+        lo_d, hi_d = configs.RpaCase.DECODE.get_range(distribution)
+        run_decode = jnp.greater(hi_d, lo_d)
+        if use_fresh_lse:
+            assert lse_shape is not None
+            if separate_o_hbm:
+                q_hbm_cur, o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+                    run_decode,
+                    lambda args: cast(
+                        tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
+                        run_rpa_kernel(
+                            decode_cfgs,
+                            decode_computer_cls,
+                            decode_schedule,
+                            args[1],
+                            args[2],
+                            jax.ShapeDtypeStruct(lse_shape, out_dtype),
+                            q_hbm_in=args[0],
+                            alias_q_hbm=True,
+                        ),
+                    ),
+                    lambda args: (*args, jax.lax.empty(lse_shape, out_dtype)),
+                    (q_hbm, o_hbm_init, kv_cache),
+                )
+            else:
+                q_hbm_cur = q_hbm
+                o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+                    run_decode,
+                    lambda args: cast(
+                        tuple[jax.Array, jax.Array, jax.Array | None],
+                        run_rpa_kernel(
+                            decode_cfgs,
+                            decode_computer_cls,
+                            decode_schedule,
+                            args[0],
+                            args[1],
+                            jax.ShapeDtypeStruct(lse_shape, out_dtype),
+                        ),
+                    ),
+                    lambda args: (*args, jax.lax.empty(lse_shape, out_dtype)),
+                    (o_hbm_init, kv_cache),
+                )
+        elif separate_o_hbm:
+            q_hbm_cur, o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+                run_decode,
+                lambda args: cast(
+                    tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
+                    run_rpa_kernel(
+                        decode_cfgs,
+                        decode_computer_cls,
+                        decode_schedule,
+                        args[1],
+                        args[2],
+                        args[3],
+                        q_hbm_in=args[0],
+                        alias_q_hbm=True,
+                    ),
+                ),
+                lambda args: args,
+                (q_hbm, o_hbm_init, kv_cache, lse_hbm_init),
+            )
+        else:
+            q_hbm_cur = q_hbm
+            o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+                run_decode,
+                lambda args: cast(
+                    tuple[jax.Array, jax.Array, jax.Array | None],
+                    run_rpa_kernel(
+                        decode_cfgs, decode_computer_cls, decode_schedule, *args
+                    ),
+                ),
+                lambda args: args,
+                (o_hbm_init, kv_cache, lse_hbm_init),
+            )
+        # Batched RPA folds PREFILL [dist[0], dist[1]) into MIXED [dist[0], dist[2]).
+        lo_m, hi_m = distribution[0], distribution[2]
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+            jnp.greater(hi_m, lo_m),
+            lambda args: cast(
+                tuple[jax.Array, jax.Array, jax.Array | None],
+                run_rpa_kernel(
+                    mixed_cfgs,
+                    mixed_computer_cls,
+                    mixed_schedule,
+                    *args,
+                    q_hbm_in=q_hbm_cur,
+                ),
+            ),
+            lambda args: args,
+            (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
         )
     else:
-        o_hbm_alias_q_hbm, kv_cache, lse_hbm, q_hbm_cur = run_rpa_kernel(
-            configs.RpaCase.DECODE, o_hbm_init, kv_cache, lse_hbm_init
-        )
-        o_hbm_alias_q_hbm, kv_cache, lse_hbm, _ = run_rpa_kernel(
-            configs.RpaCase.MIXED,
-            o_hbm_alias_q_hbm,
-            kv_cache,
-            lse_hbm,
-            q_hbm_in=q_hbm_cur,
+        if separate_o_hbm:
+            q_hbm_cur, o_hbm_alias_q_hbm, kv_cache, lse_hbm = cast(
+                tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
+                run_rpa_kernel(
+                    decode_cfgs,
+                    decode_computer_cls,
+                    decode_schedule,
+                    o_hbm_init,
+                    kv_cache,
+                    lse_hbm_init,
+                    q_hbm_in=q_hbm,
+                    alias_q_hbm=True,
+                ),
+            )
+        else:
+            q_hbm_cur = q_hbm
+            o_hbm_alias_q_hbm, kv_cache, lse_hbm = cast(
+                tuple[jax.Array, jax.Array, jax.Array | None],
+                run_rpa_kernel(
+                    decode_cfgs,
+                    decode_computer_cls,
+                    decode_schedule,
+                    o_hbm_init,
+                    kv_cache,
+                    lse_hbm_init,
+                ),
+            )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = cast(
+            tuple[jax.Array, jax.Array, jax.Array | None],
+            run_rpa_kernel(
+                mixed_cfgs,
+                mixed_computer_cls,
+                mixed_schedule,
+                o_hbm_alias_q_hbm,
+                kv_cache,
+                lse_hbm,
+                q_hbm_in=q_hbm_cur,
+            ),
         )
 
     if return_raw_output:

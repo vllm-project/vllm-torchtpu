@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, schedule, utils
 
@@ -53,6 +54,47 @@ class HeadAlongSublaneDmaNewCP(schedule.DmaNew):
     def set_flags(self, fetch_val, wb_val):
         self._fetch_flags[...] = fetch_val
         self._wb_flags[...] = wb_val
+
+
+def compute_cache_run_fragments(
+    *,
+    kv_left_frm_cache,
+    kv_p_start,
+    bkv_sz: int,
+    page_size: int,
+    page_size_log2: int,
+    cache_run_ratio: int,
+    pages_per_seq: int,
+    read_page_index,
+) -> list[tuple[jax.Array, jax.Array, jax.Array]]:
+    """Coalesce valid CACHE pages into intra-manager-block runs.
+
+    Returns ``F = ceil((P + R - 1) / R)`` tuples of ``(src_page, dst_tokens,
+    size_tokens)`` where ``P = bkv_sz // page_size`` and ``R = cache_run_ratio``.
+    Inactive fragments are all zero and never invoke ``read_page_index``.
+    """
+    p_tile = bkv_sz // page_size
+    max_frags = pl.cdiv(p_tile + cache_run_ratio - 1, cache_run_ratio)
+    valid_tokens = jnp.clip(kv_left_frm_cache, 0, bkv_sz)
+    v_pages = (valid_tokens + page_size - 1) // page_size
+    j = jnp.int32(0)
+    fragments: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+    for _ in range(max_frags):
+        active = j < v_pages
+        rem_in_block = cache_run_ratio - ((kv_p_start + j) % cache_run_ratio)
+        run_pages = jnp.minimum(v_pages - j, rem_in_block)
+        run_pages = jnp.where(active, run_pages, jnp.int32(0))
+        safe_p = jnp.minimum(kv_p_start + j, pages_per_seq - 1)
+        src_page = jax.lax.cond(
+            active,
+            lambda p=safe_p: jnp.asarray(read_page_index(p), dtype=jnp.int32),
+            lambda: jnp.int32(0),
+        )
+        dst_tokens = jnp.where(active, j << page_size_log2, jnp.int32(0))
+        sz_tokens = jnp.where(active, run_pages << page_size_log2, jnp.int32(0))
+        fragments.append((src_page, dst_tokens, sz_tokens))
+        j = j + run_pages
+    return fragments
 
 
 class CPMetadataComputer(schedule.BaseMetadataComputer):
@@ -120,7 +162,14 @@ class CPMetadataComputer(schedule.BaseMetadataComputer):
 
         sched.s_idx[step, target_lane] = s_idx
         sched.q_idx[step, target_lane] = q_idx
-        sched.k_idx[step, target_lane] = k_idx
+        if cfgs.use_dcp_new_partition_window:
+            kv_len_start = cfgs.dcp_new_window_origin(k_idx, kv_cache_len)
+            kv_p_start = kv_len_start >> cfgs.serve.page_size_log2
+            sched.k_idx[step, target_lane] = kv_len_start
+        else:
+            sched.k_idx[step, target_lane] = k_idx
+            kv_len_start = k_idx * cfgs.bkv_sz
+            kv_p_start = k_idx * cfgs.bkv_p
 
         is_last_k = jnp.where(k_idx == end_k_idx - 1, 1, 0)
         sched.is_last_k[step, target_lane] = is_last_k
@@ -128,8 +177,6 @@ class CPMetadataComputer(schedule.BaseMetadataComputer):
         sched.dma_q[step, target_lane, 0] = q_src
         sched.dma_q[step, target_lane, 1] = q_sz_task
 
-        kv_len_start = k_idx * cfgs.bkv_sz
-        kv_p_start = k_idx * cfgs.bkv_p
         k_len = kv_cache_len + kv_new_len
         kv_left = k_len - kv_len_start
         kv_left_frm_cache = jnp.maximum(kv_cache_len - kv_len_start, 0)
@@ -137,37 +184,77 @@ class CPMetadataComputer(schedule.BaseMetadataComputer):
         cp_group_size = cfgs.serve.cp_group_size
         assert cp_group_size is not None
 
-        for i in range(cfgs.bkv_p_cache):
-            dst_vmem = i << cfgs.serve.page_size_log2
-            dma_sz = kv_left_frm_cache - dst_vmem
-            dma_sz = jnp.clip(dma_sz, 0, cfgs.serve.page_size)
+        if cfgs.cache_run_coalesced:
+            fragments = compute_cache_run_fragments(
+                kv_left_frm_cache=kv_left_frm_cache,
+                kv_p_start=kv_p_start,
+                bkv_sz=cfgs.bkv_sz,
+                page_size=cfgs.serve.page_size,
+                page_size_log2=cfgs.serve.page_size_log2,
+                cache_run_ratio=cfgs.serve.cache_run_ratio,
+                pages_per_seq=cfgs.serve.pages_per_seq,
+                read_page_index=lambda p: self.page_indices_ref[p_offset + p],
+            )
+            for i, (src_page, dst_tokens, sz_tokens) in enumerate(fragments):
+                sched.dma_kv_cache[step, target_lane, i, 0] = src_page
+                sched.dma_kv_cache[step, target_lane, i, 1] = dst_tokens
+                sched.dma_kv_cache[step, target_lane, i, 2] = sz_tokens
+        else:
+            for i in range(cfgs.bkv_p_cache):
+                dst_vmem = i << cfgs.serve.page_size_log2
+                dma_sz = kv_left_frm_cache - dst_vmem
+                dma_sz = jnp.clip(dma_sz, 0, cfgs.serve.page_size)
 
-            if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-                if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-                    p_idx = kv_p_start + i
-                    local_page_i = jnp.minimum(
-                        p_idx // cp_group_size, cfgs.serve.pages_per_seq - 1
+                if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+                    if (
+                        cfgs.serve.attention_scope
+                        == configs.AttentionScope.NEW_TOKENS_ONLY
+                    ):
+                        p_idx = kv_p_start + i
+                        local_page_i = jnp.minimum(
+                            p_idx // cp_group_size, cfgs.serve.pages_per_seq - 1
+                        )
+                        src_hbm_cp = self.page_indices_ref[p_offset + local_page_i]
+                        dma_sz = jnp.where(
+                            p_idx % cp_group_size == self.rank, dma_sz, 0
+                        )
+                        sched.dma_kv_cache[step, target_lane, i, 0] = src_hbm_cp
+                    else:  # CACHE_ONLY
+                        p_idx = jnp.minimum(
+                            kv_p_start + i, cfgs.serve.pages_per_seq - 1
+                        )
+                        src_hbm = self.page_indices_ref[p_offset + p_idx]
+                        sched.dma_kv_cache[step, target_lane, i, 0] = src_hbm
+                    sched.dma_kv_cache[step, target_lane, i, 1] = dst_vmem
+                    sched.dma_kv_cache[step, target_lane, i, 2] = utils.align_to(
+                        dma_sz, cfgs.kv_token_align
                     )
-                    src_hbm_cp = self.page_indices_ref[p_offset + local_page_i]
-                    dma_sz = jnp.where(p_idx % cp_group_size == self.rank, dma_sz, 0)
-                    sched.dma_kv_cache[step, target_lane, i, 0] = src_hbm_cp
-                else:  # CACHE_ONLY
+                else:
                     p_idx = jnp.minimum(kv_p_start + i, cfgs.serve.pages_per_seq - 1)
                     src_hbm = self.page_indices_ref[p_offset + p_idx]
                     sched.dma_kv_cache[step, target_lane, i, 0] = src_hbm
-                sched.dma_kv_cache[step, target_lane, i, 1] = dst_vmem
-                sched.dma_kv_cache[step, target_lane, i, 2] = utils.align_to(
-                    dma_sz, cfgs.kv_token_align
-                )
-            else:
-                p_idx = jnp.minimum(kv_p_start + i, cfgs.serve.pages_per_seq - 1)
-                src_hbm = self.page_indices_ref[p_offset + p_idx]
-                sched.dma_kv_cache[step, target_lane, i, 0] = src_hbm
-                sched.dma_kv_cache[step, target_lane, i, 1] = dst_vmem
-                if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-                    sched.dma_kv_cache[step, target_lane, i, 2] = 0
-                else:
-                    sched.dma_kv_cache[step, target_lane, i, 2] = dma_sz
+                    sched.dma_kv_cache[step, target_lane, i, 1] = dst_vmem
+                    if (
+                        cfgs.serve.attention_scope
+                        == configs.AttentionScope.NEW_TOKENS_ONLY
+                    ):
+                        sched.dma_kv_cache[step, target_lane, i, 2] = 0
+                    else:
+                        sched.dma_kv_cache[step, target_lane, i, 2] = dma_sz
+
+        if cfgs.cache_run_coalesced:
+            # CACHE_ONLY coalesced pass has zero new tokens and no writeback;
+            # skip fill_dma_kv_new (which unconditionally reads page_indices_ref)
+            # and zero dma_kv_new because _compute_waits sums fetch_val/wb_val.
+            sched.do_writeback[step, target_lane] = 0
+            for i in range(cfgs.bkv_p_new):
+                dma_entry = sched.dma_kv_new[step, target_lane, i]
+                dma_entry.fetch_hbm[...] = 0
+                dma_entry.fetch_vmem[...] = 0
+                dma_entry.wb_hbm[...] = 0
+                dma_entry.wb_vmem[...] = 0
+                dma_entry.set_flags(0, 0)
+            return self.advance_carry(carry)
 
         kv_left_frm_new = kv_left - kv_left_frm_cache
         bkv_sz_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
