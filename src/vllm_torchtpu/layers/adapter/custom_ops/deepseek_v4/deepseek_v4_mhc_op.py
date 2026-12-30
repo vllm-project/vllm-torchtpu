@@ -185,6 +185,7 @@ def _mhc_fused_gated_jax(
     sinkhorn_repeat: int,
     norm_eps: float,
     operands_in_hbm: bool = False,
+    streams_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The whole seam (post, pre, gates, RMSNorm) as one kernel."""
     return fused_post_pre_kernel.mhc_fused_post_pre_gated(
@@ -202,6 +203,7 @@ def _mhc_fused_gated_jax(
         sinkhorn_repeat,
         norm_eps,
         operands_in_hbm=operands_in_hbm,
+        streams_in_hbm=streams_in_hbm,
     )
 
 
@@ -475,10 +477,16 @@ def _mhc_pre_gated_op(*consts: Any):
     return op
 
 
-def _mhc_fused_gated_op(*consts: Any, operands_in_hbm: bool = False):
+def _mhc_fused_gated_op(
+    *consts: Any,
+    operands_in_hbm: bool = False,
+    streams_in_hbm: bool = False,
+):
     op_name = "pallas::deepseek_v4_mhc_fused_gated_v2" + _gated_suffix(*consts)
     if operands_in_hbm:
         op_name += "_hbm"
+    if streams_in_hbm:
+        op_name += "_shbm"
     op = _mhc_op_cache.get(op_name)
     if op is None:
         op = pallas.jax_op(
@@ -487,6 +495,7 @@ def _mhc_fused_gated_op(*consts: Any, operands_in_hbm: bool = False):
                 _mhc_fused_gated_jax,
                 **_gated_kwargs(*consts),
                 operands_in_hbm=operands_in_hbm,
+                streams_in_hbm=streams_in_hbm,
             ),
             mesh=get_pallas_op_mesh(),
             input_partition_specs=(
@@ -635,11 +644,13 @@ def get_mhc_gated_ops(
     reduce_fused: bool = False,
     *,
     operands_in_hbm: bool = False,
+    streams_in_hbm: bool = False,
 ) -> MHCGatedOps:
     """Build (or fetch) the gated mHC ops; same outside-the-trace
     requirement as ``get_mhc_ops``, and with `reduce_fused` every rank must
-    build them (its mesh comes from a collective). ``operands_in_hbm`` is the
-    fused seam's flag of that name (``fused_post_pre_kernel.fused_post_pre_gated``)."""
+    build them (its mesh comes from a collective). ``operands_in_hbm`` and
+    ``streams_in_hbm`` are the fused seam's flags of those names
+    (``fused_post_pre_kernel.fused_post_pre_gated``)."""
     consts = (
         rms_eps,
         hc_pre_eps,
@@ -650,7 +661,11 @@ def get_mhc_gated_ops(
     )
     return MHCGatedOps(
         pre=_mhc_pre_gated_op(*consts),
-        fused=_mhc_fused_gated_op(*consts, operands_in_hbm=operands_in_hbm),
+        fused=_mhc_fused_gated_op(
+            *consts,
+            operands_in_hbm=operands_in_hbm,
+            streams_in_hbm=streams_in_hbm,
+        ),
         post=get_mhc_post_op(),
         reduce_fused=_mhc_reduce_fused_gated_op(*consts) if reduce_fused else None,
     )

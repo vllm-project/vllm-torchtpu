@@ -708,6 +708,8 @@ class Glm5NextHyperConnection(nn.Module):
         hc_eps: float,
         rms_norm_eps: float,
         follows_moe: bool = False,
+        precedes_moe: bool = False,
+        precedes_mla: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -718,6 +720,13 @@ class Glm5NextHyperConnection(nn.Module):
         # is harmless where that call does not run (prefill, a PP stage's
         # first layer).
         self.follows_moe = follows_moe
+        # Set when the sublayer after this site is the MoE or the MLA (DSA)
+        # attention, whose decode kernels take most of VMEM: the seam writes
+        # the streams (read only by the next seam) to HBM itself, instead of
+        # XLA copying them out of VMEM after it (`streams_in_hbm`). Also
+        # bit-exact.
+        self.precedes_moe = precedes_moe
+        self.precedes_mla = precedes_mla
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.hc_eps = hc_eps
         self.rms_norm_eps = rms_norm_eps
@@ -791,6 +800,7 @@ class Glm5NextHyperConnection(nn.Module):
                 # Its all-reduce runs over the EP mesh.
                 reduce_fused=ep_group_is_tp_group(),
                 operands_in_hbm=self.follows_moe,
+                streams_in_hbm=self.precedes_moe or self.precedes_mla,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
@@ -877,8 +887,12 @@ class Glm5NextDecoderLayer(nn.Module):
             **hc_kwargs,
             follows_moe=layer_idx > 0
             and config.mlp_layer_types[layer_idx - 1] == "sparse",
+            precedes_mla=not is_kda_layer(config, layer_idx),
         )
-        self.ffn_hc = Glm5NextHyperConnection(**hc_kwargs)
+        self.ffn_hc = Glm5NextHyperConnection(
+            **hc_kwargs,
+            precedes_moe=config.mlp_layer_types[layer_idx] == "sparse",
+        )
 
         if is_kda_layer(config, layer_idx):
             self.self_attn: (

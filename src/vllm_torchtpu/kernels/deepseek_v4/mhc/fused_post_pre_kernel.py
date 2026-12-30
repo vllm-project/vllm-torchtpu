@@ -408,6 +408,14 @@ def mhc_fused_post_pre(
     )
 
 
+def _out_shape(shape, dtype, in_hbm: bool):
+    """A pallas_call output, placed in HBM when ``in_hbm``, else where XLA
+    chooses."""
+    if in_hbm:
+        return pltpu.HBM(shape, dtype)
+    return jax.ShapeDtypeStruct(shape, dtype)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -422,6 +430,7 @@ def mhc_fused_post_pre(
         "layer_out_tokens",
         "layer_out_offset",
         "operands_in_hbm",
+        "streams_in_hbm",
     ),
 )
 def fused_post_pre_gated(
@@ -445,6 +454,7 @@ def fused_post_pre_gated(
     layer_out_tokens: int | None = None,
     layer_out_offset: int = 0,
     operands_in_hbm: bool = False,
+    streams_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The whole mHC seam as one Pallas kernel, with no XLA ops around it.
 
@@ -474,6 +484,10 @@ def fused_post_pre_gated(
             pipeline to read. A seam right after a kernel that declares all
             of VMEM (the fused MoE) otherwise has XLA stage its small
             operands into VMEM one copy after another once that kernel ends.
+        streams_in_hbm: write ``new_res2d``, ``post_mix`` and ``comb_mix`` to
+            HBM. They are read only by the next seam, so before a sublayer
+            that takes most of VMEM (the fused MoE, the DSA attention) XLA
+            would otherwise copy them out of VMEM after this call, exposed.
 
     Returns:
         new_res2d: (num_tokens, hc_mult * hidden_size), bfloat16.
@@ -584,9 +598,9 @@ def fused_post_pre_gated(
             pl.BlockSpec((tb, hidden_size), lambda i: (i + layer_block, 0)),
         ],
         out_shape=[
-            jax.ShapeDtypeStruct((padded_tokens, hc_hidden), jnp.bfloat16),
-            jax.ShapeDtypeStruct((padded_tokens, hc_mult), jnp.float32),
-            jax.ShapeDtypeStruct((padded_tokens, hc_mult * hc_mult), jnp.float32),
+            _out_shape((padded_tokens, hc_hidden), jnp.bfloat16, streams_in_hbm),
+            _out_shape((padded_tokens, hc_mult), jnp.float32, streams_in_hbm),
+            _out_shape((padded_tokens, hc_mult * hc_mult), jnp.float32, streams_in_hbm),
             jax.ShapeDtypeStruct((layer_tokens, hidden_size), jnp.bfloat16),
         ],
         input_output_aliases={7: 3} if aliased else {},
@@ -627,11 +641,13 @@ def mhc_fused_post_pre_gated(
     layer_out_tokens: int | None = None,
     layer_out_offset: int = 0,
     operands_in_hbm: bool = False,
+    streams_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``mhc_fused_post_pre`` with prepared weights, its layer input
     RMS-normalized by ``norm_weight`` (hidden_size,), all in one kernel.
     Returns (residual_cur, post_mix_cur, comb_mix_cur, normed_layer_input);
-    ``layer_out*`` as in ``fused_post_pre_gated`` (with token-major inputs).
+    ``layer_out*`` and the ``*_in_hbm`` flags as in ``fused_post_pre_gated``
+    (with token-major inputs).
     """
     outer_shape = residual.shape[:-2]
     hc_mult, hidden_size = residual.shape[-2:]
@@ -656,6 +672,7 @@ def mhc_fused_post_pre_gated(
         layer_out_tokens=layer_out_tokens,
         layer_out_offset=layer_out_offset,
         operands_in_hbm=operands_in_hbm,
+        streams_in_hbm=streams_in_hbm,
     )
     return (
         new_res2d.reshape(*outer_shape, hc_mult, hidden_size),
