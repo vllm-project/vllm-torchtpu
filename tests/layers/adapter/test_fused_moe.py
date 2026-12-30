@@ -24,7 +24,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     get_fused_moe_activation,
     resolve_silu_bf16,
 )
-from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
     VllmCompressedTensorsW4A16MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (

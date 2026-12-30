@@ -39,7 +39,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
-from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
     VllmCompressedTensorsW4A16MoEMethod,
     _repack_int4_to_fp4_carrier,
 )

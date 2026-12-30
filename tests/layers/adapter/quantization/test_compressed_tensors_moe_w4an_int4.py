@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
     VllmCompressedTensorsW4A16MoEMethod,
 )
 
@@ -259,7 +259,7 @@ class TestW4MoEWeightPreprocessing:
                 VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
             ),
         ):
             method.create_weights(
@@ -337,7 +337,7 @@ class TestW4MoECorrectness:
 
         # Call the real apply_monolithic
         with patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.fused_moe_gmm",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.fused_moe_gmm",
             return_value=x,
         ):
             VllmCompressedTensorsW4A16MoEMethod.apply_monolithic(
@@ -565,11 +565,11 @@ class TestW4MoECorrectness:
 
         with (
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
                 "float4_e2m1fn",
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
                 str(requant_block_size),
             ),
         ):
@@ -678,11 +678,11 @@ def test_w4a16_requantize_block():
 
     with (
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
             str(requant_block_size),
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
         ),
     ):
         method.process_weights_after_loading(layer)
@@ -804,15 +804,15 @@ def test_w4a16_requantize_to_fp4():
 
     with (
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
             "float4_e2m1fn",
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
             str(requant_block_size),
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
         ),
     ):
         method.process_weights_after_loading(layer)
@@ -1043,7 +1043,7 @@ def test_routing_moe_int4_zero_requant():
 def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
     """TPU_USE_ROUTING_MOE=1 runs W4A8 INT4 through routing_moe instead of gmm_v2."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a16 as w4a16_mod,
+        compressed_tensors_moe_w4an_int4 as int4_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
@@ -1077,16 +1077,16 @@ def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
         return x
 
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
         patch.object(
-            w4a16_mod,
+            int4_mod,
             "check_routing_moe_supported",
-            wraps=w4a16_mod.check_routing_moe_supported,
+            wraps=int4_mod.check_routing_moe_supported,
         ) as check_spy,
-        patch.object(w4a16_mod, "prebuild_routing_moe", side_effect=_fake_prebuild),
-        patch.object(w4a16_mod, "routing_moe", side_effect=_fake_routing_moe),
+        patch.object(int4_mod, "prebuild_routing_moe", side_effect=_fake_prebuild),
+        patch.object(int4_mod, "routing_moe", side_effect=_fake_routing_moe),
         patch.object(
-            w4a16_mod,
+            int4_mod,
             "fused_moe_gmm",
             side_effect=AssertionError("gmm_v2 should not run"),
         ),
@@ -1111,7 +1111,7 @@ def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
 def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
     """TPU_USE_ROUTING_MOE=1 refuses non-linear EP placement before packing."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a16 as w4a16_mod,
+        compressed_tensors_moe_w4an_int4 as int4_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
@@ -1126,7 +1126,7 @@ def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
     layer.expert_placement_strategy = "round_robin"
 
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
         pytest.raises(NotImplementedError, match="linear EP placement"),
     ):
         method.process_weights_after_loading(layer)
@@ -1136,7 +1136,7 @@ def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
 def test_tpu_use_routing_moe_rejects_fp4_requant():
     """TPU_USE_ROUTING_MOE=1 refuses MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 like FP8."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a16 as w4a16_mod,
+        compressed_tensors_moe_w4an_int4 as int4_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
@@ -1149,8 +1149,8 @@ def test_tpu_use_routing_moe_rejects_fp4_requant():
     layer.moe_config.pcp_size = 1
     layer.moe_config.skip_final_all_reduce = False
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
-        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
         pytest.raises(
             ValueError,
             match="TPU_USE_ROUTING_MOE does not support MOE_REQUANTIZE_WEIGHT_DTYPE",
@@ -1165,7 +1165,7 @@ def test_model_selected_routing_moe_layout_rejects_fp4_requant(env_on):
     """A layout a model selects refuses FP4 requant without naming the env
     knob, also when the knob is set: unsetting it would not change the layout."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a16 as w4a16_mod,
+        compressed_tensors_moe_w4an_int4 as int4_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
@@ -1173,8 +1173,8 @@ def test_model_selected_routing_moe_layout_rejects_fp4_requant(env_on):
     )
     method.enable_routing_moe_weight_carrier()
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
-        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
         pytest.raises(
             ValueError, match="routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE"
         ) as excinfo,
@@ -1199,7 +1199,7 @@ def test_routing_moe_layout_warns_on_ignored_requant_block_size(
     """The routing_moe layout warns that MOE_REQUANTIZE_BLOCK_SIZE is ignored,
     and names TPU_USE_ROUTING_MOE only when the knob picked the layout."""
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a16 as w4a16_mod,
+        compressed_tensors_moe_w4an_int4 as int4_mod,
     )
 
     method, layer = _setup_routing_moe_w4_layer(
@@ -1211,10 +1211,10 @@ def test_routing_moe_layout_warns_on_ignored_requant_block_size(
     if model_selected:
         method.enable_routing_moe_weight_carrier()
     with (
-        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
-        patch.object(w4a16_mod.envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64),
-        patch.object(w4a16_mod, "prebuild_routing_moe", return_value="op") as prebuild,
-        patch.object(w4a16_mod.logger, "warning_once") as warn,
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64),
+        patch.object(int4_mod, "prebuild_routing_moe", return_value="op") as prebuild,
+        patch.object(int4_mod.logger, "warning_once") as warn,
     ):
         method.process_weights_after_loading(layer)
     # Only the env knob's path builds the generic routing_moe op.
