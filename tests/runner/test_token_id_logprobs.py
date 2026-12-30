@@ -447,7 +447,7 @@ def test_step_without_top_logprobs_gathers_the_sampled_token_alone():
     sampled token's logprob and rank equal the top-k graph's."""
     logits = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))
     tokens = torch.tensor([[3], [10], [63], [0]])
-    top_k = token_id_logprobs.gather_logprobs(
+    top_k = sampler_math.gather_logprobs_impl(
         logits, tokens, max_logprobs=5, include_topk=True
     )
     calls: list[str] = []

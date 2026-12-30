@@ -11455,7 +11455,7 @@ class TPUModelRunner(GPUModelRunner):
         """Logprob and rank of the sampled token alone (width 1), for a step
         whose requests ask for no top logprobs (`logprobs=0`). It skips the
         full-vocabulary top-k that `gather_logprobs` runs."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits, sampled_tokens, include_topk=False
         )
 
