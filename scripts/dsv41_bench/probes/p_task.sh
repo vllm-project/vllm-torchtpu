@@ -205,7 +205,11 @@ run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 
       2)
         proxy_up 2 "${SYS_SLOTS:-11}" 0 0
         curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_start.prom"
+        mkdir -p "$OUT/2/d_metrics"  # D's counters every 30 s; agentx_sweep.sh samples P's
+        ( while true; do curl -s --max-time 10 "$D_IP:$D_PORT/metrics" | grep -v '_bucket{\|^#' > "$OUT/2/d_metrics/$(date +%s).prom"; sleep 30; done ) &
+        local sampler=$!
         agentx 2 "${SYS_USERS:-570}"
+        kill "$sampler" 2>/dev/null
         curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_end.prom"
         python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c${SYS_USERS:-570}" --proxy-log "$OUT/proxy_2.log" \
           | tee -a "$OUT/verdict" ;;
