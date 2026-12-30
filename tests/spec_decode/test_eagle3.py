@@ -3849,16 +3849,23 @@ def test_precompile_async_seed_rows_covers_reachable_shapes(monkeypatch, dp_lock
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *_args: None)
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = 3
-    proposer.runner = SimpleNamespace(
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner_ns = SimpleNamespace(
         device=torch.device("cpu"),
         num_reqs_paddings=[8, 16, 32],
         num_tokens_paddings=[16, 32, 64],
         max_num_reqs=20,
+        most_model_len=1024,
         num_reqs_max_model_len=20,
         num_reqs_most_model_len=8,
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         _dp_lockstep_enabled=lambda: dp_lockstep,
     )
+    runner_ns._chunk_request_capacities = (
+        TPUModelRunner._chunk_request_capacities.__get__(runner_ns)
+    )
+    proposer.runner = runner_ns
     proposer._dp_lockstep_sharded = lambda: dp_lockstep
 
     seen: set[tuple[int, int, int, int]] = set()

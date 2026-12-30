@@ -300,47 +300,13 @@ def test_async_host_count_ahead_still_finds_the_boundary(ahead):
     assert _block_value(runner, raws[0], 0, 0) == BLOCK
 
 
-def test_shared_pool_groups_pad_copy_pairs_to_bucket_ladder():
+@pytest.mark.parametrize("split", [1, 3])
+def test_shared_pool_groups_pad_copy_pairs_to_bucket_ladder(split):
     # Two mamba groups sharing one raw buffer set with 8 entry rows produce
-    # 16 raw pairs (off the 8 * 4^k ladder); copy_states must zero-pad to 32.
-    num_reqs = 1
-    num_groups = 2
-    num_blocks = 1 + num_groups * num_reqs * NUM_COLS
-    shared_raw = torch.full((num_blocks, DIM), UNWRITTEN)
-    tables = [SimpleNamespace(get_cpu_tensor=lambda: None)]
-    for g in range(num_groups):
-        first = 1 + g * NUM_COLS
-        cpu = torch.arange(first, first + NUM_COLS, dtype=torch.int32).unsqueeze(0)
-        tables.append(SimpleNamespace(get_cpu_tensor=lambda cpu=cpu: cpu))
-    runner = SimpleNamespace(
-        _mamba_ckpt_window=NUM_SPEC + 1,
-        mamba_slot_read_offsets=torch.zeros(num_blocks, dtype=torch.int32),
-        _mamba_copy_plan=[(1, [shared_raw]), (2, [shared_raw])],
-        _mamba_state_block_size=BLOCK,
-        _pool_block_split=1,
-        bm_pool_layout=None,
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
-        vllm_config=SimpleNamespace(kv_transfer_config=None),
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        speculative_config=SimpleNamespace(num_speculative_tokens=NUM_SPEC),
-        max_num_reqs=8,
-        device="cpu",
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-        input_batch=SimpleNamespace(
-            req_ids=["r0"],
-            num_computed_tokens_cpu=np.zeros(1, dtype=np.int32),
-            block_table=tables,
-        ),
-    )
-    runner._bucket_len = TPUModelRunner._bucket_len
-    for name in (
-        "_pad_dev_to_bucket",
-        "_expand_pool_split",
-        "_mamba_column_stride",
-        "_update_mamba_slot_read_offsets",
-    ):
-        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    # 16 * split raw pairs (off the 8 * 4^k ladder); copy_states must zero-pad
+    # to runner._bucket_len(8 * 2 * split) (32 for split=1, 128 for split=3).
+    runner, raws = _make_runner(num_groups=2, split=split)
+    runner._mamba_copy_plan = [(1, [raws[0]]), (2, [raws[0]])]
     seen_calls = []
     real_copy = TPUModelRunner._copy_mamba_state_blocks.__get__(runner)
 
@@ -349,7 +315,9 @@ def test_shared_pool_groups_pad_copy_pairs_to_bucket_ladder():
         real_copy(raws, src, dst)
 
     runner._copy_mamba_state_blocks = record_copy
-    _verify_step(runner, [shared_raw], [BLOCK - 3], [NUM_SPEC], [NUM_SPEC + 1], [0])
-    assert seen_calls == [((32,), (32,), torch.int32, torch.int32)]
-    for g in range(num_groups):
-        assert _block_value(runner, shared_raw, 0, 0, group=g) == BLOCK
+    _verify_step(runner, [raws[0]], [BLOCK - 3], [NUM_SPEC], [NUM_SPEC + 1], [0])
+    want = TPUModelRunner._bucket_len(8 * 2 * split)
+    assert want == (32 if split == 1 else 128)
+    assert seen_calls == [((want,), (want,), torch.int32, torch.int32)]
+    for g in range(2):
+        assert _block_value(runner, raws[0], 0, 0, group=g) == BLOCK

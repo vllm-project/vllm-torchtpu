@@ -2452,16 +2452,7 @@ class Eagle3Proposer:
         runner = self.runner
         paddings = runner.num_tokens_paddings
         reqs = sorted(runner.num_reqs_paddings)
-        qsl_widths = sorted(
-            {
-                w + 1
-                for w in (
-                    getattr(runner, "num_reqs_max_model_len", None),
-                    getattr(runner, "num_reqs_most_model_len", None),
-                )
-                if w
-            }
-        )
+        qsl_widths = [c + 1 for c in runner._chunk_request_capacities()]
         if not paddings or not reqs or not qsl_widths:
             return []
         max_loop_bucket = self._max_loop_bucket()
