@@ -110,6 +110,19 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_RS3D_SHDN_STREAM` | `False` | Stream fused `shared_experts.down_proj` via micro-batch activations and ping-pong weight tiles in VMEM to fit 16ch/32ch limits. |
 | `TPU_RS3D_SHDN_RES_TILED` | `False` | Keep fused `shared_experts.down_proj` activations/weights resident and tile `sh_tmp_vmem` along hidden dim to preserve DMA overlap. |
 | `TPU_RS3D_SHDN_WEIGHT_DMA_PRIO` | `0` | Optional DMA queue priority (`>= 0`) for fused `shared_experts.down_proj` weight refills in RS3D. |
+| `TPU_ROUTING_MOE_UNREDUCED` | `False` | Allow `TPU_USE_ROUTING_MOE=1` inside `TPU_ATTN_MOE_OVERLAP=1` (`DP=PP=PCP=1`, `SP=0`, identity `TP == EP > 1`) with `reduce_output=False` so `qwen3_5_patch` performs the post-MoE reduction. |
+| `TPU_SUBGROUP_REDUCE_SCATTER` | `False` | Opt-in subgroup dim-0 reduce-scatter (`TPU_SGRS_MODE`) in Qwen3.5 unreduced overlap mode (`TPU_ROUTING_MOE_UNREDUCED=1`). |
+| `TPU_SGRS_MODE` | `"default"` | Subgroup reduce-scatter backend when `TPU_SUBGROUP_REDUCE_SCATTER=1` (`"default"`, `"3color_bf16"`, `"a2a_int8_g128"`, `"a2a_fp8_g128"`, `"a2a_int8_e8m0_pallas"`, or `"pallas_3d_bf16"`). |
+| `TPU_SGRS_COMPUTE_TYPE` | `"dense"` | XLA collective compute type annotation for subgroup reduce-scatter (`"dense"` or `"auto"`). |
+| `TPU_SGRS_MIN_TOKENS` | `-1` | Minimum token count to dispatch subgroup reduce-scatter (`-1` uses mode default: `1024` for `a2a_*`/`pallas_3d_bf16`, `0` otherwise). |
+| `TPU_SUBGROUP_ALL_GATHER` | `False` | Opt-in subgroup dim-0 all-gather (`TPU_SUBGROUP_AG_MODE`) in Qwen3.5 unreduced overlap mode. |
+| `TPU_SUBGROUP_AG_MODE` | `"default"` | Subgroup all-gather backend when `TPU_SUBGROUP_ALL_GATHER=1` (`"default"` 2D `z->xy` on 16ch, or `"pallas_3d"`). |
+| `TPU_RS3D_FUSE_SHARED_DOWN` | `False` | Opt-in fusion of `shared_experts.down_proj` (and optional `expert_gate` sigmoid) into Pallas 3D reduce-scatter (`TPU_SGRS_MODE=pallas_3d_bf16`). |
+| `TPU_PALLAS_RS3D_FP8_HBM_INPUT` | `False` | Opt-in pre-quantized HBM input handoff (`(x_q, x_scale)`) into Pallas 3D reduce-scatter for scaled wire modes (requires `TPU_PALLAS_RS3D_DOUBLE_BUF=0`). |
+| `TPU_PALLAS_RS3D_PURE_PREFILL_GUARD` | `False` | Opt-in `jax.lax.cond` dispatch in Pallas 3D reduce-scatter using scaled wire modes on pure-prefill steps (`req_dist[0] == 0`) and exact `bf16` on mixed/decode steps (`DP=1` backbone only). |
+| `TPU_PALLAS_3D_AR` | `False` | Opt-in fused 3D open-line `bf16` all-reduce (`pallas_all_reduce_3d`) for decode/small buckets in `TpuDeviceCommunicator.all_reduce`. |
+| `TPU_PALLAS_3D_AR_MIN_TOKENS` | `257` | Minimum token count (strictly `< TPU_PALLAS_3D_AR_MAX_TOKENS`) for `TPU_PALLAS_3D_AR=1`. |
+| `TPU_PALLAS_3D_AR_MAX_TOKENS` | `512` | Maximum token count for `TPU_PALLAS_3D_AR=1`. |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 

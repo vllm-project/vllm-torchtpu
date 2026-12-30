@@ -523,3 +523,203 @@ def test_overlap_forward_narrows_padded_all_gather(
     out, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(6))
     assert seen_shapes == [(torch.Size([6, d]), torch.Size([6, 4]))]
     assert out.shape == (6, d)
+
+
+def test_maybe_patch_routing_moe_unreduced_optin_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPU_ROUTING_MOE_UNREDUCED=1 allows TPU_USE_ROUTING_MOE with overlap and
+    validates TPU_SUBGROUP_REDUCE_SCATTER dependency."""
+    cfg_moe = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")
+    )
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", False)
+    monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", True)
+    with pytest.raises(ValueError, match="TPU_ATTN_MOE_OVERLAP=True"):
+        qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
+
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", False)
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE=True"):
+        qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
+
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    monkeypatch.setattr(envs, "TPU_SUBGROUP_REDUCE_SCATTER", True)
+    monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", False)
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE=False"):
+        qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe)
+
+    monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", False)
+    monkeypatch.setattr(Qwen3_5DecoderLayer, "__init__", qwen3_5_patch._orig_init)
+    orig_has_forward = "forward" in Qwen3_5DecoderLayer.__dict__
+    orig_forward = Qwen3_5DecoderLayer.__dict__.get("forward")
+    try:
+        assert qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe) is None
+    finally:
+        if orig_has_forward:
+            Qwen3_5DecoderLayer.forward = orig_forward
+        elif "forward" in Qwen3_5DecoderLayer.__dict__:
+            delattr(Qwen3_5DecoderLayer, "forward")
+
+    moe_config = SimpleNamespace(skip_final_all_reduce=False)
+    routed_experts = SimpleNamespace()
+    experts = SimpleNamespace(
+        gate=object(), moe_config=moe_config, routed_experts=routed_experts
+    )
+    layer = SimpleNamespace(
+        layer_type="full_attention",
+        use_attn_reduce_scatter_for_moe=False,
+        self_attn=SimpleNamespace(o_proj=SimpleNamespace(reduce_results=True)),
+        mlp=SimpleNamespace(tp_size=8, replicate_shared_expert=False, experts=experts),
+    )
+    qwen3_5_patch._configure_layer(layer)
+    assert experts.gate is None
+    assert moe_config.skip_final_all_reduce is True
+    assert routed_experts._tpu_routing_moe_unreduced_overlap is True
+
+
+def test_overlap_min_tokens_pallas_3d_bf16(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(envs, "TPU_SGRS_MODE", "pallas_3d_bf16")
+    assert qwen3_5_patch._overlap_min_tokens(4096, 8, 2) == 2048
+
+
+def test_rs3d_fuse_shared_down_unreduced_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPU_RS3D_FUSE_SHARED_DOWN=1 fuses shared_experts.down_proj into RS3D
+    on eligible token counts and falls back cleanly otherwise."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter import routing_moe as routing_moe_mod
+
+    monkeypatch.setattr(envs, "TPU_RS3D_FUSE_SHARED_DOWN", True)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", True)
+    monkeypatch.setattr(qwen3_5_patch, "_MIN_PER_CHIP_SIZE_MB", 0)
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_divisor", 8)
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_min_tokens", 0)
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_op",
+        lambda x: x[: x.shape[0] // 8],
+    )
+    shdn_calls: list[tuple[tuple[int, ...], bool]] = []
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_subgroup_rs_shdn_sg1_op",
+        lambda r, sa, wd, wsc, sg: (
+            shdn_calls.append((tuple(r.shape), True)),
+            r[: r.shape[0] // 8],
+        )[1],
+    )
+    monkeypatch.setattr(qwen3_5_patch, "_subgroup_rs_shdn_sg0_op", None)
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: x.repeat(8, 1),
+    )
+    monkeypatch.setattr(
+        moe_routing,
+        "route",
+        lambda _layer, h, *_a, **_kw: (
+            torch.ones((h.shape[0], 1)),
+            torch.zeros((h.shape[0], 1), dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        routing_moe_mod,
+        "routing_moe",
+        lambda _qm, _r, h, *_a: h.clone(),
+    )
+
+    d = 128
+    down_proj = type(
+        "_Down",
+        (),
+        {
+            "bias": None,
+            "weight": torch.zeros((64, d), dtype=torch.float8_e4m3fn),
+            "weight_scale": torch.ones((d,), dtype=torch.float32),
+            "_tpu_keep_vllm_weight_layout": False,
+            "__call__": lambda self, sa: (
+                torch.ones((sa.shape[0], d), dtype=torch.bfloat16),
+                None,
+            ),
+        },
+    )()
+    shared_layer = SimpleNamespace(
+        expert_gate=lambda h: (
+            torch.zeros((h.shape[0], 1), dtype=torch.bfloat16),
+            None,
+        ),
+        gate_up_proj=lambda h: (
+            torch.ones((h.shape[0], 64), dtype=torch.bfloat16),
+            None,
+        ),
+        act_fn=lambda x: x,
+        down_proj=down_proj,
+    )
+    routed_experts = SimpleNamespace(
+        quant_method=SimpleNamespace(_routing_moe_op=object())
+    )
+    experts = SimpleNamespace(
+        shared_experts=shared_layer,
+        routed_experts=routed_experts,
+        gate=None,
+        routed_scaling_factor=1.0,
+        routed_input_transform=None,
+        routed_output_transform=None,
+        zero_expert_type=None,
+        _fused_moe_decode_armed=False,
+    )
+    layer = SimpleNamespace(
+        uses_sharded_residual=True,
+        fp8_overlap_min_tokens=128,
+        input_layernorm=_CpuRMSNorm(d),
+        post_attention_layernorm=_CpuRMSNorm(d),
+        layer_type="full_attention",
+        layer_scale=False,
+        self_attn=lambda hidden_states, positions: hidden_states,
+        linear_attn=None,
+        mlp=SimpleNamespace(
+            tp_size=8,
+            gate=lambda h: (torch.zeros((h.shape[0], 4), dtype=torch.bfloat16), None),
+            experts=experts,
+        ),
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "quantized_all_gather",
+        lambda x, _g: x.repeat(8, 1),
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=8),
+    )
+    # 1024 % (128 * 8) == 0 -> uses fused RS3D shared_down op.
+    x = torch.ones((1024, d), dtype=torch.bfloat16)
+    out, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(1024))
+    assert out.shape == (128, d)
+    assert shdn_calls == [((1024, d), True)]
+
+    # 512 % (128 * 8) != 0 -> falls back cleanly to unfused down_proj + RS op.
+    shdn_calls.clear()
+    x_small = torch.ones((512, d), dtype=torch.bfloat16)
+    out_small, _ = qwen3_5_patch._overlap_forward(
+        layer, x_small, None, torch.arange(512)
+    )
+    assert out_small.shape == (64, d)
+    assert shdn_calls == []
+
+    # Per-tensor weight_scale (shape (1,)) stays on the unfused path.
+    shdn_calls.clear()
+    down_proj.weight_scale = torch.ones((1,), dtype=torch.float32)
+    out_pt, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(1024))
+    assert out_pt.shape == (128, d)
+    assert shdn_calls == []

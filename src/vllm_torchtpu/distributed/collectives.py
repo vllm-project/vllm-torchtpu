@@ -59,8 +59,10 @@ def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Te
     # not overflow 1.0 / scale to inf (turning zeros into NaN) or underflow.
     work_x = x.to(torch.float32) if x.dtype == torch.float16 else x
     quantized, scale = quantize_tensor(work_x, quant_dtype=torch.float8_e4m3fn, axis=-1)
+    from vllm_torchtpu.distributed.subgroup_all_gather import tp_all_gather_dim0
+
     # The FP8 payload travels as int8, which every collective group carries.
-    rows = group.all_gather(quantized.view(torch.int8), dim=0)
+    rows = tp_all_gather_dim0(quantized.view(torch.int8), group)
     scales = group.all_gather(scale, dim=0)
     return dequantize_tensor(
         rows.view(torch.float8_e4m3fn), scales, axis=-1, out_dtype=x.dtype

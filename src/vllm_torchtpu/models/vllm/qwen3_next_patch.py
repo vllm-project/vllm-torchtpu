@@ -129,12 +129,21 @@ def all_gather_sharded_stream(
     num_tokens: int,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """All-gather a TP-sharded output and its sharded aux captures together."""
+    from vllm_torchtpu.distributed.subgroup_all_gather import (
+        maybe_subgroup_all_gather_dim0,
+    )
+
     if not aux_hidden_states:
-        hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-        return hidden_states.narrow(0, 0, num_tokens), []
+        gathered = maybe_subgroup_all_gather_dim0(hidden_states)
+        if gathered is None:
+            gathered = tensor_model_parallel_all_gather(hidden_states, 0)
+        return gathered.narrow(0, 0, num_tokens), []
     hidden_size = hidden_states.shape[-1]
     stacked = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
-    stacked = tensor_model_parallel_all_gather(stacked, 0)
+    gathered = maybe_subgroup_all_gather_dim0(stacked)
+    stacked = (
+        tensor_model_parallel_all_gather(stacked, 0) if gathered is None else gathered
+    )
     hidden_states, *aux = stacked.narrow(0, 0, num_tokens).split(hidden_size, dim=-1)
     return hidden_states, list(aux)
 

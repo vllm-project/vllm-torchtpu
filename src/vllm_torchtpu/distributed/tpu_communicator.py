@@ -104,6 +104,35 @@ class _Installed:
 
 
 _model_all_reduce: _Installed | None = None
+_pallas_3d_ar_op = None
+_pallas_3d_ar_ranks: tuple[int, ...] = ()
+_pallas_3d_ar_min_tokens: int = 257
+_pallas_3d_ar_max_tokens: int = 512
+_pallas_3d_ar_divisor: int = 64
+
+
+def set_pallas_3d_ar_op(
+    op,
+    ranks: Sequence[int] = (),
+    *,
+    min_tokens: int = 257,
+    max_tokens: int = 512,
+) -> None:
+    """Install (or clear with ``op=None``) the opt-in fused 3D bf16 all-reduce."""
+    global _pallas_3d_ar_op, _pallas_3d_ar_ranks
+    global _pallas_3d_ar_min_tokens, _pallas_3d_ar_max_tokens
+    global _pallas_3d_ar_divisor
+    if op is not None and int(min_tokens) >= int(max_tokens):
+        raise ValueError(
+            "TPU_PALLAS_3D_AR_MIN_TOKENS must be < TPU_PALLAS_3D_AR_MAX_TOKENS "
+            "so Dynamo keeps the token SymInt symbolic (e.g. 257..512 instead "
+            f"of 512..512; got min={min_tokens}, max={max_tokens})."
+        )
+    _pallas_3d_ar_op = op
+    _pallas_3d_ar_ranks = tuple(int(r) for r in ranks)
+    _pallas_3d_ar_min_tokens = int(min_tokens)
+    _pallas_3d_ar_max_tokens = int(max_tokens)
+    _pallas_3d_ar_divisor = max(8, len(_pallas_3d_ar_ranks) * 8)
 
 
 def install_model_all_reduce(
@@ -181,12 +210,31 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
+        if (
+            out is None
+            and _pallas_3d_ar_op is not None
+            and tuple(self.ranks) == _pallas_3d_ar_ranks
+            and input_.ndim == 2
+            and input_.dtype == torch.bfloat16
+            and input_.shape[1] % 128 == 0
+        ):
+            from vllm_torchtpu.compilation import shape_variants
+
+            if (
+                not torch.compiler.is_compiling()
+                or shape_variants.can_branch_on_token_count()
+            ) and (
+                _pallas_3d_ar_min_tokens <= input_.shape[0] <= _pallas_3d_ar_max_tokens
+                and input_.shape[0] % _pallas_3d_ar_divisor == 0
+            ):
+                out = _pallas_3d_ar_op(input_)
         return super().all_reduce(input_) if out is None else out
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
+        set_pallas_3d_ar_op(None)
         super().destroy()
 
     def dispatch_router_logits(

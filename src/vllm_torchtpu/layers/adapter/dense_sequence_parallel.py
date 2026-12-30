@@ -91,7 +91,14 @@ def all_gather_tokens(
     x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> torch.Tensor:
     """All-gathers token shards across TP ranks, preserving symbolic `num_tokens`."""
-    return tensor_model_parallel_all_gather(x_shard, 0).narrow(0, 0, num_tokens)
+    from vllm_torchtpu.distributed.subgroup_all_gather import (
+        maybe_subgroup_all_gather_dim0,
+    )
+
+    gathered = maybe_subgroup_all_gather_dim0(x_shard)
+    if gathered is None:
+        gathered = tensor_model_parallel_all_gather(x_shard, 0)
+    return gathered.narrow(0, 0, num_tokens)
 
 
 def apply_prequantized_fp8_linear(

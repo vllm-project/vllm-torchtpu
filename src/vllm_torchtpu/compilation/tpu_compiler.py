@@ -336,9 +336,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/dcp.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     "vllm_torchtpu/distributed/pallas_all_gather_3d.py",
+    "vllm_torchtpu/distributed/pallas_all_reduce_3d.py",
     "vllm_torchtpu/distributed/pallas_reduce_scatter_3d.py",
     "vllm_torchtpu/distributed/subgroup_all_gather.py",
     "vllm_torchtpu/distributed/subgroup_reduce_scatter.py",
+    "vllm_torchtpu/distributed/tpu_communicator.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
@@ -348,6 +350,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # branch, after the TP side's trace pinned cache_dir.
     "vllm_torchtpu/distributed/sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
+    "vllm_torchtpu/models/vllm/qwen3_5_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",

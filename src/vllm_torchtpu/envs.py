@@ -245,6 +245,19 @@ if TYPE_CHECKING:
     TPU_RS3D_SHDN_STREAM: bool = False
     TPU_RS3D_SHDN_RES_TILED: bool = False
     TPU_RS3D_SHDN_WEIGHT_DMA_PRIO: int = 0
+    TPU_ROUTING_MOE_UNREDUCED: bool = False
+    TPU_SUBGROUP_REDUCE_SCATTER: bool = False
+    TPU_SGRS_MODE: str = "default"
+    TPU_SGRS_COMPUTE_TYPE: str = "dense"
+    TPU_SGRS_MIN_TOKENS: int = -1
+    TPU_SUBGROUP_ALL_GATHER: bool = False
+    TPU_SUBGROUP_AG_MODE: str = "default"
+    TPU_RS3D_FUSE_SHARED_DOWN: bool = False
+    TPU_PALLAS_RS3D_FP8_HBM_INPUT: bool = False
+    TPU_PALLAS_RS3D_PURE_PREFILL_GUARD: bool = False
+    TPU_PALLAS_3D_AR: bool = False
+    TPU_PALLAS_3D_AR_MIN_TOKENS: int = 257
+    TPU_PALLAS_3D_AR_MAX_TOKENS: int = 512
 
 
 def env_with_choices(
@@ -1549,6 +1562,54 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RS3D_SHDN_WEIGHT_DMA_PRIO": env_nonnegative_int(
         "TPU_RS3D_SHDN_WEIGHT_DMA_PRIO", default=0
     ),
+    # Allow routing_moe to run unreduced inside TPU_ATTN_MOE_OVERLAP=1.
+    "TPU_ROUTING_MOE_UNREDUCED": env_bool("TPU_ROUTING_MOE_UNREDUCED", default=False),
+    # Opt-in subgroup dim-0 reduce-scatter for Qwen3.5 overlap unreduced mode.
+    "TPU_SUBGROUP_REDUCE_SCATTER": env_bool(
+        "TPU_SUBGROUP_REDUCE_SCATTER", default=False
+    ),
+    "TPU_SGRS_MODE": env_with_choices(
+        "TPU_SGRS_MODE",
+        "default",
+        [
+            "default",
+            "3color_bf16",
+            "a2a_int8_g128",
+            "a2a_fp8_g128",
+            "a2a_int8_e8m0_pallas",
+            "pallas_3d_bf16",
+        ],
+        case_sensitive=False,
+    ),
+    "TPU_SGRS_COMPUTE_TYPE": env_with_choices(
+        "TPU_SGRS_COMPUTE_TYPE",
+        "dense",
+        ["dense", "auto"],
+        case_sensitive=False,
+    ),
+    "TPU_SGRS_MIN_TOKENS": env_int("TPU_SGRS_MIN_TOKENS", default=-1),
+    # Opt-in subgroup dim-0 all-gather for Qwen3.5 overlap unreduced mode.
+    "TPU_SUBGROUP_ALL_GATHER": env_bool("TPU_SUBGROUP_ALL_GATHER", default=False),
+    "TPU_SUBGROUP_AG_MODE": env_with_choices(
+        "TPU_SUBGROUP_AG_MODE",
+        "default",
+        ["default", "pallas_3d"],
+        case_sensitive=False,
+    ),
+    # Opt-in fusion of shared_experts.down_proj into Pallas 3D reduce-scatter.
+    "TPU_RS3D_FUSE_SHARED_DOWN": env_bool("TPU_RS3D_FUSE_SHARED_DOWN", default=False),
+    # Opt-in pre-quantized HBM input handoff to Pallas 3D reduce-scatter.
+    "TPU_PALLAS_RS3D_FP8_HBM_INPUT": env_bool(
+        "TPU_PALLAS_RS3D_FP8_HBM_INPUT", default=False
+    ),
+    # Opt-in pure-prefill guard for scaled Pallas 3D reduce-scatter wire modes.
+    "TPU_PALLAS_RS3D_PURE_PREFILL_GUARD": env_bool(
+        "TPU_PALLAS_RS3D_PURE_PREFILL_GUARD", default=False
+    ),
+    # Opt-in fused 3D open-line bf16 all-reduce (RS + direct AG).
+    "TPU_PALLAS_3D_AR": env_bool("TPU_PALLAS_3D_AR", default=False),
+    "TPU_PALLAS_3D_AR_MIN_TOKENS": env_int("TPU_PALLAS_3D_AR_MIN_TOKENS", default=257),
+    "TPU_PALLAS_3D_AR_MAX_TOKENS": env_int("TPU_PALLAS_3D_AR_MAX_TOKENS", default=512),
 }
 
 

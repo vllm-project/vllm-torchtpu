@@ -900,6 +900,19 @@ class TpuPlatform(Platform):
         "TPU_RS3D_SHDN_STREAM",
         "TPU_RS3D_SHDN_RES_TILED",
         "TPU_RS3D_SHDN_WEIGHT_DMA_PRIO",
+        "TPU_ROUTING_MOE_UNREDUCED",
+        "TPU_SUBGROUP_REDUCE_SCATTER",
+        "TPU_SGRS_MODE",
+        "TPU_SGRS_COMPUTE_TYPE",
+        "TPU_SGRS_MIN_TOKENS",
+        "TPU_SUBGROUP_ALL_GATHER",
+        "TPU_SUBGROUP_AG_MODE",
+        "TPU_RS3D_FUSE_SHARED_DOWN",
+        "TPU_PALLAS_RS3D_FP8_HBM_INPUT",
+        "TPU_PALLAS_RS3D_PURE_PREFILL_GUARD",
+        "TPU_PALLAS_3D_AR",
+        "TPU_PALLAS_3D_AR_MIN_TOKENS",
+        "TPU_PALLAS_3D_AR_MAX_TOKENS",
     ]
 
     @classmethod
