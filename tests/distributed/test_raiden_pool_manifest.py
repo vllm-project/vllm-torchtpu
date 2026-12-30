@@ -34,26 +34,29 @@ from .raiden_test_utils import (
 
 
 def _fa_group(layer_names, *, block_size, num_kv_heads, head_size):
+    names = tuple(layer_names)
+    spec = types.SimpleNamespace(
+        block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
+    )
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
-        ),
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)
     )
 
 
 def _gdn_group(layer_names):
+    names = tuple(layer_names)
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names), kv_cache_spec=types.SimpleNamespace()
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, types.SimpleNamespace())
     )
 
 
 def _pooled_gdn_group(layer_names, *, shapes, dtypes, page_size_bytes):
+    names = tuple(layer_names)
+    spec = types.SimpleNamespace(
+        shapes=tuple(shapes), dtypes=tuple(dtypes), page_size_bytes=page_size_bytes
+    )
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            shapes=tuple(shapes), dtypes=tuple(dtypes), page_size_bytes=page_size_bytes
-        ),
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)
     )
 
 

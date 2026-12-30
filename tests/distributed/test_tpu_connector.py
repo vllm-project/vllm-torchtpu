@@ -2169,21 +2169,23 @@ def _synthetic_qwen35_materialization(*, tp_size: int, pcp_size: int = 1):
 
     fa_names = [name for name in named if "self_attn" in name]
     gdn_names = [name for name in named if "linear_attn" in name]
+    fa_spec = SimpleNamespace(block_size=8, num_kv_heads=fa_kv_heads, head_size=4)
     groups = (
         SimpleNamespace(
             layer_names=tuple(fa_names),
-            kv_cache_spec=SimpleNamespace(
-                block_size=8, num_kv_heads=fa_kv_heads, head_size=4
-            ),
+            kv_cache_specs=dict.fromkeys(fa_names, fa_spec),
         ),
         SimpleNamespace(
-            layer_names=tuple(gdn_names[:15]), kv_cache_spec=SimpleNamespace()
+            layer_names=tuple(gdn_names[:15]),
+            kv_cache_specs=dict.fromkeys(gdn_names[:15], SimpleNamespace()),
         ),
         SimpleNamespace(
-            layer_names=tuple(gdn_names[15:30]), kv_cache_spec=SimpleNamespace()
+            layer_names=tuple(gdn_names[15:30]),
+            kv_cache_specs=dict.fromkeys(gdn_names[15:30], SimpleNamespace()),
         ),
         SimpleNamespace(
-            layer_names=tuple(gdn_names[30:]), kv_cache_spec=SimpleNamespace()
+            layer_names=tuple(gdn_names[30:]),
+            kv_cache_specs=dict.fromkeys(gdn_names[30:], SimpleNamespace()),
         ),
     )
     return named, groups

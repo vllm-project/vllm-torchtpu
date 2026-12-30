@@ -50,16 +50,13 @@ the stock accounting, which charges blocks the runner never reads.
 
 ``check_runner_slot_groups`` guards the invariant this creates: a
 RunnerSlotMambaManager group has empty block-table rows, so its state must come
-from the runner's slot ids. (``RunnerSlotMambaSpec`` and
-``register_runner_slot_mamba_spec`` remain as deprecated symbol shims for
-external callers until removed in a follow-up.)
+from the runner's slot ids.
 
 Port of vllm-project/tpu-inference#3736.
 """
 
-import dataclasses
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -68,12 +65,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, ManagerConfig
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.kv_cache_compat import (
-    HAS_KV_CACHE_LAYER_CONFIG,
     KVCacheGroupEntry,
     KVCacheLayerEntry,
-    KVCacheSpecRegistry,
     get_manager_cls,
-    group_representative_spec,
     is_layer_config,
     replace_layer_manager_cls,
     unwrap_layer_spec,
@@ -84,36 +78,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
-
-
-@dataclasses.dataclass(frozen=True)
-class RunnerSlotMambaSpec(MambaSpec):
-    """A GDN, KDA, or Mamba-2/Mamba-3 spec whose slots the TPU runner assigns.
-
-    Registered by register_runner_slot_mamba_spec, not @register_kv_cache_spec:
-    a registration at import time would run before vLLM's built-in specs and
-    keep them from loading.
-    """
-
-    def max_memory_usage_bytes(self, vllm_config: "VllmConfig") -> int:
-        # On attention-free models every KV cache group is a Mamba group;
-        # returning 0 across all groups causes vLLM's
-        # get_max_concurrency_for_kv_cache_config to divide by zero. Keep the
-        # stock per-request memory so startup checks and concurrency reflect
-        # the compact slot pool; on hybrid models return 0 so capacity counts
-        # attention blocks only.
-        model_config = vllm_config.model_config
-        if model_config is not None and model_config.is_attention_free is True:
-            return cast(Any, super()).max_memory_usage_bytes(vllm_config)
-        return 0
-
-    def max_num_blocks_per_req(self, vllm_config: "VllmConfig", max_len: int) -> int:
-        # MambaSpec derives the block-table width from max_memory_usage_bytes,
-        # which is 0 on hybrid models. Keep the one column the stock spec has
-        # with prefix caching off and no speculative blocks (both enforced by
-        # the gate). The runner's attention metadata builds mamba groups with
-        # one block-table column.
-        return 1
 
 
 class RunnerSlotMambaManager(MambaManager):
@@ -260,19 +224,11 @@ def maybe_runner_slot_mamba_spec[T: KVCacheLayerEntry](
         return spec
     if is_layer_config(spec):
         return replace_layer_manager_cls(spec, RunnerSlotMambaManager)
-    return RunnerSlotMambaSpec(
-        **{
-            f.name: getattr(leaf_spec, f.name)
-            for f in dataclasses.fields(leaf_spec)
-            if f.init
-        }
-    )
+    return spec
 
 
 def _is_runner_slot_group(group: KVCacheGroupEntry) -> bool:
-    if HAS_KV_CACHE_LAYER_CONFIG:
-        return get_manager_cls(group) is RunnerSlotMambaManager
-    return isinstance(group_representative_spec(group), RunnerSlotMambaSpec)
+    return get_manager_cls(group) is RunnerSlotMambaManager
 
 
 def check_runner_slot_groups(
@@ -304,20 +260,3 @@ def check_runner_slot_groups(
             "and the slot-pool setup in initialize_kv_cache disagree; set "
             "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0 to work around it."
         )
-
-
-def register_runner_slot_mamba_spec() -> None:
-    """Maps RunnerSlotMambaSpec to RunnerSlotMambaManager in vLLM's registry.
-
-    Called from TpuPlatform.register_custom_kv_cache_specs, which vLLM runs
-    right after registering its built-in specs, in each process that looks a
-    manager up. Registering the same pair again is a no-op. On vLLM builds
-    with RFC #42449 part 2 (`KVCacheLayerConfig`), layers carry `ManagerConfig`
-    directly and no registry exists.
-    """
-    if KVCacheSpecRegistry is None:
-        return
-
-    KVCacheSpecRegistry.register(
-        RunnerSlotMambaSpec, RunnerSlotMambaManager, uniform_type_base_spec=MambaSpec
-    )

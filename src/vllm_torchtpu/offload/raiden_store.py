@@ -121,9 +121,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.core.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheLayerEntry,
-    SlidingWindowMLASpec,
     get_kernel_sliding_window,
     get_manager_cls,
     get_sliding_window,
@@ -479,10 +477,7 @@ def iter_leaf_kv_cache_specs(kv_cache_spec):
 
 def _is_mla_family_leaf(leaf: KVCacheLayerEntry) -> bool:
     """Return True if `leaf` is an MLA or sliding-window MLA cache entry."""
-    spec = unwrap_layer_spec(leaf)
-    if isinstance(spec, MLAAttentionSpec):
-        return True
-    return SlidingWindowMLASpec is not None and isinstance(spec, SlidingWindowMLASpec)
+    return isinstance(unwrap_layer_spec(leaf), MLAAttentionSpec)
 
 
 def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
@@ -2361,10 +2356,8 @@ def _iter_named_kv_leaves(
         if not is_full_attention_entry(group):
             continue
         for name, leaf in group_named_specs(group).items():
-            if (
-                isinstance(leaf, AttentionSpec)
-                and not isinstance(leaf, MLAAttentionSpec)
-                and (FullAttentionSpec is None or isinstance(leaf, FullAttentionSpec))
+            if isinstance(leaf, AttentionSpec) and not isinstance(
+                leaf, MLAAttentionSpec
             ):
                 yield name, leaf
 

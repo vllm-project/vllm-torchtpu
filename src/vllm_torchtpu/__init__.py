@@ -886,15 +886,9 @@ def _patch_vllm_offloading_config_build() -> None:
     """
     import sys
     from dataclasses import replace
-    from typing import Any
 
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         config as offloading_config_module,
-    )
-
-    from vllm_torchtpu.core.kv_cache_compat import (
-        HAS_KV_CACHE_LAYER_CONFIG,
-        group_representative_spec,
     )
 
     if getattr(offloading_config_module, "_tpu_offloading_config_patch", False):
@@ -936,17 +930,12 @@ def _patch_vllm_offloading_config_build() -> None:
         def logical_group(group):
             tokens_per_block = group.tokens_per_block * pcp
             kv_group = kv_cache_config.kv_cache_groups[group.group_id]
-            sw_target: Any = (
-                kv_group
-                if HAS_KV_CACHE_LAYER_CONFIG
-                else group_representative_spec(kv_group)
-            )
             return replace(
                 group,
                 tokens_per_block=tokens_per_block,
                 sliding_window_size_in_chunks=(
                     offloading_config_module.get_sliding_window_size_in_chunks(
-                        sw_target, tokens_per_block * blocks_per_chunk
+                        kv_group, tokens_per_block * blocks_per_chunk
                     )
                 ),
             )
@@ -1113,31 +1102,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         MambaSpec,
     )
 
-    from vllm_torchtpu.core.kv_cache_compat import (
-        HAS_KV_CACHE_LAYER_CONFIG,
-        FullAttentionSpec,
-        is_uniform_type_spec,
-        iter_leaf_specs,
-    )
+    from vllm_torchtpu.core.kv_cache_compat import iter_leaf_specs
 
-    if FullAttentionSpec is not None:
-
-        def full_attention_max_memory_usage_bytes(self, vllm_config):
-            # Specs describe physical, rank-local pages. Capacity admission and
-            # auto-fit run before the coordinator converts them to logical PCP
-            # pages, so account for context sharding here as well as for DCP.
-            parallel = vllm_config.parallel_config
-            cp_size = max(
-                parallel.prefill_context_parallel_size,
-                parallel.decode_context_parallel_size,
-            )
-            num_pages = cdiv(
-                vllm_config.model_config.max_model_len, self.block_size * cp_size
-            )
-            return num_pages * self.page_size_bytes
-
-        FullAttentionSpec.max_memory_usage_bytes = full_attention_max_memory_usage_bytes
-    elif not FullAttentionManager.__dict__.get("_tpu_pcp_max_alloc_patched", False):
+    if not FullAttentionManager.__dict__.get("_tpu_pcp_max_alloc_patched", False):
         # TODO: Remove once upstream FullAttentionManager
         # max_allocated_blocks_per_request accounts for
         # prefill_context_parallel_size.
@@ -1186,22 +1153,6 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         assert not (pcp > 1 and dcp > 1), (
             f"Concurrent PCP and DCP are not supported: got pcp={pcp}, dcp={dcp}."
         )
-        if is_uniform_type_spec(spec):
-            effective_specs = {
-                name: _with_effective_block_size(leaf, pcp, dcp)
-                for name, leaf in spec.kv_cache_specs.items()
-            }
-            effective_block_size = math.lcm(
-                *(leaf.block_size for leaf in effective_specs.values())
-            )
-            return cast(
-                KVCacheSpec,
-                replace(
-                    spec,
-                    block_size=effective_block_size,
-                    kv_cache_specs=effective_specs,
-                ),
-            )
         if isinstance(spec, AttentionSpec):
             # Attention KV cache is partitioned along the 1D Context Parallel (CP)
             # axis during prefill (PCP) or decode (DCP). Because PCP and DCP share
@@ -1218,44 +1169,37 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         return spec
 
     def _group_with_effective_block_size(group, pcp: int, dcp: int = 1):
-        if HAS_KV_CACHE_LAYER_CONFIG:
-            effective_specs = {
-                name: _with_effective_block_size(leaf, pcp, dcp)
-                for name, leaf in group.kv_cache_specs.items()
-            }
-            if effective_specs:
-                effective_block_size = math.lcm(
-                    *(leaf.block_size for leaf in effective_specs.values())
-                )
-            elif group.distinct_specs:
-                effective_block_size = math.lcm(
-                    *(
-                        _with_effective_block_size(leaf, pcp, dcp).block_size
-                        for leaf in group.distinct_specs
-                    )
-                )
-            else:
-                scale = max(pcp, dcp) if group.dcp_sharded else pcp
-                effective_block_size = group.block_size * scale
-            effective_unprojected = tuple(
-                _with_effective_block_size(leaf, pcp, dcp)
-                for leaf in group.unprojected_specs
+        effective_specs = {
+            name: _with_effective_block_size(leaf, pcp, dcp)
+            for name, leaf in group.kv_cache_specs.items()
+        }
+        if effective_specs:
+            effective_block_size = math.lcm(
+                *(leaf.block_size for leaf in effective_specs.values())
             )
-            return replace(
-                group,
-                kv_cache_specs=effective_specs,
-                block_size=effective_block_size,
-                unprojected_specs=effective_unprojected,
+        elif group.distinct_specs:
+            effective_block_size = math.lcm(
+                *(
+                    _with_effective_block_size(leaf, pcp, dcp).block_size
+                    for leaf in group.distinct_specs
+                )
             )
+        else:
+            scale = max(pcp, dcp) if group.dcp_sharded else pcp
+            effective_block_size = group.block_size * scale
+        effective_unprojected = tuple(
+            _with_effective_block_size(leaf, pcp, dcp)
+            for leaf in group.unprojected_specs
+        )
         return replace(
             group,
-            kv_cache_spec=_with_effective_block_size(group.kv_cache_spec, pcp, dcp),
+            kv_cache_specs=effective_specs,
+            block_size=effective_block_size,
+            unprojected_specs=effective_unprojected,
         )
 
     def _effective_block_size(group, pcp: int, dcp: int = 1) -> int:
-        if HAS_KV_CACHE_LAYER_CONFIG:
-            return _group_with_effective_block_size(group, pcp, dcp).block_size
-        return _with_effective_block_size(group.kv_cache_spec, pcp, dcp).block_size
+        return _group_with_effective_block_size(group, pcp, dcp).block_size
 
     def resolve_kv_cache_block_sizes(kv_cache_config, vllm_config):
         cache_config = vllm_config.cache_config
@@ -1378,10 +1322,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 # Preserve cross-worker `needs_kv_cache_zeroing`: dataclasses.replace
                 # re-runs `__post_init__`, which inspects only local `kv_cache_specs`
                 # and would reset it on projected PP stages without local Mamba layers.
-                if HAS_KV_CACHE_LAYER_CONFIG:
-                    new_kv_cache_config.needs_kv_cache_zeroing = (
-                        kv_cache_config.needs_kv_cache_zeroing
-                    )
+                new_kv_cache_config.needs_kv_cache_zeroing = (
+                    kv_cache_config.needs_kv_cache_zeroing
+                )
                 factory_args["kv_cache_config"] = new_kv_cache_config
                 if "pcp_world_size" in factory_args:
                     factory_args["pcp_world_size"] = 1
@@ -1507,11 +1450,7 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     """
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    from vllm_torchtpu.core.kv_cache_compat import (
-        HAS_KV_CACHE_LAYER_CONFIG,
-        get_manager_cls,
-        iter_leaf_specs,
-    )
+    from vllm_torchtpu.core.kv_cache_compat import get_manager_cls
 
     cache_config = vllm_config.cache_config
     parallel_config = vllm_config.parallel_config
@@ -1534,13 +1473,8 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     # Only layers managed by FullAttentionManager (full attention and MLA,
     # incl. the DSA indexer cache), which implements fine-grained lookup and
     # partial-hit CoW. SWA / R-SWA / chunked-local / mamba are excluded.
-    if HAS_KV_CACHE_LAYER_CONFIG:
-        if get_manager_cls(groups[0]) is not FullAttentionManager:
-            return None
-    else:
-        leaves = iter_leaf_specs(groups[0])
-        if not all(get_manager_cls(leaf) is FullAttentionManager for leaf in leaves):
-            return None
+    if get_manager_cls(groups[0]) is not FullAttentionManager:
+        return None
     logical_block = cache_config.block_size * dcp
     if unit >= logical_block:
         return None
@@ -1577,8 +1511,6 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     import sys
 
     from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
-
-    from vllm_torchtpu.core.kv_cache_compat import HAS_KV_CACHE_LAYER_CONFIG
 
     # (1) Block-size resolution. Wrap whatever is installed (the hybrid PCP
     # wrapper runs first in the registry) and republish the direct-name
@@ -1657,7 +1589,6 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         del init_args["self"]
         kv_cache_config = init_args["kv_cache_config"]
         hash_block_size = init_args["hash_block_size"]
-        num_prefill_lookahead = init_args.get("num_prefill_lookahead", 0)
         # vLLM v0.35 passes no pcp_world_size; _dcp_fine_prefix_match_unit
         # already keeps hash == block under PCP, so `fine` stays False there.
         fine = (
@@ -1676,15 +1607,8 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         base_init(self, **init_args)
         manager = self.single_type_managers[0]
         group0 = kv_cache_config.kv_cache_groups[0]
-        if HAS_KV_CACHE_LAYER_CONFIG:
-            # vLLM v0.35 keeps no EAGLE trailing-block drop: lookahead block
-            # hashes (num_hash_lookahead_tokens) cover the drafter's tokens.
-            self.group_block_size = group0.block_size
-            self.manager_config = group0.manager_config
-        else:
-            self.kv_cache_spec = group0.kv_cache_spec
-            self.pcp_world_size = init_args["pcp_world_size"]
-            manager.use_eagle = 0 in self.drop_eagle_group_ids
+        self.group_block_size = group0.block_size
+        self.manager_config = group0.manager_config
         self.dcp_world_size = manager.dcp_world_size
         self.block_size = manager.block_size
         self.hash_block_size = hash_block_size
@@ -1698,18 +1622,6 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                 f"prefix_match_unit={hash_block_size} must divide the DCP "
                 f"manager block size {self.block_size}."
             )
-        # On v0.34 (without KVCacheLayerConfig), EAGLE/MTP drops one hash unit
-        # (not a whole block) from each hit; it must still cover the
-        # multi-module prefill lookahead.
-        if (
-            not HAS_KV_CACHE_LAYER_CONFIG
-            and self.drop_eagle_group_ids
-            and hash_block_size < num_prefill_lookahead
-        ):
-            raise ValueError(
-                f"prefix_match_unit={hash_block_size} must be >= "
-                f"num_speculative_tokens={num_prefill_lookahead}."
-            )
         self.enable_partial_hash_hits = True
         # Lets cache_blocks' reachability mask and the partial-tail entry use
         # hash-unit boundaries.
@@ -1720,39 +1632,24 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         self, block_hashes, max_cache_hit_length, num_request_tokens=None
     ):
         if not self.enable_partial_hash_hits:
-            if HAS_KV_CACHE_LAYER_CONFIG:
-                return original_find(
-                    self, block_hashes, max_cache_hit_length, num_request_tokens
-                )
-            return original_find(self, block_hashes, max_cache_hit_length)
+            return original_find(
+                self, block_hashes, max_cache_hit_length, num_request_tokens
+            )
         # Same as upstream but aligned to the hash unit, which switches
         # FullAttentionManager to its fine-grained probe; a hit ending inside
         # a block is then CoW-copied by the manager on allocation.
         manager = self.single_type_managers[0]
-        if HAS_KV_CACHE_LAYER_CONFIG:
-            hit_blocks, hit_length = manager.find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
-                kv_cache_group_ids=[0],
-                block_pool=self.block_pool,
-                block_size=self.group_block_size,
-                manager_config=self.manager_config,
-                alignment_tokens=self.hash_block_size,
-                dcp_world_size=self.dcp_world_size,
-                num_request_tokens=num_request_tokens,
-            )
-        else:
-            hit_blocks, hit_length = manager.find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
-                kv_cache_group_ids=[0],
-                block_pool=self.block_pool,
-                kv_cache_spec=self.kv_cache_spec,
-                drop_eagle_block=0 in self.drop_eagle_group_ids,
-                alignment_tokens=self.hash_block_size,
-                dcp_world_size=self.dcp_world_size,
-                pcp_world_size=self.pcp_world_size,
-            )
+        hit_blocks, hit_length = manager.find_longest_cache_hit(
+            block_hashes=block_hashes,
+            max_length=max_cache_hit_length,
+            kv_cache_group_ids=[0],
+            block_pool=self.block_pool,
+            block_size=self.group_block_size,
+            manager_config=self.manager_config,
+            alignment_tokens=self.hash_block_size,
+            dcp_world_size=self.dcp_world_size,
+            num_request_tokens=num_request_tokens,
+        )
         return hit_blocks, hit_length, 0
 
     cls.__init__ = __init__

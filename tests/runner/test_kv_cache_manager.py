@@ -713,7 +713,7 @@ def test_unified_kv_cache_binds_page_runs_with_the_flag(monkeypatch, page_runs):
     runner.input_batch = SimpleNamespace(
         block_table=[SimpleNamespace(get_cpu_tensor=lambda: runner.block_table_cpu)]
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     page = spec.page_size_bytes
@@ -727,7 +727,11 @@ def test_unified_kv_cache_binds_page_runs_with_the_flag(monkeypatch, page_runs):
                 block_stride=page,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(spec)}
+            )
+        ],
     )
     pool = torch.zeros((4, page), dtype=torch.uint8)
     materialized = MaterializedKVCache(kv_caches={"attn.0": pool}, raw_tensors=[pool])

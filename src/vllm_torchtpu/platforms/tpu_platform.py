@@ -2021,21 +2021,6 @@ class TpuPlatform(Platform):
         return True
 
     @classmethod
-    def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the managers are only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
-        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
-        from vllm_torchtpu.core.mamba_checkpoint_retention import (
-            register_retained_checkpoint_mamba_spec,
-        )
-        from vllm_torchtpu.core.runner_slot_mamba import (
-            register_runner_slot_mamba_spec,
-        )
-
-        register_runner_slot_mamba_spec()
-        register_retained_checkpoint_mamba_spec()
-
-    @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
         # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
         # upstream vLLM supports configurable GCD uniform-page group sizing.

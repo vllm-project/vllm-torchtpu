@@ -97,17 +97,21 @@ def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16"):
     groups = [
         types.SimpleNamespace(
             layer_names=[state_layer],
-            kv_cache_spec=types.SimpleNamespace(
-                shapes=state_shape,
-                dtypes=("torch.float32", "torch.float32"),
-                page_size_bytes=rows * 2560,
-            ),
+            kv_cache_specs={
+                state_layer: types.SimpleNamespace(
+                    shapes=state_shape,
+                    dtypes=("torch.float32", "torch.float32"),
+                    page_size_bytes=rows * 2560,
+                )
+            },
         ),
         types.SimpleNamespace(
             layer_names=[fa_layer],
-            kv_cache_spec=types.SimpleNamespace(
-                block_size=rows * packing, page_size_bytes=rows * 2560
-            ),
+            kv_cache_specs={
+                fa_layer: types.SimpleNamespace(
+                    block_size=rows * packing, page_size_bytes=rows * 2560
+                )
+            },
         ),
     ]
     return rpm.build_kimi_k3_pool_manifest(
@@ -343,12 +347,15 @@ def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
     groups = (
         types.SimpleNamespace(
             layer_names=(fa_name,),
-            kv_cache_spec=types.SimpleNamespace(
-                block_size=8192, num_kv_heads=num_kv_heads, head_size=256
-            ),
+            kv_cache_specs={
+                fa_name: types.SimpleNamespace(
+                    block_size=8192, num_kv_heads=num_kv_heads, head_size=256
+                )
+            },
         ),
         types.SimpleNamespace(
-            layer_names=(gdn_name,), kv_cache_spec=types.SimpleNamespace()
+            layer_names=(gdn_name,),
+            kv_cache_specs={gdn_name: types.SimpleNamespace()},
         ),
     )
     return builder(

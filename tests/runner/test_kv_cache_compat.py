@@ -13,7 +13,6 @@
 # limitations under the License.
 import pickle
 from collections.abc import Mapping
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -35,7 +34,6 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     RunnerSlotMambaManager,
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
-    register_runner_slot_mamba_spec,
 )
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
@@ -49,8 +47,6 @@ def _make_kv_cache_group(
     entry_or_specs: kcc.KVCacheLayerEntry | Mapping[str, kcc.KVCacheLayerEntry],
     **kwargs: Any,
 ) -> kcc.KVCacheGroupEntry:
-    assert kcc.HAS_KV_CACHE_LAYER_CONFIG
-    assert kcc.KVCacheGroup is not None
     if isinstance(entry_or_specs, Mapping):
         first = next(iter(entry_or_specs.values()))
         if kcc.is_layer_config(first):
@@ -196,22 +192,6 @@ def test_group_max_num_blocks_per_req_dispatches_layer_config():
     assert kcc.group_max_num_blocks_per_req(ring, dummy_vcfg, 1024) == 1
 
 
-def test_sliding_window_params_rejects_unsupported_non_default(monkeypatch):
-    if not kcc.HAS_KV_CACHE_LAYER_CONFIG:
-        return
-
-    @dataclass(frozen=True)
-    class _MinimalParams:
-        sliding_window: int
-
-    monkeypatch.setattr(_managers.SlidingWindowManager, "Params", _MinimalParams)
-    with pytest.raises(TypeError, match="rebuilt_by_replay"):
-        kcc._sliding_window_manager_params(sliding_window=128, rebuilt_by_replay=True)
-    assert kcc._sliding_window_manager_params(sliding_window=128) == {
-        "sliding_window": 128
-    }
-
-
 def test_normalizer_and_pooling_cap_preserve_policy():
     fa = kcc.make_full_attention_entry(
         block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
@@ -298,7 +278,7 @@ def test_group_page_sizes_and_raiden_helpers(monkeypatch):
     assert raiden_store.has_multi_shapes_kv_caches() is True
 
 
-def test_runner_slot_mamba_dual_api():
+def test_runner_slot_mamba_layer_config():
     assert (
         kcc.get_manager_cls(
             kcc.make_full_attention_entry(
@@ -307,17 +287,13 @@ def test_runner_slot_mamba_dual_api():
         )
         is _managers.FullAttentionManager
     )
-    register_runner_slot_mamba_spec()
     mamba_spec = MambaSpec(
         shapes=((4, 16), (4, 16, 16)),
         dtypes=(torch.float32, torch.float32),
         block_size=16,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
-    if kcc.HAS_KV_CACHE_LAYER_CONFIG:
-        entry = _managers.MambaManager.layer_config(mamba_spec)
-    else:
-        entry = mamba_spec
+    entry = _managers.MambaManager.layer_config(mamba_spec)
     dummy_vcfg = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         speculative_config=None,
@@ -376,24 +352,21 @@ def test_can_layers_share_block_table_wraps_mamba_and_mixed_entries():
     )
     assert kcc.can_layers_share_block_table({"m0": mamba_a, "m1": mamba_a}) is True
     assert kcc.can_layers_share_block_table({"m0": mamba_a, "m1": mamba_b}) is False
-    if kcc.HAS_KV_CACHE_LAYER_CONFIG:
-        wrapped_a = _managers.MambaManager.layer_config(mamba_a)
-        assert (
-            kcc.can_layers_share_block_table({"m0": wrapped_a, "m1": mamba_a}) is True
-        )
-        offload_cfg = kcc._GroupOffloadConfig(
-            group_idx=0,
-            tokens_per_block=16,
-            tokens_per_chunk=16,
-            hashes_per_chunk=1,
-            kv_event_group_spec=None,
-            sliding_window_size_in_chunks=None,
-            block_size=16,
-            manager_config=_managers.FullAttentionManager.config(),
-        )
-        assert kcc.is_exact_full_attention_entry(offload_cfg) is False
-        with pytest.raises(TypeError, match="GroupOffloadConfig"):
-            kcc._representative_leaf_spec(offload_cfg)
+    wrapped_a = _managers.MambaManager.layer_config(mamba_a)
+    assert kcc.can_layers_share_block_table({"m0": wrapped_a, "m1": mamba_a}) is True
+    offload_cfg = kcc._GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=16,
+        tokens_per_chunk=16,
+        hashes_per_chunk=1,
+        kv_event_group_spec=None,
+        sliding_window_size_in_chunks=None,
+        block_size=16,
+        manager_config=_managers.FullAttentionManager.config(),
+    )
+    assert kcc.is_exact_full_attention_entry(offload_cfg) is False
+    with pytest.raises(TypeError, match="GroupOffloadConfig"):
+        kcc._representative_leaf_spec(offload_cfg)
 
 
 def test_make_full_attention_entry_preserves_kernel_sliding_window():

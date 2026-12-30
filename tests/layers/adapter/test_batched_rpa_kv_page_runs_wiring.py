@@ -168,44 +168,34 @@ def _binding(
     pool_shape=(_NUM_BLOCKS * _RUNS, 1),
     bm_layout=None,
     mamba=False,
-    encoder_only=False,
 ):
     """`bind()` runs `bind_kv_page_runs` on one attention group of `impls`
-    (none if empty), after a GDN group when `mamba` is set and an
-    encoder-only attention group when `encoder_only` is set."""
-    from vllm.v1.kv_cache_interface import (
-        EncoderOnlyAttentionSpec,
-        FullAttentionSpec,
-        MambaSpec,
+    (none if empty), after a GDN group when `mamba` is set."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
     )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
     groups, tables, kernel_pages, caches = [], [], {}, {}
     if mamba:
         # State tensors per layer, and a table of whole manager blocks.
         gdn = "model.layers.0.linear_attn"
         spec = MambaSpec(block_size=_BLOCK, shapes=((4, 64),), dtypes=(torch.float32,))
-        groups.append(SimpleNamespace(kv_cache_spec=spec, layer_names=[gdn]))
+        groups.append(KVCacheGroup.from_layers({gdn: MambaManager.layer_config(spec)}))
         tables.append(_block_table(kernel_block_size=_BLOCK))
         kernel_pages[0] = _BLOCK
         caches[gdn] = [torch.empty((_NUM_BLOCKS, 4, 64))]
-    if encoder_only:
-        # As the KV cache materializer builds it: neither a kernel page size
-        # nor a pool for the group's layers.
-        spec = EncoderOnlyAttentionSpec(
-            block_size=_BLOCK, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
-        )
-        groups.append(
-            SimpleNamespace(
-                kv_cache_spec=spec, layer_names=["model.layers.1.encoder_attn"]
-            )
-        )
-        tables.append(_block_table())
     if impls:
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=_BLOCK, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
         )
         kernel_pages[len(groups)] = _PAGE
-        groups.append(SimpleNamespace(kv_cache_spec=spec, layer_names=list(impls)))
+        groups.append(
+            KVCacheGroup.from_layers(
+                dict.fromkeys(impls, FullAttentionManager.layer_config(spec))
+            )
+        )
         tables.append(_block_table())
         caches.update(dict.fromkeys(impls, torch.empty(pool_shape, dtype=torch.uint8)))
     rebuilt = []
@@ -246,22 +236,6 @@ def test_binding_skips_mamba_groups(monkeypatch):
     assert rebuilt == [True]
     # Without attention groups there is nothing to copy runs for.
     bind, rebuilt = _binding(monkeypatch, {}, mamba=True)
-    with pytest.raises(NotImplementedError, match="no attention layer"):
-        bind()
-    assert not rebuilt
-
-
-def test_binding_skips_encoder_only_groups(monkeypatch):
-    # Encoder-only layers keep no KV cache, so they have no pages to copy in
-    # runs.
-    impl = _batched_impl()
-    bind, rebuilt = _binding(
-        monkeypatch, {"model.layers.3.attn": impl}, mamba=True, encoder_only=True
-    )
-    bind()
-    assert impl.kv_run_pages == _RUNS
-    assert rebuilt == [True]
-    bind, rebuilt = _binding(monkeypatch, {}, encoder_only=True)
     with pytest.raises(NotImplementedError, match="no attention layer"):
         bind()
     assert not rebuilt

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -25,13 +25,9 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     DeepseekV4SWACache,
 )
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
-from vllm_torchtpu.core.kv_cache_compat import (
-    KVCacheLayerEntry,
-    make_sliding_window_mla_entry,
-    unwrap_layer_spec,
-)
+from vllm_torchtpu.core.kv_cache_compat import make_sliding_window_mla_entry
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla import (
     mla_ragged_paged_attention,
 )
@@ -334,7 +330,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             return block_size
         return min(block_size, window_size)
 
-    def _build_swa_entry(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Update self.block_size so the returned spec and the Pallas kernel's
         # logical_page_size in attention.py agree on the final runtime block size.
         self.block_size = self._swa_block_size(
@@ -351,9 +347,3 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             cache_dtype_str=self.cache_config.cache_dtype,
             alignment=None,
         )
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        return cast(KVCacheLayerConfig, self._build_swa_entry(vllm_config))
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return unwrap_layer_spec(self._build_swa_entry(vllm_config))
