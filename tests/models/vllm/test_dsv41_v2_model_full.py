@@ -1571,6 +1571,9 @@ class TestModelInitAndWeights:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
             ),
             patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
+            ),
+            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
             ),
             patch(
@@ -1610,6 +1613,9 @@ class TestModelInitAndWeights:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
             ),
             patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
+            ),
+            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
             ),
             patch(
@@ -1644,6 +1650,9 @@ class TestModelInitAndWeights:
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
@@ -1692,6 +1701,9 @@ class TestModelInitAndWeights:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
             ),
             patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
+            ),
+            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
             ),
             patch(
@@ -1733,6 +1745,9 @@ class TestModelInitAndWeights:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
             ),
             patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
+            ),
+            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
             ),
             patch(
@@ -1766,6 +1781,9 @@ class TestModelInitAndWeights:
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"
@@ -1809,6 +1827,9 @@ class TestModelInitAndWeights:
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_flat_collapse"
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate"
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_paged_attention"

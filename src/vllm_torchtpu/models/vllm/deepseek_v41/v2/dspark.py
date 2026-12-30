@@ -50,7 +50,7 @@ from .attention import (
 )
 from .attention_kernels import initialize_paged_attention
 from .cache import initialize_cache_ops
-from .engram import Engram, NgramHashState
+from .engram import Engram, NgramHashState, initialize_engram_gate
 from .model import DeepseekV41DecoderLayer
 from .ops import compact_rope_caches, device_hooks
 
@@ -139,6 +139,7 @@ class DSparkDeepseekV41Model(nn.Module):
         initialize_cache_ops()
         initialize_delayed_mhc()
         initialize_mhc_post()
+        initialize_engram_gate()
         from .dspark_sampling import initialize_collapse
 
         self._boundary_collapse = initialize_collapse()

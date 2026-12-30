@@ -924,6 +924,7 @@ class TestV2Engram:
             "_load_local_rows",
             "_unpack_bytes",
             "dequant_fp8_rows",
+            "initialize_engram_gate",
             "register_row_slice",
             "upstream",
         }

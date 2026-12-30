@@ -17,6 +17,7 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
         deepseek_v41_mhc_op,
     )
+    from vllm_torchtpu.models.vllm.deepseek_v41.common import engram
     from vllm_torchtpu.models.vllm.deepseek_v41.common.mhc import (
         initialize_delayed_mhc,
         initialize_mhc_post,
@@ -51,6 +52,7 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
         initialize_mhc_post()
         attention_kernels.initialize_paged_attention()
         indexer_fp8.initialize_fp8_indexer()
+        engram.initialize_engram_gate()
         assert all(
             operation is not None
             for operation in (
@@ -62,6 +64,8 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
                 indexer_fp8._select_op,
                 indexer_fp8._prepare_op,
                 indexer_fp8._prepared_select_op,
+                engram._gate_op,
+                engram._unmasked_gate_op,
             )
         )
         # Re-entering initialization must retain the already registered ops.

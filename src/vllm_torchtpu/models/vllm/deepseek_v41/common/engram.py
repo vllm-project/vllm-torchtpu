@@ -24,6 +24,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.deepseek_v41.engram_gate import engram_gate
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
 from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
 from vllm_torchtpu.layers.adapter.upstream_bindings import (
@@ -596,6 +597,116 @@ def _fused_prep_op():
         )
         _FUSED_PREP_OP = op
     return _FUSED_PREP_OP
+
+
+_gate_op = None
+_unmasked_gate_op = None
+
+
+def initialize_engram_gate() -> None:
+    """Register the ops behind ``gated_residual``; models that use it call this."""
+    global _gate_op, _unmasked_gate_op
+    if _gate_op is not None:
+        return
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        get_pallas_op_mesh,
+    )
+
+    def masked(
+        hidden: jax.Array,
+        kv: jax.Array,
+        q_weight: jax.Array,
+        k_weight: jax.Array,
+        token_mask: jax.Array,
+        eps: float,
+        clamp: float,
+    ) -> jax.Array:
+        return engram_gate(
+            hidden, kv, q_weight, k_weight, token_mask, eps=eps, clamp=clamp
+        )
+
+    def unmasked(
+        hidden: jax.Array,
+        kv: jax.Array,
+        q_weight: jax.Array,
+        k_weight: jax.Array,
+        eps: float,
+        clamp: float,
+    ) -> jax.Array:
+        return engram_gate(hidden, kv, q_weight, k_weight, eps=eps, clamp=clamp)
+
+    # The fakes tie every row count to the hidden rows: a mask sized by an
+    # int graph input is otherwise a free symbol to the static compile.
+    def fake(hidden, kv, q_weight, k_weight, *rest):
+        torch._check(kv.shape[0] == hidden.shape[0])
+        return torch.empty_like(hidden)
+
+    def fake_masked(hidden, kv, q_weight, k_weight, token_mask, *rest):
+        torch._check(token_mask.shape[0] == hidden.shape[0])
+        return fake(hidden, kv, q_weight, k_weight)
+
+    _gate_op = pallas.jax_op(
+        "pallas::dsv41_engram_gate",
+        masked,
+        mesh=get_pallas_op_mesh(),
+        input_partition_specs=cast(
+            tuple[tuple[str, ...], ...], (P(),) * 5 + (None,) * 2
+        ),
+    )
+    _gate_op.register_fake(fake_masked)
+    _unmasked_gate_op = pallas.jax_op(
+        "pallas::dsv41_engram_gate_unmasked",
+        unmasked,
+        mesh=get_pallas_op_mesh(),
+        input_partition_specs=cast(
+            tuple[tuple[str, ...], ...], (P(),) * 4 + (None,) * 2
+        ),
+    )
+    _unmasked_gate_op.register_fake(fake)
+
+
+def gated_residual(
+    hidden_states: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    eps: float,
+    clamp: float,
+) -> torch.Tensor:
+    """``Engram.forward`` after ``wkv``: the residual streams [T, H, D] plus
+    each stream's gated value, from ``kv`` [T, (H + 1) * D] (H keys, then the
+    value).
+
+    On TPU this is one Pallas pass over the flat rows (``engram_gate``)
+    instead of XLA's FP32 passes over a ``[T, H, D]`` relayout; other devices
+    run the module's torch ops.
+    """
+    if hidden_states.device.type == "tpu":
+        assert _gate_op is not None and _unmasked_gate_op is not None, (
+            "initialize_engram_gate() first"
+        )
+        flat = hidden_states.flatten(1)
+        if token_mask is None:
+            out = _unmasked_gate_op(flat, kv, q_weight, k_weight, eps, clamp)
+        else:
+            out = _gate_op(flat, kv, q_weight, k_weight, token_mask, eps, clamp)
+        return out.view_as(hidden_states)
+    heads, dim = q_weight.shape
+    keys = kv[:, : heads * dim].unflatten(-1, (heads, dim)).float()
+    values = kv[:, heads * dim :].float()
+    hidden = hidden_states.float()
+    dot = (hidden * q_weight * k_weight * keys).sum(-1)
+    dot *= torch.rsqrt(hidden.square().mean(-1) + eps)
+    dot *= torch.rsqrt(keys.square().mean(-1) + eps) * dim**-0.5
+    gate_input = dot.abs().clamp(min=clamp).sqrt()
+    gate = torch.where(dot < 0, -gate_input, gate_input).sigmoid()
+    if token_mask is not None:
+        gate = gate * token_mask[:, None]
+    return (hidden + gate[:, :, None] * values[:, None, :]).to(hidden_states.dtype)
 
 
 def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -1478,18 +1589,12 @@ class Engram(upstream.Engram):
         else:
             embedded = self.embed(hash_ids)
         kv = self._project_kv(embedded.flatten(-2))
-        keys = (
-            kv[:, : self.hc_mult * self.dim]
-            .unflatten(-1, (self.hc_mult, self.dim))
-            .float()
+        return gated_residual(
+            hidden_states,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            token_mask,
+            self.eps,
+            self.clamp_value,
         )
-        values = kv[:, self.hc_mult * self.dim :].float()
-        hidden = hidden_states.float()
-        dot = (hidden * self.q_weight * self.k_weight * keys).sum(-1)
-        dot *= torch.rsqrt(hidden.square().mean(-1) + self.eps)
-        dot *= torch.rsqrt(keys.square().mean(-1) + self.eps) * self.dim**-0.5
-        gate_input = dot.abs().clamp(min=self.clamp_value).sqrt()
-        gate = torch.where(dot < 0, -gate_input, gate_input).sigmoid()
-        if token_mask is not None:
-            gate = gate * token_mask[:, None]
-        return (hidden + gate[:, :, None] * values[:, None, :]).to(hidden_states.dtype)
