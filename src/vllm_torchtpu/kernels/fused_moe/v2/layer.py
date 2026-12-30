@@ -26,6 +26,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.fused_moe.v2.chunk_join import write_rows
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
     supports_direct_all_gather,
@@ -1508,19 +1509,19 @@ def fused_ep_moe_v2(
         else:
             if dispatch_chunks > 1:
                 # Each chunk's gather is copied into its rows of one buffer as
-                # it lands, the last one's in compute_local. The buffer is
-                # never initialized (every row is written), and a concatenate
+                # it lands, on the SparseCore; the last one's, which the
+                # kernel waits for, in compute_local. The buffer is never
+                # initialized (every row is written), and a concatenate
                 # instead would be one more copy of all of them after the last
                 # gather.
                 q_g = _unwritten(
                     (ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype, q_l[0]
                 )
                 for c, q in enumerate(q_l[:-1]):
-                    q_g = lax.dynamic_update_slice_in_dim(
+                    q_g = write_rows(
                         q_g,
                         lax.all_gather(q, ax, axis=0, tiled=True),
                         c * ep * chunk_rows,
-                        0,
                     )
                 q_tail = lax.all_gather(q_l[-1], ax, axis=0, tiled=True)
             else:
