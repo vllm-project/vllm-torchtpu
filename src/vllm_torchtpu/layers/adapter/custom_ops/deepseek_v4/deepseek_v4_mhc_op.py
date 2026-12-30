@@ -184,6 +184,7 @@ def _mhc_fused_gated_jax(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     norm_eps: float,
+    operands_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The whole seam (post, pre, gates, RMSNorm) as one kernel."""
     return fused_post_pre_kernel.mhc_fused_post_pre_gated(
@@ -202,6 +203,7 @@ def _mhc_fused_gated_jax(
         hc_post_mult_value,
         sinkhorn_repeat,
         norm_eps,
+        operands_in_hbm=operands_in_hbm,
     )
 
 
@@ -478,13 +480,19 @@ def _mhc_pre_gated_op(*consts: Any):
     return op
 
 
-def _mhc_fused_gated_op(*consts: Any):
+def _mhc_fused_gated_op(*consts: Any, operands_in_hbm: bool = False):
     op_name = "pallas::deepseek_v4_mhc_fused_gated_v1" + _gated_suffix(*consts)
+    if operands_in_hbm:
+        op_name += "_hbm"
     op = _mhc_op_cache.get(op_name)
     if op is None:
         op = pallas.jax_op(
             op_name,
-            functools.partial(_mhc_fused_gated_jax, **_gated_kwargs(*consts)),
+            functools.partial(
+                _mhc_fused_gated_jax,
+                **_gated_kwargs(*consts),
+                operands_in_hbm=operands_in_hbm,
+            ),
             mesh=get_pallas_op_mesh(),
             input_partition_specs=(
                 P(ATTN_DATA_AXIS, None),  # x
@@ -542,9 +550,12 @@ def get_mhc_gated_ops(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     norm_eps: float,
+    *,
+    operands_in_hbm: bool = False,
 ) -> MHCGatedOps:
     """Build (or fetch) the gated mHC ops; same outside-the-trace
-    requirement as ``get_mhc_ops``."""
+    requirement as ``get_mhc_ops``. ``operands_in_hbm`` is the fused seam's
+    flag of that name (``fused_post_pre_kernel.fused_post_pre_gated``)."""
     consts = (
         rms_eps,
         hc_pre_eps,
@@ -555,6 +566,6 @@ def get_mhc_gated_ops(
     )
     return MHCGatedOps(
         pre=_mhc_pre_gated_op(*consts),
-        fused=_mhc_fused_gated_op(*consts),
+        fused=_mhc_fused_gated_op(*consts, operands_in_hbm=operands_in_hbm),
         post=get_mhc_post_op(),
     )

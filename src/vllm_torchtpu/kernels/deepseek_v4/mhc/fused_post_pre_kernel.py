@@ -399,6 +399,7 @@ def mhc_fused_post_pre(
         "norm_eps",
         "token_block_size",
         "vmem_limit_bytes",
+        "operands_in_hbm",
     ),
 )
 def fused_post_pre_gated(
@@ -420,6 +421,7 @@ def fused_post_pre_gated(
     *,
     token_block_size: int = 256,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    operands_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The whole mHC seam as one Pallas kernel, with no XLA ops around it.
 
@@ -440,6 +442,10 @@ def fused_post_pre_gated(
             is paid once per block, so prefill takes the largest block that
             fits (256: 1075 vs 1483 us for two seams at 8192 tokens on
             tpu7x); a decode bucket is one block of its own size.
+        operands_in_hbm: keep every operand in HBM for the kernel's own
+            pipeline to read. A seam right after a kernel that declares all
+            of VMEM (the fused MoE) otherwise has XLA stage its small
+            operands into VMEM one copy after another once that kernel ends.
 
     Returns:
         new_res2d: (num_tokens, hc_mult * hidden_size), bfloat16.
@@ -533,7 +539,13 @@ def fused_post_pre_gated(
         ],
         compiler_params=compiler_params,
         cost_estimate=cost_estimate,
-    )(x2d, res2d, post2d, comb2d, fn_hi, fn_mid, fn_lo, gate_table, norm_weight)
+    )(
+        *(
+            pltpu.with_memory_space_constraint(a, pltpu.HBM) if operands_in_hbm else a
+            for a in (x2d, res2d, post2d, comb2d, fn_hi, fn_mid, fn_lo)
+            + (gate_table, norm_weight)
+        )
+    )
 
     return cast(
         tuple[jax.Array, jax.Array, jax.Array, jax.Array],
@@ -560,6 +572,7 @@ def mhc_fused_post_pre_gated(
     *,
     token_block_size: int = 256,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    operands_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``mhc_fused_post_pre`` with pre-split weights, its layer input
     RMS-normalized by ``norm_weight`` (hidden_size,), all in one kernel.
@@ -586,6 +599,7 @@ def mhc_fused_post_pre_gated(
         norm_eps,
         token_block_size=token_block_size,
         vmem_limit_bytes=vmem_limit_bytes,
+        operands_in_hbm=operands_in_hbm,
     )
     return (
         new_res2d.reshape(*outer_shape, hc_mult, hidden_size),

@@ -677,10 +677,17 @@ class Glm5NextHyperConnection(nn.Module):
         hc_sinkhorn_iters: int,
         hc_eps: float,
         rms_norm_eps: float,
+        follows_moe: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.hc_mult = hc_mult
+        # Set when the previous layer's FFN is the MoE (in decode, the fused
+        # MoE kernel, which declares all of VMEM): the seam's operands then
+        # stay in HBM (`operands_in_hbm`). Pinning is bit-exact, so the flag
+        # is harmless where that call does not run (prefill, a PP stage's
+        # first layer).
+        self.follows_moe = follows_moe
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.hc_eps = hc_eps
         self.rms_norm_eps = rms_norm_eps
@@ -758,6 +765,7 @@ class Glm5NextHyperConnection(nn.Module):
                 GLM53_HC_POST_MULT,
                 self.hc_sinkhorn_iters,
                 self.rms_norm_eps,
+                operands_in_hbm=self.follows_moe,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
@@ -808,7 +816,12 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_eps=float(config.hc_eps),
             rms_norm_eps=float(config.rms_norm_eps),
         )
-        self.attn_hc = Glm5NextHyperConnection(**hc_kwargs)
+        # The layer's first seam fuses the previous layer's FFN post.
+        self.attn_hc = Glm5NextHyperConnection(
+            **hc_kwargs,
+            follows_moe=layer_idx > 0
+            and config.mlp_layer_types[layer_idx - 1] == "sparse",
+        )
         self.ffn_hc = Glm5NextHyperConnection(**hc_kwargs)
 
         if is_kda_layer(config, layer_idx):

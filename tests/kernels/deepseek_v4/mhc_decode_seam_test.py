@@ -45,3 +45,34 @@ def test_larger_calls_keep_the_limit_and_no_cost() -> None:
     )
     assert declared == utils.DEFAULT_VMEM_LIMIT_BYTES
     assert cost is None
+
+
+def test_operands_in_hbm_is_bit_exact_in_interpret_mode() -> None:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel as fpp
+
+    tokens, hidden, hc_mult = 16, 256, 4
+    rng = np.random.default_rng(0)
+
+    def arr(shape, dtype, scale=1.0):
+        return jnp.asarray(rng.standard_normal(shape) * scale, dtype)
+
+    args = (
+        arr((tokens, hidden), jnp.bfloat16),
+        arr((tokens, hc_mult * hidden), jnp.bfloat16),
+        jnp.asarray(rng.uniform(0.5, 1.5, (tokens, hc_mult)), jnp.float32),
+        jnp.asarray(rng.uniform(0.0, 0.5, (tokens, hc_mult * hc_mult)), jnp.float32),
+        *(arr((24, hc_mult * hidden), jnp.bfloat16, 0.01) for _ in range(3)),
+        jnp.asarray(rng.uniform(0.5, 1.5, utils.GATE_TABLE_SHAPE), jnp.float32),
+        jnp.asarray(rng.uniform(0.5, 1.5, (1, hidden)), jnp.float32),
+    )
+    consts = (1e-6, 1e-6, 1e-6, 2.0, 20, 1e-5)
+    with pltpu.force_tpu_interpret_mode():
+        want = fpp.fused_post_pre_gated(*args, *consts)
+        got = fpp.fused_post_pre_gated(*args, *consts, operands_in_hbm=True)
+    for g, w in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))

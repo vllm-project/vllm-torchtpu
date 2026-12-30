@@ -295,13 +295,14 @@ def test_enable_tpu_swiglu_clamp_resolves_the_clamped_kernel():
         )
 
 
-def _hc_site(hidden: int = 8):
+def _hc_site(hidden: int = 8, follows_moe: bool = False):
     hc = glm5_next_model.Glm5NextHyperConnection(
         hidden_size=hidden,
         hc_mult=4,
         hc_sinkhorn_iters=20,
         hc_eps=1e-6,
         rms_norm_eps=1e-5,
+        follows_moe=follows_moe,
     )
     with torch.no_grad():
         hc.sublayer_norm_weight.copy_(torch.rand(hidden) + 0.5)
@@ -323,16 +324,20 @@ def test_hyper_connection_keeps_the_checkpoint_parameters():
     assert targets == {n for n, _ in hc.named_parameters()}
 
 
-def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(monkeypatch):
+@pytest.mark.parametrize("follows_moe", [False, True])
+def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
+    monkeypatch, follows_moe
+):
     """The gated DeepSeek-V4 ops are built once per site with GLM's constants
     (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
     RMSNorm eps) and take the weights prepared at load plus the sublayer
-    norm weight; their layer input is already normalized."""
+    norm weight; their layer input is already normalized. A site right after
+    a MoE layer keeps its seam's operands in HBM."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
 
-    hc = _hc_site()
+    hc = _hc_site(follows_moe=follows_moe)
     hc.process_weights_after_loading()
     built, calls = [], []
 
@@ -344,8 +349,8 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(monkeypatch):
         calls.append(weights)
         return residual + 1.0, f"{post}+", f"{comb}+", "normed1"
 
-    def _get_mhc_gated_ops(*args):
-        built.append(args)
+    def _get_mhc_gated_ops(*args, **kwargs):
+        built.append((args, kwargs))
         return deepseek_v4_mhc_op.MHCGatedOps(pre=_pre, fused=_fused, post=None)
 
     monkeypatch.setattr(deepseek_v4_mhc_op, "get_mhc_gated_ops", _get_mhc_gated_ops)
@@ -357,7 +362,9 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(monkeypatch):
     torch.testing.assert_close(new_res, residual + 1.0)
     assert (post, comb, normed) == ("post0+", "comb0+", "normed1")
 
-    assert built == [(1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5)]
+    assert built == [
+        ((1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5), {"operands_in_hbm": follows_moe})
+    ]
     want = (hc.fn_hi, hc.fn_mid, hc.fn_lo, hc.gate_table, hc.sublayer_norm_weight)
     for weights in calls:
         assert len(weights) == len(want)
