@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.mla import prologue
@@ -175,9 +176,11 @@ def test_mla_prologue_estimates_its_matmuls_and_rotations():
     weights = projections + heads * NOPE * LATENT
     outputs = 16 * (Q_LORA + heads * (LATENT + ROPE) + LATENT + ROPE)
     # bf16 x, weights and outputs; the int32 indices and positions, the f32
-    # frequency stack and one 16-row tile of each bf16 norm stack.
+    # frequency stack and one tile of each bf16 norm stack (the chip's
+    # sublane tiling of rows).
+    tile = pltpu.get_tpu_info().get_sublane_tiling(jnp.bfloat16)
     assert got["bytes_accessed"] == (
         2 * (16 * HIDDEN + weights + outputs)
         + 4 * (3 + 16 + ROPE // 2 * LAYERS)
-        + 2 * 16 * (Q_LORA + LATENT)
+        + 2 * tile * (Q_LORA + LATENT)
     )
