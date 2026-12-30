@@ -728,32 +728,46 @@ run_spec_bench_client() {
     return "$client_exit"
 }
 
+resolve_spec_bench_dataset() {
+    local current_path="${1:-}"
+    if [ "$DRY_RUN" = "1" ]; then
+        RESOLVED_SPEC_BENCH_DATASET="${current_path:-/workspace/datasets/spec_bench_question.jsonl}"
+        return 0
+    fi
+    if [ -n "$current_path" ] && [ -s "$current_path" ]; then
+        RESOLVED_SPEC_BENCH_DATASET="$current_path"
+        return 0
+    fi
+    if [ -z "$current_path" ] && [ -s "/workspace/datasets/spec_bench_question.jsonl" ]; then
+        RESOLVED_SPEC_BENCH_DATASET="/workspace/datasets/spec_bench_question.jsonl"
+        return 0
+    fi
+    local default_dataset_path="${current_path:-/tmp/spec_bench_question.jsonl}"
+    local dataset_url="https://raw.githubusercontent.com/hemingkx/Spec-Bench/fd2c1cd7d2201ef71db4c5f4e455008f017967bf/data/spec_bench/question.jsonl"
+    if [ ! -s "$default_dataset_path" ]; then
+        echo "Downloading spec_bench_question.jsonl to $default_dataset_path..."
+        local tmp_download="${default_dataset_path}.partial"
+        if command -v curl &>/dev/null; then
+            curl -fsSL --connect-timeout 5 "$dataset_url" -o "$tmp_download" || rm -f "$tmp_download"
+        elif command -v wget &>/dev/null; then
+            wget -q --timeout=5 -O "$tmp_download" "$dataset_url" || rm -f "$tmp_download"
+        fi
+        if [ -s "$tmp_download" ]; then
+            mv "$tmp_download" "$default_dataset_path"
+        fi
+    fi
+    if [ ! -s "$default_dataset_path" ]; then
+        echo "ERROR: Spec-Bench dataset not found at $default_dataset_path and download from $dataset_url failed." >&2
+        echo "Set SPEC_BENCH_DATASET or DATASET_PATH to a local copy of question.jsonl." >&2
+        return 1
+    fi
+    RESOLVED_SPEC_BENCH_DATASET="$default_dataset_path"
+}
+
 run_spec_benchmarks() {
     # Resolve Spec-Bench dataset
-    if [ "$DRY_RUN" = "1" ]; then
-        SPEC_BENCH_DATASET="${SPEC_BENCH_DATASET:-/workspace/datasets/spec_bench_question.jsonl}"
-    elif [ -z "$SPEC_BENCH_DATASET" ] || [ ! -s "$SPEC_BENCH_DATASET" ]; then
-        local default_dataset_path="/tmp/spec_bench_question.jsonl"
-        local dataset_url="https://raw.githubusercontent.com/hemingkx/Spec-Bench/main/data/spec_bench/question.jsonl"
-        if [ ! -s "$default_dataset_path" ]; then
-            echo "Downloading spec_bench_question.jsonl to $default_dataset_path..."
-            local tmp_download="${default_dataset_path}.partial"
-            if command -v curl &>/dev/null; then
-                curl -fsSL --connect-timeout 5 "$dataset_url" -o "$tmp_download" || rm -f "$tmp_download"
-            elif command -v wget &>/dev/null; then
-                wget -q --timeout=5 -O "$tmp_download" "$dataset_url" || rm -f "$tmp_download"
-            fi
-            if [ -s "$tmp_download" ]; then
-                mv "$tmp_download" "$default_dataset_path"
-            fi
-        fi
-        if [ ! -s "$default_dataset_path" ]; then
-            echo "ERROR: Spec-Bench dataset not found and download from $dataset_url failed."
-            echo "Set SPEC_BENCH_DATASET to a local copy of question.jsonl."
-            exit 1
-        fi
-        SPEC_BENCH_DATASET="$default_dataset_path"
-    fi
+    resolve_spec_bench_dataset "${SPEC_BENCH_DATASET:-}" || exit 1
+    SPEC_BENCH_DATASET="$RESOLVED_SPEC_BENCH_DATASET"
     echo "Using Spec-Bench dataset: $SPEC_BENCH_DATASET (category: $SPEC_BENCH_CATEGORY)"
 
     # Every K > 0 needs a drafting method; fail before starting any server.
@@ -1014,6 +1028,12 @@ export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-7200}"
 if [ "$BENCHMARK_MODE" = "spec_bench" ]; then
     run_spec_benchmarks
     exit "$?"
+fi
+
+if [ "$DATASET_NAME" = "spec_bench" ] && [ "$SKIP_BENCH_CELLS" != "1" ] && [ "$SERVE_ONLY" != "1" ]; then
+    resolve_spec_bench_dataset "${DATASET_PATH:-}" || exit 1
+    DATASET_PATH="$RESOLVED_SPEC_BENCH_DATASET"
+    echo "Using Spec-Bench dataset: $DATASET_PATH"
 fi
 
 if [ "$START_SERVER" = "1" ]; then
