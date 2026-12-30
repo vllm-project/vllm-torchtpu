@@ -117,7 +117,6 @@ if TYPE_CHECKING:
     TPU_USE_ROUTING_MOE: bool = False
     TPU_MOE_SP_LOCAL_EXPERT_COUNTS: bool = False
     TPU_RMOE_GMM_SMALL_ROW_BUCKETS: bool = False
-    TPU_RMOE_GMM_DECODE_TILE_K2: int = 0
     TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -932,15 +931,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_SP_LOCAL_EXPERT_COUNTS": env_bool(
         "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", default=False
     ),
-    # Opt-in routing_gmm row-bucket sizing (32/64 when rows_per_expert < 16,
-    # 64/128 when rows_per_expert < 64, floored at tile_m=16). Default False.
+    # Opt-in routing_gmm small-row decode buckets (32/64 when
+    # rows_per_expert < 16, 64/128 when rows_per_expert < 64, floored at
+    # tile_m=16) and remote-scatter decode tile_k2=256 (tile_m < 128,
+    # intermediate_size >= 2048 or >= 1024 with TPU_ROUTING_MOE_EXPERT_SPLIT > 1,
+    # divisible by 256). Default False.
     "TPU_RMOE_GMM_SMALL_ROW_BUCKETS": env_bool(
         "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", default=False
-    ),
-    # Opt-in routing_gmm decode tile_k2 override (e.g. 256) for remote-scatter
-    # decode tiles (tile_m < 128, intermediate_size >= 2048). Default 0.
-    "TPU_RMOE_GMM_DECODE_TILE_K2": env_nonnegative_int(
-        "TPU_RMOE_GMM_DECODE_TILE_K2", default=0
     ),
     # Under TPU_USE_ROUTING_MOE, serve each expert as this many slices of its
     # intermediate width spread over neighbouring EP devices (1 keeps whole
