@@ -441,6 +441,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
     TPU_PREFILL_OPROJ_AR_CHUNKS: int = 1
     TPU_PREFILL_OPROJ_PARTS_NORM: bool = True
+    TPU_PREFILL_QA_NORM_QB_FLAT: bool = True
     TPU_PREFILL_ROTATED_RS_FAST: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
@@ -3502,6 +3503,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same values; 0 assembles them as before.
     "TPU_PREFILL_OPROJ_PARTS_NORM": env_bool(
         "TPU_PREFILL_OPROJ_PARTS_NORM", default=True
+    ),
+    # Prefill buckets above 1024 tokens of the flat fused q_b + absorb (MLA
+    # sparse, DCP query replication): q_a_layernorm and q_c's fp8 quant in
+    # one Pallas pass over the qkv_a output (fused_add_rmsnorm.rms_norm_quant)
+    # instead of XLA's norm, amax and convert fusions. Bit-identical while
+    # its row sum adds in XLA's order (checked at libtpu 0.0.50).
+    "TPU_PREFILL_QA_NORM_QB_FLAT": env_bool(
+        "TPU_PREFILL_QA_NORM_QB_FLAT", default=True
     ),
     # VMEM-staged pipelined schedule for rotated_collectives.reduce_scatter:
     # stages mate-bound and own row blocks into VMEM via contiguous [r, H] HBM
