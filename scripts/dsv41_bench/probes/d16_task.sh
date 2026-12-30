@@ -30,7 +30,9 @@ export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16
   MOE_FUSED_EP_PUSH_TC_EXCHANGE=1 TPU_MOE_EPLB_DYNAMIC="$DSV41_EPLB_DYNAMIC" TPU_MOE_EPLB_MODE=decode_only \
   TPU_RECLAIM_COMPILE_MEMORY=1 ENGRAM_CONFIG='{"cpu_offload":true,"dp_shared_memory":false}'
 # d16.env's BF16 head (its FP8 LM head needs it); start_1p1d_epic.sh's speculative config is d16.env's.
-# Buckets: 6 rows per request (1 + K5) up to the proxy's 47 per rank; 2048 for D-local prefill.
+# Buckets: 6 rows per request (1 + K5) up to 48 per rank, the drafter's own rows not charged. P computes the prompts;
+# one that D must compute itself goes through in 288-row steps (the smoke phase checks that path). A 2,048-row program
+# kept a cold D compiling 15 minutes longer than all the others, and nothing but the smoke phase used it.
 # 128, not 120: the mHC kernel works in multiples of 16 rows, so 120 pads and slices in every layer.
 # No 144: warmup halts every chip's sparse cores in the push MoE at 144 rows (s200q).
 # vLLM asks all 16 engine cores "any work left?" in a blocking all-reduce, by default every 16 steps;
@@ -51,7 +53,8 @@ export VLLM_TPU_PACKED_PROMPT_IDS=1 VLLM_TPU_ENGINE_ARRAY_PROMPT=1
 # An explicit collection stops all 16 ranks for 20 to 60 ms and frees almost nothing; the default is every
 # 500 steps (s213a: 0.26 ms off the mean step).
 export TPU_GC_COLLECT_EVERY=5000
-VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,128,192,288,2048]' \
+VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET=1 MAX_BATCHED_TOKENS=288 DECODE_COMPILE_SIZES='[72,96,128,192,288]' \
+  VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 \
   EXTRA_ARGS="$extra" \
   setsid bash "$P/start_1p1d_epic.sh" decode > "$OUT/d_server.log" 2>&1 &
 SERVER=$!
