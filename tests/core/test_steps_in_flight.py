@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""VLLM_TPU_PREFILL_STEPS_IN_FLIGHT deepens the batch queue of prefill servers only."""
+"""VLLM_TPU_STEPS_IN_FLIGHT deepens the batch queue under async scheduling."""
 
 import contextlib
 from collections import deque
@@ -7,24 +7,19 @@ from types import SimpleNamespace
 
 import pytest
 from vllm.config import VllmConfig
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine.core import DPEngineCoreProc
 
-from vllm_torchtpu.core import prefill_steps_in_flight
+from vllm_torchtpu.core import steps_in_flight
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 @pytest.mark.parametrize(
-    ("steps", "async_scheduling", "role", "expected"),
-    [
-        ("2", True, "kv_producer", 2),
-        ("3", True, "kv_producer", 3),
-        ("3", False, "kv_producer", 1),
-        ("3", True, "kv_consumer", 2),
-        ("3", True, "kv_both", 2),
-        ("3", True, None, 2),
-    ],
+    ("steps", "async_scheduling", "expected"),
+    [("2", True, 2), ("3", True, 3), ("3", False, 1)],
 )
-def test_depth(monkeypatch, steps, async_scheduling, role, expected):
-    monkeypatch.setenv("VLLM_TPU_PREFILL_STEPS_IN_FLIGHT", steps)
+def test_depth(monkeypatch, steps, async_scheduling, expected):
+    monkeypatch.setenv("VLLM_TPU_STEPS_IN_FLIGHT", steps)
     # Restores the stock property after the test.
     monkeypatch.setattr(
         VllmConfig, "max_concurrent_batches", VllmConfig.max_concurrent_batches
@@ -33,17 +28,30 @@ def test_depth(monkeypatch, steps, async_scheduling, role, expected):
         monkeypatch.setattr(
             DPEngineCoreProc, name, getattr(DPEngineCoreProc, name), raising=False
         )
-    prefill_steps_in_flight.install_if_enabled()
-    kv = role and SimpleNamespace(
-        is_kv_producer=role != "kv_consumer", is_kv_consumer=role != "kv_producer"
-    )
+    steps_in_flight.install_if_enabled()
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         use_v2_model_runner=False,
-        kv_transfer_config=kv,
     )
     assert VllmConfig.max_concurrent_batches.fget(config) == expected
+
+
+@pytest.mark.parametrize(
+    ("steps", "max_tokens", "refused"),
+    [("3", 8, True), ("3", 1, False), ("2", 8, False)],
+)
+def test_a_grammar_needs_the_step_before(monkeypatch, steps, max_tokens, refused):
+    monkeypatch.setenv("VLLM_TPU_STEPS_IN_FLIGHT", steps)
+    params = SamplingParams(
+        max_tokens=max_tokens, structured_outputs=StructuredOutputsParams(regex="a+")
+    )
+    with (
+        pytest.raises(ValueError, match="VLLM_TPU_STEPS_IN_FLIGHT")
+        if refused
+        else contextlib.nullcontext()
+    ):
+        TpuPlatform.validate_request(None, params)
 
 
 class _Worker:
@@ -87,7 +95,7 @@ def test_rank_without_work_sends_its_dummy_before_it_waits(monkeypatch, requests
         monkeypatch.setattr(
             DPEngineCoreProc, name, getattr(DPEngineCoreProc, name), raising=False
         )
-    prefill_steps_in_flight._send_dummies_ahead()
+    steps_in_flight._send_dummies_ahead()
     worker = _Worker()
     engine = DPEngineCoreProc.__new__(DPEngineCoreProc)
     steps = iter(range(100))
@@ -131,5 +139,6 @@ def test_rank_without_work_sends_its_dummy_before_it_waits(monkeypatch, requests
         if not executed and len(contributed) == 4:
             assert new[0] == "send dummy"  # before any "wait"
     # One lockstep step per iteration, and never more than the depth ahead.
-    assert contributed == [["send step0"], ["send step1"], ["send step2"]] + [["send dummy"]] * 6
+    with_tokens = [["send step0"], ["send step1"], ["send step2"]]
+    assert contributed == with_tokens + [["send dummy"]] * 6
     assert sum(name != "empty" for name in worker.unread) <= 3

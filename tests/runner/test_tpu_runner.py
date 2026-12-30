@@ -3251,6 +3251,53 @@ class TestAsyncSpecDecodeTokenAccounting:
         wait_with_spec.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("in_batch", "resumed", "committed", "scheduler", "want"),
+    [
+        # Prompt of 10, 2 drafts a step. `committed` ends with the last step's
+        # 1 + 2 placeholders when the request ran it (in_batch).
+        # scheduler / want: (computed tokens, output tokens).
+        # Two steps in flight: the scheduler resolved all but the last step.
+        (True, False, [7, 8, 9, 0, 0, 0], (15, 6), (15, 6)),
+        # Three: it also charges the step before, which kept 1 of 3, in full.
+        (True, False, [7, 8, 9, 0, 0, 0], (17, 8), (15, 8)),
+        # Back after a step out of the batch, its last step unresolved there.
+        (False, False, [7, 8, 9], (14, 5), (12, 3)),
+        # The scheduler's word stands: a prompt chunk, dropped outputs, a
+        # request resumed from preemption.
+        (True, False, [], (4, 0), (4, 0)),
+        (False, False, [7, 8, 9], (10, 1), (10, 1)),
+        (False, True, [7, 8, 9], (14, 5), (14, 5)),
+    ],
+)
+def test_running_request_starts_at_committed_state_whatever_the_scheduler_lag(
+    in_batch, resumed, committed, scheduler, want
+):
+    req_state = SimpleNamespace(output_token_ids=committed, num_computed_tokens=None)
+    cached = SimpleNamespace(
+        req_ids=["a"],
+        resumed_req_ids={"a"} if resumed else set(),
+        num_output_tokens=[scheduler[1]],
+        all_token_ids={},
+    )
+    scheduler_output = SimpleNamespace(scheduled_cached_reqs=cached)
+    batch = SimpleNamespace(
+        req_id_to_index={"a": 0} if in_batch else {},
+        num_tokens_no_spec=np.array([10 + min(len(committed), scheduler[1])]),
+        num_computed_tokens_cpu=np.array([scheduler[0]]),
+    )
+    runner = SimpleNamespace(input_batch=batch, requests={"a": req_state})
+
+    TPUModelRunner._keep_committed_outputs(runner, scheduler_output)
+    assert cached.num_output_tokens[0] == want[1]
+    # vLLM rebuilds a returning request from all_token_ids.
+    assert cached.all_token_ids == ({"a": committed} if want[1] == 3 else {})
+
+    batch.req_id_to_index["a"] = 0
+    TPUModelRunner._keep_committed_counts(runner, scheduler_output)
+    assert batch.num_computed_tokens_cpu[0] == want[0]
+
+
 @pytest.mark.parametrize("start_index", [0, 1])
 @pytest.mark.parametrize("num_computed", [0, 17])
 @pytest.mark.parametrize("num_scheduled", [4, 32])

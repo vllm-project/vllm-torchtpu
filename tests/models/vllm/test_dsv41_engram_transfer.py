@@ -409,7 +409,7 @@ def staging(transport, monkeypatch):
 def test_prefetch_rotates_slots_preserving_current_chunk(
     staging, monkeypatch, steps_in_flight
 ):
-    monkeypatch.setenv("VLLM_TPU_PREFILL_STEPS_IN_FLIGHT", str(steps_in_flight))
+    monkeypatch.setenv("VLLM_TPU_STEPS_IN_FLIGHT", str(steps_in_flight))
     layer, events, weight, scales, dequant = staging
     slots = []
     for step in range(6):

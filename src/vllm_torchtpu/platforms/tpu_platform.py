@@ -1212,6 +1212,16 @@ class TpuPlatform(Platform):
                 raise ValueError(
                     f"Sampling type {params.sampling_type} is not supported on TPU."
                 )
+            if (
+                params.structured_outputs is not None
+                and params.max_tokens != 1
+                and envs.VLLM_TPU_STEPS_IN_FLIGHT > 2
+            ):
+                # A step's grammar mask is built from the tokens of the step before,
+                # which the engine core has read only at two steps in flight.
+                raise ValueError(
+                    "Structured outputs need VLLM_TPU_STEPS_IN_FLIGHT=2 on this server."
+                )
 
     @classmethod
     def is_kv_cache_dtype_supported(

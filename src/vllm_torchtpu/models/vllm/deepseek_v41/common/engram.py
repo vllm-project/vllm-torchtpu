@@ -1369,7 +1369,7 @@ class Engram(upstream.Engram):
             # that step runs, and reusing it earlier waits for the step.
             slots = [
                 PreparedEngramUpload(words, device)
-                for _ in range(max(2, envs.VLLM_TPU_PREFILL_STEPS_IN_FLIGHT))
+                for _ in range(max(2, envs.VLLM_TPU_STEPS_IN_FLIGHT))
             ]
             uploads[num_tokens] = slots
             logger.info(

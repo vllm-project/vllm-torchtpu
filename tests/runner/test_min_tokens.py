@@ -420,6 +420,7 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
     runner._replay_starts = {}
     new_req = SimpleNamespace(
         req_id="new", sampling_params=SamplingParams(min_tokens=2, stop_token_ids=[9])
@@ -455,6 +456,7 @@ def test_update_states_keeps_preempted_and_resumed_requests():
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
     runner._replay_starts = {}
     for preempted, resumed in (({"p"}, set()), (None, {"p"})):
         scheduler_output = SimpleNamespace(

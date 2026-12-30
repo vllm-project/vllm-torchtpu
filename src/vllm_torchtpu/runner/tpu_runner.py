@@ -2879,7 +2879,12 @@ class TPUModelRunner(GPUModelRunner):
             if use_page_local_copy or use_dense_copy
             else scheduler_output
         )
+        own_state = self.scheduler_config.async_scheduling and self._pp_is_last
+        if own_state:
+            self._keep_committed_outputs(scheduler_output)
         result = super()._update_states(base_output)
+        if own_state:
+            self._keep_committed_counts(scheduler_output)
         self._min_tokens.discard(scheduler_output.finished_req_ids)
         for new_req in scheduler_output.scheduled_new_reqs:
             self._min_tokens.add(new_req.req_id, new_req.sampling_params)
@@ -2890,6 +2895,46 @@ class TPUModelRunner(GPUModelRunner):
         elif use_dense_copy:
             self._apply_dense_kv_cache_block_copies(copies)
         return result
+
+    def _keep_committed_outputs(self, scheduler_output: "SchedulerOutput") -> None:
+        """Rebuild a request that returns to the batch from this side's tokens.
+
+        vLLM rebuilds it from the scheduler's. With more than two steps in
+        flight the scheduler may still count the request's last step as
+        placeholders, while this side committed that step's tokens before it
+        launched the step after the next. Fewer tokens there than here mean
+        that the scheduler dropped some, and stand.
+        """
+        cached = scheduler_output.scheduled_cached_reqs
+        in_batch = self.input_batch.req_id_to_index
+        for i, req_id in enumerate(cached.req_ids):
+            if req_id in in_batch or req_id in cached.resumed_req_ids:
+                continue
+            outputs = self.requests[req_id].output_token_ids
+            if cached.num_output_tokens[i] >= len(outputs):
+                cached.num_output_tokens[i] = len(outputs)
+                cached.all_token_ids[req_id] = outputs
+
+    def _keep_committed_counts(self, scheduler_output: "SchedulerOutput") -> None:
+        """Start a running request at this side's computed-token count.
+
+        The scheduler charges every step it has not resolved in full, so its
+        count exceeds the tokens this side committed by the rejected drafts of
+        each such step. This side knows all but the last step's, whose count
+        the device subtracts (`_prepare_inputs`): its committed tokens plus
+        that step's placeholders, less the token still to compute. At vLLM's
+        depth of two the counts are equal.
+        """
+        cached = scheduler_output.scheduled_cached_reqs
+        batch = self.input_batch
+        for req_id in cached.req_ids:
+            if req_id in cached.resumed_req_ids:
+                continue
+            row = batch.req_id_to_index[req_id]
+            committed = int(batch.num_tokens_no_spec[row]) - 1
+            if committed < batch.num_computed_tokens_cpu[row]:
+                batch.num_computed_tokens_cpu[row] = committed
+                self.requests[req_id].num_computed_tokens = committed
 
     def _modify_prev_results(self, results: AsyncPreResults | None = None) -> None:
         """Commit the sampled tokens of `results`, by default the previous
