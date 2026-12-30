@@ -1847,6 +1847,13 @@ def test_calibrate_eval_computes_first_goldens_without_writing_files(tmp_path):
     assert sorted(accuracy) == ["_meta", "mmlu_pro"]
     assert "median_ttft_ms" not in perf["isl1024_osl1024_c64"]
 
+    calibrated_with_ttft = _calibrate(repo, runs, gate_ttft_max_concurrency=64)
+    assert _goldens(repo) == [None, None]
+    assert (
+        calibrated_with_ttft["bench_serve"]["isl1024_osl1024_c64"]["median_ttft_ms"]
+        == 59.0
+    )
+
     # For mmlu_llama, DEFAULT_TASK_FILTER subtasks (`mmlu_llama_*`) are gated,
     # while non-default subtasks are excluded.
     bench = repo / "scripts/vllm/benchmarking"

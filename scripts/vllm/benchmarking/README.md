@@ -434,15 +434,15 @@ exits `2` and prints nothing to stdout when any rule is broken:
 - A cell that the existing golden already has keeps its set of gated metrics. A
   new cell needs `--gate-ttft-max-concurrency`, which says up to which
   concurrency TTFT is gated. An accuracy golden keeps its rows.
-- No other eval names the golden for another engine or load, or for another chip
-  when it is a speed golden.
 - `agentx` and `evalscope` checks cannot be calibrated this way yet, because
   their results do not record their parameters. `json_schema` checks and checks
   with `gate: off` are skipped.
 
 Each emitted entry carries `_meta`, preserves any existing `_policy` from disk,
 and drops every other `_` key (such as `_source`). Contributors review and copy
-each `<load_id>` value from the printed JSON into its golden file in their PR;
+each `<load_id>` value from the printed JSON into its golden file in their PR,
+then run `validate_evals.py` to check `_meta` and verify that no other eval
+shares the same golden for a different engine, load, or chip.
 `baseline-freeze.yml` enforces the freeze policy on any edited frozen baseline.
 
 ### Baseline freeze policy (`--mode update`)
