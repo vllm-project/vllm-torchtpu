@@ -166,15 +166,17 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
 def test_extract_draft_token_ids_reads_skipped_drafts_as_none(
     device, extract_draft_token_ids
 ):
-    input_ids = torch.tensor([10, 7, 12, 7], dtype=torch.int32, device=device)
-    logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
-    target_logits_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    input_ids = torch.tensor([10, 7, 12, 7, 30, 31], dtype=torch.int32, device=device)
+    # Rows 5, 1, 2, 3, 0 of input_ids, so the gather goes through both indices.
+    logits_indices = torch.tensor([5, 1, 2, 3, 0], dtype=torch.int32, device=device)
+    target_logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
 
     out = extract_draft_token_ids(
         input_ids, logits_indices, target_logits_indices, skipped_id=7
     )
 
-    assert out.tolist() == [-1, 12, -1]
+    expected = torch.tensor([-1, 12, -1, 10], dtype=torch.int32)
+    assert torch.equal(out.cpu(), expected)
 
 
 @pytest.mark.tpu_test

@@ -392,7 +392,7 @@ def extract_draft_token_ids(
     drafts = input_ids[logits_indices[target_logits_indices + 1]]
     if skipped_id is None:
         return drafts
-    return torch.where(drafts == skipped_id, -1, drafts)
+    return torch.where(drafts == skipped_id, INVALID_TOKEN_ID, drafts)
 
 
 # The async-spec glue around the verify forward, compiled on TPU so each is one

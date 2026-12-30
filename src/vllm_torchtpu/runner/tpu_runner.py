@@ -240,6 +240,7 @@ from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
+    skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_pooling import (
@@ -601,14 +602,11 @@ def _smaller_mixed_prefills(
     filling its bucket. A bucketed drafter's input programs read the target
     step's tokens next to the draft rows, so serving's mixed steps, whose
     prompts fill any bucket, key one program per target and draft bucket."""
-    pads = runner.num_tokens_paddings
-    full = verify_tokens + longest
-    seen = {_get_padded_token_len(pads, full) if full <= pads[-1] else pads[-1]}
     prefills = []
-    for bucket in pads:
+    for bucket in runner.num_tokens_paddings:
         prefill = bucket - verify_tokens
-        if shortest <= prefill < longest and bucket not in seen:
-            seen.add(bucket)
+        # Below `longest`, so never the full step's own bucket.
+        if shortest <= prefill < longest:
             prefills.append([prefill])
     return prefills
 
@@ -906,16 +904,6 @@ def _chunk_mm_inputs(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
-
-
-def _skipped_draft_token_id(runner: "TPUModelRunner") -> int | None:
-    """The token the runner's drafter writes in place of a draft it doesn't
-    want verified (`extract_draft_token_ids` turns it into -1), or None. Only
-    a `DFlashProposer` declares one."""
-    drafter = runner.drafter
-    if isinstance(drafter, DFlashProposer):
-        return drafter.skipped_draft_token_id
-    return None
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -1782,7 +1770,7 @@ class TPUModelRunner(GPUModelRunner):
                 # A model directory may supply its own proposer for its draft
                 # architecture, as for EAGLE/MTP below.
                 self.drafter = build_dflash_proposer(
-                    self, self.vllm_config, _dflash_proposer_cls(archs)
+                    self, self.vllm_config, lambda: _dflash_proposer_cls(archs)
                 )
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
@@ -5181,7 +5169,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
-                    _skipped_draft_token_id(self),
+                    skipped_draft_token_id(self),
                 )
             elif (
                 spec_decode_metadata is not None
@@ -8898,7 +8886,7 @@ class TPUModelRunner(GPUModelRunner):
                     zeros(num_tokens),
                     zeros(logits_len),
                     zeros(logits_len),
-                    _skipped_draft_token_id(self),
+                    skipped_draft_token_id(self),
                 )
                 synchronize_tensors(out)
             if (
@@ -10306,7 +10294,30 @@ class TPUModelRunner(GPUModelRunner):
         max_seqs = int(self.scheduler_config.max_num_seqs)
         room = self.max_model_len - P
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
+        # Mixed verify+prefill steps at the full step budget (see below), each
+        # one more verify step of the R decoders.
+        P_mix = int(self.max_num_tokens) - R * (1 + K)
+        variants: list[list[int]] = []
+        if mixed and max_seqs >= R + 1 and P_mix >= P:
+            P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+            variants = [[P_mix]]
+            if max_seqs >= R + 2 and P_mix >= 2 * P:
+                variants.append([P_mix // 2, P_mix - P_mix // 2])
+            variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix)
+            # A decoder's verify step at nct writes positions nct..nct+K.
+            fits = max(0, self.max_model_len - K - (P + n_decode))
+            if len(variants) > fits:
+                logger.warning(
+                    "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
+                    "past max_model_len",
+                    R,
+                    len(variants) - fits,
+                    len(variants),
+                )
+                variants = variants[:fits]
+        # The decoders' blocks cover every step they verify in: the decode
+        # steps, then one per mixed variant.
+        max_pos = min(self.max_model_len, P + n_decode * (1 + K) + len(variants))
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); a request's groups take back-to-back
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
@@ -10382,32 +10393,31 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
                 nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and max_seqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
+            if variants:
                 # Mixed verify+prefill steps at the full step budget: R verify
                 # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes.
-                # Saturated serving runs both shapes; the decode-only steps
+                # prefill requests sharing the step while the first finishes,
+                # then one prefill filling each smaller target bucket.
+                # Saturated serving runs these shapes; the decode-only steps
                 # above never compile them.
-                P_mix = int(self.max_num_tokens) - R * (1 + K)
-                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
                 mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
                     group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
                 mix_nblk = sum(mix_nblks)
-                variants = [[P_mix]]
-                if max_seqs >= R + 2 and P_mix >= 2 * P:
-                    variants.append([P_mix // 2, P_mix - P_mix // 2])
-                variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix)
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
+                    # Variant vi's prefills take block ranges 2 * vi onward.
                     if top <= base_lo + (vi * 2 + len(plist)) * mix_nblk + 1:
+                        logger.warning(
+                            "spec-decode warmup R=%d: %d of %d mixed steps "
+                            "skipped: not enough kv blocks",
+                            R,
+                            len(variants) - vi,
+                            len(variants),
+                        )
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):

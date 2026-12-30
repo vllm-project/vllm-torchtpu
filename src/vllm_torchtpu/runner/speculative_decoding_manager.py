@@ -21,6 +21,7 @@ import torch
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
@@ -66,6 +67,26 @@ class SpecDecodeMetadata:
         return stage_h2d_upload(
             runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
         )
+
+
+def skipped_draft_token_id(runner: TPUModelRunner) -> int | None:
+    """The token the runner's drafter writes in place of a draft it doesn't
+    want verified, or None. The runner verifies it as no draft (-1), on the
+    host path here and on the device path in `extract_draft_token_ids`. Only
+    a `DFlashProposer` declares one."""
+    drafter = runner.drafter
+    if isinstance(drafter, DFlashProposer):
+        return drafter.skipped_draft_token_id
+    return None
+
+
+def _host_drafts(runner: TPUModelRunner, draft_token_ids: np.ndarray) -> np.ndarray:
+    """The drafts read from `input_ids_cpu`, with the drafter's skipped mark
+    as -1."""
+    skipped = skipped_draft_token_id(runner)
+    if skipped is None:
+        return draft_token_ids
+    return np.where(draft_token_ids == skipped, INVALID_TOKEN_ID, draft_token_ids)
 
 
 class SpeculativeDecodingManager:
@@ -312,7 +333,9 @@ class SpeculativeDecodingManager:
             # draft_token_ids depends on this step's input_ids_cpu content —
             # always re-extracted and re-transferred.
             all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+            draft_token_ids = _host_drafts(
+                self.runner, all_token_ids[logits_indices[target_logits_indices + 1]]
+            )
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
             return SpecDecodeMetadata(
@@ -377,7 +400,9 @@ class SpeculativeDecodingManager:
 
         # Compute the draft token ids for validation.
         all_token_ids = self.runner.input_ids_cpu.numpy()
-        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+        draft_token_ids = _host_drafts(
+            self.runner, all_token_ids[logits_indices[target_logits_indices + 1]]
+        )
 
         # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
