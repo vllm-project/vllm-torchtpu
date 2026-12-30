@@ -64,6 +64,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     build_fused_ep_moe_kernel,
     combine_step_tokens,
     rowquant_fp8,
+    rowquant_fp8_pass,
+    rowquant_fp8_pass_fits,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
     PlanShape,
@@ -816,7 +818,10 @@ def fused_ep_moe_v2(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
-        if form.quantized_activations:
+        if form.quantized_activations and rowquant_fp8_pass_fits(t_local, hidden):
+            # One pass, already in the wire view.
+            q_l, row_scale_l = rowquant_fp8_pass(rows_bf16)
+        elif form.quantized_activations:
             q_l, row_scale_l = rowquant_fp8(rows_bf16)
         else:
             # The rows go on the wire as they arrived. There is no scale to

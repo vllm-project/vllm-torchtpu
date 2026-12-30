@@ -266,6 +266,84 @@ def rowquant_fp8(x):
     return _quant_apply(x, sinv.astype(x.dtype), usable), scale
 
 
+# Rows per grid step of rowquant_fp8_pass; it takes local token counts that
+# are multiples of it, where XLA splits rowquant_fp8 into a row-maximum pass
+# and a much later apply pass that re-reads the rows.
+ROWQUANT_BLOCK_ROWS = 256
+# Rows quantized at a time inside a block: a whole block's f32 rows spill.
+_ROWQUANT_SUB_ROWS = 16
+# Widest rows measured; the double-buffered blocks (~1.5 KiB per column)
+# then stay inside the default scoped VMEM.
+_ROWQUANT_MAX_WIDTH = 8192
+# XLA lowers rowquant_fp8's `amax / FP8_MAX` to a multiply by this f32
+# reciprocal; the one-pass kernel writes it so (pinned by the test).
+_INV_FP8_MAX = 1.0 / FP8_MAX
+
+
+def rowquant_fp8_pass_fits(tokens, width):
+    """Whether rowquant_fp8_pass takes a [tokens, width] block of rows."""
+    return (
+        tokens >= ROWQUANT_BLOCK_ROWS
+        and not tokens % ROWQUANT_BLOCK_ROWS
+        and not width % HIDDEN_LANE_BLOCK
+        and width <= _ROWQUANT_MAX_WIDTH
+    )
+
+
+def _rowquant_pass_kernel(x_ref, q_ref, s_ref, scale_vm):
+    rows, width = x_ref.shape
+    sub = _ROWQUANT_SUB_ROWS
+    for r0 in range(0, rows, sub):
+        x = x_ref[pl.ds(r0, sub), :]
+        amax = jnp.max(jnp.abs(x), axis=1, keepdims=True)
+        # _row_scale's arithmetic, as XLA compiles it for rowquant_fp8.
+        scale = amax.astype(jnp.float32) * jnp.float32(_INV_FP8_MAX)
+        usable = jnp.isfinite(scale) & (scale > 0)
+        scale = jnp.where(usable, scale, 0.0)
+        sinv = jnp.where(usable, 1.0 / jnp.where(usable, scale, 1.0), 0.0)
+        # The product in bf16, as the served program's rowquant fusion runs
+        # it: the v7 VPU's bf16 multiply, not an f32 product rounded to bf16
+        # (the two differ on ~2.5% of rows' bytes; pinned by the test).
+        q = _quant_apply(x, sinv.astype(x.dtype), usable)
+        q_ref[pl.ds(r0, sub)] = q.reshape(
+            sub, width // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK
+        )
+        scale_vm[pl.ds(r0, sub), :] = jnp.broadcast_to(scale, (sub, 128))
+    # Lane-dense: a [rows, 1] output block is padded to a lane block each.
+    s_ref[...] = jnp.transpose(scale_vm[...])[0]
+
+
+def rowquant_fp8_pass(x, *, interpret=False):
+    """rowquant_fp8(x), bit for bit, reading each row block once.
+
+    The quantized rows come out in the wire view [tokens, lane blocks, 128]
+    beside their scales [tokens, 1], so the rows are ready as soon as the
+    scales the routing payload carries are, and no relayout follows.
+    """
+    tokens, width = x.shape
+    if not rowquant_fp8_pass_fits(tokens, width):
+        raise ValueError(f"no one-pass row quantization for {x.shape}")
+    rows, blocks = ROWQUANT_BLOCK_ROWS, width // HIDDEN_LANE_BLOCK
+    q, scale = pl.pallas_call(
+        _rowquant_pass_kernel,
+        grid=(tokens // rows,),
+        in_specs=[pl.BlockSpec((rows, width), lambda i: (i, 0))],
+        out_specs=(
+            pl.BlockSpec((rows, blocks, HIDDEN_LANE_BLOCK), lambda i: (i, 0, 0)),
+            pl.BlockSpec((rows,), lambda i: (i,)),
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((tokens, blocks, HIDDEN_LANE_BLOCK), FP8),
+            jax.ShapeDtypeStruct((tokens,), jnp.float32),
+        ),
+        scratch_shapes=[pltpu.VMEM((rows, 128), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="moe_v2_rowquant_fp8",
+    )(x)
+    return q, scale[:, None]
+
+
 def _absmax_rows(x):
     return jnp.max(jnp.abs(x), axis=-1, keepdims=True)
 
