@@ -257,6 +257,7 @@ def _msa_paged_attention_jax(
         expected_num_kv_heads=num_kv_heads,
         expected_head_dim=head_dim,
     )
+    # Validate index_pool layout and head capacity before _write_ik_pool pads it.
     _PagedPoolNHD(
         index_pool,
         block_tables,

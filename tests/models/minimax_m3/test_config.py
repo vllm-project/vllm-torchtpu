@@ -706,17 +706,24 @@ def test_minimax_m3_moe_and_mlp_routing_ebias_and_forward(
             self.inter = int(args[1][0])
 
         def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
-            return torch.ones(
-                (x.shape[0], 2 * self.inter), dtype=x.dtype, device=x.device
-            ), None
+            vals = torch.linspace(
+                -1.0,
+                2.0,
+                x.shape[0] * 2 * self.inter,
+                dtype=x.dtype,
+                device=x.device,
+            ).reshape(x.shape[0], 2 * self.inter)
+            return vals, None
 
     class _FakeDown(nn.Module):
         def __init__(self, *args, **kwargs):
             super().__init__()
             linear_calls.append(("down", args, kwargs))
+            self.in_dim = int(args[0])
             self.out_dim = int(args[1])
 
         def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            assert x.shape[-1] == self.in_dim
             return x[:, : self.out_dim] * 2.0, None
 
     class _FakeGateLinear(nn.Module):
@@ -742,6 +749,7 @@ def test_minimax_m3_moe_and_mlp_routing_ebias_and_forward(
         def forward(
             self, hidden_states: torch.Tensor, router_logits: torch.Tensor
         ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            assert hidden_states.ndim == 2
             assert router_logits.dtype == torch.float32
             routed = hidden_states + 1.0
             shared = hidden_states * 2.0
@@ -771,8 +779,13 @@ def test_minimax_m3_moe_and_mlp_routing_ebias_and_forward(
     ):
         # 1. MiniMaxM3MLP forward and activation parameters.
         mlp = MiniMaxM3MLP(cfg, intermediate_size=12, prefix="model.layers.0.mlp")
-        mlp_out = mlp(torch.zeros((3, 8), dtype=torch.bfloat16))
+        mlp_in = torch.zeros((3, 8), dtype=torch.bfloat16)
+        mlp_out = mlp(mlp_in)
+        raw_gate_up, _ = mlp.gate_up_proj(mlp_in)
+        expected_mlp_out = mlp.act_fn(raw_gate_up)[:, :8] * 2.0
         assert mlp_out.shape == (3, 8)
+        assert not torch.allclose(mlp_out, raw_gate_up[:, :8] * 2.0)
+        torch.testing.assert_close(mlp_out, expected_mlp_out)
         assert mlp.act_fn.swiglu_limit == pytest.approx(6.0)
         assert mlp.act_fn.alpha == pytest.approx(1.5)
 
@@ -797,7 +810,9 @@ def test_minimax_m3_moe_and_mlp_routing_ebias_and_forward(
     assert fk["routed_scaling_factor"] == pytest.approx(3.5)
     assert fk["router_logits_dtype"] == torch.float32
     assert fk["shared_experts"] is moe.shared_experts
-    # Shared expert MLP uses reduce_results=False inside MoE.
+    # Shared expert MLP uses shared_intermediate_size=10 and reduce_results=False.
+    assert linear_calls[-2][1][1] == [10, 10]
+    assert linear_calls[-1][1][0] == 10
     assert linear_calls[-1][2]["reduce_results"] is False
 
     # 3. _ebias_weight_loader converts BF16 -> FP32 and rejects mismatched shapes.
