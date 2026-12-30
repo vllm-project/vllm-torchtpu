@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -31,8 +33,16 @@ from vllm.config import (
 )
 from vllm.model_executor.models.registry import ModelRegistry
 
+from vllm_torchtpu.layers.adapter.sample import (
+    rejection_sampler as rejection_sampler_module,
+)
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    SparseDraftProbs,
+)
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import dflash2 as dflash2_module
+from vllm_torchtpu.spec_decode import draft_probs_store as store_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import (
     DFlash2Proposer,
@@ -42,6 +52,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
 from vllm_torchtpu.spec_decode.dflash2_layers import CandidateSelector, score_edges
+from vllm_torchtpu.spec_decode.draft_probs_store import SamplingDrafter
 
 from .proposer_test_utils import make_dflash_proposer
 
@@ -358,7 +369,7 @@ def test_load_model_accepts_valid_drafter(monkeypatch):
 @pytest.mark.parametrize(
     "spec_override, match",
     [
-        ({"draft_sample_method": "probabilistic"}, "verification consumes q"),
+        ({"draft_sample_method": "probabilistic"}, "end-to-end verification"),
         ({"enable_adaptive_verification": True}, "enable_adaptive_verification"),
     ],
 )
@@ -567,15 +578,36 @@ def test_selector_walk_joint_frequencies_match_q():
     assert (torch.abs(freq - joint_expected)[mask] <= 4.0 * sigma[mask]).all()
 
 
+def _stub_host_store_ops(monkeypatch) -> list[tuple[int, int]]:
+    writes: list[tuple[int, int]] = []
+
+    def write(buffer, rows, start):
+        start_idx = int(start[0])
+        buffer[start_idx : start_idx + rows.shape[0]] = rows
+        writes.append((start_idx, rows.shape[0]))
+
+    monkeypatch.setattr(store_module, "write_draft_probs_rows", write)
+    monkeypatch.setattr(
+        store_module,
+        "_gather_draft_probs",
+        inspect.unwrap(store_module._gather_draft_probs),
+    )
+    return writes
+
+
 def _probabilistic_setup(
     monkeypatch,
     *,
     temps: list[float] | None = None,
     all_greedy: bool = False,
     num_reqs: int = 2,
+    max_num_reqs: int = 8,
+    max_bucket_reqs: int | None = None,
+    req_ids: list[str] | None = None,
 ) -> tuple[DFlash2Proposer, torch.Generator, torch.Tensor, torch.Tensor]:
     _enable_probabilistic(monkeypatch)
-    proposer, input_ids, positions, _ = _toy_setup(
+    _stub_host_store_ops(monkeypatch)
+    proposer, input_ids, positions, block_size = _toy_setup(
         num_reqs=num_reqs, draft_sample_method="probabilistic"
     )
     assert proposer.probabilistic is True
@@ -585,15 +617,21 @@ def _probabilistic_setup(
     proposer._dflash_forward_and_sample_probabilistic = MethodType(
         DFlash2Proposer._dflash_forward_and_sample_probabilistic.__wrapped__, proposer
     )
+    bucket_reqs = max_bucket_reqs if max_bucket_reqs is not None else max(num_reqs, 4)
+    proposer.draft_forward_buckets = lambda: [bucket_reqs * block_size]
     gen = torch.Generator().manual_seed(17)
+    proposer.runner.max_num_reqs = max_num_reqs
+    proposer.runner._max_spec_verify_len = lambda: max_num_reqs * 4
     proposer.runner._dp_lockstep_enabled = lambda: False
     proposer.runner._registered_h2d_sources = set()
     proposer.runner._unfenced_h2d_sources = []
     proposer.runner._get_sampling_generator = lambda: gen
     temp_vals = temps if temps is not None else [0.8, 0.0]
+    ids = req_ids if req_ids is not None else [f"r{i}" for i in range(len(temp_vals))]
     proposer.runner.input_batch = SimpleNamespace(
         all_greedy=all_greedy,
         temperature_cpu_tensor=torch.tensor(temp_vals, dtype=torch.float32),
+        req_ids=ids,
     )
     return proposer, gen, input_ids, positions
 
@@ -625,7 +663,7 @@ def test_probabilistic_draft_forward_temperatures(monkeypatch):
 
     # Chunk starts at index 1 ([0.0, 1e-6, 0.7]) with 2 padding rows.
     # Live temperatures are copied through without clamping; padding rows are 0.0.
-    staged_temps, _ = proposer.runner._unfenced_h2d_sources[-1]
+    staged_temps, _ = proposer.runner._unfenced_h2d_sources[0]
     assert torch.equal(
         staged_temps, torch.tensor([0.0, 1e-6, 0.7, 0.0, 0.0], dtype=torch.float32)
     )
@@ -673,7 +711,13 @@ def test_probabilistic_greedy_and_warmup_routing(
         _, _, _, temps_arg, uniform_arg = prob_spy.call_args.args
         assert torch.equal(temps_arg, torch.zeros(2, dtype=torch.float32))
         assert torch.equal(uniform_arg, torch.zeros(2, 3, TOP_K, dtype=torch.float32))
-        assert not proposer.runner._unfenced_h2d_sources
+        if warmup and not has_chunk:
+            # Warmup compiles the buffer write at row 0 (no temperature upload).
+            assert [t.tolist() for t, _ in proposer.runner._unfenced_h2d_sources] == [
+                [0]
+            ]
+        else:
+            assert not proposer.runner._unfenced_h2d_sources
         cached_t, cached_u = proposer._zero_sampling_inputs(2, (2, 3, TOP_K))
         assert temps_arg is cached_t and uniform_arg is cached_u
     else:
@@ -711,3 +755,269 @@ def test_dummy_draft_forward_uses_single_probabilistic_program(
     _, _, _, temps_arg, uniform_arg = prob_spy.call_args.args
     assert torch.equal(temps_arg, torch.zeros(2, dtype=torch.float32))
     assert torch.equal(uniform_arg, torch.zeros(2, 3, TOP_K, dtype=torch.float32))
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_two_chunk_record_and_gather_order(monkeypatch):
+    proposer, _, input_ids, positions = _probabilistic_setup(
+        monkeypatch,
+        temps=[0.7, 0.9, 0.1, 0.5, 0.8],
+        num_reqs=5,
+        max_num_reqs=6,
+        max_bucket_reqs=2,
+        req_ids=["r0", "r1", "r2", "r3", "r4"],
+    )
+    bs = proposer.block_size
+    chunk0 = SimpleNamespace(start_index=0, num_reqs=2)
+    # Start chunk1 past next_row (2) to verify stored rows follow next_row,
+    # not batch start_index.
+    chunk1 = SimpleNamespace(start_index=3, num_reqs=2)
+
+    _, (c0, q0) = proposer._draft_forward(
+        contextlib.nullcontext, input_ids[: 2 * bs], positions[: 2 * bs], chunk0
+    )
+    _, (c1, q1) = proposer._draft_forward(
+        contextlib.nullcontext, input_ids[3 * bs :], positions[3 * bs :], chunk1
+    )
+
+    # Verify in a shuffled order with different draft lengths + padding token.
+    req_ids = ["r4", "r0", "r3"]
+    draft_lengths = np.array([2, 3, 1], dtype=np.int32)
+    # segment_ids: 0->r4 (2 toks), 1->r0 (3 toks), 2->r3 (1 tok), 3->padding (1 tok)
+    segment_ids = torch.tensor([0, 0, 1, 1, 1, 2, 3], dtype=torch.int64)
+    group_indices = torch.tensor([0, 1, 0, 1, 2, 0, 0], dtype=torch.int32)
+
+    gathered = proposer.gather_draft_probs(
+        req_ids, draft_lengths, segment_ids, group_indices
+    )
+    assert isinstance(gathered, SparseDraftProbs)
+    assert gathered.token_ids.shape == (7, TOP_K)
+    assert gathered.probs.shape == (7, TOP_K)
+    assert gathered.token_ids.dtype == torch.int32
+    assert gathered.probs.dtype == torch.float32
+
+    expected_c = torch.stack(
+        [c1[1, 0], c1[1, 1], c0[0, 0], c0[0, 1], c0[0, 2], c1[0, 0]]
+    )
+    expected_q = torch.stack(
+        [q1[1, 0], q1[1, 1], q0[0, 0], q0[0, 1], q0[0, 2], q1[0, 0]]
+    )
+    assert torch.equal(gathered.token_ids[:6], expected_c)
+    assert torch.equal(gathered.probs[:6], expected_q)
+    # Padding slot reads row 0 of the store (finite values).
+    assert torch.isfinite(gathered.probs[6]).all()
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_gather_fallbacks_and_over_cap_warning(monkeypatch):
+    proposer, gen, input_ids, positions = _probabilistic_setup(
+        monkeypatch,
+        temps=[0.7, 0.8],
+        num_reqs=2,
+        max_num_reqs=4,
+        max_bucket_reqs=1,
+        req_ids=["r0", "r1"],
+    )
+    writes = _stub_host_store_ops(monkeypatch)
+    seg = torch.tensor([0, 0, 1], dtype=torch.int64)
+    grp = torch.tensor([0, 1, 0], dtype=torch.int32)
+
+    # Before any draft forward, store is absent -> None.
+    assert (
+        proposer.gather_draft_probs(
+            ["r0", "r1"], np.array([2, 1], dtype=np.int32), seg, grp
+        )
+        is None
+    )
+
+    # Over-cap chunk (> max_rows=1) logs warning once, skips RNG and write.
+    warn = mock.MagicMock()
+    monkeypatch.setattr(dflash_module.logger, "warning", warn)
+    chunk_big = SimpleNamespace(start_index=0, num_reqs=2)
+    state_before = gen.get_state()
+    proposer._draft_forward(contextlib.nullcontext, input_ids, positions, chunk_big)
+    warn.assert_called_once()
+    assert torch.equal(gen.get_state(), state_before)
+    assert writes == []
+    assert proposer._draft_probs_store is None
+    assert (
+        proposer.gather_draft_probs(
+            ["r0", "r1"], np.array([2, 1], dtype=np.int32), seg, grp
+        )
+        is None
+    )
+
+    # Over-cap warmup also skips buffer write and leaves the store unallocated.
+    proposer._draft_forward(
+        contextlib.nullcontext, input_ids, positions, None, warmup=True
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    assert writes == []
+    assert proposer._draft_probs_store is None
+
+    # A second over-cap chunk does not emit another warning.
+    proposer._draft_forward(contextlib.nullcontext, input_ids, positions, chunk_big)
+    warn.assert_called_once()
+
+    # Record a single valid request within max_rows.
+    bs = proposer.block_size
+    chunk_ok = SimpleNamespace(start_index=0, num_reqs=1)
+    proposer._draft_forward(
+        contextlib.nullcontext, input_ids[:bs], positions[:bs], chunk_ok
+    )
+    assert proposer._probs_store().request_rows == {"r0": 0}
+    # Missing buffer row for "r1" -> None.
+    assert (
+        proposer.gather_draft_probs(
+            ["r0", "r1"], np.array([2, 1], dtype=np.int32), seg, grp
+        )
+        is None
+    )
+    # n > K (4 > 3) -> None.
+    seg_long = torch.tensor([0, 0, 0, 0], dtype=torch.int64)
+    grp_long = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    assert (
+        proposer.gather_draft_probs(
+            ["r0"], np.array([4], dtype=np.int32), seg_long, grp_long
+        )
+        is None
+    )
+
+    # all_greedy records nothing after a reset.
+    proposer._probs_store().reset()
+    proposer.runner.input_batch.all_greedy = True
+    proposer._draft_forward(
+        contextlib.nullcontext, input_ids[:bs], positions[:bs], chunk_ok
+    )
+    assert (
+        proposer.gather_draft_probs(
+            ["r0"], np.array([2], dtype=np.int32), seg[:2], grp[:2]
+        )
+        is None
+    )
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_warmup_write_and_propose_resets_store(monkeypatch):
+    proposer, gen, input_ids, positions = _probabilistic_setup(
+        monkeypatch, temps=[0.8, 0.7], num_reqs=2, req_ids=["r0", "r1"]
+    )
+    writes = _stub_host_store_ops(monkeypatch)
+
+    state_before = gen.get_state()
+    proposer._draft_forward(
+        contextlib.nullcontext, input_ids, positions, None, warmup=True
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    # Warmup compiles buffer write at row 0 for both buffers (cand_ids, q)
+    # without recording request rows.
+    assert writes == [(0, 2), (0, 2)]
+    assert proposer._probs_store().request_rows == {}
+
+    seg = torch.tensor([0, 0, 1], dtype=torch.int64)
+    grp = torch.tensor([0, 1, 0], dtype=torch.int32)
+    warm = proposer.warmup_draft_probs(seg, grp)
+    assert isinstance(warm, SparseDraftProbs)
+    assert warm.token_ids.shape == (3, TOP_K)
+    assert warm.probs.shape == (3, TOP_K)
+
+    # Record live rows, then confirm propose() resets the row table.
+    chunk = SimpleNamespace(start_index=0, num_reqs=2)
+    proposer._draft_forward(contextlib.nullcontext, input_ids, positions, chunk)
+    assert set(proposer._probs_store().request_rows) == {"r0", "r1"}
+
+    proposer.runner.input_batch.num_reqs = 0
+    proposer.propose(None, [], None, None)
+    assert proposer._probs_store().request_rows == {}
+    assert proposer._probs_store().next_row == 0
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_probabilistic_hbm_reserve_bytes_and_protocol(monkeypatch):
+    greedy = _make_proposer(num_speculative_tokens=3)
+    greedy.draft_model = _build_toy_drafter()
+    assert isinstance(greedy, SamplingDrafter)
+    assert greedy.probabilistic_hbm_reserve_bytes() == 0
+
+    _enable_probabilistic(monkeypatch)
+    prob = _make_proposer(num_speculative_tokens=3, draft_sample_method="probabilistic")
+    prob.draft_model = _build_toy_drafter()
+    prob.runner.max_num_reqs = 6
+    prob.runner._max_spec_verify_len = lambda: 16
+    prob.draft_forward_buckets = lambda: [4 * prob.block_size]
+
+    assert isinstance(prob, SamplingDrafter)
+    entry_bytes = torch.int32.itemsize + torch.float32.itemsize
+    store_rows = 6 + 4
+    expected = store_rows * 3 * TOP_K * entry_bytes + 16 * TOP_K * entry_bytes
+    assert prob.probabilistic_hbm_reserve_bytes() == expected
+    # Raising draft_forward_buckets after first read keeps the cap latched.
+    prob.draft_forward_buckets = lambda: [12 * prob.block_size]
+    assert prob._max_draft_rows() == 4
+    assert prob.probabilistic_hbm_reserve_bytes() == expected
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_sparse_draft_probs_matches_dense_in_rejection_sampler(monkeypatch):
+    proposer, _, input_ids, positions = _probabilistic_setup(
+        monkeypatch,
+        temps=[0.8, 0.6],
+        num_reqs=2,
+        max_num_reqs=4,
+        max_bucket_reqs=2,
+        req_ids=["r0", "r1"],
+    )
+    chunk = SimpleNamespace(start_index=0, num_reqs=2)
+    draft_ids, _ = proposer._draft_forward(
+        contextlib.nullcontext, input_ids, positions, chunk
+    )
+
+    draft_lengths = np.array([3, 2], dtype=np.int32)
+    segment_ids = torch.tensor([0, 0, 0, 1, 1], dtype=torch.int32)
+    group_indices = torch.tensor([0, 1, 2, 0, 1], dtype=torch.int32)
+    flat_drafts = torch.cat([draft_ids[0, :3], draft_ids[1, :2]]).to(torch.int32)
+
+    sparse_q = proposer.gather_draft_probs(
+        ["r0", "r1"], draft_lengths, segment_ids, group_indices
+    )
+    assert isinstance(sparse_q, SparseDraftProbs)
+
+    dense_q = torch.zeros((5, VOCAB), dtype=torch.float32)
+    dense_q.scatter_add_(1, sparse_q.token_ids.to(torch.int64), sparse_q.probs)
+
+    gen = torch.Generator().manual_seed(123)
+    target_logits = torch.randn(5, VOCAB, generator=gen, dtype=torch.float32)
+    bonus_token_ids = torch.tensor([1, 2], dtype=torch.int32)
+    num_draft_tokens = torch.tensor([3, 2], dtype=torch.int32)
+    temperatures = torch.tensor(
+        [[0.8], [0.8], [0.8], [0.6], [0.6]], dtype=torch.float32
+    )
+    top_k = torch.full((5, 1), VOCAB, dtype=torch.int32)
+    top_p = torch.ones((5, 1), dtype=torch.float32)
+    accept_u = torch.rand(5, generator=gen, dtype=torch.float32)
+    recover_u = torch.rand(5, VOCAB, generator=gen, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        rejection_sampler_module,
+        "_random_rejection_sample_with_segment",
+        inspect.unwrap(rejection_sampler_module._random_rejection_sample_with_segment),
+    )
+    sampler = RejectionSampler()
+    common = dict(
+        draft_token_ids=flat_drafts,
+        num_draft_tokens=num_draft_tokens,
+        target_logits=target_logits,
+        bonus_token_ids=bonus_token_ids,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=3,
+        temperatures=temperatures,
+        top_k=top_k,
+        top_p=top_p,
+        accept_u=accept_u,
+        recover_u=recover_u,
+        do_sampling=True,
+    )
+    sparse_out = sampler(**common, draft_probs=sparse_q)
+    dense_out = sampler(**common, draft_probs=dense_q)
+    assert torch.equal(sparse_out, dense_out)

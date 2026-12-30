@@ -35,8 +35,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.spec_decode.draft_probs_store import sampling_drafter
 
 if TYPE_CHECKING:
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import SparseDraftProbs
     from vllm_torchtpu.runner.model_adapters import VerifyChunk
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -50,13 +52,14 @@ class SpecVerifyInputs:
     from `_build_padded_sampling_params`). `bonus_u` [num_reqs, vocab],
     `accept_u` (shaped like `draft_token_ids`) and `recover_u`
     [num_tokens, vocab] are the runner's draws, in its order.
-    `draft_probs` [num_tokens, vocab] float32 is q, the distribution each
-    draft token was sampled from, when the drafter sampled the chunk's
-    drafts (probabilistic DSpark); the runner's branch passes it to the
+    `draft_probs` is q, the distribution each draft token was sampled from,
+    when the drafter sampled the chunk's drafts (`[num_tokens, vocab]`
+    float32 for dense proposers such as DSpark, or `SparseDraftProbs` for
+    sparse proposers such as DFlash2); the runner's branch passes it to the
     rejection sampler as `draft_probs`. None otherwise, which the sampler
     verifies as one-hot: under greedy drafting, and for a sampling
-    drafter's chunk with a request that has no q row
-    (`SamplingDrafter.gather_draft_probs`).
+    drafter's chunk with a request that has no q row or draft length above
+    `num_speculative_tokens` (`SamplingDrafter.gather_draft_probs`).
     `topk_candidates` and `apply_topk_topp` are the runner's per-step sampler
     choices; `any_top_k` is False when no running request sets top-k.
 
@@ -79,7 +82,7 @@ class SpecVerifyInputs:
     bonus_u: torch.Tensor
     accept_u: torch.Tensor
     recover_u: torch.Tensor
-    draft_probs: torch.Tensor | None
+    draft_probs: torch.Tensor | SparseDraftProbs | None
     synthetic_conditional_rates: torch.Tensor | None
     synthetic_mode: bool
     max_draft_tokens: int
@@ -171,7 +174,12 @@ def warm_verify_inputs(
     pair of the runner's verify sweep (`_spec_verify_warm_pairs`), with the
     dtypes of `get_spec_decode_metadata` and `verify_inputs`, at
     ``topk_candidates=0``, ``apply_topk_topp=True`` and ``any_top_k=True``.
-    `with_draft_probs` gives a zero q, else `draft_probs` is None. A drafter
+    `with_draft_probs` takes q from
+    `sampling_drafter(runner.drafter).warmup_draft_probs(...)` (matching the
+    runner's verify warmup, so sparse drafters warm a `SparseDraftProbs` and
+    dense drafters warm `[num_tokens, vocab]` float32), falling back to a
+    dense zero `[num_tokens, vocab]` tensor when no sampling drafter is
+    attached; else `draft_probs` is None. A drafter
     that samples its drafts (`draft_probs_store.sampling_drafter`) verifies a chunk with
     or without q (see `SpecVerifyInputs`), so a model warms both for one, as
     the runner's own verify warmup does.
@@ -185,23 +193,32 @@ def warm_verify_inputs(
     def zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         return torch.zeros(shape, dtype=dtype).to(device)
 
+    segment_ids = zeros((num_tokens,), torch.int64)
+    group_indices = zeros((num_tokens,), torch.int32)
+    draft_probs: torch.Tensor | SparseDraftProbs | None = None
+    if with_draft_probs:
+        drafter = sampling_drafter(runner.drafter)
+        draft_probs = (
+            drafter.warmup_draft_probs(segment_ids, group_indices)
+            if drafter is not None
+            else zeros((num_tokens, vocab), torch.float32)
+        )
+
     return SpecVerifyInputs(
         logits=zeros((num_tokens, vocab), logits_dtype),
         bonus_logits_indices=zeros((num_reqs,), torch.int32),
         target_logits_indices=zeros((num_tokens,), torch.int32),
         draft_token_ids=zeros((num_tokens,), torch.int32),
         num_draft_tokens=zeros((num_reqs,), torch.int32),
-        segment_ids=zeros((num_tokens,), torch.int64),
-        group_indices=zeros((num_tokens,), torch.int32),
+        segment_ids=segment_ids,
+        group_indices=group_indices,
         temperatures=torch.ones((num_reqs, 1), dtype=logits_dtype).to(device),
         top_k=zeros((num_reqs, 1), torch.int32),
         top_p=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         bonus_u=zeros((num_reqs, vocab), torch.float32),
         accept_u=zeros((num_tokens,), torch.float32),
         recover_u=zeros((num_tokens, vocab), torch.float32),
-        draft_probs=(
-            zeros((num_tokens, vocab), torch.float32) if with_draft_probs else None
-        ),
+        draft_probs=draft_probs,
         synthetic_conditional_rates=runner.rejection_sampler.synthetic_conditional_rates,
         synthetic_mode=runner.rejection_sampler.synthetic_mode,
         max_draft_tokens=runner.speculative_config.num_speculative_tokens,

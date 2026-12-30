@@ -159,7 +159,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    SparseDraftProbs,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     SAMPLING_EPS,
@@ -6364,12 +6367,12 @@ class TPUModelRunner(GPUModelRunner):
 
     def _gather_spec_draft_probs(
         self, md: SpecDecodeMetadata, cur_start_idx: int, cur_end_idx: int
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | SparseDraftProbs | None:
         """The distribution each of this chunk's draft tokens was sampled
-        from, `[padded_logits_length, vocab]`, when the drafter sampled
-        probabilistically (SamplingDrafter.gather_draft_probs). None, which
-        the sampler verifies as one-hot, for greedy drafting and for a
-        sampling drafter's chunk with a request that has no q row."""
+        from, `[padded_logits_length, vocab]` or `SparseDraftProbs`, when the
+        drafter sampled probabilistically (SamplingDrafter.gather_draft_probs).
+        None, which the sampler verifies as one-hot, for greedy drafting and
+        for a sampling drafter's chunk with a request that has no q row."""
         drafter = sampling_drafter(self.drafter)
         if drafter is None:
             return None
@@ -9013,7 +9016,7 @@ class TPUModelRunner(GPUModelRunner):
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
             token_inputs: tuple[torch.Tensor, ...] = ()
-            warm_q: torch.Tensor | None = None
+            warm_q: torch.Tensor | SparseDraftProbs | None = None
             drafter = sampling_drafter(self.drafter)
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
@@ -9084,7 +9087,7 @@ class TPUModelRunner(GPUModelRunner):
                 # drafter gathers q as a verify chunk does, which compiles
                 # that gather at this length too. q depends only on the
                 # length, so it is gathered once per length.
-                warm_draft_probs: list[torch.Tensor | None] = [None]
+                warm_draft_probs: list[torch.Tensor | SparseDraftProbs | None] = [None]
                 if drafter is not None:
                     if warm_q is None:
                         warm_q = drafter.warmup_draft_probs(segment_ids, group_indices)

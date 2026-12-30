@@ -745,6 +745,7 @@ def _sv_sampling_drafter(runner, q):
         return q
 
     drafter.gather_draft_probs = gather_draft_probs
+    drafter.warmup_draft_probs = lambda segment_ids, group_indices: torch.zeros_like(q)
     runner.drafter = drafter
     runner.input_batch.req_ids = ["r0", "r1"]
     return runner

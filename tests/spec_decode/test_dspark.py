@@ -29,7 +29,6 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import draft_probs_store as store_module
-from vllm_torchtpu.spec_decode import dspark as dspark_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.utils import sample_draft_tokens
@@ -488,7 +487,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
     monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
     warn = mock.MagicMock()
-    monkeypatch.setattr(dspark_module.logger, "warning", warn)
+    monkeypatch.setattr(dflash_module.logger, "warning", warn)
     calls = []
 
     def forward(
@@ -538,7 +537,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
         assert p._draft_probs_store is None
         # The fallback says so once, with the reserved and the largest row
         # counts, though precompile and the live step both fell back.
-        warn.assert_called_once_with(mock.ANY, 10, 24, 10)
+        warn.assert_called_once_with(mock.ANY, "DSpark", 10, 24, 10)
 
 
 def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
@@ -750,14 +749,11 @@ def test_q_gather_then_write_reads_the_old_rows_on_tpu():
 
 def test_propose_resets_q():
     p = _probabilistic_proposer(num_reqs=1, all_greedy=False)
+    p.runner.input_batch.num_reqs = 0
     store = p._probs_store()
     store.request_rows = {"stale": 0}
     store.next_row = 2
-    with mock.patch(
-        "vllm_torchtpu.spec_decode.dflash.DFlashProposer.propose", return_value=[]
-    ) as base:
-        p.propose(None, [], None, None)
-    base.assert_called_once()
+    assert p.propose(None, [], None, None) == []
     assert store.request_rows == {} and store.next_row == 0
 
 
