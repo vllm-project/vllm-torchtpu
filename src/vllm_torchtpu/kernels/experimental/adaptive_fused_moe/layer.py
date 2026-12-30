@@ -38,7 +38,6 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.host import (
     expert_visit_list,
     local_slab_rows,
     pair_block_hist,
-    pow2_shift,
     ragged_stride_bound,
     routing_block,
     shard_count_vector,
@@ -60,82 +59,27 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.router_ops import (
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.token_parallel import (
     TokenReplicaLayout,
 )
-from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
-    build_combine_kernel,
-    combine_misfit_reason,
-    combine_step_tokens,
-    combine_uses_kernel,
-)
-from vllm_torchtpu.logger import init_logger
-
-logger = init_logger(__name__)
+from vllm_torchtpu.kernels.fused_moe.v2 import layer as v2_layer
 
 
 def _combine_arrivals(
     arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
 ):
-    """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
+    """fused_moe/v2's combine (v2_layer._combine_arrivals), which gates the
+    same kernel on the same tables; its XLA fallback logs this layer's name.
 
-    Two tables index two different objects, so each owns its own clamp.
-    `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
-    below it is a DMA address. `mirror_pos` is a position in the wire's scale
-    mirror, which is [sublanes, tile_m] because a transport can only address
-    the mirror a sublane at a time and a sublane holds tile_m f32 whatever is
-    written in it -- so a whole source TILE's scales are one sublane and the
-    mirror position is NOT the arrival row.
-
-    Where fused_moe/v2's combine kernel applies (its combine_uses_kernel) the
-    row gather and the weighted sum are one Mosaic call: XLA answers
-    `arrivals[rows]` with a SparseCore gather whose output is in HBM at any
-    size, so the rows are written out and read straight back before the sum
-    sees them.
-    Everywhere else -- below the minimum token threshold, or where the `pos`
-    and `coef` tables neither fit SMEM nor stream through SMEM windows, or
-    only stream and the rows are under COMBINE_WINDOW_MIN_ROW_BYTES --
-    the fused XLA epilogue below stays.
-
-    Both paths fold the arrival row's scale and the router weight into one
-    coefficient over K * t_local values, so each of the K * t_local * hidden
-    elements is multiplied once rather than twice.
+    The wire's scale mirror here is [sublanes, tile_m], a shape v2 reads
+    through the same flat position.
     """
-    t_local, topk = pos.shape
-    recv_rows, lane_blocks, lanes = arrivals.shape
-    mirror_sublanes, tile_m = arrival_scales.shape
-    hidden = lane_blocks * lanes
-    # A gather clamps an out-of-range index to the last one; a DMA does not,
-    # and a sublane index clamped on its own would pair the last sublane with
-    # the wrong lane. Neither position is ever negative.
-    rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(tile_m, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
-    coef = row_scales * topk_weights.astype(jnp.float32)
-    row_bytes = hidden * jnp.dtype(arrivals.dtype).itemsize
-    if combine_uses_kernel(t_local, topk, row_bytes):
-        combine = build_combine_kernel(
-            t_local=t_local,
-            topk=topk,
-            hidden=hidden,
-            lane_blocks=lane_blocks,
-            wire_dtype=arrivals.dtype,
-            out_dtype=out_dtype,
-        )
-        return combine(arrivals, coef, rows)
-    if combine_step_tokens(t_local):
-        logger.info_once(
-            "adaptive_fused_moe: %s; using XLA combine epilogue",
-            combine_misfit_reason(t_local, topk, row_bytes),
-        )
-    rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
-    coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
-    terms = []
-    for k in range(topk):
-        slot_rows = lax.slice(
-            rows_fp8, (k * t_local, 0, 0), ((k + 1) * t_local, lane_blocks, lanes)
-        )
-        slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
-        terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
+    return v2_layer._combine_arrivals(
+        arrivals,
+        arrival_scales,
+        pos,
+        mirror_pos,
+        topk_weights,
+        out_dtype,
+        log_prefix="adaptive_fused_moe",
+    )
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):

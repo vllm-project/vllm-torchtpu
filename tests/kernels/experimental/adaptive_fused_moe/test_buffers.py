@@ -24,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import host, layer
 from vllm_torchtpu.kernels.fused_moe.v2 import kernel as v2_kernel
+from vllm_torchtpu.kernels.fused_moe.v2 import layer as v2_layer
 
 
 @pytest.mark.parametrize(
@@ -121,7 +122,7 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
                 f"build_combine_kernel should not be called when over SMEM: {kwargs}"
             )
 
-        monkeypatch.setattr(layer, "build_combine_kernel", _fail_if_built)
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fail_if_built)
         got = layer._combine_arrivals(*args)
         assert got.shape == (t_local, hidden)
         assert got.dtype == jnp.bfloat16
@@ -142,7 +143,7 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
             recorded["kwargs"] = kwargs
             return lambda arrivals, coef, rows: sentinel
 
-        monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args) is sentinel
         assert recorded["kwargs"] == {
             "t_local": t_local,
@@ -189,7 +190,7 @@ def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch)
         )
         logged = []
         monkeypatch.setattr(
-            layer.logger, "info_once", lambda msg, *a: logged.append(msg % a)
+            v2_layer.logger, "info_once", lambda msg, *a: logged.append(msg % a)
         )
         built = []
         sentinel = jnp.zeros((t_local, hidden), jnp.bfloat16)
@@ -198,9 +199,10 @@ def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch)
             built.append(kwargs["hidden"])
             return lambda arrivals, coef, rows: sentinel
 
-        monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args).shape == (t_local, hidden)
         assert built == []
+        assert logged[-1].startswith("adaptive_fused_moe: "), logged
         assert logged[-1].endswith(
             f"got {row_bytes}-byte rows; using XLA combine epilogue"
         ), logged

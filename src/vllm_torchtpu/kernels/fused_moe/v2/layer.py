@@ -124,7 +124,13 @@ def _row_routes(scores, gate_l):
 
 
 def _combine_arrivals(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
+    arrivals,
+    arrival_scales,
+    pos,
+    mirror_pos,
+    topk_weights,
+    out_dtype,
+    log_prefix: str = "fused_ep_moe_v2",
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -150,7 +156,8 @@ def _combine_arrivals(
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
-    elements is multiplied once rather than twice.
+    elements is multiplied once rather than twice. `log_prefix` names the
+    calling layer in the XLA fallback's log.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -177,7 +184,8 @@ def _combine_arrivals(
         return combine(arrivals, coef, rows)
     if combine_step_tokens(t_local):
         logger.info_once(
-            "fused_ep_moe_v2: %s; using XLA combine epilogue",
+            "%s: %s; using XLA combine epilogue",
+            log_prefix,
             combine_misfit_reason(t_local, topk, row_bytes),
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]

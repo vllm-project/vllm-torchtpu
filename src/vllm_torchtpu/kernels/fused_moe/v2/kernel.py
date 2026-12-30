@@ -2440,12 +2440,9 @@ COMBINE_LAND_VMEM_FRACTION = 0.85
 # streamed into a window per parity. A window DMA starts at a multiple of the
 # window, and HBM keeps a 32-bit vector in tiles of this many entries.
 COMBINE_WINDOW_ALIGNMENT = host.HIDDEN_LANE_BLOCK
-# The kernel issues a DMA per arrival row while XLA's gather is bound by the
-# bytes it moves, so narrow rows favour XLA. Streamed tables are only used
-# from this row size: on v7x at t_local 16384 and 32768, topk 8 and 10,
-# windowed over XLA measured 1.19-1.28 with 2 KiB rows (FP8 at hidden 2048,
-# bf16 at 1024), 0.99-1.04 with 3 KiB, 0.80-0.84 with 4 KiB (FP8 at 4096,
-# bf16 at 2048) and 0.49-0.66 from 6 KiB up.
+# The kernel issues a DMA per arrival row and XLA's gather is bound by bytes,
+# so tables stream only from this row size; on v7x windowed over XLA is
+# 1.19-1.28 with 2 KiB rows, 0.99-1.04 with 3 KiB and 0.80-0.84 with 4 KiB.
 COMBINE_WINDOW_MIN_ROW_BYTES = 4096
 
 
@@ -2474,9 +2471,8 @@ def combine_window_entries(t_local: int, topk: int) -> int:
 def combine_tables_fit(t_local: int, topk: int, info=None) -> bool:
     """Whether the combine kernel's scalar-prefetched tables fit SMEM.
 
-    Where they do not, the layer streams them through SMEM windows
-    (combine_windows_fit) for rows of at least COMBINE_WINDOW_MIN_ROW_BYTES,
-    and keeps the XLA epilogue otherwise.
+    Where they do not, the kernel streams them through SMEM windows
+    (combine_streams_tables), and the layer keeps the XLA epilogue otherwise.
     """
     return combine_prefetch_bytes(t_local, topk) <= host.smem_budget(info)
 
@@ -2487,6 +2483,14 @@ def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
     return bool(entries) and _table_bytes(
         COMBINE_PARITIES * entries
     ) <= host.smem_budget(info)
+
+
+def combine_streams_tables(t_local: int, topk: int, row_bytes: int, info=None) -> bool:
+    """Whether tables over SMEM stream through windows: their windows fit and
+    the arrival rows are at least COMBINE_WINDOW_MIN_ROW_BYTES."""
+    return row_bytes >= COMBINE_WINDOW_MIN_ROW_BYTES and combine_windows_fit(
+        t_local, topk, info=info
+    )
 
 
 def combine_misfit_reason(t_local: int, topk: int, row_bytes: int, info=None) -> str:
@@ -2534,10 +2538,8 @@ def combine_uses_kernel(t_local: int, topk: int, row_bytes: int, info=None) -> b
         return False
     if info is None:
         info = pltpu.get_tpu_info()
-    if combine_tables_fit(t_local, topk, info=info):
-        return True
-    return row_bytes >= COMBINE_WINDOW_MIN_ROW_BYTES and combine_windows_fit(
-        t_local, topk, info=info
+    return combine_tables_fit(t_local, topk, info=info) or combine_streams_tables(
+        t_local, topk, row_bytes, info=info
     )
 
 
@@ -2578,7 +2580,9 @@ def _build_combine_kernel(
 
     Where the two tables exceed the SMEM budget they stay in HBM, and each
     step's entries are streamed into the SMEM window of the step's parity,
-    like its rows (combine_windows_fit); same output.
+    like its rows; same output. That takes combine_streams_tables, the rule
+    combine_uses_kernel applies, so a caller that skips the gate gets a
+    ValueError where the layer would keep XLA.
 
     An arrival row is [lane blocks, 128] -- one register -- while the output
     is [tokens, hidden], which is that layout transposed: a token's hidden
@@ -2598,9 +2602,9 @@ def _build_combine_kernel(
         )
     win = tb * topk
     info = pltpu.get_tpu_info()
+    row_bytes = hidden * jnp.dtype(wire_dtype).itemsize
     windowed = not combine_tables_fit(t_local, topk, info=info)
-    if windowed and not combine_windows_fit(t_local, topk, info=info):
-        row_bytes = hidden * jnp.dtype(wire_dtype).itemsize
+    if windowed and not combine_streams_tables(t_local, topk, row_bytes, info=info):
         raise ValueError(combine_misfit_reason(t_local, topk, row_bytes, info=info))
     steps = t_local // tb
     gt = COMBINE_GROUP

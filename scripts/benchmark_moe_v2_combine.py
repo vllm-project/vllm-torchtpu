@@ -13,25 +13,11 @@
 # limitations under the License.
 """Microbenchmark: the fused EP MoE v2 combine stage on one TPU core.
 
-Times `layer._combine_arrivals` (FP8 or bf16 wire rows, bf16 out) at prefill shapes
-and prints each compiled variant's HBM temp bytes. Arms per point:
-
-* `xla` vs `windowed` where the `pos` and `coef` tables exceed SMEM
-  (`--over-smem`, default t_local 16384 and 32768): before the windows these
-  shapes fell back to the XLA gather epilogue.
-* `prefetch` vs `windowed` where the tables fit (`--in-smem`, default 8192):
-  SMEM is reported one byte short of the tables, so the same shape builds the
-  windowed kernel. This is the cost of streaming the tables.
-
-Kernel arms are forced, so `windowed` also runs below
-`kernel.COMBINE_WINDOW_MIN_ROW_BYTES`, where the layer keeps XLA. Pass several
-`--hidden` sizes, and `--wire bf16` for 2-byte rows, to see where it starts to
-win.
-
-Arms of a point run interleaved, best of `--rounds` x `--repeats` means of
-`--iters` back-to-back calls. Compilation and warmup are excluded.
-`floor_us` is the arrival rows read once plus the output written once at
-the chip's HBM bandwidth.
+Times `layer._combine_arrivals` (FP8 or bf16 wire rows, bf16 out) per arm at
+prefill shapes: `xla` vs `windowed` over SMEM, `prefetch` vs `windowed` within
+it. Kernel arms are forced, so `windowed` also runs below the layer's
+`kernel.COMBINE_WINDOW_MIN_ROW_BYTES`. Prints best and median us, `floor_us`
+(rows read and output written once at HBM bandwidth) and HBM temp bytes.
 
 Run:  python scripts/benchmark_moe_v2_combine.py --hidden 2048 3072 4096 7168
 """
@@ -86,8 +72,11 @@ def _arm(name, t_local, topk):
     real_info = pltpu.get_tpu_info
     real_uses = layer.combine_uses_kernel
     real_reason = layer.combine_misfit_reason
+    real_min_row_bytes = kernel.COMBINE_WINDOW_MIN_ROW_BYTES
     layer.combine_uses_kernel = lambda *a, **k: name != "xla"
     layer.combine_misfit_reason = lambda *a, **k: "forced XLA arm"
+    # The builder enforces the layer's row cutoff too.
+    kernel.COMBINE_WINDOW_MIN_ROW_BYTES = 0
     if name == "windowed" and kernel.combine_tables_fit(t_local, topk):
         short = dataclasses.replace(
             real_info(),
@@ -105,6 +94,7 @@ def _arm(name, t_local, topk):
         pltpu.get_tpu_info = real_info
         layer.combine_uses_kernel = real_uses
         layer.combine_misfit_reason = real_reason
+        kernel.COMBINE_WINDOW_MIN_ROW_BYTES = real_min_row_bytes
         kernel._COMBINE_CACHE.clear()
 
 
@@ -192,14 +182,43 @@ def bench_point(t_local, arms, topk, hidden, iters, repeats, rounds, wire="fp8")
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--over-smem", nargs="*", type=int, default=[16384, 32768])
-    parser.add_argument("--in-smem", nargs="*", type=int, default=[8192])
+    parser.add_argument(
+        "--over-smem",
+        nargs="*",
+        type=int,
+        default=[16384, 32768],
+        help="t_local values whose pos and coef tables exceed SMEM, timed "
+        "xla vs windowed; before the windows these fell back to XLA.",
+    )
+    parser.add_argument(
+        "--in-smem",
+        nargs="*",
+        type=int,
+        default=[8192],
+        help="t_local values whose tables fit SMEM, timed prefetch vs "
+        "windowed. SMEM is reported one byte short of the tables, so the same "
+        "shape builds windows: the cost of streaming the tables.",
+    )
     parser.add_argument("--topk", type=int, default=10)
-    parser.add_argument("--hidden", nargs="+", type=int, default=[4096])
+    parser.add_argument(
+        "--hidden",
+        nargs="+",
+        type=int,
+        default=[4096],
+        help="Pass several, and --wire bf16 for 2-byte rows, to see where "
+        "windowed starts to win.",
+    )
     parser.add_argument("--wire", choices=sorted(WIRES), default="fp8")
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=7)
-    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=2,
+        help="A point's arms run interleaved this many times; each reports "
+        "the best of rounds x repeats means of --iters back-to-back calls, "
+        "compile and warmup excluded.",
+    )
     args = parser.parse_args(argv)
     if any(h % LANES for h in args.hidden):
         parser.error(f"--hidden must be multiples of {LANES}")
