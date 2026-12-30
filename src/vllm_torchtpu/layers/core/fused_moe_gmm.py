@@ -696,9 +696,8 @@ def moe_gmm(
     if use_ep:
         # `argsort_revert_indices` is a permutation (each route's sorted
         # position), so sorting by it puts the weights in sorted order: the
-        # gather by the unmaterialized forward permutation. On a v6e at
-        # 16384 routes (scripts/benchmark_ep_route_sort.py), XLA's
-        # TensorCore scatter through it took 65.8 us, this sort 7.4 us.
+        # gather by the unmaterialized forward permutation, which XLA runs
+        # as a slower TensorCore scatter (scripts/benchmark_ep_route_sort.py).
         _, topk_weights_sorted = jax.lax.sort(
             (argsort_revert_indices, topk_weights_flat), num_keys=1, is_stable=False
         )
@@ -896,9 +895,9 @@ def fused_moe_func(
     local ids with an elementwise subtract and masks non-local experts.
     ``use_ep`` is a static flag enabling EP routing (identical across ranks,
     safe to bind as a compile-time constant); ``use_sparse_core`` is a static
-    flag selecting the #193 SparseCore ragged gather/gather-reduce (vs, under
+    flag selecting the SparseCore ragged gather/gather-reduce (vs, under
     EP, the TensorCore blockwise one-hot kernels where their shape constraints
-    hold, else the pre-#193 plain-JAX path).
+    hold, else the plain-JAX gather and sum).
 
     For packed weights, `rhs_quant_dtype` is used to specify the logical dtype of the
     weights. Currently, only INT4 logical weights packed inside INT32 or UINT32 carrier

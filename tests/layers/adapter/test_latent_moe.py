@@ -28,10 +28,26 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_torchtpu.layers.adapter import latent_moe
+from vllm_torchtpu.layers.adapter import expert_placement, latent_moe
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE, RoutedOutputTransform
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
+
+
+@pytest.fixture(autouse=True)
+def _no_outer_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each `LatentMoE` names its gate to expert placement: keep those
+    names to the test that made them."""
+    monkeypatch.setattr(expert_placement, "_OUTER_GATES", {})
+
+
+def _replicated(i: int, o: int, **kwargs) -> nn.Module:
+    """A bias-free replicated projection: one that commutes with the
+    all-reduce."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    del kwargs
+    return ReplicatedLinear(i, o, bias=False)
 
 
 def test_routed_output_transform_leaves_reduction_to_vllm_runner() -> None:
@@ -230,10 +246,13 @@ def test_caller_combines_refuses_a_runner_that_still_reduces(
         )
 
 
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
 def test_caller_combines_refuses_a_latent_norm(monkeypatch: pytest.MonkeyPatch):
+    """The up projection commutes with the all-reduce, so the norm alone
+    refuses."""
     monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(latent_moe, "GateLinear", _Recorder)
-    monkeypatch.setattr(latent_moe, "make_latent_projection", _Recorder)
+    monkeypatch.setattr(latent_moe, "make_latent_projection", _replicated)
     monkeypatch.setattr(latent_moe, "RMSNorm", _Recorder)
     with pytest.raises(NotImplementedError, match="commutes with the all-reduce"):
         LatentMoE(
@@ -330,8 +349,6 @@ def test_the_gate_is_named_to_placement_before_the_experts_are_built(
     """The gate scores the hidden states outside the runner, so the layer
     names it to the static placement, under its routed experts' name, before
     building them: the runner's constructor places the layer."""
-    from vllm_torchtpu.layers.adapter import expert_placement
-
     monkeypatch.setattr(expert_placement, "_OUTER_GATES", {})
     named = {}
 
@@ -342,6 +359,50 @@ def test_the_gate_is_named_to_placement_before_the_experts_are_built(
     layer = _build_moe(monkeypatch, fake_fused_moe)
     assert list(named) == ["model.layers.1.moe.experts"]
     assert named["model.layers.1.moe.experts"] is layer.gate
+
+
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
+def test_caller_combines_forward_returns_the_latent_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under `caller_combines` the runner returns the routed experts' latent
+    output, unreduced, and `forward` returns that `[tokens, latent]` tensor
+    unchanged for the caller to project and reduce."""
+    latent = torch.arange(4, dtype=torch.float32).view(2, 2)
+
+    class Experts:
+        routed_experts = None
+        moe_config = SimpleNamespace(skip_final_all_reduce=True)
+
+        def __call__(self, *, hidden_states, router_logits):
+            assert hidden_states.shape == (2, 4)
+            return latent
+
+    monkeypatch.setattr(latent_moe, "make_latent_projection", _replicated)
+    layer = _build_moe(
+        monkeypatch,
+        lambda **_: Experts(),
+        shared_experts=nn.Identity(),
+        latent_size=2,
+        caller_combines=True,
+    )
+
+    output = layer(torch.ones(2, 4))
+
+    assert output.shape == (2, 2)
+    assert torch.equal(output, latent)
+
+
+@pytest.mark.parametrize("hidden_act", ["swiglustep", "gelu"])
+def test_swiglu_limit_needs_silu(
+    monkeypatch: pytest.MonkeyPatch, hidden_act: str
+) -> None:
+    """Only "silu" clamps the SwiGLU inputs on the TPU kernels:
+    "swiglustep" clamps after the SiLU, and others drop the limit."""
+    with pytest.raises(NotImplementedError, match="only 'silu'"):
+        _build_moe(
+            monkeypatch, lambda **_: None, hidden_act=hidden_act, swiglu_limit=7.0
+        )
 
 
 def test_forward_routes_full_width_logits_to_the_experts(

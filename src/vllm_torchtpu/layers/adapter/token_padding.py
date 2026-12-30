@@ -95,7 +95,10 @@ def extra_padding(rows: torch.Tensor | None) -> Iterator[None]:
     """Within the block, the padding masks also count the True rows of `rows`
     (`[T]` bool over the forward's tokens) as padding, so the MoE routes
     them nowhere: rows a forward computes but whose outputs go unread. Only
-    for the whole step's rows, without DP, PCP or sequence-parallel MoE."""
+    for the whole step's rows: DP, PCP, sequence-parallel MoE, a
+    `padding_of_rows` selection and `moe_tp_decode` (which reads the mask as
+    a valid prefix) raise NotImplementedError. Enter it inside the forward,
+    so a compiled forward traces `rows` as an input."""
     global _extra_padding
     previous, _extra_padding = _extra_padding, rows
     try:

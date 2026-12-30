@@ -86,7 +86,9 @@ class LatentMoE(nn.Module):
         use_score_correction_bias: Adds the router's
             ``gate.e_score_correction_bias``.
         swiglu_limit: Clamps the routed experts' SwiGLU inputs (gate to at
-            most, up to within, this limit), as vLLM's ``swiglu_limit``.
+            most, up to within, this limit) before the SiLU-and-mul, as
+            vLLM's ``swiglu_limit``. Only with ``hidden_act`` "silu", whose
+            TPU kernels clamp that way (`get_fused_moe_activation`).
     """
 
     def __init__(
@@ -116,6 +118,13 @@ class LatentMoE(nn.Module):
         caller_combines: bool = False,
     ) -> None:
         super().__init__()
+        if swiglu_limit is not None and hidden_act != "silu":
+            # "swiglustep" clamps silu(gate) after the SiLU, and other
+            # activations drop the limit.
+            raise NotImplementedError(
+                f"swiglu_limit with hidden_act {hidden_act!r}: only 'silu' "
+                "clamps the SwiGLU inputs on the TPU MoE kernels"
+            )
         self.prefix = prefix
         self.tp_size = get_tensor_model_parallel_world_size()
         vllm_config = get_current_vllm_config_or_none()
@@ -184,7 +193,8 @@ class LatentMoE(nn.Module):
         ):
             raise NotImplementedError(
                 "caller_combines needs a latent MoE whose up projection commutes "
-                "with the all-reduce: replicated, bias-free, without a latent norm"
+                "with the all-reduce: replicated (TPU_LATENT_PROJ_INTRA_CHIP_TP "
+                "unset), bias-free, without a latent norm"
             )
 
         padded_intermediate_size = intermediate_size
