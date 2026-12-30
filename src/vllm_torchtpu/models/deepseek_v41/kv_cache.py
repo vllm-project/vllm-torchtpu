@@ -20,7 +20,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -53,8 +53,6 @@ type RawCachePool = Tensor
 
 class DsV41CacheLayer(nn.Module):
     """Base marker class for DeepSeek-V4.1 layers bound to word-pool caches."""
-
-    _is_ds_v41_cache_layer: ClassVar[bool] = True
 
     def bind_kv_cache(
         self,

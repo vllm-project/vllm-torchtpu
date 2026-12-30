@@ -22,6 +22,7 @@ import copy
 import dataclasses
 import functools
 import math
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -223,10 +224,14 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
 def is_cache_for_ds_v41(module: object) -> bool:
     """Whether this module owns a DeepSeek-V4.1 word-pool KV cache.
 
-    Uses a class marker rather than importing `models.deepseek_v41` so
-    non-DSv4.1 models keep the model directory completely lazy.
+    Looks up the already-imported `models.deepseek_v41.kv_cache` module in
+    `sys.modules` so non-DSv4.1 models keep the model directory completely lazy
+    while preserving exact `isinstance` semantics.
     """
-    return getattr(module, "_is_ds_v41_cache_layer", False) is True
+    kv_cache_mod = sys.modules.get("vllm_torchtpu.models.deepseek_v41.kv_cache")
+    if kv_cache_mod is None:
+        return False
+    return isinstance(module, kv_cache_mod.DsV41CacheLayer)
 
 
 def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool:

@@ -303,7 +303,7 @@ def _make_manager_runner(
 
 
 @pytest.fixture
-def cpu_cache_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+def dsv41_kv_cache_cpu_ops(monkeypatch: pytest.MonkeyPatch) -> None:
     def _gather(pool: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         pool_2d = pool.reshape(-1, 128)
         valid = (idx >= 0) & (idx < pool_2d.shape[0])
@@ -341,6 +341,8 @@ def cpu_cache_ops(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_should_keep_runner_imports_acyclic_and_base_layer_abstract() -> None:
     base_layer = DsV41CacheLayer()
     assert is_cache_for_ds_v41(base_layer) is True
+    assert is_cache_for_ds_v41(MagicMock(spec=DsV41CacheLayer)) is True
+    assert is_cache_for_ds_v41(DsV41CacheLayer) is False
     assert is_cache_for_ds_v41(object()) is False
     with pytest.raises(NotImplementedError):
         base_layer.bind_kv_cache(None)
@@ -351,8 +353,9 @@ def test_should_keep_runner_imports_acyclic_and_base_layer_abstract() -> None:
             "-c",
             (
                 "import sys; "
-                "import vllm_torchtpu.runner.kv_cache_manager; "
+                "import vllm_torchtpu.runner.kv_cache_manager as kcm; "
                 "import vllm_torchtpu.runner.tpu_runner; "
+                "assert kcm.is_cache_for_ds_v41(object()) is False; "
                 "assert not any('deepseek_v41' in m for m in sys.modules), "
                 "[m for m in sys.modules if 'deepseek_v41' in m]"
             ),
@@ -748,9 +751,9 @@ def test_should_accept_524288_blocks_and_reject_524289_single_bank_sc_limit(
 
 
 def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when_bound(
-    cpu_cache_ops: None,
+    dsv41_kv_cache_cpu_ops: None,
 ) -> None:
-    del cpu_cache_ops
+    del dsv41_kv_cache_cpu_ops
     vcfg = _make_blhnc_vllm_config(block_size=16)
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(
         _build_dsv41_specs(num_swa_layers=12), 16
@@ -1541,9 +1544,9 @@ def test_should_reject_unaligned_row_bytes_and_bind_swa_raw_pool_directly() -> N
 
 
 def test_should_align_shared_mla_and_rope_page_scales_for_csa_gather(
-    cpu_cache_ops: None,
+    dsv41_kv_cache_cpu_ops: None,
 ) -> None:
-    del cpu_cache_ops
+    del dsv41_kv_cache_cpu_ops
     vcfg = _make_blhnc_vllm_config(block_size=16)
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(
         _build_dsv41_specs(num_swa_layers=2), 16

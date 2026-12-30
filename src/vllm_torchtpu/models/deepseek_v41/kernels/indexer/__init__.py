@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DeepSeek-V4.1 experimental TPU Pallas indexer kernels."""
+"""DeepSeek-V4.1 TPU Pallas indexer kernels."""
 
 from vllm_torchtpu.models.deepseek_v41.kernels.indexer.paged_indexer import (
     MAX_SCORING_TOKENS,
