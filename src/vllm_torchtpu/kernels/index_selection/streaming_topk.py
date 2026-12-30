@@ -53,6 +53,8 @@ FP32_NEG_INF_BITS = 0xFF800000
 ORDERED_NEG_INF = UINT32_MAX ^ FP32_NEG_INF_BITS
 BF16_BITS = jnp.finfo(jnp.bfloat16).bits
 BF16_HIGH_MASK = (UINT32_MAX << BF16_BITS) & UINT32_MAX
+# Visit orders up to this many blocks are scalar selects, not a table.
+_MAX_STATIC_ORDER_BLOCKS = 8
 
 
 class _Selection(NamedTuple):
@@ -247,11 +249,14 @@ def streaming_topk(
     order_width = (
         pl.cdiv(num_blocks, hbm_alignment) * hbm_alignment if num_blocks > 2 else 0
     )
+    order = list(range(1, num_blocks))
+    random.Random(0).shuffle(order)
+    order.insert(0, 0)
+    # A short visit order is compiled in as scalars: a table operand is a
+    # constant XLA copies into a fresh buffer before every call.
+    order_table = order_width and num_blocks > _MAX_STATIC_ORDER_BLOCKS
     block_order = ()
-    if order_width:
-        order = list(range(1, num_blocks))
-        random.Random(0).shuffle(order)
-        order.insert(0, 0)
+    if order_table:
         order.extend([0] * (order_width - num_blocks))
         block_order = (jnp.asarray(order, jnp.int32),)
     sizes = _buffer_sizes(
@@ -310,7 +315,7 @@ def streaming_topk(
             pltpu.VMEM((k,), jnp.int32),
             pltpu.VMEM((histogram_size,), jnp.int32),
             pltpu.VMEM((lanes,), jnp.int32),
-            (pltpu.VMEM((order_width,), jnp.int32),) if order_width else (),
+            (pltpu.VMEM((order_width,), jnp.int32),) if order_table else (),
             pltpu.SemaphoreType.DMA((buffers,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
@@ -349,7 +354,7 @@ def streaming_topk(
         core = jax.lax.axis_index("core")
         first_row = core * mesh.num_subcores + subcore
         row_stride = mesh.num_cores * mesh.num_subcores
-        if order_width:
+        if order_table:
             visit_order = order_scratch[0]
             # Every row visits block 0 first (order[0] == 0); the table is only
             # read for later blocks, so its copy overlaps the first row's.
@@ -638,6 +643,11 @@ def streaming_topk(
             )
 
         def lookup(position):
+            if not order_table:
+                block_id = jnp.int32(0)
+                for step, block in enumerate(order[1:num_blocks], start=1):
+                    block_id = jnp.where(position >= step, block, block_id)
+                return block_id
             indices = jnp.full((lanes,), jnp.minimum(position, num_blocks - 1))
             return plsc.load_gather(visit_order, [indices])[0]
 
@@ -972,7 +982,7 @@ def streaming_topk(
                     jnp.bool_(False),
                 ),
             )
-            if order_width:
+            if order_table:
                 jax.lax.cond(row == first_row, order_copy.wait, lambda: None)
             if bootstrap_width < valid_width:
                 jax.lax.fori_loop(0, row_blocks, scan_block, (seed, position, block_id))

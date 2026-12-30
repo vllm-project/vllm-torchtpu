@@ -246,7 +246,8 @@ def test_streaming_topk_rejects_invalid_arguments():
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("width", [4096, 32768])
+# 4 blocks of 8192 take the compiled-in visit order, 16 blocks the table.
+@pytest.mark.parametrize("width", [4096, 32768, 131072])
 @pytest.mark.parametrize("k", [512, 2048])
 def test_tpu_streaming_topk_matches_reference(width, k):
     if jax.default_backend() != "tpu":
