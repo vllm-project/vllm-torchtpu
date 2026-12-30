@@ -14,7 +14,7 @@
 
 """Correctness tests for Context Parallelism with batched ragged paged attention."""
 
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -206,6 +206,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         cp_group_size: int,
         num_heads: tuple[int, int],
         kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
+        compact_lse: bool | Literal["auto"] = False,
         rtol: float = 1e-1,
         atol: float = 1e-1,
     ):
@@ -394,6 +395,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
                 cp_rank=jnp.array([rank], dtype=jnp.int32),
                 cp_group_size=cp_group_size,
                 return_lse=True,
+                compact_lse=compact_lse,
                 **_new_tokens_only_kwargs,
                 **kwargs,
             )
@@ -445,6 +447,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
                 cp_rank=jnp.array([rank], dtype=jnp.int32),
                 cp_group_size=cp_group_size,
                 return_lse=True,
+                compact_lse=compact_lse,
                 **_cache_only_kwargs,
                 **kwargs,
             )
@@ -521,12 +524,14 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             configs.KVLayout.HEAD_ALONG_SUBLANE,
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
+        compact_lse=[False, "auto"],
     )
     def test_two_phase_attention_mixed_engine_long(
         self,
         cp_group_size: int,
         num_heads: tuple[int, int],
         kv_layout: configs.KVLayout,
+        compact_lse: bool | Literal["auto"],
     ):
         seq_lens = [
             # Decode cases (q=1)
@@ -553,6 +558,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             cp_group_size=cp_group_size,
             num_heads=num_heads,
             kv_layout=kv_layout,
+            compact_lse=compact_lse,
         )
 
     @parameterized.product(

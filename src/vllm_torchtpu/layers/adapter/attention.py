@@ -1725,6 +1725,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     # compile fails. Keep the default BF16 op registered too
                     # for runtime dtype fallbacks.
                     _build_dcp_kernels(**dcp_kernel_kwargs, direct_fp8_q=True)
+                    if (
+                        getattr(envs, "TPU_DCP_Q_AG_DIM0", False)
+                        and self.dcp_world_size > 1
+                        and self.num_kv_heads == 1
+                        and "q_is_dcp_4d"
+                        in inspect.signature(_build_dcp_kernels).parameters
+                    ):
+                        cast(Callable[..., Any], _build_dcp_kernels)(
+                            **dcp_kernel_kwargs,
+                            direct_fp8_q=True,
+                            q_is_dcp_4d=True,
+                        )
             return
 
         self.rpa_kernel = self._build_rpa_kernel(
