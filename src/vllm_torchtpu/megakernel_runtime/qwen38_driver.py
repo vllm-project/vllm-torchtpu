@@ -235,8 +235,8 @@ def _cpu_proxy(m: Any, memo: dict | None = None) -> Any:
 # writes a fresh pool that `_run` copies back into the live cache (bisecting a served
 # hang).
 NO_DONATE = False
-# Largest whole-step bucket: its VMEM plan fits up to 96 rows (`wholestep_tiles`).
-WHOLE_MAX_ROWS = 96
+# Largest whole-step bucket: VMEM cuts fit up to 128 rows (`wholestep_tiles`).
+WHOLE_MAX_ROWS = 128
 MK_DRAFT_LOOP_MAX_ROWS = 16  # T=1 draft kernel rows measured on TPU (j-d06a37a7)
 # Model steps after warmup (verify steps; any step once disabled) by which a `whole=1`
 # server must have made a whole-step call.
@@ -1870,8 +1870,15 @@ class Qwen38SegmentDriver:
             # bucket
             # of the segment driver ran out of VMEM, 67.9 of 63 MiB, and disabled the
             # MK).
+            assert self.cfg is not None
+            paddings = set(
+                int(x) for x in (self.cfg.compilation_config.compile_sizes or [])
+            )
             buckets = tuple(
-                b for b in self.buckets if b <= min(WHOLE_MAX_ROWS, self.whole_max_rows)
+                b
+                for b in self.buckets
+                if b <= min(WHOLE_MAX_ROWS, self.whole_max_rows)
+                and (not paddings or b in paddings)
             )
             if not buckets:
                 raise ValueError(
@@ -1880,7 +1887,6 @@ class Qwen38SegmentDriver:
                 )
             import copy
 
-            assert self.cfg is not None
             self.whole_cfg = copy.copy(self.cfg)
             cc = copy.copy(self.cfg.compilation_config)
             cc.compile_sizes = list(buckets)

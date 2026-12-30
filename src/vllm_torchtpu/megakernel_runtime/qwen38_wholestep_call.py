@@ -123,7 +123,7 @@ def key_slots_for(B: int | None, mp: int = 0) -> int:
         return 2
     if mp >= 4 and KEY_LANES == 128 and 24 <= B <= 64:
         return 6
-    return 4 if (B <= 48 or (mp >= 4 and KEY_LANES == 128)) else 3
+    return 4 if (B <= 48 or (B < 128 and mp >= 4 and KEY_LANES == 128)) else 3
 
 
 def union_stats_on() -> bool:
@@ -237,6 +237,8 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
     32: {"rel_fetch": True, "moe.topk_lanes": True},
     48: {"rel_fetch": True, "moe.topk_lanes": True},
     64: {"rel_fetch": True, "moe.topk_lanes": True},
+    96: {"rel_fetch": True, "moe.topk_lanes": True},
+    128: {"rel_fetch": True, "moe.topk_lanes": True},
 }
 # VLLM_TPU_MK_BUCKET_TUNE_WIDE=1: preserved for compatibility; rel_fetch is now on by
 # default at b48/b64 (L45 partial-cycle hang fixed; output hash identical).
@@ -343,20 +345,25 @@ DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
 DEFAULT_DCP_NOCHUNK_RING_CUTS = "acc,lean,vmem64,ring"
 DEFAULT_DCP_WIDE_NOCHUNK_CUTS = "io,acc,lean,vmem64,ring"
 DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 4
-DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 64
+DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 128
+DEFAULT_LARGE_BUCKET_VMEM_CUT_MIN_ROWS = 96
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
-    """Apply VMEM cuts when configured or by default on DCP-2 4..64-row buckets
-    (restores `pipe_ep=True` at b8 `nbe=12`, b16 `nbe=12` with `io,chunk`, b32 `nbe=9:8`
-    without `io_chunk`, and b48/b64 `nbe=9:4` without `io_chunk` inside 64 MiB VMEM)."""
+    """Apply VMEM cuts when configured or by default on DCP-2 4..128-row buckets
+    (and unconditionally on 96/128-row buckets so both DCP-1/DCP-2 whole-step and
+    T=4 MK draft calls fit inside 63.94 MiB Scoped VMEM without altering B<=64)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
     if not raw_cuts:
-        if (
+        if DEFAULT_LARGE_BUCKET_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS:
+            spec = DEFAULT_DCP_VMEM_CUTS
+            cuts = {x for x in spec.split(",") if x}
+            cut_rows = DEFAULT_DCP_VMEM_CUT_MIN_ROWS
+        elif (
             main_kv_dcp() > 1
-            and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS
+            and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= 64
         ):
             if B <= 8 or (25 <= B <= 32):
                 spec = DEFAULT_DCP_NOCHUNK_RING_CUTS
@@ -409,7 +416,8 @@ VMEM_CUT_RINGS: dict[int, tuple[int, int]] = {
     32: (12, 7),
     48: (12, 4),
     64: (12, 4),
-    96: (9, 3),
+    96: (6, 3),
+    128: (4, 3),
 }
 
 
@@ -427,6 +435,8 @@ def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     Above 32 rows the GDN chunks read their states from the pool per `recb` slot (chunk
     gather, `qwen38_gdn_pool`; no NS-sized `pg_rec`); above 64 rows the dense ring drops to
     3 slots. Scratch (f32 state): b48 42.1 / b64 47.9 / b96 53.7 MiB (CPU plan)."""
+    if B >= 128:
+        return segment_tiles(B, rings=(6, 3)).with_blocks({"gdn": {"gdn_bufs": 2}})
     if B > 64:
         t = segment_tiles(B, rings=(6, 3))
         return t.with_blocks({"gdn": {"gdn_bufs": 2}}) if REC == F32 else t

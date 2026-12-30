@@ -67,12 +67,12 @@ KR_NEW = "qsa_kr_new"
 UNION_STATS = (
     "qsa_union_stats"  # [UNION_STATS_REQS, 1, 128] int32 per QSA layer (`union_stats`)
 )
-# Fixed request capacity of the stats output (64-row buckets / T): its shape must not
+# Fixed request capacity of the stats output (128-row buckets / T): its shape must not
 # follow the
 # bucket, or the torch op's fake output makes vLLM's trace branch on the token count
 # (w06g/w07g:
 # ShapeSpecializationError 's72 <= 4' at bucket 32).
-UNION_STATS_REQS = 16
+UNION_STATS_REQS = 32
 IR_NEW = "qsa_ir_new"
 # `sel_out`: [requests, 1, 2 * union width] int32 per QSA layer, request q's ascending
 # union ids then their row codes (bit t: verify row t selected the group; 0 past the

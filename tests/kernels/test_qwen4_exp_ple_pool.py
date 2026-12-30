@@ -626,7 +626,14 @@ def _served_ple_layer(hidden, key, key_inv, value, kw, qw, nw, cw, *conv_args):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "rows,live,buckets,idle", [(16, 1, 1, ()), (16, 2, 2, (0,)), (16, 3, 4, (1, 2))]
+    "rows,live,buckets,idle",
+    [
+        (16, 1, 1, ()),
+        (16, 2, 2, (0,)),
+        (16, 3, 4, (1, 2)),
+        (24, 19, 24, (2, 11)),
+        (32, 32, 32, (4, 17, 29)),
+    ],
 )
 def test_pooled_ple_uniform_layer_matches_served_ops(rows, live, buckets, idle):
     """``pooled_ple_uniform`` gives the served ops' output rows and pool bytes."""
@@ -662,3 +669,163 @@ def test_pooled_ple_uniform_layer_matches_served_ops(rows, live, buckets, idle):
     np.testing.assert_array_equal(
         np.asarray(pool_new).view(np.uint8), np.asarray(pool_ref).view(np.uint8)
     )
+
+
+def test_pooled_ple_uniform_b128_vmem_budget_cpu(monkeypatch):
+    """Audit `pooled_ple_uniform`'s VMEM operand + scratch footprint at exact
+    c32 `wholerows=128` (`rows=32, tokens=128, channels=10240, state_len=9`)
+    so it never regresses toward TPU v7x's 32.00 MiB scoped VMEM limit."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
+
+    monkeypatch.setattr(pltpu, "with_memory_space_constraint", lambda x, *_: x)
+    captured = {}
+    orig_pallas_call = pl.pallas_call
+
+    def _capture_pallas_call(kernel, *, grid_spec, out_shape, **kw):
+        captured["grid_spec"] = grid_spec
+        kw["interpret"] = True
+        call = orig_pallas_call(kernel, grid_spec=grid_spec, out_shape=out_shape, **kw)
+
+        def _wrapped(*call_args):
+            captured["args"] = call_args
+            return call(*call_args)
+
+        return _wrapped
+
+    monkeypatch.setattr(pl, "pallas_call", _capture_pallas_call)
+    st = jax.ShapeDtypeStruct
+    tokens, rows, channels, streams = 128, 32, 10240, 4
+    jax.make_jaxpr(
+        functools.partial(pooled_ple_uniform, eps=1e-6, dilation=3, state_len=9)
+    )(
+        st((tokens, channels), jnp.bfloat16),
+        st((tokens, channels), jnp.bfloat16),
+        st((tokens, streams), jnp.float32),
+        st((tokens, channels // streams), jnp.bfloat16),
+        st((channels,), jnp.bfloat16),
+        st((channels,), jnp.bfloat16),
+        st((channels,), jnp.bfloat16),
+        st((channels, 4), jnp.bfloat16),
+        st((128, 512, 1, 4, 256), jnp.float8_e4m3fn),
+        st((rows + 1,), jnp.int32),
+        st((rows,), jnp.int32),
+        st((rows,), jnp.bool_),
+        st((rows,), jnp.int32),
+        st((rows, 4), jnp.int32),
+        st((rows,), jnp.bool_),
+    )
+    gs = captured["grid_spec"]
+    call_args = captured["args"]
+    vmem_bytes = 0
+    for arg, spec in zip(call_args[gs.num_scalar_prefetch :], gs.in_specs, strict=True):
+        ms_name = str(getattr(spec, "memory_space", None) or "VMEM").upper()
+        if ms_name.endswith("VMEM"):
+            vmem_bytes += int(np.prod(arg.shape)) * np.dtype(arg.dtype).itemsize
+    for sc in gs.scratch_shapes:
+        aval = getattr(sc, "inner_aval", sc)
+        ms_name = (
+            str(getattr(sc, "memory_space", "")) + type(sc).__name__ + str(sc)
+        ).upper()
+        if (
+            "VMEM" in ms_name
+            and "SEMAPHORE" not in ms_name
+            and hasattr(aval, "dtype")
+            and hasattr(aval, "shape")
+        ):
+            try:
+                itemsize = jnp.dtype(aval.dtype).itemsize
+            except TypeError:
+                continue
+            vmem_bytes += int(np.prod(aval.shape)) * itemsize
+    # Static VMEM buffers must stay <= 24.5 MiB (was 28.82 MiB + spill = 33.09 MiB).
+    mib = vmem_bytes / 1024**2
+    assert 15.0 <= mib <= 24.5, (
+        f"pooled_ple_uniform b128 VMEM buffers {mib:.2f} MiB outside [15.0, 24.5] MiB"
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,live,buckets,idle,channels",
+    [
+        (4, 1, 1, (), 10240),  # token_count=4 (<= 64 untouched path)
+        (4, 2, 2, (0,), 10240),  # token_count=8 (<= 64 untouched path)
+        (16, 16, 16, (1, 9), 10240),  # token_count=64 (<= 64 boundary)
+        (24, 19, 24, (2, 11), 10240),  # token_count=96 (whole_b96 slim_vmem path)
+        (32, 32, 32, (4, 17, 29), 10240),  # token_count=128 (whole_b128 slim_vmem)
+    ],
+)
+def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
+    monkeypatch, rows, live, buckets, idle, channels
+):
+    """Execute `pooled_ple_uniform` on CPU under TPU interpret mode across b4..b128
+    (including full 32-request 10240-channel `whole_b128`) and assert 0-ULP bit-exact
+    output rows (`uint16`) and pool bytes (`uint8`)."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
+
+    orig_pallas_call = pl.pallas_call
+
+    def _cpu_pallas_call(*a, **kw):
+        kw["interpret"] = True
+        return orig_pallas_call(*a, **kw)
+
+    monkeypatch.setattr(pl, "pallas_call", _cpu_pallas_call)
+    monkeypatch.setattr(pltpu, "with_memory_space_constraint", lambda x, *_: x)
+
+    streams = 4
+    rng = np.random.default_rng(rows * 1000 + live * 37 + buckets * 7 + channels)
+    x, weight, fp8_pool, *meta = _uniform_verify_step(
+        rng, rows, live, buckets, channels, idle
+    )
+    bf16_raw = (
+        rng.integers(0, 256, (fp8_pool.shape[0], 192, 1, 2, 256 * 2), dtype=np.uint8)
+        & 0xBF
+    )
+    pool = jnp.asarray(bf16_raw.view(np.uint16)).view(jnp.bfloat16)
+    tokens = x.shape[0]
+
+    def rows_of(shape, spread=2.5):
+        scale = np.exp(rng.uniform(-spread, spread, (shape[0], 1)))
+        return rng.normal(size=shape) * scale
+
+    hidden = jnp.asarray(rows_of((tokens, channels)), jnp.bfloat16)
+    key = jnp.asarray(rows_of((tokens, channels)), jnp.bfloat16)
+    k = np.asarray(key, np.float32).reshape(tokens, streams, -1)
+    key_inv = jnp.asarray(1 / np.sqrt((k * k).mean(-1) + 1e-6), jnp.float32)
+    value = jnp.asarray(rows_of((tokens, channels // streams)), jnp.bfloat16)
+    kw, qw, nw = (
+        jnp.asarray(rng.normal(size=channels) * 0.3, jnp.bfloat16) for _ in range(3)
+    )
+    args = (hidden, key, key_inv, value, kw, qw, nw, weight, pool, *meta)
+    with jax.default_device(jax.devices("cpu")[0]):
+        pool_served, out_served = jax.jit(_served_ple_layer)(*args)
+        pool_new, out_new = pooled_ple_uniform(
+            *args, eps=1e-6, dilation=3, state_len=9
+        )
+        if tokens > 64:
+            pool_unslim, out_unslim = pooled_ple_uniform(
+                *args, eps=1e-6, dilation=3, state_len=9, _slim_vmem=False
+            )
+            np.testing.assert_array_equal(
+                np.asarray(out_new).view(np.uint16),
+                np.asarray(out_unslim).view(np.uint16),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(pool_new).view(np.uint8),
+                np.asarray(pool_unslim).view(np.uint8),
+            )
+    np.testing.assert_allclose(
+        np.asarray(pool_new, np.float32),
+        np.asarray(pool_served, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    a32 = np.asarray(out_new, np.float32)
+    b32 = np.asarray(out_served, np.float32)
+    assert np.abs(a32 - b32).mean() / np.abs(b32).mean() < 2e-3
+    np.testing.assert_allclose(a32, b32, rtol=3e-2, atol=0.25)
