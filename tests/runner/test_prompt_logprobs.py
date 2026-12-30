@@ -354,5 +354,5 @@ def test_score_prompt_logprobs_uploads_without_blocking(h2d_copies):
     _run_steps(runner, [[{"a": 7, "c": 4}]])
     assert copies.blocking == []
     assert copies.non_blocking == []
-    assert copies.staged
+    assert copies.staged == [(8,), (8, 1), (8,), (8, 1)]
     assert len(runner._unfenced_h2d_sources) == len(copies.staged)
