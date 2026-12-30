@@ -42,9 +42,6 @@ import jax.numpy as jnp
 import torch
 from jax import lax
 from jax.sharding import PartitionSpec
-from tokamax._src.ops.experimental.routing_moe.collective import (
-    packed_gather as tk_packed_gather,
-)
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as tk_combine
 from tokamax._src.ops.experimental.routing_moe.common import arg as tk_arg
 from tokamax._src.ops.experimental.routing_moe.common import (
@@ -76,6 +73,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.kernels import routing_moe_replicated
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -209,6 +207,9 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
     )
 
 
+_DECODE_TILE_K2 = 256
+
+
 def _gmm_plan_for_call(
     base_gmm_plan: Any | None,
     *,
@@ -218,16 +219,17 @@ def _gmm_plan_for_call(
     intermediate_size: int,
     remote_scatter: bool,
     split: int = 1,
+    small_row_buckets: bool = False,
 ) -> Any | None:
-    """Optionally attach small row buckets and decode `tile_k2` to `gmm_plan`.
+    """Optionally attach small-row decode buckets and `tile_k2` to `gmm_plan`.
 
-    Controlled by `TPU_RMOE_GMM_SMALL_ROW_BUCKETS` (default False) and
-    `TPU_RMOE_GMM_DECODE_TILE_K2` (default 0). Floors `tile_m` at 16 to avoid
-    inflating small decode buckets (e.g. T=16).
+    Controlled by `TPU_RMOE_GMM_SMALL_ROW_BUCKETS` (default False). Floors
+    `tile_m` at 16 to avoid inflating small decode buckets (e.g. T=16), and
+    sets `tile_k2=256` on remote-scatter decode tiles (`tile_m < 128`) whose
+    intermediate width meets the measured cutoff (`>= 2048`, or `>= 1024` when
+    `split > 1`) and is divisible by 256.
     """
-    small_buckets = envs.TPU_RMOE_GMM_SMALL_ROW_BUCKETS
-    tile_k2 = envs.TPU_RMOE_GMM_DECODE_TILE_K2
-    if not small_buckets and tile_k2 <= 0:
+    if not small_row_buckets:
         return base_gmm_plan
     if not (
         isinstance(num_tokens, int)
@@ -237,33 +239,52 @@ def _gmm_plan_for_call(
         and isinstance(intermediate_size, int)
     ):
         return base_gmm_plan
-    fields: dict[str, Any] = {}
     rows_per_expert = num_tokens * topk / num_experts
-    if small_buckets and rows_per_expert < 64:
-        bucket = 32 if rows_per_expert < 16 else 64
-        tile_m = min(2 * bucket, max(16, -(-num_tokens // 16) * 16))
-        if split > 1:
-            # Cap expert-slice tiles at intermediate_size // 16.
-            tile_m = min(tile_m, max(bucket, intermediate_size // 16))
-        fields["tile_m"] = tile_m
-        fields["bucket_base"] = min(bucket, tile_m)
+    if rows_per_expert >= 64:
+        return base_gmm_plan
+    bucket = 32 if rows_per_expert < 16 else 64
+    tile_m = min(2 * bucket, max(16, -(-num_tokens // 16) * 16))
+    if split > 1:
+        # Cap expert-slice tiles at intermediate_size // 16.
+        tile_m = min(tile_m, max(bucket, intermediate_size // 16))
+    fields: dict[str, Any] = {
+        "tile_m": tile_m,
+        "bucket_base": min(bucket, tile_m),
+    }
     measured = intermediate_size >= 2048 or (split > 1 and intermediate_size >= 1024)
     if (
-        tile_k2 > 0
-        and remote_scatter
+        remote_scatter
         and measured
-        and intermediate_size % tile_k2 == 0
-        and "tile_m" in fields
-        and fields["tile_m"] < 128
+        and tile_m < 128
+        and intermediate_size % _DECODE_TILE_K2 == 0
     ):
-        fields["tile_k2"] = tile_k2
-    if not fields:
-        return base_gmm_plan
+        fields["tile_k2"] = _DECODE_TILE_K2
     if base_gmm_plan is None:
         return tk_gmm_plan.RoutingGmmPlan(**fields)
     return dataclasses.replace(base_gmm_plan, **fields)
 
 
+def _tk_packed_gather():
+    """Import tokamax's packed_gather on demand for TPU_MOE_SP_LOCAL_EXPERT_COUNTS."""
+    try:
+        from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
+    except ImportError as exc:
+        raise ImportError(
+            "TPU_MOE_SP_LOCAL_EXPERT_COUNTS requires "
+            "tokamax._src.ops.experimental.routing_moe.collective.packed_gather, "
+            "which is unavailable in this tokamax version."
+        ) from exc
+    return packed_gather
+
+
+# Workaround copied from tokamax's `routing_moe` / `_routing_moe_local`
+# (`tokamax/_src/ops/experimental/routing_moe/layer/modular.py`, pinned at
+# 0.0.20.dev20261218) for `use_sp=True, remote_scatter=True, tp_axis=None,
+# reduce_output=True` (`output_collective == NONE`). Changes Step 3/4 to
+# compute per-rank expert counts locally and gather them alongside `topk_ids`
+# when `rows * topk >= num_experts` instead of a global `one_hot` sum.
+# TODO(hmhsu): Upstream the packed-counts option to tokamax and remove this
+# copy once it lands in the pinned tokamax release.
 def _sp_routing_moe(
     x: jax.Array,
     topk_weights: jax.Array,
@@ -282,6 +303,7 @@ def _sp_routing_moe(
     """Token-sharded remote scatter with per-rank expert counts gathered
     alongside the picks. Falls back to global one-hot when a rank holds fewer
     picks than expert groups (`rows * topk < num_experts`)."""
+    tk_packed_gather = _tk_packed_gather()
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
             row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
@@ -386,6 +408,8 @@ def _moe_fn(
     mesh_expert_order: tuple[int, ...] | None,
     *,
     split: int = 1,
+    sp_local_expert_counts: bool = False,
+    small_row_buckets: bool = False,
 ):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs."""
@@ -438,6 +462,7 @@ def _moe_fn(
                 else is_remote
             ),
             split=split,
+            small_row_buckets=small_row_buckets,
         )
         if call_gmm_plan is base_gmm:
             plan = moe_plan
@@ -469,7 +494,7 @@ def _moe_fn(
                 else tk_plan.RoutingMoEPlan(gmm_plan=call_gmm_plan)
             )
         if (
-            envs.TPU_MOE_SP_LOCAL_EXPERT_COUNTS
+            sp_local_expert_counts
             and spec.use_sp
             and plan is not None
             and plan.remote_scatter
@@ -609,11 +634,7 @@ _EXPERT_SPLIT_ATTR = "_routing_moe_expert_split"
 
 
 def _layer_scales(layer):
-    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
-    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
-    if w13_scale is None or w2_scale is None:
-        return layer.w13_weight_scale, layer.w2_weight_scale
-    return w13_scale, w2_scale
+    return layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
 
 
 def _split_layer_experts(layer, mesh, split: int) -> None:
@@ -624,6 +645,10 @@ def _split_layer_experts(layer, mesh, split: int) -> None:
     w13_scale, w2_scale = _layer_scales(layer)
     params = (layer.w13_weight, layer.w2_weight, w13_scale, w2_scale)
     outs = op(*params, getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR))
+    if layer.w13_weight.device.type == "tpu":
+        # Materialize the split copies before rebinding .data so the pre-split
+        # weights are released immediately rather than accumulating lazily.
+        synchronize_tensors(list(outs))
     for param, out in zip(params, outs, strict=True):
         param.data = out
     setattr(layer, _EXPERT_SPLIT_ATTR, split)
@@ -663,6 +688,8 @@ def _build_op(
     use_sp: bool,
     vmem_fraction: float | None,
     split: int = 1,
+    sp_local_expert_counts: bool = False,
+    small_row_buckets: bool = False,
 ):
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
@@ -678,9 +705,22 @@ def _build_op(
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
     slices = f"_split{split}" if split > 1 else ""
+    sp_counts = "_spcounts" if sp_local_expert_counts else ""
+    small_buckets = "_smallbuckets" if small_row_buckets else ""
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}{slices}",
-        _moe_fn(mesh, spec, moe_plan, mesh_expert_order, split=split),
+        (
+            f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}"
+            f"{vmem}{slices}{sp_counts}{small_buckets}"
+        ),
+        _moe_fn(
+            mesh,
+            spec,
+            moe_plan,
+            mesh_expert_order,
+            split=split,
+            sp_local_expert_counts=sp_local_expert_counts,
+            small_row_buckets=small_row_buckets,
+        ),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
@@ -753,6 +793,8 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
         )
     split = envs.TPU_ROUTING_MOE_EXPERT_SPLIT
+    sp_local_expert_counts = envs.TPU_MOE_SP_LOCAL_EXPERT_COUNTS
+    small_row_buckets = envs.TPU_RMOE_GMM_SMALL_ROW_BUCKETS
     split_reason = _split_refusal(layer, ep, split)
     if split_reason is not None:
         raise _refusal(split_reason)
@@ -784,6 +826,8 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         use_sp,
         vmem_fraction,
         split=split,
+        sp_local_expert_counts=sp_local_expert_counts,
+        small_row_buckets=small_row_buckets,
     )
 
 

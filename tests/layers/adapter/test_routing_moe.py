@@ -278,6 +278,89 @@ def test_build_op_puts_the_vmem_fraction_in_the_plan_and_the_name(fraction, suff
 
 
 @pytest.mark.parametrize(
+    ("sp_counts", "small_buckets", "suffix"),
+    [
+        (False, False, ""),
+        (True, False, "_spcounts"),
+        (False, True, "_smallbuckets"),
+        (True, True, "_spcounts_smallbuckets"),
+    ],
+    ids=["off", "spcounts", "smallbuckets", "both"],
+)
+def test_build_op_includes_sp_counts_and_small_buckets_in_name_and_plan(
+    sp_counts, small_buckets, suffix
+):
+    moe_fn = MagicMock(return_value="moe")
+    jax_op = MagicMock()
+    with (
+        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
+        patch.object(bridge, "_moe_fn", moe_fn),
+        patch.object(bridge.pallas, "jax_op", jax_op),
+    ):
+        bridge._build_op.__wrapped__(
+            "mesh",
+            "silu",
+            None,
+            True,
+            True,
+            None,
+            sp_local_expert_counts=sp_counts,
+            small_row_buckets=small_buckets,
+        )
+    assert moe_fn.call_args.kwargs["sp_local_expert_counts"] is sp_counts
+    assert moe_fn.call_args.kwargs["small_row_buckets"] is small_buckets
+    name = jax_op.call_args.args[0]
+    assert name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp{suffix}"
+
+
+def test_prebuild_forwards_sp_counts_and_small_buckets():
+    seen = []
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    with (
+        patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", True),
+        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
+    ):
+        _prebuild(
+            layer,
+            additional_config={"tpu_moe_remote_scatter": True},
+            build_op=lambda *a, **kw: seen.append((a, kw)) or "op",
+        )
+    assert seen[0][1]["sp_local_expert_counts"] is True
+    assert seen[0][1]["small_row_buckets"] is True
+
+
+def test_build_op_cache_distinguishes_sp_counts_and_small_buckets():
+    mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
+    built = []
+    with (
+        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
+        patch.object(bridge, "_moe_fn", return_value="moe"),
+        patch.object(
+            bridge.pallas,
+            "jax_op",
+            side_effect=lambda name, *_a, **_kw: (
+                built.append(name) or MagicMock(op_name=name)
+            ),
+        ),
+    ):
+        bridge._build_op.cache_clear()
+        try:
+            a = bridge._build_op(
+                mesh, "silu", None, True, True, None, sp_local_expert_counts=False
+            )
+            b = bridge._build_op(
+                mesh, "silu", None, True, True, None, sp_local_expert_counts=True
+            )
+            c = bridge._build_op(
+                mesh, "silu", None, True, True, None, small_row_buckets=True
+            )
+        finally:
+            bridge._build_op.cache_clear()
+    assert len({a.op_name, b.op_name, c.op_name}) == 3
+    assert len(built) == 3
+
+
+@pytest.mark.parametrize(
     "dp_size, sequence_parallel, use_sp",
     [(1, False, False), (1, True, True), (2, False, True)],
     ids=["dp1", "dp1_sp", "dp2"],
@@ -441,26 +524,43 @@ def _reference_moe(x, weights, ids, w1, w2):
     return out
 
 
+_REMOTE_PLAN = tk_plan.RoutingMoEPlan(remote_scatter=True)
+_LOCAL_PLAN = tk_plan.RoutingMoEPlan(remote_scatter=False)
+_VMEM_PLAN = bridge._moe_plan(remote_scatter=False, vmem_fraction=0.8)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "moe_plan",
+    ("use_sp", "moe_plan", "rows", "sp_local_expert_counts", "split"),
     [
-        tk_plan.RoutingMoEPlan(remote_scatter=True),
-        tk_plan.RoutingMoEPlan(remote_scatter=False),
-        bridge._moe_plan(remote_scatter=False, vmem_fraction=0.8),
+        pytest.param(True, _REMOTE_PLAN, 16, False, 1, id="distinct-remote"),
+        pytest.param(False, _REMOTE_PLAN, 16, False, 1, id="replicated-remote"),
+        pytest.param(True, _LOCAL_PLAN, 16, False, 1, id="distinct-local"),
+        pytest.param(False, _LOCAL_PLAN, 16, False, 1, id="replicated-local"),
+        pytest.param(True, _VMEM_PLAN, 16, False, 1, id="distinct-vmem_0.8"),
+        pytest.param(False, _VMEM_PLAN, 16, False, 1, id="replicated-vmem_0.8"),
+        pytest.param(
+            True, _REMOTE_PLAN, 16, True, 1, id="distinct-remote-sp_counts-counted"
+        ),
+        pytest.param(
+            True, _REMOTE_PLAN, 2, True, 1, id="distinct-remote-sp_counts-onehot"
+        ),
+        pytest.param(True, _REMOTE_PLAN, 16, False, 2, id="distinct-remote-split2"),
+        pytest.param(False, _REMOTE_PLAN, 16, False, 2, id="replicated-remote-split2"),
     ],
-    ids=["remote", "local", "vmem_0.8"],
 )
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
-@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
-def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padded):
+def test_op_body_matches_a_reference(
+    two_devices, use_sp, moe_plan, rows, sp_local_expert_counts, split, order, padded
+):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
-    both scatter modes, a lowered routing_gmm VMEM budget, and padded rows
-    that reach the op with zero weights."""
-    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 16
+    both scatter modes, a lowered routing_gmm VMEM budget, padded rows that reach
+    the op with zero weights, SP local expert counts (counted and one-hot
+    branches), and expert split."""
+    ep, local, hidden, inter, topk = 2, 4, 256, 256, 2
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
     w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
@@ -482,19 +582,36 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
     spec = bridge._moe_spec(mesh, "silu", use_sp)
 
-    def put(a, spec):
-        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+    def put(a, pspec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pspec))
 
-    moe = bridge._moe_fn(mesh, spec, moe_plan, None if order == (0, 1) else order)
+    ep_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    w1_in = put(w1_q[held], spec.w1_pspec)
+    w2_in = put(w2_q[held], spec.w2_pspec)
+    w1s_in = put(w1_scale[held], spec.w1_scale_pspec)
+    w2s_in = put(w2_scale[held], spec.w2_scale_pspec)
+    if split > 1:
+        w1_in, w2_in, w1s_in, w2s_in = jax.jit(bridge._split_experts_fn(mesh, split))(
+            w1_in, w2_in, w1s_in, w2s_in, ep_idx
+        )
+
+    moe = bridge._moe_fn(
+        mesh,
+        spec,
+        moe_plan,
+        None if order == (0, 1) else order,
+        split=split,
+        sp_local_expert_counts=sp_local_expert_counts,
+    )
     out = jax.jit(moe)(
         put(x, spec.act_pspec),
         put(weights, spec.act_pspec),
         put(ids.astype(np.int32), spec.act_pspec),
-        put(w1_q[held], spec.w1_pspec),
-        put(w2_q[held], spec.w2_pspec),
-        put(w1_scale[held], spec.w1_scale_pspec),
-        put(w2_scale[held], spec.w2_scale_pspec),
-        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+        w1_in,
+        w2_in,
+        w1s_in,
+        w2s_in,
+        ep_idx,
     )
 
     w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
@@ -510,41 +627,40 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "small_buckets", "tile_k2", "remote", "want"),
+    ("num_tokens", "small_buckets", "remote", "intermediate_size", "split", "want"),
     [
         # Defaults leave the base plan untouched.
-        (64, False, 0, True, None),
-        (128, False, 0, True, None),
+        (64, False, True, 2048, 1, None),
+        (128, False, True, 2048, 1, None),
         # Floors tile_m at 16 so T=16 is not inflated to 32.
-        (16, True, 0, True, (16, 16, None)),
-        (64, True, 0, True, (64, 32, None)),
-        (128, True, 0, True, (64, 32, None)),
-        (256, True, 0, True, (64, 32, None)),
-        (512, True, 0, True, (64, 32, None)),
-        (2048, True, 0, True, (128, 64, None)),
-        (8192, True, 0, True, None),
-        # tile_k2=256 applies only to remote scatter decode tiles (< 128).
-        (64, True, 256, True, (64, 32, 256)),
-        (128, True, 256, True, (64, 32, 256)),
-        (2048, True, 256, True, (128, 64, None)),
-        (64, True, 256, False, (64, 32, None)),
+        (16, True, True, 2048, 1, (16, 16, 256)),
+        (64, True, True, 2048, 1, (64, 32, 256)),
+        (128, True, True, 2048, 1, (64, 32, 256)),
+        (256, True, True, 2048, 1, (64, 32, 256)),
+        (512, True, True, 2048, 1, (64, 32, 256)),
+        (2048, True, True, 2048, 1, (128, 64, None)),
+        (8192, True, True, 2048, 1, None),
+        # tile_k2=256 requires remote scatter, width >= 2048 (or >= 1024 with
+        # split > 1), and divisibility by 256.
+        (64, True, False, 2048, 1, (64, 32, None)),
+        (128, True, True, 1024, 1, (64, 32, None)),
+        (128, True, True, 2176, 1, (64, 32, None)),
+        (128, True, True, 1152, 2, (64, 32, None)),
     ],
 )
 def test_gmm_plan_for_call_optin_flags(
-    num_tokens, small_buckets, tile_k2, remote, want
+    num_tokens, small_buckets, remote, intermediate_size, split, want
 ):
-    with (
-        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", small_buckets),
-        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", tile_k2),
-    ):
-        plan = bridge._gmm_plan_for_call(
-            None,
-            num_tokens=num_tokens,
-            topk=10,
-            num_experts=512,
-            intermediate_size=2048,
-            remote_scatter=remote,
-        )
+    plan = bridge._gmm_plan_for_call(
+        None,
+        num_tokens=num_tokens,
+        topk=10,
+        num_experts=512,
+        intermediate_size=intermediate_size,
+        remote_scatter=remote,
+        split=split,
+        small_row_buckets=small_buckets,
+    )
     if want is None:
         assert plan is None
     else:
@@ -553,18 +669,15 @@ def test_gmm_plan_for_call_optin_flags(
 
 def test_gmm_plan_for_call_preserves_vmem_fraction():
     base = bridge.tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.75)
-    with (
-        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
-        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", 256),
-    ):
-        plan = bridge._gmm_plan_for_call(
-            base,
-            num_tokens=128,
-            topk=10,
-            num_experts=512,
-            intermediate_size=2048,
-            remote_scatter=True,
-        )
+    plan = bridge._gmm_plan_for_call(
+        base,
+        num_tokens=128,
+        topk=10,
+        num_experts=512,
+        intermediate_size=2048,
+        remote_scatter=True,
+        small_row_buckets=True,
+    )
     assert (plan.tile_m, plan.bucket_base, plan.tile_k2, plan.vmem_usage_fraction) == (
         64,
         32,
@@ -639,7 +752,11 @@ def test_sp_routing_moe_local_counts_match_global_onehot(rows):
         patch.object(bridge.jax, "shard_map", side_effect=fake_shard_map),
         patch.object(bridge.tk_modular, "_prepare_inputs", side_effect=fake_prepare),
         patch.object(bridge.tk_pack, "input_pack", side_effect=lambda x, *a, **k: x),
-        patch.object(bridge.tk_packed_gather, "all_gather_data", side_effect=fake_ag),
+        patch.object(
+            bridge,
+            "_tk_packed_gather",
+            return_value=SimpleNamespace(all_gather_data=fake_ag),
+        ),
         patch.object(bridge.tk_gmm, "routing_gmm", side_effect=fake_gmm),
         patch.object(
             bridge.tk_combine,
@@ -672,7 +789,6 @@ def test_moe_fn_dispatches_sp_local_counts_only_when_opted_in():
     abs_mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
     spec = bridge._moe_spec(abs_mesh, "silu", True)
     plan = bridge.tk_plan.RoutingMoEPlan(remote_scatter=True)
-    moe = bridge._moe_fn(abs_mesh, spec, plan, None)
     args = (
         jax.ShapeDtypeStruct((128, 256), jnp.bfloat16),
         jax.ShapeDtypeStruct((128, 2), jnp.bfloat16),
@@ -696,11 +812,121 @@ def test_moe_fn_dispatches_sp_local_counts_only_when_opted_in():
             side_effect=lambda *a, **k: calls.append("tk"),
         ),
     ):
-        with patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", False):
-            moe(*args)
-        with patch.object(envs, "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", True):
-            moe(*args)
+        bridge._moe_fn(abs_mesh, spec, plan, None, sp_local_expert_counts=False)(*args)
+        bridge._moe_fn(abs_mesh, spec, plan, None, sp_local_expert_counts=True)(*args)
     assert calls == ["tk", "sp"]
+
+
+def test_moe_fn_passes_small_row_buckets_gmm_plan_to_kernels():
+    abs_mesh = jax.sharding.AbstractMesh((8,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(abs_mesh, "silu", True)
+    args = (
+        jax.ShapeDtypeStruct((128, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((128, 10), jnp.bfloat16),
+        jax.ShapeDtypeStruct((128, 10), jnp.int32),
+        jax.ShapeDtypeStruct((512, 256, 4096), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((512, 2048, 256), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((512, 1, 1, 4096), jnp.float32),
+        jax.ShapeDtypeStruct((512, 1, 1, 256), jnp.float32),
+        jax.ShapeDtypeStruct((8,), jnp.int32),
+    )
+    remote_vmem_plan = bridge._moe_plan(remote_scatter=True, vmem_fraction=0.75)
+    tk_plans = []
+    sp_plans = []
+    with (
+        patch.object(
+            bridge.tk_modular,
+            "routing_moe",
+            side_effect=lambda *a, **k: tk_plans.append(k["plan"]),
+        ),
+        patch.object(
+            bridge,
+            "_sp_routing_moe",
+            side_effect=lambda *a, **k: sp_plans.append(k["plan"]),
+        ),
+    ):
+        bridge._moe_fn(abs_mesh, spec, None, None, small_row_buckets=True)(*args)
+        bridge._moe_fn(
+            abs_mesh,
+            spec,
+            remote_vmem_plan,
+            None,
+            sp_local_expert_counts=False,
+            small_row_buckets=True,
+        )(*args)
+        bridge._moe_fn(
+            abs_mesh,
+            spec,
+            remote_vmem_plan,
+            None,
+            sp_local_expert_counts=True,
+            small_row_buckets=True,
+        )(*args)
+    assert (
+        tk_plans[0].gmm_plan.tile_m,
+        tk_plans[0].gmm_plan.bucket_base,
+        tk_plans[0].gmm_plan.tile_k2,
+    ) == (64, 32, None)
+    for got_plan in (tk_plans[1], sp_plans[0]):
+        assert got_plan.remote_scatter is True
+        assert (
+            got_plan.gmm_plan.tile_m,
+            got_plan.gmm_plan.bucket_base,
+            got_plan.gmm_plan.tile_k2,
+            got_plan.gmm_plan.vmem_usage_fraction,
+        ) == (64, 32, 256, 0.75)
+
+
+def test_routing_moe_imports_without_tokamax_packed_gather():
+    code = """
+import sys
+import pytest
+# Simulate tokamax >= 0.0.20: modular imports cleanly while packed_gather
+# is absent from tokamax._src.ops.experimental.routing_moe.collective.
+import tokamax._src.ops.experimental.routing_moe.collective as collective
+import tokamax._src.ops.experimental.routing_moe.layer.modular  # noqa: F401
+if hasattr(collective, "packed_gather"):
+    delattr(collective, "packed_gather")
+sys.modules["tokamax._src.ops.experimental.routing_moe.collective.packed_gather"] = None
+import vllm_torchtpu.layers.adapter.routing_moe as bridge
+with pytest.raises(ImportError, match="TPU_MOE_SP_LOCAL_EXPERT_COUNTS"):
+    bridge._tk_packed_gather()
+import jax
+import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
+spec = bridge._moe_spec(mesh, "silu", True)
+moe = bridge._moe_fn(
+    mesh,
+    spec,
+    tk_plan.RoutingMoEPlan(remote_scatter=True),
+    None,
+    sp_local_expert_counts=True,
+)
+args = (
+    jax.ShapeDtypeStruct((128, 256), jnp.bfloat16),
+    jax.ShapeDtypeStruct((128, 2), jnp.bfloat16),
+    jax.ShapeDtypeStruct((128, 2), jnp.int32),
+    jax.ShapeDtypeStruct((8, 256, 512), jnp.float8_e4m3fn),
+    jax.ShapeDtypeStruct((8, 256, 256), jnp.float8_e4m3fn),
+    jax.ShapeDtypeStruct((8, 1, 1, 512), jnp.float32),
+    jax.ShapeDtypeStruct((8, 1, 1, 256), jnp.float32),
+    jax.ShapeDtypeStruct((2,), jnp.int32),
+)
+with pytest.raises(ImportError, match="TPU_MOE_SP_LOCAL_EXPERT_COUNTS"):
+    moe(*args)
+"""
+    src_dir = str(Path(bridge.__file__).resolve().parents[3])
+    repo_dir = str(Path(bridge.__file__).resolve().parents[4])
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_dir,
+        env=dict(os.environ, JAX_PLATFORMS="cpu", PYTHONPATH=src_dir),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
 
 
 def test_slice_table_and_expand_split_routing():
@@ -709,6 +935,19 @@ def test_slice_table_and_expand_split_routing():
     assert len(table) == 8
     # Every kernel slot (4 ranks * 4 slots) appears once across all slices.
     assert sorted(slot for pair in table for slot in pair) == list(range(16))
+    # order=(2, 0, 3, 1): mesh 0 holds EP rank 2 (g=4,5), mesh 1 holds rank 0
+    # (g=0,1), mesh 2 holds rank 3 (g=6,7), mesh 3 holds rank 1 (g=2,3).
+    assert table == [
+        [2, 6],
+        [3, 7],
+        [10, 14],
+        [11, 15],
+        [0, 4],
+        [1, 5],
+        [8, 12],
+        [9, 13],
+    ]
+    assert table != bridge._slice_table(None, local_experts=2, ep=4, split=2)
 
     weights = jnp.asarray([[0.7, 0.3], [0.4, 0.6]], jnp.bfloat16)
     ids = jnp.asarray([[0, 5], [7, 2]], jnp.int32)
@@ -728,25 +967,36 @@ def test_slice_table_and_expand_split_routing():
 
 
 def test_gmm_plan_for_call_with_expert_split():
-    with (
-        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
-        patch.object(envs, "TPU_RMOE_GMM_DECODE_TILE_K2", 256),
-    ):
-        # split=2 unlocks tile_k2 at intermediate_size=1024 and caps tile_m
-        # at max(bucket, intermediate_size // 16) = 64.
-        plan = bridge._gmm_plan_for_call(
-            None,
-            num_tokens=128,
-            topk=10,
-            num_experts=512,
-            intermediate_size=1024,
-            remote_scatter=True,
-            split=2,
-        )
-    assert (plan.tile_m, plan.bucket_base, plan.tile_k2) == (64, 32, 256)
+    # num_tokens=2048 at intermediate_size=1024 without split > 1 gives tile_m=128
+    # (no tile_k2); split=2 caps tile_m at max(bucket, 1024 // 16) = 64 and
+    # unlocks tile_k2=256.
+    split2 = bridge._gmm_plan_for_call(
+        None,
+        num_tokens=2048,
+        topk=10,
+        num_experts=512,
+        intermediate_size=1024,
+        remote_scatter=True,
+        split=2,
+        small_row_buckets=True,
+    )
+    assert (split2.tile_m, split2.bucket_base, split2.tile_k2) == (64, 64, 256)
+
+    # split=1 at intermediate_size=1024 leaves tile_k2 unset even with tile_m < 128.
+    split1 = bridge._gmm_plan_for_call(
+        None,
+        num_tokens=128,
+        topk=10,
+        num_experts=512,
+        intermediate_size=1024,
+        remote_scatter=True,
+        split=1,
+        small_row_buckets=True,
+    )
+    assert (split1.tile_m, split1.bucket_base, split1.tile_k2) == (64, 32, None)
 
 
-def test_split_refusal_checks_constraints_and_supports_nvfp4():
+def test_split_refusal_checks_constraints():
     assert bridge._split_refusal(_layer(), ep=4, split=1) is None
     assert "not a slice count" in bridge._split_refusal(_layer(), ep=4, split=0)
     assert "does not divide" in bridge._split_refusal(_layer(), ep=3, split=2)
@@ -756,14 +1006,6 @@ def test_split_refusal_checks_constraints_and_supports_nvfp4():
 
     bad_inter = _layer(inter=192)
     assert "128-column slices" in bridge._split_refusal(bad_inter, ep=4, split=2)
-
-    # NVFP4 uses w*_weight_scale instead of w*_weight_scale_inv.
-    nvfp4_layer = torch.nn.Module()
-    nvfp4_layer.w13_weight = torch.zeros(4, 16, 512, dtype=torch.uint8)
-    nvfp4_layer.w2_weight = torch.zeros(4, 256, 16, dtype=torch.uint8)
-    nvfp4_layer.w13_weight_scale = torch.ones(4, 1, 512)
-    nvfp4_layer.w2_weight_scale = torch.ones(4, 4, 16)
-    assert bridge._split_refusal(nvfp4_layer, ep=4, split=2) is None
 
 
 def test_prebuild_routing_moe_arms_and_refuses_expert_split():
@@ -797,11 +1039,13 @@ mesh = Mesh(np.asarray(jax.devices('cpu')[:4]), (bridge.EP_AXIS_NAME,))
 ep, local, h, inter, split = 4, 2, 16, 256, 2
 rng = np.random.default_rng(11)
 table = bridge._slice_table(None, local, ep, split)
-for dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn, jnp.uint8):
-    w13 = jnp.asarray(rng.integers(0, 100, (ep * local, h, 2 * inter)), dtype)
-    w2 = jnp.asarray(rng.integers(0, 100, (ep * local, inter, h)), dtype)
-    w13s = jnp.asarray(rng.integers(1, 50, (ep * local, 1, 2 * inter)), jnp.uint8)
-    w2s = jnp.asarray(rng.integers(1, 50, (ep * local, 4, h)), jnp.uint8)
+for w2_blocks in (1, 4):
+    w13 = jnp.asarray(
+        rng.integers(0, 100, (ep * local, h, 2 * inter)), jnp.float8_e4m3fn
+    )
+    w2 = jnp.asarray(rng.integers(0, 100, (ep * local, inter, h)), jnp.float8_e4m3fn)
+    w13s = jnp.asarray(rng.random((ep * local, 1, 1, 2 * inter)) + 0.1, jnp.float32)
+    w2s = jnp.asarray(rng.random((ep * local, w2_blocks, 1, h)) + 0.1, jnp.float32)
     sh = NamedSharding(mesh, PartitionSpec(bridge.EP_AXIS_NAME))
     fn = jax.jit(bridge._split_experts_fn(mesh, split))
     ow13, ow2, ow13s, ow2s = fn(
@@ -842,19 +1086,22 @@ for dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn, jnp.uint8):
                 got_w13s[k_slot],
                 np.concatenate(
                     [
-                        ref_w13s[g, :, s_idx * cols : (s_idx + 1) * cols],
+                        ref_w13s[g, :, :, s_idx * cols : (s_idx + 1) * cols],
                         ref_w13s[
-                            g, :, inter + s_idx * cols : inter + (s_idx + 1) * cols
+                            g, :, :, inter + s_idx * cols : inter + (s_idx + 1) * cols
                         ],
                     ],
                     axis=-1,
                 ),
             )
-            w2s_rows = w2s.shape[1] // split
-            np.testing.assert_array_equal(
-                got_w2s[k_slot],
-                ref_w2s[g, s_idx * w2s_rows : (s_idx + 1) * w2s_rows],
-            )
+            if w2_blocks == 1:
+                np.testing.assert_array_equal(got_w2s[k_slot], ref_w2s[g])
+            else:
+                w2s_rows = w2_blocks // split
+                np.testing.assert_array_equal(
+                    got_w2s[k_slot],
+                    ref_w2s[g, s_idx * w2s_rows : (s_idx + 1) * w2s_rows],
+                )
 """
     flags = [
         f
@@ -990,3 +1237,67 @@ def test_op_body_replicated_dispatch_matches_a_reference(two_devices, order, pad
     np.testing.assert_array_equal(got[pad], 0.0)
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def test_split_layer_experts_cpu_and_sync_behavior():
+    layer = _layer(experts=4, hidden=16, inter=256)
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    outs = tuple(
+        torch.empty_like(t)
+        for t in (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+        )
+    )
+    with (
+        patch.object(bridge, "_build_split_op", return_value=lambda *_a: outs),
+        patch.object(bridge, "synchronize_tensors") as mock_sync,
+    ):
+        bridge._split_layer_experts(layer, mesh="mesh", split=2)
+    mock_sync.assert_not_called()
+    assert getattr(layer, bridge._EXPERT_SPLIT_ATTR) == 2
+    assert layer.w13_weight.data.data_ptr() == outs[0].data_ptr()
+    assert layer.w2_weight.data.data_ptr() == outs[1].data_ptr()
+    assert layer.w13_weight_scale_inv.data.data_ptr() == outs[2].data_ptr()
+    assert layer.w2_weight_scale_inv.data.data_ptr() == outs[3].data_ptr()
+    with pytest.raises(RuntimeError, match="already served in slices"):
+        bridge._split_layer_experts(layer, mesh="mesh", split=2)
+
+
+def test_split_layer_experts_syncs_on_tpu_before_rebinding():
+    layer = _layer(experts=4, hidden=16, inter=256)
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    orig_w13 = layer.w13_weight.data
+    outs = tuple(
+        torch.empty_like(t)
+        for t in (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+        )
+    )
+    events = []
+
+    def check_sync(tensors):
+        assert tensors == list(outs)
+        # Rebinding must happen after synchronize_tensors so pre-split weights
+        # stay intact until outs are materialized.
+        assert layer.w13_weight.data.data_ptr() == orig_w13.data_ptr()
+        events.append("synced")
+
+    tpu_like = SimpleNamespace(type="tpu")
+    with (
+        patch.object(bridge, "_build_split_op", return_value=lambda *_a: outs),
+        patch.object(bridge, "synchronize_tensors", side_effect=check_sync),
+        patch.object(torch.Tensor, "device", new=property(lambda _self: tpu_like)),
+    ):
+        bridge._split_layer_experts(layer, mesh="mesh", split=2)
+    assert events == ["synced"]
+    assert layer.w13_weight.data.data_ptr() == outs[0].data_ptr()
