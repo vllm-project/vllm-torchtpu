@@ -20,8 +20,8 @@ zero-padded to 128 bytes, byte-interleaved). The kernel quantizes the latents
 to FP8 in VMEM, copies each (request, page) run of nope rows with one DMA,
 and rebuilds the rope tiles of the run in VMEM: only a run's first tile can
 hold earlier tokens, so that tile alone is read back. The per-run positions
-are divided with shifts (`kernels/pow2_div.py`): the scalar core walks one
-run per request.
+are divided with shifts (`kernels/pow2_div.py`): the scalar core walks the
+runs, one per page that a request's tokens span.
 """
 
 from __future__ import annotations
@@ -38,9 +38,13 @@ from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.pow2_div import floor_div as div
 from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
-FP8_MAX = 448.0
+FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 GROUP = 4
 CHUNK_TILES = 8
+# `rope_stage` rows before the step's first token: a run that starts
+# mid-tile reads its window from up to GROUP - 1 rows earlier. The
+# `5 * CHUNK_TILES` rows after the last token are the margin for the last
+# chunk's window, which reads whole chunks of tiles past a run's end.
 _FRONT = 8
 # Segment metadata rows (SMEM).
 _PAGE, _SLOT, _COUNT, _TOKEN, _TILE = range(5)
@@ -208,6 +212,16 @@ def _kernel(
     each(lambda i: rope_copy(i).wait())
 
 
+def kv_write_vmem_bytes(tokens: int, max_segments: int, max_tiles: int) -> int:
+    """VMEM the kernel takes: the step's latents, their f32 copies while
+    they are quantized, the nope and rope staging, the runs' first tiles and
+    the rebuilt rope tiles."""
+    latents = tokens * (512 + 64) * (2 + 4)
+    stages = tokens * 512 + (tokens + _FRONT + 5 * CHUNK_TILES) * 128 * 4
+    tiles = (max_segments + max_tiles) * GROUP * 128
+    return latents + stages + tiles
+
+
 def write_kv_parts(
     cache_nope: jax.Array,
     cache_rope: jax.Array,
@@ -226,6 +240,13 @@ def write_kv_parts(
     num_slots = seq_lens.shape[0]
     max_segments = 2 * num_slots + tokens // page_size + 2
     max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
+    need = kv_write_vmem_bytes(tokens, max_segments, max_tiles)
+    limit = _vmem_limit()
+    if need > limit:
+        raise NotImplementedError(
+            f"write_kv keeps a step's latents in VMEM: {tokens} tokens need "
+            f"{need / 2**20:.1f} MiB, above its {limit / 2**20:.0f} MiB limit"
+        )
     nope_row = cache_nope.shape[2] * cache_nope.shape[3]
     rope_tile = cache_rope.shape[2] * cache_rope.shape[3]
     # A scale and a clamp per latent value; each token's nope row and its
@@ -262,6 +283,10 @@ def write_kv(
     k_scale: float = 1.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Quantize and write this step's latents; returns the updated caches.
+
+    The kernel rewrites whole four-token rope tiles, so a request's slots
+    past its `seq_lens` may change: no reader takes them before a later step
+    writes them.
 
     Args:
         cache_nope: `u8[pages, page_size, 4, 128]`.
