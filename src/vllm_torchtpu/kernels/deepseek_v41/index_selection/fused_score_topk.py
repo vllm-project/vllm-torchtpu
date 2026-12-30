@@ -62,9 +62,8 @@ from .fp8.tuned import PACKED_FP8_MQA_CONFIG
 
 # Limit the shared live score buffer to 512 MiB (128M FP32 elements).
 FUSED_SCORE_ELEMENTS = 1 << 27
-# Default MXU issue depth for the fused TC scorer (leaves PACKED_FP8_MQA_CONFIG
-# untouched for the default non-fused dense_logits_v2 path).
-_FUSED_DEFAULT_ISSUE_DEPTH = 8
+# Default MXU issue depth for the fused TC scorer, matching PACKED_FP8_MQA_CONFIG.
+_FUSED_DEFAULT_ISSUE_DEPTH = PACKED_FP8_MQA_CONFIG.issue_depth
 # Cap wrapped rings at 8 SparseCore waves so TC stays ahead of SC within the
 # 512 MiB transient HBM budget.
 _MAX_RING_WAVES = 8
@@ -2483,7 +2482,7 @@ def fused_score_and_block_topk(
             ``length <= topk`` and ``return_scores=False``.
         ue8m0_scale: Interpret per-key cache scales as UE8M0 bytes (SAL cache).
         return_scores: Also return ``int32`` raw FP32 score bits for selected IDs.
-        issue_depth: Optional MXU issue depth override (defaults to 8).
+        issue_depth: Optional MXU issue depth override (defaults to 10).
         scheduling_group_id: Optional XLA scheduling-group ID.
 
     Returns:
@@ -2596,14 +2595,24 @@ def fused_score_and_block_topk(
         else reserve_scheduling_group_ids(1)
     )
 
-    def launch(_):
+    # Tie the single-iteration while_loop predicate to all inputs and ring buffers
+    # so XLA cannot fold the loop away (its body isolates ready_h/ack_h zeroing
+    # from LICM/CSE across layers or lax.scan) or hoist kernels past producers.
+    opt_max = (maxima_ring,) if maxima_ring is not None else ()
+    b0 = (jnp.bool_(True), q, w_f32, banks, table, offsets)
+    start = lax.optimization_barrier((*b0, valid_pad, sc_lens, scores_ring, *opt_max))[
+        0
+    ]
+
+    def launch(loop_state):
         def pin(x):
             return pltpu.with_memory_space_constraint(x, pltpu.HBM)
 
+        zero_i32 = lax.optimization_barrier((_i32(0), loop_state[0], q, sc_lens))[0]
         scores_h, lens_h = pin(scores_ring), pin(sc_lens)
-        ready_h = pin(jnp.broadcast_to(_i32(0), (lanes,)))
+        ready_h = pin(jnp.broadcast_to(zero_i32, (lanes,)))
         max_opt = (pin(maxima_ring),) if maxima_ring is not None else ()
-        ack_opt = (pin(jnp.broadcast_to(_i32(0), (p.stride, lanes))),) if wrap else ()
+        ack_opt = (pin(jnp.broadcast_to(zero_i32, (p.stride, lanes))),) if wrap else ()
         shared = (scores_h, *max_opt, ready_h, *ack_opt)
         tc_head = tuple(map(pin, (q, w_f32, *banks, table, offsets)))
         # Share one program-unique scheduling group so XLA co-schedules the
@@ -2616,9 +2625,6 @@ def fused_score_and_block_topk(
         anchored = tuple(out.at[0, 0].add(tc_dummy[0]) for out in sc_out)
         return False, anchored
 
-    # Run inside a single-iteration while_loop so XLA keeps per-call ready_h /
-    # ack_h zero-initialization isolated across back-to-back calls and lax.scan
-    # iterations and reuses the ring scratch instead of doubling temp HBM.
     init_out = tuple(lax.empty(s.shape, s.dtype) for s in out_t)
-    _, sc_out = lax.while_loop(lambda s: s[0], launch, (jnp.bool_(True), init_out))
+    _, sc_out = lax.while_loop(lambda s: s[0], launch, (start, init_out))
     return sc_out if len(sc_out) > 1 else sc_out[0]

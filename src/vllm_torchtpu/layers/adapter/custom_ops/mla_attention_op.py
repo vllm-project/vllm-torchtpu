@@ -67,6 +67,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.glm52_dense import (
     FUSED_PREFILL_MIN_TOKENS,
     glm52_dense_indexer,
     glm52_dense_indexer_dcp,
+    is_glm52_dense_indexer_target,
     supports_glm52_dense_indexer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -451,6 +452,22 @@ def _cp_scatter_indexer_k(
     )(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens)
 
 
+def _resolve_glm_dense_prefill_flags(is_glm: bool) -> tuple[bool, bool, str]:
+    """Resolve `(glm_dense_v2, glm_dense_fused, glm_dense_selector)` from envs.
+
+    Explicit non-auto, non-fused `TPU_GLM_DENSE_INDEXER_SELECTOR` overrides
+    (such as `gvr_sparsecore_topk` or `streaming_topk`) take precedence over
+    the default `TPU_GLM_DENSE_INDEXER_FUSED=1`.
+    """
+    glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
+    glm_dense_selector = envs.TPU_GLM_DENSE_INDEXER_SELECTOR
+    glm_dense_fused = glm_dense_v2 and (
+        glm_dense_selector == "fused"
+        or (glm_dense_selector == "auto" and envs.TPU_GLM_DENSE_INDEXER_FUSED)
+    )
+    return glm_dense_v2, glm_dense_fused, glm_dense_selector
+
+
 @SparseAttnIndexer.register_oot
 class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
@@ -474,8 +491,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             "glm_loop_text",
             "glm_loop_mtp",
         )
-        glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
-        glm_dense_fused = glm_dense_v2 and envs.TPU_GLM_DENSE_INDEXER_FUSED
+        glm_dense_v2, glm_dense_fused, glm_dense_selector = (
+            _resolve_glm_dense_prefill_flags(is_glm)
+        )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -494,6 +512,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 glm52_prefill=is_glm,
                 glm_dense_v2=glm_dense_v2,
                 glm_dense_fused=glm_dense_fused,
+                glm_dense_selector=glm_dense_selector,
             )
             if is_glm
             else self._build_streamidx_op()
@@ -523,9 +542,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         glm52_prefill: bool = False,
         glm_dense_v2: bool = False,
         glm_dense_fused: bool = False,
+        glm_dense_selector: str = "auto",
     ):
         pcp_enabled = self.pcp_size > 1
         topk = self.topk_tokens
+        fused_explicit = envs.is_glm_dense_indexer_fused_explicit()
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
@@ -578,10 +599,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 glm_dense_fused
                 and not pcp_enabled
                 and q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+                and (is_glm52_dense_indexer_target() or fused_explicit)
             ):
                 if chunk_tokens is not None:
                     logger.warning_once(
-                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped because "
+                        "GLM fused dense prefill skipped because "
                         "TPU_STREAMIDX_CHUNK_TOKENS=%s is set "
                         "(tokens=%d, k=%d).",
                         chunk_tokens,
@@ -615,7 +637,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     return cache_kv, topk_indices
                 else:
                     logger.warning_once(
-                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped: unsupported "
+                        "GLM fused dense prefill skipped: unsupported "
                         "prefill shape (tokens=%d, k=%d, kv_layout=%s).",
                         q.shape[0],
                         topk,
@@ -631,6 +653,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size=1,
                 chunk_rows=chunk_tokens,
             ):
+                prefill_selector = (
+                    glm_dense_selector
+                    if (
+                        q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+                        and glm_dense_selector != "fused"
+                    )
+                    else "auto"
+                )
                 topk_indices = glm52_dense_indexer(
                     q,
                     weights,
@@ -641,6 +671,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     distribution,
                     k=topk,
                     chunk_rows=chunk_tokens,
+                    selector=prefill_selector,
                     scheduling_group_slot=scheduling_group_slot,
                 )
                 return cache_kv, topk_indices
@@ -723,7 +754,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # the KV axis DCP shards, so the same knob applies here unchanged.
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
         a2a_merge = envs.TPU_DCP_INDEXER_A2A_MERGE
+        a2a_merge_gvr = envs.TPU_DCP_INDEXER_A2A_MERGE_GVR
         a2a_min_tokens = envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS
+        decode_selector_cfg = envs.TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR
         small_bucket = (
             envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
             envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
@@ -778,6 +811,27 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size=dcp_size,
                 chunk_rows=chunk_tokens,
             ):
+                resolved_dcp_selector = "auto"
+                if decode_selector_cfg != "auto":
+                    if supports_glm52_dense_indexer(
+                        q,
+                        cache_kv,
+                        page_indices,
+                        seq_lens,
+                        k=topk,
+                        kv_layout=kv_layout,
+                        dcp_size=dcp_size,
+                        chunk_rows=chunk_tokens,
+                        selector=decode_selector_cfg,
+                    ):
+                        resolved_dcp_selector = decode_selector_cfg
+                    else:
+                        logger.warning_once(
+                            "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR=%s unsupported "
+                            "for DCP bucket tokens=%d; falling back to auto.",
+                            decode_selector_cfg,
+                            q.shape[0],
+                        )
                 local_topk = glm52_dense_indexer_dcp(
                     q,
                     weights,
@@ -791,9 +845,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     dcp_size=dcp_size,
                     interleave_size=interleave_size,
                     chunk_rows=chunk_tokens,
+                    selector=resolved_dcp_selector,
                     a2a_merge=_dcp_indexer_a2a_for_bucket(
                         q.shape[0], a2a_merge, a2a_min_tokens
                     ),
+                    a2a_merge_gvr=a2a_merge_gvr,
                     scheduling_group_slot=scheduling_group_slot,
                 )
                 return cache_kv, local_topk

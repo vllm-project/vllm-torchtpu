@@ -146,9 +146,12 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_GLM_DENSE_INDEXER_V2: bool = True
-    TPU_GLM_DENSE_INDEXER_FUSED: bool = False
+    TPU_GLM_DENSE_INDEXER_FUSED: bool = True
+    TPU_GLM_DENSE_INDEXER_SELECTOR: str = "auto"
+    TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
+    TPU_DCP_INDEXER_A2A_MERGE_GVR: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
     TPU_STREAMIDX_SMALL_BUCKET_BKVP: int | None = None
@@ -1092,16 +1095,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the DSV4.1 packed FP8 dense v2 scorer + SparseCore selector for GLM-5.2
     # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
     "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
-    # Opt-in to the prefill-only persistent TC+SC fused score + block top-k
-    # kernel on TPU v7x. Active-length dynamic bounding runs the 64K-wide
-    # variant whenever max(lengths) <= 65536 and the full-width variant above.
-    # Takes effect only when TPU_GLM_DENSE_INDEXER_V2=1,
+    # Prefill-only persistent TC+SC fused score + block top-k kernel on TPU v7x
+    # (dispatched directly with zero outer lax.cond). Default enabled for
+    # eligible unchunked DCP1/PCP1 prefill when TPU_GLM_DENSE_INDEXER_V2=1,
     # TPU_STREAMIDX_CHUNK_TOKENS is unset, dcp=1, pcp=1, tokens > 128, and the
-    # fused kernel supports the prefill shape. Decode buckets stay on the
-    # default dense_logits_v2 + block_topk path.
+    # fused kernel supports the prefill shape. Set 0 to fall back to
+    # dense_logits_v2 + streaming_topk. Decode buckets stay on the default
+    # dense_logits_v2 + block_topk path.
     "TPU_GLM_DENSE_INDEXER_FUSED": env_bool(
-        "TPU_GLM_DENSE_INDEXER_FUSED", default=False
+        "TPU_GLM_DENSE_INDEXER_FUSED", default=True
     ),
+    # Override the SparseCore top-k selector for DCP=1 GLM dense indexer V2 prefill
+    # ("auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused").
+    # When TPU_GLM_DENSE_INDEXER_FUSED=0, "auto" selects streaming_topk for
+    # pipelined unsharded prefill. Ignored when DCP > 1.
+    "TPU_GLM_DENSE_INDEXER_SELECTOR": lambda: (
+        env_with_choices(
+            "TPU_GLM_DENSE_INDEXER_SELECTOR",
+            "auto",
+            ["auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused"],
+            case_sensitive=False,
+        )()
+        or "auto"
+    ).lower(),
+    # Override the SparseCore top-k selector for DCP > 1 GLM dense indexer V2
+    # buckets ("auto", "block_topk", "gvr_sparsecore_topk", "fused"). "auto" keeps
+    # the default block_topk path on DCP.
+    "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR": lambda: (
+        env_with_choices(
+            "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR",
+            "auto",
+            ["auto", "block_topk", "gvr_sparsecore_topk", "fused"],
+            case_sensitive=False,
+        )()
+        or "auto"
+    ).lower(),
     # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
         "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=0
@@ -1109,6 +1137,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),
+    # Use GVR-V2 sparsecore_topk for the rank-sharded DCP merge when
+    # TPU_DCP_INDEXER_A2A_MERGE is enabled.
+    "TPU_DCP_INDEXER_A2A_MERGE_GVR": env_bool(
+        "TPU_DCP_INDEXER_A2A_MERGE_GVR", default=False
+    ),
     # Smallest padded token bucket that takes the all-to-all merge when
     # TPU_DCP_INDEXER_A2A_MERGE is on. The bucket is static, so each compiled
     # variant picks one merge with no runtime cost.
@@ -1509,3 +1542,11 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def is_glm_dense_indexer_fused_explicit() -> bool:
+    """True when fused prefill was explicitly requested via env vars."""
+    return (
+        "TPU_GLM_DENSE_INDEXER_FUSED" in os.environ
+        or os.getenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "").strip().lower() == "fused"
+    )
