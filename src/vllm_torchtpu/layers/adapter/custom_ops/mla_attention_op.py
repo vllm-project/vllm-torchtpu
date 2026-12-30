@@ -73,6 +73,7 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     DCP_ROWS_ATTR,
+    DCP_ROWS_SKIPPED_ATTR,
     WEIGHT_FLIPPED_ATTR,
     get_prequantized_matmul_op,
     prequantized_matmul,
@@ -1251,10 +1252,12 @@ class VllmTPUMLAAttention(MLAAttention):
             get_prequantized_matmul_op()
         elif o is not None and prev_w_o is not None:
             self.W_O_dcp_qrep, self.W_O_dcp_qrep_scale = prev_w_o, prev_w_o_scale
-        elif o is not None:
+        elif o is not None and not getattr(o, DCP_ROWS_SKIPPED_ATTR, False):
             logger.warning_once(
-                "TPU_DCP_DUPLICATE_O_PROJ on MLA requires an FP8 o_proj "
-                "from an FP8 checkpoint; keeping the reduce-scatter."
+                "TPU_DCP_DUPLICATE_O_PROJ on MLA requires an FP8 o_proj from "
+                "an FP8 checkpoint using per-channel float8_e4m3fn XLA "
+                "requantization (no REQUANTIZE_BLOCK_SIZE or "
+                "ENABLE_QUANTIZED_MATMUL_KERNEL); keeping the reduce-scatter."
             )
         if (
             envs.TPU_DCP_DUPLICATE_O_PROJ

@@ -44,6 +44,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     DCP_ROWS_ATTR,
+    DCP_ROWS_SKIPPED_ATTR,
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
@@ -1382,11 +1383,23 @@ def test_fp8_weight_dcp_requires_per_channel_e4m3fn(monkeypatch, caplog):
         )
         assert not hasattr(layer, "weight_dcp")
         assert not hasattr(layer, "weight_scale_dcp")
+        assert getattr(layer, DCP_ROWS_SKIPPED_ATTR, False) is True
     assert gather_calls == []
     assert any(
         "Skipping TPU_DCP_DUPLICATE_O_PROJ replicated FP8 weight" in r.message
         for r in caplog.records
     )
+
+    # A subsequent eligible per-channel e4m3fn load clears the skip marker.
+    fp8_mod._process_fp8_linear_weights(  # noqa: SLF001
+        layer,
+        block_quant=True,
+        weight_block_size=(128, 128),
+        linear_config=None,
+        linear_quant_config=("float8_e4m3fn", torch.float8_e4m3fn, None, False),
+    )
+    assert hasattr(layer, "weight_dcp")
+    assert not hasattr(layer, DCP_ROWS_SKIPPED_ATTR)
 
 
 def test_mla_uv_and_oproj_gates_preserve_bucket_graph_signature(monkeypatch):
@@ -1758,10 +1771,36 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         caplog.clear()
         saved_w_o, saved_w_o_scale = mla.W_O_dcp_qrep, mla.W_O_dcp_qrep_scale
         mla.W_O_dcp_qrep = mla.W_O_dcp_qrep_scale = None
+        skipped_o = torch.nn.Module()
+        skipped_o.logical_widths = [n_out]
+        setattr(skipped_o, DCP_ROWS_ATTR, True)
+        skipped_o.register_parameter(
+            "weight", torch.nn.Parameter(w1.clone(), requires_grad=False)
+        )
+        skipped_o.register_parameter(
+            "weight_scale_inv", torch.nn.Parameter(s1.clone(), requires_grad=False)
+        )
+        fp8_mod._process_fp8_linear_weights(  # noqa: SLF001
+            skipped_o,
+            block_quant=True,
+            weight_block_size=(128, 128),
+            linear_config=None,
+            linear_quant_config=("float8_e4m3fn", torch.float8_e4m3fn, 128, True),
+        )
+        mla.o_proj = skipped_o
+        with patch.object(mla_attention_op, "logger") as mock_logger:
+            mla.process_weights_after_loading()
+        assert mla.W_O_dcp_qrep is None
+        assert mla.W_UV_dcp_qrep is None
+        mock_logger.warning_once.assert_not_called()
+
+        mla.o_proj = o_proj
         mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep is None
         assert mla.W_UV_dcp_qrep is None
-        assert len([r for r in caplog.records if "FP8 o_proj" in r.message]) == 1
+        fallback_msgs = [r.message for r in caplog.records if "FP8 o_proj" in r.message]
+        assert len(fallback_msgs) == 1
+        assert "per-channel float8_e4m3fn" in fallback_msgs[0]
 
         # With eligible W_O_dcp_qrep, PCP=1 gathers W_UV_dcp_qrep (and scale)
         # while PCP > 1 skips them even with TPU_DCP_DUPLICATE_O_PROJ=1.

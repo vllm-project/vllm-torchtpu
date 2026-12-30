@@ -101,6 +101,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     DCP_ROWS_ATTR,
+    DCP_ROWS_SKIPPED_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     quantized_matmul,
@@ -388,6 +389,8 @@ def _process_fp8_linear_weights(
             and requant_block_size is None
             and not blockwise_kernel
         ):
+            if hasattr(layer, DCP_ROWS_SKIPPED_ATTR):
+                delattr(layer, DCP_ROWS_SKIPPED_ATTR)
             group = get_dcp_group()
             assert group is not None
             w, s = quantize_tensor(
@@ -396,6 +399,7 @@ def _process_fp8_linear_weights(
             layer.weight_dcp = fresh_buffer(w.transpose(0, 1))
             layer.weight_scale_dcp = fresh_buffer(s.reshape(-1))
         else:
+            setattr(layer, DCP_ROWS_SKIPPED_ATTR, True)
             logger.warning_once(
                 "Skipping TPU_DCP_DUPLICATE_O_PROJ replicated FP8 weight for "
                 "REQUANTIZE_WEIGHT_DTYPE=%s, requant_block_size=%s, "

@@ -60,6 +60,8 @@ WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 # Set on a row-parallel FP8 linear whose rows are also gathered over the DCP
 # group (`weight_dcp`, `weight_scale_dcp`) for TPU_DCP_DUPLICATE_O_PROJ.
 DCP_ROWS_ATTR = "_tpu_dcp_rows"
+# Set when FP8 weight loading skips building `weight_dcp` and logs the reason.
+DCP_ROWS_SKIPPED_ATTR = "_tpu_dcp_rows_skipped"
 
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:

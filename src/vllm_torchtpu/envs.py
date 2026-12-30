@@ -506,9 +506,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PCP manager: context tokens gathered per all-gather chunk.
     "TPU_PCP_KV_CHUNK_TOKENS": env_int("TPU_PCP_KV_CHUNK_TOKENS", 65536),
     # Duplicate o_proj across DCP ranks to skip the post-attention DCP
-    # reduce-scatter on supported MLA (--dcp-q-replicate and FP8 o_proj)
-    # and GQA (Qwen3-Next / Qwen3.5 full-attention layers with 1 KV head per
-    # rank and prefill_context_parallel_size == 1) layers.
+    # reduce-scatter on supported MLA (--dcp-q-replicate and FP8-checkpoint
+    # o_proj with per-channel float8_e4m3fn XLA requantization) and GQA
+    # (Qwen3-Next / Qwen3.5 full-attention layers with 1 KV head per rank and
+    # prefill_context_parallel_size == 1) layers.
     "TPU_DCP_DUPLICATE_O_PROJ": env_bool("TPU_DCP_DUPLICATE_O_PROJ", default=False),
     # QK pair-blocked GDN conv layout for Raiden transfers.  Not supported
     # with the unified GDN state pool: its kernel reads segment-major
