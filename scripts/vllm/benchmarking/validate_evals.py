@@ -58,7 +58,10 @@ if _SCRIPT_DIR not in sys.path:
 
 import baseline_policy  # noqa: E402
 import engine_config  # noqa: E402
-from check_baseline_updates import BASELINE_SUFFIX  # noqa: E402
+from check_baseline_updates import (  # noqa: E402
+    BASELINE_SUFFIX,
+    is_baseline_path,
+)
 
 try:
     import jsonschema  # type: ignore[import-untyped]
@@ -1333,14 +1336,16 @@ def resolve_golden_path(
             f"{manifest_label}: golden {golden!r} must live under one of: "
             f"{allowed_labels}"
         )
-    if not golden_path.name.endswith(BASELINE_SUFFIX):
+    if not is_baseline_path(golden_path.name):
         raise ValueError(
-            f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX}"
+            f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX} "
+            "with a non-empty stem"
         )
-    # `--config <engine>` runs the default evaluation but finds its goldens by
-    # canonical name under baselines_dir, so another name in baselines_dir (or
-    # a co-located golden shadowing an existing legacy baseline) would gate the
-    # two entry points differently.
+    # Legacy `--config <engine>` finds its goldens by canonical name under
+    # baselines_dir (co-located validation/baselines/ goldens are gated by
+    # `--eval` only). Reject another name in baselines_dir or a co-located
+    # golden shadowing an existing legacy baseline so the two entry points
+    # cannot silently gate on different files.
     if manifest.eval_id == manifest.engine:
         expected = _golden_name_for_config(manifest, load_spec)
         if expected:

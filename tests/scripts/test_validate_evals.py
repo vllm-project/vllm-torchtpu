@@ -490,6 +490,23 @@ def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_r
     assert validate_evals.validate_repo(repo) == []
 
 
+def test_default_eval_rejects_model_local_golden_shadowing_legacy_baseline(tmp_path):
+    """Default eval cannot point at a model-local golden while legacy baseline exists."""
+    repo = _make_mini_repo(tmp_path)
+    local_rel = (
+        "src/vllm_torchtpu/models/demo_model/validation/baselines/"
+        "demo-model.mmlu_pro.baseline.json"
+    )
+    local_path = repo / local_rel
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / _DEMO_EVAL_GOLDEN, local_path)
+    manifest = repo / _DEMO_EVAL_REL
+    manifest.write_text(manifest.read_text().replace(_DEMO_EVAL_GOLDEN, local_rel))
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "legacy baseline exists" in errors[0]
+
+
 def test_evals_on_two_chips_share_an_accuracy_golden_but_not_a_speed_golden(tmp_path):
     repo = _make_mini_repo(tmp_path)
     evals = (repo / _DEMO_EVAL_REL).parent
@@ -2371,6 +2388,14 @@ def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp
             "scripts/vllm/benchmarking/evals/legacy.yaml",
             "legacy central evals directory is removed",
         ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/evals/extra.yml",
+            "must be direct '*.yaml' files",
+        ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/evals/sub/x.yaml",
+            "must be direct '*.yaml' files",
+        ),
     ],
 )
 def test_validate_rejects_undeclared_validation_files(
@@ -2449,3 +2474,51 @@ def test_wheel_excludes_validation_files(tmp_path, monkeypatch):
         if "/validation/" in name or name.startswith("validation/")
     ]
     assert validation_members == []
+
+
+def test_resolve_eval_manifest_path_form(tmp_path, monkeypatch):
+    """Path-form --eval prefers repo-root, rejects undeclared dirs, and checks dups."""
+    repo = _make_mini_repo(tmp_path / "repo")
+
+    # Even when CWD has a colliding relative file, repo-root-relative path wins.
+    other_cwd = tmp_path / "cwd"
+    colliding = other_cwd / _DEMO_EVAL_REL
+    colliding.parent.mkdir(parents=True, exist_ok=True)
+    colliding.write_text("schema_version: 999\n")
+    monkeypatch.chdir(other_cwd)
+
+    resolved_rel = validate_evals.resolve_eval_manifest(_DEMO_EVAL_REL, repo_root=repo)
+    assert resolved_rel["eval_id"] == "demo-model"
+
+    resolved_abs = validate_evals.resolve_eval_manifest(
+        str(repo / _DEMO_EVAL_REL), repo_root=repo
+    )
+    assert resolved_abs["eval_id"] == "demo-model"
+
+    outside = repo / "other/evals/demo-model.yaml"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / _DEMO_EVAL_REL, outside)
+    with pytest.raises(ValueError, match="must live under a declared"):
+        validate_evals.resolve_eval_manifest(
+            "other/evals/demo-model.yaml", repo_root=repo
+        )
+
+    dup = (
+        repo
+        / "scripts/vllm/benchmarking/upstream/demo/validation/evals/demo-model.yaml"
+    )
+    dup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / _DEMO_EVAL_REL, dup)
+    with pytest.raises(ValueError, match="duplicate eval id 'demo-model'"):
+        validate_evals.resolve_eval_manifest(_DEMO_EVAL_REL, repo_root=repo)
+
+
+def test_validate_rejects_bare_baseline_suffix_golden(tmp_path):
+    """resolve_golden_path shares is_baseline_path and rejects bare '.baseline.json'."""
+    repo = _make_mini_repo(tmp_path)
+    bare_rel = "scripts/vllm/benchmarking/baselines/eval/.baseline.json"
+    shutil.copy2(repo / _DEMO_EVAL_GOLDEN, repo / bare_rel)
+    manifest = repo / _DEMO_EVAL_REL
+    manifest.write_text(manifest.read_text().replace(_DEMO_EVAL_GOLDEN, bare_rel))
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("must end in .baseline.json" in err for err in errors), errors
