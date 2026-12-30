@@ -55,15 +55,12 @@ from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
 )
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
-from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.configs import (
         TpuLinear,
         TpuRoutedExperts,
     )
-
-logger = init_logger(__name__)
 
 MXFP8_BLOCK_SIZE = 32
 NVFP4_GROUP_SIZE = 16

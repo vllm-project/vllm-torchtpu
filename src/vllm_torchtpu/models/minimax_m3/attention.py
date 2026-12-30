@@ -165,7 +165,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             prefix=f"{prefix}.qkv_proj",
         )
         self.o_proj = RowParallelLinear(
-            int(config.num_attention_heads) * self.head_dim,
+            self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,

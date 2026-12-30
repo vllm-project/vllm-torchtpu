@@ -25,9 +25,11 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.model_loader.utils import configure_quant_config
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
+from vllm_torchtpu.models.minimax_m3 import quant as quant_mod
 from vllm_torchtpu.models.minimax_m3.model import (
     MiniMaxM3Model,
     MiniMaxM3SparseForConditionalGeneration,
@@ -579,9 +581,6 @@ def test_minimax_nvfp4_dummy_load_format_skips_zero_scale_inversion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Under --load-format dummy, zeroed scale_2 tensors bypass reciprocal check."""
-    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
-    from vllm_torchtpu.models.minimax_m3 import quant as quant_mod
-
     layer = _FakeRoutedExperts(num_experts=2, activation="silu", use_ep=True)
     layer.w13_weight_scale_2 = torch.nn.Parameter(
         torch.zeros((2, 2), dtype=torch.float32), requires_grad=False
@@ -607,9 +606,6 @@ def test_minimax_nvfp4_non_dummy_vllm_config_inverts_scales(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With a non-dummy vllm_config (real checkpoint load), scales are inverted."""
-    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
-    from vllm_torchtpu.models.minimax_m3 import quant as quant_mod
-
     layer = _FakeRoutedExperts(num_experts=2, activation="silu", use_ep=True)
     layer.w13_weight_scale_2 = torch.nn.Parameter(
         torch.tensor([[2.0, 4.0], [8.0, 16.0]], dtype=torch.float32),

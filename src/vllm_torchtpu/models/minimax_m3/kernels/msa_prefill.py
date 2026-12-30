@@ -143,12 +143,12 @@ def pallas_prefill_sparse_attn(
 
                 k0, v0 = _unpack_kv(cur_slot, 0)
                 k1, v1 = _unpack_kv(cur_slot, 1)
-                # Zero unwritten future KV slots to avoid IEEE-754 `0.0 * NaN/Inf`.
+                # Zero unwritten future V slots to avoid IEEE-754 `0.0 * NaN/Inf`
+                # in `p @ v_256`; unwritten K rows only affect columns masked to
+                # `neg_inf` before softmax.
                 valid_kv0 = (lb0 * 128 + row_iota) <= q_pos_max
                 valid_kv1 = has_1 & ((lb1 * 128 + row_iota) <= q_pos_max)
-                k0 = jnp.where(valid_kv0, k0, jnp.bfloat16(0.0))
                 v0 = jnp.where(valid_kv0, v0, jnp.bfloat16(0.0))
-                k1 = jnp.where(valid_kv1, k1, jnp.bfloat16(0.0))
                 v1 = jnp.where(valid_kv1, v1, jnp.bfloat16(0.0))
                 k_256 = jnp.concatenate([k0, k1], axis=0)
                 v_256 = jnp.concatenate([v0, v1], axis=0)

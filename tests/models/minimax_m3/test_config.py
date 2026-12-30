@@ -21,10 +21,13 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.config.compilation import CompilationConfig, CompilationMode
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.models.minimax_m3 import ARCHITECTURES
 from vllm_torchtpu.models.minimax_m3 import attention as attn_mod
+from vllm_torchtpu.models.minimax_m3 import model as model_mod
+from vllm_torchtpu.models.minimax_m3 import moe as moe_mod
 from vllm_torchtpu.models.minimax_m3.attention import (
     MiniMaxM3SparseAttention,
     _resolve_rope_parameters,
@@ -32,6 +35,12 @@ from vllm_torchtpu.models.minimax_m3.attention import (
     resolve_tpu_kv_dtype,
 )
 from vllm_torchtpu.models.minimax_m3.config import TPUMiniMaxM3Config, sparse_cfg_get
+from vllm_torchtpu.models.minimax_m3.model import (
+    MiniMaxM3DecoderLayer,
+    MiniMaxM3Model,
+    _is_moe_layer,
+)
+from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
 
 
 @pytest.fixture(autouse=True)
@@ -152,101 +161,128 @@ def test_sparse_cfg_and_rope_resolution_nested_and_flat() -> None:
         "partial_rotary_factor": 0.5,
     }
 
+    # Explicit None inside sparse_attention_config falls through to alias/default.
+    none_nested = SimpleNamespace(
+        sparse_attention_config={"sparse_block_size": None},
+        index_block_size=128,
+    )
+    assert sparse_cfg_get(none_nested, "sparse_block_size", 64) == 128
+    assert (
+        sparse_cfg_get(
+            SimpleNamespace(sparse_attention_config={"sparse_block_size": None}),
+            "sparse_block_size",
+            128,
+        )
+        == 128
+    )
 
-def test_tpu_minimax_config_validates_block_size_and_rejects_unsupported() -> None:
+
+def _make_config_case(case: str):
+    if case == "valid_default":
+        return _make_valid_vllm_config()
+    if case == "valid_nested":
+        vcfg = _make_valid_vllm_config()
+        vcfg.model_config.hf_text_config = SimpleNamespace(
+            num_attention_heads=64,
+            num_key_value_heads=4,
+            num_local_experts=128,
+            sparse_attention_config={"sparse_block_size": 128},
+        )
+        return vcfg
+    if case == "valid_kv_ge_tp":
+        return _make_valid_vllm_config(
+            tensor_parallel_size=2, enable_expert_parallel=False
+        )
+    if case == "nested_block_256":
+        vcfg = _make_valid_vllm_config()
+        vcfg.model_config.hf_text_config = SimpleNamespace(
+            num_attention_heads=64,
+            num_key_value_heads=4,
+            num_local_experts=128,
+            sparse_attention_config={"sparse_block_size": 256},
+        )
+        return vcfg
+    if case == "mismatched_block_64":
+        vcfg = _make_valid_vllm_config()
+        vcfg.cache_config = SimpleNamespace(
+            block_size=64, user_specified_block_size=True
+        )
+        return vcfg
+    if case == "implicit_block_128":
+        vcfg = _make_valid_vllm_config()
+        vcfg.cache_config = SimpleNamespace(
+            block_size=128, user_specified_block_size=False
+        )
+        return vcfg
+    if case == "pp_gt_1":
+        return _make_valid_vllm_config(pipeline_parallel_size=2)
+    if case == "dcp_gt_1":
+        return _make_valid_vllm_config(decode_context_parallel_size=2)
+    if case == "pcp_gt_1":
+        return _make_valid_vllm_config(prefill_context_parallel_size=2)
+    if case == "spec_decode":
+        vcfg = _make_valid_vllm_config()
+        vcfg.speculative_config = SimpleNamespace(method="eagle3")
+        return vcfg
+    if case == "bad_q_tp":
+        return _make_valid_vllm_config(
+            tensor_parallel_size=3, enable_expert_parallel=False
+        )
+    if case == "bad_kv_tp_replicated":
+        vcfg = _make_valid_vllm_config(
+            tensor_parallel_size=8, enable_expert_parallel=False
+        )
+        vcfg.model_config.hf_text_config.num_key_value_heads = 3
+        return vcfg
+    if case == "bad_kv_tp_sharded":
+        vcfg = _make_valid_vllm_config(
+            tensor_parallel_size=4, enable_expert_parallel=False
+        )
+        vcfg.model_config.hf_text_config.num_attention_heads = 12
+        vcfg.model_config.hf_text_config.num_key_value_heads = 6
+        return vcfg
+    if case == "bad_idx_heads":
+        vcfg = _make_valid_vllm_config()
+        vcfg.model_config.hf_text_config.index_n_heads = 8
+        return vcfg
+    if case == "bad_ep":
+        return _make_valid_vllm_config(tensor_parallel_size=8, data_parallel_size=3)
+    raise AssertionError(f"Unknown case: {case}")
+
+
+@pytest.mark.parametrize(
+    ("case", "exc_type", "match"),
+    [
+        ("valid_default", None, None),
+        ("valid_nested", None, None),
+        ("valid_kv_ge_tp", None, None),
+        ("nested_block_256", ValueError, "--block-size 256"),
+        ("mismatched_block_64", ValueError, "--block-size 128"),
+        ("implicit_block_128", ValueError, "--block-size 128"),
+        ("pp_gt_1", NotImplementedError, "pipeline_parallel_size=1"),
+        ("dcp_gt_1", NotImplementedError, "decode_context_parallel_size"),
+        ("pcp_gt_1", NotImplementedError, "prefill_context_parallel_size"),
+        ("spec_decode", NotImplementedError, "speculative decoding"),
+        ("bad_q_tp", ValueError, "num_attention_heads"),
+        ("bad_kv_tp_replicated", ValueError, "num_key_value_heads"),
+        ("bad_kv_tp_sharded", ValueError, "num_key_value_heads"),
+        ("bad_idx_heads", NotImplementedError, "sparse_num_index_heads"),
+        ("bad_ep", ValueError, "num_local_experts"),
+    ],
+)
+def test_tpu_minimax_config_validates_block_size_and_rejects_unsupported(
+    case: str,
+    exc_type: type[Exception] | None,
+    match: str | None,
+) -> None:
     """Validate flat/nested block_size, TP/EP, and reject PP/DCP/PCP/spec."""
-    vcfg = _make_valid_vllm_config()
-    TPUMiniMaxM3Config.verify_and_update_config(vcfg)  # type: ignore[arg-type]
-    assert vcfg.cache_config.block_size == 128
-
-    # Nested sparse_attention_config schema (matching and non-default mismatch).
-    vcfg_nested = _make_valid_vllm_config()
-    vcfg_nested.model_config.hf_text_config = SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        num_local_experts=128,
-        sparse_attention_config={"sparse_block_size": 128},
-    )
-    TPUMiniMaxM3Config.verify_and_update_config(vcfg_nested)  # type: ignore[arg-type]
-
-    vcfg_nested_256 = _make_valid_vllm_config()
-    vcfg_nested_256.model_config.hf_text_config = SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        num_local_experts=128,
-        sparse_attention_config={"sparse_block_size": 256},
-    )
-    with pytest.raises(ValueError, match="--block-size 256"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_nested_256)  # type: ignore[arg-type]
-
-    # Mismatched explicit block_size.
-    vcfg_bad_bs = _make_valid_vllm_config()
-    vcfg_bad_bs.cache_config = SimpleNamespace(
-        block_size=64, user_specified_block_size=True
-    )
-    with pytest.raises(ValueError, match="--block-size 128"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_bs)  # type: ignore[arg-type]
-
-    # Implicit (non-user-specified) block_size even if equal to 128.
-    vcfg_implicit = _make_valid_vllm_config()
-    vcfg_implicit.cache_config = SimpleNamespace(
-        block_size=128, user_specified_block_size=False
-    )
-    with pytest.raises(ValueError, match="--block-size 128"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_implicit)  # type: ignore[arg-type]
-
-    vcfg_pp = _make_valid_vllm_config(pipeline_parallel_size=2)
-    with pytest.raises(NotImplementedError, match="pipeline_parallel_size=1"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_pp)  # type: ignore[arg-type]
-
-    vcfg_dcp = _make_valid_vllm_config(decode_context_parallel_size=2)
-    with pytest.raises(NotImplementedError, match="decode_context_parallel_size"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_dcp)  # type: ignore[arg-type]
-
-    vcfg_pcp = _make_valid_vllm_config(prefill_context_parallel_size=2)
-    with pytest.raises(NotImplementedError, match="prefill_context_parallel_size"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_pcp)  # type: ignore[arg-type]
-
-    vcfg_spec = _make_valid_vllm_config()
-    vcfg_spec.speculative_config = SimpleNamespace(method="eagle3")
-    with pytest.raises(NotImplementedError, match="speculative decoding"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_spec)  # type: ignore[arg-type]
-
-    vcfg_bad_q_tp = _make_valid_vllm_config(
-        tensor_parallel_size=3, enable_expert_parallel=False
-    )
-    with pytest.raises(ValueError, match="num_attention_heads"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_q_tp)  # type: ignore[arg-type]
-
-    vcfg_bad_kv_tp = _make_valid_vllm_config(
-        tensor_parallel_size=8, enable_expert_parallel=False
-    )
-    vcfg_bad_kv_tp.model_config.hf_text_config.num_key_value_heads = 3
-    with pytest.raises(ValueError, match="num_key_value_heads"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_kv_tp)  # type: ignore[arg-type]
-
-    # Exercise the `num_kv_heads >= tp` branch (valid TP=2 and invalid TP=4/KV=6).
-    vcfg_kv_ge_tp_ok = _make_valid_vllm_config(
-        tensor_parallel_size=2, enable_expert_parallel=False
-    )
-    TPUMiniMaxM3Config.verify_and_update_config(vcfg_kv_ge_tp_ok)  # type: ignore[arg-type]
-
-    vcfg_kv_ge_tp_bad = _make_valid_vllm_config(
-        tensor_parallel_size=4, enable_expert_parallel=False
-    )
-    vcfg_kv_ge_tp_bad.model_config.hf_text_config.num_attention_heads = 12
-    vcfg_kv_ge_tp_bad.model_config.hf_text_config.num_key_value_heads = 6
-    with pytest.raises(ValueError, match="num_key_value_heads"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_kv_ge_tp_bad)  # type: ignore[arg-type]
-
-    vcfg_bad_idx = _make_valid_vllm_config()
-    vcfg_bad_idx.model_config.hf_text_config.index_n_heads = 8
-    with pytest.raises(NotImplementedError, match="sparse_num_index_heads"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_idx)  # type: ignore[arg-type]
-
-    vcfg_bad_ep = _make_valid_vllm_config(tensor_parallel_size=8, data_parallel_size=3)
-    with pytest.raises(ValueError, match="num_local_experts"):
-        TPUMiniMaxM3Config.verify_and_update_config(vcfg_bad_ep)  # type: ignore[arg-type]
+    vcfg = _make_config_case(case)
+    if exc_type is None:
+        TPUMiniMaxM3Config.verify_and_update_config(vcfg)  # type: ignore[arg-type]
+        assert vcfg.cache_config.block_size == 128
+    else:
+        with pytest.raises(exc_type, match=match):
+            TPUMiniMaxM3Config.verify_and_update_config(vcfg)  # type: ignore[arg-type]
 
 
 def test_tpu_minimax_block_size_lifecycle_with_real_cache_config(
@@ -653,3 +689,261 @@ def test_sparse_attention_forward_empty_and_populated_pools(
     assert kw["init_blocks"] == 0
     assert kw["scale"] == pytest.approx(head_dim**-0.5)
     assert torch.equal(out_pop, sentinel_attn_out.reshape(num_tokens, 2 * head_dim))
+
+
+def test_minimax_m3_moe_and_mlp_routing_ebias_and_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MiniMaxM3MLP and MiniMaxM3MoE wire routing kwargs, fp32 ebias, and shared sum."""
+    linear_calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+    gate_calls: list[dict[str, object]] = []
+    moe_factory_calls: list[dict[str, object]] = []
+
+    class _FakeGateUp(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            linear_calls.append(("gate_up", args, kwargs))
+            self.inter = int(args[1][0])
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return torch.ones(
+                (x.shape[0], 2 * self.inter), dtype=x.dtype, device=x.device
+            ), None
+
+    class _FakeDown(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            linear_calls.append(("down", args, kwargs))
+            self.out_dim = int(args[1])
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return x[:, : self.out_dim] * 2.0, None
+
+    class _FakeGateLinear(nn.Module):
+        def __init__(self, input_size: int, output_size: int, **kwargs):
+            super().__init__()
+            self.out_dtype = kwargs["out_dtype"]
+            self.output_size = output_size
+            gate_calls.append(
+                {"input_size": input_size, "output_size": output_size, **kwargs}
+            )
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return torch.full(
+                (x.shape[0], self.output_size), 0.25, dtype=self.out_dtype
+            ), None
+
+    class _FakeExperts(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            moe_factory_calls.append(kwargs)
+            self.return_tuple = True
+
+        def forward(
+            self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            assert router_logits.dtype == torch.float32
+            routed = hidden_states + 1.0
+            shared = hidden_states * 2.0
+            return (routed, shared) if self.return_tuple else routed
+
+    monkeypatch.setattr(moe_mod, "MergedColumnParallelLinear", _FakeGateUp)
+    monkeypatch.setattr(moe_mod, "RowParallelLinear", _FakeDown)
+    monkeypatch.setattr(moe_mod, "GateLinear", _FakeGateLinear)
+    monkeypatch.setattr(moe_mod, "FusedMoEFactory", _FakeExperts)
+
+    cfg = SimpleNamespace(
+        hidden_size=8,
+        intermediate_size=12,
+        shared_intermediate_size=10,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        routed_scaling_factor=3.5,
+        swiglu_limit=6.0,
+        swiglu_alpha=1.5,
+    )
+
+    with set_current_vllm_config(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        )
+    ):
+        # 1. MiniMaxM3MLP forward and activation parameters.
+        mlp = MiniMaxM3MLP(cfg, intermediate_size=12, prefix="model.layers.0.mlp")
+        mlp_out = mlp(torch.zeros((3, 8), dtype=torch.bfloat16))
+        assert mlp_out.shape == (3, 8)
+        assert mlp.act_fn.swiglu_limit == pytest.approx(6.0)
+        assert mlp.act_fn.alpha == pytest.approx(1.5)
+
+        # 2. MiniMaxM3MoE routing kwargs and FP32 router/ebias wiring.
+        moe = MiniMaxM3MoE(cfg, prefix="model.layers.3.block_sparse_moe")
+    assert len(gate_calls) == 1
+    assert gate_calls[0]["params_dtype"] == torch.float32
+    assert gate_calls[0]["out_dtype"] == torch.float32
+    assert gate_calls[0]["bias"] is False
+
+    assert len(moe_factory_calls) == 1
+    fk = moe_factory_calls[0]
+    assert fk["num_experts"] == 4
+    assert fk["top_k"] == 2
+    assert fk["scoring_func"] == "sigmoid"
+    assert fk["e_score_correction_bias"] is moe.e_score_correction_bias
+    assert fk["renormalize"] is True
+    assert fk["activation"] == "swigluoai_uninterleave"
+    assert fk["swiglu_limit"] == pytest.approx(6.0)
+    assert fk["swiglu_alpha"] == pytest.approx(1.5)
+    assert fk["swiglu_beta"] == pytest.approx(1.0)
+    assert fk["routed_scaling_factor"] == pytest.approx(3.5)
+    assert fk["router_logits_dtype"] == torch.float32
+    assert fk["shared_experts"] is moe.shared_experts
+    # Shared expert MLP uses reduce_results=False inside MoE.
+    assert linear_calls[-1][2]["reduce_results"] is False
+
+    # 3. _ebias_weight_loader converts BF16 -> FP32 and rejects mismatched shapes.
+    bf16_bias = torch.tensor([0.5, -1.25, 2.0, 0.125], dtype=torch.bfloat16)
+    moe.e_score_correction_bias.weight_loader(moe.e_score_correction_bias, bf16_bias)  # type: ignore[attr-defined]
+    assert moe.e_score_correction_bias.dtype == torch.float32
+    torch.testing.assert_close(
+        moe.e_score_correction_bias.data, bf16_bias.to(torch.float32)
+    )
+    with pytest.raises(AssertionError, match="shape mismatch"):
+        MiniMaxM3MoE._ebias_weight_loader(
+            moe.e_score_correction_bias, torch.zeros((2,), dtype=torch.bfloat16)
+        )
+
+    # 4. Forward sums (routed, shared) and preserves 3-D shape.
+    x = torch.arange(2 * 3 * 8, dtype=torch.float32).reshape(2, 3, 8)
+    out_tuple = moe(x)
+    assert out_tuple.shape == x.shape
+    torch.testing.assert_close(out_tuple, (x + 1.0) + (x * 2.0))
+
+    moe.experts.return_tuple = False
+    out_single = moe(x)
+    assert out_single.shape == x.shape
+    torch.testing.assert_close(out_single, x + 1.0)
+
+
+def test_minimax_m3_decoder_layer_and_model_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_is_moe_layer branches, decoder residual accumulation, and model forward."""
+    # 1. Cover all three _is_moe_layer branches.
+    cfg_freq = SimpleNamespace(moe_layer_freq=[0, 1, 0])
+    assert [_is_moe_layer(cfg_freq, i) for i in range(3)] == [False, True, False]
+
+    cfg_types = SimpleNamespace(mlp_layer_types=["dense", "sparse", "dense"])
+    assert [_is_moe_layer(cfg_types, i) for i in range(3)] == [False, True, False]
+
+    cfg_fallback = SimpleNamespace()
+    assert [_is_moe_layer(cfg_fallback, i) for i in range(5)] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+
+    # 2. Two-layer (dense -> MoE) model forward with deterministic fakes.
+    class _FakeNorm(nn.Module):
+        def __init__(self, hidden_size: int, eps: float = 1e-6):
+            super().__init__()
+            del hidden_size, eps
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 2.0
+
+    class _FakeAttn(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+        def forward(
+            self, positions: torch.Tensor, hidden_states: torch.Tensor
+        ) -> torch.Tensor:
+            del positions
+            return hidden_states + 1.0
+
+    class _FakeMLP(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 3.0
+
+    class _FakeMoE(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 5.0
+
+    class _FakeEmbed(nn.Module):
+        def __init__(self, vocab_size: int, hidden_size: int, **kwargs):
+            super().__init__()
+            del vocab_size, kwargs
+            self.hidden_size = hidden_size
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return (
+                input_ids.to(torch.float32)
+                .unsqueeze(-1)
+                .expand(-1, self.hidden_size)
+                .clone()
+            )
+
+    monkeypatch.setattr(model_mod, "GemmaRMSNorm", _FakeNorm)
+    monkeypatch.setattr(model_mod, "MiniMaxM3SparseAttention", _FakeAttn)
+    monkeypatch.setattr(model_mod, "MiniMaxM3MLP", _FakeMLP)
+    monkeypatch.setattr(model_mod, "MiniMaxM3MoE", _FakeMoE)
+    monkeypatch.setattr(model_mod, "VocabParallelEmbedding", _FakeEmbed)
+
+    hf_cfg = SimpleNamespace(
+        vocab_size=32,
+        hidden_size=4,
+        num_hidden_layers=2,
+        rms_norm_eps=1e-6,
+        dense_intermediate_size=8,
+        intermediate_size=8,
+        mlp_layer_types=["dense", "sparse"],
+    )
+    base_vcfg = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+    )
+    vcfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf_cfg),
+        cache_config=None,
+        quant_config=None,
+        compilation_config=base_vcfg.compilation_config,
+    )
+
+    with set_current_vllm_config(base_vcfg):
+        model = MiniMaxM3Model(vllm_config=vcfg)  # type: ignore[arg-type]
+
+    assert isinstance(model.layers[0], MiniMaxM3DecoderLayer)
+    assert isinstance(model.layers[1], MiniMaxM3DecoderLayer)
+    assert model.layers[0].is_moe is False
+    assert model.layers[0].mlp is not None
+    assert model.layers[0].block_sparse_moe is None
+    assert model.layers[1].is_moe is True
+    assert model.layers[1].block_sparse_moe is not None
+    assert model.layers[1].mlp is None
+
+    # Trace exact residual arithmetic from input x:
+    # Layer 0 (residual=None, dense MLP):
+    #   r0 = x; h = attn(2*x) = 2*x + 1
+    #   r0' = r0 + h = 3*x + 1; h0_out = mlp(2*r0') = 6*x + 5
+    # Layer 1 (residual=r0', MoE):
+    #   r1 = r0' + h0_out = 9*x + 6; h = attn(2*r1) = 18*x + 13
+    #   r1' = r1 + h = 27*x + 19; h1_out = moe(2*r1') = 54*x + 43
+    # Final norm(r1' + h1_out) = 2 * (81*x + 62) = 162*x + 124.
+    positions = torch.tensor([0, 1], dtype=torch.int64)
+    input_ids = torch.tensor([1, 2], dtype=torch.int64)
+    x_from_ids = torch.tensor([[1.0] * 4, [2.0] * 4], dtype=torch.float32)
+
+    out_ids = model(input_ids=input_ids, positions=positions)
+    torch.testing.assert_close(out_ids, 162.0 * x_from_ids + 124.0)
+
+    custom_embeds = torch.tensor([[0.5] * 4, [-1.0] * 4], dtype=torch.float32)
+    out_embeds = model(input_ids=None, positions=positions, inputs_embeds=custom_embeds)
+    torch.testing.assert_close(out_embeds, 162.0 * custom_embeds + 124.0)

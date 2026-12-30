@@ -433,8 +433,10 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
     np.testing.assert_array_equal(np.asarray(got0), np.asarray(exp0))
     np.testing.assert_array_equal(np.asarray(got1), np.asarray(exp1))
 
-    # Exhaustively verify all 65,536 BF16 bit patterns outside documented
-    # exclusions (subnormals, Inf/NaN, and 0xFF7F), including exp=128..253.
+    # Exhaustively verify all 65,536 BF16 bit patterns:
+    # - normal finite values (except 0xFF7F) and ±0.0 round-trip bit-exact;
+    # - all 254 BF16 subnormals flush cleanly to ±0.0 without colliding with
+    #   the (0x00, b1) escape encoding.
     all_bits = np.arange(65536, dtype=np.uint16)
     exp_bits = (all_bits >> 7) & 0xFF
     mant_bits = all_bits & 0x7F
@@ -442,8 +444,15 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
     is_inf_nan = exp_bits == 0xFF
     supported_mask = (~is_subnormal) & (~is_inf_nan) & (all_bits != 0xFF7F)
     assert supported_mask[0xC07F] and supported_mask[0xFEFF]
-    test_bits = np.where(supported_mask, all_bits, np.uint16(0)).reshape(512, 128)
-    test_bf16 = jax.lax.bitcast_convert_type(jnp.asarray(test_bits), jnp.bfloat16)
+    test_bits = np.where(~is_inf_nan & (all_bits != 0xFF7F), all_bits, np.uint16(0))
+    expected_bits = np.where(
+        is_subnormal,
+        (all_bits & np.uint16(0x8000)),
+        test_bits,
+    ).reshape(512, 128)
+    test_bf16 = jax.lax.bitcast_convert_type(
+        jnp.asarray(test_bits.reshape(512, 128)), jnp.bfloat16
+    )
     full_pool = jnp.zeros((32, 16, 1, 2, 128), dtype=jnp.float8_e4m3fn)
     full_upd = msa_mod._write_ik_pool(
         full_pool,
@@ -461,7 +470,11 @@ def test_fp8_index_pool_packs_lossless_bf16_bit_exact() -> None:
         jnp.arange(32, dtype=jnp.int32), dim=128
     ).reshape(512, 128)
     full_got = np.asarray(jax.lax.bitcast_convert_type(full_rec, jnp.uint16))
-    np.testing.assert_array_equal(full_got, test_bits)
+    np.testing.assert_array_equal(full_got, expected_bits)
+    # Explicitly confirm subnormals 0x007F and 0x807E flush to +0.0 / -0.0.
+    flat_got = full_got.reshape(-1)
+    assert flat_got[0x007F] == 0x0000
+    assert flat_got[0x807E] == 0x8000
 
 
 def test_sparse_decode_ignores_nan_inf_unwritten_future_slots() -> None:
@@ -632,17 +645,164 @@ def test_pallas_prefill_smem_guard_falls_back_when_exceeding_capacity(
         got_main, got_idx, got_out = msa_mod._msa_paged_attention_jax(*inputs, **kwargs)
 
     assert len(warnings_logged) == 1
-    assert "SMEM" in str(warnings_logged[0][0])
-    assert warnings_logged[0][1:] == (
-        msa_mod._pallas_prefill_smem_bytes(1, 128, 4),
-        0,
-        1,
-        128,
-        4,
-    )
+    formatted = str(warnings_logged[0][0]) % warnings_logged[0][1:]
+    expected_smem = msa_mod._pallas_prefill_smem_bytes(1, 128, 4)
+    assert "SMEM" in formatted
+    assert str(expected_smem) in formatted
+    assert warnings_logged[0][1:] == (expected_smem, 0, 1, 128, 4)
     np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
     np.testing.assert_array_equal(np.asarray(got_main), np.asarray(ref_main))
     np.testing.assert_array_equal(np.asarray(got_idx), np.asarray(ref_idx))
+
+
+def test_msa_init_blocks_retained_decode_and_prefill_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """init_blocks > 0 retains leading blocks on both decode and Pallas prefill."""
+    block_size = 128
+    num_heads = 4
+    num_kv_heads = 1
+    head_dim = 128
+    max_blocks = 4
+    scale = head_dim**-0.5
+    # Permuted physical pages for logical blocks [0, 1, 2, 3].
+    block_tables = jnp.array([[2, 0, 3, 1]], dtype=jnp.int32)
+
+    main_np = np.zeros((max_blocks, block_size, num_kv_heads, 2, head_dim), np.float32)
+    idx_np = np.zeros((max_blocks, block_size, num_kv_heads, 2, head_dim), np.float32)
+    # Logical block 0 (phys 2): lowest index score (-10) but strong positive K/V.
+    idx_np[2, :, 0, 0, 0] = -10.0
+    main_np[2, :, 0, 0, 0] = 4.0
+    main_np[2, :, 0, 1, 0] = 5.0
+    # Logical blocks 1 & 2 (phys 0, 3): high index scores (+10, +8), negative V.
+    idx_np[0, :, 0, 0, 0] = 10.0
+    main_np[0, :, 0, 0, 0] = 4.0
+    main_np[0, :, 0, 1, 0] = -3.0
+    idx_np[3, :, 0, 0, 0] = 8.0
+    main_np[3, :, 0, 0, 0] = 4.0
+    main_np[3, :, 0, 1, 0] = -3.0
+
+    main_pool = jnp.asarray(main_np, dtype=jnp.bfloat16)
+    index_pool = jnp.asarray(idx_np, dtype=jnp.bfloat16)
+    kv_scales = jnp.array([1.0, 1.0], dtype=jnp.float32)
+
+    # 1. Decode path (num_tokens=1, pos=384 in logical block 3).
+    q_dec = jnp.zeros((1, num_heads, head_dim), dtype=jnp.bfloat16).at[:, :, 0].set(1.0)
+    k_dec = jnp.zeros((1, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    v_dec = jnp.zeros((1, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    iq_dec = (
+        jnp.zeros((1, num_kv_heads, head_dim), dtype=jnp.bfloat16).at[:, :, 0].set(1.0)
+    )
+    ik_dec = jnp.zeros((1, head_dim), dtype=jnp.bfloat16)
+    pos_dec = jnp.array([3 * block_size], dtype=jnp.int32)
+    qsl_dec = jnp.array([0, 1], dtype=jnp.int32)
+    sl_dec = jnp.array([3 * block_size + 1], dtype=jnp.int32)
+    dec_inputs = (
+        q_dec,
+        k_dec,
+        v_dec,
+        iq_dec,
+        ik_dec,
+        pos_dec,
+        qsl_dec,
+        sl_dec,
+        block_tables,
+        main_pool,
+        index_pool,
+        kv_scales,
+    )
+    common_kw = dict(
+        num_kv_heads=num_kv_heads,
+        block_size=block_size,
+        topk_blocks=2,
+        local_blocks=1,
+        scale=scale,
+    )
+    _, _, dec_init1 = msa_mod._msa_paged_attention_jax(
+        *dec_inputs, init_blocks=1, **common_kw
+    )
+    _, _, dec_init0 = msa_mod._msa_paged_attention_jax(
+        *dec_inputs, init_blocks=0, **common_kw
+    )
+    # Exact expectation over {block 0, block 3[0]}: 128 keys with logit 4*scale
+    # and v=5, plus 1 local key with logit 0 and v=0.
+    w_init = 128.0 * np.exp(4.0 * scale)
+    expected_dec0 = 5.0 * w_init / (w_init + 1.0)
+    np.testing.assert_allclose(
+        np.asarray(dec_init1[0, :, 0], dtype=np.float32),
+        np.full((num_heads,), expected_dec0, dtype=np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    assert float(np.min(np.asarray(dec_init1[0, :, 0], dtype=np.float32))) > 4.0
+    assert float(np.max(np.asarray(dec_init0[0, :, 0], dtype=np.float32))) < -2.0
+
+    # 2. Mocked TPU Pallas prefill path (num_tokens=128, pos=384..511 in block 3).
+    q_pre = (
+        jnp.zeros((128, num_heads, head_dim), dtype=jnp.bfloat16).at[:, :, 0].set(1.0)
+    )
+    k_pre = jnp.zeros((128, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    v_pre = jnp.zeros((128, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    iq_pre = (
+        jnp.zeros((128, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+        .at[:, :, 0]
+        .set(1.0)
+    )
+    ik_pre = jnp.zeros((128, head_dim), dtype=jnp.bfloat16)
+    pos_pre = jnp.arange(3 * block_size, 4 * block_size, dtype=jnp.int32)
+    qsl_pre = jnp.array([0, 128], dtype=jnp.int32)
+    sl_pre = jnp.array([4 * block_size], dtype=jnp.int32)
+    pre_inputs = (
+        q_pre,
+        k_pre,
+        v_pre,
+        iq_pre,
+        ik_pre,
+        pos_pre,
+        qsl_pre,
+        sl_pre,
+        block_tables,
+        main_pool,
+        index_pool,
+        kv_scales,
+    )
+    _, _, ref_pre_init1 = msa_mod._msa_paged_attention_jax(
+        *pre_inputs, init_blocks=1, **common_kw
+    )
+
+    recorded_top: list[np.ndarray] = []
+
+    def _recording_ref(q_a, mp_a, bt0_a, top_a, *rest, **kw):
+        jax.debug.callback(lambda x: recorded_top.append(np.asarray(x)), top_a)
+        return _exact_block_sparse_reference(q_a, mp_a, bt0_a, top_a, *rest, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "default_backend", lambda: "tpu")
+        mp.setattr(pltpu, "get_tpu_info", lambda: _FAKE_V7X_TPU_INFO)
+        mp.setattr(msa_mod, "pallas_prefill_sparse_attn", _recording_ref)
+        _, _, got_pre_init1 = msa_mod._msa_paged_attention_jax(
+            *pre_inputs, init_blocks=1, **common_kw
+        )
+        _, _, got_pre_init0 = msa_mod._msa_paged_attention_jax(
+            *pre_inputs, init_blocks=0, **common_kw
+        )
+    jax.effects_barrier()
+
+    assert len(recorded_top) == 2
+    # init_blocks=1 selects {0, 3} for every query token; init_blocks=0 drops 0.
+    top_init1 = recorded_top[0][0, 0, :, :2]
+    top_init0 = recorded_top[1][0, 0, :, :2]
+    assert np.all(np.any(top_init1 == 0, axis=-1))
+    assert np.all(np.any(top_init1 == 3, axis=-1))
+    assert not np.any(top_init0 == 0)
+    np.testing.assert_allclose(
+        np.asarray(got_pre_init1, dtype=np.float32),
+        np.asarray(ref_pre_init1, dtype=np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+    assert float(np.min(np.asarray(got_pre_init1[:, :, 0], dtype=np.float32))) > 2.5
+    assert float(np.max(np.asarray(got_pre_init0[:, :, 0], dtype=np.float32))) < -1.5
 
 
 def test_msa_end_to_end_fp8_kv_non_unit_scales_cpu(
@@ -748,7 +908,7 @@ def test_msa_end_to_end_fp8_kv_non_unit_scales_cpu(
 
 @pytest.mark.parametrize("pool_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_msa_paged_attention_fake_tensor_mode(pool_dtype: torch.dtype) -> None:
-    """msa_paged_attention traces cleanly via _msa_paged_op.register_fake."""
+    """_msa_paged_op.register_fake returns exact shapes and dtypes for all 3 outputs."""
     with FakeTensorMode():
         q = torch.empty((4, 8, 128), dtype=torch.bfloat16)
         k = torch.empty((4, 1, 128), dtype=torch.bfloat16)
@@ -763,6 +923,26 @@ def test_msa_paged_attention_fake_tensor_mode(pool_dtype: torch.dtype) -> None:
         index_pool = torch.empty((2, 128, 1, 2, 128), dtype=pool_dtype)
         kv_scales = torch.empty((2,), dtype=torch.bfloat16)
 
+        new_main, new_idx, raw_out = msa_mod._msa_paged_op(
+            q,
+            k,
+            v,
+            index_q,
+            index_k,
+            positions,
+            query_start_loc,
+            seq_lens,
+            block_tables,
+            main_pool,
+            index_pool,
+            kv_scales,
+            1,
+            128,
+            16,
+            1,
+            0,
+            128**-0.5,
+        )
         out = msa_mod.msa_paged_attention(
             q=q,
             k=k,
@@ -779,10 +959,14 @@ def test_msa_paged_attention_fake_tensor_mode(pool_dtype: torch.dtype) -> None:
             num_kv_heads=1,
         )
 
+    assert new_main.shape == main_pool.shape
+    assert new_main.dtype == pool_dtype
+    assert new_idx.shape == index_pool.shape
+    assert new_idx.dtype == pool_dtype
+    assert raw_out.shape == q.shape
+    assert raw_out.dtype == q.dtype
     assert out.shape == q.shape
     assert out.dtype == q.dtype
-    assert main_pool.dtype == pool_dtype
-    assert index_pool.dtype == pool_dtype
 
 
 def test_msa_paged_attention_forwards_args_and_updates_pools_in_place(

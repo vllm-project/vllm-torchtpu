@@ -181,9 +181,10 @@ def _write_ik_pool(
     """Store shared single-head `index_k` `[T, D]` into `index_pool`.
 
     Under `--kv-cache-dtype fp8`, packs normal finite BF16 values and `±0.0`
-    bit-exact across the two 1-byte slots per token (excluding BF16 subnormals,
-    Inf/NaN, and `-3.39e38` / `0xFF7F`), escaping `0xFF` (which TPU E4M3
-    canonicalizes to `0x7F`) into the unused BF16 subnormal `(0x00, b1)` space.
+    bit-exact across the two 1-byte slots per token (flushing BF16 subnormals
+    to `±0.0` and excluding Inf/NaN and `-3.39e38` / `0xFF7F`), escaping `0xFF`
+    (which TPU E4M3 canonicalizes to `0x7F`) into the unused BF16 subnormal
+    `(0x00, b1)` space.
     """
     num_tokens, dim = index_k.shape
     page_tokens = pool.shape[1]
@@ -195,6 +196,9 @@ def _write_ik_pool(
         u16 = jax.lax.bitcast_convert_type(index_k.astype(jnp.bfloat16), jnp.uint16)
         exp = (u16 >> jnp.uint16(7)) & jnp.uint16(0xFF)
         sm = ((u16 >> jnp.uint16(8)) & jnp.uint16(0x80)) | (u16 & jnp.uint16(0x7F))
+        # Flush BF16 subnormals (exp == 0, mantissa != 0) to ±0.0 so (0x00, b1)
+        # with b1 not in {0x00, 0x80} remains exclusive to the escape encoding.
+        sm = jnp.where(exp == 0, sm & jnp.uint16(0x80), sm)
         esc = (sm == jnp.uint16(0xFF)) & (exp >= 1) & (exp <= 253)
         esc_b1 = jnp.where(exp <= 127, exp, exp + 1)
         b0 = jnp.where(esc, jnp.uint16(0), jnp.minimum(exp, jnp.uint16(254))).astype(
@@ -253,6 +257,14 @@ def _msa_paged_attention_jax(
         expected_num_kv_heads=num_kv_heads,
         expected_head_dim=head_dim,
     )
+    _PagedPoolNHD(
+        index_pool,
+        block_tables,
+        num_reqs,
+        expected_page_size=block_size,
+        expected_num_kv_heads=num_kv_heads,
+        expected_head_dim=head_dim,
+    )
     write_slots = jnp.where(valid, pool_view.slots(request, positions), 0)
     main_pool = _write_kv_pool(main_pool, write_slots, valid, k, v, kv_scales)
     index_pool = _write_ik_pool(index_pool, write_slots, valid, index_k, num_kv_heads)
@@ -270,7 +282,7 @@ def _msa_paged_attention_jax(
         block_tables,
         num_reqs,
         expected_page_size=block_size,
-        expected_num_kv_heads=1,
+        expected_num_kv_heads=num_kv_heads,
         expected_head_dim=head_dim,
     )
     max_blocks = upd_idx.tables.shape[1]

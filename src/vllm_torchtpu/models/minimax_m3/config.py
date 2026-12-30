@@ -40,7 +40,7 @@ _SPARSE_FLAT_ALIASES: dict[str, str] = {
 def sparse_cfg_get(config: Any, key: str, default: Any) -> Any:
     """Read a MiniMax-M3.1 sparse attention attribute from nested or flat config."""
     nested = getattr(config, "sparse_attention_config", None)
-    if isinstance(nested, dict) and key in nested:
+    if isinstance(nested, dict) and nested.get(key) is not None:
         return nested[key]
     val = getattr(config, key, None)
     if val is not None:
@@ -150,24 +150,19 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
                 )
             scheduler_config = vllm_config.scheduler_config
             max_model_len = model_config.max_model_len
-            if (
-                scheduler_config is not None
-                and max_model_len is not None
-                and scheduler_config.max_num_seqs is not None
-            ):
-                from vllm_torchtpu.layers.adapter.attention import (
-                    get_tpu_min_page_size,
-                )
+            from vllm_torchtpu.layers.adapter.attention import (
+                get_tpu_min_page_size,
+            )
 
-                min_page_size = get_tpu_min_page_size(vllm_config)
-                if min_page_size > required_block:
-                    raise ValueError(
-                        f"MiniMax-M3.1 MSA requires KV page size {required_block}, "
-                        f"but TPU SMEM constraints with max_model_len={max_model_len} "
-                        f"and max_num_seqs={scheduler_config.max_num_seqs} require "
-                        f"min_page_size={min_page_size}; reduce --max-num-seqs or "
-                        "--max-model-len."
-                    )
+            min_page_size = get_tpu_min_page_size(vllm_config)
+            if min_page_size > required_block:
+                raise ValueError(
+                    f"MiniMax-M3.1 MSA requires KV page size {required_block}, "
+                    f"but TPU SMEM constraints with max_model_len={max_model_len} "
+                    f"and max_num_seqs={scheduler_config.max_num_seqs} require "
+                    f"min_page_size={min_page_size}; reduce --max-num-seqs or "
+                    "--max-model-len."
+                )
 
         if parallel_config.enable_expert_parallel:
             ep_size = (
