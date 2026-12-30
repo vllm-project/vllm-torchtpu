@@ -2572,6 +2572,59 @@ def test_qwen35_mtp_dp_correctness_greedy(
     )
 
 
+# TPU_DP_VOCAB_PARALLEL splits the embedding under speculative decoding only
+# with a draft sharded over TP > 1.
+DP_VOCAB_TP_SIZE = 2
+# Logged by the ranks once the embedding is split over every DP x TP rank and
+# the lm_head kept on the TP group.
+DP_VOCAB_EMBEDDING_LOG = "TPU_DP_VOCAB_PARALLEL: the embedding is sharded over all"
+DP_VOCAB_LM_HEAD_ON_TP_LOG = "TPU_DP_VOCAB_PARALLEL shards only the embedding"
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_dp_vocab_parallel_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """MTP with the embedding split over every DP x TP rank must not change
+    greedy output against a reference without speculative decoding that keeps
+    the stock TP-sharded embedding and lm_head.
+
+    Every draft forward then runs the lookup's DP-wide collectives. With fewer
+    prompts than engines, at least one engine stays idle and replays the
+    draft's forwards (`Eagle3Proposer.run_dp_dummy_draft`), lookups included;
+    a lookup out of step hangs every engine. Two speculative tokens, so the
+    draft's loop steps, and the idle engines' replays of them, look up too.
+    """
+    _require_chips_for_dp(DP_SIZE, DP_VOCAB_TP_SIZE)
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=2)
+    prompts = get_test_prompts(speculative_config)[: DP_SIZE - 1]
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "async_scheduling": False,
+        **_qwen35_dp_kwargs(),
+        "tensor_parallel_size": DP_VOCAB_TP_SIZE,
+    }
+    # The engines take the environment at start: the reference runs before
+    # the flag is set.
+    with _engine(QWEN35_MTP_DP_MODEL, None, kwargs) as ref_engine:
+        ref_texts = ref_engine.generate(prompts, sampling_config)
+        ref_log = _read_log(ref_engine.log_path)
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    with _engine(QWEN35_MTP_DP_MODEL, speculative_config, kwargs) as spec_engine:
+        spec_texts = spec_engine.generate(prompts, sampling_config)
+        log = _read_log(spec_engine.log_path)
+
+    _assert_no_spec_divergence(prompts, ref_texts, spec_texts)
+    assert DP_VOCAB_EMBEDDING_LOG not in ref_log
+    assert DP_VOCAB_EMBEDDING_LOG in log
+    assert DP_VOCAB_LM_HEAD_ON_TP_LOG in log
+
+
 SP_MOE_NO_FUSED_EP_LOG = "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1"
 
 

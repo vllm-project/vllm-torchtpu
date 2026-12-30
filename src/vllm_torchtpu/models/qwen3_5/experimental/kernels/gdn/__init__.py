@@ -11,29 +11,5 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: pvc-vllm-p
-  namespace: vllm-torchtpu-disagg
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Ti
-  storageClassName: hyperdisk-balanced
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: pvc-vllm-d
-  namespace: vllm-torchtpu-disagg
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Ti
-  storageClassName: hyperdisk-balanced
+"""Qwen3.8-2.4T decode copy of the fused Conv1D-GDN v3 kernel (from
+kernels/gdn/v3)."""
