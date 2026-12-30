@@ -17,19 +17,22 @@ Reads GLM's existing SEQ_ALONG_LANE (SAL) FP8 index cache
 (`uint8[num_pages, 33, 4, page_size]`, UE8M0 scale in field 32 byte 0) with zero
 cache copy or relayout.
 
-By default (`use_fused=False`, `selector="auto"`), scores with DSV4.1's
-`dense_logits_v2` (8-row unpacked MXU tiles for prefill, 6-row packed
+On the non-fused path (`use_fused=False`, `selector="auto"`), scores with
+DSV4.1's `dense_logits_v2` (8-row unpacked MXU tiles for prefill, 6-row packed
 multi-fragment scoring + optional fused block maxima + length-aware tail split
-for decode), and selects top-k indices via `gvr_sparsecore_topk` (for
-pipelined unsharded prefill), `block_topk`, or `streaming_topk`.
+for decode), and selects top-k indices via `streaming_topk` (for pipelined
+unsharded prefill) or `block_topk` (for decode and DCP), while keeping
+`gvr_sparsecore_topk` explicitly selectable via `selector="gvr_sparsecore_topk"`.
 
-When opt-in prefill fusion is requested (`use_fused=True` or `selector="fused"`)
+When prefill fusion is enabled (`use_fused=True` or `selector="fused"`, enabled
+by default via `TPU_GLM_DENSE_INDEXER_FUSED=1` in `VllmTPUSparseAttnIndexer`)
 on TPU v7x for unsharded prefill shapes (`dcp_size == 1`, `return_scores=False`,
 `tokens > FUSED_PREFILL_MIN_TOKENS`, `chunk_rows is None`), dispatches directly
 to the persistent TC+SC `fused_score_and_block_topk` kernel with zero outer
 `lax.cond` (per-row `row_lengths` bounding happens natively inside the TC and
-SC kernels). Decode buckets (`tokens <= 128` or `dcp_size > 1`) never route to
-or trace `fused_score_topk`.
+SC kernels). Decode buckets (`tokens <= 128` or `dcp_size > 1`) never enter
+fused prefill and default to `block_topk` (with opt-in `selector="fused"` or
+`selector="gvr_sparsecore_topk"` for DCP decode).
 """
 
 import functools
@@ -152,22 +155,13 @@ def _choose_selector(
     """Pick the supported SparseCore selector for `(tile_rows, score_width, k)`.
 
     Under TC/SC pipelined prefill (`pipelined=True`, `return_scores=False`),
-    prefer GVR-V2 self-sampling `gvr_sparsecore_topk` (falling back to
-    `streaming_topk`): it avoids `block_maxima` overhead on TensorCore and
-    bounds every row's DMA and pilot strata natively to `[0, valid_lengths[row])`
-    with zero outer `lax.cond`. For unchunked decode or DCP2
+    prefer native 2D-f32 `streaming_topk` (falling back to `gvr_sparsecore_topk`
+    and `block_topk`): it avoids `block_maxima` overhead on TensorCore while
+    hiding all non-final SC tiles behind TC scoring with zero outer `lax.cond`.
+    `gvr_sparsecore_topk` remains explicitly selectable via
+    `selector="gvr_sparsecore_topk"`. For unchunked decode or DCP2
     (`return_scores=True`), prefer `block_topk`.
     """
-    if (
-        pipelined
-        and not return_scores
-        and gvr_sparsecore_topk.is_supported(
-            score_width,
-            k,
-            return_values=False,
-        )
-    ):
-        return "gvr_sparsecore_topk"
     if (
         pipelined
         and not return_scores
@@ -178,6 +172,16 @@ def _choose_selector(
         )
     ):
         return "streaming_topk"
+    if (
+        pipelined
+        and not return_scores
+        and gvr_sparsecore_topk.is_supported(
+            score_width,
+            k,
+            return_values=False,
+        )
+    ):
+        return "gvr_sparsecore_topk"
     if block_topk.is_supported(
         tile_rows,
         score_width,

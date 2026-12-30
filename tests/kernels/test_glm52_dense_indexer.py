@@ -97,11 +97,12 @@ def _decode_sal_pages(cache_np: np.ndarray, page_ids: np.ndarray):
 
 def test_default_env_flag_enabled():
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
-    assert envs.TPU_GLM_DENSE_INDEXER_FUSED is False
+    assert envs.TPU_GLM_DENSE_INDEXER_FUSED is True
     assert envs.TPU_GLM_DENSE_INDEXER_SELECTOR == "auto"
+    assert envs.TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR == "auto"
 
 
-def test_choose_selector_prefers_gvr_for_pipelined_prefill(monkeypatch):
+def test_choose_selector_prefers_streaming_for_pipelined_prefill(monkeypatch):
     monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
     monkeypatch.setattr(streaming_topk, "is_supported", lambda *_a, **_kw: True)
     monkeypatch.setattr(block_topk, "is_supported", lambda *_a, **_kw: True)
@@ -110,7 +111,7 @@ def test_choose_selector_prefers_gvr_for_pipelined_prefill(monkeypatch):
         glm52_dense._choose_selector(
             128, 1048576, 2048, return_scores=False, pipelined=True
         )
-        == "gvr_sparsecore_topk"
+        == "streaming_topk"
     )
     # Unchunked decode (pipelined=False) and DCP stay on block_topk.
     assert (
@@ -130,6 +131,14 @@ def test_choose_selector_prefers_gvr_for_pipelined_prefill(monkeypatch):
             128, 524288, 2048, return_scores=True, pipelined=True
         )
         == "block_topk"
+    )
+    # Falls back to gvr_sparsecore_topk if streaming_topk is unsupported.
+    monkeypatch.setattr(streaming_topk, "is_supported", lambda *_a, **_kw: False)
+    assert (
+        glm52_dense._choose_selector(
+            128, 1048576, 2048, return_scores=False, pipelined=True
+        )
+        == "gvr_sparsecore_topk"
     )
 
 
@@ -733,8 +742,38 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     build(False)
     check(True, "streamindex_topk")
 
-    # 4. glm_dense_fused=True routes ONLY prefill (>128 tokens, pcp=1, dcp=1) to
-    #    selector="fused"; decode buckets (T<=128) and DCP2 stay on default path.
+    # 4. Env flag resolution: default FUSED=1 enables fused prefill; FUSED=0
+    #    opts out to auto (streaming_topk); explicit non-auto selector wins.
+    assert mla_attention_op._resolve_glm_dense_prefill_flags(True) == (
+        True,
+        True,
+        "auto",
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_FUSED", "0")
+        assert mla_attention_op._resolve_glm_dense_prefill_flags(True) == (
+            True,
+            False,
+            "auto",
+        )
+        mp.setenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "fused")
+        assert mla_attention_op._resolve_glm_dense_prefill_flags(True) == (
+            True,
+            True,
+            "fused",
+        )
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "gvr_sparsecore_topk")
+        assert mla_attention_op._resolve_glm_dense_prefill_flags(True) == (
+            True,
+            False,
+            "gvr_sparsecore_topk",
+        )
+
+    # 5. Default glm_dense_fused=True routes ONLY eligible unchunked DCP1/PCP1
+    #    prefill (>128 tokens) to selector="fused"; decode buckets (T<=128),
+    #    PCP>1, unsupported fused shapes, chunk_tokens, and DCP2 never enter
+    #    fused prefill.
     fused_selectors: list[str] = []
     monkeypatch.setattr(
         mla_attention_op,
@@ -747,13 +786,18 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     monkeypatch.setattr(
         mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
     )
+    v2, fused, sel = mla_attention_op._resolve_glm_dense_prefill_flags(True)
     mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
-        dummy, glm52_prefill=True, glm_dense_v2=True, glm_dense_fused=True
+        dummy,
+        glm52_prefill=True,
+        glm_dense_v2=v2,
+        glm_dense_fused=fused,
+        glm_dense_selector=sel,
     )
     fn_fused = captured[
         "pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"
     ]
-    # Decode bucket T=48 (<=128) stays on default selector="auto".
+    # Decode bucket T=48 (<=128) stays on default selector="auto" (block_topk).
     decode_args = (
         jnp.zeros((48, 32, 128), dtype=jnp.uint8),
         jnp.zeros((48, 32), dtype=jnp.float32),
@@ -761,7 +805,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     )
     fn_fused(*decode_args)
     assert fused_selectors == ["auto"]
-    # Prefill bucket T=1024 (>128) routes to selector="fused".
+    # Prefill bucket T=1024 (>128) routes to selector="fused" by default.
     fused_selectors.clear()
     prefill_args = (
         jnp.zeros((1024, 32, 128), dtype=jnp.uint8),
@@ -770,16 +814,119 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     )
     fn_fused(*prefill_args)
     assert fused_selectors == ["fused"]
-    # Explicit chunk_tokens falls back cleanly to default selector="auto".
+    # Non-eligible fused shape gracefully falls back to selector="auto".
     fused_selectors.clear()
-    monkeypatch.setattr(envs, "TPU_STREAMIDX_CHUNK_TOKENS", 128)
+    monkeypatch.setattr(
+        mla_attention_op,
+        "supports_glm52_dense_indexer",
+        lambda *_a, use_fused=False, **_kw: not use_fused,
+    )
+    fn_fused(*prefill_args)
+    assert fused_selectors == ["auto"]
+    monkeypatch.setattr(
+        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
+    )
+    # PCP > 1 skips fused prefill and falls back cleanly to selector="auto".
+    fused_selectors.clear()
+    pcp_dummy = SimpleNamespace(
+        pcp_size=2,
+        topk_tokens=8,
+        kv_cache_mode="sal",
+        k_cache=SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache"),
+    )
     mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
-        dummy, glm52_prefill=True, glm_dense_v2=True, glm_dense_fused=True
+        pcp_dummy,
+        glm52_prefill=True,
+        glm_dense_v2=True,
+        glm_dense_fused=True,
+        glm_dense_selector="auto",
     )
     captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](
         *prefill_args
     )
     assert fused_selectors == ["auto"]
+    # Explicit TPU_GLM_DENSE_INDEXER_FUSED=0 opts out to selector="auto"
+    # (streaming_topk for pipelined prefill).
+    fused_selectors.clear()
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_FUSED", "0")
+        v2_off, fused_off, sel_off = mla_attention_op._resolve_glm_dense_prefill_flags(
+            True
+        )
+        mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
+            dummy,
+            glm52_prefill=True,
+            glm_dense_v2=v2_off,
+            glm_dense_fused=fused_off,
+            glm_dense_selector=sel_off,
+        )
+        captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](
+            *prefill_args
+        )
+    assert fused_selectors == ["auto"]
+    # Explicit TPU_GLM_DENSE_INDEXER_SELECTOR=gvr_sparsecore_topk routes prefill
+    # to gvr_sparsecore_topk even while default FUSED=1.
+    fused_selectors.clear()
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "gvr_sparsecore_topk")
+        v2_gvr, fused_gvr, sel_gvr = mla_attention_op._resolve_glm_dense_prefill_flags(
+            True
+        )
+        mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
+            dummy,
+            glm52_prefill=True,
+            glm_dense_v2=v2_gvr,
+            glm_dense_fused=fused_gvr,
+            glm_dense_selector=sel_gvr,
+        )
+        fn_gvr = captured[
+            "pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"
+        ]
+        fn_gvr(*prefill_args)
+        fn_gvr(*decode_args)
+    assert fused_selectors == ["gvr_sparsecore_topk", "auto"]
+    # Explicit chunk_tokens falls back cleanly to default selector="auto".
+    fused_selectors.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(envs, "TPU_STREAMIDX_CHUNK_TOKENS", 128)
+        mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
+            dummy, glm52_prefill=True, glm_dense_v2=True, glm_dense_fused=True
+        )
+        captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](
+            *prefill_args
+        )
+    assert fused_selectors == ["auto"]
+
+    # 6. DCP > 1 decode defaults to selector="auto" (block_topk) even with
+    #    default TPU_GLM_DENSE_INDEXER_FUSED=True, and honors opt-in decode
+    #    selectors (fused / gvr_sparsecore_topk).
+    dcp_selectors: list[str] = []
+    monkeypatch.setattr(
+        mla_attention_op,
+        "glm52_dense_indexer_dcp",
+        lambda *_a, selector="auto", **_kw: (
+            dcp_selectors.append(selector),
+            jnp.zeros((_a[0].shape[0], 8), jnp.int32),
+        )[1],
+    )
+    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
+        dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
+    )
+    captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
+        *decode_args
+    )
+    assert dcp_selectors == ["auto"]
+    for opt_sel in ("fused", "gvr_sparsecore_topk"):
+        dcp_selectors.clear()
+        with monkeypatch.context() as mp:
+            mp.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", opt_sel)
+            mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
+                dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
+            )
+            captured[
+                "pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"
+            ](*decode_args)
+        assert dcp_selectors == [opt_sel]
 
 
 # ---------------------------------------------------------------------------
@@ -1726,12 +1873,40 @@ def test_prefill_and_decode_zero_lax_cond_hlo():
     sl = jnp.asarray([61440] + [0] * 7, dtype=jnp.int32)
     dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
 
-    # 1M prefill (T=1024, score_width=1M): Track A (GVR-V2 flat MPMD) & Track B (fused)
+    # 1M prefill (T=1024, score_width=1M):
+    # - FUSED=0 default fallback (streaming_topk),
+    # - explicit gvr_sparsecore_topk,
+    # - FUSED=1 default fused TC+SC MPMD.
     T = 1024
     q_pf = jnp.zeros((T, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
     w_pf = jnp.ones((T, HEADS), dtype=jnp.float32)
     pi_1m = jnp.zeros((8 * 1024,), dtype=jnp.int32)
     cq_pf = jnp.asarray([0, T] + [T] * 7, dtype=jnp.int32)
+
+    hlo_stream = (
+        jax.jit(
+            lambda q_, w_, c_, s_, p_, cq_, d_: glm52_dense.glm52_dense_indexer(
+                q_,
+                w_,
+                c_,
+                s_,
+                p_,
+                cq_,
+                d_,
+                k=TOPK,
+                use_fused=False,
+                selector="auto",
+                scheduling_group_slot=10,
+            )
+        )
+        .lower(q_pf, w_pf, cache, sl, pi_1m, cq_pf, dist)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.case" not in hlo_stream
+    assert "stablehlo.while" not in hlo_stream
+    assert "_scheduling_group_id" in hlo_stream
+    assert "fp8_paged_mqa_logits_dense_v2" in hlo_stream
+    assert "streaming_topk" in hlo_stream
 
     hlo_gvr = (
         jax.jit(
@@ -1777,8 +1952,10 @@ def test_prefill_and_decode_zero_lax_cond_hlo():
     )
     assert "stablehlo.case" not in hlo_fused
     assert "_scheduling_group_id" in hlo_fused
+    assert "block_topk_fused" in hlo_fused
 
-    # Decode bucket (T=48, score_width=512K): zero lax.cond
+    # Decode bucket (T=48, score_width=512K): zero lax.cond and stays on
+    # block_topk (never traces fused even with use_fused=True).
     Td = 48
     q_dec = jnp.zeros((Td, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
     w_dec = jnp.ones((Td, HEADS), dtype=jnp.float32)
@@ -1803,6 +1980,8 @@ def test_prefill_and_decode_zero_lax_cond_hlo():
         .as_text("stablehlo")
     )
     assert "stablehlo.case" not in hlo_dec
+    assert "block_topk_fused" not in hlo_dec
+    assert "block_topk" in hlo_dec
 
 
 @pytest.mark.tpu_test

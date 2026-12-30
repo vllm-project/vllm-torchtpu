@@ -146,7 +146,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_GLM_DENSE_INDEXER_V2: bool = True
-    TPU_GLM_DENSE_INDEXER_FUSED: bool = False
+    TPU_GLM_DENSE_INDEXER_FUSED: bool = True
     TPU_GLM_DENSE_INDEXER_SELECTOR: str = "auto"
     TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
@@ -1095,18 +1095,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the DSV4.1 packed FP8 dense v2 scorer + SparseCore selector for GLM-5.2
     # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
     "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
-    # Opt-in to the prefill-only persistent TC+SC fused score + block top-k
-    # kernel on TPU v7x (dispatched directly with zero outer lax.cond).
-    # Takes effect only when TPU_GLM_DENSE_INDEXER_V2=1,
+    # Prefill-only persistent TC+SC fused score + block top-k kernel on TPU v7x
+    # (dispatched directly with zero outer lax.cond). Default enabled for
+    # eligible unchunked DCP1/PCP1 prefill when TPU_GLM_DENSE_INDEXER_V2=1,
     # TPU_STREAMIDX_CHUNK_TOKENS is unset, dcp=1, pcp=1, tokens > 128, and the
-    # fused kernel supports the prefill shape. Decode buckets stay on the
-    # default dense_logits_v2 + block_topk path.
+    # fused kernel supports the prefill shape. Set 0 to fall back to
+    # dense_logits_v2 + streaming_topk. Decode buckets stay on the default
+    # dense_logits_v2 + block_topk path.
     "TPU_GLM_DENSE_INDEXER_FUSED": env_bool(
-        "TPU_GLM_DENSE_INDEXER_FUSED", default=False
+        "TPU_GLM_DENSE_INDEXER_FUSED", default=True
     ),
     # Override the SparseCore top-k selector for GLM dense indexer V2 prefill
     # ("auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused").
-    # "auto" selects gvr_sparsecore_topk for pipelined unsharded prefill.
+    # When TPU_GLM_DENSE_INDEXER_FUSED=0, "auto" selects streaming_topk for
+    # pipelined unsharded prefill.
     "TPU_GLM_DENSE_INDEXER_SELECTOR": lambda: (
         os.environ.get("TPU_GLM_DENSE_INDEXER_SELECTOR", "auto").strip().lower()
         or "auto"

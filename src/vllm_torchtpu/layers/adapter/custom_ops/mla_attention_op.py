@@ -451,6 +451,22 @@ def _cp_scatter_indexer_k(
     )(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens)
 
 
+def _resolve_glm_dense_prefill_flags(is_glm: bool) -> tuple[bool, bool, str]:
+    """Resolve `(glm_dense_v2, glm_dense_fused, glm_dense_selector)` from envs.
+
+    Explicit non-auto, non-fused `TPU_GLM_DENSE_INDEXER_SELECTOR` overrides
+    (such as `gvr_sparsecore_topk` or `streaming_topk`) take precedence over
+    the default `TPU_GLM_DENSE_INDEXER_FUSED=1`.
+    """
+    glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
+    glm_dense_selector = envs.TPU_GLM_DENSE_INDEXER_SELECTOR
+    glm_dense_fused = glm_dense_v2 and (
+        glm_dense_selector == "fused"
+        or (glm_dense_selector == "auto" and envs.TPU_GLM_DENSE_INDEXER_FUSED)
+    )
+    return glm_dense_v2, glm_dense_fused, glm_dense_selector
+
+
 @SparseAttnIndexer.register_oot
 class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
@@ -474,10 +490,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             "glm_loop_text",
             "glm_loop_mtp",
         )
-        glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
-        glm_dense_selector = envs.TPU_GLM_DENSE_INDEXER_SELECTOR
-        glm_dense_fused = glm_dense_v2 and (
-            envs.TPU_GLM_DENSE_INDEXER_FUSED or glm_dense_selector == "fused"
+        glm_dense_v2, glm_dense_fused, glm_dense_selector = (
+            _resolve_glm_dense_prefill_flags(is_glm)
         )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
