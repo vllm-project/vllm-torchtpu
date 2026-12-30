@@ -124,10 +124,19 @@ def _routing_layer(
     )
 
 
-def test_router_topk_env_defaults_to_rowmax():
+def test_router_topk_env_defaults_to_rowmax(monkeypatch):
     import vllm_torchtpu.envs as envs
 
     assert envs.environment_variables["TPU_MOE_ROUTER_TOPK"]() == "rowmax"
+    for choice in (
+        "sort",
+        "rowmax",
+        "rowmax_chunk128",
+        "rowmax_argmax",
+        "rowmax_argmax_rt32",
+    ):
+        monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", choice)
+        assert envs.environment_variables["TPU_MOE_ROUTER_TOPK"]() == choice
 
 
 def test_router_topk_env_rejects_unknown_value(monkeypatch):
@@ -175,6 +184,9 @@ def test_router_topk_op_is_registered_at_import():
 
     assert router_topk._op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+    if router_topk._ROUTER_TOPK != "sort":
+        assert isinstance(router_topk._KERNEL_FN, functools.partial)
+        assert router_topk._KERNEL_FN.keywords == {"mode": router_topk._ROUTER_TOPK}
 
 
 @pytest.mark.tpu_test
@@ -465,3 +477,72 @@ def test_route_with_a_capture_fn_traces_fullgraph(monkeypatch):
 
     assert torch.equal(table[:4], topk_ids.to(torch.int32))
     assert torch.equal(table[4:], torch.full((4, 2), -1, dtype=torch.int32))
+
+
+def test_route_with_replica_table_maps_to_slots(monkeypatch):
+    """register_experts_start_buffer registers LUT buffers so route() emits slot IDs."""
+    import numpy as np
+    import torch
+
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+
+    class _ReplicaLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe_config = SimpleNamespace(
+                experts_per_token=2,
+                ep_size=2,
+                ep_rank=1,
+                moe_parallel_config=SimpleNamespace(use_ep=True),
+            )
+            self.global_num_experts = 8
+            self.use_grouped_topk = False
+            self.num_expert_group = None
+            self.topk_group = None
+            self.renormalize = True
+            self.scoring_func = "softmax"
+            self.custom_routing_function = None
+            self.e_score_correction_bias = None
+            self.routed_scaling_factor = 1.0
+            self.capture_fn = None
+            self._tpu_routing_counts = None
+
+    layer = _ReplicaLayer()
+    # Rank 0: [0, 1, 2, 3, 7] (slots 0..4), Rank 1: [0, 4, 5, 6, 7] (slots 5..9).
+    slot_table = np.array(
+        [
+            [0, 5],
+            [1, -1],
+            [2, -1],
+            [3, -1],
+            [6, -1],
+            [7, -1],
+            [8, -1],
+            [4, 9],
+        ],
+        dtype=np.int32,
+    )
+    rep_counts = np.array([2, 1, 1, 1, 1, 1, 1, 2], dtype=np.int32)
+    setattr(layer, expert_placement._HOST_SLOT_TABLE, slot_table)
+    setattr(layer, expert_placement._HOST_REP_COUNTS, rep_counts)
+    setattr(layer, expert_placement._HOST_NUM_SLOTS, 10)
+
+    moe_routing.register_experts_start_buffer(layer, device=torch.device("cpu"))
+    assert int(layer._experts_start.item()) == 5
+    assert layer._expert_slot_table.shape == (8, 2)
+    assert layer._expert_rep_counts.tolist() == [2, 1, 1, 1, 1, 1, 1, 2]
+
+    hidden = torch.ones(2, 4)
+    # Token 0 picks experts (7, 0); token 1 picks experts (7, 0).
+    logits = torch.tensor(
+        [
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+        ]
+    )
+    _, slot_ids = moe_routing.route(layer, hidden, logits)
+    # Expert 7 has slots [4, 9]; expert 0 has slots [0, 5].
+    # pick = (t + k) % 2 -> t=0: k=0 -> 4, k=1 -> 5; t=1: k=0 -> 9, k=1 -> 0.
+    assert slot_ids.tolist() == [[4, 5], [9, 0]]

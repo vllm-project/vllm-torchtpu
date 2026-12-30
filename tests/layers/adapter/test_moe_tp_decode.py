@@ -28,7 +28,7 @@ import torch
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as moe_runner_mod
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter import moe_tp_decode, token_padding
+from vllm_torchtpu.layers.adapter import moe_routing, moe_tp_decode, token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
@@ -408,3 +408,15 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+def test_admit_forwards_rowmax_mode_and_refuses_sort(harness, monkeypatch):
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax_chunk128")
+    runner = harness.model({}).layers[0]
+    adm = moe_tp_decode._admit(runner, 16)
+    assert not isinstance(adm, str)
+    assert adm.statics.router_topk_mode == "rowmax_chunk128"
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    refused = moe_tp_decode._admit(runner, 16)
+    assert refused == "TPU_MOE_ROUTER_TOPK=sort (needs rowmax)"

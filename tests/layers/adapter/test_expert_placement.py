@@ -652,10 +652,11 @@ def test_replica_placement_override_apply_and_to_slots(tmp_path, monkeypatch):
     assert layer._expert_slot_table.shape == (8, 2)
     assert layer._expert_rep_counts.tolist() == [2, 1, 1, 1, 1, 1, 1, 2]
 
-    # Expert 0 has slots [0, 5], expert 7 has slots [4, 9], negative passes through.
-    topk_ids = torch.tensor([[0, 0, -1], [0, 7, 7]], dtype=torch.int32)
+    # Expert 0 has slots [0, 5], expert 7 has slots [4, 9], negative passes
+    # through, and out-of-range non-negative ids map to -1.
+    topk_ids = torch.tensor([[0, 0, -1], [0, 7, 8]], dtype=torch.int32)
     mapped = expert_placement.to_slots(layer, topk_ids)
-    assert mapped.tolist() == [[0, 5, -1], [5, 4, 9]]
+    assert mapped.tolist() == [[0, 5, -1], [5, 4, -1]]
 
     # On TPU device, 2-D topk_ids routes through _eplb_to_slots_op.
     fake_tpu_ids = SimpleNamespace(device=SimpleNamespace(type="tpu"), ndim=2)
@@ -795,3 +796,90 @@ def test_replica_placement_rank1_route_and_gmm_matches_unplaced(tmp_path, monkey
     ref_out = _gmm_cpu_ref(x, w1_global, w2_global, tw_ref, tids_ref, 0)
 
     torch.testing.assert_close(out0 + out1, ref_out, rtol=1e-5, atol=1e-5)
+
+
+def test_replica_placement_refuses_gateless_but_allows_route_variants(
+    tmp_path, monkeypatch
+):
+    """Replica layers still refuse gateless runners (which may bypass route()),
+    while permitting grouped top-k and custom routing that run through route()."""
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    gateless = _Runner("model.layers.3.ffn.experts", rank=0)
+    gateless.gate = None
+    gateless.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="outside the MoE layer"):
+        expert_placement.apply(gateless)
+
+    grouped = _Runner("model.layers.3.ffn.experts", rank=0)
+    grouped.routed_experts.use_grouped_topk = True
+    grouped.routed_experts.num_expert_group = 4
+    grouped.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    assert expert_placement.apply(grouped)
+
+    expert_placement.reset_model_state()
+    custom = _Runner("model.layers.3.ffn.experts", rank=1)
+    custom.routed_experts.custom_routing_function = lambda **kw: None
+    custom.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    assert expert_placement.apply(custom)
+
+
+def test_replica_fill_dummy_fp4_experts_matches_across_ranks(tmp_path, monkeypatch):
+    """Replica layers expose slot_experts() so dummy FP4 initialization seeds
+    every replica of the same checkpoint expert identically across ranks."""
+    from vllm_torchtpu.layers.adapter.fused_moe import fill_dummy_fp4_experts
+
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    def _init_rank(rank: int):
+        r = _Runner("model.layers.3.ffn.experts", rank=rank)
+        layer = r.routed_experts
+        layer.moe_config.moe_parallel_config.use_ep = True
+        layer.moe_config.moe_parallel_config.ep_size = 2
+        layer.moe_config.ep_size = 2
+        layer.moe_config.ep_rank = rank
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros(5, 16, 8, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros(5, 8, 8, dtype=torch.uint8), requires_grad=False
+        )
+        assert expert_placement.apply(r)
+        assert expert_placement.expert_order(layer) is None
+        assert expert_placement.slot_experts(layer) == (0, 1, 2, 3, 7, 0, 4, 5, 6, 7)
+        fill_dummy_fp4_experts(layer, [layer.w13_weight.data, layer.w2_weight.data], 42)
+        return layer
+
+    l0 = _init_rank(0)
+    expert_placement.reset_model_state()
+    l1 = _init_rank(1)
+
+    # Expert 0 is in slot 0 on both ranks; expert 7 is in slot 4 on both ranks.
+    assert torch.equal(l0.w13_weight[0], l1.w13_weight[0])
+    assert torch.equal(l0.w2_weight[0], l1.w2_weight[0])
+    assert torch.equal(l0.w13_weight[4], l1.w13_weight[4])
+    assert torch.equal(l0.w2_weight[4], l1.w2_weight[4])
+    # Distinct experts on the same rank differ.
+    assert not torch.equal(l0.w13_weight[0], l0.w13_weight[4])

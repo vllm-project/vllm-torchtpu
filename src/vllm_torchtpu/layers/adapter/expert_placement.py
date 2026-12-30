@@ -20,37 +20,48 @@ what slot order:
      "layers": {"3": [[17, 250, ...24 ids...], ...16 ranks...],
                 "7": [[94, 13, ...24 ids...], ...16 ranks...], ...}}
 
-A listed layer is a PERMUTATION of its experts: one list per EP rank, each
-holding experts / shards of them (24 above), and every expert appears exactly
-once. Placement only moves
-experts between ranks; it never replicates one, so every rank keeps the
-checkpoint's expert count and memory. Layers that are not listed keep the
-checkpoint's contiguous blocks. vllm_torchtpu.tools.build_expert_placement
-builds a table from the routing counts that moe_routing_counts.py records.
+A listed layer is either:
+  * A PERMUTATION (`extra_per_rank == 0`, default): one list per EP rank, each
+    holding `experts / shards` experts, and every expert appears exactly once.
+    Placement only moves experts between ranks; it adds no extra expert
+    weights or memory. `permute_routers` renumbers the router into slot order,
+    and every MoE kernel then sees an ordinary layer whose experts sit in
+    contiguous blocks, so no kernel and no compiled program changes. Only an
+    exact tie between two experts' selection scores can resolve differently,
+    since top-k breaks ties by index.
+  * A REPLICA TABLE (`extra_per_rank > 0`, built with `--extra-per-rank` in
+    `vllm_torchtpu.tools.build_expert_placement`): each rank holds
+    `experts / shards + extra_per_rank` distinct experts (up to `shards`
+    replicas of hot experts across ranks), increasing per-rank expert weight
+    memory proportionally to `(experts / shards + extra_per_rank) /
+    (experts / shards)`. Replica layers leave their routers unrenumbered and
+    remap routed expert ids to physical slots at runtime in `moe_routing.route`
+    via `to_slots` (`pallas::eplb_to_slots`). Replica placement currently runs
+    only on NVFP4 MoE layers' grouped-matmul path (`VllmNvfp4MoEMethod`):
+    `fused_moe_ep` stands down, `adaptive_fused_moe` raises, and other quant
+    methods or gateless runners whose routing bypasses `moe_routing.route` fail
+    at load in `apply`.
 
-A placed layer is renumbered at load: expert `ranks[r][j]` becomes expert
-`r * (experts / shards) + j`, its SLOT.
+Layers that are not listed keep the checkpoint's contiguous blocks.
+`vllm_torchtpu.tools.build_expert_placement` builds a table from the routing
+counts that `moe_routing_counts.py` records.
+
+A placed layer's weights are indexed by slot: expert `ranks[r][j]` becomes
+slot `r * (experts / shards + extra_per_rank) + j`.
   * `apply` points the layer's expert map at the placement before the weights
     load, so vLLM's weight loader and the fetch-time expert filter put expert
     `ranks[r][j]` in slot j of rank r;
-  * `permute_routers` renumbers the router the same way once they have
-    loaded: the gate's rows (and bias), `e_score_correction_bias`, and the
-    expert ids in a hash-routed layer's table.
+  * for permutations (`extra_per_rank == 0`), `permute_routers` renumbers the
+    router the same way once they have loaded: the gate's rows (and bias),
+    `e_score_correction_bias`, and the expert ids in a hash-routed layer's
+    table.
 Both run for every model, drafters included, with no code in the model: the
 TPU MoE runner calls `apply` for each layer it builds, and the model-loader
 patch calls `permute_routers` between a loader writing the checkpoint and
 post-processing it. A layer qualifies when its MoE runner computes the router
-logits from a gate it holds and selects among single experts rather than
-groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
-
-Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
-blocks, so no kernel and no compiled program changes. The router computes the
-same scores in slot order, so tokens select the same experts with the same
-weights. Only an exact tie between two experts' selection scores can resolve
-differently, since top-k breaks ties by index. With bf16 router logits such
-ties are common enough that greedy outputs drift from the unplaced model's
-within a few dozen tokens; a tie carries no router preference, so quality does
-not move.
+logits from a gate it holds and (for permutations) selects among single
+experts rather than groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for
+example).
 """
 
 import functools
@@ -61,32 +72,28 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from torch.tpu import pallas as _tpu_pallas
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.eplb_to_slots import (
+    eplb_to_slots as _eplb_to_slots_jax,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+
+def _fake_eplb_to_slots(
+    topk_ids: torch.Tensor,
+    _slot_table: torch.Tensor,
+    _rep_counts: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+
+
 # Registered at import (never lazily) so Dynamo traces cleanly inside MoE forward.
-_eplb_to_slots_op = None
-try:
-    from torch.tpu import pallas as _tpu_pallas
-
-    from vllm_torchtpu.kernels.eplb_to_slots import (
-        eplb_to_slots as _eplb_to_slots_jax,
-    )
-
-    def _fake_eplb_to_slots(
-        topk_ids: torch.Tensor,
-        _slot_table: torch.Tensor,
-        _rep_counts: torch.Tensor,
-    ) -> torch.Tensor:
-        return torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
-
-    _eplb_to_slots_op = _tpu_pallas.jax_op("pallas::eplb_to_slots", _eplb_to_slots_jax)
-    _eplb_to_slots_op.register_fake(_fake_eplb_to_slots)
-except ImportError:
-    _eplb_to_slots_op = None
+_eplb_to_slots_op = _tpu_pallas.jax_op("pallas::eplb_to_slots", _eplb_to_slots_jax)
+_eplb_to_slots_op.register_fake(_fake_eplb_to_slots)
 
 # `model.layers.7.ffn.experts` (a module prefix) and `layers.7.ffn.experts.3.w1`
 # (a checkpoint tensor) both name layer 7.
@@ -100,8 +107,12 @@ _DRAFTER_RE = re.compile(r"(?:^|\.)mtp\.(?:layers\.)?(\d+)\.")
 _GCS_READ_TIMEOUT_S = 120
 
 # The attribute a placed RoutedExperts layer holds its slot order under:
-# entry s is the checkpoint's id of the expert in slot s.
+# entry s is the checkpoint's id of the expert in slot s (permutations only,
+# also marking router-permutation eligibility).
 EXPERT_ORDER_ATTR = "_tpu_expert_order"
+# Checkpoint expert id per physical slot for replica layers (kept separate from
+# EXPERT_ORDER_ATTR so permute_routers skips replica layers).
+_SLOT_EXPERTS_ATTR = "_tpu_slot_experts"
 # Set on a placed RoutedExperts layer once its router is in slot order.
 ROUTER_RENUMBERED_ATTR = "_tpu_router_renumbered"
 _HOST_SLOT_TABLE = "_tpu_expert_slot_table_host"
@@ -365,17 +376,24 @@ def fetch_filter_ids(name: str) -> frozenset[int] | None:
     return frozenset(ranks[_APPLIED_LAYERS[layer]])
 
 
-def _unsupported_routing(runner) -> str | None:
-    """Why renumbering this layer's experts would change its routing, if it
-    would: the router must take its logits from a gate the runner holds and
-    choose among single experts, not contiguous groups of them."""
+def _unsupported_routing(runner, *, replica: bool = False) -> str | None:
+    """Why placement cannot preserve this layer's routing, if it cannot.
+
+    Permutations renumber the router, so the runner must hold the gate and
+    select among single experts rather than contiguous groups or via a custom
+    routing function. Replica layers remap routed ids inside
+    `moe_routing.route()`, so grouped top-k and custom routing functions are
+    allowed, while gateless runners whose routing bypasses `route()` are
+    still refused.
+    """
     layer = runner.routed_experts
     if runner.gate is None:
         return "computes its router logits outside the MoE layer"
-    if layer.use_grouped_topk and (layer.num_expert_group or 1) > 1:
-        return "selects its experts in groups of contiguous expert ids"
-    if layer.custom_routing_function is not None:
-        return "routes with a custom routing function"
+    if not replica:
+        if layer.use_grouped_topk and (layer.num_expert_group or 1) > 1:
+            return "selects its experts in groups of contiguous expert ids"
+        if layer.custom_routing_function is not None:
+            return "routes with a custom routing function"
     return None
 
 
@@ -453,13 +471,14 @@ def apply(runner) -> bool:
             f"(EPLB or {manager.placement_strategy!r} placement)"
         )
     is_replica = placement.has_replicas(layer_idx)
-    if not is_replica:
-        unsupported = _unsupported_routing(runner)
-        if unsupported is not None:
-            raise ValueError(
-                f"expert placement: {name} {unsupported}, so renumbering its "
-                "experts would change which ones its tokens select"
-            )
+    unsupported = _unsupported_routing(runner, replica=is_replica)
+    if unsupported is not None:
+        why = (
+            "so its routed expert ids may bypass moe_routing.route()"
+            if is_replica
+            else "so renumbering its experts would change which ones its tokens select"
+        )
+        raise ValueError(f"expert placement: {name} {unsupported}, {why}")
     _target_layers()  # cached under the model config, for the loader's threads
     rank = manager.ep_rank
     held = ranks[rank]
@@ -494,6 +513,7 @@ def apply(runner) -> bool:
         setattr(layer, _HOST_SLOT_TABLE, slot_table)
         setattr(layer, _HOST_REP_COUNTS, rep_counts)
         setattr(layer, _HOST_NUM_SLOTS, placement.num_slots())
+        setattr(layer, _SLOT_EXPERTS_ATTR, placement.slot_order(layer_idx))
         _REPLICA_LAYERS.add(layer_idx)
     else:
         setattr(layer, EXPERT_ORDER_ATTR, placement.slot_order(layer_idx))
@@ -519,8 +539,16 @@ def _target_layers() -> int:
 
 
 def expert_order(layer) -> tuple[int, ...] | None:
-    """A placed layer's slot order (entry s: the expert in slot s), or None."""
+    """A permutation-placed layer's slot order (entry s: expert in slot s), or None."""
     return getattr(layer, EXPERT_ORDER_ATTR, None)
+
+
+def slot_experts(layer) -> tuple[int, ...] | None:
+    """Checkpoint expert id for every physical slot on any placed layer, or None."""
+    order = expert_order(layer)
+    if order is not None:
+        return order
+    return getattr(layer, _SLOT_EXPERTS_ATTR, None)
 
 
 def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
@@ -673,4 +701,7 @@ def to_slots(layer, topk_ids: torch.Tensor) -> torch.Tensor:
             % reps
         )
     placed = table[safe, pick.to(torch.long)]
-    return torch.where(topk_ids >= 0, placed, topk_ids).to(topk_ids.dtype)
+    valid = (topk_ids >= 0) & (topk_ids < table.shape[0])
+    return torch.where(valid, placed, torch.where(topk_ids >= 0, -1, topk_ids)).to(
+        topk_ids.dtype
+    )

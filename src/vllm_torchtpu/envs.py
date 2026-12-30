@@ -111,10 +111,6 @@ if TYPE_CHECKING:
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_PACKED_DISPATCH: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
-    TPU_ROUTER_TOPK_FAST: bool = False
-    TPU_ROUTER_TOPK_BLOCK_ROWS: int = 0
-    TPU_ROUTER_TOPK_V2: bool = False
-    TPU_ROUTER_TOPK_V2_MODE: str = "chunk128"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -900,21 +896,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-gathers apart without it and a prefill and decode A/B shows a gain.
     "TPU_MOE_PACKED_DISPATCH": env_bool("TPU_MOE_PACKED_DISPATCH"),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
-    # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
+    # k-pass Pallas selection, "sort" is torch.topk (kept as an escape hatch),
+    # and "rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32" are opt-in
+    # VPU-vectorized Pallas v2 kernels (single VMEM load, stacked stores, native
+    # Mosaic arg_max; chunk128 uses 2-stage [B, C, 128] -> C*k -> k;
+    # argmax_rt32 adds an inner row_tile=32 fori_loop). Off by default until
+    # end-to-end prefill/decode A/B benchmarks on TPU v7x/v6e confirm a
+    # repeatable latency win with zero accuracy regression; once measured, one
+    # v2 mode becomes the "rowmax" default and the remaining v2 choices are
+    # retired.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
-        "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
-    ),
-    # Opt-in fast router_topk using a smaller VMEM-resident block (32 rows)
-    # or explicit TPU_ROUTER_TOPK_BLOCK_ROWS override.
-    "TPU_ROUTER_TOPK_FAST": env_bool("TPU_ROUTER_TOPK_FAST", default=False),
-    "TPU_ROUTER_TOPK_BLOCK_ROWS": env_int("TPU_ROUTER_TOPK_BLOCK_ROWS", default=0),
-    # Opt-in VPU-vectorized router_topk v2 (single-load, stacked stores,
-    # native Mosaic arg_max, and optional 2-stage chunk128 [B, C, 128] -> k).
-    "TPU_ROUTER_TOPK_V2": env_bool("TPU_ROUTER_TOPK_V2", default=False),
-    "TPU_ROUTER_TOPK_V2_MODE": env_with_choices(
-        "TPU_ROUTER_TOPK_V2_MODE",
-        "chunk128",
-        ["chunk128", "argmax", "argmax_rt32"],
+        "TPU_MOE_ROUTER_TOPK",
+        "rowmax",
+        [
+            "sort",
+            "rowmax",
+            "rowmax_chunk128",
+            "rowmax_argmax",
+            "rowmax_argmax_rt32",
+        ],
     ),
     # Runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore
     # kernels instead of the group's, with this wire dtype between chips
@@ -966,10 +966,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_SORTED_GATHER": env_bool("MOE_FUSED_EP_SORTED_GATHER"),
     # A static expert placement for expert parallelism: a JSON table naming,
     # per MoE layer, which global experts each EP rank holds and in what slot
-    # order -- a permutation, experts / ranks to a rank
-    # (layers/adapter/expert_placement.py). Applied at weight load, to the
-    # experts and the router alike, so every MoE kernel serves it unchanged. A
-    # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
+    # order (layers/adapter/expert_placement.py). Permutation tables move
+    # experts between ranks with no extra memory, renumber routers at load,
+    # and run on every MoE kernel. Replica tables (--extra-per-rank > 0 in
+    # vllm_torchtpu.tools.build_expert_placement) add extra_per_rank hot-expert
+    # slots per EP rank (increasing expert weight memory proportionally) and
+    # remap routed ids at runtime via pallas::eplb_to_slots; replicas run only
+    # on NVFP4 MoE layers' grouped-matmul path (fused_moe_ep stands down,
+    # adaptive_fused_moe raises, and other quant methods or gateless runners
+    # fail at load). A local path or a gs:// URI. Empty: contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its

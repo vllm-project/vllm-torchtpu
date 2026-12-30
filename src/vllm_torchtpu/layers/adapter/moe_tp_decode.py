@@ -34,6 +34,7 @@ known inputs through the op's mesh and rank operand.
 
 import dataclasses
 import faulthandler
+import functools
 import hashlib
 from typing import Any
 
@@ -98,6 +99,7 @@ class _OpStatics:
     activation: str
     use_sparse_core: bool
     onehot_threshold: int
+    router_topk_mode: str = "rowmax"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -249,7 +251,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         return "hash routing"
     if moe_routing._SIMULATION_STRATEGY is not None:
         return "routing simulation is on"
-    if moe_routing._ROUTER_TOPK != "rowmax":
+    if not moe_routing._ROUTER_TOPK.startswith("rowmax"):
         return f"TPU_MOE_ROUTER_TOPK={moe_routing._ROUTER_TOPK} (needs rowmax)"
     if layer.routed_scaling_factor != 1.0:
         return f"layer routed_scaling_factor {layer.routed_scaling_factor} != 1"
@@ -291,6 +293,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         activation=qm._tpu_activation_str,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_threshold=resolve_onehot_permute_threshold(),
+        router_topk_mode=moe_routing._ROUTER_TOPK,
     )
     return _Admitted(shared=shared, rows=rows, hidden=hidden, statics=statics)
 
@@ -300,7 +303,8 @@ def _tp_chain(x, scores, bias, is_pad, w13, w2, s13, s2, sw13, ss13, sw2, ss2, s
     (ids from the biased scores, renormalized unbiased weights in bf16),
     zero_routing_weights_for_padding, fused_moe_func, the shared expert's two
     quantized linears around SiluAndMul, and shared + scale * routed in bf16."""
-    _, ids = router_select(scores + bias.astype(jnp.float32)[None, :], st.topk)
+    select_fn = functools.partial(router_select, mode=st.router_topk_mode)
+    _, ids = select_fn(scores + bias.astype(jnp.float32)[None, :], st.topk)
     w = jnp.take_along_axis(scores, ids, axis=-1)
     total = jnp.sum(w, axis=-1, keepdims=True)
     # torch.clamp(min=1e-20) keeps NaN; a fused jnp.maximum may not (XLA CPU).

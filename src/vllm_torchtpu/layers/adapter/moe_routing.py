@@ -38,7 +38,7 @@ def _get_topk_weights_dtype(
 
 def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Top-k over the expert axis, by the configured implementation."""
-    if _ROUTER_TOPK == "rowmax":
+    if _ROUTER_TOPK != "sort":
         return rowmax_select(scores, k)
     return torch.topk(scores, k=k, dim=-1)
 

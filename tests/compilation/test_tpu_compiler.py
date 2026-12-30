@@ -529,6 +529,41 @@ class TestTpuCompilerCache:
                 }
             )
         )
+        # Same extra_per_rank as rep1, different placed layer.
+        rep3_path = tmp_path / "rep3.json"
+        rep3_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "extra_per_rank": 1,
+                    "layers": {"4": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+                }
+            )
+        )
+        # Same extra_per_rank and placed layer, different max_reps (2 vs 4).
+        rep_m2_path = tmp_path / "rep_m2.json"
+        rep_m2_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 6], [4, 5, 0], [6, 7, 1]]},
+                }
+            )
+        )
+        rep_m4_path = tmp_path / "rep_m4.json"
+        rep_m4_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 7], [4, 5, 7], [0, 6, 7]]},
+                }
+            )
+        )
 
         def placed(value):
             expert_placement.clear_cache()
@@ -544,9 +579,14 @@ class TestTpuCompilerCache:
                 assert unplaced == placed(str(perm_path))
                 rep1 = placed(str(rep1_path))
                 rep2 = placed(str(rep2_path))
+                rep3 = placed(str(rep3_path))
+                rep_m2 = placed(str(rep_m2_path))
+                rep_m4 = placed(str(rep_m4_path))
                 assert rep1 != unplaced
                 assert rep2 != unplaced
                 assert rep1 != rep2
+                assert rep3 != rep1
+                assert rep_m2 != rep_m4
         finally:
             expert_placement.clear_cache()
 
