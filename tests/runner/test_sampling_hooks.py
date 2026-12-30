@@ -121,6 +121,8 @@ def test_capture_model_warms_verify_through_the_hook(monkeypatch):
     runner._mtp_prefill_only = False
     runner._is_async_drafter = True
     runner._adaptive_verification = None
+    runner._distributed_sampling_owner = None
+    runner.speculative_config = None
     runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     TPUModelRunner.capture_model(runner)
@@ -128,14 +130,49 @@ def test_capture_model_warms_verify_through_the_hook(monkeypatch):
     runner._precompile_rejection_sampler.assert_not_called()
 
 
-@pytest.mark.parametrize("armed", [False, True])
-def test_capture_model_warms_candidate_verify_for_other_drafters(monkeypatch, armed):
-    """A drafter outside the async path (ngram) warms the candidate verify
-    programs once load_model armed a candidate head, and nothing else of the
-    verify warm-up."""
+@pytest.mark.parametrize("has_owner", [False, True])
+def test_capture_model_warms_distributed_spec_verify_for_async_drafter(
+    monkeypatch, has_owner
+):
+    """capture_model's async-drafter branch delegates unconditionally to
+    distributed spec verify precompile."""
     from unittest.mock import MagicMock
 
-    from vllm_torchtpu.runner import candidate_sampling
+    from vllm_torchtpu.runner import distributed_spec_verify
+
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
+    )
+    runner = MagicMock(spec=TPUModelRunner)
+    runner.parallel_config = NS(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = runner.model = None
+    runner.model_adapter = None
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = True
+    runner._adaptive_verification = None
+    runner._distributed_sampling_owner = object() if has_owner else None
+    runner.speculative_config = object()
+    runner._megakernel = None
+    runner.num_tokens_paddings = [16, 32]
+    dist_warmed = []
+    monkeypatch.setattr(distributed_spec_verify, "precompile", dist_warmed.append)
+    TPUModelRunner.capture_model(runner)
+    assert dist_warmed == [runner]
+
+
+@pytest.mark.parametrize("armed", [False, True])
+@pytest.mark.parametrize("has_owner", [False, True])
+def test_capture_model_warms_candidate_verify_for_other_drafters(
+    monkeypatch, armed, has_owner
+):
+    """A drafter outside the async path (ngram) warms candidate verify iff
+    ``_candidate_head`` is set, delegates unconditionally to distributed spec
+    verify precompile, and runs nothing else of the async verify warm-up."""
+    from unittest.mock import MagicMock
+
+    from vllm_torchtpu.runner import candidate_sampling, distributed_spec_verify
 
     monkeypatch.setattr(
         tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
@@ -148,11 +185,16 @@ def test_capture_model_warms_candidate_verify_for_other_drafters(monkeypatch, ar
     runner.model_adapter = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner.speculative_config = object()
     runner._candidate_head = object() if armed else None
+    runner._distributed_sampling_owner = object() if has_owner else None
     runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     warmed = []
+    dist_warmed = []
     monkeypatch.setattr(candidate_sampling, "precompile_verify", warmed.append)
+    monkeypatch.setattr(distributed_spec_verify, "precompile", dist_warmed.append)
     TPUModelRunner.capture_model(runner)
     assert warmed == ([runner] if armed else [])
+    assert dist_warmed == [runner]
     runner._precompile_verify.assert_not_called()

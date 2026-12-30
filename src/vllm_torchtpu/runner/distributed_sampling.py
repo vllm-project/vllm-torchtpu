@@ -135,18 +135,28 @@ def vocab_shard_head_owner(
 
 
 def resolve_head_owner(
-    model: torch.nn.Module, dp_lockstep: bool
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    *,
+    has_spec_decode: bool = False,
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
     owner, reason = vocab_shard_head_owner(model, dp_lockstep)
     if reason is not None:
+        fallback = (
+            f"Non-greedy plain and non-candidate verify chunks fall back to "
+            f"full-logits sampling (1 <= top_k <= {MAX_DISTRIBUTED_TOPK} "
+            f"verify chunks may still use candidate sampling)."
+            if dp_lockstep and has_spec_decode
+            else "Falling back to full-logits sampling."
+        )
         logger.warning_once(
-            "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
-            "full-logits sampling.",
+            "Ignoring %s=%s for non-greedy sampling: %s. %s",
             VOCAB_PARALLEL_SAMPLING_KEY,
             VocabParallelSamplingConfig.ALL.value,
             reason,
+            fallback,
         )
         return None
     return owner

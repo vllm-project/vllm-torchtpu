@@ -53,13 +53,17 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
+    distributed_spec_verify,
     token_id_logprobs,
     tpu_runner,
     trace_replay,
 )
+from vllm_torchtpu.runner.model_adapters import ModelHooks
+from vllm_torchtpu.runner.speculative_decoding_manager import SpecDecodeMetadata
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 Mode = distributed_sampling_ops.DistributedSamplingMode
 Config = distributed_sampling.VocabParallelSamplingConfig
@@ -791,6 +795,30 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
             expected_substr,
             [r.getMessage() for r in records],
         )
+        assert not any("candidate sampling" in r.getMessage() for r in records), [
+            r.getMessage() for r in records
+        ]
+    with _capture_vllm_logs(logging.WARNING) as records:
+        assert (
+            distributed_sampling.resolve_head_owner(
+                _Owner(shard, 16), dp_lockstep=True, has_spec_decode=True
+            )
+            is None
+        )
+    assert any("candidate sampling" in r.getMessage() for r in records), [
+        r.getMessage() for r in records
+    ]
+    with _capture_vllm_logs(logging.WARNING) as records:
+        assert (
+            distributed_sampling.resolve_head_owner(
+                _Owner(tp1_shard, 8), dp_lockstep=False, has_spec_decode=True
+            )
+            is None
+        )
+    assert any(
+        "Falling back to full-logits sampling." in r.getMessage() for r in records
+    ), [r.getMessage() for r in records]
+    assert not any("candidate sampling" in r.getMessage() for r in records)
 
 
 def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
@@ -1389,6 +1417,9 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
+        speculative_config=None,
+        _mtp_prefill_only=False,
+        drafter=None,
         pcp_manager=None,
         model_config=SimpleNamespace(
             get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
@@ -1408,6 +1439,9 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
             Mode.SEARCH_TOPP if k is None else Mode.SEARCH_TOPK_TOPP, t, u
         ),
         gather_distributed_sampled_logprobs=_rec_logprobs,
+    )
+    runner._verify_logits_paddings = TPUModelRunner._verify_logits_paddings.__get__(
+        runner
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
@@ -2609,3 +2643,811 @@ def test_spec_verify_compiled_matches_cpu(monkeypatch, device, mode, dtype):
     tpu_args = [a.to(device) if isinstance(a, torch.Tensor) else a for a in args]
     got = tpu_compile(run)(owner.to(device), *tpu_args)
     assert torch.equal(got.cpu(), expected)
+
+
+def _fake_dspark(*, probabilistic: bool) -> DSparkProposer:
+    proposer = object.__new__(DSparkProposer)
+    proposer.probabilistic = probabilistic
+    return proposer
+
+
+def test_spec_verify_chunk_eligible_excludes_probabilistic_and_custom_hook():
+    class _CustomSampleHooks(ModelHooks):
+        def sample_verify_chunk(self, runner, chunk):
+            return None
+
+    class _CustomLogitsHooks(ModelHooks):
+        def verify_logits(self, *args, **kwargs):
+            return None
+
+    class _OtherHooks(ModelHooks):
+        def on_load(self, runner):
+            return None
+
+    assert distributed_spec_verify.chunk_eligible(
+        SimpleNamespace(drafter=None)  # type: ignore[arg-type]
+    )
+    assert distributed_spec_verify.chunk_eligible(
+        SimpleNamespace(
+            drafter=_fake_dspark(probabilistic=False),
+            model_hooks=_OtherHooks(),
+        )  # type: ignore[arg-type]
+    )
+    assert not distributed_spec_verify.chunk_eligible(
+        SimpleNamespace(drafter=_fake_dspark(probabilistic=True))  # type: ignore[arg-type]
+    )
+    assert not distributed_spec_verify.chunk_eligible(
+        SimpleNamespace(drafter=None, model_hooks=_CustomSampleHooks())  # type: ignore[arg-type]
+    )
+    assert not distributed_spec_verify.chunk_eligible(
+        SimpleNamespace(drafter=None, model_hooks=_CustomLogitsHooks())  # type: ignore[arg-type]
+    )
+
+
+def test_select_verify_chunk_mode_excludes_topk_topp_and_greedy():
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.8, top_k=64, top_p=0.95),
+        SamplingParams(temperature=1.0),
+        SamplingParams(temperature=0.8, top_p=0.95),
+        SamplingParams(temperature=0.8, top_k=200, top_p=0.95),
+        vocab_size=512,
+    )
+    assert distributed_spec_verify.select_verify_chunk_mode(ib, 0, 0, 512) is None
+    assert distributed_spec_verify.select_verify_chunk_mode(ib, 0, 1, 512) is None
+    assert distributed_spec_verify.select_verify_chunk_mode(ib, 1, 2, 512) is None
+    assert (
+        distributed_spec_verify.select_verify_chunk_mode(ib, 2, 3, 512)
+        is Mode.PURE_TEMP
+    )
+    assert (
+        distributed_spec_verify.select_verify_chunk_mode(ib, 3, 4, 512)
+        is Mode.SEARCH_TOPP
+    )
+    assert (
+        distributed_spec_verify.select_verify_chunk_mode(ib, 4, 5, 512)
+        is Mode.SEARCH_TOPK_TOPP
+    )
+    assert (
+        distributed_spec_verify.select_verify_chunk_mode(ib, 1, 3, 512)
+        is Mode.SEARCH_TOPK_TOPP
+    )
+
+
+def test_precompile_distributed_sampling_spec_verify_rounds_bucket(monkeypatch):
+    """select_sample_hidden_states warms verify row buckets via
+    ``_selected_logits_rows_for_tokens`` and ``_verify_logits_paddings`` when
+    ``chunk_eligible`` is True, and passes empty verify paddings when False."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    shard = _shards(torch.zeros(512, 16), 2, min_shard_rows=256)[0]
+    owner = distributed_sampling.resolve_head_owner(_Owner(shard, 512), False)
+    seen_select_shapes: list[tuple[int, int]] = []
+    seen_verify_paddings: list[list[int]] = []
+
+    orig_rows_fn = tpu_runner._selected_logits_rows_for_tokens
+
+    def _spy_rows(
+        num_tokens: int,
+        num_reqs_paddings: list[int],
+        verify_paddings: list[int],
+        max_num_reqs: int,
+    ) -> list[int]:
+        seen_verify_paddings.append(list(verify_paddings))
+        return orig_rows_fn(
+            num_tokens, num_reqs_paddings, verify_paddings, max_num_reqs
+        )
+
+    monkeypatch.setattr(tpu_runner, "_selected_logits_rows_for_tokens", _spy_rows)
+
+    def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        seen_select_shapes.append((h.shape[0], idx.shape[0]))
+        return h.index_select(0, idx)
+
+    @contextlib.contextmanager
+    def _timed(_name: str):
+        with torch.no_grad():
+            yield
+
+    runner = SimpleNamespace(
+        _distributed_sampling_owner=owner,
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        _mtp_prefill_only=False,
+        drafter=None,
+        pcp_manager=None,
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="processed_logprobs"
+        ),
+        structured_decoding_manager=SimpleNamespace(
+            target_grammar_bitmask_cpu=torch.zeros((1024, 1))
+        ),
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        num_tokens_paddings=[1, 128, 256, 512, 1024, 2048],
+        num_reqs_paddings=[64, 128],
+        max_num_reqs=128,
+        _precompile_timed=_timed,
+        select_sample_hidden_states=_rec_select,
+        sample_distributed_topk_topp=lambda _h, _t, _k, _p, u: torch.zeros(
+            (u.shape[0], 1), dtype=torch.int64
+        ),
+        sample_distributed_pure_temp=lambda _h, _t, u: torch.zeros(
+            (u.shape[0], 1), dtype=torch.int64
+        ),
+        sample_distributed_cutoff_search=lambda _h, _t, _k, _p, u: torch.zeros(
+            (u.shape[0], 1), dtype=torch.int64
+        ),
+    )
+    runner._verify_logits_paddings = TPUModelRunner._verify_logits_paddings.__get__(
+        runner
+    )
+    TPUModelRunner._precompile_distributed_sampling(runner)  # type: ignore[arg-type]
+    # Verify bucket 1 is excluded; max_target_rows=1024 bounds verify paddings.
+    assert seen_verify_paddings == [[128, 256, 512, 1024]] * 6
+    assert len(seen_select_shapes) == len(set(seen_select_shapes))
+    assert (1024, 1024) in seen_select_shapes
+    assert (2048, 1024) in seen_select_shapes
+    assert (2048, 2048) not in seen_select_shapes
+    assert (128, 1) not in seen_select_shapes
+
+    seen_select_shapes.clear()
+    seen_verify_paddings.clear()
+    runner._mtp_prefill_only = True
+    TPUModelRunner._precompile_distributed_sampling(runner)  # type: ignore[arg-type]
+    assert seen_verify_paddings == [[]] * 6
+    assert (1024, 1024) not in seen_select_shapes
+    assert (2048, 1024) not in seen_select_shapes
+
+    seen_select_shapes.clear()
+    seen_verify_paddings.clear()
+    runner._mtp_prefill_only = False
+    runner.drafter = _fake_dspark(probabilistic=True)
+    TPUModelRunner._precompile_distributed_sampling(runner)  # type: ignore[arg-type]
+    assert seen_verify_paddings == [[]] * 6
+    assert (1024, 1024) not in seen_select_shapes
+    assert (2048, 1024) not in seen_select_shapes
+
+
+@pytest.mark.parametrize("synthetic_mode", [False, True])
+def test_distributed_spec_verify_precompile_matches_serving_signatures(
+    monkeypatch, synthetic_mode
+):
+    """Unrotated precompile tensor shapes, dtypes, and rng_width match serving."""
+    monkeypatch.setattr(
+        distributed_spec_verify, "synchronize_tensors", lambda *a, **k: None
+    )
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+
+    shard = _shards(torch.zeros(512, 16), 2, min_shard_rows=256)[0]
+    owner = distributed_sampling.resolve_head_owner(_Owner(shard, 512), False)
+    assert owner is not None
+    tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owner)
+    synth_rates = (
+        torch.tensor([0.6, 0.5, 0.4], dtype=torch.float32) if synthetic_mode else None
+    )
+
+    recorded: list[tuple[tuple[tuple[int, ...], torch.dtype], ...]] = []
+    recorded_meta: list[tuple[int, int, Mode, bool, bool]] = []
+
+    def _rec_verify(
+        h,
+        draft_ids,
+        draft_lens,
+        target_idx,
+        bonus_idx,
+        seg_ids,
+        grp_idx,
+        max_k,
+        temps,
+        top_k,
+        top_p,
+        accept_u,
+        sample_u,
+        *,
+        mode,
+        synthetic_conditional_rates,
+        synthetic_mode,
+    ):
+        sig = tuple(
+            (tuple(t.shape), t.dtype)
+            for t in (
+                h,
+                draft_ids,
+                draft_lens,
+                target_idx,
+                bonus_idx,
+                seg_ids,
+                grp_idx,
+                temps,
+                top_k,
+                top_p,
+                accept_u,
+                sample_u,
+            )
+        )
+        recorded.append(sig)
+        recorded_meta.append(
+            (
+                h.shape[0],
+                draft_lens.shape[0],
+                mode,
+                synthetic_mode,
+                synthetic_conditional_rates is synth_rates,
+            )
+        )
+        return torch.full(
+            (draft_lens.shape[0], max_k + 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
+        )
+
+    @contextlib.contextmanager
+    def _timed(_name: str):
+        with torch.no_grad():
+            yield
+
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.8, top_k=32, top_p=0.95),
+        SamplingParams(temperature=1.0),
+    )
+    runner = SimpleNamespace(
+        _distributed_sampling_owner=owner,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        rejection_sampler=SimpleNamespace(
+            synthetic_mode=synthetic_mode,
+            synthetic_conditional_rates=synth_rates,
+        ),
+        _mtp_prefill_only=False,
+        drafter=None,
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="processed_logprobs"
+        ),
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        num_tokens_paddings=[8, 16, 32],
+        num_reqs_paddings=[2, 4],
+        max_num_reqs=4,
+        vocab_size=512,
+        input_batch=ib,
+        _registered_h2d_sources={},
+        _unfenced_h2d_sources=[],
+        _get_sampling_generator=lambda: None,
+        _precompile_timed=_timed,
+        verify_distributed_spec=_rec_verify,
+    )
+    runner._max_spec_verify_len = (
+        lambda: TPUModelRunner._max_spec_verify_len(runner)  # type: ignore[arg-type]
+    )
+    runner._spec_verify_bucket_reachable = (
+        lambda nt, nr: TPUModelRunner._spec_verify_bucket_reachable(
+            runner,  # type: ignore[arg-type]
+            nt,
+            nr,
+        )
+    )
+    runner._spec_verify_warm_pairs = (
+        lambda: TPUModelRunner._spec_verify_warm_pairs(runner)  # type: ignore[arg-type]
+    )
+    runner._build_padded_sampling_params = lambda s, e, logits, temp_dtype=None: (
+        TPUModelRunner._build_padded_sampling_params(
+            runner,  # type: ignore[arg-type]
+            s,
+            e,
+            logits,
+            temp_dtype=temp_dtype,
+        )
+    )
+
+    distributed_spec_verify.precompile(runner)  # type: ignore[arg-type]
+    # Unrotated order even under TPU_PARALLEL_PRECOMPILE=1 and LOCAL_RANK=3.
+    expected_pairs = [(8, 2), (8, 4), (16, 4)]
+    expected_meta = [
+        (nt, nr, m, synthetic_mode, True)
+        for nt, nr in expected_pairs
+        for m in distributed_spec_verify.VERIFY_MODES
+    ]
+    assert recorded_meta == expected_meta
+    precompiled_sigs = {
+        (meta[0], meta[1], meta[2]): sig for meta, sig in zip(recorded_meta, recorded)
+    }
+
+    # Serving hits the exact precompiled signature for every sharded verify mode.
+    md = SpecDecodeMetadata(
+        draft_token_ids=torch.zeros(8, dtype=torch.int32),
+        draft_lengths=torch.tensor([2, 1], dtype=torch.int32),
+        draft_lengths_cpu=np.array([2, 1], dtype=np.int32),
+        target_logits_indices=torch.zeros(8, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(2, dtype=torch.int32),
+        final_logits_indices=torch.zeros(8, dtype=torch.int32),
+        segment_ids=torch.zeros(8, dtype=torch.int64),
+        group_indices=torch.zeros(8, dtype=torch.int32),
+    )
+    hidden = torch.zeros((8, 16), dtype=torch.bfloat16)
+    for chunk_mode in distributed_spec_verify.VERIFY_MODES:
+        recorded.clear()
+        recorded_meta.clear()
+        distributed_spec_verify.sample_spec_verify(
+            runner,  # type: ignore[arg-type]
+            hidden,
+            md,
+            chunk_mode,
+            0,
+            2,
+            None,
+        )
+        assert recorded_meta == [(8, 2, chunk_mode, synthetic_mode, True)]
+        assert recorded[0] == precompiled_sigs[(8, 2, chunk_mode)]
+        assert recorded[0][-1][0] == (
+            2,
+            distributed_sampling_ops.rng_width(chunk_mode, tp_size, shard_vocab),
+        )
+
+    # Guard early returns.
+    class _CustomVerifyHooks(ModelHooks):
+        def sample_verify_chunk(self, runner, chunk):
+            return None
+
+    recorded.clear()
+    for field, val in (
+        ("_mtp_prefill_only", True),
+        ("speculative_config", None),
+        ("_distributed_sampling_owner", None),
+        ("drafter", _fake_dspark(probabilistic=True)),
+        ("model_hooks", _CustomVerifyHooks()),
+    ):
+        had_attr = hasattr(runner, field)
+        orig = getattr(runner, field, None)
+        setattr(runner, field, val)
+        distributed_spec_verify.precompile(runner)  # type: ignore[arg-type]
+        if had_attr:
+            setattr(runner, field, orig)
+        else:
+            delattr(runner, field)
+    assert recorded == []
+
+
+def test_runner_spec_verify_and_plain_chunks_dispatch_distributed(monkeypatch):
+    """_sample_spec_verify_chunk and _sample_plain_chunk route distributed modes
+    on speculative steps without invoking full-logits sampling."""
+    calls: list[tuple[str, Mode, int, int]] = []
+
+    monkeypatch.setattr(
+        distributed_spec_verify,
+        "sample_spec_verify",
+        lambda _r, _h, _md, mode, s, e, _g: (
+            calls.append(("spec", mode, s, e))
+            or torch.full((e - s, 3), 9, dtype=torch.int32)
+        ),
+    )
+    runner = SimpleNamespace(
+        rejection_sampler=object(),
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        _stage_timing=SimpleNamespace(stage=lambda _name: contextlib.nullcontext()),
+        _sample_distributed=lambda _h, mode, s, e, _g: (
+            calls.append(("plain", mode, s, e))
+            or torch.full((e - s, 1), 11, dtype=torch.int64)
+        ),
+    )
+    md = SpecDecodeMetadata(
+        draft_token_ids=torch.zeros(4, dtype=torch.int32),
+        draft_lengths=torch.ones(2, dtype=torch.int32),
+        draft_lengths_cpu=np.ones(2, dtype=np.int32),
+        target_logits_indices=torch.zeros(4, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(2, dtype=torch.int32),
+        final_logits_indices=torch.zeros(4, dtype=torch.int32),
+        segment_ids=torch.zeros(4, dtype=torch.int64),
+        group_indices=torch.zeros(4, dtype=torch.int32),
+    )
+    spec_out = TPUModelRunner._sample_spec_verify_chunk(
+        runner,  # type: ignore[arg-type]
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        md,
+        None,
+        SimpleNamespace(),
+        0,
+        2,
+        False,
+        None,
+        False,
+        None,
+        (),
+        None,
+        Mode.SEARCH_TOPP,
+    )
+    plain_out, _ = TPUModelRunner._sample_plain_chunk(
+        runner,  # type: ignore[arg-type]
+        torch.zeros((1, 8), dtype=torch.bfloat16),
+        cur_start_idx=2,
+        cur_end_idx=3,
+        top_tokens=False,
+        distributed_mode=Mode.PURE_TEMP,
+        all_greedy=False,
+        sampling_generator=None,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(),
+        is_spec_step=True,
+        min_toks={},
+    )
+    assert calls == [
+        ("spec", Mode.SEARCH_TOPP, 0, 2),
+        ("plain", Mode.PURE_TEMP, 2, 3),
+    ]
+    assert isinstance(spec_out, torch.Tensor)
+    assert spec_out.shape == (2, 3)
+    assert plain_out.shape == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "eligible",
+        "topk_candidate",
+        "topk_mixed_step",
+        "probabilistic_drafter",
+        "logprobs_zero",
+    ],
+)
+def test_runner_execute_model_and_sample_tokens_spec_verify_routing(monkeypatch, case):
+    """Real TPUModelRunner.execute_model + sample_tokens on a two-chunk
+    speculative step (chunk 0 with SpecDecodeMetadata, chunk 1 plain md=None).
+
+    Verifies:
+    - eligible (SEARCH_TOPP): chunk 0 uses distributed spec verify, chunk 1 uses
+      distributed plain sampling.
+    - topk_candidate (all sampled reqs 1 <= top_k <= 100 with candidate head):
+      chunk 0 uses candidate verify, chunk 1 uses distributed plain sampling.
+    - topk_mixed_step (TOPK_TOPP verify chunk on a mixed step where candidate
+      width is None): chunk 0 falls back to full logits (never runs sharded
+      distributed_spec_verify for TOPK_TOPP), chunk 1 uses distributed plain
+      sampling.
+    - probabilistic_drafter (chunk_eligible=False): chunk 0 falls back to full
+      logits verify, chunk 1 still uses distributed plain sampling.
+    - logprobs_zero (max_num_logprobs=0): chunk 0 falls back to full logits
+      verify + full-logits logprobs, chunk 1 uses distributed plain sampling +
+      gather_distributed_sampled_logprobs.
+    """
+    from vllm_torchtpu.layers.adapter.sample.candidate_sampling import CandidateLogits
+    from vllm_torchtpu.runner import candidate_sampling
+
+    logprobs_val = 0 if case == "logprobs_zero" else None
+    if case == "topk_candidate":
+        params = (
+            SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=32, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=32, top_p=0.95),
+        )
+    elif case == "topk_mixed_step":
+        params = (
+            SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=32, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0),
+        )
+    else:
+        params = (
+            SamplingParams(temperature=1.0, top_p=0.95, logprobs=logprobs_val),
+            SamplingParams(temperature=0.8, top_p=0.9, logprobs=logprobs_val),
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, logprobs=logprobs_val),
+        )
+    ib, reqs = _make_batch(
+        *params,
+        max_num_logprobs=logprobs_val,
+        vocab_size=128,
+    )
+    ib.num_tokens_no_spec = [1, 1, 1]
+    ib.token_ids_cpu = np.zeros((3, 8), dtype=np.int32)
+    ib.req_ids = ["r0", "r1", "r2"]
+    for st in reqs.values():
+        st.num_computed_tokens = 0
+        st.num_tokens = 1
+        st.output_token_ids = []
+
+    shard = _shards(torch.zeros(128, 8), 2, min_shard_rows=128)[0]
+    owner = distributed_sampling.resolve_head_owner(
+        _Owner(shard, 128), dp_lockstep=False
+    )
+    assert owner is not None
+
+    md0 = SpecDecodeMetadata(
+        draft_token_ids=torch.zeros(4, dtype=torch.int32),
+        draft_lengths=torch.ones(2, dtype=torch.int32),
+        draft_lengths_cpu=np.ones(2, dtype=np.int32),
+        target_logits_indices=torch.tensor([0, 2, 0, 2], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor([1, 3], dtype=torch.int32),
+        final_logits_indices=torch.arange(4, dtype=torch.int32),
+        segment_ids=torch.tensor([0, 1, 0, 1], dtype=torch.int64),
+        group_indices=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+    )
+
+    calls: list[tuple[str, object]] = []
+    select_calls: list[int] = []
+    full_logits_calls: list[int] = []
+    chunk_spans = [(0, 2, md0, 4), (2, 3, None, 1)]
+    chunk_iter = iter(chunk_spans)
+
+    def _prepare_inputs(_so, start_index, _num_decode, _num_windowed):
+        s, e, md, n_logits = next(chunk_iter)
+        assert s == start_index
+        n = e - s
+        empty = torch.empty(0, dtype=torch.int32)
+        logits_idx = torch.arange(n_logits, dtype=torch.int64)
+        return (None, logits_idx, n, n, e, empty, empty, md, None, None)
+
+    monkeypatch.setattr(
+        distributed_spec_verify,
+        "sample_spec_verify",
+        lambda _r, _h, _md, mode, s, e, _g: (
+            calls.append(("spec_dist", (mode, s, e)))
+            or torch.tensor([[9, 9, PLACEHOLDER_TOKEN_ID]] * (e - s), dtype=torch.int32)
+        ),
+    )
+    monkeypatch.setattr(
+        candidate_sampling,
+        "chunk_logits",
+        lambda _r, h, idx, width: CandidateLogits(
+            torch.zeros((idx.shape[0], 64), dtype=torch.bfloat16), width
+        ),
+    )
+    monkeypatch.setattr(
+        candidate_sampling,
+        "sample_verify_chunk",
+        lambda _r, chunk, _md, s, e, _g, _mt: (
+            calls.append(("spec_candidate", (chunk.width, s, e)))
+            or torch.tensor([[8, 8, PLACEHOLDER_TOKEN_ID]] * (e - s), dtype=torch.int32)
+        ),
+    )
+    monkeypatch.setattr(
+        token_id_logprobs,
+        "gather_chunk_logprobs",
+        lambda _r, logits, tokens, **_kw: (
+            calls.append(("full_logprobs", tuple(logits.shape)))
+            or LogprobsTensors(
+                logprob_token_ids=tokens.view(-1, 1).to(torch.int32),
+                logprobs=torch.zeros((tokens.numel(), 1), dtype=torch.float32),
+                selected_token_ranks=torch.zeros(tokens.numel(), dtype=torch.int32),
+            )
+        ),
+    )
+
+    class _FakeRejectionSampler:
+        synthetic_mode = False
+        synthetic_conditional_rates = None
+
+        def __call__(self, *_a, **_kw):
+            calls.append(("spec_full", (0, 2)))
+            return torch.tensor([[5, 5, PLACEHOLDER_TOKEN_ID]] * 2, dtype=torch.int32)
+
+    rejection_sampler = _FakeRejectionSampler()
+
+    def _sample_chunk_logits(logits, *, cur_start_idx, cur_end_idx, **_kw):
+        calls.append(("sample_chunk_logits", (cur_start_idx, cur_end_idx)))
+        n = cur_end_idx - cur_start_idx
+        return (
+            torch.full((n, 1), 5, dtype=torch.int64),
+            SimpleNamespace(
+                temperatures=torch.ones((n, 1), dtype=torch.float32),
+                top_k=torch.full((n, 1), 64, dtype=torch.int32),
+                top_p=torch.full((n, 1), 0.95, dtype=torch.float32),
+                topk_candidates=0,
+            ),
+        )
+
+    head = candidate_sampling.CandidateHead(
+        owner=owner, bounds=torch.tensor([0, 64], dtype=torch.int32)
+    )
+    runner = SimpleNamespace(
+        model_adapter=None,
+        _pp_handoff=None,
+        _dp_step_other_decode=False,
+        _thinking_budget=None,
+        _trace_replay=None,
+        _routed_experts=None,
+        _pp_is_first=True,
+        _pp_is_last=True,
+        _pp_pending_scheduler_output=None,
+        _pp_pending_kv_save_nan_check=None,
+        execute_model_state=None,
+        _update_states=lambda _so: None,
+        model_config=SimpleNamespace(max_logprobs=5, logprobs_mode="raw_logprobs"),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        _mtp_prefill_only=False,
+        drafter=(
+            _fake_dspark(probabilistic=True)
+            if case == "probabilistic_drafter"
+            else None
+        ),
+        _reorder_batch_for_rpa=lambda _so: (0, 0),
+        _count_input_chunks=lambda _so: (len(chunk_spans), 2),
+        _dp_lockstep_enabled=lambda: False,
+        _dp_coordinated_step=lambda *_a, **_kw: (None, len(chunk_spans)),
+        _dp_local_prompt_logprob_rows=lambda _so: 0,
+        _dp_step_prompt_logprob_rows=0,
+        _dp_num_tokens_across_dp=lambda _n: None,
+        supports_mm_inputs=False,
+        phase_based_profiler=None,
+        _is_async_drafter=False,
+        _greedy_head_owner=None,
+        _distributed_sampling_owner=owner,
+        _candidate_head=(
+            head if case in ("eligible", "topk_candidate", "topk_mixed_step") else None
+        ),
+        vocab_size=128,
+        _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
+        _min_tokens_batch_state=lambda: {},
+        _repetition_penalty=SimpleNamespace(
+            active=lambda _ib: False, begin_step=lambda _ib: False
+        ),
+        vllm_config=SimpleNamespace(),
+        maybe_setup_kv_connector=lambda *_a, **_kw: None,
+        input_batch=ib,
+        requests=reqs,
+        num_prompt_logprobs={},
+        _run_dp_dummy_chunk=MagicMock(),
+        query_start_loc_np=np.zeros(4, dtype=np.int32),
+        position_ids=torch.zeros(4, dtype=torch.int32),
+        _flush_mamba_state_seed_copies=lambda: None,
+        _reset_read_offsets_for_new_requests=lambda *_a: None,
+        input_ids=torch.zeros(4, dtype=torch.int32),
+        _apply_async_token_substitution=lambda ids, *_a: ids,
+        _record_input_staging_fence=lambda: None,
+        _get_model_inputs=lambda ids, _mm: (ids, None),
+        _token_padding_update=lambda _n: None,
+        _pp_take_topk_indices=lambda *_a: None,
+        mesh=None,
+        _kv_cache_bundle=None,
+        _stage_timing=MagicMock(),
+        is_pooling_model=False,
+        pcp_manager=None,
+        select_sample_hidden_states=lambda h, idx: (
+            select_calls.append(idx.shape[0]) or h.index_select(0, idx)
+        ),
+        _logits_at_dp_vocab_rows=lambda _h, idx: (
+            full_logits_calls.append(idx.shape[0])
+            or torch.zeros((idx.shape[0], 128), dtype=torch.float32)
+        ),
+        _sample_distributed=lambda h, mode, s, e, _g: (
+            calls.append(("plain_dist", (mode, s, e)))
+            or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
+        ),
+        gather_distributed_sampled_logprobs=lambda h, tokens: (
+            calls.append(("dist_logprobs", tuple(h.shape)))
+            or LogprobsTensors(
+                logprob_token_ids=tokens.to(torch.int32),
+                logprobs=torch.zeros(tokens.shape, dtype=torch.float32),
+                selected_token_ranks=torch.zeros(tokens.shape[0], dtype=torch.int32),
+            )
+        ),
+        spec_gather_bonus_and_target_logits=lambda logits, b_idx, t_idx: (
+            logits.index_select(0, b_idx),
+            logits.index_select(0, t_idx),
+        ),
+        spec_logprob_row_tokens=lambda _nt, _bi, _dl, fi: torch.full(
+            (fi.shape[0],), 5, dtype=torch.int32
+        ),
+        _sample_chunk_logits=_sample_chunk_logits,
+        _sampler_applies_topk_topp=lambda: True,
+        _gather_spec_draft_probs=lambda *_a: None,
+        rejection_sampler=rejection_sampler,
+        _two_slot_ckpts=False,
+        _attn_metadata_builder_ctx=SimpleNamespace(
+            mamba_state_indices=None,
+            unified_mamba_state_indices=None,
+            seq_lens=None,
+            mamba_window_boundary=None,
+        ),
+        mamba_slot_read_offsets=None,
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=2,
+            method="ngram",
+            use_eagle=lambda: False,
+            use_eagle_block_drop=lambda: False,
+        ),
+        spec_decode_manager=SimpleNamespace(propose_draft_token_ids=lambda **_kw: None),
+        _fence_spec_kv_under_token_copy=False,
+        _is_dspark_pd_producer=False,
+        _adaptive_verification=None,
+        _get_sampling_generator=lambda: None,
+        _update_mamba_slot_read_offsets=lambda *_a: None,
+        _update_num_xla_graphs=lambda *_a: None,
+        _prepare_inputs=_prepare_inputs,
+        forward_model=MagicMock(
+            side_effect=[(torch.zeros((4, 8)), None) for _ in chunk_spans]
+        ),
+    )
+    runner._stage_timing.stage.return_value = contextlib.nullcontext()
+    runner._stage_timing.take_samples.return_value = ([], [])
+    for name in (
+        "_any_decode",
+        "_readmit_trimmed_drafts",
+        "_greedy_top_tokens_this_step",
+        "_distributed_sampling_step_eligible",
+        "_candidate_sampling_step_width",
+        "_finalize_hidden_states",
+        "_maybe_select_logits_hidden_states",
+        "_sample_plain_chunk",
+        "_sample_spec_verify_chunk",
+        "_plain_chunk_processors",
+        "maybe_wait_for_kv_save",
+        "get_finished_kv_transfers",
+        "_build_kv_connector_output",
+        "_sample_tokens_pp_intermediate_stage",
+        "sample_tokens",
+        "execute_model",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=5,
+        scheduled_encoder_inputs={},
+        num_scheduled_tokens={"r0": 2, "r1": 2, "r2": 1},
+        finished_req_ids=set(),
+        has_structured_output_requests=False,
+        scheduled_spec_decode_tokens={"r0": [1], "r1": [1]},
+    )
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", return_value=False
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_forward_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        runner.execute_model(scheduler_output)
+        assert runner.execute_model_state is not None
+        expected_plain_mode = (
+            Mode.TOPK_TOPP if case == "topk_candidate" else Mode.PURE_TEMP
+        )
+        expected_modes = (
+            [Mode.SEARCH_TOPP, expected_plain_mode]
+            if case == "eligible"
+            else [None, expected_plain_mode]
+        )
+        assert runner.execute_model_state.distributed_sampling_modes == expected_modes
+        out = runner.sample_tokens(None)
+
+    assert ("plain_dist", (expected_plain_mode, 2, 3)) in calls
+    assert ("sample_chunk_logits", (2, 3)) not in calls
+    if case == "eligible":
+        assert select_calls == [4, 1]
+        assert full_logits_calls == []
+        assert calls == [
+            ("spec_dist", (Mode.SEARCH_TOPP, 0, 2)),
+            ("plain_dist", (Mode.PURE_TEMP, 2, 3)),
+        ]
+        assert head.counts.sharded_verify == 1
+        assert head.counts.full_logits == 0
+        assert out.sampled_token_ids == [[9, 9], [9, 9], [7]]
+    elif case == "topk_candidate":
+        assert select_calls == [1]
+        assert full_logits_calls == []
+        assert calls == [
+            ("spec_candidate", (128, 0, 2)),
+            ("plain_dist", (Mode.TOPK_TOPP, 2, 3)),
+        ]
+        assert head.counts.candidates[128] == 1
+        assert head.counts.sharded_verify == 0
+        assert head.counts.full_logits == 0
+        assert out.sampled_token_ids == [[8, 8], [8, 8], [7]]
+    elif case in ("topk_mixed_step", "probabilistic_drafter"):
+        assert select_calls == [1]
+        assert full_logits_calls == [4]
+        assert ("spec_full", (0, 2)) in calls
+        assert not any(tag == "spec_dist" for tag, _ in calls)
+        if case == "topk_mixed_step":
+            assert head.counts.full_logits == 1
+            assert head.counts.sharded_verify == 0
+        assert out.sampled_token_ids == [[5, 5], [5, 5], [7]]
+    else:
+        assert select_calls == [1]
+        assert full_logits_calls == [4]
+        assert ("spec_full", (0, 2)) in calls
+        assert ("full_logprobs", (4, 128)) in calls
+        assert ("dist_logprobs", (1, 8)) in calls
+        assert not any(tag == "spec_dist" for tag, _ in calls)
+        assert out.sampled_token_ids == [[5, 5], [5, 5], [7]]
