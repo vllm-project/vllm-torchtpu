@@ -145,16 +145,17 @@ def _scrape_one_endpoint(
     """Scrape one backend ``/metrics`` endpoint, returning ``None`` on error."""
     try:
         resp = client.get(f"{url}/metrics")
-        if resp.status_code == 200:
-            row = parse_prom_scalars(resp.text)
-            hits = row.get("vllm:prefix_cache_hits_total", 0.0)
-            queries = row.get("vllm:prefix_cache_queries_total", 0.0)
-            row["hit_rate_pct"] = (100.0 * hits / queries) if queries > 0 else 0.0
-            return idx, row
-        logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
-    except Exception as err:
+    except (httpx.HTTPError, OSError) as err:
         logger.warning("%s[%d] /metrics scrape failed: %s", label, idx, err)
-    return None
+        return None
+    if resp.status_code != 200:
+        logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
+        return None
+    row = parse_prom_scalars(resp.text)
+    hits = row.get("vllm:prefix_cache_hits_total", 0.0)
+    queries = row.get("vllm:prefix_cache_queries_total", 0.0)
+    row["hit_rate_pct"] = (100.0 * hits / queries) if queries > 0 else 0.0
+    return idx, row
 
 
 def scrape_pool_metrics(
@@ -246,63 +247,16 @@ def _update_hasher_text(hasher: Any, content: Any) -> None:
             )
 
 
-def content_to_text(content: Any, *, max_chars: int | None = None) -> str:
-    """Flatten chat message content into plain text, optionally bounded."""
-    if isinstance(content, str):
-        return content if max_chars is None else content[:max_chars]
-    if isinstance(content, list):
-        parts: list[str] = []
-        remaining = max_chars
-        for raw_text in _iter_content_text(content):
-            if remaining is not None and remaining <= 0:
-                break
-            chunk = raw_text if remaining is None else raw_text[:remaining]
-            if chunk:
-                parts.append(chunk)
-                if remaining is not None:
-                    remaining -= len(chunk)
-        return "".join(parts)
-    if isinstance(content, (int, float, bool)):
-        text = str(content)
-        return text if max_chars is None else text[:max_chars]
-    return ""
-
-
-def extract_sticky_key(payload: Mapping[str, Any]) -> str:
-    """Extract a deterministic full-prefix conversation key for sticky routing."""
-    messages = payload.get("messages")
-    if isinstance(messages, list) and messages:
-        first_sys = ""
-        first_user = ""
-        for msg in messages[:_MAX_STICKY_MESSAGES]:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if not isinstance(role, str):
-                continue
-            if role == "system" and not first_sys:
-                first_sys = content_to_text(msg.get("content"))
-            elif role == "user" and not first_user:
-                first_user = content_to_text(msg.get("content"))
-            if first_sys and first_user:
-                break
-        if (
-            _NON_DELIM_RE.search(first_sys) is not None
-            or _NON_DELIM_RE.search(first_user) is not None
-        ):
-            return f"{first_sys}\n---\n{first_user}"
-    prompt = payload.get("prompt")
-    if prompt is not None:
-        return content_to_text(prompt)
-    return ""
-
-
 def hash_sticky_key(payload: Mapping[str, Any]) -> str | None:
-    """Stream the full-prefix sticky routing key directly into SHA-256.
+    """Stream the sticky routing key directly into SHA-256.
 
-    Produces the same digest as ``extract_sticky_key`` without materializing
-    joined or UTF-8-encoded full-payload copies, and safely handles unpaired
-    UTF-16 surrogates via ``errors='replace'``.
+    For ``/v1/chat/completions`` payloads, hashes the first ``system`` and
+    first ``user`` messages for conversation-prefix affinity. For
+    ``/v1/completions`` payloads, hashes the exact string ``prompt`` (only
+    identical prompts stick). Token-ID ``list[int]`` prompts and empty or
+    delimiter-only inputs return ``None``, falling back to round-robin.
+    Streams chunks without materializing full-payload UTF-8 copies and handles
+    unpaired UTF-16 surrogates via ``errors='replace'``.
     """
     messages = payload.get("messages")
     if isinstance(messages, list) and messages:
@@ -370,23 +324,6 @@ class PoolLoadState:
         self._prefill_updated_at: list[float] = [float("-inf")] * n_p
         self._decode_updated_at: list[float] = [float("-inf")] * n_d
 
-    def update(
-        self,
-        prefill_rows: Sequence[Mapping[str, float]],
-        decode_rows: Sequence[Mapping[str, float]],
-        *,
-        now: float | None = None,
-    ) -> None:
-        """Replace full P and/or D metric snapshots when lengths match."""
-        ts = time.monotonic() if now is None else now
-        with self._lock:
-            if len(prefill_rows) == len(self._prefill):
-                self._prefill = [dict(r) for r in prefill_rows]
-                self._prefill_updated_at = [ts] * len(self._prefill)
-            if len(decode_rows) == len(self._decode):
-                self._decode = [dict(r) for r in decode_rows]
-                self._decode_updated_at = [ts] * len(self._decode)
-
     def update_indexed(
         self,
         prefill_rows: Sequence[tuple[int, Mapping[str, float]]],
@@ -405,16 +342,6 @@ class PoolLoadState:
                 if 0 <= idx < len(self._decode):
                     self._decode[idx] = dict(row)
                     self._decode_updated_at[idx] = ts
-
-    def prefill_snapshot(self) -> list[dict[str, float]]:
-        """Return a shallow copy of the latest prefill load metrics."""
-        with self._lock:
-            return [dict(r) for r in self._prefill]
-
-    def decode_snapshot(self) -> list[dict[str, float]]:
-        """Return a shallow copy of the latest decode load metrics."""
-        with self._lock:
-            return [dict(r) for r in self._decode]
 
     def prefill_snapshot_with_freshness(
         self, *, now: float | None = None
@@ -471,45 +398,42 @@ def start_load_poller(
     def _poll_loop() -> None:
         with (
             httpx.Client(timeout=timeout_s, trust_env=False) as client,
-            concurrent_futures.ThreadPoolExecutor(max_workers=2) as coord_pool,
             concurrent_futures.ThreadPoolExecutor(
                 max_workers=scrape_workers
             ) as scrape_pool,
+            concurrent_futures.ThreadPoolExecutor(max_workers=2) as coord_pool,
         ):
             while not stop_ev.is_set():
-                try:
-                    p_fut = (
-                        coord_pool.submit(
-                            scrape_pool_metrics,
-                            p_urls,
-                            "prefill",
-                            timeout_s=timeout_s,
-                            client=client,
-                            concurrent=True,
-                            executor=scrape_pool,
-                        )
-                        if p_urls
-                        else None
+                p_fut = (
+                    coord_pool.submit(
+                        scrape_pool_metrics,
+                        p_urls,
+                        "prefill",
+                        timeout_s=timeout_s,
+                        client=client,
+                        concurrent=True,
+                        executor=scrape_pool,
                     )
-                    d_fut = (
-                        coord_pool.submit(
-                            scrape_pool_metrics,
-                            d_urls,
-                            "decode",
-                            timeout_s=timeout_s,
-                            client=client,
-                            concurrent=True,
-                            executor=scrape_pool,
-                        )
-                        if d_urls
-                        else None
+                    if p_urls
+                    else None
+                )
+                d_fut = (
+                    coord_pool.submit(
+                        scrape_pool_metrics,
+                        d_urls,
+                        "decode",
+                        timeout_s=timeout_s,
+                        client=client,
+                        concurrent=True,
+                        executor=scrape_pool,
                     )
-                    p_rows = p_fut.result() if p_fut is not None else []
-                    d_rows = d_fut.result() if d_fut is not None else []
-                    if p_rows or d_rows:
-                        load_state.update_indexed(p_rows, d_rows)
-                except Exception as err:
-                    logger.warning("LB /metrics poller tick failed: %s", err)
+                    if d_urls
+                    else None
+                )
+                p_rows = p_fut.result() if p_fut is not None else []
+                d_rows = d_fut.result() if d_fut is not None else []
+                if p_rows or d_rows:
+                    load_state.update_indexed(p_rows, d_rows)
                 stop_ev.wait(poll_s)
 
     thread = threading.Thread(target=_poll_loop, daemon=True)
@@ -621,7 +545,11 @@ class KvAwareDecodeRouter:
 
 
 class StickyPrefillRouter:
-    """Bounded-LRU sticky prefill router with live KV/queue awareness and TTL."""
+    """Bounded-LRU sticky prefill router with live KV/queue awareness and TTL.
+
+    Sticks chat requests by conversation prefix (first system + user messages)
+    and string completion requests by exact prompt hash.
+    """
 
     def __init__(
         self,
@@ -652,8 +580,7 @@ class StickyPrefillRouter:
         owner = self._sticky_map.pop(key, None)
         self._idle_since.pop(key, None)
         if owner is not None:
-            if 0 <= owner < self._num_prefills:
-                self.active_sessions[owner] = max(0, self.active_sessions[owner] - 1)
+            self.active_sessions[owner] = max(0, self.active_sessions[owner] - 1)
             self.evicted_count += 1
 
     def _evict_expired(self, now: float) -> None:
@@ -690,7 +617,6 @@ class StickyPrefillRouter:
         key_hash: str,
         *,
         now: float | None = None,
-        dispatch_counts: Mapping[int, int] | None = None,
     ) -> int:
         """Acquire sticky prefiller index for ``key_hash`` and increment inflight."""
         if self._load_state is not None:
@@ -702,15 +628,13 @@ class StickyPrefillRouter:
             ts = time.monotonic() if now is None else now
             self._evict_expired(ts)
             idx = self._sticky_map.get(key_hash)
-            if idx is not None and (
-                not (0 <= idx < self._num_prefills)
-                or (
-                    idx < len(snap)
-                    and snap[idx][0]
-                    and any(
-                        not (i < len(snap) and snap[i][0])
-                        for i in range(self._num_prefills)
-                    )
+            if (
+                idx is not None
+                and idx < len(snap)
+                and snap[idx][0]
+                and any(
+                    not (i < len(snap) and snap[i][0])
+                    for i in range(self._num_prefills)
                 )
             ):
                 self._evict_key(key_hash)
@@ -726,18 +650,13 @@ class StickyPrefillRouter:
                         metrics = {}
                     kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
                     waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
-                    disp = (
-                        dispatch_counts.get(i, self.dispatched[i])
-                        if dispatch_counts is not None
-                        else self.dispatched[i]
-                    )
                     return (
                         1 if is_stale else 0,
                         1 if kv >= self._kv_pressure_threshold else 0,
                         waiting + float(self.inflight[i]),
                         int(kv * 20.0),
                         self.active_sessions[i],
-                        disp,
+                        self.dispatched[i],
                         i,
                     )
 
@@ -768,16 +687,3 @@ class StickyPrefillRouter:
                 if self._sticky_map.get(key_hash) == idx:
                     self._idle_since[key_hash] = ts
                     self._idle_since.move_to_end(key_hash)
-
-    def route(
-        self,
-        key_hash: str,
-        dispatch_counts: dict[int, int],
-        dispatch_lock: threading.Lock,
-    ) -> int:
-        """Stateless convenience wrapper over ``acquire`` + ``release``."""
-        with dispatch_lock:
-            snap = dict(dispatch_counts)
-        idx = self.acquire(key_hash, dispatch_counts=snap)
-        self.release(key_hash, idx)
-        return idx

@@ -15,7 +15,6 @@
 import argparse
 import asyncio
 import codecs
-import importlib.util
 import itertools
 import logging
 import math
@@ -39,26 +38,12 @@ logger.setLevel(logging.DEBUG)
 
 
 def _load_pd_routing() -> Any:
-    try:
-        import pd_routing  # type: ignore[import-not-found]
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import pd_routing  # type: ignore[import-not-found]
 
-        return pd_routing
-    except ImportError:
-        pass
-    try:
-        from examples.disagg import pd_routing  # type: ignore[no-redef]
-
-        return pd_routing
-    except ImportError:
-        pass
-    path = Path(__file__).resolve().with_name("pd_routing.py")
-    spec = importlib.util.spec_from_file_location("pd_routing", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load pd_routing from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("pd_routing", module)
-    spec.loader.exec_module(module)
-    return module
+    return pd_routing
 
 
 pd_routing = _load_pd_routing()
@@ -410,13 +395,9 @@ async def lifespan(app: FastAPI):
     decode_urls = [
         f"http://{entry['host']}:{entry['port']}" for entry in app.state.decode_clients
     ]
-    prefill_routing = getattr(global_args, "prefill_routing", "round_robin")
-    lb_poll_s = getattr(global_args, "lb_metrics_poll_s", 1.0)
-    sticky_ttl_s = getattr(
-        global_args,
-        "sticky_session_ttl_s",
-        pd_routing.DEFAULT_STICKY_SESSION_TTL_S,
-    )
+    prefill_routing = global_args.prefill_routing
+    lb_poll_s = global_args.lb_metrics_poll_s
+    sticky_ttl_s = global_args.sticky_session_ttl_s
     poller_info = pd_routing.start_load_poller_if_needed(
         prefill_urls,
         decode_urls,
@@ -510,8 +491,10 @@ def parse_args(argv: Sequence[str] | None = None):
         choices=["round_robin", "sticky"],
         default="round_robin",
         help="How a request picks its prefill instance: round_robin, or "
-        "sticky (conversation-prefix hash affinity with KV/queue-aware "
-        "placement).",
+        "sticky (chat conversation-prefix hash affinity on first system + "
+        "user messages and exact-prompt hash affinity for string "
+        "/v1/completions; token-ID prompts fall back to round_robin, with "
+        "KV/queue-aware placement).",
     )
     parser.add_argument(
         "--lb-metrics-poll-s",
@@ -710,7 +693,7 @@ async def _handle_completions(api: str, request: Request):
         )
 
         # Get the prefill client via sticky routing (when enabled) or round-robin
-        prefill_router = getattr(request.app.state, "prefill_router", None)
+        prefill_router = request.app.state.prefill_router
         sticky_key: str | None = None
         prefill_idx: int | None = None
         if prefill_router is not None:
@@ -877,12 +860,12 @@ async def models():
 async def healthcheck():
     """Simple endpoint to check if the server is running."""
     router = app.state.decode_router
-    prefill_router = getattr(app.state, "prefill_router", None)
+    prefill_router = app.state.prefill_router
     payload: dict[str, Any] = {
         "status": "ok",
         "prefill_instances": len(app.state.prefill_clients),
         "decode_instances": len(app.state.decode_clients),
-        "prefill_routing": getattr(app.state, "prefill_routing", "round_robin"),
+        "prefill_routing": app.state.prefill_routing,
         "decode_routing": router.policy,
         "decode_inflight": list(router.inflight),
         "decode_dispatched": list(router.dispatched),

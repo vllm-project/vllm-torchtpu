@@ -19,6 +19,7 @@ import threading
 from concurrent import futures as concurrent_futures
 from unittest import mock
 
+import httpx
 import pytest
 
 from examples.disagg import pd_routing
@@ -62,17 +63,18 @@ def test_parse_prom_scalars_means_kv_and_filters_non_finite() -> None:
             'vllm:kv_cache_usage_perc{engine="2"} NaN',
             'vllm:num_requests_running{engine="0"} 3',
             'vllm:num_requests_running{engine="1"} 5',
+            "vllm:num_requests_running 2",
             'vllm:num_requests_running{engine="2"} +Inf',
             'vllm:num_requests_waiting{engine="0"} -Inf',
             'vllm:num_preemptions_total{engine="0"} 1e308',
             'vllm:num_preemptions_total{engine="1"} 1e308',
-            'vllm:malformed{unclosed="1" 99',
-            "vllm:unreadable value_not_a_float",
+            'vllm:num_requests_running{unclosed="1" 99',
+            "vllm:num_requests_running value_not_a_float",
         ]
     )
     row = pd_routing.parse_prom_scalars(text)
     assert row["vllm:kv_cache_usage_perc"] == pytest.approx(0.5)
-    assert row["vllm:num_requests_running"] == pytest.approx(8.0)
+    assert row["vllm:num_requests_running"] == pytest.approx(10.0)
     assert "vllm:num_requests_waiting" not in row
     assert "vllm:num_preemptions_total" not in row
 
@@ -116,6 +118,8 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
         def get(self, url: str) -> _FakeResponse:
             if "db8::1" in url:
                 return _FakeResponse(status_code=503, text="")
+            if "db8::3" in url:
+                raise httpx.ConnectError("connection refused")
             return _FakeResponse(status_code=200, text=sample)
 
     with (
@@ -125,7 +129,11 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
         caplog.at_level(logging.WARNING),
     ):
         rows = pd_routing.scrape_pool_metrics(
-            ["http://[2001:db8::1]:8400", "http://[2001:db8::2]:8400"],
+            [
+                "http://[2001:db8::1]:8400",
+                "http://[2001:db8::2]:8400",
+                "http://[2001:db8::3]:8400",
+            ],
             "prefill",
             timeout_s=2.0,
         )
@@ -134,19 +142,30 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
     idx, metrics = rows[0]
     assert idx == 1
     assert metrics["hit_rate_pct"] == pytest.approx(50.0)
+    assert any("HTTP 503" in rec.message for rec in caplog.records)
+    assert any("scrape failed" in rec.message for rec in caplog.records)
 
     fake_client = _FakeSyncClient()
-    with caplog.at_level(logging.WARNING):
+    with (
+        mock.patch.object(
+            pd_routing.concurrent_futures,
+            "ThreadPoolExecutor",
+            wraps=concurrent_futures.ThreadPoolExecutor,
+        ) as mock_tpe,
+        caplog.at_level(logging.WARNING),
+    ):
         conc_rows = pd_routing.scrape_pool_metrics(
             ["http://[2001:db8::1]:8400", "http://[2001:db8::2]:8400"],
             "decode",
             client=fake_client,
             concurrent=True,
         )
+    mock_tpe.assert_called_once_with(max_workers=2)
     assert len(conc_rows) == 1
     assert conc_rows[0][0] == 1
     with (
         concurrent_futures.ThreadPoolExecutor(max_workers=2) as pool,
+        mock.patch.object(pool, "submit", wraps=pool.submit) as mock_submit,
         mock.patch.object(
             pd_routing.concurrent_futures,
             "ThreadPoolExecutor",
@@ -161,6 +180,7 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
             concurrent=True,
             executor=pool,
         )
+    assert mock_submit.call_count == 2
     assert len(reused_rows) == 1
     assert reused_rows[0][0] == 1
     assert pd_routing.scrape_pool_metrics([], "decode") == []
@@ -177,36 +197,37 @@ def test_pool_load_state_update_indexed_and_freshness() -> None:
         True,
         True,
     ]
-    state.update(
-        [{"vllm:kv_cache_usage_perc": 0.2}, {"vllm:kv_cache_usage_perc": 0.8}],
-        [{"vllm:kv_cache_usage_perc": 0.1}, {"vllm:kv_cache_usage_perc": 0.5}],
+    state.update_indexed(
+        [
+            (0, {"vllm:kv_cache_usage_perc": 0.2}),
+            (1, {"vllm:kv_cache_usage_perc": 0.8}),
+        ],
+        [
+            (0, {"vllm:kv_cache_usage_perc": 0.1}),
+            (1, {"vllm:kv_cache_usage_perc": 0.5}),
+        ],
         now=10.0,
     )
-    # Length-mismatched full update is ignored while indexed update refreshes
-    # only the scraped replica.
-    state.update([{"vllm:kv_cache_usage_perc": 0.99}], [], now=12.0)
+    # Indexed update refreshes only the scraped replica while ignoring out-of-range
+    # indices.
     state.update_indexed(
         [(1, {"vllm:kv_cache_usage_perc": 0.35})],
         [(0, {"vllm:kv_cache_usage_perc": 0.45}), (99, {"ignored": 1.0})],
         now=14.0,
     )
-    assert state.prefill_snapshot() == [
-        {"vllm:kv_cache_usage_perc": 0.2},
-        {"vllm:kv_cache_usage_perc": 0.35},
-    ]
-    assert state.decode_snapshot() == [
-        {"vllm:kv_cache_usage_perc": 0.45},
-        {"vllm:kv_cache_usage_perc": 0.5},
-    ]
     p_fresh = state.prefill_snapshot_with_freshness(now=16.0)
     d_fresh = state.decode_snapshot_with_freshness(now=16.0)
-    assert [stale for stale, _ in p_fresh] == [True, False]
-    assert [stale for stale, _ in d_fresh] == [False, True]
+    assert p_fresh == [
+        (True, {"vllm:kv_cache_usage_perc": 0.2}),
+        (False, {"vllm:kv_cache_usage_perc": 0.35}),
+    ]
+    assert d_fresh == [
+        (False, {"vllm:kv_cache_usage_perc": 0.45}),
+        (True, {"vllm:kv_cache_usage_perc": 0.5}),
+    ]
 
 
-def test_start_load_poller_updates_state_and_gates_by_consumer_need(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_start_load_poller_gating() -> None:
     assert (
         pd_routing.start_load_poller_if_needed(
             ["http://p0:8400", "http://p1:8400"],
@@ -246,12 +267,77 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need(
             poll_s=0.0,
         )
 
+
+@pytest.mark.parametrize(
+    (
+        "prefill_urls",
+        "decode_urls",
+        "prefill_routing",
+        "decode_routing",
+        "expected_label",
+        "unexpected_label",
+    ),
+    [
+        (
+            ["http://p0:8400"],
+            ["http://d0:9400", "http://d1:9400"],
+            "round_robin",
+            "kv_aware",
+            "decode",
+            "prefill",
+        ),
+        (
+            ["http://p0:8400", "http://p1:8400"],
+            ["http://d0:9400", "http://d1:9400"],
+            "sticky",
+            "round_robin",
+            "prefill",
+            "decode",
+        ),
+    ],
+)
+def test_start_load_poller_updates_state_and_gates_by_consumer_need(
+    caplog: pytest.LogCaptureFixture,
+    prefill_urls: list[str],
+    decode_urls: list[str],
+    prefill_routing: str,
+    decode_routing: str,
+    expected_label: str,
+    unexpected_label: str,
+) -> None:
     polled = threading.Event()
     scraped_labels: list[str] = []
     seen_executors: list[object] = []
-    decode_ticks = 0
+    scrape_ticks = 0
+    tick_lock = threading.Lock()
+    sample = _sample_prom(
+        running=1,
+        waiting=0,
+        kv_perc=0.25,
+        prefix_hits=0,
+        prefix_queries=0,
+        preemptions=0,
+    )
 
-    def _fake_scrape(
+    class _FakePollerClient:
+        def __enter__(self) -> "_FakePollerClient":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def get(self, url: str) -> _FakeResponse:
+            del url
+            with tick_lock:
+                tick = scrape_ticks
+            if tick == 1:
+                raise httpx.ConnectError("transient poll failure")
+            return _FakeResponse(status_code=200, text=sample)
+
+    orig_scrape = pd_routing.scrape_pool_metrics
+    orig_update = pd_routing.PoolLoadState.update_indexed
+
+    def _wrapped_scrape(
         urls,
         label,
         *,
@@ -260,29 +346,44 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need(
         concurrent=False,
         executor=None,
     ):
-        nonlocal decode_ticks
-        del urls, timeout_s, client
+        nonlocal scrape_ticks
         assert concurrent is True
         assert isinstance(executor, concurrent_futures.Executor)
+        with tick_lock:
+            scrape_ticks += 1
         seen_executors.append(executor)
         scraped_labels.append(label)
-        if label == "decode":
-            decode_ticks += 1
-            if decode_ticks == 1:
-                raise RuntimeError("transient poll failure")
-            polled.set()
-            return [(0, {"vllm:kv_cache_usage_perc": 0.25})]
-        return [(0, {"vllm:kv_cache_usage_perc": 0.65})]
+        return orig_scrape(
+            urls,
+            label,
+            timeout_s=timeout_s,
+            client=client,
+            concurrent=concurrent,
+            executor=executor,
+        )
+
+    def _wrapped_update(self, prefill_rows, decode_rows, *, now=None):
+        orig_update(self, prefill_rows, decode_rows, now=now)
+        polled.set()
 
     with (
-        mock.patch.object(pd_routing, "scrape_pool_metrics", side_effect=_fake_scrape),
+        mock.patch.object(pd_routing.httpx, "Client", return_value=_FakePollerClient()),
+        mock.patch.object(
+            pd_routing, "scrape_pool_metrics", side_effect=_wrapped_scrape
+        ),
+        mock.patch.object(
+            pd_routing.PoolLoadState,
+            "update_indexed",
+            autospec=True,
+            side_effect=_wrapped_update,
+        ),
         caplog.at_level(logging.WARNING),
     ):
         res = pd_routing.start_load_poller_if_needed(
-            ["http://p0:8400"],
-            ["http://d0:9400", "http://d1:9400"],
-            prefill_routing="round_robin",
-            decode_routing="kv_aware",
+            prefill_urls,
+            decode_urls,
+            prefill_routing=prefill_routing,
+            decode_routing=decode_routing,
             poll_s=0.05,
         )
         assert res is not None
@@ -295,10 +396,15 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need(
     assert not thread.is_alive()
     assert len(seen_executors) >= 2
     assert len({id(e) for e in seen_executors}) == 1
-    assert any("poller tick failed" in rec.message for rec in caplog.records)
-    assert "prefill" not in scraped_labels
-    assert "decode" in scraped_labels
-    assert load_state.decode_snapshot()[0] == {"vllm:kv_cache_usage_perc": 0.25}
+    assert any("scrape failed" in rec.message for rec in caplog.records)
+    assert unexpected_label not in scraped_labels
+    assert expected_label in scraped_labels
+    if expected_label == "decode":
+        snap = load_state.decode_snapshot_with_freshness()
+    else:
+        snap = load_state.prefill_snapshot_with_freshness()
+    assert snap[0][0] is False
+    assert snap[0][1]["vllm:kv_cache_usage_perc"] == pytest.approx(0.25)
 
 
 def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
@@ -316,11 +422,11 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     assert router.acquire(now=2.1) == 0
     router.release(0)
 
-    state.update(
-        [{}],
+    state.update_indexed(
+        [],
         [
-            {"vllm:kv_cache_usage_perc": 0.52, "vllm:num_requests_running": 1},
-            {"vllm:kv_cache_usage_perc": 0.12, "vllm:num_requests_running": 5},
+            (0, {"vllm:kv_cache_usage_perc": 0.52, "vllm:num_requests_running": 1}),
+            (1, {"vllm:kv_cache_usage_perc": 0.12, "vllm:num_requests_running": 5}),
         ],
         now=10.0,
     )
@@ -328,12 +434,13 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     # running count.
     assert router.acquire(now=11.0) == 1
 
-    # Equal KV bucket: instant inflight breaks ties without herding.
-    state.update(
-        [{}],
+    # Equal 5% KV bucket (both in bucket 4): instant inflight breaks ties even
+    # when D0 has slightly higher raw KV (0.24 vs 0.21).
+    state.update_indexed(
+        [],
         [
-            {"vllm:kv_cache_usage_perc": 0.21, "vllm:num_requests_running": 2},
-            {"vllm:kv_cache_usage_perc": 0.24, "vllm:num_requests_running": 2},
+            (0, {"vllm:kv_cache_usage_perc": 0.24, "vllm:num_requests_running": 2}),
+            (1, {"vllm:kv_cache_usage_perc": 0.21, "vllm:num_requests_running": 2}),
         ],
         now=11.0,
     )
@@ -345,11 +452,11 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
 
     # Burst across a 5% KV bucket boundary (0.19 vs 0.20) spreads via
     # 0.02 * pending inflight instead of herding 100% onto D1.
-    state.update(
-        [{}],
+    state.update_indexed(
+        [],
         [
-            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_running": 0},
-            {"vllm:kv_cache_usage_perc": 0.19, "vllm:num_requests_running": 0},
+            (0, {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_running": 0}),
+            (1, {"vllm:kv_cache_usage_perc": 0.19, "vllm:num_requests_running": 0}),
         ],
         now=12.0,
     )
@@ -365,17 +472,23 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     router.release(0)
 
     # Non-finite / overflowable / negative metrics do not crash routing.
-    state.update(
-        [{}],
+    state.update_indexed(
+        [],
         [
-            {
-                "vllm:kv_cache_usage_perc": 1e308,
-                "vllm:num_requests_running": float("nan"),
-            },
-            {
-                "vllm:kv_cache_usage_perc": float("nan"),
-                "vllm:num_requests_running": -5.0,
-            },
+            (
+                0,
+                {
+                    "vllm:kv_cache_usage_perc": 1e308,
+                    "vllm:num_requests_running": float("nan"),
+                },
+            ),
+            (
+                1,
+                {
+                    "vllm:kv_cache_usage_perc": float("nan"),
+                    "vllm:num_requests_running": -5.0,
+                },
+            ),
         ],
         now=21.0,
     )
@@ -388,11 +501,11 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     # When all decoders are stale, ignore stale KV values and balance by local
     # inflight/dispatched instead of starving the historically high-KV replica.
     all_stale_state = pd_routing.PoolLoadState(1, 2, stale_after_s=5.0)
-    all_stale_state.update(
-        [{}],
+    all_stale_state.update_indexed(
+        [],
         [
-            {"vllm:kv_cache_usage_perc": 0.85, "vllm:num_requests_running": 8},
-            {"vllm:kv_cache_usage_perc": 0.05, "vllm:num_requests_running": 0},
+            (0, {"vllm:kv_cache_usage_perc": 0.85, "vllm:num_requests_running": 8}),
+            (1, {"vllm:kv_cache_usage_perc": 0.05, "vllm:num_requests_running": 0}),
         ],
         now=10.0,
     )
@@ -404,8 +517,8 @@ def test_kv_aware_decode_router_buckets_anti_herding_and_staleness() -> None:
     assert stale_picks.count(1) == 2
 
 
-def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
-    key_t1 = pd_routing.extract_sticky_key(
+def test_sticky_key_streaming_hash_and_surrogates() -> None:
+    key_t1 = pd_routing.hash_sticky_key(
         {
             "messages": [
                 {"role": "system", "content": "sys prompt"},
@@ -413,7 +526,7 @@ def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
             ]
         }
     )
-    key_t2 = pd_routing.extract_sticky_key(
+    key_t2 = pd_routing.hash_sticky_key(
         {
             "messages": [
                 {"role": "system", "content": "sys prompt"},
@@ -423,32 +536,39 @@ def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
             ]
         }
     )
+    assert key_t1 is not None
     assert key_t1 == key_t2
+    assert key_t1 == hashlib.sha256(b"sys prompt\n---\nturn 1").hexdigest()
 
-    capped = pd_routing.content_to_text(
-        [{"type": "text", "text": "x" * 5000}] * 10, max_chars=128
-    )
-    assert len(capped) == 128
+    # Non-text parts (e.g. image_url) are ignored while text parts are hashed.
     assert (
-        pd_routing.content_to_text(
-            [
-                {"type": "image_url", "nested": {"big": [1, 2, 3]}},
-                {"type": "text", "text": "ok"},
-            ]
+        pd_routing.hash_sticky_key(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "nested": {"big": [1, 2, 3]}},
+                            {"type": "text", "text": "ok"},
+                        ],
+                    }
+                ]
+            }
         )
-        == "ok"
+        == hashlib.sha256(b"\n---\nok").hexdigest()
     )
-    assert pd_routing.content_to_text({"nested": 1}) == ""
     assert (
-        pd_routing.extract_sticky_key({"prompt": "completion prompt"})
-        == "completion prompt"
+        pd_routing.hash_sticky_key(
+            {"messages": [{"role": "user", "content": {"nested": 1}}]}
+        )
+        is None
     )
 
     # Scanning stops at _MAX_STICKY_MESSAGES so late user messages are bounded.
     long_msgs = [{"role": "assistant", "content": "a"}] * 100 + [
         {"role": "user", "content": "late"}
     ]
-    assert pd_routing.extract_sticky_key({"messages": long_msgs}) == ""
+    assert pd_routing.hash_sticky_key({"messages": long_msgs}) is None
 
     # Long prompts spanning multiple 64 KiB streaming chunks match exact SHA-256.
     long_sys = "S" * 70000
@@ -460,13 +580,17 @@ def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
         ]
     }
     expected_digest = hashlib.sha256(
-        pd_routing.extract_sticky_key(long_payload).encode("utf-8")
+        f"{long_sys}\n---\n{long_user}".encode()
     ).hexdigest()
     assert pd_routing.hash_sticky_key(long_payload) == expected_digest
-    assert (
-        pd_routing.hash_sticky_key({"prompt": "completion prompt"})
-        == hashlib.sha256(b"completion prompt").hexdigest()
-    )
+
+    # /v1/completions hashes exact string prompts (distinct turn strings differ)
+    # and returns None for token-ID list[int] prompts.
+    c1 = pd_routing.hash_sticky_key({"prompt": "completion prompt"})
+    c2 = pd_routing.hash_sticky_key({"prompt": "completion prompt turn 2"})
+    assert c1 == hashlib.sha256(b"completion prompt").hexdigest()
+    assert c2 is not None and c2 != c1
+    assert pd_routing.hash_sticky_key({"prompt": [1, 2, 3]}) is None
     assert (
         pd_routing.hash_sticky_key({"messages": [{"role": "user", "content": "---"}]})
         is None
@@ -475,18 +599,22 @@ def test_sticky_key_extraction_streaming_hash_and_surrogates() -> None:
 
     # Lone UTF-16 surrogates hash cleanly via errors='replace'.
     surrogate_hash = pd_routing.hash_sticky_key({"prompt": "prefix-\ud800-suffix"})
-    assert surrogate_hash is not None
-    assert len(surrogate_hash) == 64
+    assert (
+        surrogate_hash
+        == hashlib.sha256(
+            "prefix-\ud800-suffix".encode("utf-8", errors="replace")
+        ).hexdigest()
+    )
 
 
 def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     state = pd_routing.PoolLoadState(2, 1, stale_after_s=1000.0)
-    state.update(
+    state.update_indexed(
         [
-            {"vllm:kv_cache_usage_perc": 0.75, "vllm:num_requests_waiting": 0},
-            {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 2},
+            (0, {"vllm:kv_cache_usage_perc": 0.75, "vllm:num_requests_waiting": 0}),
+            (1, {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 2}),
         ],
-        [{}],
+        [],
         now=100.0,
     )
     router = pd_routing.StickyPrefillRouter(
@@ -495,12 +623,12 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     # P0 is above 0.70 KV pressure threshold, so new session picks P1.
     assert router.acquire("sess_a", now=100.0) == 1
     # Existing session stays sticky to P1 even if P0 cools down.
-    state.update(
+    state.update_indexed(
         [
-            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
-            {"vllm:kv_cache_usage_perc": 0.80, "vllm:num_requests_waiting": 5},
+            (0, {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0}),
+            (1, {"vllm:kv_cache_usage_perc": 0.80, "vllm:num_requests_waiting": 5}),
         ],
-        [{}],
+        [],
         now=101.0,
     )
     assert router.acquire("sess_a", now=101.0) == 1
@@ -514,12 +642,12 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     # Release both; after TTL passes, idle sessions are evicted on next acquire.
     router.release("sess_a", 1, now=201.0)
     router.release("sess_b", 0, now=201.0)
-    state.update(
+    state.update_indexed(
         [
-            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 3},
-            {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 0},
+            (0, {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 3}),
+            (1, {"vllm:kv_cache_usage_perc": 0.20, "vllm:num_requests_waiting": 0}),
         ],
-        [{}],
+        [],
         now=250.0,
     )
     assert router.acquire("sess_c", now=250.0) == 1
@@ -550,12 +678,12 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     # Pool-wide staleness ignores stale KV pressure (>0.70) and balances new
     # sessions by local inflight/active_sessions.
     all_stale_p = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0)
-    all_stale_p.update(
+    all_stale_p.update_indexed(
         [
-            {"vllm:kv_cache_usage_perc": 0.90, "vllm:num_requests_waiting": 10},
-            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
+            (0, {"vllm:kv_cache_usage_perc": 0.90, "vllm:num_requests_waiting": 10}),
+            (1, {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0}),
         ],
-        [{}],
+        [],
         now=10.0,
     )
     all_stale_router = pd_routing.StickyPrefillRouter(2, load_state=all_stale_p)
@@ -563,24 +691,25 @@ def test_sticky_prefill_router_kv_pressure_queue_ttl_stale_and_lru() -> None:
     assert p_picks.count(0) == 2
     assert p_picks.count(1) == 2
 
-    # route() wrapper balances new keys and preserves existing affinity.
-    counts = {0: 0, 1: 0}
-    lock = threading.Lock()
+    # acquire/release balances new keys and preserves existing affinity.
     simple_router = pd_routing.StickyPrefillRouter(2, max_entries=4)
-    a = simple_router.route("k_a", counts, lock)
-    b = simple_router.route("k_b", counts, lock)
+    a = simple_router.acquire("k_a")
+    simple_router.release("k_a", a)
+    b = simple_router.acquire("k_b")
+    simple_router.release("k_b", b)
     assert {a, b} == {0, 1}
-    assert simple_router.route("k_a", counts, lock) == a
+    assert simple_router.acquire("k_a") == a
+    simple_router.release("k_a", a)
 
 
 def test_sticky_prefill_router_stale_failover_and_inflight_eviction() -> None:
     state = pd_routing.PoolLoadState(2, 1, stale_after_s=5.0)
-    state.update(
+    state.update_indexed(
         [
-            {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0},
-            {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 0},
+            (0, {"vllm:kv_cache_usage_perc": 0.10, "vllm:num_requests_waiting": 0}),
+            (1, {"vllm:kv_cache_usage_perc": 0.30, "vllm:num_requests_waiting": 0}),
         ],
-        [{}],
+        [],
         now=100.0,
     )
     router = pd_routing.StickyPrefillRouter(2, ttl_s=1800.0, load_state=state)
