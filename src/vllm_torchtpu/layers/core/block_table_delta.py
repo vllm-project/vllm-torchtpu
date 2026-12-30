@@ -364,18 +364,18 @@ class BlockTableDeltaStager:
                 narrow = min(active_cols, st.active_cols)
                 stale |= np.maximum(nblocks[:common], st.nblocks[:common]) > narrow
             app_rows = np.flatnonzero(stale & ~rewritten).tolist()
-            if full_rows.size:
+            width = max(active_cols, st.active_cols)
+            for row in full_rows.tolist():
                 # Rows rewritten in place, or entering / leaving the live range:
-                # compare their whole active width against the mirror.
-                width = max(active_cols, st.active_cols)
-                expected = np.zeros((full_rows.size, width), dtype=np.int32)
-                live = full_rows < num_reqs
-                expected[live, :active_cols] = source[full_rows[live], :active_cols]
-                r, c = np.nonzero(expected != mirror[full_rows, :width])
-                rows = full_rows[r]
-                new = expected[r, c]
-                mirror[rows, c] = new
-                runs.append((st.offset + rows * tnb + c, new))
+                # compare their whole active width against the mirror. Row by
+                # row: numpy's nonzero takes 3 to 12 times as long in 2-D.
+                expected = np.zeros(width, dtype=np.int32)
+                if row < num_reqs:
+                    expected[:active_cols] = source[row, :active_cols]
+                cols = np.flatnonzero(expected != mirror[row, :width])
+                new = expected[cols]
+                mirror[row, cols] = new
+                runs.append((st.offset + row * tnb + cols, new))
                 count += new.size
             for row in app_rows:
                 # Append-only since the snapshot: only the columns between what
