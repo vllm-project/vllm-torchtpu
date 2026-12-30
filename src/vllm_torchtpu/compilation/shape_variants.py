@@ -279,9 +279,11 @@ def _symint_bucket_plan(
     old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
     if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
         return None
-    new_by_key = {new_srcs[i]: i for i in new_ints}
-    if len(new_by_key) != len(new_ints):
-        return None
+    # A key can repeat, as in symint_permutation. Such placeholders carry the
+    # same value, so any of them serves.
+    new_by_key: dict[Any, int] = {}
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], n)
     plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         plan[o] = (True, n)

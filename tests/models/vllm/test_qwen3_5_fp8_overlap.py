@@ -1238,12 +1238,8 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
         captured.append((gm, split_gm, outputs))
         return gm
 
-    # Compiled as serving compiles it, forward with (3, N) positions. Dynamo
-    # names each token symbol after its argument, and the names decide which
-    # symbol survives unification. Serving keeps the positions symbol. Only
-    # the trace above the threshold runs the layer-0 check, so the two traces
-    # first use that symbol at different layers and the hand-over has to
-    # match it by source.
+    # The positions symbol survives unification, and only the trace above
+    # the threshold runs the layer-0 check.
     compiled = torch.compile(
         model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
