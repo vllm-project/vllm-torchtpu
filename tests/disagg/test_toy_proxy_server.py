@@ -15,6 +15,7 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import threading
 from pathlib import Path
 from unittest import mock
@@ -211,7 +212,10 @@ def test_send_request_to_prefill_strips_min_tokens_and_stream_options() -> None:
     assert caller_req["stream_options"] == {"include_usage": True}
 
 
-def test_decode_router_supports_kv_aware_mode() -> None:
+def test_decode_router_supports_kv_aware_mode_and_logs(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     state = pd_routing.PoolLoadState(1, 2, stale_after_s=10.0)
     state.update_indexed(
         [],
@@ -219,26 +223,92 @@ def test_decode_router_supports_kv_aware_mode() -> None:
             (0, {"vllm:kv_cache_usage_perc": 0.60, "vllm:num_requests_running": 1}),
             (1, {"vllm:kv_cache_usage_perc": 0.15, "vllm:num_requests_running": 3}),
         ],
+        now=10.0,
     )
     router = _toy_proxy_server._DecodeRouter(
-        2, "kv_aware", log_interval_s=0.0, load_state=state
+        2, "kv_aware", log_interval_s=5.0, load_state=state
     )
     assert router.policy == "kv_aware"
-    idx = router.acquire()
+    router._next_log = 0.0
+    with caplog.at_level(logging.INFO):
+        idx = router.acquire(now=10.0)
     assert idx == 1
     assert router.inflight == [0, 1]
     assert router.dispatched == [0, 1]
+    captured = capsys.readouterr()
+    assert "PERF PROXY decode_routing policy=kv_aware" in captured.out
+    assert any(
+        "PERF PROXY decode_routing policy=kv_aware" in rec.message
+        for rec in caplog.records
+    )
     router.release(idx)
     assert router.inflight == [0, 0]
+
+
+def test_proxy_handles_minimal_app_state_without_prefill_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Mirrors PR #4248's test setup that mutates app.state without setting
+    # prefill_router or prefill_routing.
+    app_obj = _toy_proxy_server.app
+    monkeypatch.setattr(
+        app_obj,
+        "state",
+        type(app_obj.state)(dict(app_obj.state._state)),
+    )
+    assert app_obj.state.prefill_router is None
+
+    def _prefill_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"kv_transfer_params": {"uuid": "kv-0"}})
+
+    def _decode_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={"id": "cmpl-0", "choices": [{"text": "ok"}]},
+        )
+
+    async def _exercise() -> None:
+        p_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_prefill_handler), base_url="http://prefill"
+        )
+        d_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_decode_handler), base_url="http://decode"
+        )
+        app_obj.state.prefill_clients = [
+            {"id": 0, "host": "prefill", "port": 8400, "client": p_client}
+        ]
+        app_obj.state.decode_clients = [
+            {"id": 0, "host": "decode", "port": 9400, "client": d_client}
+        ]
+        app_obj.state.prefill_iterator = iter([0])
+        app_obj.state.decode_router = _toy_proxy_server._DecodeRouter(
+            1, "round_robin", log_interval_s=0.0
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_obj), base_url="http://proxy"
+            ) as client:
+                resp = await client.post(
+                    "/v1/completions",
+                    json={"model": "m", "prompt": "hi", "max_tokens": 4},
+                )
+                assert resp.status_code == 200
+        finally:
+            await p_client.aclose()
+            await d_client.aclose()
+
+    asyncio.run(_exercise())
 
 
 def test_proxy_sticky_prefill_kv_decode_and_error_release(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        _toy_proxy_server.app.state,
-        "_state",
-        dict(_toy_proxy_server.app.state._state),
+        _toy_proxy_server.app,
+        "state",
+        type(_toy_proxy_server.app.state)(dict(_toy_proxy_server.app.state._state)),
     )
     prefill_calls: list[tuple[int, dict]] = []
     decode_calls: list[tuple[int, dict]] = []
@@ -346,7 +416,8 @@ def test_proxy_sticky_prefill_kv_decode_and_error_release(
                 r1 = await client.post("/v1/chat/completions", json=turn1)
                 assert r1.status_code == 200
 
-                # P0 cools down, but turn 2 stays sticky to P1.
+                # P0 cools down, but turn 2 stays sticky to P1 while below
+                # pressure/queue thresholds.
                 load_state.update_indexed(
                     [
                         (
@@ -359,8 +430,8 @@ def test_proxy_sticky_prefill_kv_decode_and_error_release(
                         (
                             1,
                             {
-                                "vllm:kv_cache_usage_perc": 0.85,
-                                "vllm:num_requests_waiting": 4,
+                                "vllm:kv_cache_usage_perc": 0.50,
+                                "vllm:num_requests_waiting": 1,
                             },
                         ),
                     ],
@@ -503,9 +574,9 @@ def test_lifespan_starts_and_stops_poller_when_needed(
     expect_sticky_router: bool,
 ) -> None:
     monkeypatch.setattr(
-        _toy_proxy_server.app.state,
-        "_state",
-        dict(_toy_proxy_server.app.state._state),
+        _toy_proxy_server.app,
+        "state",
+        type(_toy_proxy_server.app.state)(dict(_toy_proxy_server.app.state._state)),
     )
     polled = threading.Event()
     started_threads: list[threading.Thread] = []
@@ -514,12 +585,10 @@ def test_lifespan_starts_and_stops_poller_when_needed(
         urls,
         label,
         *,
-        timeout_s=10.0,
-        client=None,
-        concurrent=False,
-        executor=None,
+        client,
+        executor,
     ):
-        del urls, timeout_s, client, concurrent, executor
+        del urls, client, executor
         if label == expected_label:
             polled.set()
             return [(0, {"vllm:kv_cache_usage_perc": 0.2})]

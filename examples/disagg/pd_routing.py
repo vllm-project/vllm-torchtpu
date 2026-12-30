@@ -27,13 +27,14 @@ from concurrent import futures as concurrent_futures
 from typing import Any
 
 import httpx
+from prometheus_client.parser import text_string_to_metric_families
 
 logger = logging.getLogger(__name__)
 
-METRICS_SCRAPE_TIMEOUT_S = 10.0
 MAX_STICKY_ENTRIES = 65536
 DEFAULT_STICKY_SESSION_TTL_S = 1800.0
 DEFAULT_KV_PRESSURE_THRESHOLD = 0.70
+DEFAULT_QUEUE_DEPTH_THRESHOLD = 4
 DEFAULT_LOAD_STALE_S = 10.0
 
 _DECODE_PENDING_KV_WEIGHT = 0.02
@@ -41,7 +42,6 @@ _HASH_CHUNK_CHARS = 65536
 _MAX_STICKY_MESSAGES = 64
 _MAX_CONTENT_PARTS = 64
 
-_PROM_METRIC_NAME_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(.*)$")
 _NON_DELIM_RE = re.compile(r"[^-\n ]")
 _SUM_METRIC_TARGETS: frozenset[str] = frozenset(
     {
@@ -52,62 +52,20 @@ _SUM_METRIC_TARGETS: frozenset[str] = frozenset(
 _MEAN_METRIC_TARGETS: frozenset[str] = frozenset({"vllm:kv_cache_usage_perc"})
 
 
-def _split_prom_sample(line: str) -> tuple[str, float] | None:
-    """Parse ``metric{labels} value`` handling quoted braces inside labels."""
-    match = _PROM_METRIC_NAME_RE.match(line)
-    if not match:
-        return None
-    name, rest = match.group(1), match.group(2)
-    if rest.startswith("{"):
-        in_quote = False
-        escaped = False
-        close_idx = -1
-        for i in range(1, len(rest)):
-            ch = rest[i]
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\" and in_quote:
-                escaped = True
-                continue
-            if ch == '"':
-                in_quote = not in_quote
-                continue
-            if ch == "}" and not in_quote:
-                close_idx = i
-                break
-        if close_idx == -1:
-            return None
-        rest = rest[close_idx + 1 :]
-    if not rest or not rest[0].isspace():
-        return None
-    tokens = rest.split()
-    if not tokens:
-        return None
-    try:
-        val = float(tokens[0])
-    except ValueError:
-        return None
-    return (name, val) if math.isfinite(val) else None
-
-
 def parse_prom_scalars(text: str) -> dict[str, float]:
     """Aggregate key vLLM Prometheus metrics (mean for ratio gauges)."""
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parsed = _split_prom_sample(stripped)
-        if parsed is None:
-            continue
-        name, val = parsed
-        if name in _SUM_METRIC_TARGETS:
-            sums[name] = sums.get(name, 0.0) + val
-        elif name in _MEAN_METRIC_TARGETS:
-            sums[name] = sums.get(name, 0.0) + val
-            counts[name] = counts.get(name, 0) + 1
+    for family in text_string_to_metric_families(text):
+        for sample in family.samples:
+            name, val = sample.name, sample.value
+            if not math.isfinite(val):
+                continue
+            if name in _SUM_METRIC_TARGETS:
+                sums[name] = sums.get(name, 0.0) + val
+            elif name in _MEAN_METRIC_TARGETS:
+                sums[name] = sums.get(name, 0.0) + val
+                counts[name] = counts.get(name, 0) + 1
     for name, cnt in counts.items():
         if cnt > 0:
             sums[name] /= cnt
@@ -148,7 +106,11 @@ def _scrape_one_endpoint(
     if resp.status_code != 200:
         logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
         return None
-    row = parse_prom_scalars(resp.text)
+    try:
+        row = parse_prom_scalars(resp.text)
+    except ValueError as err:
+        logger.warning("%s[%d] /metrics parse failed: %s", label, idx, err)
+        return None
     return idx, row
 
 
@@ -156,47 +118,17 @@ def scrape_pool_metrics(
     urls: Sequence[str],
     label: str,
     *,
-    timeout_s: float = METRICS_SCRAPE_TIMEOUT_S,
-    client: Any = None,
-    concurrent: bool = False,
-    executor: concurrent_futures.Executor | None = None,
+    client: Any,
+    executor: concurrent_futures.Executor,
 ) -> list[tuple[int, dict[str, float]]]:
-    """Synchronously scrape scalar Prometheus summaries for ``urls``."""
+    """Concurrently scrape scalar Prometheus summaries for ``urls``."""
     if not urls:
         return []
-
-    def _collect_concurrent(
-        http_client: Any, pool: concurrent_futures.Executor
-    ) -> list[tuple[int, dict[str, float]]]:
-        futures = [
-            pool.submit(_scrape_one_endpoint, http_client, idx, url, label)
-            for idx, url in enumerate(urls)
-        ]
-        rows: list[tuple[int, dict[str, float]]] = []
-        for fut in futures:
-            item = fut.result()
-            if item is not None:
-                rows.append(item)
-        return rows
-
-    def _run(http_client: Any) -> list[tuple[int, dict[str, float]]]:
-        if concurrent and len(urls) > 1:
-            if executor is not None:
-                return _collect_concurrent(http_client, executor)
-            max_workers = min(8, len(urls))
-            with concurrent_futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                return _collect_concurrent(http_client, pool)
-        rows = []
-        for idx, url in enumerate(urls):
-            item = _scrape_one_endpoint(http_client, idx, url, label)
-            if item is not None:
-                rows.append(item)
-        return rows
-
-    if client is not None:
-        return _run(client)
-    with httpx.Client(timeout=timeout_s, trust_env=False) as owned_client:
-        return _run(owned_client)
+    futs = [
+        executor.submit(_scrape_one_endpoint, client, idx, url, label)
+        for idx, url in enumerate(urls)
+    ]
+    return [item for fut in futs if (item := fut.result()) is not None]
 
 
 def _iter_content_text(content: Any) -> Iterator[str]:
@@ -403,9 +335,7 @@ def start_load_poller(
                         scrape_pool_metrics,
                         p_urls,
                         "prefill",
-                        timeout_s=timeout_s,
                         client=client,
-                        concurrent=True,
                         executor=scrape_pool,
                     )
                     if p_urls
@@ -416,9 +346,7 @@ def start_load_poller(
                         scrape_pool_metrics,
                         d_urls,
                         "decode",
-                        timeout_s=timeout_s,
                         client=client,
-                        concurrent=True,
                         executor=scrape_pool,
                     )
                     if d_urls
@@ -465,77 +393,47 @@ def start_load_poller_if_needed(
 
 
 class KvAwareDecodeRouter:
-    """Thread-safe decoder router balancing live KV buckets and in-flight load."""
+    """Selects the least-loaded healthy decoder using KV and pending inflight."""
 
-    def __init__(
-        self,
-        num_decodes: int,
-        policy: str = "kv_aware",
-        log_interval_s: float = 30.0,
-        load_state: PoolLoadState | None = None,
-    ) -> None:
-        self._lock = threading.Lock()
-        self.policy = policy
-        self.inflight = [0] * max(1, num_decodes)
-        self.dispatched = [0] * max(1, num_decodes)
+    def __init__(self, load_state: PoolLoadState | None = None) -> None:
         self._load_state = load_state
-        self._log_interval_s = log_interval_s
-        self._next_log = time.monotonic() + log_interval_s
 
-    def acquire(self, *, now: float | None = None) -> int:
-        """Select the least-loaded healthy decoder using KV + pending inflight."""
-        n = len(self.inflight)
+    def select(
+        self,
+        inflight: Sequence[int],
+        dispatched: Sequence[int],
+        *,
+        now: float | None = None,
+    ) -> int:
+        """Return the least-loaded decoder index for the given counters."""
+        n = len(inflight)
         if self._load_state is not None:
             snap = self._load_state.decode_snapshot_with_freshness(now=now)
         else:
             snap = [(False, {}) for _ in range(n)]
 
-        log_payload: tuple[list[int], list[int]] | None = None
-        with self._lock:
-
-            def _score(idx: int) -> tuple[int, int, int, float, int, int]:
-                is_stale, metrics = snap[idx] if idx < len(snap) else (False, {})
-                if is_stale:
-                    metrics = {}
-                kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
-                running = _finite_metric(metrics, "vllm:num_requests_running")
-                waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
-                # Add unscraped in-flight requests to the KV bucket score so
-                # bursts spread across replicas before the next /metrics scrape
-                # instead of herding onto one replica across a 5% boundary.
-                pending = max(0.0, float(self.inflight[idx]) - (running + waiting))
-                effective_kv = kv + _DECODE_PENDING_KV_WEIGHT * pending
-                return (
-                    1 if is_stale else 0,
-                    int(effective_kv * 20.0),
-                    self.inflight[idx],
-                    running + waiting,
-                    self.dispatched[idx],
-                    idx,
-                )
-
-            idx = min(range(n), key=_score)
-            self.inflight[idx] += 1
-            self.dispatched[idx] += 1
-            if self._log_interval_s > 0:
-                ts = time.monotonic() if now is None else now
-                if ts >= self._next_log:
-                    self._next_log = ts + self._log_interval_s
-                    log_payload = (list(self.dispatched), list(self.inflight))
-        if log_payload is not None:
-            logger.info(
-                "PERF PROXY decode_routing policy=%s dispatched=%s inflight=%s",
-                self.policy,
-                log_payload[0],
-                log_payload[1],
+        def _score(idx: int) -> tuple[int, int, int, float, int, int]:
+            is_stale, metrics = snap[idx] if idx < len(snap) else (False, {})
+            if is_stale:
+                metrics = {}
+            kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
+            running = _finite_metric(metrics, "vllm:num_requests_running")
+            waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
+            # Add unscraped in-flight requests to the KV bucket score so
+            # bursts spread across replicas before the next /metrics scrape
+            # instead of herding onto one replica across a 5% boundary.
+            pending = max(0.0, float(inflight[idx]) - (running + waiting))
+            effective_kv = kv + _DECODE_PENDING_KV_WEIGHT * pending
+            return (
+                1 if is_stale else 0,
+                int(effective_kv * 20.0),
+                inflight[idx],
+                running + waiting,
+                dispatched[idx],
+                idx,
             )
-        return idx
 
-    def release(self, idx: int) -> None:
-        """Decrement in-flight counter when a decode hop completes."""
-        with self._lock:
-            if 0 <= idx < len(self.inflight):
-                self.inflight[idx] = max(0, self.inflight[idx] - 1)
+        return min(range(n), key=_score)
 
 
 class StickyPrefillRouter:
@@ -553,6 +451,7 @@ class StickyPrefillRouter:
         ttl_s: float = DEFAULT_STICKY_SESSION_TTL_S,
         load_state: PoolLoadState | None = None,
         kv_pressure_threshold: float = DEFAULT_KV_PRESSURE_THRESHOLD,
+        queue_depth_threshold: float = DEFAULT_QUEUE_DEPTH_THRESHOLD,
     ) -> None:
         self._lock = threading.Lock()
         self._num_prefills = max(1, num_prefills)
@@ -560,6 +459,7 @@ class StickyPrefillRouter:
         self._ttl_s = ttl_s
         self._load_state = load_state
         self._kv_pressure_threshold = kv_pressure_threshold
+        self._queue_depth_threshold = queue_depth_threshold
         self._sticky_map: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._idle_since: collections.OrderedDict[str, float] = (
             collections.OrderedDict()
@@ -622,31 +522,38 @@ class StickyPrefillRouter:
             ts = time.monotonic() if now is None else now
             self._evict_expired(ts)
             idx = self._sticky_map.get(key_hash)
-            if (
-                idx is not None
-                and idx < len(snap)
-                and snap[idx][0]
-                and any(
-                    not (i < len(snap) and snap[i][0])
-                    for i in range(self._num_prefills)
+
+            def _status(i: int) -> tuple[bool, bool, float, float]:
+                is_stale, metrics = snap[i] if i < len(snap) else (False, {})
+                if is_stale:
+                    return True, False, 0.0, 0.0
+                kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
+                waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
+                overloaded = (
+                    kv >= self._kv_pressure_threshold
+                    or waiting >= self._queue_depth_threshold
                 )
-            ):
-                self._evict_key(key_hash)
-                idx = None
+                return False, overloaded, kv, waiting
+
+            statuses = [_status(i) for i in range(self._num_prefills)]
+            if idx is not None and idx < len(statuses):
+                is_stale, is_overloaded, _, _ = statuses[idx]
+                should_evict = (is_stale and any(not st[0] for st in statuses)) or (
+                    is_overloaded and any(not st[0] and not st[1] for st in statuses)
+                )
+                if should_evict:
+                    self._evict_key(key_hash)
+                    idx = None
             if idx is not None:
                 self._sticky_map.move_to_end(key_hash)
             else:
                 self._evict_lru_if_full()
 
                 def _score(i: int) -> tuple[int, int, float, int, int, int, int]:
-                    is_stale, metrics = snap[i] if i < len(snap) else (False, {})
-                    if is_stale:
-                        metrics = {}
-                    kv = _finite_metric(metrics, "vllm:kv_cache_usage_perc", hi=1.0)
-                    waiting = _finite_metric(metrics, "vllm:num_requests_waiting")
+                    is_stale, is_overloaded, kv, waiting = statuses[i]
                     return (
                         1 if is_stale else 0,
-                        1 if kv >= self._kv_pressure_threshold else 0,
+                        1 if is_overloaded else 0,
                         waiting + float(self.inflight[i]),
                         int(kv * 20.0),
                         self.active_sessions[i],

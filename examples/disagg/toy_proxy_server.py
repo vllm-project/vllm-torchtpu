@@ -101,8 +101,8 @@ class _DecodeRouter:
 
     round_robin cycles through the instances. least_loaded picks the one with
     the fewest requests in flight through this proxy, ties round robin.
-    kv_aware delegates to ``pd_routing.KvAwareDecodeRouter``, balancing 5% KV
-    cache buckets, unscraped pending inflight requests, and replica freshness.
+    kv_aware delegates index selection to ``pd_routing.KvAwareDecodeRouter``
+    while this class owns all counters, locking, release, and logging.
     """
 
     def __init__(
@@ -113,60 +113,52 @@ class _DecodeRouter:
         load_state: Any = None,
     ):
         self.policy = policy
+        self._lock = threading.Lock()
+        self.inflight = [0] * num_decodes
+        self.dispatched = [0] * num_decodes
         self._kv_router: Any = (
-            pd_routing.KvAwareDecodeRouter(
-                num_decodes,
-                policy,
-                log_interval_s,
-                load_state=load_state,
-            )
+            pd_routing.KvAwareDecodeRouter(load_state=load_state)
             if policy == "kv_aware"
             else None
         )
-        if self._kv_router is not None:
-            self.inflight = self._kv_router.inflight
-            self.dispatched = self._kv_router.dispatched
-        else:
-            self.inflight = [0] * num_decodes
-            self.dispatched = [0] * num_decodes
         self._cycle = itertools.cycle(range(num_decodes))
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
 
-    def acquire(self) -> int:
-        if self._kv_router is not None:
-            return self._kv_router.acquire()
-        if self.policy == "least_loaded":
-            low = min(self.inflight)
-            # Some index holds the minimum, so this stops within one lap.
-            for _ in range(len(self.inflight)):
+    def acquire(self, *, now: float | None = None) -> int:
+        log_payload: tuple[list[int], list[int]] | None = None
+        with self._lock:
+            if self._kv_router is not None:
+                idx = self._kv_router.select(self.inflight, self.dispatched, now=now)
+            elif self.policy == "least_loaded":
+                low = min(self.inflight)
+                # Some index holds the minimum, so this stops within one lap.
+                for _ in range(len(self.inflight)):
+                    idx = next(self._cycle)
+                    if self.inflight[idx] == low:
+                        break
+            else:
                 idx = next(self._cycle)
-                if self.inflight[idx] == low:
-                    break
-        else:
-            idx = next(self._cycle)
-        self.inflight[idx] += 1
-        self.dispatched[idx] += 1
-        self._maybe_log()
+            self.inflight[idx] += 1
+            self.dispatched[idx] += 1
+            if self._log_interval_s > 0:
+                ts = time.monotonic() if now is None else now
+                if ts >= self._next_log:
+                    self._next_log = ts + self._log_interval_s
+                    log_payload = (list(self.dispatched), list(self.inflight))
+        if log_payload is not None:
+            msg = (
+                f"PERF PROXY decode_routing policy={self.policy} "
+                f"dispatched={log_payload[0]} inflight={log_payload[1]}"
+            )
+            print(msg, flush=True)
+            logger.info(msg)
         return idx
 
     def release(self, idx: int) -> None:
-        if self._kv_router is not None:
-            self._kv_router.release(idx)
-            return
-        self.inflight[idx] -= 1
-
-    def _maybe_log(self) -> None:
-        if self._log_interval_s <= 0:
-            return
-        now = time.monotonic()
-        if now >= self._next_log:
-            self._next_log = now + self._log_interval_s
-            print(
-                f"PERF PROXY decode_routing policy={self.policy} "
-                f"dispatched={self.dispatched} inflight={self.inflight}",
-                flush=True,
-            )
+        with self._lock:
+            if 0 <= idx < len(self.inflight):
+                self.inflight[idx] = max(0, self.inflight[idx] - 1)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -451,6 +443,8 @@ async def lifespan(app: FastAPI):
 
 # Update FastAPI app initialization to use lifespan
 app = FastAPI(lifespan=lifespan)
+app.state.prefill_routing = "round_robin"
+app.state.prefill_router = None
 
 
 def parse_args(argv: Sequence[str] | None = None):
