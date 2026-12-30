@@ -941,3 +941,17 @@ def test_static_token_count_lets_compiled_calls_branch():
         assert compiled(x).sum() == 4
     assert compiled(x).sum() == 0
     assert shape_variants.can_branch_on_token_count()  # eagerly
+
+
+def test_static_token_count_nests_and_restores_after_an_error():
+    """An inner `static_token_count` leaves the outer one on, and an error
+    inside turns it off again."""
+    assert not shape_variants._static_token_count
+    with shape_variants.static_token_count():
+        with shape_variants.static_token_count():
+            assert shape_variants._static_token_count
+        assert shape_variants._static_token_count
+    assert not shape_variants._static_token_count
+    with pytest.raises(RuntimeError), shape_variants.static_token_count():
+        raise RuntimeError("inside")
+    assert not shape_variants._static_token_count
