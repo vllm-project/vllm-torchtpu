@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_GDN_PCP_PROJ_TB: int = 0
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -534,6 +535,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Token block of the fused GDN PCP projection (kernels/experimental/gdn_pcp_fused).
+    # 0 (default) keeps two communication chunks. A larger block re-reads the
+    # projection weight fewer times per call; it is used only when it is a
+    # multiple of the communication chunk that divides the rank-local token
+    # count, and any other call falls back to the default.
+    "TPU_GDN_PCP_PROJ_TB": env_nonnegative_int("TPU_GDN_PCP_PROJ_TB", 0),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).

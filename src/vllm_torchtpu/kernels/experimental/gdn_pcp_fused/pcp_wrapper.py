@@ -48,6 +48,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     TPU_TILE_ROWS,
     config,
@@ -60,6 +61,55 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused.projection_scale import (
     normalize_projection_scale,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+@functools.lru_cache(maxsize=None)
+def _log_projection_token_block(
+    requested: int, local_num_tokens: int, comm_chunk_size: int, used: int
+) -> None:
+    """Logs the projection token block once per (request, shape) at trace time."""
+    if used == requested:
+        logger.info(
+            "GDN PCP projection token block %d (local_num_tokens=%d, "
+            "comm_chunk_size=%d)",
+            used,
+            local_num_tokens,
+            comm_chunk_size,
+        )
+    else:
+        logger.warning(
+            "GDN PCP projection token block %d requested but local_num_tokens=%d "
+            "(comm_chunk_size=%d) does not allow it; using %d for this call",
+            requested,
+            local_num_tokens,
+            comm_chunk_size,
+            used,
+        )
+
+
+def _projection_token_block_size(
+    local_num_tokens: int, comm_chunk_size: int, requested: int
+) -> int:
+    """Token block of the fused projection.
+
+    The default is two communication chunks. ``requested`` (TPU_GDN_PCP_PROJ_TB,
+    0 = default) is used only when it is a positive multiple of
+    ``comm_chunk_size`` that divides ``local_num_tokens``; otherwise the call
+    keeps the default, so every serving shape stays valid. A larger block
+    re-reads the projection weight fewer times per call. The result is
+    numerically the same: the activation scale is per token row and the K
+    accumulation does not depend on the token block.
+    """
+    default = 2 * comm_chunk_size
+    if requested <= 0 or requested == default:
+        return default
+    ok = requested % comm_chunk_size == 0 and local_num_tokens % requested == 0
+    used = requested if ok else default
+    _log_projection_token_block(requested, local_num_tokens, comm_chunk_size, used)
+    return used
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1581,8 +1631,11 @@ def fused_qkvz_projection_pcp_gdn(
     local_dim = 2 * shard_key_dim + shard_value_dim
     expected_local_qkv_dim = 2 * full_key_dim + full_value_dim
     # Two communication chunks keep short ragged batches from doing a large
-    # rounded-up projection while still amortizing the projection loop.
-    projection_token_block_size = 2 * comm_chunk_size
+    # rounded-up projection while still amortizing the projection loop;
+    # TPU_GDN_PCP_PROJ_TB can raise it where the local token count allows.
+    projection_token_block_size = _projection_token_block_size(
+        local_num_tokens, comm_chunk_size, envs.TPU_GDN_PCP_PROJ_TB
+    )
     projection_out_block_size = local_dim
     expected_qkvz_dim = expected_local_qkv_dim + full_value_dim
     if hidden_states.ndim != 2 or qkvz_weight.ndim != 2:
