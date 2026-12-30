@@ -696,6 +696,58 @@ def test_replica_parse_rejects_malformed_tables(bad_layers, match):
         expert_placement.parse(table)
 
 
+@pytest.mark.parametrize(
+    "use_ep,ep_size",
+    [
+        (False, 2),
+        (True, 4),
+    ],
+)
+def test_replica_local_num_experts_override_rejects_ep_mismatch(
+    tmp_path, monkeypatch, use_ep, ep_size
+):
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    layer = _Runner("model.layers.3.ffn.experts", rank=0).routed_experts
+    layer.moe_config.moe_parallel_config.use_ep = use_ep
+    layer.moe_config.moe_parallel_config.ep_size = ep_size
+    with pytest.raises(ValueError, match="replica placement is for EP 2"):
+        expert_placement.local_num_experts_override(layer, 4)
+
+
+@pytest.mark.parametrize("with_undersized_weight", [False, True])
+def test_replica_apply_rejects_undersized_or_missing_w13_weight(
+    tmp_path, monkeypatch, with_undersized_weight
+):
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    runner = _Runner("model.layers.3.ffn.experts", rank=0)
+    layer = runner.routed_experts
+    if with_undersized_weight:
+        layer.w13_weight = torch.nn.Parameter(torch.empty(4, 3, 6), requires_grad=False)
+    with pytest.raises(
+        ValueError,
+        match="allocated 4 local experts on rank 0, replica placement needs 5",
+    ):
+        expert_placement.apply(runner)
+
+
 def test_replica_placement_rank1_route_and_gmm_matches_unplaced(tmp_path, monkeypatch):
     """Rank 1 of a replica table gets experts_start = ep_rank * per_rank (5),
     so route() + local GMM matches the unplaced MoE reference."""

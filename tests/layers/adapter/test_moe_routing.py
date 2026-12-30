@@ -189,6 +189,65 @@ def test_router_topk_op_is_registered_at_import():
         assert router_topk._KERNEL_FN.keywords == {"mode": router_topk._ROUTER_TOPK}
 
 
+@pytest.mark.parametrize(
+    "mode, expect_rowmax",
+    [
+        ("rowmax", True),
+        ("rowmax_chunk128", True),
+        ("rowmax_argmax", True),
+        ("rowmax_argmax_rt32", True),
+        ("sort", False),
+    ],
+)
+def test_select_experts_dispatches_rowmax_for_all_v2_modes(
+    monkeypatch, mode, expect_rowmax
+):
+    """Every rowmax* choice uses rowmax_select; only sort uses torch.topk."""
+    torch = pytest.importorskip("torch")
+    calls = []
+    orig = moe_routing.rowmax_select
+
+    def spy(scores, k):
+        calls.append(mode)
+        return orig(scores, k)
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", mode)
+    monkeypatch.setattr(moe_routing, "rowmax_select", spy)
+    hidden = torch.randn(4, 8, dtype=torch.bfloat16)
+    logits = torch.randn(4, 16)
+    moe_routing.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=_routing_layer(topk=2),
+    )
+    assert calls == ([mode] if expect_rowmax else [])
+
+
+def test_build_kernel_fn_forwards_v2_mode_and_keeps_sort_fallback(monkeypatch):
+    """_build_kernel_fn forwards v2 modes to select and keeps sort raw."""
+    from vllm_torchtpu.kernels import router_topk as kernel_mod
+    from vllm_torchtpu.layers.adapter import router_topk as adapter_mod
+
+    seen = []
+
+    def spy_select(scores, topk, *, block_rows=None, mode="rowmax"):
+        seen.append((scores, topk, block_rows, mode))
+        return ("w", "i")
+
+    monkeypatch.setattr(kernel_mod, "select", spy_select)
+    for mode in ("rowmax", "rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"):
+        seen.clear()
+        fn = adapter_mod._build_kernel_fn(mode)
+        assert isinstance(fn, functools.partial)
+        assert fn("scores", 10) == ("w", "i")
+        assert seen == [("scores", 10, None, mode)]
+
+    assert adapter_mod._build_kernel_fn("sort") is adapter_mod.router_topk
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("impl", ["sort", "rowmax"])
 def test_routing_path_compiles_fullgraph(monkeypatch, impl):
