@@ -59,6 +59,13 @@ def static_widths(max_logprobs: int) -> tuple[int, ...]:
     return (small,) if small == large else (small, large)
 
 
+def _plain_step_plan(input_batch: Any) -> StepPlan:
+    max_num = input_batch.max_num_logprobs
+    if max_num is None or max_num < 0:
+        return StepPlan()
+    return StepPlan(max_cols=1 + max_num)
+
+
 def plan_step(
     input_batch: Any,
     max_logprobs: int,
@@ -73,7 +80,7 @@ def plan_step(
     `logprobs=len(logprob_token_ids)`).
     """
     if not has_active(input_batch.logprob_token_ids):
-        return StepPlan()
+        return _plain_step_plan(input_batch)
 
     active_req_ids = input_batch.req_ids[: input_batch.num_reqs]
     max_requested_ids = 0
@@ -90,7 +97,7 @@ def plan_step(
                 non_custom_max_topk = req_lp
 
     if max_requested_ids == 0:
-        return StepPlan()
+        return _plain_step_plan(input_batch)
 
     if max_logprobs < 0 and non_custom_max_topk > 0:
         raise NotImplementedError(
@@ -225,14 +232,19 @@ def gather_chunk_logprobs(
     row_starts: np.ndarray | None = None,
     row_counts: np.ndarray | None = None,
 ) -> LogprobsTensors:
-    """Dispatch a chunk's logprobs to the top-k, token-id, or mixed graph.
+    """Dispatch a chunk's logprobs to the matching compiled graph.
 
-    Chooses `runner.gather_logprobs` (width `1 + max_logprobs`) when `plan.width == 0`,
-    `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k)
-    when `not plan.include_topk`, and `runner.gather_logprobs_with_token_ids`
-    (width `1 + plan.width`) for mixed batches.
+    With `plan.width == 0`, chooses `gather_sampled_token_logprobs`
+    (`max_num_logprobs == 0` and `model_config.max_logprobs > 0`) or
+    `gather_logprobs`; else `gather_logprobs_for_token_ids`
+    (`not plan.include_topk`) or `gather_logprobs_with_token_ids`.
     """
     if plan.width == 0:
+        if (
+            runner.input_batch.max_num_logprobs == 0
+            and runner.model_config.max_logprobs > 0
+        ):
+            return runner.gather_sampled_token_logprobs(logits, sampled_tokens)
         return runner.gather_logprobs(logits, sampled_tokens)
     chunk_req_ids = runner.input_batch.req_ids[cur_start_idx : cur_start_idx + num_reqs]
     target_ids_tpu, valid_mask_tpu, use_custom_tpu = stage_chunk_inputs(
