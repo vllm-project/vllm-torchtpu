@@ -133,7 +133,6 @@ from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing_counts,
     moe_skip_policy,
-    sequence_parallel,
     small_all_reduce_op,
     token_padding,
 )
@@ -10715,7 +10714,6 @@ class TPUModelRunner(GPUModelRunner):
         self,
         num_tokens_padded: int,
         num_valid_tokens: int | None = None,
-        rows_sliced: bool = False,
     ) -> None:
         """Record which of this step's token rows are padding.
 
@@ -10725,11 +10723,6 @@ class TPUModelRunner(GPUModelRunner):
         a sequence-parallel MoE layer selects TP rank r's rows
         [r * n, (r + 1) * n) of the whole mask itself
         (`token_padding._local_padding_mask`).
-
-        `rows_sliced`, whether the step's rows are sliced over TP, does not
-        change what is written, and neither call in this module passes it.
-        It is accepted for callers that state each step's form, such as the
-        MTP drafter of a later change.
         """
         padding_state = getattr(self, "_token_padding_state", None)
         if padding_state is None:
@@ -10786,9 +10779,6 @@ class TPUModelRunner(GPUModelRunner):
         )
         if owned is not None:
             return owned
-        sequence_parallel.set_active(
-            sequence_parallel.step_is_sequence_parallel(positions.shape[-1])
-        )
         hit, out = False, None
         if self._megakernel is not None:
             # A megakernel step returns what the stock model would; both go
