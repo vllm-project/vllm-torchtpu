@@ -638,9 +638,10 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         ),
         num_tokens=(16, 40, 512),
         block_tokens=(None, 8),
+        num_live=(None, 0, 37),
     )
     def test_prepare_gather_indices_match_reference(
-        self, page_size, total_pages, pages_per_seq, num_tokens, block_tokens
+        self, page_size, total_pages, pages_per_seq, num_tokens, block_tokens, num_live
     ):
         """`prepare_gather_indices` rows and counts, bit for bit, incl. the `-1`
         scatter, at any token tile (40 tokens: no 16/32/64 tile divides them)."""
@@ -667,13 +668,17 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             page_size=page_size,
             total_num_pages=total_pages,
             block_tokens=block_tokens,
+            num_live_tokens=None if num_live is None else jnp.int32(num_live),
         )
         np.testing.assert_array_equal(np.asarray(kv_lens), counts)
+        # Rows below the live bound (whole tiles) must match; later ones are
+        # left unwritten.
+        rows = num_tokens if num_live is None else min(num_live, num_tokens)
         np.testing.assert_array_equal(
-            np.asarray(phys),
+            np.asarray(phys)[:rows],
             _reference_physical_indices(
                 topk_idx, page_table, cu_q_lens, page_size, total_pages
-            ),
+            )[:rows],
         )
 
     @parameterized.product(

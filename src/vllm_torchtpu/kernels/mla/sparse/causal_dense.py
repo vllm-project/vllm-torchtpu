@@ -509,3 +509,9 @@ def plan_dense_rows(
     first_row = jnp.where(num_rows > 0, first_row, 0)
     first_bound = jnp.where(num_rows > 0, first_bound + first_row, 0)
     return sparse_end, first_row, num_rows, first_bound
+
+
+def sparse_rows_end(sparse_end: jax.Array, chunk_size: int) -> jax.Array:
+    """One past the last row a sparse chunk of `plan_dense_rows` reads."""
+    chunk_start = jnp.arange(sparse_end.shape[0], dtype=jnp.int32) * chunk_size
+    return jnp.max(jnp.where(sparse_end > chunk_start, sparse_end, 0))

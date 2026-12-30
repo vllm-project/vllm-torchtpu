@@ -77,9 +77,10 @@ def _attend(args, **kwargs):
     )
 
 
-# 15 decodes then a prefill from position 0 (all-keys rows) or from 2600
-# (selected rows only), and two prefills sharing a chunk.
+# A lone prefill, 15 decodes then a prefill from position 0 (all-keys rows)
+# or from 2600 (selected rows only), and two prefills sharing a chunk.
 SEGMENTS = (
+    [(1024, 0)],  # every chunk dense: no sparse row at all
     [(1, 3000)] * 15 + [(1009, 0)],
     [(1, 3000)] * 15 + [(1009, 2600)],
     [(1, 3000)] * 15 + [(500, 0), (509, 1700)],

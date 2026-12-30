@@ -254,8 +254,9 @@ def prepare_capped_window_indices(
     if num_live_tokens is not None:
         if num_chunks != 1:
             raise ValueError("num_live_tokens needs a single chunk")
+        # At least one tile: no empty grid.
         grid_blocks = jnp.clip(
-            (num_live_tokens + block_tokens - 1) // block_tokens, 0, blocks_per_chunk
+            (num_live_tokens + block_tokens - 1) // block_tokens, 1, blocks_per_chunk
         )
     max_num_seqs = cu_q_lens.shape[0] - 1
     pages_per_seq = page_indices.shape[0] // max_num_seqs
@@ -1450,12 +1451,8 @@ def sparse_ragged_paged_attention(
                 )[1],
                 max_keys=masked_dense_max_keys,
             )
-            # The gather reads rows below each chunk's first dense row only.
-            chunk_start = jnp.arange(dense_plan[0].shape[0]) * (
-                gather_and_attention_chunk_size
-            )
-            num_live_tokens = jnp.max(
-                jnp.where(dense_plan[0] > chunk_start, dense_plan[0], 0)
+            num_live_tokens = causal_dense.sparse_rows_end(
+                dense_plan[0], gather_and_attention_chunk_size
             )
         nope_ring = (
             skip_dead_gather_atoms
