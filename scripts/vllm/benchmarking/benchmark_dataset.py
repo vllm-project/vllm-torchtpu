@@ -91,7 +91,7 @@ class BenchmarkDataset(ABC):
         Raises:
             NotImplementedError: If a subclass does not implement this method.
         """
-        # TODO (jenniferzhao): add support for downloading data
+        # TODO: add support for downloading data
         raise NotImplementedError("load_data must be implemented in subclasses.")
 
     @abstractmethod
@@ -329,7 +329,7 @@ class MMLUDataset(BenchmarkDataset):
             completion_ids = tokenizer(completion).input_ids
             prompt_len = len(prompt_ids)
             new_output_len = len(completion_ids) if output_len is None else output_len
-            # TODO @jacobplatin?
+            # TODO: check if sequence length validation should be re-enabled.
             # if not is_valid_sequence(
             #     prompt_len,
             #     new_output_len,

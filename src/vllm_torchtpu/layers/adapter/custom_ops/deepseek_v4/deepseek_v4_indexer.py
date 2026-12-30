@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import torch
 import torch.nn as nn
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4 import attention as dsv4_attention
@@ -37,6 +37,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     get_kv_cache_shape,
     streamindex_topk,
 )
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    config as streamidx_config,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
     VllmDeepseekCompressor,
 )
@@ -44,6 +47,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_pallas_op_mesh,
 )
+from vllm_torchtpu.spec_decode.utils import verify_window_len
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -66,11 +70,14 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     windows and score them in one static query-length pass. Every other
     attention backend reads the same segment as the prefill-only bucket,
     which the ragged-paged-attention kernels skip when no chunk prefill size
-    is set, so the length exists only for models whose ops implement the
-    pass. The runner and both ops call this one function so the gate and the
-    ``+ 1`` cannot drift apart. ``TPU_SPEC_STATIC_VERIFY=0`` turns the pass
-    off (every window stays on the mixed pass); it cannot turn it on for a
-    model whose ops do not implement it.
+    is set, so this length exists only for models whose ops implement the
+    pass. (The runner gives head_dim 64 models the same segment when every
+    attention kernel has a PREFILL stage of 1 + K queries; see
+    ``runner/verify_prefill_stage.py``.) The runner and both ops call this
+    one function so the gate and the ``+ 1`` cannot drift apart.
+    ``TPU_SPEC_STATIC_VERIFY=0`` turns the pass off (every window stays on
+    the mixed pass); it cannot turn it on for a model whose ops do not
+    implement it.
 
     Draft layers are built under a copy of the target's config
     (``DFlashProposer._load_draft_model``) and need the same length: their
@@ -86,7 +93,7 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     hf_config = getattr(model_config, "hf_config", None)
     if getattr(hf_config, "model_type", None) not in STATIC_VERIFY_MODEL_TYPES:
         return None
-    return spec.num_speculative_tokens + 1
+    return verify_window_len(spec)
 
 
 BATCH_AXIS = None
@@ -95,8 +102,7 @@ BATCH_AXIS = None
 # Module-level so `pallas.jax_op` can trace and register it as a torch op.
 def _indexer_jax(
     q: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     indexer_weights: jax.Array,
     cache_kv: jax.Array,
     seq_lens: jax.Array,
@@ -109,6 +115,8 @@ def _indexer_jax(
     softmax_scale: float,
     n_head: int,
     verify_q_len: int | None = None,
+    chunk_tokens: int | None = None,
+    scheduling_group_slot: int | None = None,
 ) -> jax.Array:
     if cache_kv.shape[0] == 0:
         # Profiling-shape trace: the kernel is skipped. Unused inputs stay in
@@ -123,8 +131,7 @@ def _indexer_jax(
 
     def _indexer_local(
         q,
-        positions,
-        cos_sin_cache,
+        cos_sin,
         indexer_weights,
         cache_kv,
         seq_lens,
@@ -136,9 +143,7 @@ def _indexer_jax(
         # Note: vLLM's implementation rounds the scale factors up to the next
         # power of 2, but the plain `abs_max / dtype_max` the kernel returns is
         # sufficient here.
-        q_quant, q_scales = rope_quant(
-            q, positions, cos_sin_cache, quant_dtype=jnp.float8_e4m3fn
-        )
+        q_quant, q_scales = rope_quant(q, cos_sin, quant_dtype=jnp.float8_e4m3fn)
 
         # Fold the query quantization scales into the weights.
         weights = indexer_weights * softmax_scale * (n_head**-0.5) * q_scales
@@ -157,15 +162,17 @@ def _indexer_jax(
             num_kv_pages_per_block=(32, 64, 32),
             num_queries_per_block=(1, 32, 32),
             decode_req_batch_size=4,
-            chunk_tokens=envs.TPU_STREAMIDX_CHUNK_TOKENS,
+            chunk_tokens=chunk_tokens,
             kv_layout=KVLayout.SEQ_ALONG_LANE,
             uniform_q_len=verify_q_len,
+            scheduling_group_slot=streamidx_config.chunked_scheduling_group_slot(
+                scheduling_group_slot, q_quant.shape[0], chunk_tokens
+            ),
         )
 
     return _indexer_local(
         q,
-        positions,
-        cos_sin_cache,
+        cos_sin,
         indexer_weights,
         cache_kv,
         seq_lens,
@@ -217,6 +224,20 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
         # Speculative verify windows all hold K + 1 tokens; the runner puts
         # them in `[distribution[0], distribution[1])`.
         verify_q_len = static_verify_q_len(get_current_vllm_config())
+        # None means unchunked. The kernel falls back to a single unpipelined
+        # pass when the token bucket is not a multiple of the chunk.
+        chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
+        # Unchunked, the CSA layers share one op (below): the kernel has no
+        # scheduling groups, so a layer reusing another's trace is harmless.
+        # Chunked, the pipeline's scheduling group ids are fixed when the op is
+        # traced, so a shared op would put the same groups in every layer and
+        # libtpu rejects the program ("annotation groups with gaps"): each
+        # layer then gets its own op and its own slot.
+        scheduling_group_slot = (
+            None
+            if chunk_tokens is None
+            else streamidx_config.layer_scheduling_group_slot(self.k_cache.prefix)
+        )
 
         wrapped_fn = functools.partial(
             _indexer_jax,
@@ -225,6 +246,8 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             softmax_scale=self.softmax_scale,
             n_head=self.n_head,
             verify_q_len=verify_q_len,
+            chunk_tokens=chunk_tokens,
+            scheduling_group_slot=scheduling_group_slot,
         )
 
         _scale = (
@@ -236,6 +259,8 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             f"pallas::deepseek_v4_indexer_k{self.topk_tokens}"
             f"_c{self.compress_ratio}_h{self.n_head}_s{_scale}"
             f"{'' if verify_q_len is None else f'_vq{verify_q_len}'}"
+            f"{'' if chunk_tokens is None else f'_ct{chunk_tokens}'}"
+            f"{'' if scheduling_group_slot is None else f'_sg{scheduling_group_slot}'}"
         )
         global _indexer_op_cache
         if op_name in _indexer_op_cache:
@@ -250,8 +275,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             mesh=mesh,
             input_partition_specs=(
                 P(attn_data_axis, attn_head_axis, None),  # q
-                P(attn_data_axis),  # positions
-                P(),  # cos_sin_cache
+                P(attn_data_axis, None),  # cos_sin
                 P(attn_data_axis, attn_head_axis),  # indexer_weights
                 P(),  # cache_kv
                 P(batch_axis),  # seq_lens
@@ -315,10 +339,13 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
         idx_q_start_loc = attn_metadata.query_start_loc
         idx_req_dist = attn_metadata.request_distribution
 
+        cos_sin = cast(torch.Tensor, rotary_emb.cos_sin_cache).index_select(
+            0, positions
+        )
+
         return self.indexer_op(
             q,
-            positions,
-            rotary_emb.cos_sin_cache,
+            cos_sin,
             indexer_weights,
             kv_cache,
             idx_seq_lens,

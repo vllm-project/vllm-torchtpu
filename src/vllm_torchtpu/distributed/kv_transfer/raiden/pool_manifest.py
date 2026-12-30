@@ -19,8 +19,8 @@ about the model's hybrid layout is derived HERE, on the vLLM side, from the
 **live materialization** (the typed KV cache tensors bound into the forward
 context plus their kv-cache-group specs) — never from pinned constants.
 
-Binding resolution follows the storage-pointer rule used by the working ZMQ
-transfer path (``_register_named_region``):
+Binding resolution classifies how logical KV caches alias the raw unified
+storage tensors:
 
 - every logical cache shares storage with a raw unified tensor →
   ``aliased_raw``: pools reference the raw storages with interior offsets;
@@ -51,6 +51,8 @@ import dataclasses
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
@@ -1462,14 +1464,15 @@ def _dsv4_row_region(*, row_bytes: int, num_rows: int) -> tuple[RegionSpec, ...]
 def _dsv4_layer_spec(group_spec: Any, layer_name: str) -> Any:
     """The per-layer spec behind a DSv4 cache group.
 
-    The group's spec is a `UniformTypeKVCacheSpecs` wrapper whose `block_size`
-    is the uncompressed page and which has no `tokens_per_state`, so reading
-    role geometry off it reports every layer as an uncompressed HCA page.
-    `TPUModelRunner._per_layer_spec` unwraps the same way before allocating.
+    The group's spec is a `UniformTypeKVCacheSpecs` wrapper. Role geometry
+    (`tokens_per_state`, `num_states`) is defined on its per-layer specs only;
+    the wrapper raises `NotImplementedError` for both. The `_per_layer_spec`
+    closure in `KVCacheManager.initialize_kv_cache`
+    (`runner/kv_cache_manager.py`) unwraps the same way before allocating.
     """
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs is None:
+    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
         return group_spec
+    specs = group_spec.kv_cache_specs
     try:
         return specs[layer_name]
     except KeyError:
