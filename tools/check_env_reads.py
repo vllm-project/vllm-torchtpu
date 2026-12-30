@@ -69,6 +69,9 @@ EXEMPT_PATHS = {
 #   model_loader_patches.py RUNAI_STREAMER_PROCESS_GROUP_SIZE is exported by
 #                           the Run:AI streamer's first host-rank discovery in
 #                           the process; unset means that has not run yet.
+#                           VLLM_TPU_RUNAI_PULL_LAUNCH_ID is generated once at
+#                           launch so spawned API-server children inherit it and
+#                           deduplicate Run:AI pulls within that launch.
 #
 # The TORCH_TPU_* names and TPU_NUM_HOSTS are computed from the slice shape
 # by tpu_platform.py, tpu_mp_multihost.py and the Ray executors, written to
@@ -97,6 +100,7 @@ BOOTSTRAP_VARS = {
     "TPU_NUM_HOSTS",
     "TPU_WORKER_HOSTNAMES",
     "TPU_WORKER_ID",
+    "VLLM_TPU_RUNAI_PULL_LAUNCH_ID",
     "WORLD_SIZE",
 }
 

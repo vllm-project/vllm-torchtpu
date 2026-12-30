@@ -31,6 +31,7 @@ import struct
 import threading
 import time
 import typing
+import uuid
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1558,10 +1559,43 @@ def patch_attn_out_relayout_tags() -> None:
     base_loader.process_weights_after_loading = process_weights_after_loading
 
 
+def _ensure_runai_pull_launch_id() -> str:
+    launch_id = os.environ.get("VLLM_TPU_RUNAI_PULL_LAUNCH_ID")
+    if not launch_id:
+        launch_id = uuid.uuid4().hex
+        os.environ["VLLM_TPU_RUNAI_PULL_LAUNCH_ID"] = launch_id
+    return launch_id
+
+
+def _sentinel_matches_launch(sentinel: str, launch_id: str) -> bool:
+    if not os.path.exists(sentinel):
+        return False
+    try:
+        with open(sentinel, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Ignoring unreadable Run:AI pull sentinel %s (%s); re-pulling.",
+            sentinel,
+            exc,
+        )
+        return False
+    return isinstance(payload, dict) and payload.get("launch_id") == launch_id
+
+
 def patch_runai_object_storage_pull_lock() -> None:
     """Serialize concurrent ``ObjectStorageModel.pull_files`` across processes
-    (e.g. ``--api-server-count > 1``) and skip duplicate completed pulls."""
+    (e.g. ``--api-server-count > 1``) and skip duplicate pulls within a launch.
+
+    Workaround for upstream ``ObjectStorageModel.pull_files`` downloading
+    in-place without a file lock or atomic rename; see ``patch_registry.py``.
+    """
     from vllm.transformers_utils import runai_utils
+
+    # Scope completion sentinels to the current launch so a server restart
+    # refreshes updated config/tokenizer files while spawned API-server
+    # children inherit the same ID and deduplicate.
+    _ensure_runai_pull_launch_id()
 
     cls = runai_utils.ObjectStorageModel
     orig_pull = cls.pull_files
@@ -1576,26 +1610,33 @@ def patch_runai_object_storage_pull_lock() -> None:
         ignore_pattern: list[str] | None = None,
     ) -> None:
         import filelock
+        from vllm.model_executor.model_loader.weight_utils import atomic_writer
 
         os.makedirs(self.dir, exist_ok=True)
+        launch_id = _ensure_runai_pull_launch_id()
         norm_path = model_path if model_path.endswith("/") else model_path + "/"
-        key_payload = json.dumps(
-            {
-                "model_path": norm_path,
-                "allow_pattern": (
-                    list(allow_pattern) if allow_pattern is not None else None
-                ),
-                "ignore_pattern": (
-                    list(ignore_pattern) if ignore_pattern is not None else None
-                ),
-            },
-            sort_keys=True,
-        )
+        key_fields = {
+            "model_path": norm_path,
+            "allow_pattern": (
+                list(allow_pattern) if allow_pattern is not None else None
+            ),
+            "ignore_pattern": (
+                list(ignore_pattern) if ignore_pattern is not None else None
+            ),
+        }
+        key_payload = json.dumps(key_fields, sort_keys=True)
         key = hashlib.sha256(key_payload.encode()).hexdigest()[:16]
         sentinel = os.path.join(self.dir, f".vllm_torchtpu_pull_{key}.complete")
         lock_path = os.path.join(self.dir, ".vllm_torchtpu_pull.lock")
         with filelock.FileLock(lock_path, mode=0o666):
-            if os.path.exists(sentinel):
+            if _sentinel_matches_launch(sentinel, launch_id):
+                logger.info(
+                    "Skipping duplicate Run:AI pull for %s in %s "
+                    "(already completed for launch %s).",
+                    norm_path,
+                    self.dir,
+                    launch_id,
+                )
                 return
             orig_pull(
                 self,
@@ -1603,14 +1644,15 @@ def patch_runai_object_storage_pull_lock() -> None:
                 allow_pattern=allow_pattern,
                 ignore_pattern=ignore_pattern,
             )
-            tmp_sentinel = f"{sentinel}.tmp.{os.getpid()}"
-            with open(tmp_sentinel, "w", encoding="utf-8") as fh:
-                fh.write(key_payload)
-            os.replace(tmp_sentinel, sentinel)
+            sentinel_payload = json.dumps(
+                {**key_fields, "launch_id": launch_id}, sort_keys=True
+            )
+            with atomic_writer(sentinel, encoding="utf-8") as fh:
+                fh.write(sentinel_payload)
 
     typing.cast(typing.Any, pull_files)._tpu_pull_locked = True
     cls.pull_files = pull_files
     logger.info(
         "Applied TPU patch: ObjectStorageModel.pull_files serialized with "
-        "file lock and completion sentinel."
+        "file lock and per-launch completion sentinel."
     )
