@@ -1786,9 +1786,8 @@ def _build_fused_ep_moe_kernel(
             )
 
         def issue_stream_rows(tile, group):
-            """Gather row group `group` of a stream tile into its input slot,
-            and with group zero the tile's row-scale window."""
-            base, n_rows, input_slot, index_at = tile
+            """Gather row group `group` of a stream tile into its input slot."""
+            _, n_rows, input_slot, index_at = tile
             for r in range(_ISSUE_ROWS):
                 dst_row = group * _ISSUE_ROWS + r
                 src_row = jnp.minimum(jnp.int32(dst_row), n_rows - 1)
@@ -1797,13 +1796,35 @@ def _build_fused_ep_moe_kernel(
                     lhs_row(input_slot, dst_row),
                     lhs_sems.at[input_slot],
                 ).start()
-            if group == 0 and has_act_scale:
+
+        def issue_stream_scales(tile):
+            """Start a stream tile's row-scale window."""
+            base, _, input_slot, _ = tile
+            if has_act_scale:
                 assert ls_hbm is not None and ls_vm is not None
                 pltpu.make_async_copy(
                     ls_hbm.at[pl.ds(base // HIDDEN_LANE_BLOCK, ls_window_rows)],
                     ls_vm.at[input_slot],
                     lhs_sems.at[input_slot],
                 ).start()
+
+        def issue_live_rows(k):
+            """Gather only the row groups stream tile k's live rows reach.
+
+            The rows past them are never shipped; the FFN computes them on
+            whatever the slot holds, which is safe while every one of its
+            steps is per row. The tile plan's row count becomes what the
+            tile's wait owes."""
+            tile = stream_tile(k)
+            groups = -(-tile[1] // _ISSUE_ROWS)
+
+            def issue_group(group, unused):
+                issue_stream_rows(tile, group)
+                return unused
+
+            lax.fori_loop(0, groups, issue_group, jnp.int32(0))
+            issue_stream_scales(tile)
+            tile_plan_sm[k * 3 + 1] = groups * _ISSUE_ROWS
 
         def _mirror_base(e):
             """Sublane expert e's tiles start at in the contribution mirror.
@@ -2538,8 +2559,8 @@ def _build_fused_ep_moe_kernel(
                 from tile_count and the index windows of the _PASS_WINDOWS
                 after those. The pass waits the windows of the `span` tiles
                 _PASS_ROWS_AHEAD ahead at its head, gathers their rows into the
-                input slots its own tiles leave during its down projection,
-                and starts the windows _PASS_WINDOWS further on at its end.
+                input slots its own tiles leave, and starts the windows
+                _PASS_WINDOWS further on at its end.
                 Each tile keeps its own input slot, out_vm parity, commits and
                 scale-mirror sublane.
                 """
@@ -2552,25 +2573,35 @@ def _build_fused_ep_moe_kernel(
                     for j in range(span)
                 ]
                 for k in tiles:
-                    lhs_ready_tile(tile_m, tile_plan_sm[k * 3 + 2])
-                issued = []
-                for k in (tile_count + _PASS_ROWS_AHEAD + j for j in range(span)):
+                    lhs_ready_tile(tile_plan_sm[k * 3 + 1], tile_plan_sm[k * 3 + 2])
+                ahead = [tile_count + _PASS_ROWS_AHEAD + j for j in range(span)]
+                for k in ahead:
                     wait_gather_window(
                         tile_plan_sm[k * 3 + 0], lax.rem(k, jnp.int32(gather_windows))
                     )
-                    issued.append(stream_tile(k))
-                tile_columns = tile_m // _ISSUE_ROWS
+                # A full pass gathers whole tiles, static slices with no branch
+                # that hide in its down projection. A short one ends an expert
+                # of few rows, and the visit list runs from most rows to fewest:
+                # the tiles ahead have few too, and their dead rows' descriptors
+                # would slow the weight stream that bounds such visits.
+                issue_input_chunk = None
+                if span == ffn_tiles:
+                    issued = [stream_tile(k) for k in ahead]
+                    tile_columns = tile_m // _ISSUE_ROWS
+                    for k in ahead:
+                        tile_plan_sm[k * 3 + 1] = jnp.int32(tile_m)
 
-                def issue_input_chunk(column):
-                    # Static slices, no runtime branch/fori_loop in the DMA
-                    # path: tile j's rows go out after down-projection output
-                    # chunks j * tile_columns onward.
-                    j, group = divmod(column, tile_columns)
-                    if j < span:
-                        issue_stream_rows(issued[j], group)
+                    def issue_input_chunk(column):
+                        # Tile j's rows go out after down-projection output
+                        # chunks j * tile_columns onward.
+                        j, group = divmod(column, tile_columns)
+                        if j < span:
+                            issue_stream_rows(issued[j], group)
+                            if group == 0:
+                                issue_stream_scales(issued[j])
 
-                # Read the row scales before the relayout loops: the down
-                # projection refills a slot this pass has consumed.
+                # Read the row scales before the relayout loops: the stream
+                # refills a slot this pass has consumed.
                 act_scales = None
                 if has_act_scale:
                     act_scales = jnp.concatenate(
@@ -2586,6 +2617,9 @@ def _build_fused_ep_moe_kernel(
                     )
                 for j, k in enumerate(tiles):
                     relayout_rows(tile_plan_sm[k * 3 + 2], j * tile_m, tile_m)
+                if issue_input_chunk is None:
+                    for k in ahead:
+                        issue_live_rows(k)
                 wire_rows, wire_scales = fp4_ffn(
                     lhs_compute_vm.at[pl.ds(0, span * tile_m), :],
                     act_scales,
@@ -2752,8 +2786,7 @@ def _build_fused_ep_moe_kernel(
                     for j in range(_PASS_ROWS_AHEAD):
                         issue_gather_window(tile_plan_sm[j * 3 + 0], jnp.int32(j))
                         wait_gather_window(tile_plan_sm[j * 3 + 0], jnp.int32(j))
-                        for group in range(tile_m // _ISSUE_ROWS):
-                            issue_stream_rows(stream_tile(jnp.int32(j)), group)
+                        issue_live_rows(jnp.int32(j))
                     for j in range(_PASS_ROWS_AHEAD, stream_ahead):
                         issue_gather_window(
                             tile_plan_sm[j * 3 + 0], jnp.int32(j % gather_windows)
@@ -2894,8 +2927,8 @@ def _build_fused_ep_moe_kernel(
             @pl.when(n_visit > 0)
             def drain_last_input():
                 if ffn_tiles > 1:
-                    for j in range(_PASS_ROWS_AHEAD):
-                        lhs_ready_tile(tile_m, tile_plan_sm[(total_tiles + j) * 3 + 2])
+                    for k in (total_tiles + j for j in range(_PASS_ROWS_AHEAD)):
+                        lhs_ready_tile(tile_plan_sm[k * 3 + 1], tile_plan_sm[k * 3 + 2])
                     for j in range(_PASS_ROWS_AHEAD, stream_ahead):
                         k = total_tiles + j
                         wait_gather_window(
