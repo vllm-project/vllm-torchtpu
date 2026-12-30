@@ -46,10 +46,15 @@ class QARopeConfig:
 # 512 is the kv-only (emit_qr=False) mode. Unlisted shapes use
 # qa_rope.default_config. GAP sweep (TPU7x, P-state 7), each entry bitwise
 # equal to the default config: T=2048 36.71 -> 34.82 us, T=288 9.16 -> 7.95,
-# kv-only T=288 5.20 -> 4.86, T=240 8.41 -> 7.96. weight_chunk=896 is NOT
-# bitwise with token blocks below 288; keep it paired with these tiles.
+# kv-only T=288 5.20 -> 4.86, T=240 8.41 -> 7.96. Mixed-step sweep, bitwise
+# equal to the default: T=1024 21.81 -> 21.06 us, T=512 12.44 -> 11.34,
+# T=256 8.57 -> 8.08. weight_chunk=896 is NOT bitwise with token blocks below
+# 288; keep it paired with these tiles.
 QA_ROPE_TUNING = {
     (7, 2048, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
+    (7, 1024, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
+    (7, 512, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
+    (7, 256, 5120, 1792): QARopeConfig(token_block=256, weight_chunk=1792),
     (7, 288, 5120, 1792): QARopeConfig(token_block=288, weight_chunk=896),
     (7, 288, 5120, 512): QARopeConfig(token_block=288),
     (7, 240, 5120, 1792): QARopeConfig(token_block=240, weight_chunk=1792),
