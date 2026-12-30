@@ -41,7 +41,8 @@ GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 # chunk's rows (else GATHER_ATOM_ROWS).
 NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
 # NoPE-only attention fetches a batch's gathered rows as this many DMAs, each
-# waited just before its first token, so compute starts after the first piece.
+# waited just before its first token, so compute starts after the first piece
+# (decode chunks run one grid step; larger ones also prefetch the next batch).
 NOPE_BKV_DMA_PIECES = 4
 
 
@@ -459,7 +460,7 @@ def _attention_kernel(
             bq_x2_ref,  # [2, bsz, num_q_heads, head_dim]
             bo_x2_ref,  # [2, bsz, num_q_heads, head_dim]
             blse_x2_ref,  # f32[2, bsz, num_q_heads, 1]
-            sems,  # [5, 2]
+            sems,  # [5 + key pieces, 2]
         ) = refs
     else:
         (
@@ -468,7 +469,7 @@ def _attention_kernel(
             bkv_rope_x2_ref,
             bq_x2_ref,
             bo_x2_ref,
-            sems,  # [4, 2]
+            sems,  # [4 + key pieces, 2]
         ) = refs
         lse_hbm_ref = None
         blse_x2_ref = None
@@ -749,18 +750,11 @@ def _attention_kernel(
 
     def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len):
         bkv_nope = bkv_nope_ref[...]
-        if sparsecore_layout and bkv_rope_ref is None:
-            # NoPE-only: zero the "-1" tail (see below) on the packed rows, then
-            # take latent plane b (byte b of each word) by a shift and a
-            # truncating u8 convert: the same keys as the byte relayout below,
-            # for far fewer vector ops.
-            rows = lax.broadcasted_iota(jnp.int32, bkv_nope.shape, 0)
-            words = jnp.where(rows < get_kv_len(), bkv_nope, jnp.uint32(0))
-            planes = [
-                (words >> (8 * b)).astype(jnp.uint8)
-                for b in range(kv_cache_utils.WORD_BYTES)
-            ]
-            return pltpu.bitcast(jnp.concatenate(planes, axis=1), jnp.float8_e4m3fn)
+        if bkv_rope_ref is None:
+            # NoPE-only (qk_rope_head_dim=0, SparseCore layout): the key is the
+            # latent alone, its "-1" tail (see below) zeroed on the packed rows.
+            assert sparsecore_layout
+            return kv_cache_utils.unpack_token_rows(bkv_nope, get_kv_len())
         if sparsecore_layout:
             # Native SC returns one uint32[128] row per token. Bitcasting
             # expands the packed byte lanes before folding them into the
@@ -769,19 +763,15 @@ def _attention_kernel(
         bkv_nope = bkv_nope.reshape(bkv_sz, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
 
-        if bkv_rope_ref is None:
-            # NoPE-only (qk_rope_head_dim=0): the key is the latent alone.
-            bkv = bkv_nope
-        else:
-            bkv_rope = bkv_rope_ref[...]
-            if sparsecore_layout:
-                # The native gather's delta-swap produces four-token grouped
-                # uint32[128] rows. Expanding their byte lanes recovers one
-                # contiguous 128-byte row per selected token.
-                bkv_rope = pltpu.bitcast(bkv_rope, jnp.uint8)
-                bkv_rope = bkv_rope.reshape(bkv_sz, 128)
-            bkv_rope = pltpu.bitcast(bkv_rope, jnp.float8_e4m3fn)
-            bkv = jnp.concatenate([bkv_nope, bkv_rope], axis=-1)
+        bkv_rope = bkv_rope_ref[...]
+        if sparsecore_layout:
+            # The native gather's delta-swap produces four-token grouped
+            # uint32[128] rows. Expanding their byte lanes recovers one
+            # contiguous 128-byte row per selected token.
+            bkv_rope = pltpu.bitcast(bkv_rope, jnp.uint8)
+            bkv_rope = bkv_rope.reshape(bkv_sz, 128)
+        bkv_rope = pltpu.bitcast(bkv_rope, jnp.float8_e4m3fn)
+        bkv = jnp.concatenate([bkv_nope, bkv_rope], axis=-1)
 
         # Pad kv (576) to q's 128-aligned head_dim (640); the padded dims are
         # no-ops in the einsums since q's padded dims are also zero.

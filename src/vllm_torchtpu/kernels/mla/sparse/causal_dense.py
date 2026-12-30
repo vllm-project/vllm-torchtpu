@@ -188,12 +188,10 @@ def _causal_dense_kernel(
 
             for copy in block_fetch(row0, p, slot):
                 copy.wait()
-            # Same unpack as the sparse kernel's SparseCore layout.
-            kv = pltpu.bitcast(kv_vmem[slot], jnp.uint8).reshape(BLOCK_KEYS, nope_dim)
-            kv = pltpu.bitcast(kv, jnp.float8_e4m3fn)
-            key = p * BLOCK_KEYS + lax.broadcasted_iota(jnp.int32, kv.shape, 0)
             # Bytes past the sequence may decode to NaN, and 0 * NaN poisons PV.
-            kv = jnp.where(key < last_bound, kv, 0)
+            kv = kv_cache_utils.unpack_token_rows(
+                kv_vmem[slot], last_bound - p * BLOCK_KEYS
+            )
 
             s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
             s *= sm_scale

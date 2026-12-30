@@ -23,6 +23,7 @@ import enum
 import jax
 import jax.numpy as jnp
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch_tpu._internal.pallas import pallas
 
 # Both layouts store a token as 32-bit words: the native SparseCore cache holds
@@ -249,6 +250,19 @@ def pack_tokens(values: jax.Array, token_bytes: int) -> jax.Array:
         jnp.uint32
     )
     return bands[:, 0] | (bands[:, 1] << 8) | (bands[:, 2] << 16) | (bands[:, 3] << 24)
+
+
+def unpack_token_rows(words: jax.Array, num_valid: jax.Array) -> jax.Array:
+    """In-kernel inverse of `pack_tokens` for fp8 tokens: u32[rows, 128] ->
+    float8_e4m3fn[rows, WORD_BYTES * 128], rows at or past `num_valid` zeroed.
+
+    Band b of a token is byte b of each of its words: a shift and a truncating
+    u8 convert per band, concatenated along lanes (no byte relayout).
+    """
+    rows = jax.lax.broadcasted_iota(jnp.int32, words.shape, 0)
+    words = jnp.where(rows < num_valid, words, jnp.uint32(0))
+    bands = [(words >> (8 * b)).astype(jnp.uint8) for b in range(WORD_BYTES)]
+    return pltpu.bitcast(jnp.concatenate(bands, axis=1), jnp.float8_e4m3fn)
 
 
 def _row_positions(
