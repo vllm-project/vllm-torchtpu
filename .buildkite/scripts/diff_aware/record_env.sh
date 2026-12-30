@@ -73,8 +73,10 @@ _diff_aware_list_upload() {
   done
   [ -n "$names" ] || return 0
   manifest="$dir/manifest.${BUILDKITE_RETRY_COUNT:-0}.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
-  printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest" \
-    || { rm -f "$manifest.tmp"; return 1; }
+  if ! { printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest"; }; then
+    rm -f "$manifest.tmp"
+    return 1
+  fi
 }
 
 # diff_aware_run <command> [args...]: run the command while recording and
