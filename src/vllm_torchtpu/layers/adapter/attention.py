@@ -1396,22 +1396,35 @@ class PallasAttentionBackendImpl(AttentionImpl):
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
             return existing
+        entry_takes_modes = (
+            "attention_modes" in inspect.signature(self._kernel_entry).parameters
+        )
         if modes.any() and (
             use_pcp_streaming
             or self.head_size == 64
-            or "attention_modes" not in inspect.signature(self._kernel_entry).parameters
+            or not entry_takes_modes
+            or self._batched_rpa_module != SHARED_BATCHED_RPA_PACKAGE
         ):
-            # Only the batched RPA entry runs reduced-precision modes; the PCP
-            # streaming kernel, the head_dim 64 kernel that
-            # sharded_ragged_paged_attention switches to, and the other entries
-            # would drop them. Checked on a cache miss only: the modes are part
-            # of the key, so a cached kernel has passed this check.
+            # Only the batched RPA entry runs reduced-precision modes, and only
+            # with the shared batched RPA kernel package; the PCP streaming
+            # kernel, the head_dim 64 kernel that sharded_ragged_paged_attention
+            # switches to, the other entries and a model directory's module
+            # (which builds the kernel call from the decode query size and its
+            # own flags only) would drop them. Refused here, before the entry
+            # is traced; the entry refuses the module case too.
+            # Checked on a cache miss only: the modes are part of the key, so a
+            # cached kernel has passed this check.
             if use_pcp_streaming:
                 kernel = "the PCP streaming RPA kernel"
             elif self.head_size == 64:
                 kernel = "ragged_paged_attention_hd64, which runs head_size 64,"
-            else:
+            elif not entry_takes_modes:
                 kernel = self._kernel_entry.__name__
+            else:
+                kernel = (
+                    f"the batched RPA kernel module {self._batched_rpa_module} "
+                    "(shared feature batched_rpa_kernel_module)"
+                )
             raise NotImplementedError(
                 f"{kernel} has no reduced-precision attention modes, but this "
                 f"layer asks for {modes}; leave attention_modes off for it."

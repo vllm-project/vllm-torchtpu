@@ -14,16 +14,20 @@
 """Reduced-precision attention modes reach only kernels that run them.
 
 The PCP streaming kernel, the head_dim 64 kernel, kernel entries without
-`attention_modes` and the bundled block-major kernel refuse a layer that asks
-for modes instead of dropping them, and the export path builds a draft's
+`attention_modes`, a model directory's batched RPA kernel module and the
+bundled block-major kernel refuse a layer that asks for modes instead of
+dropping them, and the export path builds a draft's
 attention kernels (the MTP draft's or a separate DFlash/DSpark draft's) with
 every mode off.
 """
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
@@ -146,6 +150,31 @@ def test_a_draft_layer_with_target_modes_is_not_refused(
         monkeypatch.setattr(attention, next_step, _past_the_refusal)
     with _context(), pytest.raises(_PastTheRefusal):
         build(impl)
+
+
+def test_a_model_kernel_module_refuses_a_target_layer_with_modes(monkeypatch):
+    """A model directory's batched RPA kernel module (shared feature
+    batched_rpa_kernel_module) builds the kernel call from the decode query
+    size and its own flags only, so a target layer with modes is refused when
+    its kernel is built, before the entry is traced. A draft runs every mode
+    off and goes on to its next step."""
+    module = types.ModuleType("_batched_rpa_kernel_module_stub")
+    module.kernel_options = lambda vllm_config: ()
+    module.build_rpa_func = _past_the_refusal
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    turn_on(monkeypatch, batched_rpa_kernel_module=module.__name__)
+    target = _impl(attention.PallasBatchedRPAAttentionBackendImpl)
+    draft = _impl(attention.PallasBatchedRPAAttentionBackendImpl, draft=True)
+    assert target._batched_rpa_module == module.__name__
+    for impl in (target, draft):
+        monkeypatch.setattr(impl, "_select_kernel_mesh", _past_the_refusal)
+    with (
+        _context(),
+        pytest.raises(NotImplementedError, match="batched_rpa_kernel_module"),
+    ):
+        target._build_rpa_kernel(None, None, None)
+    with _context(), pytest.raises(_PastTheRefusal):
+        draft._build_rpa_kernel(None, None, None)
 
 
 def test_draft_attention_impls_collects_only_the_drafts(monkeypatch):
