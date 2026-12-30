@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
+    MOE_FUSED_EP_PUSH_V2_MIN_TOKENS: int = 0
     MOE_FUSED_EP_PREPROCESS_BACKEND: str = "native"
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_PLAN_KERNEL: bool = False
@@ -137,7 +138,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_TAIL_BARRIER: bool = False
     MOE_FUSED_EP_PUSH_ONEHOT_SLOTS: bool = True
     MOE_FUSED_EP_PUSH_HBM_STAGING: bool = True
-    MOE_FUSED_EP_PUSH_DISPATCH_AHEAD: int = 25
+    MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS: int = 97
+    MOE_FUSED_EP_PUSH_DISPATCH_AHEAD: int = 4
     MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT: bool = True
     MOE_FUSED_EP_PUSH_EXCHANGE_ROW_GATHER: bool = True
     MOE_FUSED_EP_PUSH_BF16_SORT_COUNTS: bool = True
@@ -1169,6 +1171,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_KERNEL_MIN_TOKENS": lambda: int(
         os.getenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push: from this many tokens per shard up, a MoE
+    # call runs fused EP v2 instead (faster at prefill sizes); push keeps the
+    # smaller, decode-sized calls. The token count is a static shape per
+    # compiled bucket, so each bucket is built with one kernel. 0 = push only.
+    "MOE_FUSED_EP_PUSH_V2_MIN_TOKENS": env_int("MOE_FUSED_EP_PUSH_V2_MIN_TOKENS", 0),
     # Build each rank's two consumed routing-plan slices instead of
     # replicating the full T * topk * experts plan arithmetic on every rank.
     # Migration selector: remove after topology preprocessing is validated
@@ -1224,10 +1231,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_HBM_STAGING": env_bool(
         "MOE_FUSED_EP_PUSH_HBM_STAGING", default=True
     ),
+    # With MOE_FUSED_EP_PUSH_HBM_STAGING: stage only steps of at least this
+    # many tokens a shard; smaller (decode-sized) steps ship their tiles
+    # straight from VMEM, since their visits carry a few rows and the fabric
+    # is not the busy resource the slab keeps the tile loop off (push MoE at
+    # the DSv4.1 DEP16 decode dims, ep8 bench, bit-exact: 48 tokens a shard
+    # 174.9 -> 173.6 us a layer). With the dispatch window of
+    # MOE_FUSED_EP_PUSH_DISPATCH_AHEAD 96 tokens a shard ship from VMEM too
+    # (expert kernel 144.0 -> 140.6 us); 192 stays ahead staged (152.6 vs 155.7).
+    "MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS": env_int(
+        "MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS", 97
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many visit positions the expert
     # kernel's own dispatch pushes run ahead of its compute (>= 1); the experts
     # per shard or more pushes every position right after the head barrier.
-    "MOE_FUSED_EP_PUSH_DISPATCH_AHEAD": env_int("MOE_FUSED_EP_PUSH_DISPATCH_AHEAD", 25),
+    # Below that, a four-bit build issues each visit's push from inside its
+    # first FFN; the other weight formats issue it between visits.
+    "MOE_FUSED_EP_PUSH_DISPATCH_AHEAD": env_int("MOE_FUSED_EP_PUSH_DISPATCH_AHEAD", 4),
     # MOE_FUSED_EP_KERNEL_IMPL=push: build the scale slab's per-pair row
     # scales with a one-hot matmul instead of jnp.repeat.
     "MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT": env_bool(
@@ -1287,11 +1307,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
-    # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
-    # tokens a shard, each chip's two cores split the shared expert's
-    # gate_up projection (shared_expert.fp8_swiglu_gate_up_pair), each
-    # streaming half of w13. Same outputs; every shard must run the same step
-    # size, as the push layer's collectives already require.
+    # whose chips have two cores in the EP mesh: in steps of a multiple of 16
+    # tokens a shard up to shared_expert.PAIR_MAX_ROWS, each chip's two cores
+    # split the shared expert's gate_up projection
+    # (shared_expert.fp8_swiglu_gate_up_pair), each streaming half of w13.
+    # Same outputs; every shard must run the same step size, as the push
+    # layer's collectives already require.
     "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT", default=False
     ),
@@ -1315,13 +1336,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_PUSH_PAIR_KERNEL", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and KERNEL_PLAN_TABLES:
-    # a prefill-sized step's per-pair plan tables and local expert sort come
-    # from two kernels instead of ~60 XLA ops and an argsort.
+    # a step of more than 128 routed pairs a shard (the decode buckets from 48
+    # tokens a shard up) takes its per-pair plan tables, activation row scales
+    # and local expert sort from two kernels instead of ~40 XLA ops.
     "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL": env_bool(
         "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL", default=True
     ),
-    # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 64 tokens a shard combines
-    # its arrivals with the one-pass decode kernel instead of XLA's epilogue.
+    # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 128 tokens a shard (a
+    # multiple of 16) combines its arrivals, and adds the folded shared
+    # expert, in the one-pass decode kernel instead of XLA's epilogue.
     "MOE_FUSED_EP_PUSH_DECODE_COMBINE": env_bool(
         "MOE_FUSED_EP_PUSH_DECODE_COMBINE", default=True
     ),

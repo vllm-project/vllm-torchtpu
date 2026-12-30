@@ -432,8 +432,9 @@ def test_table_kernel_matches_the_xla_tables(n_pre, skew):
         np.testing.assert_array_equal(meta, np.asarray(want_meta))
         np.testing.assert_array_equal(visit, np.asarray(want_visit))
         np.testing.assert_array_equal(sc, np.asarray(want_sc))
+        # The table kernel builds the expert kernel's [ep, g_local] layout.
         for k, want in enumerate((*blocks[:3], blocks[5], rows_t[0])):
-            np.testing.assert_array_equal(kt[k], np.asarray(want), err_msg=str(k))
+            np.testing.assert_array_equal(kt[k], np.asarray(want).T, err_msg=str(k))
         np.testing.assert_array_equal(er, np.asarray(want_er))
         np.testing.assert_array_equal(sb, np.asarray(want_sb))
         np.testing.assert_array_equal(cnt, np.asarray(want_counts))
@@ -711,7 +712,8 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
     """plan_kernel.build_pair_rows (interpret mode), fed a payload carrying
     every source's build_local_ranks words and the table kernel's plan
     tables, gives routing_pairs_from_tables' pos, mirror_pos and slab_row
-    exactly, rows routed nowhere included."""
+    exactly, rows routed nowhere included; an entry whose pair computes on
+    another shard points past the slab at an element of its own."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
         _exchange_layout,
         _pack_routing_exchange,
@@ -720,6 +722,7 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
         build_local_ranks,
         build_pair_rows,
         build_push_tables,
+        scale_scatter_end,
     )
 
     idx, kw = _wide_routing(ep, t_local, g_local, topk, block, mode, seed=3 * t_local)
@@ -759,13 +762,19 @@ def test_pair_rows_kernel_matches_the_xla_plan(ep, t_local, g_local, topk, block
             out, *tables, jnp.int32(me), ep=ep, t_local=t_local, topk=topk,
             e_total=e_total, shard_stride=kw["shard_stride"], interpret=True,
         )  # fmt: skip
-        for g_arr, w_arr in zip(got, want):
+        slab_end = scale_scatter_end(kw["shard_stride"])
+        want_slab = np.asarray(want[2])
+        want_slab = np.where(
+            want_slab < slab_end, want_slab, slab_end + np.arange(want_slab.size)
+        )
+        for g_arr, w_arr in zip(got, (*want[:2], want_slab)):
             np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(w_arr))
 
 
 def test_wide_pair_tables_admit_only_their_sizes():
-    """The wide kernels take prefill-sized steps whose sorted rows, ranks and
-    source tokens fit their 16-bit word fields; others keep the XLA path."""
+    """The wide kernels take the steps past build_pair_tables' whose sorted
+    rows, ranks and source tokens fit their 16-bit word fields; others keep
+    the XLA path."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
         WIDE_PAIRS_MAX,
         wide_pair_tables_apply,
@@ -773,6 +782,6 @@ def test_wide_pair_tables_admit_only_their_sizes():
 
     assert wide_pair_tables_apply(1024, 6, 256)
     assert not wide_pair_tables_apply(16, 6, 32)  # decode: build_pair_tables
-    assert not wide_pair_tables_apply(288, 6, 64)  # not whole [8, 128] tiles
+    assert wide_pair_tables_apply(128, 6, 256)  # decode, padded to whole tiles
     assert not wide_pair_tables_apply(16384, 6, 256)  # rows overflow 16 bits
     assert WIDE_PAIRS_MAX < 1 << 15

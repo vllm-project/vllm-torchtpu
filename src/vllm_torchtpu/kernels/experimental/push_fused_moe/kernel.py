@@ -20,7 +20,6 @@ module does not redefine -- the expert FFN bodies, the wire epilogue, the
 barrier, the table counts -- is v2's, imported unchanged.
 """
 
-import functools
 import threading
 from typing import cast
 
@@ -46,7 +45,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     ACT_FNS,
     COLLECTIVE_ID,
     COMBINE_GROUP,
-    COMBINE_TOKENS,
+    FP4_OUTPUT_CHUNK,
     N_PREFETCH,
     N_PUSH_TABLES,
     N_SCALE_TABLES,
@@ -59,7 +58,6 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     _rows_wait,
     _slot_copy,
     _tile_row_scales,
-    combine_step_tokens,
     expert_ffn_bf16,
     expert_ffn_blockscale,
     expert_ffn_fp8,
@@ -80,6 +78,12 @@ N_DISPATCH_TABLES = 2
 # slope at the served g25 / g9 shapes on eight shards: 271 -> 257 and
 # 130 -> 116 us a call, bit-exact).
 HEIGHT_RUNGS = 2
+# Result tiles a build shipping straight from VMEM stages at once. A tile's
+# slot is reused only once its sends have left, and under real decode routing
+# the busiest shard ships about twice the mean rows, so with two slots its tile
+# loop waited at the reuse guard for the fabric (11.4 us of a 149 us layer,
+# real histogram, 64 tokens a shard); four slots cost 2 MiB more VMEM.
+DECODE_OUT_SLOTS = 4
 
 
 class _CopyGroup:
@@ -133,6 +137,14 @@ def tile_height_rungs(tile_m, override=0, ladder=()):
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
+
+
+def _pick(index, values):
+    """values[index] for a traced index into a static tuple of scalars."""
+    picked = values[0]
+    for i, value in enumerate(values[1:], 1):
+        picked = jnp.where(index == i, value, picked)
+    return picked
 
 
 def _entry_barrier_first_phase(ep):
@@ -353,21 +365,61 @@ def _build_push_moe_kernel(
     lane_blocks = host.row_lane_blocks(hidden)
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
+    # ragged_rows_alloc must cover every tile READ as well as every commit
+    # -- the shard's total rows plus tile_m, aligned to tile_m -- because a
+    # tail tile reads a full window.
+    if (
+        ragged_rows_alloc is None
+        or ragged_rows_alloc % ROWBLK
+        or ragged_rows_alloc % capacity
+    ):
+        raise ValueError(
+            f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number "
+            f"of both {ROWBLK}-row blocks and {capacity}-row tiles, because "
+            "a tail tile reads a full window past the shard's last row"
+        )
+    # The contribution slab exists for one reason: to give the push an HBM
+    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
+    # read straight back out of it by the push that ships it -- two local
+    # passes and, at the small buckets, about a quarter of the visit's DMA
+    # enqueues, for a buffer nothing else reads. Where a build's experts are
+    # expected to fit inside one tile the tile can be shipped from `out_vm`
+    # itself, deleting the commits, the drain that gates them and the slab's
+    # traffic.
+    # It costs a staging buffer that stays live until the wire has read it,
+    # which is why a build whose visits carry several tiles keeps the slab:
+    # there the wire is the busy resource and the round trip is what keeps
+    # the tile loop off it.
+    #
+    # This subsumes the deferred commit drain the same bound used to select:
+    # deferring a wait one visit is worth nothing once the wait is gone.
+    push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * capacity
+
     # The prefetch schedule this build can afford: the deepest runway whose
     # nbuf copies of one expert still leave the rest of the buffers inside
     # the budget, walked down from the ceiling one slot at a time. Every
     # operand it is sized against has been checked above, which is why the
     # choice is made here and not at the head of the function.
-    slots = host.fit_weight_slots(
-        g_local,
-        capacity,
-        hidden,
-        inter,
-        weight_format=weight_format,
-        rhs_qb=rhs_qb,
-        has_w1_bias=has_w1_bias,
-        has_w2_bias=has_w2_bias,
-    )
+    def fit(out_slots):
+        return host.fit_weight_slots(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            out_slots=out_slots,
+        )
+
+    # The extra result slots are taken only where they cost no weight runway.
+    out_slots = OUT_PARITIES
+    slots = fit(OUT_PARITIES)
+    if push_from_vmem:
+        deep = fit(DECODE_OUT_SLOTS)
+        if deep.fits and deep.distance >= slots.distance:
+            out_slots, slots = DECODE_OUT_SLOTS, deep
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
     # The relation the whole schedule rests on: a refill writes its slot
@@ -438,19 +490,6 @@ def _build_push_moe_kernel(
             slots.limit / 2**20,
             host.MAX_WEIGHT_PREFETCH_DISTANCE,
         )
-    # ragged_rows_alloc must cover every tile READ as well as every commit
-    # -- the shard's total rows plus tile_m, aligned to tile_m -- because a
-    # tail tile reads a full window.
-    if (
-        ragged_rows_alloc is None
-        or ragged_rows_alloc % ROWBLK
-        or ragged_rows_alloc % capacity
-    ):
-        raise ValueError(
-            f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number "
-            f"of both {ROWBLK}-row blocks and {capacity}-row tiles, because "
-            "a tail tile reads a full window past the shard's last row"
-        )
     tile_m = capacity  # the tile height IS the capacity
     tile_blocks = tile_m // ROWBLK
     # The mirror's unit is a tile, the run tables' unit is a block, and the
@@ -458,22 +497,9 @@ def _build_push_moe_kernel(
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
     height_rungs = tile_height_rungs(tile_m, height_rungs_override, height_rungs_ladder)
-    # The contribution slab exists for one reason: to give the push an HBM
-    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
-    # read straight back out of it by the push that ships it -- two local
-    # passes and, at the small buckets, about a quarter of the visit's DMA
-    # enqueues, for a buffer nothing else reads. Where a build's experts are
-    # expected to fit inside one tile -- the same bound the height ladder
-    # above is emitted on -- the tile can be shipped from `out_vm` itself,
-    # deleting the commits, the drain that gates them and the slab's traffic.
-    # It costs a staging buffer that stays live until the wire has read it,
-    # which is why a build whose visits carry several tiles keeps the slab:
-    # there the wire is the busy resource and the round trip is what keeps
-    # the tile loop off it.
-    #
-    # This subsumes the deferred commit drain the same bound used to select:
-    # deferring a wait one visit is worth nothing once the wait is gone.
-    push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * tile_m
+    # A staged four-bit build pushes the previous visit's runs from inside the
+    # next visit's first FFN (push_runs_in_ffn) instead of between the visits.
+    interleave_push = hbm_staging and rhs_packed4
     ls_window_rows = host.act_scale_window_rows(tile_m)
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
@@ -484,6 +510,11 @@ def _build_push_moe_kernel(
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
+    # A visit's dispatch push goes out from inside its first FFN wherever the
+    # FFN takes hooks (the four-bit body) and the head window leaves any.
+    dispatch_in_ffn = (
+        tc_dispatch and rhs_packed4 and sc_prepush + dispatch_ahead < g_local
+    )
     n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
 
     def kernel(*refs):
@@ -502,6 +533,10 @@ def _build_push_moe_kernel(
         #     tests/kernels/fused_moe/test_fused_ep_moe_v2_tables.py; that test
         #     is what keeps this derivation honest if recv_base ever changes to
         #     track true lengths.
+        # All five per-(expert, destination) tables arrive [ep, g_local]: a
+        # scalar-prefetched table pads every row to a full lane tile in SMEM,
+        # so the long axis goes on the lanes (20 KB of entry DMA for the five
+        # in place of 143 KB at g_local 52).
         (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
             next(it) for _ in range(N_TRANSPORT_TABLES)
         )
@@ -546,8 +581,11 @@ def _build_push_moe_kernel(
         # source of every dispatch push. The wire never ships the topk
         # weight, so it is not an operand.
         lhs_hbm = next(it)
-        # The activation row scale exists only where the rows were quantized.
+        # The activation row scale exists only where the rows were quantized:
+        # f32, or the int32 bit patterns a scale-slab scatter leaves.
         ls_hbm = next(it) if has_act_scale else None
+        if ls_hbm is not None and ls_hbm.dtype == jnp.int32:
+            ls_hbm = ls_hbm.bitcast(jnp.float32)
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
         # The weight scale tables exist only where the weights carry scales.
         w1s_hbm = next(it) if has_scales else None
@@ -598,22 +636,22 @@ def _build_push_moe_kernel(
         w2b_vm = next(it) if has_w2_bias else None
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
-        oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        oscl_vm = next(it)  # [out slots, 1, tile_m] f32
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
         w2s_sems = next(it) if has_scales else None
         cp_sem = next(it)
         dsems = next(it)  # [g_local] receive, one per local expert
         dsend_sem = next(it)  # remote dispatch sends
-        # One send sem per out_vm parity: with a shared sem the other parity's
+        # One send sem per out_vm slot: with a shared sem another slot's
         # bytes could satisfy a wait, and order is not promised. Where the
-        # tile ships itself, the parity's own sem is what says the wire has
-        # finished reading the staging slot, so the same split does double
-        # duty -- it guards reuse as well as the final drain.
+        # tile ships itself, the slot's own sem is what says the wire has
+        # finished reading it, so the same split does double duty -- it
+        # guards reuse as well as the final drain.
         if push_from_vmem:
             # Own-destination rows ride the remote sems: for either copy the
             # semaphore fires once the SOURCE has been read, which is exactly
-            # what the reuse guard needs, and only this parity signals it.
+            # what the reuse guard needs, and only this slot signals it.
             send_sems, recv_sem = (next(it) for _ in range(2))
             # Scale-mirror DMAs need their own sems: waits are per-buffer.
             send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
@@ -709,61 +747,74 @@ def _build_push_moe_kernel(
                 sync(w1b_hbm, w1b_vm)
             if has_w2_bias:
                 sync(w2b_hbm, w2b_vm)
-            # Guarded on b < n_visit, matching the head waits. The range is
-            # clamped to the visit-list length: at one local expert,
-            # visit_sm[1] would be a statically out-of-bounds read before
-            # the predicate could save it.
-            for b in range(min(prefetch_distance, g_local)):
+            # With a runway, visits [0, distance] go to slots of their own
+            # (distance < nbuf), so they all start here and the weight queue
+            # streams across the head barrier and the dispatch issue; the
+            # visit loop's refills begin at visit 1. Without one, each visit
+            # starts its own. Guarded on b < n_visit, matching the head
+            # waits. The range is clamped to the visit-list length. The slot
+            # is traced, as at every refill: Mosaic cannot address a constant
+            # third slot of the eight-bit builds' [slots, columns] scales.
+            if prefetches:
 
-                @pl.when(jnp.int32(b) < n_visit)
-                def _(b=b):
-                    weight_starts(visit_sm[b], b)
+                def start(b, carry):
+                    @pl.when(b < n_visit)
+                    def _():
+                        weight_starts(visit_sm[b], b)
+
+                    return carry
+
+                lax.fori_loop(
+                    0, min(prefetch_distance + 1, g_local), start, jnp.int32(0)
+                )
 
         prologue()
 
-        def dispatch_issue(lo_v, hi_v):
-            """Push the (dest, expert) segments of visit positions [lo_v,
-            hi_v); never blocks. Destinations are staggered by rank (d = me +
-            1, me + 2, ...) like the SparseCore pre-push, so the shards do not
-            all hit the same peer first."""
+        def dispatch_segment(v, d):
+            """Push visit position v's segment for the d-th destination of
+            the stagger (me + 1 + d); never blocks. Destinations are
+            staggered by rank like the SparseCore pre-push, so the shards do
+            not all hit the same peer first."""
+            p = v * ep + lax.rem(d + me + 1, ep)
+            a = dpairs_sm[p]
+            n = jnp.bitwise_and(a, 65535)
 
-            def one(p, c):
-                a = dpairs_sm[p]
-                n = jnp.bitwise_and(a, 65535)
+            @pl.when(n > 0)
+            def _():
+                dest = jnp.right_shift(a, 24)
+                el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
+                src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
+                dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
 
-                @pl.when(n > 0)
+                # Local destinations are a local HBM copy on the same
+                # receive semaphore.
+                @pl.when(dest == me)
                 def _():
-                    dest = jnp.right_shift(a, 24)
-                    el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
-                    src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
-                    dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
+                    pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
 
-                    # Local destinations are a local HBM copy on the same
-                    # receive semaphore.
-                    @pl.when(dest == me)
-                    def _():
-                        pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
+                @pl.when(dest != me)
+                def _():
+                    pltpu.make_async_remote_copy(
+                        src_ref=src,
+                        dst_ref=dst,
+                        send_sem=dsend_sem,
+                        recv_sem=dsems.at[el],
+                        device_id=(dest,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start(priority=0)
 
-                    @pl.when(dest != me)
-                    def _():
-                        pltpu.make_async_remote_copy(
-                            src_ref=src,
-                            dst_ref=dst,
-                            send_sem=dsend_sem,
-                            recv_sem=dsems.at[el],
-                            device_id=(dest,),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start(priority=0)
-
-                return c
+        def dispatch_issue(lo_v, hi_v):
+            """Push the segments of visit positions [lo_v, hi_v)."""
 
             def one_v(v, c_v):
-                base_p = v * ep
-
                 def one_d(d, c_d):
-                    return one(base_p + lax.rem(d + me + 1, ep), c_d)
+                    dispatch_segment(v, d)
+                    return c_d
 
-                return lax.fori_loop(0, ep, one_d, c_v)
+                # Unrolled, so the scalar chain of one destination's copy
+                # (three table loads, the address arithmetic, the start)
+                # overlaps the next one's.
+                return lax.fori_loop(0, ep, one_d, c_v, unroll=min(ep, 16))
 
             lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
 
@@ -943,10 +994,10 @@ def _build_push_moe_kernel(
             two sublanes of slack keep two runs off one sublane. Nonempty
             runs only -- the callers predicate on the length.
             """
-            start = commit_start_sm[e, d]
+            start = commit_start_sm[d, e]
             lo = jnp.right_shift(start, tile_block_shift)
             hi = jnp.right_shift(start + region_blocks - 1, tile_block_shift)
-            dst = jnp.right_shift(push_dst_sm[e, d], tile_block_shift) + 2 * (
+            dst = jnp.right_shift(push_dst_sm[d, e], tile_block_shift) + 2 * (
                 me * g_local + e
             )
             return _mirror_base(e) + lo, dst, hi - lo + 1
@@ -958,10 +1009,10 @@ def _build_push_moe_kernel(
             # One tile committed one mirror sublane, whatever its row count.
             _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
 
-        def wait_shipped(parity, rows, subs):
-            """Wait until the wire has read `parity`'s staging slot.
+        def wait_shipped(slot, rows, subs):
+            """Wait until the wire has read out_vm staging slot `slot`.
 
-            `rows` and `subs` are what the tile that last held this parity
+            `rows` and `subs` are what the tile that last held this slot
             shipped out of it -- rows of payload and mirror sublanes -- and
             nothing else signals these two semaphores, so the counts are
             exact. `contrib_hbm` and `cscl_hbm` are here only for their row
@@ -971,11 +1022,11 @@ def _build_push_moe_kernel(
 
             @pl.when(rows > 0)
             def _():
-                _rows_wait(send_sems.at[parity], contrib_hbm, rows)
+                _rows_wait(send_sems.at[slot], contrib_hbm, rows)
 
             @pl.when(subs > 0)
             def _():
-                _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
+                _rows_wait(send_scl_sems.at[slot], cscl_hbm, subs)
 
         def prime_expert(e, lhs_slot, visit_i):
             """Wait expert ``e``'s dispatched rows and issue its first tile.
@@ -1000,10 +1051,10 @@ def _build_push_moe_kernel(
 
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
-            # carry = (tile_count, <per-parity outstanding counts>): the
-            # global tile counter and what each out_vm parity still owes --
-            # committed blocks, or shipped rows and mirror sublanes where the
-            # tile ships itself.
+            # carry = (tile_count, <per-slot outstanding counts>): the
+            # global tile counter and what each out_vm slot still owes --
+            # committed blocks per parity, or shipped rows then mirror
+            # sublanes per out_slots slot where the tile ships itself.
             # The weight slot indexes a contiguous counter so DISTANCE + 1 of
             # them occupy distinct slots; the DMA base stays the real expert.
             slot = lax.rem(visit_i, jnp.int32(nbuf))
@@ -1029,10 +1080,13 @@ def _build_push_moe_kernel(
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
-            # readers, so no wait is needed.
+            # readers, so no wait is needed. Visit 0's refill target was
+            # started by the prologue.
             if prefetches:
 
-                @pl.when(visit_i + prefetch_distance < n_visit)
+                @pl.when(
+                    jnp.logical_and(visit_i > 0, visit_i + prefetch_distance < n_visit)
+                )
                 def _():
                     refill_slot = lax.rem(visit_i + prefetch_distance, jnp.int32(nbuf))
                     ahead = visit_sm[visit_i + prefetch_distance]
@@ -1069,8 +1123,8 @@ def _build_push_moe_kernel(
                 # run; the scales go once, below, because a tile's are one
                 # sublane wherever its rows went.
                 for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
+                    run_start = commit_start_sm[d, e]
+                    run_len = commit_len_sm[d, e]
                     lo = jnp.maximum(run_start, tile_block_base)
                     hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
                     overlap = jnp.maximum(hi - lo, 0)
@@ -1081,7 +1135,7 @@ def _build_push_moe_kernel(
                     # contributes zero bytes either way.
                     lo = jnp.minimum(lo, hi)
                     src_block = lo - tile_block_base
-                    dst_block = contrib_off_sm[e, d] + (lo - run_start)
+                    dst_block = contrib_off_sm[d, e] + (lo - run_start)
 
                     @pl.when(overlap > 0)
                     def _(
@@ -1106,24 +1160,33 @@ def _build_push_moe_kernel(
                     commit_scl_sems.at[parity],
                 ).start()
 
-            def ship_tile(parity, t, tile_block_base, live_blocks):
+            def ship_tile(slot, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
 
                 Returns what this tile put on the wire -- payload rows and
-                mirror sublanes -- because that is what the next tile on this
-                parity has to wait for before it may overwrite the slot.
+                mirror sublanes -- because that is what the next tile in this
+                out_vm slot has to wait for before it may overwrite it.
 
-                Every offset here is the one the two-hop path would have
-                used: a commit wrote the tile's intersection with run (e, d)
-                at `contrib_off + (lo - run_start)` and the push read the
-                run's true rows back from `contrib_off`, so the tile's own
-                share of that run starts `lo - run_start` blocks into it.
+                The issue is serial scalar work between two FFNs and costs
+                about its scalar op count. An expert held in one tile -- most
+                decode visits -- contains each of its runs whole, so its
+                intersections are the run tables themselves and the copies go
+                out without the clipping arithmetic a partial tile needs.
                 """
-                rows_out = jnp.int32(0)
-                subs_out = jnp.int32(0)
-                for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
+
+                def clipped_run(d):
+                    """Run (e, d)'s intersection with this tile: (overlap
+                    blocks, true rows, source row, destination row,
+                    destination mirror sublane).
+
+                    Every offset is the one the two-hop path would have used:
+                    a commit wrote the tile's intersection with run (e, d) at
+                    `contrib_off + (lo - run_start)` and the push read the
+                    run's true rows back from `contrib_off`, so the tile's own
+                    share of that run starts `lo - run_start` blocks into it.
+                    """
+                    run_start = commit_start_sm[d, e]
+                    run_len = commit_len_sm[d, e]
                     lo = jnp.maximum(run_start, tile_block_base)
                     hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
                     overlap = jnp.maximum(hi - lo, 0)
@@ -1135,77 +1198,117 @@ def _build_push_moe_kernel(
                     # The run's true rows are its leading rows, so this tile
                     # carries whatever is left of them inside its overlap.
                     true_here = jnp.clip(
-                        true_rows_sm[e, d] - into_run, 0, overlap * ROWBLK
+                        true_rows_sm[d, e] - into_run, 0, overlap * ROWBLK
                     )
-                    is_me = jnp.int32(d) == me
+                    return (
+                        overlap,
+                        true_here,
+                        (lo - tile_block_base) * ROWBLK,
+                        push_dst_sm[d, e] * ROWBLK + into_run,
+                        mirror_sublane(d, run_start),
+                    )
 
-                    @pl.when(overlap > 0)
-                    def _(
-                        lo=lo,
-                        into_run=into_run,
-                        overlap=overlap,
-                        true_here=true_here,
-                        is_me=is_me,
-                        run_start=run_start,
-                        parity=parity,
-                        d=d,
-                    ):
-                        src_row = (lo - tile_block_base) * ROWBLK
-                        dst_row = push_dst_sm[e, d] * ROWBLK + into_run
-                        # One sublane per tile a run spans, at the destination
-                        # base that run's own arrival rows give it.
-                        dst_sub = (
-                            jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
-                            + 2 * (me * g_local + e)
-                            + t
-                            - jnp.right_shift(run_start, tile_block_shift)
+                def whole_run(d):
+                    """clipped_run for tile 0 of an expert it holds whole:
+                    the run itself, starting at its own slab block."""
+                    run_start = commit_start_sm[d, e]
+                    return (
+                        commit_len_sm[d, e],
+                        true_rows_sm[d, e],
+                        run_start * ROWBLK,
+                        push_dst_sm[d, e] * ROWBLK,
+                        mirror_sublane(d, run_start),
+                    )
+
+                def mirror_sublane(d, run_start):
+                    """One sublane per tile a run spans, at the destination
+                    base that run's own arrival rows give it."""
+                    return (
+                        jnp.right_shift(push_dst_sm[d, e], tile_block_shift)
+                        + 2 * (me * g_local + e)
+                        + t
+                        - jnp.right_shift(run_start, tile_block_shift)
+                    )
+
+                def ship(run):
+                    """Issue every destination's share; (rows, sublanes)."""
+                    rows_out = jnp.int32(0)
+                    subs_out = jnp.int32(0)
+                    for d in range(ep):
+                        overlap, true_here, src_row, dst_row, dst_sub = run(d)
+                        is_me = jnp.int32(d) == me
+                        ship_run(
+                            slot,
+                            d,
+                            is_me,
+                            overlap,
+                            true_here,
+                            src_row,
+                            dst_row,
+                            dst_sub,
                         )
+                        rows_out = rows_out + jnp.where(
+                            is_me, overlap * ROWBLK, true_here
+                        )
+                        subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
+                    return rows_out, subs_out
 
-                        @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
-                        def _():
-                            pltpu.make_async_remote_copy(
-                                src_ref=out_vm.at[parity, pl.ds(src_row, true_here)],
-                                dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
-                                send_sem=send_sems.at[parity],
-                                recv_sem=recv_sem,
-                                device_id=(jnp.int32(d),),
-                                device_id_type=pl.DeviceIdType.MESH,
-                            ).start()
+                # whole_run relies on the run tables' layout: an expert's
+                # (e, d) runs tile its slab contiguously from block 0, so
+                # expert_rows is their aligned sum, and an empty run has zero
+                # true rows (the same layout commit_tile relies on).
+                return lax.cond(
+                    jnp.logical_and(t == 0, expert_rows_sm[e] <= tile_m),
+                    lambda: ship(whole_run),
+                    lambda: ship(clipped_run),
+                )
 
-                        # The own-destination run needs no fabric, and it moves
-                        # the ALIGNED region the two-hop path moved: its trailing
-                        # padding rows are never read, but leaving them out would
-                        # change bytes the arrival buffer already holds.
-                        @pl.when(is_me)
-                        def _():
-                            pltpu.make_async_copy(
-                                out_vm.at[parity, pl.ds(src_row, overlap * ROWBLK)],
-                                recv_hbm.at[pl.ds(dst_row, overlap * ROWBLK)],
-                                send_sems.at[parity],
-                            ).start()
+            def ship_run(slot, d, is_me, overlap, true_here, src_row, dst_row, dst_sub):
+                """Issue destination d's share of a staged tile (static d)."""
 
-                        @pl.when(jnp.logical_not(is_me))
-                        def _():
-                            pltpu.make_async_remote_copy(
-                                src_ref=oscl_vm.at[parity],
-                                dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_sem=send_scl_sems.at[parity],
-                                recv_sem=recv_scl_sem,
-                                device_id=(jnp.int32(d),),
-                                device_id_type=pl.DeviceIdType.MESH,
-                            ).start()
+                @pl.when(overlap > 0)
+                def _():
+                    @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
+                    def _():
+                        pltpu.make_async_remote_copy(
+                            src_ref=out_vm.at[slot, pl.ds(src_row, true_here)],
+                            dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
+                            send_sem=send_sems.at[slot],
+                            recv_sem=recv_sem,
+                            device_id=(jnp.int32(d),),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
 
-                        @pl.when(is_me)
-                        def _():
-                            pltpu.make_async_copy(
-                                oscl_vm.at[parity],
-                                rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_scl_sems.at[parity],
-                            ).start()
+                    # The own-destination run needs no fabric, and it moves
+                    # the ALIGNED region the two-hop path moved: its trailing
+                    # padding rows are never read, but leaving them out would
+                    # change bytes the arrival buffer already holds.
+                    @pl.when(is_me)
+                    def _():
+                        pltpu.make_async_copy(
+                            out_vm.at[slot, pl.ds(src_row, overlap * ROWBLK)],
+                            recv_hbm.at[pl.ds(dst_row, overlap * ROWBLK)],
+                            send_sems.at[slot],
+                        ).start()
 
-                    rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
-                    subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
-                return rows_out, subs_out
+                    @pl.when(jnp.logical_not(is_me))
+                    def _():
+                        pltpu.make_async_remote_copy(
+                            src_ref=oscl_vm.at[slot],
+                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
+                            send_sem=send_scl_sems.at[slot],
+                            recv_sem=recv_scl_sem,
+                            device_id=(jnp.int32(d),),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
+
+                    @pl.when(is_me)
+                    def _():
+                        pltpu.make_async_copy(
+                            oscl_vm.at[slot],
+                            rscl_hbm.at[pl.ds(dst_sub, 1)],
+                            send_scl_sems.at[slot],
+                        ).start()
 
             def tile_body(t, carried):
                 """Compute tile t, stage it for the wire and ship it."""
@@ -1215,15 +1318,22 @@ def _build_push_moe_kernel(
                 live_blocks = live_rows // ROWBLK
                 tile_block_base = t * tile_blocks  # expert-local block base
                 parity = lax.rem(tile_count, jnp.int32(OUT_PARITIES))
+                # The out_vm slot this tile stages in: the parity, or one of
+                # out_slots where the tile ships itself.
+                oslot = (
+                    lax.rem(tile_count, jnp.int32(out_slots))
+                    if out_slots != OUT_PARITIES
+                    else parity
+                )
 
-                # out_vm[parity] reuse guard. Predicated on the outstanding
+                # out_vm[oslot] reuse guard. Predicated on the outstanding
                 # count rather than on the tile count, because the drain
                 # zeroes them.
                 if push_from_vmem:
                     wait_shipped(
-                        parity,
-                        jnp.where(parity == 0, carried[1], carried[2]),
-                        jnp.where(parity == 0, carried[3], carried[4]),
+                        oslot,
+                        _pick(oslot, carried[1 : 1 + out_slots]),
+                        _pick(oslot, carried[1 + out_slots :]),
                     )
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
@@ -1254,6 +1364,23 @@ def _build_push_moe_kernel(
                 def _():
                     nxt = visit_sm[visit_i + 1]
                     prime_expert(nxt, other_parity, visit_i + 1)
+
+                # The previous visit's runs go out from inside this visit's
+                # first FFN; its last tile sits on the other parity.
+                pushes_prev = None
+                if interleave_push:
+                    pushes_prev = push_runs_in_ffn(
+                        jnp.logical_and(t == 0, visit_i > 0),
+                        visit_i,
+                        other_parity,
+                        jnp.where(parity == 0, carried[2], carried[1]),
+                    )
+                after_gate_up = pushes_prev[0] if pushes_prev else None
+                after_down_dot = pushes_prev[1] if pushes_prev else None
+                if dispatch_in_ffn:
+                    after_down_dot = dispatch_ahead_in_ffn(
+                        t == 0, visit_i, after_down_dot
+                    )
 
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
@@ -1311,6 +1438,9 @@ def _build_push_moe_kernel(
                             qb=rhs_qb,
                             act_fn=act_fn,
                             w1b=w1b_row,
+                            after_gate_up=after_gate_up,
+                            after_down_dot=after_down_dot,
+                            interleave_act=not has_w1_bias,
                             logical_intermediate_size=(
                                 effective_inter if trim_gate_up_padding else None
                             ),
@@ -1391,13 +1521,10 @@ def _build_push_moe_kernel(
 
                     # Store slots must be static, so these branches stay
                     # static.
-                    @pl.when(parity == 0)
-                    def _():
-                        store_parity(0)
-
-                    @pl.when(parity == 1)
-                    def _():
-                        store_parity(1)
+                    for static_slot in range(out_slots):
+                        pl.when(oslot == static_slot)(
+                            lambda static_slot=static_slot: store_parity(static_slot)
+                        )
 
                 # Exactly one rung runs: live_rows is a whole number of
                 # ROWBLK in [ROWBLK, tile_m], and the rungs partition that.
@@ -1413,22 +1540,32 @@ def _build_push_moe_kernel(
 
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
-                        parity, t, tile_block_base, live_blocks
+                        oslot, t, tile_block_base, live_blocks
                     )
                     return (
                         tile_count + 1,
-                        jnp.where(parity == 0, rows_out, carried[1]),
-                        jnp.where(parity == 1, rows_out, carried[2]),
-                        jnp.where(parity == 0, subs_out, carried[3]),
-                        jnp.where(parity == 1, subs_out, carried[4]),
+                        *(
+                            jnp.where(oslot == q, rows_out, carried[1 + q])
+                            for q in range(out_slots)
+                        ),
+                        *(
+                            jnp.where(oslot == q, subs_out, carried[1 + out_slots + q])
+                            for q in range(out_slots)
+                        ),
                     )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
+                pending0, pending1 = carried[1], carried[2]
+                if interleave_push:
+                    # The first FFN waited the other parity's commits.
+                    waited = jnp.logical_and(t == 0, visit_i > 0)
+                    pending0 = jnp.where(waited & (parity == 1), 0, pending0)
+                    pending1 = jnp.where(waited & (parity == 0), 0, pending1)
 
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, live_blocks, pending0),
+                    jnp.where(parity == 1, live_blocks, pending1),
                 )
 
             carry = lax.fori_loop(0, n_tiles, tile_body, carry)
@@ -1467,14 +1604,15 @@ def _build_push_moe_kernel(
             return (tile_count, jnp.int32(0), jnp.int32(0))
 
         def drain_shipped(carried):
-            """Wait out whatever the last tile on each parity put on the wire.
+            """Wait out whatever the last tile in each out_vm slot put on the
+            wire.
 
             Every earlier tile was already waited by the reuse guard of the
-            tile two later on its parity, so these are the only sends left
+            tile out_slots later in its slot, so these are the only sends left
             and their counts are the whole of the send semaphores' credit.
             """
-            for p in range(host.OUT_PARITIES):
-                wait_shipped(p, carried[1 + p], carried[3 + p])
+            for q in range(out_slots):
+                wait_shipped(q, carried[1 + q], carried[1 + out_slots + q])
 
         # Visit 0 is a SparseCore-delivered position, so its first tile is
         # issued before the barrier; the TensorCore's own first pushes go out
@@ -1492,73 +1630,124 @@ def _build_push_moe_kernel(
 
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
+            for d in range(ep):
+                push_run(e, d)
+
+        def push_run(e, d):
+            """Push expert e's region for destination d (static)."""
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for d in range(ep):
-                region_blocks = commit_len_sm[e, d]
-                # A staged build's contribution slab is shaped like the expert
-                # slab (see commit_tile); otherwise it is packed per dest.
-                src_row = (
-                    expert_base_sm[e] + commit_start_sm[e, d] * ROWBLK
-                    if hbm_staging
-                    else contrib_off_sm[e, d] * ROWBLK
-                )
-                dst_block = push_dst_sm[e, d]
-                is_me = jnp.int32(d) == me
+            region_blocks = commit_len_sm[d, e]
+            # A staged build's contribution slab is shaped like the expert
+            # slab (see commit_tile); otherwise it is packed per dest.
+            src_row = (
+                expert_base_sm[e] + commit_start_sm[d, e] * ROWBLK
+                if hbm_staging
+                else contrib_off_sm[d, e] * ROWBLK
+            )
+            dst_block = push_dst_sm[d, e]
+            is_me = jnp.int32(d) == me
 
-                @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
-                def _():
-                    # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+            @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
+            def _():
+                # One expert per push, so the region IS expert e's run.
+                true_rows = true_rows_sm[d, e]
 
-                    def push_run():
-                        """The rows themselves, at their true length."""
-                        pltpu.make_async_remote_copy(
-                            src_ref=contrib_hbm.at[pl.ds(src_row, true_rows)],
-                            dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            send_sem=send_sem,
-                            recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
-
-                    # A nonempty region can hold an empty (e, d) run.
-                    pl.when(true_rows > 0)(push_run)
-                    # Scale mirror: the source tiles this run's rows
-                    # fall in, landing at the base the destination's own
-                    # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                def push_rows():
+                    """The rows themselves, at their true length."""
                     pltpu.make_async_remote_copy(
-                        src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
+                        src_ref=contrib_hbm.at[pl.ds(src_row, true_rows)],
+                        dst_ref=recv_hbm.at[
+                            pl.ds(push_dst_sm[d, e] * ROWBLK, true_rows)
+                        ],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
                         device_id=(jnp.int32(d),),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
-                # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
+                # A nonempty region can hold an empty (e, d) run.
+                pl.when(true_rows > 0)(push_rows)
+                # Scale mirror: the source tiles this run's rows
+                # fall in, landing at the base the destination's own
+                # plan gave the run.
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_remote_copy(
+                    src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    send_sem=send_scl_sem,
+                    recv_sem=recv_scl_sem,
+                    device_id=(jnp.int32(d),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+            # Safe to defer: recv is read only after the drain.
+            @pl.when(_and_nonempty(is_me, region_blocks))
+            def _():
+                pltpu.make_async_copy(
+                    contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
+                    recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
+                    mehop_sem,
+                ).start()
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_copy(
+                    cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    mehop_scl_sem,
+                ).start()
+
+        def push_runs_in_ffn(first_ffn, visit_i, parity, pending):
+            """(after_gate_up, after_down_dot) hooks for expert_ffn_blockscale
+            that push the previous visit's runs from inside this visit's first
+            FFN, where the matrix unit binds and the scalar unit that issues the
+            pushes is otherwise idle: between two visits they ran serially
+            (about 70 bundles per destination). The commits of the previous
+            visit's last tile (`pending` blocks on `parity`) are waited after
+            the gate/up contraction and its activation, a whole contraction
+            after they were issued; destination d's run goes out after down
+            output chunk d * chunks // ep."""
+            prev = visit_sm[jnp.maximum(visit_i - 1, 0)]
+            chunks = hidden // FP4_OUTPUT_CHUNK
+
+            def after_gate_up():
+                @pl.when(jnp.logical_and(first_ffn, pending > 0))
                 def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                    wait_commits(parity, pending)
+
+            def after_down_dot(chunk):
+                for d in range(ep):
+                    if d * chunks // ep == chunk:
+                        pl.when(first_ffn)(lambda d=d: push_run(prev, d))
+
+            return after_gate_up, after_down_dot
+
+        def dispatch_ahead_in_ffn(first_ffn, visit_i, then=None):
+            """An after_down_dot hook for expert_ffn_blockscale that pushes
+            the visit position `dispatch_ahead` past this visit's window from
+            inside its first FFN, where the matrix unit binds and the scalar
+            unit is otherwise idle; between two visits the same issue runs
+            serially. The d-th destination of the stagger goes out after down
+            output chunk d * chunks // ep; `then` is the hook it wraps."""
+            ahead = visit_i + sc_prepush + dispatch_ahead
+            chunks = hidden // FP4_OUTPUT_CHUNK
+
+            def after_down_dot(chunk):
+                if then is not None:
+                    then(chunk)
+                for d in range(ep):
+                    if d * chunks // ep == chunk:
+                        pl.when(jnp.logical_and(first_ffn, ahead < g_local))(
+                            lambda d=d: dispatch_segment(ahead, d)
+                        )
+
+            return after_down_dot
 
         def visit_step(visit_i, carry):
-            """One step of the visit list: compute, then drain and push."""
+            """One step of the visit list: compute, then drain and push (a
+            staged four-bit build pushes from inside the next FFN instead)."""
             e = visit_sm[visit_i]
-            if tc_dispatch:
+            if tc_dispatch and not dispatch_in_ffn:
                 # Push the position sc_prepush + dispatch_ahead visits ahead,
                 # so a peer's rows for its next experts are in flight while it
                 # computes.
@@ -1576,8 +1765,12 @@ def _build_push_moe_kernel(
                 carry = drain_commits(carry)
                 push_expert(e)
                 return carry
-            # A staged build pushes the PREVIOUS visit's runs here, so this
-            # visit's last commits land while the next visit computes. Of the
+            if interleave_push:
+                # This visit's first FFN pushed the PREVIOUS visit's runs
+                # (push_runs_in_ffn).
+                return carry
+            # Any other staged build pushes the PREVIOUS visit's runs here, so
+            # this visit's last commits land while the next visit computes. Of the
             # previous visit, only its last tile can still owe commits: it
             # sits on the parity this visit did not end on, which this
             # visit's tiles reused (and so waited) unless it ran one tile.
@@ -1601,7 +1794,9 @@ def _build_push_moe_kernel(
 
             return carry
 
-        carry0 = tuple(jnp.int32(0) for _ in range(5 if push_from_vmem else 3))
+        carry0 = tuple(
+            jnp.int32(0) for _ in range(1 + 2 * out_slots if push_from_vmem else 3)
+        )
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
         if hbm_staging:
             # The last visit's runs, deferred past the loop.
@@ -1614,9 +1809,9 @@ def _build_push_moe_kernel(
         def drain_transport():
             """Consume the pushes and the commits the per-tile waits left."""
             if push_from_vmem:
-                # Sends are per staging parity and the reuse guards already
-                # took all but the last two; arrivals are still a total,
-                # because a peer signals them whatever parity it sent from.
+                # Sends are per staging slot and the reuse guards already
+                # took all but the last out_slots; arrivals are still a total,
+                # because a peer signals them whatever slot it sent from.
                 drain_shipped(carry_end)
                 _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
                 _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
@@ -1632,9 +1827,9 @@ def _build_push_moe_kernel(
             _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
-            self_blocks = commit_len_sm[0, me]
+            self_blocks = commit_len_sm[me, 0]
             for g in range(1, g_local):
-                self_blocks = self_blocks + commit_len_sm[g, me]
+                self_blocks = self_blocks + commit_len_sm[me, g]
             _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
             _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
@@ -1673,6 +1868,7 @@ def _build_push_moe_kernel(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 pad_scale_rows=pad_scale_rows,
+                out_slots=out_slots,
             )
         ]
         + [
@@ -1699,9 +1895,9 @@ def _build_push_moe_kernel(
         ]
         + (
             [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
+                pltpu.SemaphoreType.DMA((out_slots,)),  # send_sems
                 pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
+                pltpu.SemaphoreType.DMA((out_slots,)),  # send_scl_sems
                 pltpu.SemaphoreType.DMA,  # recv_scl_sem
             ]
             if push_from_vmem
@@ -1799,8 +1995,11 @@ def _build_push_moe_kernel(
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
                 vmem_limit_bytes=host.vmem_limit(),
-                # Bounds checks cost time and change no computed value.
+                # Bounds checks cost time and change no computed value; so do
+                # the exit checks of its ~70 DMA semaphores, a serial run of
+                # flag reads after the body on every call.
                 disable_bounds_checks=True,
+                disable_semaphore_checks=True,
             ),
             name=name,
         )
@@ -1866,9 +2065,24 @@ def _build_push_moe_kernel(
                     f"{what}, and it is "
                     f"{'present' if operand is not None else 'absent'}"
                 )
+        # An int32 slab (row-scale bit patterns) may run past the slab's rows:
+        # the kernel reads only the rows it routes, and any whole lane blocks
+        # are taken as they lie, so no retile is needed to cut them off.
+        slab_words = host.act_scale_slab_rows(ragged_rows_alloc) * HIDDEN_LANE_BLOCK
+        if (
+            has_act_scale
+            and act_scales.dtype == jnp.int32
+            and (act_scales.size % HIDDEN_LANE_BLOCK or act_scales.size < slab_words)
+        ):
+            raise ValueError(
+                f"an int32 activation scale slab of {act_scales.size} words does "
+                f"not cover the {slab_words}-word slab in whole lane blocks"
+            )
         act_scale_arg = (
             (
-                act_scales.reshape(
+                act_scales.reshape(-1, HIDDEN_LANE_BLOCK)
+                if act_scales.dtype == jnp.int32
+                else act_scales.reshape(
                     host.act_scale_slab_rows(ragged_rows_alloc), HIDDEN_LANE_BLOCK
                 ),
             )
@@ -2242,143 +2456,156 @@ def build_combine_fs_kernel(**kwargs):
     return fn
 
 
-def decode_combine_applies(t_local):
-    """Whether the one-pass decode combine serves this step's shape: below the
-    pipelined combine's floor, whole bf16 output tiles, and at most
-    COMBINE_TOKENS tokens -- what one step of the pipelined combine stages and
-    waits for at once (at the drafter's 240 rows x 3 the single wait on every
-    row never returned)."""
+# DMAs the decode combine fetches its arrival buffer with, alternating queues.
+DECODE_COMBINE_ROW_CHUNKS = 4
+# Largest step the decode combine takes. Past it XLA's epilogue gathers the
+# rows on the SparseCore, off the TensorCore: at 192 tokens a shard (ep8, four
+# chained layers, tpu7x) the kernel cost 8.8 us a layer against 7.8 us of
+# gather, while at 96 it saved 7.5 us.
+DECODE_COMBINE_MAX_TOKENS = 128
+
+
+def decode_combine_applies(t_local, mirror_lanes):
+    """Whether the one-pass decode combine serves this step's shape: at most
+    DECODE_COMBINE_MAX_TOKENS, in whole bf16 output tile groups, with one
+    lane row of scales per mirror sublane (its coefficient rows scale the
+    arrival rows' lane blocks)."""
     return (
-        not combine_step_tokens(t_local)
+        t_local <= DECODE_COMBINE_MAX_TOKENS
         and t_local % COMBINE_GROUP == 0
-        and t_local <= COMBINE_TOKENS
+        and mirror_lanes == HIDDEN_LANE_BLOCK
     )
 
 
 def _build_combine_decode_kernel(
-    *, t_local, topk, mirror_lanes, lane_blocks, wire_dtype, out_dtype, out_scale=None
+    *,
+    t_local,
+    topk,
+    mirror_sublanes,
+    mirror_lanes,
+    arrival_rows,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    out_scale=None,
 ):
     """out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]], for a
     decode step's few tokens.
 
-    The fs combine's arithmetic (same f32 coefficient, same order over k)
-    without its step pipeline: every arrival row and the mirror sublane
-    holding its scale are fetched up front, then one pass sums them. XLA's
-    epilogue at these sizes gathers the rows on the TensorCore one at a time
-    and reads the whole scale mirror to look up t_local * topk values.
+    The fs combine's arithmetic (same f32 coefficient, same order over k,
+    the same tile-group relayout) without its step pipeline. At decode sizes
+    the whole arrival buffer, alignment slack included, is small, so it
+    comes in with DECODE_COMBINE_ROW_CHUNKS DMAs rather than one per row
+    (whose issue cost the scalar core pays per row), and the whole scale
+    mirror with one more, into VMEM. While the rows land, each pair's
+    coefficient is formed on the vector unit: its mirror sublane is loaded,
+    rotated so its lane comes first, broadcast and multiplied by the router
+    weight. The rows are then picked out of VMEM by their positions. XLA's
+    epilogue instead gathers the rows on the TensorCore and looks the scales
+    up with a separate pass over the mirror.
 
-    `sub`/`lane` split the clamped mirror position; the sublane's 128 scales
-    land in SMEM and the lane is read there. `keep` (one 0/1 a token) marks
-    the tokens that route: the rest (a bucket's padding) fetch nothing and
-    come out zero, and a kept token's terms are unchanged.
-
-    With `out_scale`, the call also takes an addend of the output's shape and
-    returns `fold_scaled_add(combine, addend, out_scale)` as the fs combine
-    does, the unrouted tokens' combine being zero.
+    With `out_scale`, the call also takes the token mask and an addend of the
+    output's shape and returns `fold_scaled_add(combine, addend, out_scale)`
+    as the fs combine does, a masked token's combine being zero.
     """
     n = t_local * topk
     gt = COMBINE_GROUP
-    hidden = lane_blocks * HIDDEN_LANE_BLOCK
+    lanes = HIDDEN_LANE_BLOCK
+    hidden = lane_blocks * lanes
+    # A token's f32 sum, padded to whole registers in the group buffer.
+    acc_rows = align_up(lane_blocks, 8)
+    lane_shift = host.pow2_shift(mirror_lanes, "the mirror's lane count")
+    if mirror_lanes != lanes:
+        raise ValueError(
+            f"the coefficient rows are {mirror_lanes} mirror lanes wide and "
+            f"scale {lanes}-lane row blocks: tile_m must be {lanes}"
+        )
     fold = out_scale is not None
+    chunk_rows = -(-arrival_rows // DECODE_COMBINE_ROW_CHUNKS)
+    chunks = -(-arrival_rows // chunk_rows)
 
-    def kernel(
-        pos_sm,
-        sub_sm,
-        lane_sm,
-        tw_sm,
-        keep_sm,
-        scales_hbm,
-        arr_hbm,
-        *refs,
-    ):
+    def kernel(*refs):
+        pos_sm, scl_sm, tw_sm, scales_hbm, arr_hbm = refs[:5]
+        add_hbm = refs[5] if fold else None
+        out_ref, rows_vm, mirror_vm, coef_vm, acc_vm, sems, *add_vm = refs[5 + fold :]
+        # The mirror first: the coefficients need it while the rows land.
+        mirror_copy = pltpu.make_async_copy(scales_hbm, mirror_vm, sems.at[1])
+        mirror_copy.start()
+        for c in range(chunks):
+            r0 = c * chunk_rows
+            rows = pl.ds(r0, min(chunk_rows, arrival_rows - r0))
+            pltpu.make_async_copy(arr_hbm.at[rows], rows_vm.at[rows], sems.at[0]).start(
+                priority=c % 2
+            )
+        add_copy = None
         if fold:
-            add_ref, out_ref, rows_vm, scl_sm, tile_vm, kept_sm, pad_sm, sems = refs
-        else:
-            out_ref, rows_vm, scl_sm, tile_vm, kept_sm, pad_sm, sems = refs
+            add_copy = pltpu.make_async_copy(add_hbm, add_vm[0], sems.at[2])
+            add_copy.start()
+        mirror_copy.wait()
 
-        def compact(i, kept):
-            # Both written every token; each kept only where its count
-            # advances past it.
-            kept_sm[kept] = i
-            pad_sm[i - kept] = i
-            return kept + keep_sm[i]
-
-        def start(c, carry):
-            i = kept_sm[c]
-            for k in range(topk):
-                j = i * topk + k
-                # Alternate queues by slot, as the pipelined combine does.
-                pltpu.make_async_copy(
-                    arr_hbm.at[pos_sm[j]], rows_vm.at[k * t_local + i], sems.at[0]
-                ).start(priority=k % 2)
-                pltpu.make_async_copy(
-                    scales_hbm.at[pl.ds(sub_sm[j], 1)],
-                    scl_sm.at[pl.ds(j, 1)],
-                    sems.at[1],
-                ).start()
+        def coefficients(g, carry):
+            for u in range(gt * topk):
+                j = g * gt * topk + u
+                e = scl_sm[j]
+                sub = lax.shift_right_logical(e, lane_shift)
+                lane = e & (mirror_lanes - 1)
+                line = mirror_vm[pl.ds(sub, 1), :]
+                first = pltpu.roll(line, (mirror_lanes - lane) & (mirror_lanes - 1), 1)
+                coef_vm[pl.ds(j, 1), :] = (
+                    jnp.broadcast_to(first[:, :1], (1, mirror_lanes)) * tw_sm[j]
+                )
             return carry
 
-        def wait_tokens(tokens):
-            # DMA semaphores count bytes: one wait the size of `tokens`
-            # tokens' topk rows, and one for their sublanes; this holds while
-            # `start` issues exactly topk of each for every kept token.
-            w = tokens * topk
-            pltpu.make_async_copy(
-                scl_sm.at[pl.ds(0, w)], scl_sm.at[pl.ds(0, w)], sems.at[1]
-            ).wait()
-            pltpu.make_async_copy(
-                rows_vm.at[pl.ds(0, w)], rows_vm.at[pl.ds(0, w)], sems.at[0]
-            ).wait()
+        lax.fori_loop(0, t_local // gt, coefficients, jnp.int32(0))
+        # DMA semaphores count bytes: one wait the size of the whole buffer.
+        pltpu.make_async_copy(rows_vm, rows_vm, sems.at[0]).wait()
+        if add_copy is not None:
+            add_copy.wait()
 
-        # Loops over the compacted ids rather than guarded loops over every
-        # token: the compiler predicates a guarded DMA body, which still
-        # issues every token's scalar work, and a guarded reduce body adds
-        # its branches to every routed token.
-        kept = lax.fori_loop(0, t_local, compact, jnp.int32(0))
-        lax.fori_loop(0, kept, start, jnp.int32(0))
-        # The kept count, waited as a sum of static powers of two.
-        for b in reversed(range(t_local.bit_length())):
-            pl.when((kept & (1 << b)) != 0)(functools.partial(wait_tokens, 1 << b))
-
-        def reduce_token(c, carry):
-            i = kept_sm[c]
-            acc = None
-            for k in range(topk):
-                j = i * topk + k
-                c_val = scl_sm[j, lane_sm[j]] * tw_sm[j]
-                term = rows_vm[k * t_local + i].astype(jnp.float32) * c_val
-                acc = term if acc is None else acc + term
-            tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+        def group(g, carry):
+            for u in range(gt):
+                i = g * gt + u
+                acc = None
+                for k in range(topk):
+                    j = i * topk + k
+                    coef = coef_vm[pl.ds(j, 1), :]
+                    row = jnp.maximum(pos_sm[j], 0)
+                    term = rows_vm[row].astype(jnp.float32) * coef
+                    acc = term if acc is None else acc + term
+                if fold:
+                    keep = pos_sm[i * topk] >= 0
+                    acc = jnp.where(keep, acc, jnp.zeros_like(acc))
+                acc_vm[pl.ds(u * acc_rows, lane_blocks)] = acc
+            row0 = pl.multiple_of(g * gt, gt)
+            for lb in range(lane_blocks):
+                tile = (pl.ds(row0, gt), pl.ds(lb * lanes, lanes))
+                v = acc_vm[pl.ds(lb, gt, stride=acc_rows)].astype(out_dtype)
+                if fold:
+                    v = fold_scaled_add(v, add_vm[0][tile], out_scale)
+                out_ref[tile] = v
             return carry
 
-        def zero_token(c, carry):
-            tile_vm[pad_sm[c]] = jnp.zeros((lane_blocks, HIDDEN_LANE_BLOCK), out_dtype)
-            return carry
+        lax.fori_loop(0, t_local // gt, group, jnp.int32(0))
 
-        lax.fori_loop(0, kept, reduce_token, jnp.int32(0))
-        lax.fori_loop(0, t_local - kept, zero_token, jnp.int32(0))
-        for g in range(t_local // gt):
-            rows = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
-            if fold:
-                rows = fold_scaled_add(rows, add_ref[pl.ds(g * gt, gt)], out_scale)
-            out_ref[pl.ds(g * gt, gt)] = rows
-
-    rows_bytes = n * lane_blocks * HIDDEN_LANE_BLOCK * jnp.dtype(wire_dtype).itemsize
+    rows_bytes = arrival_rows * align_up(lane_blocks, 32) * lanes
+    rows_bytes *= jnp.dtype(wire_dtype).itemsize
     tile_bytes = t_local * hidden * jnp.dtype(out_dtype).itemsize
+    # The mirror, the coefficient rows and the group's f32 sums.
+    small_bytes = 4 * lanes * (align_up(mirror_sublanes, 8) + n + gt * acc_rows)
+    vmem = pltpu.MemorySpace.VMEM
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2
-            + [pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)] * fold,
-            out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
+            num_scalar_prefetch=3,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * (2 + fold),
+            out_specs=pl.BlockSpec(memory_space=vmem),
             scratch_shapes=(
-                pltpu.VMEM((n, lane_blocks, HIDDEN_LANE_BLOCK), wire_dtype),
-                pltpu.SMEM((n, mirror_lanes), jnp.float32),
-                pltpu.VMEM((t_local, lane_blocks, HIDDEN_LANE_BLOCK), out_dtype),
-                pltpu.SMEM((t_local,), jnp.int32),
-                pltpu.SMEM((t_local,), jnp.int32),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((arrival_rows, lane_blocks, lanes), wire_dtype),
+                pltpu.VMEM((mirror_sublanes, mirror_lanes), jnp.float32),
+                pltpu.VMEM((n, mirror_lanes), jnp.float32),
+                pltpu.VMEM((gt * acc_rows, lanes), jnp.float32),
+                pltpu.SemaphoreType.DMA((3,)),
+                *[pltpu.VMEM((t_local, hidden), out_dtype)] * fold,
             ),
             grid=(),
         ),
@@ -2386,8 +2613,12 @@ def _build_combine_decode_kernel(
         # Only what the call holds (plus slack for Mosaic's own scratch), so
         # XLA can keep the layer's neighbouring values in VMEM around it.
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=rows_bytes + (2 + fold) * tile_bytes + (2 << 20),
+            vmem_limit_bytes=rows_bytes
+            + small_bytes
+            + (1 + fold) * tile_bytes
+            + (2 << 20),
             disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         name=f"moe_combine_decode_t{t_local}_k{topk}" + ("_add" if fold else ""),
     )
@@ -2395,34 +2626,41 @@ def _build_combine_decode_kernel(
     # One jit around the call: the HBM pins below are only for the pallas_call
     # to read, and an eager shard_map would hand them to other primitives.
     @jax.jit
-    def pinned_call(pos, sub, lane, tw, keep, arrival_scales, arrivals, *addend):
-        # Left in HBM: only t_local * topk rows and sublanes are read, and
-        # otherwise XLA stages both whole buffers into VMEM ahead of the call.
+    def pinned_call(tables, arrival_scales, arrivals, addend):
+        # Left in HBM: the kernel moves them itself.
         return call(
-            pos,
-            sub,
-            lane,
-            tw,
-            keep,
+            *tables,
             pltpu.with_memory_space_constraint(arrival_scales, pltpu.HBM),
             pltpu.with_memory_space_constraint(arrivals, pltpu.HBM),
-            *addend,
+            *(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in addend),
         )
 
-    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep, addend=None):
-        if fold != (addend is not None):
-            raise ValueError("the addend goes with out_scale, and only with it")
-        # Token-major tables, like the fs combine.
-        scl = scl.astype(jnp.int32).reshape(-1)
-        return pinned_call(
-            pos.astype(jnp.int32).reshape(-1),
-            scl // mirror_lanes,
-            scl % mirror_lanes,
+    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
+        if arrivals.shape[0] != arrival_rows or arrival_scales.shape != (
+            mirror_sublanes,
+            mirror_lanes,
+        ):
+            raise ValueError(
+                f"built for {arrival_rows} arrival rows and a "
+                f"[{mirror_sublanes}, {mirror_lanes}] mirror, called with "
+                f"{arrivals.shape[0]} and {list(arrival_scales.shape)}"
+            )
+        # Token-major tables, like the fs combine. A masked token's
+        # positions are -1: the kernel reads row 0 for it and zeroes its sum.
+        pos = pos.astype(jnp.int32)
+        if fold:
+            assert keep is not None and addend is not None
+            pos = jnp.where(keep[:, None], pos, -1)
+        tables = (
+            pos.reshape(-1),
+            scl.astype(jnp.int32).reshape(-1),
             topk_weights.astype(jnp.float32).reshape(-1),
-            keep.astype(jnp.int32).reshape(-1),
+        )
+        return pinned_call(
+            tables,
             arrival_scales.astype(jnp.float32),
             arrivals,
-            *(() if addend is None else (addend,)),
+            (addend,) if fold else (),
         )
 
     return fn

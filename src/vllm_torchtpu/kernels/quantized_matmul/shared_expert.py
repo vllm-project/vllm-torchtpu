@@ -35,10 +35,7 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
     SHARED_EXPERT_TUNING,
     get_tpu_version,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import (
-    quantize_tensor,
-    xla_quantized_matmul,
-)
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 _FP8_MAX = 448.0
 
@@ -381,10 +378,11 @@ def fp8_swiglu_down(h: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
 
 # Chip-pair split of the gate_up projection (``fp8_swiglu_gate_up_pair``): the
 # two TensorCores of a chip each multiply both cores' rows by half of w13's
-# columns, so each streams half of it. Rows per core: 16, or FP8 row-tile
-# multiples up to PAIR_MAX_ROWS (half h's rows land at row h * T of an FP8
-# scratch).
-PAIR_MAX_ROWS = 64
+# columns, so each streams half of it. Rows per core: multiples of 16 up to
+# PAIR_MAX_ROWS; at 256 the exchanged rows cost more than the halved weight
+# stream saves. Half h's rows land at row h * S of an FP8 scratch,
+# S = _pair_stride(rows).
+PAIR_MAX_ROWS = 128
 _PAIR_ROW_TILE = 16
 _FP8_ROW_TILE = 32
 # The weight stream: every window of a core's 2304 columns issued at entry,
@@ -410,30 +408,41 @@ def is_pair_supported(
     tokens, k = x.shape
     inter = w2.shape[0]
     return (
-        (tokens == _PAIR_ROW_TILE or tokens % _FP8_ROW_TILE == 0)
+        tokens % _PAIR_ROW_TILE == 0
         and 0 < tokens <= PAIR_MAX_ROWS
         and w13.shape == (k, 2 * inter)
         and inter % PAIR_WIDTH == 0
         and k % (PAIR_K_SPLIT * _FP8_ROW_TILE) == 0
-        and s13.size == 2 * inter
+        and s13.shape == (2 * inter,)
         and x.dtype == jnp.bfloat16
         and w13.dtype == jnp.float8_e4m3fn
         and s13.dtype == jnp.float32
     )
 
 
+def _pair_stride(tokens):
+    """Rows between the two halves' rows in the FP8 scratch: an FP8 row-tile
+    multiple, so the second half's slice starts on a tile, except at 16 rows
+    (one half-tile each, as the 16-row build always ran)."""
+    if tokens == _PAIR_ROW_TILE:
+        return tokens
+    return -(-tokens // _FP8_ROW_TILE) * _FP8_ROW_TILE
+
+
 def _matmul_pair_kernel(
-    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
+    rank,  # SMEM [1] i32: this core's mesh index
+    x,  # [T, k] bf16: this core's rows
+    w,  # HBM [k, n] fp8
+    s,  # HBM [n] f32
+    out,  # HBM [T, n] bf16: this core's rows
+    xb,  # [T, k] bf16
     q,  # [T, k] fp8: this core's quantized rows
     xs,  # [T, 1] f32: their row scales
-    w,  # HBM [k, n] fp8
-    s,  # HBM [1, n] f32
-    out,  # HBM [T, n] bf16: this core's rows
-    qb,  # [2T, k] fp8: half h's rows at rows h * T
-    xsb,  # [2T, 1] f32
+    qb,  # [2S, k] fp8: half h's rows at rows h * S (S = _pair_stride(T))
+    xsb,  # [2S, 1] f32
     wb,  # [depth, k, width] fp8
-    sb,  # [1, n / 2] f32: this half's column scales
-    ob,  # [windows, 2T, width] bf16
+    sb,  # [n / 2] f32: this half's column scales
+    ob,  # [windows, 2S, width] bf16
     rsem,  # DMA [2]: local row copies
     ssem,  # DMA
     wsem,  # DMA [depth]
@@ -441,18 +450,29 @@ def _matmul_pair_kernel(
     rrecv,  # DMA [2]: the mate's rows
     orecv,  # DMA: the mate's columns of this core's rows
     send,  # DMA: every copy to the mate
+    xsem,  # DMA: the rows' copy in
     *,
+    pairs,
     priority,
     k_split,
 ):
     tokens = q.shape[0]
-    half_n = sb.shape[1]
+    stride = qb.shape[0] // 2
+    half_n = sb.shape[0]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
-    mate, half = ids[0], ids[1]
+    # Scalar selects over the static table: a table operand would be one
+    # more scalar prefetch, waited before the body (and the weight stream).
+    me = rank[0]
+    mate, half = (jnp.int32(v) for v in pairs[0])
+    for r, (m, h) in enumerate(pairs[1:], 1):
+        mate = jnp.where(me == r, jnp.int32(m), mate)
+        half = jnp.where(me == r, jnp.int32(h), half)
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
-    mine = pl.multiple_of(half * tokens, _PAIR_ROW_TILE)
-    theirs = pl.multiple_of(tokens - mine, _PAIR_ROW_TILE)
+    # Rows between the halves (stride > tokens) are never written: the dot's
+    # rows are independent and those rows' results are never copied out.
+    mine = pl.multiple_of(half * stride, _PAIR_ROW_TILE)
+    theirs = pl.multiple_of(stride - mine, _PAIR_ROW_TILE)
     col0 = pl.multiple_of(half * half_n, width)
 
     def stream(i):
@@ -485,7 +505,7 @@ def _matmul_pair_kernel(
         )
         for r, (src, dst) in enumerate(rows)
     )
-    s_copy = pltpu.make_async_copy(s.at[:, pl.ds(col0, half_n)], sb, ssem)
+    s_copy = pltpu.make_async_copy(s.at[pl.ds(col0, half_n)], sb, ssem)
 
     def out_cols(i):
         return out.at[:, pl.ds(col0 + i * width, width)]
@@ -504,11 +524,16 @@ def _matmul_pair_kernel(
         # copies are queued.
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(barrier, 1, **peer)
-        for c in row_copies:
-            c.start()
+        x_copy = pltpu.make_async_copy(x, xb, xsem)
+        x_copy.start()
         for i in range(min(depth, windows)):
             start(i)
         s_copy.start()
+        x_copy.wait()
+        # quantize_tensor's rows, bit for bit (as fused_shared_expert's).
+        _quantize_rows(xb, q, xs, rows=min(tokens, _FP8_ROW_TILE))
+        for c in row_copies:
+            c.start()
         pl.semaphore_wait(barrier, 1)
         for c in row_sends:
             c.start()
@@ -529,7 +554,7 @@ def _matmul_pair_kernel(
             if i + depth < windows:
                 start(i + depth)
             # xla_quantized_matmul's epilogue: row scale, then column scale.
-            z = (z * xsb[...]) * sb[:, pl.ds(i * width, width)]
+            z = (z * xsb[...]) * sb[pl.ds(i * width, width)][None, :]
             ob[i] = z.astype(out.dtype)
             out_copy(i).start()
             out_send(i).start()
@@ -543,39 +568,43 @@ def _matmul_pair_kernel(
             out_send(i).wait_send()
 
 
-def _quantized_matmul_pair(x, w, s, ids):
+def _quantized_matmul_pair(x, w, s, rank, pairs):
     """``xla_quantized_matmul(x, w, s)`` of this core's rows, bit for bit:
-    XLA quantizes the rows, then each core of the pair multiplies both cores'
-    rows by half of the columns and sends the mate its rows of them."""
+    each core quantizes its rows, then multiplies both cores' rows by half of
+    the columns and sends the mate its rows of them."""
     tokens, k = x.shape
     n = w.shape[1]
-    rows = 2 * tokens
+    rows = 2 * _pair_stride(tokens)
     half_n = n // 2
     width, depth = PAIR_WIDTH, min(PAIR_DEPTH, half_n // PAIR_WIDTH)
     windows = half_n // width
-    x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
-    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s.reshape(1, n)))
+    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s))
     dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
         functools.partial(
-            _matmul_pair_kernel, priority=PAIR_WEIGHT_PRIORITY, k_split=PAIR_K_SPLIT
+            _matmul_pair_kernel,
+            pairs=pairs,
+            priority=PAIR_WEIGHT_PRIORITY,
+            k_split=PAIR_K_SPLIT,
         ),
         out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[
                 pl.BlockSpec(memory_space=pl.ANY),
-                pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=hbm),
                 pl.BlockSpec(memory_space=hbm),
             ],
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
+                pltpu.VMEM((tokens, k), x.dtype),  # xb
+                pltpu.VMEM((tokens, k), w.dtype),  # q
+                pltpu.VMEM((tokens, 1), jnp.float32),  # xs
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
                 pltpu.VMEM((depth, k, width), w.dtype),  # wb
-                pltpu.VMEM((1, half_n), jnp.float32),  # sb
+                pltpu.VMEM((half_n,), jnp.float32),  # sb
                 pltpu.VMEM((windows, rows, width), x.dtype),  # ob
                 dma((2,)),
                 dma,
@@ -584,31 +613,37 @@ def _quantized_matmul_pair(x, w, s, ids):
                 dma((2,)),
                 dma,
                 dma,
+                dma,
             ),
             grid=(),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
             vmem_limit_bytes=32 * 1024 * 1024,
+            disable_semaphore_checks=True,
         ),
         name="fp8_matmul_pair",
-    )(ids.astype(jnp.int32).reshape(2), x_q, x_scale, w, s)
+    )(jnp.asarray(rank, jnp.int32).reshape(1), x, w, s)
 
 
 def fp8_swiglu_gate_up_pair(
     x: jax.Array,
     w13: jax.Array,
     s13: jax.Array,
-    ids: jax.Array,
+    rank: jax.Array,
     *,
+    pairs: tuple[tuple[int, int], ...],
     limit: float,
 ) -> jax.Array:
     """``fp8_swiglu_gate_up``, bit for bit, with the projection split between
     this core and its chip-mate, which runs the same call on its own rows:
-    each multiplies both cores' rows by half of w13's columns. ``ids`` is
-    [the mate's mesh index, this core's half]; call inside ``shard_map`` over
-    the mesh axis ``ids`` indexes (is_pair_supported)."""
-    gate, up = jnp.split(_quantized_matmul_pair(x, w13, s13, ids), 2, axis=-1)
+    each multiplies both cores' rows by half of w13's columns. ``rank`` is
+    this core's mesh index (a scalar) and ``pairs[r]`` = (mesh index r's
+    mate, r's half); call inside ``shard_map`` over that mesh axis
+    (is_pair_supported)."""
+    gate, up = jnp.split(
+        _quantized_matmul_pair(x, w13, s13, rank, tuple(pairs)), 2, axis=-1
+    )
     return silu_and_mul_with_clamp(gate, up, limit)
 
 
@@ -618,12 +653,13 @@ def fp8_swiglu_mlp_pair(
     s13: jax.Array,
     w2: jax.Array,
     s2: jax.Array,
-    ids: jax.Array,
+    rank: jax.Array,
     *,
+    pairs: tuple[tuple[int, int], ...],
     limit: float,
 ) -> jax.Array:
     """``fp8_swiglu_mlp`` with the gate_up projection split with the
     chip-mate (``fp8_swiglu_gate_up_pair``)."""
     return fp8_swiglu_down(
-        fp8_swiglu_gate_up_pair(x, w13, s13, ids, limit=limit), w2, s2
+        fp8_swiglu_gate_up_pair(x, w13, s13, rank, pairs=pairs, limit=limit), w2, s2
     )

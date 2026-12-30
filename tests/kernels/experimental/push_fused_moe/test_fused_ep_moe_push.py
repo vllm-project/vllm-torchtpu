@@ -445,7 +445,15 @@ def test_tc_exchange_all_gather_equals_lax_all_gather(width):
 @pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
 @pytest.mark.parametrize(
     "t_local,topk,n_valid",
-    [(16, 6, None), (64, 6, None), (16, 3, None), (16, 6, 6), (16, 6, 12), (64, 6, 37)],
+    [
+        (16, 6, None),
+        (64, 6, None),
+        (16, 3, None),
+        (16, 6, 6),
+        (16, 6, 12),
+        (64, 6, 37),
+        (128, 6, 126),
+    ],
 )
 def test_decode_combine_matches_xla_epilogue(t_local, topk, n_valid, fold):
     """At decode sizes the combine is the one-pass kernel; it gives v2's XLA
@@ -466,7 +474,7 @@ def test_decode_combine_matches_xla_epilogue(t_local, topk, n_valid, fold):
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
 
     recv_rows, lane_blocks, sublanes, tile_m = 480, 40, 773, 128
-    assert decode_combine_applies(t_local)
+    assert decode_combine_applies(t_local, tile_m)
     rng = np.random.default_rng(t_local * 10 + topk)
     rows = rng.normal(0, 4, (recv_rows, lane_blocks, 128))
     rows[-1] = np.nan
@@ -492,15 +500,16 @@ def test_decode_combine_matches_xla_epilogue(t_local, topk, n_valid, fold):
         addend *= rng.choice([1e-39, 1e-3, 1.0, 40.0], addend.shape)
         extra = (jnp.asarray(routes), jnp.asarray(addend, jnp.bfloat16), 1.5)
 
+    def masked(out):  # as the layer zeroes the rows that route nowhere
+        return jnp.where(jnp.asarray(routes)[:, None], out, jnp.zeros_like(out))
+
     def fs(*a):
-        routed = None if n_valid is None else jnp.asarray(routes)
-        return _combine_arrivals_fs(*a, jnp.bfloat16, fold=extra or None, routes=routed)
+        out = _combine_arrivals_fs(*a, jnp.bfloat16, fold=extra or None)
+        return out if fold else masked(out)
 
     def xla(*a):
         out = _combine_arrivals(*a, jnp.bfloat16)
-        if fold:
-            return _fold(out, *extra)
-        return jnp.where(jnp.asarray(routes)[:, None], out, jnp.zeros_like(out))
+        return _fold(out, *extra) if fold else masked(out)
 
     got = jax.jit(fs, compiler_options=_AS_SERVED)(*args)
     want = jax.jit(xla, compiler_options=_AS_SERVED)(*args)
@@ -535,7 +544,8 @@ def test_fs_combine_matches_xla_epilogue(t_local, lane_blocks, topk, fold):
 
     sublanes, tile_m = 97, 128
     recv_rows = t_local * topk + 512
-    assert fs_combine_chunk(t_local, topk) and not decode_combine_applies(t_local)
+    assert fs_combine_chunk(t_local, topk)
+    assert not decode_combine_applies(t_local, tile_m)
     rng = np.random.default_rng(t_local + lane_blocks)
     arrivals = jnp.asarray(
         rng.normal(0, 4, (recv_rows, lane_blocks, 128)), jnp.float32

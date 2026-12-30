@@ -42,6 +42,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
+import functools
 from enum import StrEnum
 from typing import Any
 
@@ -256,8 +257,10 @@ def _build_op(
 
     moe_layer = fused_ep_moe_v2
     # v2's own knob, read here like the push build's below.
-    impl_kw: dict[str, Any] = {"plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL}
+    v2_kw: dict[str, Any] = {"plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL}
+    impl_kw, v2_min_tokens = v2_kw, 0
     if envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
+        v2_min_tokens = envs.MOE_FUSED_EP_PUSH_V2_MIN_TOKENS
         # Same operands and admission as v2; only the dispatch differs. The
         # push build's own knobs are read here, never inside kernels/.
         from vllm_torchtpu.kernels.experimental.push_fused_moe import (
@@ -272,6 +275,7 @@ def _build_op(
             tail_barrier=envs.MOE_FUSED_EP_PUSH_TAIL_BARRIER,
             onehot_slots=envs.MOE_FUSED_EP_PUSH_ONEHOT_SLOTS,
             hbm_staging=envs.MOE_FUSED_EP_PUSH_HBM_STAGING,
+            hbm_staging_min_tokens=envs.MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS,
             dispatch_ahead=envs.MOE_FUSED_EP_PUSH_DISPATCH_AHEAD,
             matmul_scale_repeat=envs.MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT,
             exchange_row_gather=envs.MOE_FUSED_EP_PUSH_EXCHANGE_ROW_GATHER,
@@ -293,7 +297,10 @@ def _build_op(
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
             # The draft's two rungs replace a process-wide ladder too.
             impl_kw.update(
-                sc_prepush=1, height_rungs_override=2, height_rungs_ladder=()
+                sc_prepush=1,
+                height_rungs_override=2,
+                height_rungs_ladder=(),
+                hbm_staging_min_tokens=0,
             )
         if envs.MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT and shared_limit is not None:
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
@@ -319,6 +326,8 @@ def _build_op(
         has_expert_load,
         row_score_bias,
         envs.MOE_FUSED_EP_KERNEL_IMPL,
+        v2_min_tokens,
+        tuple(sorted(v2_kw.items())),
         tuple(sorted(impl_kw.items())),
         has_expert_slot,
         shared_limit,
@@ -343,16 +352,46 @@ def _build_op(
         raise ValueError("shared_output_scale needs the shared expert in the op")
     returns_shared = shared_limit is not None and shared_output_scale is None
 
+    def add_shared(out, x, weights):
+        """v2's outputs plus the shared expert v2 has no operands for, laid
+        out and rounded like push's."""
+        from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+            fold_scaled_add,
+        )
+        from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
+
+        routed, *load = out if isinstance(out, tuple) else (out,)
+        rows = PartitionSpec(EP_AXIS_NAME)
+        shared = jax.shard_map(
+            functools.partial(fp8_swiglu_mlp, limit=shared_limit),
+            mesh=mesh,
+            in_specs=(rows,) + (PartitionSpec(),) * len(weights),
+            out_specs=rows,
+            check_vma=False,
+        )(x, *weights)
+        if shared_output_scale is None:
+            return (routed, *load, shared)
+        routed = fold_scaled_add(routed, shared, shared_output_scale)
+        return (routed, *load) if load else routed
+
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
+        if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
+            # Prefill-sized: v2's all-gather beats the push there.
+            run, run_kw = fused_ep_moe_v2, v2_kw
+        else:
+            run, run_kw = moe_layer, impl_kw
+        shared_weights = ()
         if shared_limit is not None:
-            bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
-            bias_kw["shared_limit"] = shared_limit
-            bias_kw["shared_output_scale"] = shared_output_scale
+            shared_weights = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
+            if run is moe_layer:
+                bias_kw["shared_expert"] = shared_weights
+                bias_kw["shared_limit"] = shared_limit
+                bias_kw["shared_output_scale"] = shared_output_scale
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
         # softmax runs in f32 on this path anyway.
-        return moe_layer(
+        out = run(
             x,
             w1,
             w2,
@@ -374,10 +413,13 @@ def _build_op(
             sharded_plan=sharded_plan,
             token_replica_groups=token_replica_groups,
             logical_intermediate_size=logical_intermediate_size,
-            **impl_kw,
+            **run_kw,
             **bias_kw,
             **routing_kw,
         )
+        if shared_weights and run is not moe_layer:
+            out = add_shared(out, x, shared_weights)
+        return out
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.

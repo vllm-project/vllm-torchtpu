@@ -1383,6 +1383,7 @@ def vmem_scratch_arrays(
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
     pad_scale_rows=False,
+    out_slots=OUT_PARITIES,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1404,6 +1405,9 @@ def vmem_scratch_arrays(
     `cache_layout_rows`, which adds a full-tile compute-layout buffer. The
     row chunk bounds conversion temporaries, not that buffer's height.
 
+    `out_slots` is how many result tiles the wire buffer stages at once (at
+    least OUT_PARITIES).
+
     The staging buffers are three-dimensional on purpose. An eight-bit
     array's second-minor dimension tiles to 32 sublanes, so a flat
     [rows, hidden] buffer could only be sliced at row offsets that are
@@ -1414,6 +1418,8 @@ def vmem_scratch_arrays(
     """
     if input_slots not in (OUT_PARITIES, 3):
         raise ValueError("input_slots must be two or three")
+    if out_slots < OUT_PARITIES:
+        raise ValueError(f"out_slots must be at least {OUT_PARITIES}")
     if cache_layout_rows is not None and (
         cache_layout_rows <= 0 or capacity % cache_layout_rows
     ):
@@ -1492,10 +1498,10 @@ def vmem_scratch_arrays(
         *act_scale,
         (
             "out_vm",
-            (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
+            (out_slots, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        ("oscl_vm", (out_slots, 1, capacity), jnp.float32),
         *(
             [("lhs_compute_vm", (tile_m, hidden), form.act_dtype)]
             if cache_layout_rows is not None
@@ -1584,6 +1590,7 @@ def vmem_estimate_bytes(
     *,
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
+    out_slots=OUT_PARITIES,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1611,6 +1618,7 @@ def vmem_estimate_bytes(
         has_w2_bias=has_w2_bias,
         input_slots=input_slots,
         cache_layout_rows=cache_layout_rows,
+        out_slots=out_slots,
     )
     arrays += vmem_tile_body_arrays(
         capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
@@ -1652,6 +1660,7 @@ def fit_weight_slots(
     cache_layout_rows=None,
     info=None,
     limit=None,
+    out_slots=OUT_PARITIES,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1696,6 +1705,7 @@ def fit_weight_slots(
                 input_slots=input_slots,
                 cache_layout_rows=cache_layout_rows,
                 info=info,
+                out_slots=out_slots,
             ),
             limit,
         )

@@ -33,7 +33,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe import tc_exchange as tx
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     ROWBLK,
     ROWBLK_SHIFT,
-    off_shard_slab_row,
+    act_scale_slab_rows,
     pow2_shift,
 )
 
@@ -204,17 +204,19 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
     meta = jnp.where(lane1 == 2 * g + 1, n_remote, meta)
     meta = jnp.where(lane1 == 2 * g + 2, n_sent, meta)
 
-    # Shard tables, [e, d] after the transposes.
-    true_rows_t = _transpose(r_dme)  # [e, s] = r3[s, me, e]
-    aligned_t = _transpose(ar_dme)
-    run_start_t = _lane_excl_cumsum(aligned_t)
-    out_total = jnp.sum(aligned_t, 0, keepdims=True)  # [1, d]
-    contrib_base = _lane_excl_cumsum(out_total)
-    contrib_off_t = _transpose(_lane_excl_cumsum(ar_dme)) + contrib_base
+    # Shard tables, [d, e]: the [s, e] views of column me, with the source s
+    # being the destination d of this shard's result pushes.
+    out_total = jnp.sum(ar_dme, 1, keepdims=True)  # [d, 1]
+    contrib_base = jnp.zeros((ep, 1), i32)  # [d, 1]: out_total of d' < d
+    acc_o = jnp.zeros((1, 1), i32)
+    for d in range(ep):
+        contrib_base = jnp.where(row[:, :1] == d, acc_o, contrib_base)
+        acc_o = acc_o + out_total[d : d + 1]
+    contrib_off = _lane_excl_cumsum(ar_dme) + contrib_base
     s1 = jnp.zeros((ep, 1), i32)  # [x, 1] rows source x sends to shards < me
     for d in range(ep):
         s1 = s1 + _sel(d < me, jnp.sum(ar3[:, d, :], 1, keepdims=True))
-    push_dst_t = _transpose(s1 + _lane_excl_cumsum(ar_dme))
+    push_dst = s1 + _lane_excl_cumsum(ar_dme)
     expert_rows = jnp.sum(_sel(row == me, ea), 0, keepdims=True)
     slab_base = jnp.sum(_sel(row == me, local_base), 0, keepdims=True)
 
@@ -279,11 +281,11 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
         seg=(seg_a_t, src_off_t, seg_c_t),
         small=(meta, my_visit, counts_sc, expert_rows, slab_base),
         kernel_tables=(
-            run_start_t >> ROWBLK_SHIFT,
-            aligned_t >> ROWBLK_SHIFT,
-            contrib_off_t >> ROWBLK_SHIFT,
-            push_dst_t >> ROWBLK_SHIFT,
-            true_rows_t,
+            run_start_se >> ROWBLK_SHIFT,
+            ar_dme >> ROWBLK_SHIFT,
+            contrib_off >> ROWBLK_SHIFT,
+            push_dst >> ROWBLK_SHIFT,
+            r_dme,
         ),
         counts=counts_t,
         plan=(
@@ -325,7 +327,8 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
     slab_base, counts, plan_tables) equal to host.push_dispatch_tables(...,
     n_pre)'s (seg, meta, my_visit, counts_sc) and, for the same routing,
     v2's shard_transport_tables_in_blocks [:3] + [5],
-    shard_push_tables_in_rows [0], shard_expert_slabs and
+    shard_push_tables_in_rows [0] (each transposed to [ep, g_local], the
+    layout the expert kernel stages them in), shard_expert_slabs and
     shard_count_vector; plan_tables = (arrival base [e_total], mirror base
     [e_total], run slab base [ep, g_local]) for
     host.routing_pairs_from_tables. `light_prepush` (1 or 2) reorders the
@@ -363,7 +366,7 @@ def _store_tables(t, outs, *, ep, g):
     for o, part, n in zip(small_o, t["small"], _small_sizes(g)):
         o[...] = part[0, :n]
     for o, part in zip(kt_o, t["kernel_tables"]):
-        o[...] = part[:g, :ep]
+        o[...] = part[:ep, :g]
     counts_o[...] = t["counts"][:8, :ep]
     pos_o, mir_o, run_o = outs[12:15]
     for o, flat in ((pos_o, t["plan"][0]), (mir_o, t["plan"][1])):
@@ -383,7 +386,7 @@ def _table_out_shapes(ep, g):
     return (
         jax.ShapeDtypeStruct((3 * g * ep,), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
-        *(jax.ShapeDtypeStruct((g, ep), i32) for _ in range(5)),
+        *(jax.ShapeDtypeStruct((ep, g), i32) for _ in range(5)),
         jax.ShapeDtypeStruct((8, ep), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),
@@ -465,21 +468,32 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
     lax.fori_loop(0, n_rows, one, jnp.int32(0), unroll=8)
 
 
+def scale_scatter_end(shard_stride):
+    """Where the in-bounds scale scatter's slab ends (build_pair_rows points
+    every entry with no pair on this shard past it): the scale slab's rows
+    rounded up to whole [8, 128] tiles, so the int32 buffer it writes, read
+    as [rows, 128], is a bitcast."""
+    return _align(act_scale_slab_rows(shard_stride), 8) * LANES
+
+
 def _tables_after_exchange(
-    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g, **kw
-):
+    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g, tail=None,
+    **kw,
+):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
-    flight, and the tables are built meanwhile from the exchanged counts.
-    `kw`: count_at and _tables' ep, n_pre, tile_m, light_prepush."""
+    flight, and the tables are built meanwhile from the exchanged counts, then
+    `tail(tables)` runs. `kw`: count_at and _tables' ep, n_pre, tile_m,
+    light_prepush."""
     count_at = kw.pop("count_at")
     r_lo, n_cnt = _count_rows(count_at, kw["ep"], g)
     cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
     cp.start()
     cp.wait()
     _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=g)
-    _store_tables(
-        _tables(r3_vm[...], seg3_vm[...], me, g=g, **kw), outs, ep=kw["ep"], g=g
-    )
+    t = _tables(r3_vm[...], seg3_vm[...], me, g=g, **kw)
+    _store_tables(t, outs, ep=kw["ep"], g=g)
+    if tail is not None:
+        tail(t)
     pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
 
@@ -503,6 +517,7 @@ def _build_exchange_rows_tables(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    pair_rows=None,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -514,10 +529,31 @@ def _build_exchange_rows_tables(
         tile_m=tile_m,
         light_prepush=light_prepush,
     )
+    pair_shapes = (
+        ()
+        if pair_rows is None
+        else _pair_rows_out_shapes(ep, pair_rows[0], pair_rows[2])
+    )
+    pair_scratch = (
+        ()
+        if pair_rows is None
+        else (pltpu.VMEM((ep, slab_rows, LANES), jnp.int32), pltpu.SemaphoreType.DMA)
+    )
+    # With the scale bits, a zeroed buffer for the scale slab's scatter, one
+    # per call: the program's single zero broadcast would be shared by every
+    # layer's scatter, which then each copies it first (on the SparseCore).
+    n_zero = 0
+    if pair_rows is not None and pair_rows[2] is not None:
+        n_zero = pair_rows[3] + pair_shapes[2].shape[0] * LANES
+        pair_scratch += (pltpu.VMEM((n_zero,), jnp.int32), pltpu.SemaphoreType.DMA)
+    zero_shapes = (jax.ShapeDtypeStruct((n_zero,), jnp.int32),) if n_zero else ()
 
     def kernel(rank_sm, idx_sm, x_hbm, src_hbm, seg3_vm, out_hbm, dst_hbm, *rest):
         outs = rest[:N_TABLE_OUTS]
-        send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm = rest[N_TABLE_OUTS:]
+        pair_o = rest[N_TABLE_OUTS : N_TABLE_OUTS + len(pair_shapes)]
+        rest = rest[N_TABLE_OUTS + len(pair_shapes) :]
+        zero_o, rest = rest[: len(zero_shapes)], rest[len(zero_shapes) :]
+        send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm = rest[:7]
         me = rank_sm[0]
         tx._exchange(
             ep,
@@ -532,9 +568,35 @@ def _build_exchange_rows_tables(
             ),
             single_barrier=single_barrier,
         )
+        tail = None
+        if pair_rows is not None:
+            # Every payload, read while the tables are built; the pair rows
+            # then come from it and the tables' plan bases.
+            n, topk, scale_at, slab_end = pair_rows
+            pay_vm, psem = rest[7:9]
+            pay = pltpu.make_async_copy(out_hbm, pay_vm, psem)
+            pay.start()
+            zero = None
+            if zero_o:
+                zero_vm, zsem = rest[9:11]
+                zero_vm[...] = jnp.zeros((n_zero,), jnp.int32)
+                zero = pltpu.make_async_copy(zero_vm, zero_o[0], zsem)
+                zero.start()
+
+            def tail(t):
+                pay.wait()
+                rb, mb = (jnp.concatenate(part, 1) for part in t["plan"][:2])
+                _pair_rows(
+                    me, pay_vm, rb, mb, t["plan"][2], pair_o, ep=ep, g=g, n=n,
+                    topk=topk, slab_end=slab_end, scale_at=scale_at,
+                )  # fmt: skip
+                if zero is not None:
+                    zero.wait()
+
         _tables_after_exchange(
-            me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, **table_kw
-        )
+            me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm,
+            tail=tail, **table_kw,
+        )  # fmt: skip
 
     def fn(packed, rank, rows, idx, seg_start_local):
         idx = idx.astype(jnp.int32).reshape(-1)
@@ -545,16 +607,21 @@ def _build_exchange_rows_tables(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
                 in_specs=[tx._HBM, tx._HBM, vmem],
-                out_specs=(tx._HBM, tx._HBM) + (vmem,) * N_TABLE_OUTS,
+                out_specs=(tx._HBM, tx._HBM)
+                + (vmem,) * (N_TABLE_OUTS + len(pair_shapes))
+                + (tx._HBM,) * len(zero_shapes),
                 scratch_shapes=(pltpu.SemaphoreType.DMA,) * 5
-                + _table_scratch(ep, n_cnt),
+                + _table_scratch(ep, n_cnt)
+                + pair_scratch,
                 grid=(),
             ),
             out_shape=(
                 jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
                 jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             )
-            + _table_out_shapes(ep, g),
+            + _table_out_shapes(ep, g)
+            + pair_shapes
+            + zero_shapes,
             compiler_params=tx._compiler_params(),
             name=_exchange_name(
                 ep,
@@ -563,10 +630,27 @@ def _build_exchange_rows_tables(
                 light_prepush,
                 single_barrier,
                 scatter_rows=scatter_rows,
-            ),
+            )
+            + ("_pairrows" if pair_rows is not None else ""),
         )(r, idx, slab, rows, _seg3(seg_start_local, ep, g))
-        # The raw [ep, rows, 128] payload last, for build_pair_tables.
-        return (tx._unpad(out, ep, width), gathered) + _unpack_tables(tables) + (out,)
+        tables, pairs = tables[:N_TABLE_OUTS], tables[N_TABLE_OUTS:]
+        if pairs:
+            pairs = (
+                _unpack_pair_rows(
+                    pairs[: len(pair_shapes)],
+                    pair_rows[0] // pair_rows[1],
+                    pair_rows[1],
+                )
+                + tuple(pairs[len(pair_shapes) :]),
+            )
+        # The raw [ep, rows, 128] payload, for build_pair_tables, then the
+        # pair rows where asked.
+        return (
+            (tx._unpad(out, ep, width), gathered)
+            + _unpack_tables(tables)
+            + (out,)
+            + tuple(pairs)
+        )
 
     return fn
 
@@ -583,16 +667,30 @@ def build_exchange_rows_tables(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    pair_rows=None,
 ):
     """tc_exchange.build_tc_exchange_all_gather_rows' kernel that also builds
     build_push_tables' tables from the exchanged counts (words
     [count_at, count_at + e_total) of every rank's payload), while its row
     copies finish. fn(packed, rank, rows, idx, seg_start_local) ->
-    (exchange, rows[idx], *build_push_tables(...)); with `scatter_rows`, idx
-    is build_local_ranks' row map and the rows are the ones it maps."""
+    (exchange, rows[idx], *build_push_tables(...), raw payload); with
+    `scatter_rows`, idx is build_local_ranks' row map and the rows are the
+    ones it maps. `pair_rows` = dict(t_local, topk, scale_at, shard_stride)
+    of a step whose payload carries build_local_ranks' words adds
+    build_pair_rows' outputs (one tuple, last), computed from the payload and
+    the tables in this kernel's tail; with a scale_at, that tuple ends with a
+    zeroed int32 buffer for the scale slab's scatter to take as its operand
+    (scale slab + slab_row entries long)."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    if pair_rows is not None:
+        pair_rows = (
+            int(pair_rows["t_local"]) * int(pair_rows["topk"]),
+            int(pair_rows["topk"]),
+            pair_rows["scale_at"],
+            scale_scatter_end(int(pair_rows["shard_stride"])),
+        )
     return _build_exchange_rows_tables(
         ep,
         width,
@@ -604,6 +702,7 @@ def build_exchange_rows_tables(
         int(light_prepush),
         bool(single_barrier),
         bool(scatter_rows),
+        pair_rows,
     )
 
 
@@ -637,8 +736,21 @@ def _build_exchange_rows_tables_split(
     )
     pair_rows = not scatter_rows
 
-    def start_kernel(rank_sm, idx_sm, x_hbm, src_hbm, out_hbm, dst_hbm, sems):
+    def start_kernel(
+        rank_sm, idx_vm, x_hbm, src_hbm, out_hbm, dst_hbm, sems, idx_sm, isem
+    ):  # fmt: skip
+        # The row indices arrive in VMEM and are copied to SMEM here, not
+        # scalar-prefetched: a prefetch is waited before the body starts, and
+        # would hold this shard's barrier signals -- which release every peer
+        # when this shard arrives last -- behind the copy.
+        idx_copy = pltpu.make_async_copy(idx_vm, idx_sm, isem)
+        idx_copy.start()
         send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
+
+        def row_copies():
+            idx_copy.wait()
+            _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows)
+
         tx._exchange_start(
             ep,
             rank_sm[0],
@@ -647,9 +759,7 @@ def _build_exchange_rows_tables_split(
             send_sem,
             recv_sem,
             lsem,
-            lambda: _issue_row_copies(
-                src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows
-            ),
+            row_copies,
             single_barrier=single_barrier,
         )
 
@@ -681,9 +791,17 @@ def _build_exchange_rows_tables_split(
         out, gathered, sems = pl.pallas_call(
             start_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
-                in_specs=[tx._HBM, tx._HBM],
+                num_scalar_prefetch=1,
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
+                    tx._HBM,
+                    tx._HBM,
+                ],
                 out_specs=(tx._HBM, tx._HBM, _SEM),
+                scratch_shapes=(
+                    pltpu.SMEM((n_rows,), jnp.int32),
+                    pltpu.SemaphoreType.DMA,
+                ),
                 grid=(),
             ),
             out_shape=(
@@ -724,7 +842,9 @@ def _build_exchange_rows_tables_split(
             + _table_out_shapes(ep, g)
             + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ()),
             input_output_aliases={3: 0, 4: 1},
-            compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True, disable_semaphore_checks=True
+            ),
             name=_exchange_name(
                 ep,
                 width,
@@ -956,17 +1076,25 @@ WIDE_PAIRS_MAX = 1 << 14
 def wide_pair_tables_apply(t_local, topk, block):
     """Whether build_local_ranks / build_pair_rows serve this step: more
     routed pairs than build_pair_tables takes, at most WIDE_PAIRS_MAX, in
-    whole-lane routing blocks and whole [8, 128] tiles of pairs."""
+    routing blocks of at most two lane rows (both kernels pad the pairs to
+    whole [8, 128] tiles)."""
     n = t_local * topk
     return (
         LANES < n <= WIDE_PAIRS_MAX
-        and block in (LANES, 2 * LANES)
-        and n % (8 * LANES) == 0
+        and block <= 2 * LANES
+        and (LANES % block == 0 or block % LANES == 0)
     )
 
 
 def _align(v, m):
     return -(-v // m) * m
+
+
+def _div_small(p, d):
+    """p // d for a non-negative int32 tile and a small constant d, in f32:
+    |error| < p * 2**-23, far inside the 0.5 / d margin to the next integer
+    for every pair index these kernels take (< WIDE_PAIRS_MAX)."""
+    return ((p.astype(jnp.float32) + 0.5) * (1.0 / d)).astype(jnp.int32)
 
 
 def _lookup_rows(table, idx):
@@ -991,13 +1119,12 @@ def _lookup(table, idx):
 
 
 @functools.cache
-def _build_local_ranks(n, e_total, topk, block, interpret):
+def _build_local_ranks(n, e_total, topk, block, t_local, interpret):
     i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
     nc = n // LANES  # 128-pair chunks, 8 to a tile
     ncp = _align(nc, LANES)
     kp = _align(e_total + 1, LANES)  # expert bins, nowhere (e_total) included
-    cpb = block // LANES
-    t_local = n // topk
+    cpb = block // LANES  # 0: a block inside one chunk
 
     def kernel(pairs_ref, counts_o, seg_o, rowmap_o, words_o, hist_vm, carry_vm):
         sub = lax.broadcasted_iota(i32, (8, LANES), 0)
@@ -1079,14 +1206,20 @@ def _build_local_ranks(n, e_total, topk, block, interpret):
             # A pair routed nowhere keeps the plan's rank within its routing
             # block: less the nowhere pairs before the block.
             at_nowhere = _lookup_rows(carry_rows, jnp.full(e.shape, e_total, i32))
-            blk0 = jnp.take_along_axis(
-                at_nowhere, sub - sub % cpb, axis=0, mode="promise_in_bounds"
-            )
             nowhere = e == e_total
-            # p // topk in f32: |error| < n * 2**-23, far inside the 0.5 / topk
-            # margin to the next integer.
-            p = ((8 * i + sub) * LANES + lane).astype(f32) + 0.5
-            src = jnp.where(nowhere, t_local - 1, (p * (1.0 / topk)).astype(i32))
+            if cpb:
+                blk0 = jnp.take_along_axis(
+                    at_nowhere, sub - sub % cpb, axis=0, mode="promise_in_bounds"
+                )
+            else:
+                # The block starts inside this chunk: add its nowhere pairs
+                # before the block's first lane.
+                before_lane = _lane_excl_cumsum(nowhere.astype(i32))
+                blk0 = at_nowhere + jnp.take_along_axis(
+                    before_lane, lane - lane % block, axis=1, mode="promise_in_bounds"
+                )
+            p = (8 * i + sub) * LANES + lane
+            src = jnp.where(nowhere, t_local - 1, _div_small(p, topk))
             rowmap_o[rows, :] = (_lookup(seg, e) + rank) | (src << 16)
             words_o[rows, :] = e | (jnp.where(nowhere, rank - blk0, rank) << 16)
             return carry
@@ -1115,8 +1248,10 @@ def _build_local_ranks(n, e_total, topk, block, interpret):
 
 def build_local_ranks(local_pairs, *, e_total, topk, block, interpret=False):
     """This shard's routed pairs ranked in one kernel, for a step
-    wide_pair_tables_apply admits. `local_pairs` [t_local * topk] are expert
-    ids in [0, e_total], e_total routing nowhere. Returns (counts [e_total],
+    wide_pair_tables_apply admits (padded with nowhere pairs to whole [8, 128]
+    tiles, which rank after every real pair and are cut off again).
+    `local_pairs` [t_local * topk] are expert ids in [0, e_total], e_total
+    routing nowhere. Returns (counts [e_total],
     seg_start [e_total] (host.local_sort_tokens'), row_map [n], words [n]):
     row_map[p] = the expert-sorted row of pair p | its source token << 16,
     the token host.local_sort_tokens puts on that row (the exchange kernel's
@@ -1124,92 +1259,176 @@ def build_local_ranks(local_pairs, *, e_total, topk, block, interpret=False):
     payload word build_pair_rows reads: the rank among this shard's earlier
     pairs on its expert or, routed nowhere, within its routing block."""
     n = local_pairs.shape[0]
+    n_pad = _align(n, 8 * LANES)
+    pairs = jnp.pad(
+        local_pairs.astype(jnp.int32), (0, n_pad - n), constant_values=e_total
+    )
     counts, seg, row_map, words = _build_local_ranks(
-        n, e_total, topk, block, interpret
-    )(local_pairs.astype(jnp.int32).reshape(n // LANES, LANES))
-    return counts, seg, row_map.reshape(n), words.reshape(n)
+        n_pad, e_total, topk, block, n // topk, interpret
+    )(pairs.reshape(n_pad // LANES, LANES))
+    return counts, seg, row_map.reshape(n_pad)[:n], words.reshape(n_pad)[:n]
+
+
+def _pair_rows_tiles(n):
+    """Pair rows of every source build_pair_rows reads and writes, in whole
+    [8, 128] tiles."""
+    return _align(-(-n // LANES), 8)
+
+
+def _pair_rows(me, pay, rb, mb, run, outs, *, ep, g, n, topk, slab_end, scale_at):
+    """build_pair_rows' body. `pay` [ep, >= rows, 128] holds every source's
+    payload (a ref); rb, mb [1, k] the recv and mirror bases per expert (0
+    past e_total) and run [ep, >= g] the run bases, as values; `outs` the
+    (pos, mirror, slab row[, bits]) refs. A slab_row entry with no pair on
+    this shard points at slab_end + its own index: past the scale slab, and
+    no two alike."""
+    i32 = jnp.int32
+    nc = _pair_rows_tiles(n)
+    tiles = nc // 8
+    t_local = n // topk
+    pos_o, mir_o, slab_o, *bits_o = outs
+    # The row-scale words of every source's tokens, one table row per 128.
+    s_lo, s_rows = (
+        (None, 0) if scale_at is None else (scale_at // LANES, -(-t_local // LANES))
+    )
+    sub = lax.broadcasted_iota(i32, (8, LANES), 0)
+    lane = lax.broadcasted_iota(i32, (8, LANES), 1)
+
+    def pair(i):
+        """This tile's pair index and whether it is a real pair (the payload
+        carries row scales and counts past the n pair words)."""
+        p = (8 * i + sub) * LANES + lane
+        return p, p < n
+
+    def local(i, carry):
+        rows = pl.ds(pl.multiple_of(8 * i, 8), 8)
+        w = pay[me, rows, :]
+        e, r = w & 0xFFFF, w >> 16
+        pos_o[rows, :] = r + _lookup(rb, e)
+        mir_o[rows, :] = r + _lookup(mb, e)
+        return carry
+
+    lax.fori_loop(0, tiles, local, 0, unroll=True)
+
+    # A pair on one of this shard's experts lands on its (source, expert)
+    # run's slab row plus its rank among the source's pairs on that expert.
+    first = me * g
+    if run.shape[1] < LANES:
+        run = jnp.concatenate(
+            [run, jnp.zeros((run.shape[0], LANES - run.shape[1]), i32)], 1
+        )
+    run = _sel(lax.broadcasted_iota(i32, (ep, LANES), 1) < g, run[:ep, :LANES])
+    # Source s's entries fill rows [s * ncr, (s + 1) * ncr) of slab_row and
+    # bits: no padding rows between sources, so neither the scatter nor a
+    # relayout moves any.
+    ncr = -(-n // LANES)
+    for s in range(ep):
+        srow = None
+        if s_rows:
+            srow = jnp.concatenate(
+                [pay[s, s_lo + r : s_lo + r + 1, :] for r in range(s_rows)], 1
+            )
+        for i in range(tiles):
+            w = pay[s, 8 * i : 8 * i + 8, :]
+            p, real = pair(i)
+            loc = (w & 0xFFFF) - first
+            mine = (loc >= 0) & (loc < g) & real
+            got = _lookup(run[s : s + 1], jnp.where(mine, loc, 0)) + (w >> 16)
+            row = s * ncr + 8 * i
+            k = min(8, ncr - 8 * i)  # the tile's rows that hold this source's pairs
+            own = slab_end + (row + sub) * LANES + lane
+            slab_o[pl.ds(row, k), :] = jnp.where(mine, got, own)[:k]
+            if s_rows:
+                tok = _div_small(p, topk)
+                bits = jnp.where(real, _lookup(srow, tok), 0)
+                bits_o[0][pl.ds(row, k), :] = bits[:k]
+
+
+def _pair_rows_out_shapes(ep, n, scale_at):
+    nc = _pair_rows_tiles(n)
+    i32 = jnp.int32
+    slab = jax.ShapeDtypeStruct((ep * -(-n // LANES), LANES), i32)
+    return (
+        jax.ShapeDtypeStruct((nc, LANES), i32),
+        jax.ShapeDtypeStruct((nc, LANES), i32),
+    ) + (slab,) * (1 + (scale_at is not None))
+
+
+def pair_rows_real(x, *, ep, n):
+    """The ep * n entries of build_pair_rows' slab_row (or bits) that carry
+    a pair, source by source."""
+    return x.reshape(ep, -1)[:, :n].reshape(-1)
+
+
+def _unpack_pair_rows(outs, t_local, topk):
+    """(pos [t_local, topk], mirror_pos, slab_row[, bits]) of _pair_rows' outputs."""
+    n = t_local * topk
+    pos, mir, *rest = outs
+    return (
+        pos.reshape(-1)[:n].reshape(t_local, topk),
+        mir.reshape(-1)[:n].reshape(t_local, topk),
+        *(o.reshape(-1) for o in rest),
+    )
 
 
 @functools.cache
-def _build_pair_rows(ep, g, n, e_total, off_shard, shard_stride, interpret):
-    i32 = jnp.int32
-    nc = n // LANES
-    tiles = nc // 8
-
-    def kernel(me_sm, pay_vm, rb_ref, mb_ref, run_ref, pos_o, mir_o, slab_o):
+def _build_pair_rows(ep, g, n, topk, e_total, slab_end, scale_at, interpret):
+    def kernel(me_sm, pay_vm, rb_ref, mb_ref, run_ref, *outs):
         me = me_sm[0]
-        rb, mb = rb_ref[...], mb_ref[...]
-
-        def local(i, carry):
-            rows = pl.ds(pl.multiple_of(8 * i, 8), 8)
-            w = pay_vm[me, rows, :]
-            e, r = w & 0xFFFF, w >> 16
-            pos_o[rows, :] = r + _lookup(rb, e)
-            mir_o[rows, :] = r + _lookup(mb, e)
-            return carry
-
-        lax.fori_loop(0, tiles, local, 0, unroll=True)
-
-        # A pair on one of this shard's experts lands on its (source, expert)
-        # run's slab row plus its rank among the source's pairs on that expert.
-        first = me * g
-        off = off_shard - me * shard_stride
-        run = jnp.concatenate([run_ref[...], jnp.zeros((ep, LANES - g), i32)], 1)
-        for s in range(ep):
-
-            def slab(i, carry, s=s):
-                w = pay_vm[s, pl.ds(pl.multiple_of(8 * i, 8), 8), :]
-                loc = (w & 0xFFFF) - first
-                mine = (loc >= 0) & (loc < g)
-                got = _lookup(run[s : s + 1], jnp.where(mine, loc, 0)) + (w >> 16)
-                at = pl.ds(pl.multiple_of(s * nc + 8 * i, 8), 8)
-                slab_o[at, :] = jnp.where(mine, got, off)
-                return carry
-
-            lax.fori_loop(0, tiles, slab, 0, unroll=True)
+        _pair_rows(
+            me, pay_vm, rb_ref[...], mb_ref[...], run_ref[...], outs, ep=ep, g=g,
+            n=n, topk=topk, slab_end=slab_end, scale_at=scale_at,
+        )  # fmt: skip
 
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+    shapes = _pair_rows_out_shapes(ep, n, scale_at)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem] * 4,
-            out_specs=(vmem, vmem, vmem),
+            out_specs=(vmem,) * len(shapes),
             grid=(),
         ),
-        out_shape=(
-            jax.ShapeDtypeStruct((nc, LANES), i32),
-            jax.ShapeDtypeStruct((nc, LANES), i32),
-            jax.ShapeDtypeStruct((ep * nc, LANES), i32),
-        ),
+        out_shape=shapes,
         interpret=interpret,
-        name=f"moe_push_pair_rows_ep{ep}_n{n}",
+        name=f"moe_push_pair_rows_ep{ep}_n{n}"
+        + ("_bits" if scale_at is not None else ""),
     )
 
 
 def build_pair_rows(
     exchange_out, recv_base, mirror_base, run_base, me, *, ep, t_local, topk,
-    e_total, shard_stride, interpret=False,
+    e_total, shard_stride, scale_at=None, interpret=False,
 ):  # fmt: skip
     """host.routing_pairs_from_tables' (pos, mirror_pos, slab_row) for a step
     wide_pair_tables_apply admits, in one kernel: from the exchanged payload
     (`exchange_out`, the exchange kernel's raw [ep, rows, 128] output, every
     source's build_local_ranks words in its leading rows) and the table
     kernel's plan tables (`recv_base`/`mirror_base` [e_total], `run_base`
-    [ep, g]). Same integers."""
+    [ep, g]). Same integers, except where a pair computes on another shard:
+    there slab_row points past the scale slab at an element of its own
+    (scale_scatter_end(shard_stride) + its index), not at the plan's
+    off-shard row. slab_row holds LANES * ceil(t_local * topk / LANES)
+    entries per source, source after source (pair_rows_real takes the real
+    ones out); the entries past a source's t_local * topk pairs point past
+    the slab the same way. With
+    `scale_at` (the payload's row-scale offset) it also returns each of those
+    entries' row-scale bits (0 past the pairs): the operand pair of the scale
+    slab's scatter, in place of the row scales repeated per pair."""
     g = e_total // ep
     n = t_local * topk
     ke = _align(e_total, LANES)
     call = _build_pair_rows(
-        ep, g, n, e_total, off_shard_slab_row(shard_stride, ep), shard_stride,
-        interpret,
+        ep, g, n, topk, e_total, scale_scatter_end(shard_stride),
+        scale_at, interpret,
     )  # fmt: skip
     pad = ((0, ke - e_total),)
-    pos, mir, slab_row = call(
+    outs = call(
         jnp.asarray(me, jnp.int32).reshape(1),
         exchange_out,
         jnp.pad(recv_base.astype(jnp.int32), pad).reshape(1, ke),
         jnp.pad(mirror_base.astype(jnp.int32), pad).reshape(1, ke),
         run_base.astype(jnp.int32),
     )
-    return pos.reshape(t_local, topk), mir.reshape(t_local, topk), slab_row.reshape(-1)
+    return _unpack_pair_rows(outs, t_local, topk)

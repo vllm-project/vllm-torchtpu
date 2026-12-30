@@ -65,7 +65,9 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_pair_rows,
     build_pair_tables,
     build_push_tables,
+    pair_rows_real,
     pair_tables_apply,
+    scale_scatter_end,
     wide_pair_tables_apply,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.routing import prepare_routing
@@ -170,7 +172,6 @@ def _combine_arrivals_fs(
     out_dtype,
     decode=True,
     fold=None,
-    routes=None,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
@@ -179,12 +180,7 @@ def _combine_arrivals_fs(
 
     `fold` = (keep [t_local] bool, addend [t_local, hidden], scale) returns
     kernel.fold_scaled_add(combined zeroed where not keep, addend, scale)
-    instead, inside the fs kernel where it applies.
-
-    `routes` [t_local] bool marks the tokens that route (None: all). The
-    decode combine skips the rest and returns zero rows for them; the other
-    paths still read them, and their rows are left for the caller to zero.
-    With `fold`, the decode combine takes fold's keep as `routes`."""
+    instead, inside the fs and decode kernels where they apply."""
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -192,25 +188,20 @@ def _combine_arrivals_fs(
     # Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
     scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    if decode and decode_combine_applies(t_local):
+    if decode and decode_combine_applies(t_local, tile_m):
         combine = build_combine_decode_kernel(
             t_local=t_local,
             topk=topk,
+            mirror_sublanes=mirror_sublanes,
             mirror_lanes=tile_m,
+            arrival_rows=recv_rows,
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
             out_scale=None if fold is None else fold[2],
         )
-        if fold is not None:
-            # The kernel zeroes the tokens that do not route: fold's keep.
-            routes = fold[0]
-        elif routes is None:
-            routes = jnp.ones((t_local,), jnp.bool_)
-        addend = None if fold is None else fold[1]
-        return combine(
-            arrivals, arrival_scales, scl, topk_weights, rows, routes, addend
-        )
+        operands = (arrivals, arrival_scales, scl, topk_weights, rows)
+        return combine(*operands, *(() if fold is None else fold[:2]))
     # v2's step rule keeps its COMBINE_MIN_TOKENS floor; the fs kernel tiles
     # by its own chunk.
     if combine_step_tokens(t_local) and fs_combine_chunk(t_local, topk):
@@ -382,6 +373,7 @@ def fused_ep_moe_push(
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
+    hbm_staging_min_tokens=0,
     dispatch_ahead=1,
     matmul_scale_repeat=False,
     exchange_row_gather=False,
@@ -422,7 +414,8 @@ def fused_ep_moe_push(
     `tail_barrier=False` drops the kernel's closing all-pairs barrier (see
     kernel._build_push_moe_kernel), `onehot_slots` maps the layout's
     slots without gathers (see `_to_slots`), `hbm_staging` ships result
-    tiles through the HBM contribution slab and `dispatch_ahead` is how many
+    tiles through the HBM contribution slab (on steps of at least
+    `hbm_staging_min_tokens` tokens a shard) and `dispatch_ahead` is how many
     visit positions the TensorCore's dispatch pushes run ahead of its compute
     (see the kernel), `matmul_scale_repeat` builds the scale slab's per-pair
     activation scales with `_repeat_bits` instead of jnp.repeat, and
@@ -457,8 +450,8 @@ def fused_ep_moe_push(
     larger step's per-pair tables (plan_kernel.build_pair_rows) and its local
     sort (plan_kernel.build_local_ranks, the exchange kernel copying rows by
     its row map) in two kernels instead of ~60 XLA ops and an argsort, and
-    `decode_combine` combines a step of at most kernel.COMBINE_TOKENS tokens a
-    shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
+    `decode_combine` combines a step of at most kernel.DECODE_COMBINE_MAX_TOKENS
+    tokens a shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
     default here, unlike the others: it was the only combine at those
     sizes before the knob existed). The caller
     (layers/adapter/fused_moe_ep.py) reads all of them from envs.
@@ -677,7 +670,7 @@ def fused_ep_moe_push(
     # A tuple of ints: hashable for the build cache and the jit key below.
     height_rungs_ladder = tuple(int(h) for h in height_rungs_ladder)
     tail_barrier = bool(tail_barrier)
-    hbm_staging = bool(hbm_staging)
+    hbm_staging = bool(hbm_staging) and t_local >= int(hbm_staging_min_tokens)
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
     kfn = build_push_moe_kernel(
@@ -705,6 +698,16 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # The wide pair kernels also return each pair's row-scale bits on a step
+    # they pad: there slab_row is laid out per source in whole tiles, unlike
+    # the row scales' repeat.
+    pair_scale_at = (
+        layout[0]
+        if wide_pairs
+        and form.quantized_activations
+        and (t_local * topk) % (8 * HIDDEN_LANE_BLOCK)
+        else None
+    )
 
     def exchange_all_gather(packed, rank_l):
         """The routing exchange all-gather of the flat i32 payload."""
@@ -857,12 +860,14 @@ def fused_ep_moe_push(
         x_l=None,
         shared_fn=None,
         exchange_slab=None,
+        pre_pairs=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
-        `pre_tables`, where the exchange kernel already built them, are
-        build_push_tables' outputs; `shared_fn(x_l)`, the shared expert (or
-        what is left of it), computed between the pre-push and the kernel."""
+        `pre_tables` and `pre_pairs`, where the exchange kernel already built
+        them, are build_push_tables' and build_pair_rows' outputs;
+        `shared_fn(x_l)`, the shared expert (or what is left of it), computed
+        between the pre-push and the kernel."""
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
@@ -1008,11 +1013,15 @@ def fused_ep_moe_push(
         routing_inputs = None
         routing = None
         pair_slab = None
+        # One row scale per slab_row entry, where the pair kernel built them.
+        pair_bits = None
+        scatter_base = None
         scale_rows = act_scale_slab_rows(ragged_stride)
         if wide_pairs:
-            # The per-pair lookups, from the payload's ranked pairs.
+            # The per-pair lookups and row scales, from the payload's ranked
+            # pairs: by the exchange kernel itself where it built them.
             assert shard_tables is not None
-            pos_k, mirror_k, slab_row = build_pair_rows(
+            pos_k, mirror_k, slab_row, *bits = pre_pairs or build_pair_rows(
                 exchange_slab,
                 *shard_tables[4],
                 me,
@@ -1021,8 +1030,11 @@ def fused_ep_moe_push(
                 topk=topk,
                 e_total=e_total,
                 shard_stride=ragged_stride,
+                scale_at=pair_scale_at,
             )
             pair_tables = (pos_k, mirror_k)
+            pair_bits = bits[0] if bits else None
+            scatter_base = bits[1] if len(bits) > 1 else None
         elif (
             kernel_plan_tables
             and pair_kernel
@@ -1080,19 +1092,20 @@ def fused_ep_moe_push(
         # the expert kernel, which reads the slab, cannot start before it.
         # The pair kernel's finished slab takes the slab rows' place.
         slab_in = slab_row if pair_slab is None else pair_slab
+        scale_in = scale_bits_g if pair_bits is None else pair_bits
         if early_scale_scatter == 2:
             # Nor behind the pre-push: the scatter may take the SparseCore
             # first; the light pre-push still lands under the shared expert.
-            slab_in, scale_bits_g = lax.optimization_barrier((slab_in, scale_bits_g))
+            slab_in, scale_in = lax.optimization_barrier((slab_in, scale_in))
         elif early_scale_scatter:
             # The shared expert joins after the scatter instead (below), so
             # the scatter's SparseCore work can run under it.
-            slab_in, scale_bits_g, slab = lax.optimization_barrier(
-                (slab_in, scale_bits_g, slab)
+            slab_in, scale_in, slab = lax.optimization_barrier(
+                (slab_in, scale_in, slab)
             )
         else:
-            slab_in, scale_bits_g, slab, *shared_out = lax.optimization_barrier(
-                (slab_in, scale_bits_g, slab) + shared_out
+            slab_in, scale_in, slab, *shared_out = lax.optimization_barrier(
+                (slab_in, scale_in, slab) + shared_out
             )
         # The activation row scale, scattered onto the slab row each routed
         # pair computes on (v2's scale slab; see there).
@@ -1100,13 +1113,42 @@ def fused_ep_moe_push(
             scale_slab = slab_in
         elif form.quantized_activations:
             slab_row = slab_in
-            scale_bits = (
-                _repeat_bits(cast(jax.Array, scale_bits_g), topk)
-                if matmul_scale_repeat
-                else jnp.repeat(cast(jax.Array, scale_bits_g), topk)
-            )
-            if onehot_scale_slab and slab_row.size <= ONEHOT_SCALE_SLAB_MAX_PAIRS:
+            if pair_bits is not None:
+                scale_bits = scale_in
+            elif matmul_scale_repeat:
+                scale_bits = _repeat_bits(cast(jax.Array, scale_in), topk)
+            else:
+                scale_bits = jnp.repeat(cast(jax.Array, scale_in), topk)
+            if onehot_scale_slab and T * topk <= ONEHOT_SCALE_SLAB_MAX_PAIRS:
+                if slab_row.size != T * topk:
+                    # The pair rows kernel's padding points past the slab.
+                    slab_row, scale_bits = (
+                        pair_rows_real(a, ep=ep, n=t_local * topk)
+                        for a in (slab_row, scale_bits)
+                    )
                 scale_slab = _scale_slab_onehot(slab_row, scale_bits, scale_rows)
+            elif pair_bits is not None:
+                # The pair rows kernel points every entry without a pair here
+                # at an element of its own past the slab: in bounds and never
+                # negative, so lax's scatter needs neither jnp's negative-index
+                # wrap nor the drop mode's bounds check.
+                n_slab = scale_scatter_end(ragged_stride)
+                if scatter_base is None:
+                    scatter_base = jnp.zeros((n_slab + slab_row.size,), jnp.int32)
+                added = lax.scatter_add(
+                    scatter_base,
+                    slab_row[:, None],
+                    scale_bits,
+                    lax.ScatterDimensionNumbers(
+                        update_window_dims=(),
+                        inserted_window_dims=(0,),
+                        scatter_dims_to_operand_dims=(0,),
+                    ),
+                    mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+                )
+                # The expert kernel takes the bit patterns as they lie, the
+                # entries past the slab included (see its act_scales).
+                scale_slab = added
             else:
                 scale_slab = lax.bitcast_convert_type(
                     jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
@@ -1120,10 +1162,13 @@ def fused_ep_moe_push(
             scale_slab, slab, *shared_out = lax.optimization_barrier(
                 (scale_slab, slab) + tuple(shared_out)
             )
+        # The expert kernel takes its five per-(expert, destination) tables
+        # [ep, g_local] (kernel.py, where they are unpacked); the table kernel
+        # builds them so, the other plans [g_local, ep].
         if shard_tables is not None:
             kernel_tables, expert_rows, slab_base, counts, _ = shard_tables
         elif routing_inputs is not None:
-            kernel_tables = routing_inputs.kernel_tables
+            kernel_tables = tuple(t.T for t in routing_inputs.kernel_tables)
             expert_rows = routing_inputs.expert_rows
             slab_base = routing_inputs.slab_base
             counts = routing_inputs.counts
@@ -1139,7 +1184,9 @@ def fused_ep_moe_push(
             counts = shard_count_vector(
                 routing, expert_rows, me, e_total=e_total, ep=ep
             )
-            kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+            kernel_tables = tuple(
+                t.T for t in (*block_tables[:3], block_tables[5], row_tables[0])
+            )
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
@@ -1206,7 +1253,6 @@ def fused_ep_moe_push(
             out_dtype,
             decode=decode_combine,
             fold=fold,
-            routes=row_routes.reshape(-1),
         )
         if fold is None:
             combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
@@ -1235,6 +1281,7 @@ def fused_ep_moe_push(
             )
         )
         pre_tables = None
+        pre_pairs = None
         exchange_slab = None
         shared_in, shared_fn = x_l, None
         # On its unfused path the shared expert splits around the exchange.
@@ -1254,9 +1301,9 @@ def fused_ep_moe_push(
         )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
-            ids = jnp.asarray(chip_pair_ids, jnp.int32)[rank_l[0, 0]]
-            gate_up = functools.partial(fp8_swiglu_gate_up_pair, ids=ids)
-            mlp = functools.partial(fp8_swiglu_mlp_pair, ids=ids)
+            pair_kw = dict(rank=rank_l[0, 0], pairs=chip_pair_ids)
+            gate_up = functools.partial(fp8_swiglu_gate_up_pair, **pair_kw)
+            mlp = functools.partial(fp8_swiglu_mlp_pair, **pair_kw)
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l
@@ -1304,11 +1351,25 @@ def fused_ep_moe_push(
                     handle, q_l, seg_start
                 )
             elif exchange_tables:
+                pair_kw = {}
+                if wide_pairs:
+                    pair_kw["pair_rows"] = dict(
+                        t_local=t_local,
+                        topk=topk,
+                        scale_at=pair_scale_at,
+                        shard_stride=ragged_stride,
+                    )
                 exchange, q_sorted, *pre_tables, exchange_slab = (
-                    build_exchange_rows_tables(**table_kw)(
+                    build_exchange_rows_tables(**table_kw, **pair_kw)(
                         packed, rank_l[0, 0], q_l, tok, seg_start
                     )
                 )
+                if wide_pairs:
+                    pre_tables, exchange_slab, pre_pairs = (
+                        pre_tables[:-1],
+                        pre_tables[-1],
+                        exchange_slab,
+                    )
             else:
                 exchange, q_sorted = build_tc_exchange_all_gather_rows(
                     ep=ep,
@@ -1357,6 +1418,7 @@ def fused_ep_moe_push(
             shared_in,
             shared_fn,
             exchange_slab,
+            pre_pairs,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
