@@ -73,9 +73,10 @@ def activate_gate(
     return cfg.gate_lower_bound * jax.nn.sigmoid(jnp.exp(a_log) * (a_f32 + dt_bias))
 
 
-# exp overflows float32 at ~88.7; keep the factored diagonal's largest
-# exponent well inside it.
-_MAX_DIAG_EXPONENT = 64.0
+# exp overflows float32 at ~88.7. The causal entries of a factored diagonal
+# block multiply factors of opposite exponent, but the masked upper triangle
+# multiplies two up-to-this-large ones, so twice this stays finite too.
+_MAX_DIAG_EXPONENT = 40.0
 
 
 def _factored_diagonal(cfg: config.GDNConfig, block_size: int) -> bool:
@@ -174,7 +175,7 @@ def chunked_kda_per_seq(
         k_row = k[:, r_start:r_end]
         beta_row = beta[:, r_start:r_end]
         g_row = g_cumsum[:, r_start:r_end]
-        # Sub-block anchor: row 0 of the current sub-block.
+        # Off-diagonal anchor: row 0 of the current sub-block.
         g_ref = g_row[:, :1, :]
 
         aqk_col_blocks = []
