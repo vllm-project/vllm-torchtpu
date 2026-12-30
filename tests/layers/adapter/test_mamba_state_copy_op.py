@@ -31,6 +31,8 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental import pallas as pl
+from jax.experimental import topologies
+from jax.sharding import SingleDeviceSharding
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from tests.layers.adapter.mamba_state_copy_test_utils import (
@@ -344,6 +346,39 @@ def test_on_tpu_large_copy_bounds_scalar_prefetch_smem(flag):
     assert len(custom_call_lines) == 1
     assert f"tensor<{chunk}xi32>" in custom_call_lines[0]
     assert f"tensor<{num_pairs}xi32>" not in custom_call_lines[0]
+
+
+def test_chunked_donated_copy_blocks_has_no_pool_copy_in_tpu_hlo():
+    """AOT-compiling a two-chunk donated `copy_blocks` for `tpu7x` keeps the
+    pool aliased in place across `lax.fori_loop` with no pool-typed `copy`."""
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=1x1x1")
+    dev = topo.devices[0]
+    sharding = SingleDeviceSharding(dev)
+    pool_shape = (1024, 16, 2, 2, 128)
+    pool_bytes = int(np.prod(pool_shape)) * jnp.dtype(jnp.bfloat16).itemsize
+    with jax.default_device(dev), pl.enable_debug_checks(False):
+        chunk = pool_adapters._copy_blocks_max_smem_pairs(2)
+        num_pairs = 2 * chunk
+        pool_arg = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16, sharding=sharding)
+        idx_arg = jax.ShapeDtypeStruct((num_pairs,), jnp.int32, sharding=sharding)
+        compiled = (
+            jax.jit(pool_adapters.copy_blocks, donate_argnums=(0,))
+            .trace(pool_arg, idx_arg, idx_arg)
+            .lower()
+            .compile()
+        )
+    hlo = compiled.as_text()
+    assert "while(" in hlo
+    pool_copies = [
+        line
+        for line in hlo.splitlines()
+        if (" copy(" in line or " copy-start(" in line)
+        and "bf16[" in line.split(" copy")[0]
+    ]
+    assert pool_copies == []
+    mem = compiled.memory_analysis()
+    assert mem.alias_size_in_bytes == pool_bytes
+    assert mem.temp_size_in_bytes < pool_bytes
 
 
 def _copies_with_debug_checks_on_tpu():
