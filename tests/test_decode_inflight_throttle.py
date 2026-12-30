@@ -147,6 +147,7 @@ def _built(monkeypatch, options, kv_role="kv_consumer", dcp=4):
         self.connector = object()
         self.kv_cache_manager = MagicMock()
         self.dcp_world_size = dcp
+        self.cache_aware_window = 0
 
     monkeypatch.setattr(AsyncScheduler, "__init__", fake_init)
     monkeypatch.setattr(PrefixAwareScheduler, "_enable_memo_xstep", lambda self: None)

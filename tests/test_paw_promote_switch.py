@@ -103,6 +103,7 @@ def test_init_reads_the_option(monkeypatch):
         )
         self.connector = None
         self.kv_cache_manager = MagicMock()
+        self.cache_aware_window = 0
 
     monkeypatch.setattr(AsyncScheduler, "__init__", fake_init)
     monkeypatch.setattr(PrefixAwareScheduler, "_enable_memo_xstep", lambda self: None)
