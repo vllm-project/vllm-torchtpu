@@ -533,8 +533,9 @@ routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. Just before each
 upload, `record_env.sh` lists the folder's files in a
-`manifest.<host>.<pid>.<random>.txt` of their own, so the map builder can
-tell a complete upload from one that stopped part-way. `ARTIFACTS_DIR`
+`manifest.<retry>.<host>.<pid>.<random>.txt` of their own (`<retry>` is
+`BUILDKITE_RETRY_COUNT`), so the map builder can tell a complete upload from
+one that stopped part-way. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
 the recorder cannot be installed, runs the step unrecorded. For multi-pod
 JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
@@ -588,12 +589,12 @@ a pod is missing, a pod that uploaded files recorded no function of this
 repo, it recorded no functions, none of its processes exited cleanly, the
 recorder did not start in a process (an `#error` file, or one with no
 `#start` header) or lost records (`errors=` above 0), a job or pod folder's
-upload is incomplete (it has no manifest, or a file a manifest lists never
-arrived; files no manifest lists are fine, since processes may still write
-during an upload), a pytest process that selected tests left no recording of
-its own (matched by pid within its folder), a pytest session was collected
-but never finished,
-or its pytest sessions passed no test. A pod counts only once one of its
+upload is incomplete (it has no manifest, a file a manifest lists never
+arrived, or a retry whose recordings are there left no manifest; files no
+manifest lists are fine, since processes may still write during an upload),
+a pytest process that selected tests left no recording of its own (matched by
+pid within its folder), a pytest session was collected but never finished, or
+its pytest sessions passed no test. A pod counts only once one of its
 processes recorded a function of this repo, and a parallel job only once it
 did or its pytest session finished cleanly (no errors, exit status 0 or 5)
 having selected no test: every pod writes `pytest.installed` when the

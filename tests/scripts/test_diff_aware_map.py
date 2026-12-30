@@ -143,9 +143,16 @@ class BuildMapTest(unittest.TestCase):
         for folder in sorted({p.parent for p in base.rglob("*") if p.is_file()}):
             names = sorted(p.name for p in folder.iterdir() if p.is_file())
             if not any(n.startswith("manifest.") for n in names):
-                (folder / "manifest.test.txt").write_text(
-                    "".join(f"{n}\n" for n in names)
-                )
+                # One per retry with recordings here, as each upload writes.
+                retries = {
+                    self.bm.read_process(folder / n).retry
+                    for n in names
+                    if n.startswith("fn.")
+                } or {0}
+                for retry in retries:
+                    (folder / f"manifest.{retry}.test.txt").write_text(
+                        "".join(f"{n}\n" for n in names)
+                    )
 
     def _map(self, outcomes: dict[str, str]) -> dict:
         self._seal()
@@ -619,17 +626,16 @@ class BuildMapTest(unittest.TestCase):
 
         # No manifest: the upload may have stopped before it.
         self.assertEqual(thin(), ["incomplete uploads in ['0']"])
-        # Two uploads (a retried job): the first's files all arrived, the
-        # second's did not.
-        (folder / "manifest.h.1.1.txt").write_text("fn.h.a.1.txt\n")
-        (folder / "manifest.h.2.2.txt").write_text("fn.h.b.2.txt\npytest.2.jsonl\n")
+        # A retried job: retry 0's files all arrived, retry 1's did not.
+        (folder / "manifest.0.h.1.1.txt").write_text("fn.h.a.1.txt\n")
+        (folder / "manifest.1.h.2.2.txt").write_text("fn.h.b.2.txt\npytest.2.jsonl\n")
         self.assertEqual(thin(), ["incomplete uploads in ['0']"])
         # Once they arrive it is whole; a file no manifest lists (written after
         # its upload started) is fine.
         self._write(
             step,
             0,
-            _process(functions=[(_POD_ROOT + "b.py", "g")]),
+            _process(functions=[(_POD_ROOT + "b.py", "g")], retry=1),
             name="fn.h.b.2.txt",
         )
         rows = [
@@ -642,9 +648,59 @@ class BuildMapTest(unittest.TestCase):
         self._write(
             step,
             0,
-            _process(functions=[(_POD_ROOT + "c.py", "h")]),
+            _process(functions=[(_POD_ROOT + "c.py", "h")], retry=1),
             name="fn.h.c.3.txt",
         )
+        self.assertEqual(thin(), [])
+
+    def test_every_retry_with_recordings_needs_its_own_manifest(self) -> None:
+        # Retry 0's upload arrived whole; retry 1's stopped after one of its
+        # recordings arrived but before its manifest. Retry 0's manifest does
+        # not vouch for retry 1's upload.
+        self.seal = False
+        step = "v7x_integration_a"
+        folder = self.download / "diff_aware_recordings/fnrec" / step / "0"
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "a.py", "f")]),
+            name="fn.h.a.1.txt",
+        )
+        (folder / "manifest.0.h.1.1.txt").write_text("fn.h.a.1.txt\n")
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "b.py", "g")], retry=1),
+            name="fn.h.b.2.txt",
+        )
+
+        def thin() -> list[str]:
+            return self._row({step: "passed"}, "integration_a")["health"]["thin"]
+
+        self.assertEqual(thin(), ["incomplete uploads in ['0']"])
+        (folder / "manifest.1.h.2.2.txt").write_text("fn.h.b.2.txt\n")
+        self.assertEqual(thin(), [])
+
+    def test_a_half_written_manifest_is_not_read(self) -> None:
+        # record_env.sh writes manifest.*.txt.tmp and then renames it; a
+        # leftover .tmp is neither a manifest nor a list to check.
+        self.seal = False
+        step = "v7x_integration_a"
+        folder = self.download / "diff_aware_recordings/fnrec" / step / "0"
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "a.py", "f")]),
+            name="fn.h.a.1.txt",
+        )
+
+        def thin() -> list[str]:
+            return self._row({step: "passed"}, "integration_a")["health"]["thin"]
+
+        (folder / "manifest.0.h.2.2.txt.tmp").write_text("fn.h.a.1.txt\n")
+        self.assertEqual(thin(), ["incomplete uploads in ['0']"])
+        (folder / "manifest.0.h.2.2.txt.tmp").write_text("fn.h.lost.9.txt\n")
+        (folder / "manifest.0.h.1.1.txt").write_text("fn.h.a.1.txt\n")
         self.assertEqual(thin(), [])
 
     def test_an_incomplete_pod_upload_names_its_job_and_pod(self) -> None:

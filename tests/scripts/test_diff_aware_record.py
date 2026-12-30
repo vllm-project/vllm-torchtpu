@@ -239,7 +239,11 @@ class RecordEnvTest(unittest.TestCase):
             'touch "$FNREC_OUT/fn.h.b.2.txt"\n'
             "diff_aware_upload_recordings\n"
         )
-        env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
+        env = {
+            **self.base_env,
+            "CI_DIFF_AWARE_RECORD": "1",
+            "BUILDKITE_RETRY_COUNT": "2",
+        }
         proc = subprocess.run(
             ["bash", "-c", script],
             cwd=self.tmp,
@@ -254,6 +258,9 @@ class RecordEnvTest(unittest.TestCase):
         self.assertEqual(seen.read_text(encoding="utf-8").split(), ["0", "1", "2"])
         out = self.tmp / "diff_aware_recordings/fnrec/step/0"
         manifests = sorted(out.glob("manifest.*.txt"))
+        # Named by the job's retry, which build_map.py checks against the
+        # recordings' own BUILDKITE_RETRY_COUNT.
+        self.assertTrue(all(p.name.startswith("manifest.2.") for p in manifests))
         self.assertEqual(
             sorted(p.name for p in out.iterdir() if p not in manifests),
             ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],

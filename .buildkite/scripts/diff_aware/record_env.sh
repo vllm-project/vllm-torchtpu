@@ -58,10 +58,11 @@ diff_aware_upload_recordings() {
 }
 
 # Before each upload, list the files in the recording folder in a manifest of
-# their own: build_map.py reads a folder with no manifest, or one where a
-# listed file never arrived, as an upload that stopped part-way. Every upload
-# (a retried job, a pod's SIGTERM trap) adds its own. An empty folder gets
-# none, as it uploads nothing.
+# their own, named by this job's retry: build_map.py reads a folder with no
+# manifest, one where a listed file never arrived, or one with recordings from
+# a retry that left no manifest, as an upload that stopped part-way. Every
+# upload (a retried job, a pod's SIGTERM trap) adds its own. An empty folder
+# gets none, as it uploads nothing.
 _diff_aware_list_upload() {
   local dir="${FNREC_OUT:-}" names="" manifest f
   [ -n "$dir" ] && [ -d "$dir" ] || return 0
@@ -71,8 +72,9 @@ _diff_aware_list_upload() {
     names+="${f##*/}"$'\n'
   done
   [ -n "$names" ] || return 0
-  manifest="$dir/manifest.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
-  printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest"
+  manifest="$dir/manifest.${BUILDKITE_RETRY_COUNT:-0}.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
+  printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest" \
+    || { rm -f "$manifest.tmp"; return 1; }
 }
 
 # diff_aware_run <command> [args...]: run the command while recording and

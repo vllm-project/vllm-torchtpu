@@ -183,23 +183,26 @@ def collect(
     return steps
 
 
-def upload_complete(files: list[pathlib.Path]) -> bool:
-    """Whether one job or pod folder arrived whole: it has a manifest, and
-    every file its manifests list is there. Files no manifest lists are fine:
-    processes may still write while an upload runs."""
+def upload_complete(files: list[pathlib.Path], retries: set[int]) -> bool:
+    """Whether one job or pod folder arrived whole: every retry with
+    recordings here (`retries`) left a manifest, and every file the manifests
+    list is there. Files no manifest lists are fine: processes may still write
+    while an upload runs."""
     present = {path.name for path in files}
     manifests = [
         path
         for path in files
         if path.name.startswith(_MANIFEST_PREFIX) and path.suffix == ".txt"
     ]
+    # manifest.<retry>.<host>.<pid>.<random>.txt
+    manifest_retries = {_int(path.name.split(".")[1]) for path in manifests}
     listed = {
         name
         for path in manifests
         for name in path.read_text(encoding="utf-8", errors="replace").splitlines()
         if name
     }
-    return bool(manifests) and listed <= present
+    return bool(manifests) and retries <= manifest_retries and listed <= present
 
 
 def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> tuple[int, bool]:
@@ -261,9 +264,8 @@ def build_step(
         for pod, files in pods.items():
             if pod:
                 pod_folders.add(pod)
-            if not upload_complete(files):
-                incomplete_uploads.append(f"{job}/{pod}" if pod else job)
             pod_recorded = False
+            folder_retries: set[int] = set()
             # pytest processes that selected tests, and processes with a
             # recording, by pid: a pytest process with no recording of its own
             # was lost.
@@ -284,6 +286,7 @@ def build_step(
                 recorder_errors += proc.errors
                 recorder_failures += proc.failed
                 retries.add(proc.retry)
+                folder_retries.add(proc.retry)
                 if proc.job_count:
                     expected_jobs = max(expected_jobs, proc.job_count)
                 for filename, qualname in proc.functions:
@@ -292,6 +295,8 @@ def build_step(
                         functions[repo_path].add(qualname)
                         pod_recorded = True
             missing_recordings += len(tested_pids - recorded_pids)
+            if not upload_complete(files, folder_retries):
+                incomplete_uploads.append(f"{job}/{pod}" if pod else job)
             if pod_recorded:
                 job_ran = True
                 if pod:
