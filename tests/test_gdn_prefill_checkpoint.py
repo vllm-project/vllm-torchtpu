@@ -320,9 +320,45 @@ def test_worker_skips_chunks_the_manager_did_not_reserve(
     assert moved == (0 if geometry.reserves_every_chunk() else 2)
 
 
+@pytest.mark.parametrize("retention", [0, None])
+@pytest.mark.parametrize(
+    ("num_tokens", "chunks", "checkpoint"),
+    [(2507, [1872, 635], 2496), (6007, [1872, 1872, 1872, 391], 5824)],
+)
+def test_chunk_plan_at_a_208_token_block(
+    scheduler_split, upstream_block_pool, retention, num_tokens, chunks, checkpoint
+):
+    """The #5133 setup: a 208-token block and hash block, 2048-token chunks
+    and no MTP. test_resumed_chunk_checkpoint_matches_two_call_split in
+    tests/kernels/test_v3_pool_state_seam.py runs the kernel on each prompt's
+    last chunk, with the earlier chunks as its prefix and the checkpoint row
+    off the 64-row tile grid. This pins that chunk plan, and that a resend
+    hits the cache at the checkpoint, as the issue's warm runs did."""
+    geometry = Geometry(
+        block=208,
+        hash_block=208,
+        spec_blocks=0,
+        eagle=False,
+        budget=2048,
+        retention=retention,
+    )
+    lockstep = Lockstep(geometry, scheduler_split)
+    request = make_request("r", _token_ids(num_tokens), 208)
+    scheduled, reserved = _reservations(lockstep, request)
+    assert scheduled == chunks
+    assert reserved[-1] == checkpoint
+    lockstep.free(request)
+    assert lockstep.admit(make_request("resend", _token_ids(num_tokens), 208)) == (
+        checkpoint
+    )
+
+
 GEOMETRIES = [
     Geometry(block, hash_block, spec_blocks, eagle, budget, retention)
-    for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024)]
+    # 208: a block the TPU size derivation produces (#5133). It is not a
+    # multiple of 64, so chunk ends and checkpoints fall off the kernel's
+    # 64-row tile grid.
+    for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024), (208, 208)]
     for spec_blocks in (0, 1, 2)
     for eagle in (True, False)
     for budget in (16384, 8192, 4096)
