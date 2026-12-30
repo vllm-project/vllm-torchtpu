@@ -1439,6 +1439,7 @@ def sparse_ragged_paged_attention(
         and physical_indices is not None
         and page_indices is not None
         and not return_lse
+        and causal_dense.supports_page_size(page_size)
     ):
         dense_plan = causal_dense.plan_dense_rows(
             topk_indices,

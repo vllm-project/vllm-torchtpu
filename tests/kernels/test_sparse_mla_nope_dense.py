@@ -19,16 +19,19 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.mla.sparse import causal_dense
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
 
 pytestmark = pytest.mark.tpu_test
 
-TOPK, PAGE, PAGES, PPS, KPOOL = 2176, 1024, 64, 8, 4
-HEADS, LATENT, MAX_SEQS = 8, 512, 32
+TOPK, KPOOL, LATENT, MAX_SEQS = 2176, 4, 512, 32
+# Pages hold 64k keys per sequence whatever the page size.
+KEYS_PER_SEQ, TOTAL_KEYS = 8 * 1024, 64 * 1024
 
 
-def _problem(segments, seed=0):
+def _problem(segments, seed=0, page=1024, heads=8):
     """Rows of `segments` [(q_len, first position)] with GLM-5.3 indexer rows."""
+    pages, pps = TOTAL_KEYS // page, KEYS_PER_SEQ // page
     rng = np.random.default_rng(seed)
     positions, cu = [], [0]
     for n, start in segments:
@@ -44,11 +47,11 @@ def _problem(segments, seed=0):
             + [np.arange(visible * KPOOL, p + 1)]
         )
         topk[r, : len(row)] = row
-    table = np.stack([rng.permutation(PAGES)[:PPS] for _ in range(MAX_SEQS)])
+    table = np.stack([rng.permutation(pages)[:pps] for _ in range(MAX_SEQS)])
     num_decode = sum(1 for n, _ in segments if n == 1)
-    q = rng.standard_normal((len(positions), HEADS, LATENT)).astype(np.float32)
+    q = rng.standard_normal((len(positions), heads, LATENT)).astype(np.float32)
     # Finite fp8 bytes (no 0x7F/0xFF NaN patterns).
-    cache = rng.integers(0, 2**32, (PAGES, PAGE, 128), dtype=np.uint32)
+    cache = rng.integers(0, 2**32, (pages, page, 128), dtype=np.uint32)
     cache &= np.uint32(0xBFBFBFBF)
     return (
         jnp.asarray(q, jnp.bfloat16),
@@ -95,10 +98,11 @@ def test_dead_atom_skip_is_exact(segments):
 
 @pytest.mark.parametrize("segments", SEGMENTS)
 @pytest.mark.parametrize("max_keys", [0, 8192])
-def test_dense_chunks_match_sparse(segments, max_keys):
+@pytest.mark.parametrize("page,heads", [(1024, 8), (2048, 16)])
+def test_dense_chunks_match_sparse(segments, max_keys, page, heads):
     if jax.devices()[0].platform != "tpu":
         pytest.skip("SparseCore gather requires a TPU")
-    args = _problem(segments)
+    args = _problem(segments, page=page, heads=heads)
     want = _attend(args)
     got = _attend(args, causal_dense_rows=True, masked_dense_max_keys=max_keys)
     # Same keys and softmax, summed in another order: bf16-output noise.
@@ -114,3 +118,25 @@ def test_dense_chunks_match_sparse(segments, max_keys):
         masked_dense_max_keys=max_keys,
     )
     assert np.abs(bad[row] - want[row]).max() > 2e-2 * np.abs(want).max()
+
+
+def test_selection_bitmap_matches_reference():
+    """Every selected key's bit, and no other, incl. lanes sharing a word."""
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("SparseCore kernel requires a TPU")
+    rng = np.random.default_rng(5)
+    rows, width = 100, 8192
+    topk = np.full((rows, TOPK), -1, np.int32)
+    for r in range(rows):
+        n = int(rng.integers(0, TOPK + 1))
+        # Runs of consecutive keys put many lanes of a vector on one word.
+        keys = np.sort(rng.choice(width + 512, n, replace=False))
+        topk[r, :n] = keys
+    bitmap = np.asarray(
+        causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + 28)
+    )
+    want = np.zeros((bitmap.shape[0], width // 8), np.int64)
+    for r in range(rows):
+        for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
+            want[r, k // 8] |= 1 << (k % 8)
+    np.testing.assert_array_equal(bitmap, want.astype(np.int32))
