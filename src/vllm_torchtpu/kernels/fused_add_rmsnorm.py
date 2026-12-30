@@ -504,6 +504,7 @@ def _sliced_moe_quant_kernel(
     router: bool,
     shared: bool,
     parts: int = 0,
+    n_into: int = 0,
 ):
     """``_moe_quant_kernel`` computed one ``slice_rows`` slice of the tile at
     a time. The quant pass after the row amax reads ``y`` back from its output
@@ -524,13 +525,14 @@ def _sliced_moe_quant_kernel(
     With ``parts``, ``x`` is that many equal row blocks left in HBM (the last
     scratch pair is their VMEM double buffer and its DMA semaphores): each
     tile is fetched from the part that holds its rows, the next tile's fetch
-    issued before this tile's body. The values are the one-array kernel's."""
+    issued before this tile's body. The values are the one-array kernel's.
+    ``n_into`` trailing inputs are the outputs' aliases (never read)."""
     from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel import (  # noqa: E501
         _byte_transpose4,
     )
 
     n_x = max(parts, 1)
-    n_in = n_x + (3 if router else 2)
+    n_in = n_x + (3 if router else 2) + n_into
     n_out = 4 + 2 * shared
     ins, outs, scratch = refs[:n_in], refs[n_in : n_in + n_out], refs[n_in + n_out :]
     if parts:
@@ -765,18 +767,22 @@ def fused_add_rms_norm_quant_moe_shared_parts(
             f"{[p.shape for p in parts]=} {residual.shape=} {block_rows=} {slice_rows=}"
         )
     _check_slices(block_rows, slice_rows)
-    y, x_q, scale, y_q, y_scale, new_res, _ = _moe_quant_call(
-        tuple(parts),
-        residual,
-        weight,
-        None,
+    # Two calls: the rows of every part but the last, then the last part's
+    # rows written in place into the first call's outputs, so the first call
+    # can run while the last part is still being produced (its all-reduce).
+    kw = dict(
         eps=eps,
         block_rows=block_rows,
         slice_rows=slice_rows,
         shared=True,
         interpret=interpret,
     )
-    return y, x_q, scale, y_q, y_scale, new_res
+    head = _moe_quant_pallas(tuple(parts[:-1]), residual, weight, None, **kw)
+    tile0 = (len(parts) - 1) * part_rows // block_rows
+    y, x_q, scale, y_q, y_scale, new_res = _moe_quant_pallas(
+        tuple(parts[-1:]), residual, weight, None, tile0=tile0, into=head, **kw
+    )
+    return y, x_q, scale.reshape(-1), y_q, y_scale, new_res
 
 
 def _moe_quant_call(
@@ -786,10 +792,51 @@ def _moe_quant_call(
     shared-expert quant (``shared``) as asked; ``x`` may be a tuple of row
     parts (``_fetch_part_tile``). Returns ``(y | None, x_q, x_scale [rows],
     y_q | None, y_scale | None, new_residual, logits | None)``."""
+    outs = _moe_quant_pallas(
+        x,
+        residual,
+        weight,
+        gate,
+        eps=eps,
+        block_rows=block_rows,
+        slice_rows=slice_rows,
+        shared=shared,
+        interpret=interpret,
+    )
+    router = gate is not None
+    y = None if router else outs.pop(0)
+    x_q, scale = outs.pop(0), outs.pop(0)
+    y_q, y_scale = (outs.pop(0), outs.pop(0)) if shared else (None, None)
+    new_res = outs.pop(0)
+    logits = outs.pop(0) if router else None
+    return y, x_q, scale.reshape(-1), y_q, y_scale, new_res, logits
+
+
+def _moe_quant_pallas(
+    x,
+    residual,
+    weight,
+    gate,
+    *,
+    eps,
+    block_rows,
+    slice_rows,
+    shared,
+    interpret,
+    tile0=0,
+    into=None,
+):
+    """``_moe_quant_call``'s pallas_call; returns its outputs as a list
+    (``x_scale`` as ``[rows, 1]``). With ``x`` a tuple of parts, they are the
+    rows from row tile ``tile0`` on; ``into`` (the outputs of a call on the
+    rows before) are updated in place, else the other rows are left
+    unwritten."""
     parts = len(x) if isinstance(x, tuple) else 0
     rows, hidden = residual.shape
     dtype = residual.dtype
     router = gate is not None
+    if (tile0 or into is not None) and (not parts or router):
+        raise ValueError("a row range needs x as parts and no router")
     if not slice_rows:
         raise ValueError("the router and shared-expert outputs need slice_rows")
     experts = 0
@@ -800,13 +847,15 @@ def _moe_quant_call(
     q_dtype = jnp.float8_e4m3fn
     q_max = float(jnp.finfo(q_dtype).max)
     lane_blocks = hidden // 128
-    row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
-    q_spec = pl.BlockSpec((block_rows, lane_blocks, 128), lambda i: (i, 0, 0))
-    s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
+    row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i + tile0, 0))
+    q_spec = pl.BlockSpec((block_rows, lane_blocks, 128), lambda i: (i + tile0, 0, 0))
+    s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i + tile0, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
     row_out = jax.ShapeDtypeStruct((rows, hidden), dtype)
     scale_out = jax.ShapeDtypeStruct((rows, 1), jnp.float32)
+    tiles = rows // block_rows
     if parts:
+        tiles = sum(p.shape[0] for p in x) // block_rows
         in_specs = [pl.BlockSpec(memory_space=pl.ANY)] * parts + [row_spec, w_spec]
         args = [*x, residual, weight.reshape(1, hidden)]
     else:
@@ -846,8 +895,14 @@ def _moe_quant_call(
             pltpu.SemaphoreType.DMA((2,)),
         ]
         name += f"_p{parts}"
+    aliases = {}
+    if into is not None:
+        aliases = {len(args) + k: k for k in range(len(into))}
+        in_specs += [pl.BlockSpec(memory_space=pl.ANY)] * len(into)
+        args += list(into)
+        name += f"_t{tile0}"
     tile = block_rows * hidden * 4
-    outs = list(
+    return list(
         pl.pallas_call(
             functools.partial(
                 _sliced_moe_quant_kernel,
@@ -857,12 +912,14 @@ def _moe_quant_call(
                 router=router,
                 shared=shared,
                 parts=parts,
+                n_into=len(into or ()),
             ),
-            grid=(rows // block_rows,),
+            grid=(tiles,),
             in_specs=in_specs,
             out_specs=out_specs,
             out_shape=out_shape,
             scratch_shapes=scratch_shapes,
+            input_output_aliases=aliases,
             compiler_params=pltpu.CompilerParams(
                 # The parts' fetch runs one step ahead.
                 dimension_semantics=("arbitrary",) if parts else ("parallel",),
@@ -874,12 +931,6 @@ def _moe_quant_call(
             interpret=interpret,
         )(*args)
     )
-    y = None if router else outs.pop(0)
-    x_q, scale = outs.pop(0), outs.pop(0)
-    y_q, y_scale = (outs.pop(0), outs.pop(0)) if shared else (None, None)
-    new_res = outs.pop(0)
-    logits = outs.pop(0) if router else None
-    return y, x_q, scale.reshape(-1), y_q, y_scale, new_res, logits
 
 
 # Rows per transpose of XLA's row reduction (see ``_xla_order_inv_rms``).
