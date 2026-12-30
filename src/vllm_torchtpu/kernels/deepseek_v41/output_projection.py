@@ -630,10 +630,9 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 # both cores' rows, so each core streams half of the weights.
 # Rows per core: up to PAIR_MAX_ROWS, each core's in a slot of the next
 # STORE_ROWS multiple. At 16, both cores' rows fill the QUANT_ROWS accumulator
-# tile a single core's rows pad to; up to 64 (128 rows) the split kernel stays
-# weight-stream bound (v7, 8 cores, us per call replicated -> split: T48 29.5
-# -> 18.4, T64 28.9 -> 18.0; T40, the DSpark draft's rows, 26.5 -> 15.9).
-PAIR_MAX_ROWS = 64
+# tile a single core's rows pad to; up to 128 (256 rows, one MXU tile of
+# activations) the split kernel stays weight-stream bound.
+PAIR_MAX_ROWS = 128
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
 # Without a multi-group head, the wo_a step (the group's index in this core's
@@ -1016,6 +1015,29 @@ def fused_output_projection_pair(
     # Only the streamed groups take ring slots.
     group_depth = min(GROUP_DEPTH, groups - head_groups)
     head_args = (wa_head,) if staged else ()
+    scratch = (
+        pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+        pltpu.VMEM((group_depth, reduction, width), fp8),
+        pltpu.VMEM((2, rows, reduction), fp8),
+        pltpu.VMEM((2, rows, 1), f32),
+        pltpu.VMEM((rows, features), x.dtype),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((rows, k), fp8),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((windows, k, PAIR_WINDOW), fp8),
+        pltpu.VMEM((1, features), f32),
+        pltpu.VMEM((n,), f32),
+        pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
+        dma((groups,)),
+        dma((group_depth,)),
+        dma((windows, PAIR_WINDOW_CHUNKS)),
+        dma,
+        dma((2,)),
+        dma((groups,)),
+        dma,
+        dma,
+        dma,
+    )
     return pl.pallas_call(
         functools.partial(_pair_kernel, staged=staged, pairs=pairs),
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
@@ -1025,29 +1047,7 @@ def fused_output_projection_pair(
             + [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(head_args)
             + [pl.BlockSpec(memory_space=hbm)] * (len(inputs) - 1),
             out_specs=pl.BlockSpec(memory_space=hbm),
-            scratch_shapes=(
-                pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
-                pltpu.VMEM((group_depth, reduction, width), fp8),
-                pltpu.VMEM((2, rows, reduction), fp8),
-                pltpu.VMEM((2, rows, 1), f32),
-                pltpu.VMEM((rows, features), x.dtype),
-                pltpu.VMEM((rows, 1), f32),
-                pltpu.VMEM((rows, k), fp8),
-                pltpu.VMEM((rows, 1), f32),
-                pltpu.VMEM((windows, k, PAIR_WINDOW), fp8),
-                pltpu.VMEM((1, features), f32),
-                pltpu.VMEM((n,), f32),
-                pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
-                dma((groups,)),
-                dma((group_depth,)),
-                dma((windows, PAIR_WINDOW_CHUNKS)),
-                dma,
-                dma((2,)),
-                dma((groups,)),
-                dma,
-                dma,
-                dma,
-            ),
+            scratch_shapes=scratch,
             grid=(),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1055,10 +1055,9 @@ def fused_output_projection_pair(
             # Every semaphore wait is matched; Mosaic's exit checks of the
             # ~34 semaphores cost 0.3 us a call (v7 T16).
             disable_semaphore_checks=True,
-            # The head's VMEM comes out of the call's own limit, so XLA keeps
-            # the room it has for the layer's live values.
-            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
-            - (wa_head.nbytes if staged else 0),
+            # What the call leaves is where XLA stages the head and keeps the
+            # layer's live values across it (128 rows: 45 MiB of scratch).
+            vmem_limit_bytes=_vmem_bytes(scratch) + VMEM_FIT_MARGIN,
         ),
         name="fused_output_projection_pair",
     )(jnp.asarray(rank, jnp.int32).reshape(1), inputs[0], *head_args, *inputs[1:])[

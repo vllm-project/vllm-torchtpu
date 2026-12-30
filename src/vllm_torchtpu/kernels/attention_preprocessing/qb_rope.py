@@ -583,7 +583,7 @@ def fused_qb_rope(
 # weight. Rows per core: up to PAIR_MAX_ROWS, each core's in a slot of BF16
 # row tiles; at 16, both cores' rows fill the 32-row tile a single core's rows
 # pad to.
-PAIR_MAX_ROWS = 64
+PAIR_MAX_ROWS = 128
 # Barrier semaphore id; distinct from the MoE kernels' (0-2) and the paired
 # output projection's (3).
 PAIR_COLLECTIVE_ID = 4
@@ -639,6 +639,7 @@ def _qb_rope_pair_kernel(
     *,
     head_dim,
     quant_fragment,
+    post_fragment,
     chip_pairs,
 ):
     """``_qb_rope_kernel``'s arithmetic for one token tile of both cores' rows
@@ -745,28 +746,37 @@ def _qb_rope_pair_kernel(
     def post(p, parity):
         """Scale, round, rotate and pack pair p, then start its copies."""
         head0 = (first_pair + p) * 2
-        halves = []
-        for h in range(2):
-            columns = pl.ds(pl.multiple_of((head0 + h) * head_dim, head_dim), head_dim)
-            projected = products_ref[parity, h] * row_scale_ref[...]
-            projected = (projected * scale_ref[columns][None, :]).astype(jnp.bfloat16)
-            tail = projected[:, -_LANE:].astype(jnp.float32)
-            partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
-            rotated = (tail * coeff_ref[0] + partner * coeff_ref[1]).astype(
-                jnp.bfloat16
-            )
-            halves.append(
-                (projected[:, :-_LANE].astype(jnp.float32), rotated.astype(jnp.float32))
-            )
-        (low_plain, low_tail), (high_plain, high_tail) = halves
-        # Values are already BF16-rounded, so the FP32->BF16 pack is exact.
         slot = p % slots
-        obuf_ref[slot, :, pl.ds(0, tail_start)] = pltpu.pack_elementwise(
-            [low_plain, high_plain], packed_dtype=jnp.bfloat16
-        )
-        obuf_ref[slot, :, pl.ds(tail_start, _LANE)] = pltpu.pack_elementwise(
-            [low_tail, high_tail], packed_dtype=jnp.bfloat16
-        )
+        for start in range(0, rows, post_fragment):
+            local = pl.ds(start, post_fragment)
+            halves = []
+            for h in range(2):
+                columns = pl.ds(
+                    pl.multiple_of((head0 + h) * head_dim, head_dim), head_dim
+                )
+                projected = products_ref[parity, h, local] * row_scale_ref[local]
+                projected = (projected * scale_ref[columns][None, :]).astype(
+                    jnp.bfloat16
+                )
+                tail = projected[:, -_LANE:].astype(jnp.float32)
+                partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
+                rotated = (
+                    tail * coeff_ref[0, local] + partner * coeff_ref[1, local]
+                ).astype(jnp.bfloat16)
+                halves.append(
+                    (
+                        projected[:, :-_LANE].astype(jnp.float32),
+                        rotated.astype(jnp.float32),
+                    )
+                )
+            (low_plain, low_tail), (high_plain, high_tail) = halves
+            # Values are already BF16-rounded, so the FP32->BF16 pack is exact.
+            obuf_ref[slot, local, pl.ds(0, tail_start)] = pltpu.pack_elementwise(
+                [low_plain, high_plain], packed_dtype=jnp.bfloat16
+            )
+            obuf_ref[slot, local, pl.ds(tail_start, _LANE)] = pltpu.pack_elementwise(
+                [low_tail, high_tail], packed_dtype=jnp.bfloat16
+            )
         for c in pair_copies(p):
             c.start()
 
@@ -886,6 +896,7 @@ def fused_qb_rope_pair(
             _qb_rope_pair_kernel,
             head_dim=head_dim,
             quant_fragment=config.quant_fragment,
+            post_fragment=config.post_fragment,
             chip_pairs=chip_pairs,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
