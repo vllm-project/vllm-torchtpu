@@ -13,6 +13,7 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import math
 from typing import Literal, cast
 
 import jax
@@ -363,8 +364,13 @@ def calculate_block_sizes(
         scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
         if serve_cfgs.return_lse and serve_cfgs.compact_lse:
             # Kernel-wide single compact LSE buffer (not scaled by batch_size).
-            max_blks = pl.cdiv(serve_cfgs.total_q_tokens, num_lanes)
-            scratch_bytes += max_blks * aligned_num_q_heads * num_lanes * out_bytes
+            compact_shape = configs.get_lse_compact_shape(
+                serve_cfgs.total_q_tokens,
+                model_cfgs.num_kv_heads,
+                aligned_num_q_heads_per_kv_head,
+                num_lanes,
+            )
+            scratch_bytes += math.prod(compact_shape) * out_bytes
         total_bytes += scratch_bytes
 
         return total_bytes
@@ -755,14 +761,15 @@ def ragged_paged_attention(
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
     resolved_compact_lse = False
+    compact_lse_shape: tuple[int, int, int] | None = None
     if return_lse:
-        tokens_pad = utils.align_to(total_q_tokens, num_lanes)
-        compact_lse_bytes = (
-            num_kv_heads
-            * aligned_num_q_heads_per_kv_head
-            * tokens_pad
-            * jnp.dtype(out_dtype).itemsize
+        compact_lse_shape = configs.get_lse_compact_shape(
+            total_q_tokens,
+            num_kv_heads,
+            aligned_num_q_heads_per_kv_head,
+            num_lanes,
         )
+        compact_lse_bytes = math.prod(compact_lse_shape) * jnp.dtype(out_dtype).itemsize
         if compact_lse == "auto":
             if total_q_tokens > _COMPACT_LSE_AUTO_MIN_TOKENS:
                 if compact_lse_bytes <= _COMPACT_LSE_MAX_BYTES:
@@ -870,13 +877,9 @@ def ragged_paged_attention(
     if return_lse:
         max_tokens = queries.shape[0]
         if resolved_compact_lse:
-            max_tokens_pad = utils.align_to(max_tokens, num_lanes)
+            assert compact_lse_shape is not None
             lse_hbm_init = jnp.full(
-                [
-                    max_tokens_pad // num_lanes,
-                    num_kv_heads * aligned_num_q_heads_per_kv_head,
-                    num_lanes,
-                ],
+                compact_lse_shape,
                 -jnp.inf,
                 dtype=out_dtype,
             )
@@ -1009,8 +1012,9 @@ def ragged_paged_attention(
     # num_lanes]` to `[max_tokens, num_q_heads]`.
     max_tokens = queries.shape[0]
     if resolved_compact_lse:
-        max_tokens_pad = utils.align_to(max_tokens, num_lanes)
-        max_blks = max_tokens_pad // num_lanes
+        assert compact_lse_shape is not None
+        max_blks, _, _ = compact_lse_shape
+        max_tokens_pad = max_blks * num_lanes
         # [max_blks, kv_h * aq, num_lanes] -> [max_tokens, num_q_heads]
         lse = (
             cast(jax.Array, lse_hbm)

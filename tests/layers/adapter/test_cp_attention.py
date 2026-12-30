@@ -205,36 +205,68 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
 
 
 def test_pallas_rpa_kernel_dcp_maps_compact_lse_env(monkeypatch):
-    seen: list[object] = []
+    seen: list[tuple[AttentionScope, object]] = []
 
     def spy_rpa(**kwargs):
-        seen.append(kwargs["compact_lse"])
+        seen.append((kwargs["attention_scope"], kwargs["compact_lse"]))
         return kwargs["queries"], kwargs["kv_cache"], jnp.zeros((1, 1))
 
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda _name, fn: fn)
     monkeypatch.setattr(
         cp_attention._batched_rpa_wrapper, "ragged_paged_attention", spy_rpa
+    )
+    build_kwargs = dict(
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+        cp_rank=0,
     )
     q = jnp.zeros((1, 2, 128), dtype=jnp.bfloat16)
     kv = jnp.zeros((1, 1, 128), dtype=jnp.bfloat16)
     cache = jnp.zeros((1, 16, 1, 2, 128), dtype=jnp.bfloat16)
     i32 = jnp.zeros((1,), dtype=jnp.int32)
-    for flag in (False, True):
-        monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", flag)
-        cp_attention._pallas_rpa_kernel_dcp(
-            cache,
-            q,
-            kv,
-            kv,
-            i32,
-            i32,
-            jnp.array([0, 1], dtype=jnp.int32),
-            jnp.array([1, 1, 1], dtype=jnp.int32),
-            None,
-            None,
-            None,
-            sliding_window=None,
-            cp_group_size=2,
-            cp_rank_val=0,
-            attention_scope=AttentionScope.CACHE_ONLY,
-        )
-    assert seen == [False, "auto"]
+    call_args = (
+        cache,
+        q,
+        kv,
+        kv,
+        i32,
+        i32,
+        jnp.array([0, 1], dtype=jnp.int32),
+        jnp.array([1, 1, 1], dtype=jnp.int32),
+        None,
+        None,
+        None,
+    )
+
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", False)
+    off_cache, off_new = cp_attention.build_dcp_kernels(**build_kwargs)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", True)
+    on_cache, on_new = cp_attention.build_dcp_kernels(**build_kwargs)
+    # Toggling back must reuse the first cached pair rather than rebuilding.
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", False)
+    off_cache_again, off_new_again = cp_attention.build_dcp_kernels(**build_kwargs)
+
+    assert off_cache is not on_cache
+    assert off_new is not on_new
+    assert off_cache_again is off_cache
+    assert off_new_again is off_new
+
+    # Toggling the env var after build must not alter already-built ops.
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", True)
+    off_cache(*call_args)
+    off_new(*call_args)
+    monkeypatch.setattr(envs, "TPU_BATCHED_RPA_COMPACT_LSE", False)
+    on_cache(*call_args)
+    on_new(*call_args)
+    assert seen == [
+        (AttentionScope.CACHE_ONLY, False),
+        (AttentionScope.NEW_TOKENS_ONLY, False),
+        (AttentionScope.CACHE_ONLY, "auto"),
+        (AttentionScope.NEW_TOKENS_ONLY, "auto"),
+    ]

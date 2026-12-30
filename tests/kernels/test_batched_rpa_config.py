@@ -17,13 +17,20 @@ import dataclasses
 import itertools
 from unittest.mock import MagicMock, patch
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     trace_ragged_paged_attention,
 )
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    configs,
+    kernel,
+    utils,
+    wrapper,
+)
 
 
 def _create_mock_tpu_info(
@@ -310,3 +317,263 @@ def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
             k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
         )
     assert kernel_calls.call_count == 0
+
+
+def _make_patterned_compact_lse(
+    shape: tuple[int, int, int], dtype: jnp.dtype
+) -> jax.Array:
+    blks, rows, lanes = shape
+    # Encode (blk, row, lane) uniquely so any block/lane/head transpose or
+    # head-group slice error fails exact equality.
+    blk_ids = jnp.arange(blks, dtype=jnp.int32)[:, None, None]
+    row_ids = jnp.arange(rows, dtype=jnp.int32)[None, :, None]
+    lane_ids = jnp.arange(lanes, dtype=jnp.int32)[None, None, :]
+    if dtype == jnp.bfloat16:
+        idx = (blk_ids * rows + row_ids) * lanes + lane_ids
+        assert blks * rows * lanes < 0x4000
+        return jax.lax.bitcast_convert_type(
+            (0x3F80 + idx).astype(jnp.uint16), jnp.bfloat16
+        )
+    return (row_ids * 10000 + blk_ids * lanes + lane_ids).astype(dtype)
+
+
+def _assert_compact_lse_unpacked(
+    actual: jax.Array,
+    pattern: jax.Array,
+    *,
+    total_q_tokens: int,
+    num_kv_heads: int,
+    q_per_kv: int,
+    aq: int,
+    num_lanes: int = 128,
+) -> None:
+    t = np.arange(total_q_tokens)
+    blk = t // num_lanes
+    lane = t % num_lanes
+    rows = np.asarray(
+        [kv * aq + qh for kv in range(num_kv_heads) for qh in range(q_per_kv)]
+    )
+    expected = np.asarray(pattern)[blk[:, None], rows[None, :], lane[:, None]]
+    np.testing.assert_array_equal(np.asarray(actual), expected)
+
+
+def test_lse_compact_shape_and_block_sizing():
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=16,
+        total_q_tokens=1025,
+        num_page_indices=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        return_lse=True,
+        compact_lse=True,
+    )
+    tpu_64m = _create_mock_tpu_info(7, "v7x", vmem_capacity_bytes=64 * 1024 * 1024)
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=tpu_64m):
+        decode_blk, prefill_blk = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, 64 * 1024 * 1024
+        )
+        rpa_cfg = configs.RpaConfigs(
+            block=prefill_blk,
+            model=model_cfg,
+            serve=serve_cfg,
+            vmem_limit_bytes=64 * 1024 * 1024,
+            mode=configs.RpaCase.MIXED,
+        )
+        assert rpa_cfg.lse_compact_shape == (9, 16, 128)
+        assert (
+            configs.get_lse_compact_shape(
+                serve_cfg.total_q_tokens,
+                model_cfg.num_kv_heads,
+                rpa_cfg.aligned_num_q_heads_per_kv_head,
+                tpu_64m.num_lanes,
+            )
+            == rpa_cfg.lse_compact_shape
+        )
+        assert decode_blk == configs.BlockSizes(
+            bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=8
+        )
+        assert prefill_blk == configs.BlockSizes(
+            bq_sz=256, bq_c_sz=32, bkv_sz=256, batch_size=2
+        )
+
+    # Compact LSE is one kernel-wide 2 MiB scratch (not scaled by batch_size).
+    tight_model = configs.ModelConfigs(
+        num_q_heads=32, num_kv_heads=4, head_dim=128, mask_value=-1e9
+    )
+    tight_serve = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=16,
+        total_q_tokens=32768,
+        num_page_indices=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        return_lse=True,
+        compact_lse=True,
+    )
+    tpu_8m = _create_mock_tpu_info(7, "v7x", vmem_capacity_bytes=8 * 1024 * 1024)
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=tpu_8m):
+        decode_tight, prefill_tight = wrapper.calculate_block_sizes(
+            tight_model, tight_serve, 8 * 1024 * 1024
+        )
+        assert decode_tight == configs.BlockSizes(
+            bq_sz=1, bq_c_sz=1, bkv_sz=128, batch_size=6
+        )
+        assert prefill_tight == configs.BlockSizes(
+            bq_sz=128, bq_c_sz=64, bkv_sz=128, batch_size=1
+        )
+
+
+def test_compact_lse_gates_cap_and_unpack(monkeypatch):
+    seen_compact: list[bool] = []
+    last_compact_lse: list[jax.Array] = []
+
+    def fake_rpa_kernel(*args, **kwargs):
+        cfgs = kwargs["cfgs"]
+        is_compact = bool(cfgs.serve.compact_lse)
+        seen_compact.append(is_compact)
+        q_hbm = args[5]
+        kv_cache = args[7]
+        lse_hbm = args[8]
+        if is_compact and lse_hbm is not None:
+            lse_hbm = _make_patterned_compact_lse(lse_hbm.shape, lse_hbm.dtype)
+            last_compact_lse.append(lse_hbm)
+        return q_hbm, kv_cache, lse_hbm
+
+    monkeypatch.setattr(wrapper.kernel, "rpa_kernel", fake_rpa_kernel)
+    monkeypatch.setattr(wrapper.schedule, "generate_rpa_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        lambda: _create_mock_tpu_info(7, "v7x", vmem_capacity_bytes=64 * 1024 * 1024),
+    )
+
+    def _run(
+        total_q_tokens: int,
+        compact_arg: bool | str = False,
+        *,
+        num_q_heads: int = 8,
+        num_kv_heads: int = 1,
+        out_dtype=None,
+    ):
+        q = jnp.zeros((total_q_tokens, num_q_heads, 128), jnp.bfloat16)
+        k = jnp.zeros((total_q_tokens, num_kv_heads, 128), jnp.bfloat16)
+        v = jnp.zeros((total_q_tokens, num_kv_heads, 128), jnp.bfloat16)
+        kv_cache = jnp.zeros(
+            wrapper.get_kv_cache_shape(4, 16, num_kv_heads, 128, jnp.bfloat16),
+            jnp.bfloat16,
+        )
+        kv_lens = jnp.array([total_q_tokens], jnp.int32)
+        page_indices = jnp.arange(16, dtype=jnp.int32)
+        cu_q_lens = jnp.array([0, total_q_tokens], jnp.int32)
+        dist = jnp.array([0, 0, 1], jnp.int32)
+        return wrapper.ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            dist,
+            out_dtype=out_dtype,
+            return_lse=True,
+            compact_lse=compact_arg,  # type: ignore[arg-type]
+        )
+
+    q_packing = utils.get_dtype_packing(jnp.bfloat16)
+    with wrapper.jax.disable_jit():
+        seen_compact.clear()
+        _, _, lse_512 = _run(512, "auto")
+        assert lse_512.shape == (512, 8)
+        assert seen_compact == [False, False]
+
+        seen_compact.clear()
+        last_compact_lse.clear()
+        _, _, lse_1024 = _run(1024, "auto")
+        assert lse_1024.shape == (1024, 8)
+        assert seen_compact == [True, True]
+        _assert_compact_lse_unpacked(
+            lse_1024,
+            last_compact_lse[-1],
+            total_q_tokens=1024,
+            num_kv_heads=1,
+            q_per_kv=8,
+            aq=utils.align_to(8, q_packing),
+        )
+
+        seen_compact.clear()
+        last_compact_lse.clear()
+        _, _, lse_explicit = _run(512, True)
+        assert lse_explicit.shape == (512, 8)
+        assert seen_compact == [True, True]
+        _assert_compact_lse_unpacked(
+            lse_explicit,
+            last_compact_lse[-1],
+            total_q_tokens=512,
+            num_kv_heads=1,
+            q_per_kv=8,
+            aq=utils.align_to(8, q_packing),
+        )
+
+        # Multi-KV-head with partial last 128-lane block and padded head slot
+        # (q_per_kv=3, aq=4 for bf16 query packing) checks block, lane, head
+        # order, and head-group slicing.
+        for out_dtype in (jnp.bfloat16, jnp.float32):
+            seen_compact.clear()
+            last_compact_lse.clear()
+            _, _, lse_multi = _run(
+                200,
+                True,
+                num_q_heads=6,
+                num_kv_heads=2,
+                out_dtype=out_dtype,
+            )
+            assert lse_multi.shape == (200, 6)
+            assert seen_compact == [True, True]
+            _assert_compact_lse_unpacked(
+                lse_multi,
+                last_compact_lse[-1],
+                total_q_tokens=200,
+                num_kv_heads=2,
+                q_per_kv=3,
+                aq=utils.align_to(3, q_packing),
+            )
+
+        # Mismatched query packing (bf16 -> 2) vs out_dtype packing (f32 -> 1)
+        # with non-multiple q_heads_per_kv=3 must unpack cleanly.
+        seen_compact.clear()
+        last_compact_lse.clear()
+        _, _, lse_f32_out = _run(512, True, num_q_heads=3, out_dtype=jnp.float32)
+        assert lse_f32_out.shape == (512, 3)
+        assert seen_compact == [True, True]
+        _assert_compact_lse_unpacked(
+            lse_f32_out,
+            last_compact_lse[-1],
+            total_q_tokens=512,
+            num_kv_heads=1,
+            q_per_kv=3,
+            aq=utils.align_to(3, q_packing),
+        )
+
+        # Buffer > 2 MiB: "auto" falls back with warning_once, True raises.
+        # 256 heads * 4096 tokens * 2 bytes = 2 MiB, so 4097 (padded 4224) exceeds cap.
+        seen_compact.clear()
+        with patch.object(wrapper.logger, "warning_once") as warn_once:
+            _, _, lse_cap_auto = _run(4097, "auto", num_q_heads=256)
+            assert lse_cap_auto.shape == (4097, 256)
+            assert seen_compact == [False, False]
+            warn_once.assert_called_once()
+
+        with pytest.raises(ValueError, match="2097152-byte limit"):
+            _run(4097, True, num_q_heads=256)
+
+        with pytest.raises(ValueError, match="compact_lse must be bool or 'auto'"):
+            _run(512, "invalid")
