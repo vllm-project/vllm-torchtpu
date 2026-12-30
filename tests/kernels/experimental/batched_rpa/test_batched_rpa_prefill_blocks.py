@@ -47,14 +47,16 @@ def _blocks(
     page_size=128,
     vmem_limit_bytes=64 * 1024 * 1024,
     device_kind="TPU7x",
+    sliding_window=None,
 ):
     # By default the PP=8 stage geometry: 32 q heads, 2 KV heads, head_dim 256,
-    # fp8 KV, page 128.
+    # fp8 KV, page 128, no sliding window.
     model = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
         head_dim=256,
         mask_value=-1e30,
+        sliding_window=sliding_window,
     )
     serve = configs.ServingConfigs(
         num_seqs=32,
@@ -153,6 +155,21 @@ def test_tiles_that_do_not_fit_the_vmem_limit_take_the_heuristic(warnings):
     assert pre == _heuristic(vmem_limit_bytes=limit)[1]
     assert pre.bkv_sz != 1024
     assert any("do not fit the VMEM limit" in w for w in warnings), warnings
+
+
+def test_the_sliding_window_512_cap_takes_the_capped_heuristic(warnings):
+    # On TPU7x, sliding_window=512 caps the heuristic's prefill bkv at 512
+    # (calculate_block_sizes); the table's bkv of 1024 is over that cap, so
+    # the layer gets the heuristic's tiles, within the cap, and the fallback
+    # is logged.
+    _, pre = _blocks(sliding_window=512)
+    assert pre == _heuristic(sliding_window=512)[1]
+    assert pre.bkv_sz <= 512
+    assert any("prefill bkv cap 512" in w for w in warnings), warnings
+    # sliding_window=1024 has no prefill cap, so the table's tiles stay.
+    warnings.clear()
+    assert _blocks(sliding_window=1024)[1] == _blocks()[1]
+    assert not [w for w in warnings if "prefill tiles" in w], warnings
 
 
 def test_the_table_entry_logs_nothing(warnings):
