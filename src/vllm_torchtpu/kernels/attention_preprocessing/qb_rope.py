@@ -295,6 +295,10 @@ def _qb_rope_kernel(
                 [low_tail, high_tail], packed_dtype=jnp.bfloat16
             )
 
+    # Two copies of the pipeline, 1.5 MB of code. A third for the last step,
+    # with its output DMAs not deferred, made it 2.2 MB: behind another large
+    # kernel the call then waited 12 us at its start for its own instructions
+    # (v7, 2,048 rows: 119.8 us with it, 112.7 us without).
     pl.when(step == 0)(lambda: pipeline(first_step=True))
     pl.when(step > 0)(lambda: pipeline(first_step=False))
 

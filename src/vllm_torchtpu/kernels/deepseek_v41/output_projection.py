@@ -131,7 +131,7 @@ def _kernel(
     # start .. start + tokens.
     x,  # [T, 64, 512] bf16
     wa,  # [4096, 8192] fp8
-    sa,  # [1, 8192] f32
+    sa,  # [8, 1024] f32
     wb,  # [8192, 5120] fp8
     sb,  # [5120] f32
     *refs,
@@ -286,7 +286,7 @@ def _tile(
     ya,  # [P, 1] f32, running row amax of y
     xs,  # [P, 1] f32, wo_b's row scales
     wbb,  # [window depth, 8192, WINDOW] fp8
-    sav,  # [1, 8192] f32
+    sav,  # [8, 1024] f32
     sbv,  # [5120] f32
     ob,  # [2, P, WINDOW] bf16
     xsem,
@@ -428,13 +428,15 @@ def _tile(
     def project_a(g, wslot, slot, quant=None):
         def epilogue(p, mx, m, r):
             rows = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
-            cols = aligned(g * width + (2 * mx + p) * MXU_TILE, MXU_TILE)
-            v = ((r * (1.0 / ia[slot, rows])) * sav[:, cols]).astype(y.dtype)
+            block = (2 * mx + p) * MXU_TILE
+            cols = aligned(g * width + block, MXU_TILE)
+            at = pl.ds(g, 1), pl.ds(block, MXU_TILE)
+            v = ((r * (1.0 / ia[slot, rows])) * sav[at]).astype(y.dtype)
             y[rows, cols] = v
             # wo_b's row amax, exact: max is order independent.
             ya[rows] = jnp.maximum(
                 ya[rows],
-                jnp.max(jnp.abs(v.astype(jnp.float32)), axis=1, keepdims=True),
+                jnp.max(jnp.abs(v), axis=1, keepdims=True).astype(ya.dtype),
             )
 
         mxu_matmul(
@@ -530,18 +532,19 @@ def _tile(
     wa_copy(group_depth, 0).start(priority=WEIGHT_PRIORITY)
     issue_b(0)
 
-    # Group 1 runs straight-line ahead of the loop, which removes a 0.8 us
-    # gap after it on v7 T288. The loop then takes two steps per iteration
-    # so every quantized-input slot is static; the rest run straight-line.
-    step(1, 1, 1)
-    pairs = (groups - 3) // 2
+    # Two steps per iteration, so every quantized-input slot is static; the
+    # rest run straight-line. Every copy of a matmul is 0.3 MB of code, so
+    # group 1 and wo_b's window 0 stay in their loops: at 2.7 MB a 512-row
+    # tile's call behind another large kernel waited 16 us at its start for
+    # its own instructions, at 1.8 MB it does not (v7).
+    pairs = (groups - 2) // 2
 
     def pair(p, cur):
-        g = 2 * p + 2
-        return step(g + 1, 1, step(g, 0, cur))
+        g = 2 * p + 1
+        return step(g + 1, 0, step(g, 1, cur))
 
-    jax.lax.fori_loop(0, pairs, pair, jnp.int32(2 % group_depth))
-    for g in range(2 + 2 * pairs, groups - 1):
+    jax.lax.fori_loop(0, pairs, pair, jnp.int32(1))
+    for g in range(1 + 2 * pairs, groups - 1):
         step(g, g % 2, g % group_depth)
 
     with jax.named_scope("op_a_last"):
@@ -580,7 +583,6 @@ def _tile(
     with jax.named_scope("op_b_quant"):
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
-        wb_copy(0, 0).wait()
         when(first, sb_copy.wait)
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
@@ -590,8 +592,6 @@ def _tile(
                 qa[c // half, rows, pl.ds(c % half, width)] = jnp.clip(
                     a / scale, -448.0, 448.0
                 ).astype(qa.dtype)
-        project_b(0, 0)
-    refill_and_store(0, 0)
 
     # Same operations as buffered._kernel's window loop. slot is window i's
     # ring slot, which window i + window_depth refills; returns i + 1's slot.
@@ -615,7 +615,7 @@ def _tile(
                 )
         return succ(slot, window_depth)
 
-    jax.lax.fori_loop(1, windows, window, jnp.int32(1))
+    jax.lax.fori_loop(0, windows, window, jnp.int32(0))
 
     with jax.named_scope("op_drain"):
         out_copy(windows - 2).wait()
@@ -678,7 +678,7 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         pltpu.VMEM((rows, 1), f32),
         pltpu.VMEM((rows, 1), f32),
         pltpu.VMEM((window_depth, k, WINDOW), fp8),
-        pltpu.VMEM((1, features), f32),
+        pltpu.VMEM(sa.shape, f32),
         pltpu.VMEM((n,), f32),
         pltpu.VMEM((2, rows, WINDOW), x.dtype),
         pltpu.SemaphoreType.DMA((group_depth,)),
@@ -732,8 +732,10 @@ def fused_output_projection(
         # A grid step prefetches the next step's group g behind window g + 1.
         assert wb.shape[1] // WINDOW > depths.group
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
-    # Reshape before constraining the array at the custom-call boundary.
-    sa = sa.reshape(1, wa.shape[1])
+    # Reshape before constraining the array at the custom-call boundary. One
+    # row per wo_a group: whole (8, 128) tiles, which one DMA block copies; as
+    # one row of 8192 they are 64 pieces and take 4.8 us (v7).
+    sa = sa.reshape(groups, -1)
     count, tokens, rest = token_tiles(total, PREFILL_TILE)
     # At most two kernels for any token count: the full tiles as grid steps
     # of one, a shorter remainder tile as a second, static call.
