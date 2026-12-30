@@ -73,7 +73,7 @@ class TpuCompilationHandle:
 _tpu_backend = TpuBackend()
 
 # How often a rank looks for the artifact of the rank of its host that compiles
-# a bucket. How long it waits is bounded (600 s):
+# a bucket. How long it waits is bounded (parallel_precompile.PEER_WAIT_S):
 # an owner that compiles a bucket but cannot save it leaves a marker (below),
 # so the wait only runs out for an owner that died, does not exist, or could
 # not write the marker either; the rank then compiles the bucket itself, so a

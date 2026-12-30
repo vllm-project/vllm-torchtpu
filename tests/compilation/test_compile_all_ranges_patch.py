@@ -30,7 +30,11 @@ from vllm.config.utils import Range
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu import _patch_vllm_compile_all_ranges
-from vllm_torchtpu.compilation import shape_variants, tpu_compiler
+from vllm_torchtpu.compilation import (
+    parallel_precompile,
+    shape_variants,
+    tpu_compiler,
+)
 
 SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
@@ -192,7 +196,8 @@ def test_unvalidated_model_or_topology_uses_upstream(
 def test_other_ranges_wait_for_their_owner(compile_all_ranges, monkeypatch):
     calls = _compile(compile_all_ranges, monkeypatch, 0)
     assert calls == [(4096, 0.0)] + [
-        (end, 600.0) for end in [32, 64, 128, 256, 512, 1024, 2048, 16]
+        (end, parallel_precompile.PEER_WAIT_S)
+        for end in [32, 64, 128, 256, 512, 1024, 2048, 16]
     ]
 
 

@@ -14,6 +14,11 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Longer than any one bucket compiles (DeepSeek V4.1's 2,048-row encoder: 14 min on
+# prefill, 21 on decode). A rank that gave up at 10 min compiled the same bucket
+# again, and all ranks waited for it.
+PEER_WAIT_S = 3600.0
+
 
 def compile_entry(backend, range_entry) -> None:
     backend._log_compile_start(range_entry.compile_range)
@@ -91,7 +96,7 @@ def compile_ranges(pairs, *, deferred=False) -> None:
 
     for backend, range_entry in mine:
         compile_entry(backend, range_entry)
-    with wait_for_peer_artifact(600.0):
+    with wait_for_peer_artifact(PEER_WAIT_S):
         for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
             compile_entry(backend, range_entry)
 
