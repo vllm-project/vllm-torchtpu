@@ -28,6 +28,23 @@ from vllm_torchtpu.models.deepseek_v41.kernels.sparse_mla.kernel import (
 )
 
 
+def _fold_pool_3d(pool: jax.Array, page_rows: int, *, name: str) -> jax.Array:
+    # Fold 2D or 3D root pools into [num_pages, page_rows, width] inside the
+    # JAX bridge instead of requiring callers to reshape before custom-op entry.
+    # Preserve pool.shape[-1] so malformed last dimensions fail kernel checks.
+    if pool.ndim == 3 and pool.shape[1] == page_rows:
+        return pool
+    if pool.ndim not in (2, 3):
+        return pool
+    total_rows = pool.shape[0] if pool.ndim == 2 else pool.shape[0] * pool.shape[1]
+    if total_rows % page_rows != 0:
+        raise ValueError(
+            f"{name} total rows ({total_rows}) must be divisible by "
+            f"page_rows ({page_rows})."
+        )
+    return pool.reshape(total_rows // page_rows, page_rows, pool.shape[-1])
+
+
 def _gather_sparse_fp8_kv_jax(
     kv_pool: jax.Array,
     rope_pool: jax.Array,
@@ -36,6 +53,13 @@ def _gather_sparse_fp8_kv_jax(
     cu_q_lens: jax.Array,
     page_size: int,
 ) -> tuple[jax.Array, jax.Array]:
+    if page_size > 0 and page_size % ROPE_TOKENS_PER_ROW == 0:
+        kv_pool = _fold_pool_3d(kv_pool, page_size, name="kv_pool")
+        rope_pool = _fold_pool_3d(
+            rope_pool,
+            page_size // ROPE_TOKENS_PER_ROW,
+            name="rope_pool",
+        )
     return gather_sparse_fp8_kv(
         kv_pool,
         rope_pool,
@@ -196,8 +220,9 @@ def dsv41_gather_sparse_fp8_kv(
     """Gather single-bank paged FP8 NoPE rows and packed BF16 RoPE quarters.
 
     Reads ``kv_pool: int32[P, page_size, 128]`` and
-    ``rope_pool: int32[P, page_size // 4, 128]`` (``page_size % 4 == 0``) via
-    ``topk_indices: int32[T, K]`` (``K % 4 == 0``).
+    ``rope_pool: int32[P, page_size // 4, 128]`` (or 2D ``[R, 128]`` /
+    page-divisible 3D root pools folded inside the JAX bridge;
+    ``page_size % 4 == 0``) via ``topk_indices: int32[T, K]`` (``K % 4 == 0``).
     """
     return _gather_sparse_fp8_kv_op(
         kv_pool,

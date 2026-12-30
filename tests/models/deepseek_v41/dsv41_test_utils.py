@@ -66,6 +66,7 @@ class JaxBackedTensor(torch.Tensor):
         dtype_map = {
             jnp.dtype(jnp.int32): torch.int32,
             jnp.dtype(jnp.bfloat16): torch.bfloat16,
+            jnp.dtype(jnp.float8_e4m3fn): torch.float8_e4m3fn,
             jnp.dtype(jnp.uint8): torch.uint8,
             jnp.dtype(jnp.float32): torch.float32,
         }

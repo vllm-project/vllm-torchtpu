@@ -30,6 +30,9 @@ from vllm_torchtpu.models.deepseek_v41.ops.indexer_op import (
 from vllm_torchtpu.models.deepseek_v41.ops.mhc_op import (
     get_mhc_post_op,
 )
+from vllm_torchtpu.models.deepseek_v41.ops.o_proj_op import (
+    get_o_proj_op,
+)
 from vllm_torchtpu.models.deepseek_v41.ops.rope_op import (
     get_kv_rope_op,
 )
@@ -49,4 +52,5 @@ __all__ = [
     "dsv41_write_sub_rows_in_place",
     "get_kv_rope_op",
     "get_mhc_post_op",
+    "get_o_proj_op",
 ]
