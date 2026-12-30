@@ -168,20 +168,23 @@ def test_each_not_section_entry_is_spelled_by_its_module(package_modules):
     assert not NOT_SECTIONS - spelled, sorted(NOT_SECTIONS - spelled)
 
 
-@pytest.mark.parametrize(
-    "path,value",
-    [
-        ("models/qwen3_5/settings.py", "qwen3_5"),
-        ("models/mamba/options.py", "mamba"),
-        ("platforms/tpu_platform_options.py", "tpu_dist"),
-    ],
-)
-def test_an_exempt_string_read_by_another_module_is_unlisted(path, value):
+@pytest.mark.parametrize("value", ["tpu_test_exempt", "test_model_dir"])
+def test_an_exempt_string_read_by_another_module_is_unlisted(monkeypatch, value):
     """An exemption covers its own module only: another module that reads
     additional_config and spells the same string still needs the key in
-    KNOWN_SECTIONS."""
-    reader = _Module(path, "additional_config", {value}, set())
-    assert _unlisted_owned_keys([reader]) == {value: [path]}
+    KNOWN_SECTIONS. The exemption and the model directory name are
+    test-only, so the case does not depend on which real sections are
+    listed."""
+    monkeypatch.setattr(
+        sections, "OWNED_KEYS", sections.OWNED_KEYS | {"test_model_dir"}
+    )
+    monkeypatch.setitem(
+        globals(), "NOT_SECTIONS", NOT_SECTIONS | {("exempt.py", value)}
+    )
+    exempt = _Module("exempt.py", "additional_config", {value}, set())
+    reader = _Module("reader.py", "additional_config", {value}, set())
+    assert _unlisted_owned_keys([exempt]) == {}
+    assert _unlisted_owned_keys([exempt, reader]) == {value: ["reader.py"]}
 
 
 # Listed keys that a module spells in its code for something other than the
