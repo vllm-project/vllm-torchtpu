@@ -6,6 +6,8 @@ The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
 needs a tpu7x host's 8 devices and is skipped elsewhere.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -28,10 +30,12 @@ def _on_tpu7x() -> bool:
     )
 
 
-# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
-# kernel.
-@pytest.mark.parametrize("rows", [16, 48, output_projection.PAIR_MAX_ROWS, 128])
-def test_pairs_match_replicated(rows):
+# 160 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
+# kernel. 8 and 40 rows (the DSpark draft's) pair in zero-padded 16 and 48-row
+# slots.
+@pytest.mark.parametrize("staged", [True, False], ids=["staged_head", "streamed"])
+@pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 160])
+def test_pairs_match_replicated(rows, staged):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
@@ -66,7 +70,29 @@ def test_pairs_match_replicated(rows):
         return csa2_adapter._project_out(x, wa, sa, wb, sb.reshape(-1))
 
     want = run(replicated, x, *weights)
-    got = run(csa2_adapter._project_out_pairs, x, *weights, jnp.asarray(ids))
+
+    # Each core's staged head: the first wo_a groups of its half.
+    def pair_heads(halves):
+        return jnp.concatenate(
+            [wa[:, slice(*output_projection.pair_head_columns(h))] for h in halves]
+        )
+
+    heads = pair_heads(ids[:, 1])
+    pairs = tuple((int(mate), int(half)) for mate, half in ids)
+    rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
+    paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
+    if staged:
+        got = run(paired, x, *weights, rank, heads)
+        # The head is read at these rows: the mate's columns in its place show.
+        wrong = run(paired, x, *weights, rank, pair_heads(1 - ids[:, 1]))
+        if rows <= output_projection.PAIR_HEAD_MAX_ROWS:
+            assert np.any(np.asarray(wrong) != np.asarray(want))
+    else:
+
+        def streamed(x, wa, sa, wb, sb, rank):
+            return paired(x, wa, sa, wb, sb, rank, None)
+
+        got = run(streamed, x, *weights, rank)
     assert got.shape == (WORLD * rows, 5120) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(

@@ -22,9 +22,10 @@ class QBRopeConfig:
 
 
 # Head pairs (1024 FP8 columns each) of a decode Q-B call read from an
-# XLA-staged VMEM copy instead of streamed: XLA issues that copy only a few
-# microseconds before the call, so it holds what one DMA moves in that time.
-QB_RESIDENT_HEAD_PAIRS = 4
+# XLA-staged VMEM copy instead of streamed: XLA issues that copy only about a
+# microsecond before the call, so it holds what one DMA moves in that time.
+# Four pairs (5.2 MB) left 1.4-1.7 us of the copy exposed per layer.
+QB_RESIDENT_HEAD_PAIRS = 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,9 +58,9 @@ QA_ROPE_TUNING = {
 
 
 # Largest padded token count whose single-tile Q-A/KV call reads its weight as
-# an XLA-staged VMEM input (checked at 16-64 rows, the decode and DSpark draft
+# an XLA-staged VMEM input (checked at 16-128 rows, the decode and DSpark draft
 # buckets); larger tiles keep streaming the weight themselves.
-RESIDENT_WEIGHT_MAX_TOKENS = 64
+RESIDENT_WEIGHT_MAX_TOKENS = 128
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,11 +91,15 @@ COMPRESS_ROPE_TUNING = {
 }
 
 # (tpu_version, tokens, rank, width). T=2048: 512-token tiles measured 124.79
-# us; 1024 spilled (143.9 us); output slots do not matter. GAP sweep, bitwise
+# us; 1024 spilled (143.9 us); 15 output slots let the kernel defer its output
+# DMAs to step boundaries (126.38 -> 117.62 us, bitwise); 128-row quantization
+# fragments 115.01 -> 114.21 us. GAP sweep, bitwise
 # equal to the default: T=288 24.37 -> 23.77 us with 8-head windows (chain:
 # 26.20). T=96 8-head windows did not reproduce a gain, so T=96 keeps the default.
 QB_ROPE_TUNING = {
-    (7, 2048, 1280, 32768): QBRopeConfig(token_block=512),
+    (7, 2048, 1280, 32768): QBRopeConfig(
+        token_block=512, output_slots=15, quant_fragment=128
+    ),
     # quant_fragment must divide token_block: 64 does not divide 288.
     (7, 288, 1280, 32768): QBRopeConfig(
         token_block=288, head_block=8, output_slots=4, quant_fragment=32

@@ -613,21 +613,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL", default=False
     ),
-    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 64 tokens per rank (target
+    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 128 tokens per rank (target
     # and lockstep DSpark draft layers), each chip's two TensorCores split the
     # attention output projection: each runs half of the wo_a groups and half
     # of wo_b's columns for both cores' rows, so a core streams half of the
     # weights (fused_output_projection_pair). Same outputs as the replicated
-    # projection; no extra HBM. Every rank must run the same token bucket.
+    # projection. Each paired layer keeps an 8 MB copy of its half's first two
+    # wo_a groups, which steps of up to 64 tokens read from VMEM. Every rank
+    # must run the same token bucket.
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),
-    # DP>1 / EP / TP1 / FP8 KV: in target-model steps of up to 64 tokens per
-    # rank (a multiple of 16), each chip's two TensorCores split the fused
-    # Q-B projection: each projects half of the heads for both cores' rows,
-    # so a core streams half of the q_b weight (fused_qb_rope_pair). Same
-    # outputs as the replicated projection; no extra HBM. Every rank must run
-    # the same token bucket.
+    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 128 tokens per rank of the
+    # target model and of a lockstep draft, each chip's two TensorCores split
+    # the fused Q-B projection: each projects half of the heads for both
+    # cores' rows, so a core streams half of the q_b weight
+    # (fused_qb_rope_pair). Same outputs as the replicated projection; no
+    # extra HBM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
     ),

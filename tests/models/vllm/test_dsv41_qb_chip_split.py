@@ -6,6 +6,8 @@ The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
 needs a tpu7x host's 8 devices and is skipped elsewhere.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -29,9 +31,12 @@ def _on_tpu7x() -> bool:
     )
 
 
-# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the single-core
-# kernel.
-@pytest.mark.parametrize("rows", [16, 48, qb_rope.PAIR_MAX_ROWS, 128])
+# 160 rows per rank is past PAIR_MAX_ROWS: those steps keep the single-core
+# kernel. 8, 10 and 40 rows (the DSpark draft's) pair in 16 and 48-row slots;
+# 1, 3 and 33 copy out fewer rows (8, 8, 40) than their slots hold.
+@pytest.mark.parametrize(
+    "rows", [1, 3, 8, 10, 16, 33, 40, 48, qb_rope.PAIR_MAX_ROWS, 160]
+)
 def test_pairs_match_single_core(rows):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
@@ -67,8 +72,15 @@ def test_pairs_match_single_core(rows):
         )(*args)
 
     want = run(preprocess_ops._qb, qr, *weights[:2], weights[2], rope)
+    pairs = tuple((int(mate), int(half)) for mate, half in ids)
+    rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
     got = run(
-        preprocess_ops._qb_pairs, qr, *weights[:2], pair_heads, rope, jnp.asarray(ids)
+        functools.partial(preprocess_ops._qb_pairs, pairs=pairs),
+        qr,
+        *weights[:2],
+        pair_heads,
+        rope,
+        rank,
     )
     assert got.shape == (WORLD * rows, 64, 512) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
