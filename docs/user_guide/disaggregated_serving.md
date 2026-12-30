@@ -144,7 +144,8 @@ page outside its list, a page that does not divide the block of any model but
 a hybrid model on the unified KV pool (whose block the platform rounds up to
 the page; any other block is the `--block-size`, or vLLM's default of 64
 tokens for a hybrid model on per-layer KV caches run without it, raised to
-the minimum page) and, with prefill context parallelism, a page that
+the minimum page), any page on a block-major KV cache layout (`BLHNC`) and,
+with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; an engine with prefill
 context parallelism whose Raiden connector is a producer (`kv_producer` or
 `kv_both`, on its own or inside a multi-connector) also needs the page equal to

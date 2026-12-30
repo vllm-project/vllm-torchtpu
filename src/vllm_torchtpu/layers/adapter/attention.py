@@ -395,7 +395,8 @@ def check_kv_transfer_page(
     page list, a page that does not divide the block of a model that is not
     a hybrid model on the unified KV pool (its ``--block-size``, or vLLM's
     default block for a hybrid model on per-layer KV caches run without
-    one; see ``_block_size_not_rounded_to_the_page``), and on an engine with
+    one; see ``_block_size_not_rounded_to_the_page``), any page on the
+    block-major seq-along-lane layout (BLHNC), and on an engine with
     prefill context parallelism a
     page that ``cp_kv_cache_interleave_size`` does not divide or, on an
     engine whose Raiden P/D connector is a producer (``kv_producer`` or
@@ -431,6 +432,15 @@ def check_kv_transfer_page(
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     setting = f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
+    # The block rule below is the per-layer layouts' rule: the kernel page
+    # splits a block. The batched-RPA backend lists no block-major layout
+    # (supported_kv_cache_layouts), so no engine has run a pinned page on
+    # one; refuse it rather than apply that rule to a cache never paged so.
+    if layout.is_block_outermost:
+        raise ValueError(
+            f"{setting}={page} is not supported on the block-major "
+            f"{layout.name} KV cache layout; unset it to keep vLLM's kernel page."
+        )
     supported = _batched_rpa_kernel_pages(layout, pcp_size)
     if page not in supported:
         raise ValueError(

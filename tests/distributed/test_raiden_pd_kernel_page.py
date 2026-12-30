@@ -553,8 +553,9 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     """The batched-RPA page list and the kernel page setting key on one
     condition, a seq-along-lane layout (LBHNC or the block-major BLHNC): on
     a PCP engine such a layout lists PCP streaming's pages up to 4096, and
-    the setting applies to it. Any other layout lists 128 and 256, as does
-    an engine without PCP."""
+    the setting is not ignored on it (the startup check refuses it on
+    BLHNC). Any other layout lists 128 and 256, as does an engine without
+    PCP."""
     seq_along_lane = (
         attention.KV_LAYOUT_BY_VLLM_LAYOUT[layout]
         is attention.batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -571,6 +572,27 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     )
     reason = attention._kv_transfer_page_unused_reason(transfer, layout)
     assert (reason is None) is seq_along_lane
+
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_a_page_on_a_block_major_layout_is_refused(monkeypatch, block):
+    """The startup check's block rule is the per-layer layouts' rule, a
+    kernel page that splits the block. No batched-RPA engine resolves a
+    block-major layout, so the check refuses a pinned page on the
+    block-major BLHNC layout whatever the block, a page equal to it
+    included; on the per-layer LBHNC layout the same engine is admitted.
+    Another backend ignores the page on BLHNC, as on any layout."""
+    section = {"kernel_page_tokens": 128}
+    with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
+        config.cache_config.block_size = block
+        config.cache_config.user_specified_block_size = True
+        blhnc, lbhnc = VllmKVCacheLayout.BLHNC, VllmKVCacheLayout.LBHNC
+        with pytest.raises(ValueError, match="block-major BLHNC KV cache layout"):
+            attention.check_kv_transfer_page(config, blhnc, BATCHED)
+        attention.check_kv_transfer_page(config, lbhnc, BATCHED)
+        attention.check_kv_transfer_page(
+            config, blhnc, attention.PallasAttentionBackend
+        )
 
 
 _UNMAPPED_LAYOUTS = [
