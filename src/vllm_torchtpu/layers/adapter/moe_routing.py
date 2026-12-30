@@ -18,11 +18,15 @@ from collections.abc import Callable
 
 import torch
 import vllm.envs as vllm_envs
+from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import moe_routing_counts
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    rowmax_select_with_weights,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -30,6 +34,20 @@ logger = init_logger(__name__)
 # Resolved once, at import, so the compiled forward never reads the
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
+
+
+@torch.compiler.assume_constant_result
+def _is_tpu_7x() -> bool:
+    """True on TPU v7x; folded into each trace by assume_constant_result."""
+    return pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+
+
+def _use_fused_bias_weights(scores: torch.Tensor) -> bool:
+    """Use the in-kernel weight read on TPU v7x (and CPU)."""
+    if _ROUTER_TOPK != "rowmax":
+        return False
+    return scores.device.type != "tpu" or _is_tpu_7x()
+
 
 # The `softmax_select` of the module a model directory names
 # (`SharedFeatures.moe_router_topk_module`), bound by `bind_router_topk`
@@ -298,8 +316,13 @@ def _score_topk(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+        if _use_fused_bias_weights(scores):
+            topk_weights, topk_ids = rowmax_select_with_weights(
+                scores_for_choice, scores, topk
+            )
+        else:
+            _, topk_ids = _topk(scores_for_choice, topk)
+            topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 
