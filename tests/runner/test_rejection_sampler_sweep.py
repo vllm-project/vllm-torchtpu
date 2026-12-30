@@ -287,6 +287,83 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("has_greedy_head", [False, True])
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_from_argmax_warmup_has_single_owner_and_no_duplicate_sweep(
+    monkeypatch, has_greedy_head, synthetic
+):
+    """Both verify sweeps warm ``_greedy_rejection_sample_from_argmax`` through
+    ``warmup_greedy_verify_from_argmax``, and when ``_greedy_head_owner`` is set
+    the stock sweep skips the duplicate from-argmax sampler call while still
+    warming ``spec_bonus_and_target_argmax``."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    prelude_calls: list[tuple[int, int]] = []
+
+    def argmax_prelude(dummy_logits, bonus_logits_indices, target_logits_indices):
+        prelude_calls.append(
+            (target_logits_indices.shape[0], bonus_logits_indices.shape[0])
+        )
+        return (
+            bonus_logits_indices.to(torch.int64),
+            target_logits_indices.to(torch.int64),
+        )
+
+    monkeypatch.setattr(
+        spec_verify_argmax, "spec_bonus_and_target_argmax", argmax_prelude
+    )
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    sampler_accept_u: list[torch.Tensor | None] = []
+
+    class _RecordingSampler(_DtypeSampler):
+        def __call__(self, **kwargs):
+            if (
+                not kwargs.get("do_sampling")
+                and kwargs.get("target_argmax") is not None
+            ):
+                sampler_accept_u.append(kwargs["accept_u"])
+            return super().__call__(**kwargs)
+
+    runner.rejection_sampler = sampler = _RecordingSampler()
+    sampler.synthetic_mode = synthetic
+    runner._greedy_head_owner = object() if has_greedy_head else None
+    runner.spec_bonus_and_target_tokens = lambda tokens, bonus_idx, target_idx: (
+        bonus_idx.to(torch.int64),
+        target_idx.to(torch.int64),
+    )
+    runner._precompile_top_token_verify = functools.partial(
+        TPUModelRunner._precompile_top_token_verify, runner
+    )
+
+    orig_helper = spec_verify_argmax.warmup_greedy_verify_from_argmax
+    helper_calls: list[tuple[int, int]] = []
+
+    def spy_helper(r, **kwargs):
+        helper_calls.append(
+            (kwargs["target_argmax"].shape[0], kwargs["bonus_token_ids"].shape[0])
+        )
+        return orig_helper(r, **kwargs)
+
+    monkeypatch.setattr(
+        spec_verify_argmax, "warmup_greedy_verify_from_argmax", spy_helper
+    )
+    runner._precompile_rejection_sampler = functools.partial(
+        TPUModelRunner._precompile_rejection_sampler, runner
+    )
+    runner._precompile_top_token_verify_sweep = functools.partial(
+        TPUModelRunner._precompile_top_token_verify_sweep, runner
+    )
+    TPUModelRunner._precompile_verify(runner)  # type: ignore[arg-type]
+
+    assert prelude_calls == PAIRS
+    assert helper_calls == PAIRS
+    assert len(sampler_accept_u) == len(PAIRS)
+    if synthetic:
+        assert all(u is not None and u.dtype == torch.float32 for u in sampler_accept_u)
+    else:
+        assert all(u is None for u in sampler_accept_u)
+
+
 def _recording(fn, graphs, also=None):
     def record(gm, example_inputs):
         graphs.append(gm)

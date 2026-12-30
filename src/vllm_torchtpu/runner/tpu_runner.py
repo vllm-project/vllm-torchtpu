@@ -8961,7 +8961,7 @@ class TPUModelRunner(GPUModelRunner):
                     k,
                     warm_accept_u,
                 )
-                synchronize_tensors(out)
+                synchronize_tensors(out if out is not None else bonus_token_ids)
                 # --- non-greedy & dense greedy fallback prelude ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
@@ -9110,16 +9110,16 @@ class TPUModelRunner(GPUModelRunner):
         bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
             tokens, bonus_logits_indices, target_logits_indices
         )
-        out = self.rejection_sampler(
+        out = spec_verify_argmax.warmup_greedy_verify_from_argmax(
+            self,
             draft_token_ids=draft_token_ids,
-            num_draft_tokens=draft_lengths,
-            target_logits=None,
+            draft_lengths=draft_lengths,
             bonus_token_ids=bonus_token_ids,
+            target_argmax=target_argmax,
             segment_ids=segment_ids,
             group_indices=group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            accept_u=warm_accept_u if self.rejection_sampler.synthetic_mode else None,
-            target_argmax=target_argmax,
+            warm_accept_u=warm_accept_u,
         )
         synchronize_tensors(out)
 

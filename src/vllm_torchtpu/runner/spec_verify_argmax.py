@@ -40,6 +40,34 @@ def spec_bonus_and_target_argmax(
     return bonus_token_ids, target_argmax
 
 
+def warmup_greedy_verify_from_argmax(
+    runner: TPUModelRunner,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    target_argmax: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    warm_accept_u: torch.Tensor,
+) -> torch.Tensor:
+    """Warm up ``_greedy_rejection_sample_from_argmax`` from precomputed
+    ``bonus_token_ids`` and ``target_argmax``."""
+    sampler = runner.rejection_sampler
+    assert sampler is not None
+    return sampler(
+        draft_token_ids=draft_token_ids,
+        num_draft_tokens=draft_lengths,
+        target_logits=None,
+        bonus_token_ids=bonus_token_ids,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=max_draft_tokens,
+        accept_u=(warm_accept_u if sampler.synthetic_mode else None),
+        target_argmax=target_argmax,
+    )
+
+
 def warmup_greedy_verify_argmax(
     runner: TPUModelRunner,
     dummy_logits: torch.Tensor,
@@ -51,26 +79,32 @@ def warmup_greedy_verify_argmax(
     group_indices: torch.Tensor,
     max_draft_tokens: int,
     warm_accept_u: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Warm up ``spec_bonus_and_target_argmax`` and
-    ``_greedy_rejection_sample_from_argmax``."""
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Warm up ``spec_bonus_and_target_argmax`` and, when no greedy head owner
+    is active, ``_greedy_rejection_sample_from_argmax``.
+
+    When ``runner._greedy_head_owner is not None``, ``_precompile_verify``
+    runs ``_precompile_top_token_verify_sweep`` over the same shapes and dtypes,
+    warming ``_greedy_rejection_sample_from_argmax`` via
+    :func:`warmup_greedy_verify_from_argmax`.
+    """
     bonus_token_ids, target_argmax_warm = spec_bonus_and_target_argmax(
         dummy_logits,
         bonus_logits_indices,
         target_logits_indices,
     )
-    sampler = runner.rejection_sampler
-    assert sampler is not None
-    out = sampler(
+    if runner._greedy_head_owner is not None:
+        return bonus_token_ids, None
+    out = warmup_greedy_verify_from_argmax(
+        runner,
         draft_token_ids=draft_token_ids,
-        num_draft_tokens=draft_lengths,
-        target_logits=None,
+        draft_lengths=draft_lengths,
         bonus_token_ids=bonus_token_ids,
+        target_argmax=target_argmax_warm,
         segment_ids=segment_ids,
         group_indices=group_indices,
         max_draft_tokens=max_draft_tokens,
-        accept_u=(warm_accept_u if sampler.synthetic_mode else None),
-        target_argmax=target_argmax_warm,
+        warm_accept_u=warm_accept_u,
     )
     return bonus_token_ids, out
 
