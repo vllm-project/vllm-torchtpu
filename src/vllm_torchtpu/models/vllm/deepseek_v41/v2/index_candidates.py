@@ -153,24 +153,27 @@ def select_from_prepared_candidates(
     unordered: bool,
     context_width: int,
 ) -> jax.Array:
-    gathered_candidates = PreparedCandidates(*gathered_candidates)
-    lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
-
-    ids = jnp.arange(min(topk, context_width), dtype=jnp.int32)
-    return jax.lax.cond(
-        jnp.max(lengths) <= topk,
-        lambda: jnp.where(ids < lengths[:, None], ids, -1),
-        lambda: _score_and_select_candidates(
-            q,
-            weights,
-            lengths,
-            gathered_candidates,
-            topk,
-            candidate_block_size,
-            unordered,
-            context_width,
-        ),
+    gathered = PreparedCandidates(*gathered_candidates)
+    lengths = jnp.where(gathered.valid_queries, lengths, 0)
+    # Preparation leaves the blocks of an all-short batch unset, so score it as
+    # empty. A `cond` would keep the ops that follow out of the last top-k wait.
+    short = jnp.max(lengths) <= topk
+    gathered = gathered._replace(
+        candidate_block_ids=jnp.where(short, -1, gathered.candidate_block_ids),
+        block_spans=jnp.where(short, 0, gathered.block_spans),
     )
+    selected = _score_and_select_candidates(
+        q,
+        weights,
+        lengths,
+        gathered,
+        topk,
+        candidate_block_size,
+        unordered,
+        context_width,
+    )
+    ids = jnp.arange(min(topk, context_width), dtype=jnp.int32)
+    return jnp.where(short, jnp.where(ids < lengths[:, None], ids, -1), selected)
 
 
 def select_indices_and_blocks(
