@@ -155,8 +155,18 @@ def _measure(rank: int) -> dict[str, object]:
     eager = sharded(x_tpu).cpu().float()
 
     # (3) Compiled -- the case that actually matters, since these layers live
-    # inside the compiled decode graph.
+    # inside the compiled decode graph. Compare against a compiled replicated
+    # reference so the check isolates sharding + all_gather from eager-vs-
+    # compiled GEMM lowering differences (1 bf16 ULP on libtpu >= 0.0.53).
     from torch_tpu._internal import compile as tpu_compile
+
+    compiled_ref_fn = torch.compile(
+        lambda inp: torch.nn.functional.linear(inp, weight_tpu),
+        fullgraph=True,
+        dynamic=False,
+        backend=tpu_compile.TpuBackend(),
+    )
+    compiled_reference = compiled_ref_fn(x_tpu).cpu().float()
 
     compiled_fn = torch.compile(
         sharded, fullgraph=True, dynamic=False, backend=tpu_compile.TpuBackend()
@@ -164,14 +174,14 @@ def _measure(rank: int) -> dict[str, object]:
     compiled = compiled_fn(x_tpu).cpu().float()
 
     eager_max = float((eager - reference).abs().max().item())
-    compiled_max = float((compiled - reference).abs().max().item())
+    compiled_max = float((compiled - compiled_reference).abs().max().item())
     scale = float(reference.abs().max().item())
 
-    # Compiled must be bit-exact. Column-parallel splits the output, so every
-    # element is still accumulated over the whole contraction in one go -- the
-    # sharded graph should reduce to the same arithmetic, and it does. This is
-    # the path that matters: the projections live inside the compiled decode
-    # graph.
+    # Compiled must be bit-exact vs the compiled replicated projection.
+    # Column-parallel splits the output, so every element is still accumulated
+    # over the whole contraction in one go -- the sharded graph should reduce
+    # to the same arithmetic, and it does. This is the path that matters: the
+    # projections live inside the compiled decode graph.
     #
     # Eager is allowed about one bf16 ULP. Dispatching op-by-op, the narrow
     # [1792, 7168] GEMM does not always land on the same kernel as the
