@@ -211,8 +211,8 @@ def _gather_with_greedy(
 def _decode_greedy(gathered: torch.Tensor) -> torch.Tensor:
     """``[B, 1]`` int64 greedy tokens from all-gathered ``[B, tp, width]`` rows
     whose last two columns hold each rank's greedy pair."""
-    shard_max = gathered[:, :, -2].view(torch.float32)
-    shard_argmax = gathered[:, :, -1]
+    shard_max = gathered[:, :, -2].contiguous().view(torch.float32)
+    shard_argmax = gathered[:, :, -1].contiguous()
     return _select_column(shard_argmax, torch.argmax(shard_max, dim=-1, keepdim=True))
 
 

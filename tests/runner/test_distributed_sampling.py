@@ -1954,6 +1954,19 @@ def test_pick_shard_winner_and_cutoff_search_compiled_matches_cpu(
     )
     assert torch.equal(tpu_winner.cpu(), cpu_winner)
 
+    cpu_decoded = distributed_sampling_ops._decode_greedy(gathered)
+    compiled_decode = torch.compile(
+        distributed_sampling_ops._decode_greedy,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    assert torch.equal(compiled_decode(gathered.to("tpu")).cpu(), cpu_decoded)
+    padded_gathered = torch.cat(
+        [torch.zeros((rows, tp_size, 3), dtype=torch.int32), gathered], dim=-1
+    )
+    assert torch.equal(compiled_decode(padded_gathered.to("tpu")).cpu(), cpu_decoded)
+
     monkeypatch.setattr(
         distributed_sampling_ops,
         "tensor_model_parallel_all_gather",
@@ -1970,6 +1983,7 @@ def test_pick_shard_winner_and_cutoff_search_compiled_matches_cpu(
         shard = _shards(
             full_logits.T.contiguous(), tp_size, min_shard_rows=shard_vocab
         )[0]
+        shard.weight = shard.weight.to(dev)
         shard.quant_method = SimpleNamespace(
             apply=lambda layer, _hidden, bias=None: layer.weight.T
         )
@@ -2231,3 +2245,35 @@ def test_sample_topk_topp_packed_ag_boundary_65536_and_fallback(
     assert torch.equal(outs[0], ref_outs[0])
     assert outs[0][:2].squeeze(-1).tolist() == [shard_vocab - 1, 2 * shard_vocab - 1]
     assert int(outs[0].max().item()) < vocab
+
+
+def test_decode_greedy_handles_strided_gathered_pairs():
+    """`_decode_greedy` works on strided [B, tp, 2] and [B, tp, W] views."""
+    vals = torch.tensor(
+        [
+            [1.5, 3.25, 2.0, -4.0],
+            [-3.5, -1.25, -2.0, -1.25],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    ids = torch.tensor(
+        [
+            [10, 110, 210, 310],
+            [20, 120, 220, 320],
+            [30, 130, 230, 330],
+        ],
+        dtype=torch.int32,
+    )
+    pair = torch.stack([vals.view(torch.int32), ids], dim=-1)
+    assert not pair[:, :, -2].is_contiguous()
+    assert not pair[:, :, -1].is_contiguous()
+
+    expected = torch.tensor([[110], [120], [30]], dtype=torch.int64)
+    assert torch.equal(distributed_sampling_ops._decode_greedy(pair), expected)
+
+    payload = torch.arange(3 * 4 * 3, dtype=torch.int32).reshape(3, 4, 3)
+    wide = torch.cat([payload, pair], dim=-1)
+    assert not wide[:, :, -2].is_contiguous()
+    assert not wide[:, :, -1].is_contiguous()
+    assert torch.equal(distributed_sampling_ops._decode_greedy(wide), expected)
