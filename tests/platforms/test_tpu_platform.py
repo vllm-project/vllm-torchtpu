@@ -37,6 +37,10 @@ from vllm.config import (
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
@@ -2324,13 +2328,42 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.compilation_config.splitting_ops == []
 
 
+_FP8_KV_SCHEME = {
+    "type": "float",
+    "num_bits": 8,
+    "strategy": "tensor",
+    "symmetric": True,
+    "dynamic": False,
+}
+
+
+def _ct_quant_config(kv_cache_scheme=None):
+    return CompressedTensorsConfig(
+        target_scheme_map={},
+        ignore=[],
+        quant_format="compressed-tensors",
+        kv_cache_scheme=kv_cache_scheme,
+    )
+
+
 @pytest.mark.parametrize(
-    ("initial_dtype", "with_quant", "has_kv_scheme", "expected_dtype"),
+    ("initial_dtype", "quant_factory", "expected_dtype"),
     [
-        ("auto", True, True, "fp8"),
-        ("auto", True, False, "auto"),
-        ("bfloat16", True, True, "bfloat16"),
-        ("auto", False, False, "auto"),
+        pytest.param(
+            "auto",
+            lambda: _ct_quant_config(_FP8_KV_SCHEME),
+            "fp8",
+            id="ct-fp8-kv",
+        ),
+        pytest.param("auto", _ct_quant_config, "auto", id="ct-weight-only"),
+        pytest.param(
+            "bfloat16",
+            lambda: _ct_quant_config(_FP8_KV_SCHEME),
+            "bfloat16",
+            id="explicit-dtype",
+        ),
+        pytest.param("auto", Fp8Config, "auto", id="non-ct-quant"),
+        pytest.param("auto", lambda: None, "auto", id="no-quant"),
     ],
 )
 @patch("vllm_torchtpu.patch_registry.apply")
@@ -2339,39 +2372,13 @@ def test_check_and_update_config_resolves_compressed_tensors_kv_cache_dtype(
     _mock_prepare_env,
     _mock_apply_patches,
     initial_dtype,
-    with_quant,
-    has_kv_scheme,
+    quant_factory,
     expected_dtype,
 ):
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-        CompressedTensorsConfig,
-    )
-
-    kv_cache_scheme = (
-        {
-            "type": "float",
-            "num_bits": 8,
-            "strategy": "tensor",
-            "symmetric": True,
-            "dynamic": False,
-        }
-        if has_kv_scheme
-        else None
-    )
-    quant_config = (
-        CompressedTensorsConfig(
-            target_scheme_map={},
-            ignore=[],
-            quant_format="compressed-tensors",
-            kv_cache_scheme=kv_cache_scheme,
-        )
-        if with_quant
-        else None
-    )
     with _device_left_unset():
         vllm_config = VllmConfig(
             cache_config=CacheConfig(cache_dtype=initial_dtype),
-            quant_config=quant_config,
+            quant_config=quant_factory(),
         )
 
     assert vllm_config.cache_config.cache_dtype == expected_dtype
