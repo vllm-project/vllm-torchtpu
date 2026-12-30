@@ -15,7 +15,9 @@
 
 A model may keep each small per-layer parameter (a norm weight, gate
 biases) in one stack for all its layers: rows `[L, d]`, or columns `[k, L]`
-for vectors shorter than 128 values. A kernel takes the stack whole, with
+for vectors shorter than 128 values (XLA lays out an `[L, k]` array of such
+vectors column-major, which is the row-major layout of `[k, L]` that a
+Pallas operand takes). A kernel takes the stack whole, with
 the entry's index among its scalar-prefetch operands, so XLA doesn't copy
 the entry out of the stack before each call:
 
