@@ -643,6 +643,7 @@ def _precompile_steps(monkeypatch, *, k=3, warm_lengths=False):
         speculative_config=SimpleNamespace(num_speculative_tokens=k),
         model_config=SimpleNamespace(get_hidden_size=lambda: 8),
         _hidden_states_dtype=torch.bfloat16,
+        _logits_dtype=None,
         device=torch.device("cpu"),
         _is_async_drafter=True,
         _precompile_timed=lambda name: contextlib.nullcontext(),
@@ -650,6 +651,7 @@ def _precompile_steps(monkeypatch, *, k=3, warm_lengths=False):
     s.runner._spec_verify_bucket_reachable = (
         TPUModelRunner._spec_verify_bucket_reachable.__get__(s.runner)
     )
+    s.runner._dummy_logits = TPUModelRunner._dummy_logits.__get__(s.runner)
     return s
 
 
@@ -685,6 +687,28 @@ def test_precompile_sweeps_the_verify_buckets_and_local_logits(
         ((n, 8), torch.bfloat16, r)
         for n, r in gathered + (lengths if warm_lengths else [])
     ]
+
+
+@pytest.mark.parametrize(
+    ("logits_dtype", "warmed"),
+    [(None, torch.bfloat16), (torch.float32, torch.float32)],
+    ids=["unrecorded", "float32"],
+)
+def test_precompile_warms_the_fused_verify_in_the_logits_dtype(
+    monkeypatch, logits_dtype, warmed
+):
+    """The fused verify warms on logits in the dtype the runner records at
+    warmup (`_dummy_logits`): float32 for a model that computes float32
+    logits from bfloat16 hidden states, the dtype `_sample_spec_verify_fused`
+    gets and stages its temperatures in. Before the runner records one, the
+    hidden states' dtype."""
+    set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=True)
+    s = _precompile_steps(monkeypatch)
+    s.runner._logits_dtype = logits_dtype
+    dtypes = []
+    s._precompile_verify_fused = lambda logits, *rest: dtypes.append(logits.dtype)
+    s.precompile(s.runner)
+    assert dtypes and set(dtypes) == {warmed}
 
 
 @pytest.mark.parametrize("drafter, fused", [(False, True), (True, False)])
