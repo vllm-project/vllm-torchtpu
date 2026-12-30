@@ -2715,7 +2715,7 @@ def _attention_kernel(
     def _fetch_dcp_live_rows(seq_idx_start, bkv_sem_idx, rows, *, wait=False):
         # "lrows" on the uncapped DCP rungs: token b moves rows [0, n_b) of
         # its gathered tile, n_b = kv_len rounded up to whole 8-row rope
-        # tiles (at least one, at most the rung); one DMA per (token, cache)
+        # tiles (at least one, at most `rows`); one DMA per (token, cache)
         # on the cache's semaphore, waited with the same descriptors. The
         # VMEM rows past n_b keep an earlier step's keys: the body zeroes
         # and masks every row past kv_len, as it does the gathered tail.
@@ -2830,17 +2830,28 @@ def _attention_kernel(
                 )
                 return
             batch_max_kv = get_batch_max_kv_len(seq_idx_start)
-            fetch = (
-                _fetch_dcp_live_rows
-                if "lrows" in body_levers and sparsecore_layout
-                else _fetch_bkv_slice
-            )
+            if "lrows" in body_levers and sparsecore_layout:
+                # Each token's live rows are its kv_len rounded up to whole
+                # rope tiles (`unit` rows); every rung is a multiple of that
+                # unit and covers the step's longest kv_len, so the rows never
+                # pass the rung and one copy per (token, cache) serves every
+                # rung: no per-rung code.
+                pl.when(batch_max_kv > 0)(
+                    functools.partial(
+                        _fetch_dcp_live_rows,
+                        seq_idx_start,
+                        bkv_sem_idx,
+                        bkv_sz,
+                        wait=wait,
+                    )
+                )
+                return
             lo = 0
             for i, rung in enumerate(kv_rungs):
                 hi_ok = True if i == len(kv_rungs) - 1 else batch_max_kv <= rung
                 pl.when((batch_max_kv > lo) & hi_ok)(
                     functools.partial(
-                        fetch, seq_idx_start, bkv_sem_idx, rung, wait=wait
+                        _fetch_bkv_slice, seq_idx_start, bkv_sem_idx, rung, wait=wait
                     )
                 )
                 lo = rung
