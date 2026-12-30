@@ -34,6 +34,7 @@ import os
 import platform
 import tempfile
 import time
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -96,13 +97,23 @@ class HostMaxAllReduce:
 
     def __call__(self, values: torch.Tensor) -> torch.Tensor:
         """The element-wise max of `values` over the group, as a new tensor."""
+        return self.wait(self.post(values))
+
+    def post(self, values: torch.Tensor) -> int:
+        """Publish this rank's `values` for the next step; returns the step."""
         assert values.dtype == torch.int64 and values.shape == (self._length,)
         self._step += 1
         step = self._step
-        rows = self._rows[step % 2]
-        mine = rows[self._rank]
+        mine = self._rows[step % 2][self._rank]
         mine[1:] = values.numpy()
         mine[0] = step  # publish after the values
+        return step
+
+    def wait(self, step: int) -> torch.Tensor:
+        """The element-wise max over the group of the values posted at `step`,
+        the last step this rank posted."""
+        assert step == self._step
+        rows = self._rows[step % 2]
         # Early ranks wait here for the slowest one: polling, yielding the CPU
         # (and the GIL), for the usual skew between ranks' steps, then sleeping
         # between polls so a long stall elsewhere does not hold a core.
@@ -136,6 +147,17 @@ def max_all_reduce(
     the first call of each `site` is collective and sets up that site's
     reducer, through shared memory when the group is `usable`.
     """
+    return start_max_all_reduce(values, group, site)()
+
+
+def start_max_all_reduce(
+    values: torch.Tensor, group: dist.ProcessGroup, site: str
+) -> Callable[[], torch.Tensor]:
+    """`max_all_reduce` in two halves: publishes this rank's `values` now and
+    returns the wait for the result, so the rank can do other work while its
+    peers reach the same point. The rank calls the wait before it starts
+    `site` again. Over gloo the all-reduce runs here and the wait returns it.
+    """
     key = (group, site)
     if key not in _SITE_REDUCERS:
         from torch.distributed.constants import default_pg_timeout
@@ -155,5 +177,6 @@ def max_all_reduce(
     if reducer is None:
         out = values.clone()
         dist.all_reduce(out, op=dist.ReduceOp.MAX, group=group)
-        return out
-    return reducer(values)
+        return lambda: out
+    step = reducer.post(values)
+    return lambda: reducer.wait(step)

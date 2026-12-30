@@ -56,9 +56,9 @@ from .attention import (
 from .attention_kernels import initialize_paged_attention
 from .cache import initialize_cache_ops
 from .ced import (
-    coordinate_decoder_replay,
     plan_decoder_replay,
     prefix_replay_enabled,
+    start_decoder_replay_coordination,
 )
 from .dspark_sampling import initialize_logits_head
 from .engram import (
@@ -973,6 +973,28 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 if envs.TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS
                 else None,
             )
+        if self._ced_enabled:
+            # The decoder's row bucket depends only on scheduling metadata:
+            # offer it to the other DP replicas now and take the agreement
+            # once the encoder is enqueued, so no replica waits there for a
+            # peer's Engram preparation and encoder dispatch.
+            plan = (
+                plan_decoder_replay(
+                    first,
+                    self._ced_window,
+                    positions.shape[0],
+                    self._ced_compile_sizes,
+                )
+                # pyrefly: ignore[unbound-name]
+                if first is not None
+                else None
+            )
+            agreed_plan = (
+                start_decoder_replay_coordination(plan, positions.shape[0])
+                # pyrefly: ignore[unbound-name]
+                if context.dp_metadata is not None
+                else None
+            )
         offload_engram = self._has_cpu_offloaded_engram()
         if offload_engram:
             input_ids_prep = (
@@ -1055,19 +1077,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             # Host bucket coordination depends only on scheduling metadata.
             # Enqueue the encoder before waiting for the other DP replicas.
             synchronize_tensors((hidden, pre_mix, *encoder_aux), wait=False)
-        plan = (
-            plan_decoder_replay(
-                first,
-                self._ced_window,
-                positions.shape[0],
-                self._ced_compile_sizes,
-            )
-            # pyrefly: ignore[unbound-name]
-            if first is not None
-            else None
-        )
-        if context.dp_metadata is not None:
-            plan = coordinate_decoder_replay(plan, positions.shape[0])
+        # pyrefly: ignore[unbound-name]
+        if agreed_plan is not None:
+            plan = agreed_plan()
         if plan is not None and plan.padded_num_tokens == 0:
             # The scheduler ignores logits for incomplete prefills. The
             # encoder has still published every global KV row for this chunk;

@@ -36,7 +36,12 @@ def _worker(rank: int, init_file: str, failures) -> None:
             if rng.random() < 0.2:  # ranks arrive out of step
                 time.sleep(rng.random() * 2e-3)
             sent.append(values)
-            got.append(reduce(values))
+            if rng.random() < 0.5:
+                got.append(reduce(values))
+            else:  # post, work while peers catch up, then wait
+                step = reduce.post(values)
+                time.sleep(rng.random() * 1e-3)
+                got.append(reduce.wait(step))
         # Checked once at the end, so the steps above ran without a resync.
         expected = torch.stack(sent)
         dist.all_reduce(expected, op=dist.ReduceOp.MAX, group=group)
@@ -69,9 +74,20 @@ def test_max_all_reduce_sets_up_one_reducer_per_site(monkeypatch, one_host):
     monkeypatch.setattr(host_allreduce, "usable", lambda group: one_host)
     made = []
 
+    class Reducer:
+        def __init__(self, length):
+            made.append(length)
+            self.posted = []
+
+        def post(self, values):
+            self.posted.append(values + 1)
+            return len(self.posted)
+
+        def wait(self, step):
+            return self.posted[step - 1]
+
     def make(group, length, timeout_s):
-        made.append(length)
-        return lambda values: values + 1
+        return Reducer(length)
 
     def gloo(tensor, op, group):
         tensor.add_(2)

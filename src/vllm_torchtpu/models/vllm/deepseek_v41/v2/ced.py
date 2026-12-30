@@ -1,5 +1,6 @@
 """Host planning for decoder SWA bounded replay across scheduled chunks."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
@@ -37,16 +38,31 @@ def coordinate_decoder_replay(
     plan: DecoderReplayPlan | None, num_tokens: int
 ) -> DecoderReplayPlan | None:
     """Make every EP participant enter the decoder with the same row bucket."""
+    return start_decoder_replay_coordination(plan, num_tokens)()
+
+
+def start_decoder_replay_coordination(
+    plan: DecoderReplayPlan | None, num_tokens: int
+) -> Callable[[], DecoderReplayPlan | None]:
+    """`coordinate_decoder_replay` in two halves: offers this replica's row
+    bucket to its peers now and returns the wait for the agreed plan."""
     group = get_dp_group()
     if group.world_size == 1:
-        return plan
+        return lambda: plan
     count = torch.tensor(
         [num_tokens if plan is None else plan.padded_num_tokens],
         dtype=torch.int64,
         device="cpu",
     )
-    count = host_allreduce.max_all_reduce(count, group.cpu_group, "ced_decoder_rows")
-    return replace(plan, padded_num_tokens=int(count.item())) if plan else None
+    agreed = host_allreduce.start_max_all_reduce(
+        count, group.cpu_group, "ced_decoder_rows"
+    )
+
+    def finish() -> DecoderReplayPlan | None:
+        rows = int(agreed().item())
+        return replace(plan, padded_num_tokens=rows) if plan else None
+
+    return finish
 
 
 def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
