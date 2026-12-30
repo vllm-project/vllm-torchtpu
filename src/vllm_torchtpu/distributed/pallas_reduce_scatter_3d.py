@@ -1359,10 +1359,13 @@ def pallas_3d_reduce_scatter_jax(
                         total_vmem_mib,
                         extra_vmem_mib,
                     )
-        if not use_shdn_stream and (not use_sh_tmp or (mb_rows % 16 != 0)):
+        if not use_shdn_stream and (
+            not use_sh_tmp or (mb_rows % 16 != 0) or (h % 256 != 0)
+        ):
             # Fused shared_down without sh_tmp hits VMEM limits on large batches.
             # mb_rows == 16 is handled via 32-row-aligned sa_vmem packing;
-            # smaller/unaligned mb_rows fall back to unfused stock RS3D.
+            # smaller/unaligned mb_rows or odd multiples of 128 in H (resident
+            # kernel uses h_tile >= 256) fall back to unfused stock RS3D.
             sh = _compute_xla_shared_down(
                 orig_sa,
                 orig_wd,

@@ -29,6 +29,7 @@ the ids it could and could not see, rather than letting a caller build a mesh
 that silently addresses the wrong device.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -73,6 +74,27 @@ def get_gathered_device_coords() -> dict[int, tuple[int, ...]]:
     return dict(_GATHERED_DEVICE_COORDS)
 
 
+def lookup_global_device_coords(
+    device_ids: Sequence[int],
+) -> dict[int, tuple[int, int, int]]:
+    """Look up 3D coords for ``device_ids`` from ``tpu_distributed``."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    attrs = tpu_distributed.global_device_attributes()
+    by_id: dict[int, tuple[int, int, int]] = {
+        int(a.id): (int(a.coords[0]), int(a.coords[1]), int(a.coords[2]))
+        for a in attrs
+        if a.coords is not None and len(a.coords) == 3
+    }
+    missing = [int(d) for d in device_ids if int(d) not in by_id]
+    if missing:
+        raise RuntimeError(
+            "TPU_PALLAS_3D_REAL_COORDS=1 missing 3D coords from "
+            f"global_device_attributes() for device_ids={missing[:8]}"
+        )
+    return {int(d): by_id[int(d)] for d in device_ids}
+
+
 def _ensure_gathered_device_coords(
     group: Any | None, device_ids: tuple[int, ...]
 ) -> None:
@@ -81,75 +103,45 @@ def _ensure_gathered_device_coords(
         return
     if all(d in _GATHERED_DEVICE_COORDS for d in device_ids):
         return
-    # 1) Prefer local PJRT global_device_attributes (zero collective).
-    try:
-        from torch_tpu._internal.distributed import tpu_distributed
-
-        gda_fn = getattr(tpu_distributed, "global_device_attributes", None)
-        if callable(gda_fn):
-            attrs = gda_fn()
-            by_id = {
-                int(a.id): tuple(int(v) for v in a.coords)
-                for a in attrs
-                if getattr(a, "coords", None) and len(a.coords) == 3
-            }
-            if all(d in by_id for d in device_ids):
-                _GATHERED_DEVICE_COORDS.update(by_id)
-                logger.info(
-                    "Resolved TPU device coords | source=global_device_attributes | "
-                    "mesh_order_coords=%s",
-                    [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
-                )
-                return
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("global_device_attributes() coords lookup failed: %r", exc)
-
-    # 2) Fallback: collective gather of local_device_coords() across group.
     if group is None:
+        _GATHERED_DEVICE_COORDS.update(lookup_global_device_coords(device_ids))
+        logger.info(
+            "Resolved TPU device coords | source=global_device_attributes | "
+            "mesh_order_coords=%s",
+            [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
+        )
         return
-    try:
-        import torch.distributed as dist
-        from torch_tpu._internal.distributed import tpu_distributed
 
-        local_id = int(tpu_distributed.global_device_id())
-        raw_coords = None
-        ldc_fn = getattr(tpu_distributed, "local_device_coords", None)
-        if callable(ldc_fn):
-            raw_coords = ldc_fn()
-        if not raw_coords or len(raw_coords) != 3:
-            from torch_tpu._internal.device import _device_ops_backend
+    import torch.distributed as dist
+    from torch_tpu._internal.distributed import tpu_distributed
 
-            attrs = _device_ops_backend._get_local_device_attributes()
-            raw_coords = attrs.get("coords")
-        local_coords = (
-            tuple(int(v) for v in raw_coords)
-            if raw_coords and len(raw_coords) == 3
-            else None
+    local_id = int(tpu_distributed.global_device_id())
+    raw_coords = tpu_distributed.local_device_coords()
+    local_coords = (
+        (int(raw_coords[0]), int(raw_coords[1]), int(raw_coords[2]))
+        if raw_coords is not None and len(raw_coords) == 3
+        else None
+    )
+    gathered: list[tuple[int, tuple[int, ...] | None] | None] = [None] * int(
+        group.world_size
+    )
+    dist.all_gather_object(gathered, (local_id, local_coords), group=group.cpu_group)
+    for item in gathered:
+        if item is not None and item[1] is not None and len(item[1]) == 3:
+            _GATHERED_DEVICE_COORDS[int(item[0])] = tuple(int(v) for v in item[1])
+    if all(d in _GATHERED_DEVICE_COORDS for d in device_ids):
+        logger.info(
+            "Resolved TPU device coords | source=all_gather_object | "
+            "mesh_order_coords=%s",
+            [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
         )
-        gathered: list[tuple[int, tuple[int, ...] | None] | None] = [None] * int(
-            group.world_size
-        )
-        dist.all_gather_object(
-            gathered, (local_id, local_coords), group=group.cpu_group
-        )
-        for item in gathered:
-            if item is not None and item[1] is not None and len(item[1]) == 3:
-                _GATHERED_DEVICE_COORDS[int(item[0])] = tuple(int(v) for v in item[1])
-        if all(d in _GATHERED_DEVICE_COORDS for d in device_ids):
-            logger.info(
-                "Resolved TPU device coords | source=all_gather_object | "
-                "mesh_order_coords=%s",
-                [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
-            )
-        else:
-            logger.warning(
-                "TPU_PALLAS_3D_REAL_COORDS=1 collective coords gather incomplete "
-                "(cached=%d, needed=%d)",
-                len(_GATHERED_DEVICE_COORDS),
-                len(device_ids),
-            )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Collective local_device_coords gather failed: %r", exc)
+        return
+    _GATHERED_DEVICE_COORDS.update(lookup_global_device_coords(device_ids))
+    logger.info(
+        "Resolved TPU device coords | source=global_device_attributes | "
+        "mesh_order_coords=%s",
+        [_GATHERED_DEVICE_COORDS[d] for d in device_ids],
+    )
 
 
 def _record_device_placement(

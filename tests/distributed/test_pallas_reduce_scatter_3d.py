@@ -1865,6 +1865,74 @@ def test_rs3d_fuse_shared_unaligned_runs_xla_shared_down(
     np.testing.assert_allclose(got, want, rtol=3e-2, atol=0.15)
 
 
+@pytest.mark.parametrize("h", [128, 384])
+def test_rs3d_fuse_shared_odd_128_h_falls_back_cleanly(
+    h: int,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Resident fused shared_down uses h_tile>=256; odd 128*k H must not corrupt."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    devs = _require_cpu_devices(8, request)
+    if devs is None:
+        return
+    n, m_loc, i_loc = 8, 128, 128
+    plan, _ = prs.make_rs3d_plan(_coords(n, (2, 2, 2)))
+    assert plan is not None
+    rng = np.random.default_rng(17)
+    total_m = n * n * m_loc
+    x = rng.standard_normal((total_m, h)).astype(np.float32) * 0.25
+    sa = rng.standard_normal((total_m, i_loc)).astype(np.float32) * 0.25
+    wd = rng.standard_normal((i_loc, h)).astype(np.float32) * 0.25
+    wsc = rng.uniform(0.5, 1.5, size=(h,)).astype(np.float32)
+    sg = rng.standard_normal((total_m, 1)).astype(np.float32)
+
+    mesh = Mesh(np.array(devs), ("ep",))
+    fn = jax.jit(
+        jax.shard_map(
+            lambda x_, sa_, wd_, wsc_, sg_: prs.pallas_3d_reduce_scatter_jax(
+                x_,
+                "ep",
+                plan,
+                interpret=pltpu.InterpretParams(),
+                shared_act=sa_,
+                shared_w=wd_,
+                shared_w_scale=wsc_,
+                shared_gate=sg_,
+                fp8_wire_mode_override="off",
+                shdn_stream_override=False,
+            ),
+            mesh=mesh,
+            in_specs=(
+                P("ep", None),
+                P("ep", None),
+                P(None, None),
+                P(None),
+                P("ep", None),
+            ),
+            out_specs=P("ep", None),
+            check_vma=False,
+        )
+    )
+    got = np.asarray(
+        fn(
+            jnp.asarray(x, dtype=jnp.bfloat16),
+            jnp.asarray(sa, dtype=jnp.bfloat16),
+            jnp.asarray(wd, dtype=jnp.bfloat16),
+            jnp.asarray(wsc, dtype=jnp.float32),
+            jnp.asarray(sg, dtype=jnp.bfloat16),
+        ),
+        dtype=np.float32,
+    )
+    x_bf = np.asarray(jnp.asarray(x, dtype=jnp.bfloat16), dtype=np.float32)
+    sa_bf = np.asarray(jnp.asarray(sa, dtype=jnp.bfloat16), dtype=np.float32)
+    wd_bf = np.asarray(jnp.asarray(wd, dtype=jnp.bfloat16), dtype=np.float32)
+    sg_bf = np.asarray(jnp.asarray(sg, dtype=jnp.bfloat16), dtype=np.float32)
+    sh = (sa_bf @ wd_bf) * (1.0 / (1.0 + np.exp(-sg_bf))) * wsc[None, :]
+    want = (x_bf + sh).reshape(n, n * m_loc, h).sum(axis=0)
+    np.testing.assert_allclose(got, want, rtol=3e-2, atol=0.15)
+
+
 @pytest.mark.parametrize(
     "h,fp8_wire_mode",
     [(2048, "int8_b128_bf16"), (4096, "int8_e8m0_b128")],
