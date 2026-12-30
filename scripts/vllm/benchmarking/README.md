@@ -616,7 +616,7 @@ storage rather than posting them back to GitHub.
 
 External evaluation runners such as uBench invoke `run_eval_flow.sh` against a
 managed vLLM server using either the legacy `--config` interface or the unified
-`--eval` manifest interface declared in `.eval-contract.yaml`.
+`--eval` manifest interface.
 
 In legacy `--config` mode:
 
@@ -636,7 +636,11 @@ In manifest `--eval` mode:
 - Inputs: `--eval <eval_id_or_path>` (cannot be combined with `--config`,
   `--skip-perf-check`, `--eval-suites`, `--perf-suites`, `--run-*-eval`,
   `--skip-benchmark`, or `--baseline-config`), `--base-url <server_url>` (or
-  local server boot), `--results-dir <dir>`, `--skip-db-upload`,
+  local server boot), `--results-dir <dir>` (must be a dedicated per-run
+  directory, because `--eval` removes `gate_result.json` and recursively deletes
+  all `results_*.json` and `isl*_osl*_c*.json` files under `--results-dir`,
+  including subfolders, before running; do not pass a shared parent folder such
+  as `$ARTIFACTS_DIR`), `--skip-db-upload`,
   `TPU_ACCELERATOR_TYPE` (required when the manifest has an active perf check
   and local TPU metadata is unavailable), and optional `EVAL_SOFT_FAIL=1`
   (softens exit code `1` only when at least one required accuracy check fails
@@ -652,9 +656,10 @@ In manifest `--eval` mode:
   `src/vllm_torchtpu/models/vllm/<model>/validation/evals/` or
   `scripts/vllm/benchmarking/upstream/<family>/validation/evals/`), require at
   least one `required` check, and cap tolerances at `0.03` (accuracy), `0.20`
-  (perf), and `0.0` (`json_schema`). If the manifest itself cannot
+  (perf), and `0.0` (`json_schema`). Early `--eval` setup, flag-conflict, and
+  manifest resolution errors exit `2`. If the manifest itself cannot
   be parsed or has no `required` checks, any stale `gate_result.json` is
-  removed, the script exits non-zero without writing a file, and external
+  removed, the script exits `2` without writing a file, and external
   runners must treat a missing `gate_result.json` as `ERROR`. Manifest mode
   skips writing legacy per-check Markdown files (`eval_check_<task>.md`,
   `regression_check.md`, and `roofline_check.md`).

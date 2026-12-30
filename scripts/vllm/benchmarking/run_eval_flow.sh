@@ -56,6 +56,9 @@ SERVED_MODEL_NAME_CLI_SET=0
 require_arg() {
     if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
         echo "ERROR: $1 requires a value"
+        if [ "$1" = "--eval" ] || [ -n "$EVAL_MANIFEST_CLI" ]; then
+            exit 2
+        fi
         exit 1
     fi
 }
@@ -158,6 +161,9 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 (--config CONFIG_NAME | --eval EVAL_ID_OR_PATH) [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
             # shellcheck disable=SC2016
             echo '  --results-dir defaults to $ARTIFACTS_DIR/$CONFIG_NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_$CONFIG_NAME'
+            if [ -n "$EVAL_MANIFEST_CLI" ]; then
+                exit 2
+            fi
             exit 1
             ;;
     esac
@@ -228,6 +234,15 @@ write_early_eval_error() {
     fi
 }
 
+early_fail() {
+    local msg="$1"
+    write_early_eval_error "$msg"
+    if [ -n "$EVAL_MANIFEST_CLI" ]; then
+        exit 2
+    fi
+    exit 1
+}
+
 # BASE_URL is the one API root every client below is given. --base-url keeps
 # its scheme and any path prefix, since a gateway may serve the API over https
 # or under a path; only a trailing slash or /v1 on the path is dropped, because
@@ -235,15 +250,15 @@ write_early_eval_error() {
 if [ "$BASE_URL_CLI_SET" = "1" ]; then
     if [ -z "$BASE_URL_CLI" ]; then
         echo "ERROR: --base-url cannot be empty"
-        write_early_eval_error "--base-url cannot be empty"
-        exit 1
+        early_fail "--base-url cannot be empty"
     fi
     if [ "$HOST_PORT_CLI" = "1" ]; then
         echo "ERROR: --base-url cannot be combined with --host or --port"
-        write_early_eval_error "--base-url cannot be combined with --host or --port"
-        exit 1
+        early_fail "--base-url cannot be combined with --host or --port"
     fi
-    BASE_URL=$(python3 "$SCRIPT_DIR/endpoint_url.py" normalize "$BASE_URL_CLI")
+    if ! BASE_URL=$(python3 "$SCRIPT_DIR/endpoint_url.py" normalize "$BASE_URL_CLI"); then
+        early_fail "invalid --base-url"
+    fi
     START_SERVER=0
 else
     if [ -z "$HOST" ]; then
@@ -254,61 +269,50 @@ fi
 
 if [ "$SERVED_MODEL_NAME_CLI_SET" = "1" ] && [ -z "$SERVED_MODEL_NAME_CLI" ]; then
     echo "ERROR: --served-model-name cannot be empty"
-    write_early_eval_error "--served-model-name cannot be empty"
-    exit 1
+    early_fail "--served-model-name cannot be empty"
 fi
 
 if [ "$EVAL_SUITES_CLI_SET" = "1" ] && [ -z "${EVAL_SUITES_CLI// /}" ]; then
     echo "ERROR: --eval-suites cannot be empty (use 'none' to run no accuracy suites)"
-    write_early_eval_error "--eval-suites cannot be empty"
-    exit 1
+    early_fail "--eval-suites cannot be empty"
 fi
 
 if [ "$PERF_SUITES_CLI_SET" = "1" ] && [ -z "${PERF_SUITES_CLI// /}" ]; then
     echo "ERROR: --perf-suites cannot be empty (use 'none' to run no performance suites)"
-    write_early_eval_error "--perf-suites cannot be empty"
-    exit 1
+    early_fail "--perf-suites cannot be empty"
 fi
 
 if [ -n "$EVAL_MANIFEST_CLI" ]; then
     if [ -n "$CONFIG_NAME" ]; then
         echo "ERROR: --eval cannot be combined with --config"
-        write_early_eval_error "--eval cannot be combined with --config"
-        exit 1
+        early_fail "--eval cannot be combined with --config"
     fi
     if [ "$SKIP_PERF_CHECK" = "1" ]; then
         echo "ERROR: --skip-perf-check cannot be combined with --eval"
-        write_early_eval_error "--skip-perf-check cannot be combined with --eval"
-        exit 1
+        early_fail "--skip-perf-check cannot be combined with --eval"
     fi
     if [ "$EVAL_SUITES_CLI_SET" = "1" ]; then
         echo "ERROR: --eval-suites cannot be combined with --eval"
-        write_early_eval_error "--eval-suites cannot be combined with --eval"
-        exit 1
+        early_fail "--eval-suites cannot be combined with --eval"
     fi
     if [ "$PERF_SUITES_CLI_SET" = "1" ]; then
         echo "ERROR: --perf-suites cannot be combined with --eval"
-        write_early_eval_error "--perf-suites cannot be combined with --eval"
-        exit 1
+        early_fail "--perf-suites cannot be combined with --eval"
     fi
     if [ "$RUN_LM_EVAL" = "1" ] || [ "$RUN_CODE_EVAL" = "1" ] || [ "$RUN_MM_EVAL" = "1" ]; then
         echo "ERROR: --run-*-eval flags cannot be combined with --eval"
-        write_early_eval_error "--run-*-eval flags cannot be combined with --eval"
-        exit 1
+        early_fail "--run-*-eval flags cannot be combined with --eval"
     fi
     if [ "$SKIP_BENCHMARK" = "1" ]; then
         echo "ERROR: --skip-benchmark cannot be combined with --eval"
-        write_early_eval_error "--skip-benchmark cannot be combined with --eval"
-        exit 1
+        early_fail "--skip-benchmark cannot be combined with --eval"
     fi
     if [ -n "$BASELINE_CONFIG" ]; then
         echo "ERROR: --baseline-config cannot be combined with --eval"
-        write_early_eval_error "--baseline-config cannot be combined with --eval"
-        exit 1
+        early_fail "--baseline-config cannot be combined with --eval"
     fi
     if ! _resolved_eval_json=$(python3 "$SCRIPT_DIR/validate_evals.py" resolve --eval "$EVAL_MANIFEST_CLI"); then
-        write_early_eval_error "failed to resolve evaluation manifest"
-        exit 1
+        early_fail "failed to resolve evaluation manifest"
     fi
     _eval_vars=$(python3 -c '
 import json, shlex, sys
@@ -320,7 +324,7 @@ print("EVAL_HAS_ACTIVE_PERF_CHECK=" + ("1" if data.get("has_active_perf_check") 
 print("EVAL_RESOLVED_EVAL_SUITES=" + shlex.quote(data["eval_suites"]))
 print("EVAL_RESOLVED_PERF_SUITES=" + shlex.quote(data["perf_suites"]))
 print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") or {}, sort_keys=True)))
-' "$_resolved_eval_json") || exit 1
+' "$_resolved_eval_json") || early_fail "failed to parse resolved evaluation manifest"
     eval "$_eval_vars"
     EVAL_SUITES_CLI="$EVAL_RESOLVED_EVAL_SUITES"
     EVAL_SUITES_CLI_SET=1

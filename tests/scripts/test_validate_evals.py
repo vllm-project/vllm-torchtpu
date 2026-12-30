@@ -66,7 +66,6 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     ):
         (bench / sub).mkdir(parents=True)
     (repo / _DEMO_EVAL_REL).parent.mkdir(parents=True)
-    shutil.copy2(_REPO_ROOT / ".eval-contract.yaml", repo / ".eval-contract.yaml")
     shutil.copytree(_BENCH_DIR / "schema", bench / "schema")
 
     (bench / "configs" / "demo-model.sh").write_text('MODEL="DemoOrg/Demo-Model"\n')
@@ -156,12 +155,13 @@ def _write_passing_results(results_dir: pathlib.Path) -> None:
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
+                "config": {"limit": 100.0},
                 "results": {
                     "mmlu_pro": {
                         "exact_match,custom-extract": 0.765,
                         "exact_match_stderr,custom-extract": 0.01,
                     }
-                }
+                },
             }
         )
     )
@@ -1194,10 +1194,39 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     assert "isl_osl" in bad_perf["message"]
     assert "concurrency" in bad_perf["message"]
 
-    # Restore config.json and mismatch lm_eval result config limit.
+    # Restore config.json and fail closed when lm_eval results lack a config block.
     (results_dir / "config.json").write_text(
         json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
     )
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    missing_cfg = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert missing_cfg["verdict"] == "ERROR"
+    assert "missing config block" in missing_cfg["message"]
+
+    # Empty config block also fails closed for declared load params.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {},
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    empty_cfg = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert empty_cfg["verdict"] == "ERROR"
+    assert "limit" in empty_cfg["message"]
+
+    # Mismatch lm_eval result config limit.
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
@@ -1948,7 +1977,12 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     )
     # Boolean accuracy value must never be coerced to 1.0.
     (results_dir / "results_mmlu_pro.json").write_text(
-        json.dumps({"results": {"mmlu_pro": {"exact_match,custom-extract": True}}})
+        json.dumps(
+            {
+                "config": {"limit": 100.0},
+                "results": {"mmlu_pro": {"exact_match,custom-extract": True}},
+            }
+        )
     )
     assert check_regression.load_eval_results(results_dir) == {}
     payload = check_regression.evaluate_eval_manifest(
@@ -1964,7 +1998,12 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     }
     assert check_regression.primary_stderr(bool_stderr_entry) is None
     (results_dir / "results_mmlu_pro.json").write_text(
-        json.dumps({"results": {"mmlu_pro": bool_stderr_entry}})
+        json.dumps(
+            {
+                "config": {"limit": 100.0},
+                "results": {"mmlu_pro": bool_stderr_entry},
+            }
+        )
     )
     assert check_regression.load_eval_results(results_dir) == {
         "mmlu_pro": {"exact_match,custom-extract": 0.765}
@@ -1973,7 +2012,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     # Ungated subtask with NaN accuracy/stderr does not break load_eval_results
     # or --eval when gated baseline tasks are finite.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
         '"exact_match_stderr,custom-extract": 0.005}, '
         '"mmlu_pro_ungated_subtask": {"exact_match,custom-extract": NaN, '
         '"exact_match_stderr,custom-extract": NaN}}}'
@@ -1991,7 +2031,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
 
     # Legacy --mode eval handles NaN stderr on a gated task without crashing.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
         '"exact_match_stderr,custom-extract": NaN}}}'
     )
     assert check_regression.load_eval_results(results_dir) == {
@@ -2042,7 +2083,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     # Under --eval, NaN accuracy value on a gated task raises ValueError and
     # exits 2, while load_eval_results drops it without crashing legacy callers.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
     )
     assert check_regression.load_eval_results(results_dir) == {}
     with pytest.raises(ValueError, match="accuracy metric"):
@@ -2268,10 +2310,6 @@ def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp
         (
             "other/pkg/validation/engines/stray.yaml",
             "outside declared model_roots and upstream_root",
-        ),
-        (
-            "scripts/vllm/benchmarking/evals/legacy.yaml",
-            "legacy central evals directory is removed",
         ),
         (
             "src/vllm_torchtpu/models/demo_model/validation/evals/extra.yml",

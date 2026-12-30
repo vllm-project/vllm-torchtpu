@@ -807,10 +807,15 @@ def _extract_model_arg_int(model_args: Any, key: str) -> int | None:
 def _validate_lm_eval_params(
     load_params: dict[str, Any], results_dir: Path, task: str
 ) -> list[str]:
-    """Compare declared lm_eval params against results_*.json config when present."""
+    """Compare declared lm_eval params against results_*.json config, failing closed."""
+    verifiable_keys = ("limit", "num_concurrent", "seed")
+    if not any(key in load_params for key in verifiable_keys):
+        return []
+
     jsons = sorted(
         find_eval_results_jsons(results_dir), key=lambda p: p.stat().st_mtime
     )
+    matched_task = False
     matched_cfg: dict[str, Any] | None = None
     for path in jsons:
         try:
@@ -821,14 +826,17 @@ def _validate_lm_eval_params(
         if not isinstance(doc, dict):
             continue
         results = doc.get("results")
-        cfg = doc.get("config")
-        if isinstance(results, dict) and task in results and isinstance(cfg, dict):
-            matched_cfg = cfg
-    if matched_cfg is None:
+        if isinstance(results, dict) and task in results:
+            matched_task = True
+            cfg = doc.get("config")
+            matched_cfg = cfg if isinstance(cfg, dict) else None
+    if not matched_task:
         return []
+    if matched_cfg is None:
+        return ["missing config block in lm_eval results JSON"]
 
     mismatches: list[str] = []
-    if "limit" in load_params and "limit" in matched_cfg:
+    if "limit" in load_params:
         expected_limit = float(load_params["limit"])
         actual_limit = baseline_policy.finite_number(matched_cfg.get("limit"))
         if actual_limit is None or not math.isclose(
@@ -838,22 +846,26 @@ def _validate_lm_eval_params(
                 f"limit expected {load_params['limit']!r}, "
                 f"got {matched_cfg.get('limit')!r}"
             )
-    if "num_concurrent" in load_params and "model_args" in matched_cfg:
+    if "num_concurrent" in load_params:
         expected_nc = int(load_params["num_concurrent"])
         actual_nc = _extract_model_arg_int(
             matched_cfg.get("model_args"), "num_concurrent"
         )
-        if actual_nc is not None and actual_nc != expected_nc:
+        if actual_nc is None or actual_nc != expected_nc:
             mismatches.append(
                 f"num_concurrent expected {expected_nc!r}, got {actual_nc!r}"
             )
     if "seed" in load_params:
         seed_keys = ("random_seed", "numpy_seed", "torch_seed", "fewshot_seed")
-        if any(k in matched_cfg for k in seed_keys):
-            try:
-                expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
-            except ValueError:
-                expected_seeds = ()
+        try:
+            expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
+        except ValueError:
+            expected_seeds = ()
+        if not any(k in matched_cfg for k in seed_keys):
+            mismatches.append(
+                f"seed expected {expected_seeds!r}, got missing seed fields in config"
+            )
+        else:
             actual_seeds = tuple(matched_cfg.get(k) for k in seed_keys)
             if len(expected_seeds) == 4 and actual_seeds != expected_seeds:
                 mismatches.append(
