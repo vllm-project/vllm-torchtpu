@@ -909,6 +909,8 @@ def fp8_paged_mqa_logits(
         if inner:
             plan.append((_INNER, inner, slice(0, inner)))
     direct = packed_shape and aligned and not plan and tile == slots
+    if direct:
+        config = replace(config, key_buffers=tuned.PACKED_FP8_DIRECT_KEY_BUFFERS)
     if config.key_buffers < 4:
         raise ValueError("Tiles t to t + 3 each need their own K buffer")
     if not (plan or direct):
