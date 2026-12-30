@@ -466,12 +466,11 @@ class BucketExecutables:
 
                 return adapted
         # A variant that uses more of the model (a sequence-parallel bucket's
-        # weight replicas) lifts more inputs, and two traces of the same length
-        # can lift the same static parameter tensors in a different order: pick
-        # the handed graph's inputs by name. Genuine mismatches return None.
+        # weight replicas) lifts more inputs: pick the handed graph's by name.
+        # Lists of one length that the checks above refused differ for real.
         picks = (
             _pick_inputs(inputs, _inputs(graph))
-            if len(new_signature) >= len(signature)
+            if len(new_signature) > len(signature)
             else None
         )
         if picks is not None:
