@@ -44,8 +44,6 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     ACT_FNS,
     COLLECTIVE_ID,
     COMBINE_CHUNK,
-    COMBINE_GROUP,
-    COMBINE_LEAD,
     COMBINE_PARITIES,
     N_PREFETCH,
     N_PUSH_TABLES,
@@ -69,6 +67,11 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# This combine keeps the v2 combine's earlier schedule: a bf16 relayout of
+# COMBINE_GROUP tokens at a time and two steps of row lead.
+COMBINE_GROUP = 16
+COMBINE_LEAD = 2
 
 # Two more scalar-prefetch tables than v2: the dispatch segment table and its
 # meta row (host.push_dispatch_segments).

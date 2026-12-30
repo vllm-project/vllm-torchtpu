@@ -2755,25 +2755,25 @@ def build_fused_ep_moe_kernel(**kwargs):
 # The row DMAs are emitted BESIDE the reduction rather than in a loop of their
 # own: they are scalar-unit work against a body that runs the vector unit, so
 # in one basic block the scheduler packs them into slots the reduction leaves
-# empty, and in a block of their own they are 20480 serial descriptor issues.
+# empty, and in a block of their own they are 6144 serial descriptor issues.
 #
-# What the schedule costs is the DESCRIPTOR, not the arithmetic: the body holds
-# at ~7.8 bundles per 4 KiB row however much vector work is taken out of it, so
-# the two things worth doing to it are shortening the scalar sequence a row
-# needs and keeping both DMA queues fed.
+# The floor is the row DMAs themselves: at t_local=1024 (6144 rows of 5 KiB)
+# the row copies alone take 19.6 us on two queues, one queue 30.4 us, and the
+# whole combine 21.8 us. Everything else in a step has to stay in the slots
+# the descriptor issue leaves, which is why the output relayout runs per chunk
+# (below) rather than as a vector-unit shuffle block of its own.
 # --------------------------------------------------------------------------- #
 # Tokens one combine step stages: the staging buffer is this many times topk
 # arrival rows, double-buffered against the step in flight.
 COMBINE_TOKENS = 64
-# Tokens one output relayout covers -- the sublane count of one bf16 output
-# tile, since the sum runs in the arrival row's layout and is transposed into
-# the output's a group at a time.
-COMBINE_GROUP = 16
 # Tokens one reduction chunk holds. The chunk is a real loop body, so it is the
 # scheduler's whole region and therefore the register budget: a token's
 # accumulator is hidden/1024 f32 registers wide and everything in the chunk is
-# live at once. Unrolled straight-line over a whole step, the list scheduler
-# hoists every arrival load and spills.
+# live at once. It is also the unit of the output relayout: the chunk's f32
+# sums are read back a lane block at a time with sublane-strided loads, one f32
+# register (8 tokens) per load, which is the relayout done by the load unit
+# instead of a shuffle sequence on the vector unit; two such registers make one
+# bf16 output tile, so the chunk is 16 tokens.
 COMBINE_CHUNK = 16
 # Below this many local tokens XLA does not offload the gather at all (b64 and
 # b32 emit no OFFLOAD_GATHER), so there is no round trip to remove and a second
@@ -2782,26 +2782,27 @@ COMBINE_MIN_TOKENS = 256
 COMBINE_PARITIES = 4
 # Steps of row lead. A step's rows are waited at its head, so at one step of
 # lead the DMA queue drains to empty at every boundary and refills from cold;
-# more lead keeps descriptors in flight across it. Must divide the rotation:
-# 0 < COMBINE_LEAD < COMBINE_PARITIES.
-COMBINE_LEAD = 2
+# more lead keeps descriptors in flight across it. 0 < COMBINE_LEAD <
+# COMBINE_PARITIES, and the step count is a multiple of COMBINE_PARITIES, so
+# the last COMBINE_LEAD steps' re-started rows land in parities 0..LEAD-1.
+COMBINE_LEAD = 3
 
 
 def combine_step_tokens(t_local):
     """Tokens a combine step stages, or 0 where this path does not apply.
 
     The step loop is unrolled by parity so that every VMEM store has a static
-    buffer index, which needs an even step count; the group width has to divide
-    the step; and the fixed cost is only worth paying above COMBINE_MIN_TOKENS.
+    buffer index, which needs an even step count; the chunk has to divide the
+    step; and the fixed cost is only worth paying above COMBINE_MIN_TOKENS.
     """
     if t_local < COMBINE_MIN_TOKENS:
         return 0
     tb = COMBINE_TOKENS
-    while tb >= COMBINE_GROUP:
+    while tb >= COMBINE_CHUNK:
         steps = t_local // tb
         if (
             not t_local % tb
-            and not tb % COMBINE_GROUP
+            and not tb % COMBINE_CHUNK
             and steps > COMBINE_LEAD
             and steps >= COMBINE_PARITIES
             and not steps % COMBINE_PARITIES
@@ -2823,48 +2824,27 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     An arrival row is [lane blocks, 128] -- one register -- while the output
     is [tokens, hidden], which is that layout transposed: a token's hidden
     axis lies along sublanes in the row and along lanes in the output. The sum
-    therefore runs in the ROW's layout and only its bf16 result is relaid out,
-    so the sublane shuffle sees one bf16 token per group instead of topk
-    packed-f8 rows, and the live accumulator is one token wide.
+    therefore runs in the ROW's layout, so the live accumulator is one token
+    wide, and only its f32 result is relaid out (COMBINE_CHUNK), rounded to
+    the output dtype once, as the per-token sum k = 0..topk-1 always was.
     """
     tb = combine_step_tokens(t_local)
     steps = t_local // tb
-    gt = COMBINE_GROUP
-    groups = tb // gt
+    chunk = COMBINE_CHUNK
     lanes = HIDDEN_LANE_BLOCK
+    # Tokens one sublane-strided f32 load gathers: one f32 register.
+    sub = 8
+    assert chunk % sub == 0, chunk
 
     def kernel(
         pos_sm, coef_sm, arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems
     ):
-        def start_row(base, parity, i, k):
-            # Alternate queues by slot: this kernel is one 4 KiB descriptor per
-            # arrival row and an in-order queue retires descriptors at a fixed
-            # rate, which for a row this small is slower than the row's own
-            # bytes. Both queues signal the one semaphore the step waits on,
-            # which counts bytes and not descriptors.
-            pltpu.make_async_copy(
-                arr_hbm.at[pos_sm[(base + i) * topk + k]],
-                rows_vm.at[parity, k * tb + i],
-                row_sems.at[parity],
-            ).start(priority=k % 2)
-
-        def reduce_token(base, parity, i):
-            """One token's weighted sum, in the arrival rows' own layout."""
-            acc = None
-            for k in range(topk):
-                term = (
-                    rows_vm[parity, k * tb + i].astype(jnp.float32)
-                    * coef_sm[(base + i) * topk + k]
-                )
-                acc = term if acc is None else acc + term
-            tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
-
         def one_step(step, parity):
-            # The step's rows were started a step ago; the next step's are
-            # started beside this one's reduction, so their descriptor issue
-            # rides in slots the vector work leaves empty. The last step
-            # re-starts its own rows rather than branching -- the copy is never
-            # read and is drained below.
+            # The step's rows were started COMBINE_LEAD steps ago; the next
+            # ones are started beside this one's reduction, so their
+            # descriptor issue rides in slots the vector work leaves empty.
+            # The last steps re-start the final step's rows rather than
+            # branching -- the copies are never read and are drained below.
             nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
@@ -2878,33 +2858,66 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                     out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
                 ).wait()
 
-            def one_chunk(chunk, carry):
-                for u in range(COMBINE_CHUNK):
-                    i = chunk * COMBINE_CHUNK + u
+            def one_chunk(c, carry):
+                # Chunk-local views: a static index into one is an address the
+                # chunk's base is added to once, not a product per row.
+                c0 = pl.multiple_of(c * chunk, chunk)
+                nxt_pos = pos_sm.at[pl.ds((nxt + c0) * topk, chunk * topk)]
+                coef = coef_sm.at[pl.ds((base + c0) * topk, chunk * topk)]
+                dst = [rows_vm.at[npar, pl.ds(k * tb + c0, chunk)] for k in range(topk)]
+                src = [
+                    rows_vm.at[parity, pl.ds(k * tb + c0, chunk)] for k in range(topk)
+                ]
+                for u in range(chunk):
+                    # Alternate the two DMA queues by slot: one in-order queue
+                    # retires these row descriptors at about half the rate two
+                    # do. Both signal the one semaphore the step waits on,
+                    # which counts bytes, not descriptors.
                     for k in range(topk):
-                        start_row(nxt, npar, i, k)
-                    reduce_token(base, parity, i)
+                        pltpu.make_async_copy(
+                            arr_hbm.at[nxt_pos[u * topk + k]],
+                            dst[k].at[u],
+                            row_sems.at[npar],
+                        ).start(priority=k % 2)
+                    acc = None
+                    for k in range(topk):
+                        term = src[k][u].astype(jnp.float32) * coef[u * topk + k]
+                        acc = term if acc is None else acc + term
+                    tile_vm[pl.ds(u * lane_blocks, lane_blocks)] = acc
+                # The sum ran in the arrival row's layout, [lane blocks, 128]
+                # per token; the output wants [tokens, hidden]. A load strided
+                # by a token's row count picks one lane block of `sub` tokens.
+                for j in range(lane_blocks):
+                    parts = [
+                        tile_vm[
+                            pl.ds(h * sub * lane_blocks + j, sub, stride=lane_blocks)
+                        ]
+                        for h in range(chunk // sub)
+                    ]
+                    out_vm[parity, pl.ds(c0, chunk), pl.ds(j * lanes, lanes)] = (
+                        jnp.concatenate(parts, axis=0).astype(out_dtype)
+                    )
                 return carry
 
-            lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
-            for g in range(groups):
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
-                )
+            lax.fori_loop(0, tb // chunk, one_chunk, jnp.int32(0))
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
 
-        def step_pair(pair, carry):
+        def step_round(r, carry):
             for parity in range(COMBINE_PARITIES):
-                one_step(pair * COMBINE_PARITIES + parity, parity)
+                one_step(r * COMBINE_PARITIES + parity, parity)
             return carry
 
         for p in range(COMBINE_LEAD):
             for i in range(tb):
                 for k in range(topk):
-                    start_row(p * tb, p, i, k)
-        lax.fori_loop(0, steps // COMBINE_PARITIES, step_pair, jnp.int32(0))
+                    pltpu.make_async_copy(
+                        arr_hbm.at[pos_sm[(p * tb + i) * topk + k]],
+                        rows_vm.at[p, k * tb + i],
+                        row_sems.at[p],
+                    ).start(priority=k % 2)
+        lax.fori_loop(0, steps // COMBINE_PARITIES, step_round, jnp.int32(0))
         # The last COMBINE_LEAD steps re-start the final step's rows into the
         # buffers the loop no longer reads; drain them, and the stores.
         for p in range(COMBINE_LEAD):
@@ -2923,7 +2936,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 pltpu.VMEM(
                     (COMBINE_PARITIES, topk * tb, lane_blocks, lanes), wire_dtype
                 ),
-                pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
+                pltpu.VMEM((chunk * lane_blocks, lanes), jnp.float32),
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
