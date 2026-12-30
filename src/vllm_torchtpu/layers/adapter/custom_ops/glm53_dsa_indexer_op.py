@@ -44,6 +44,7 @@ from jax.sharding import Mesh, PartitionSpec
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
+from vllm_torchtpu.kernels.collectives import small_all_gather
 from vllm_torchtpu.kernels.glm53_dsa import key_write, kpool, pool_sort, selection
 from vllm_torchtpu.kernels.glm53_dsa.query_quant import quantize_query_weights
 from vllm_torchtpu.kernels.index_selection.fp8.cache import (
@@ -463,7 +464,14 @@ def glm53_dsa_indexer_select(
     # selects all of them either way, and a conditional would wall the scorer
     # and the SparseCore top-k off from the attention work that can overlap them.
     packed = sparse_packed()
-    if sharded:
+    small = small_all_gather.supported(row_shards, local, selected, packed.dtype)
+    if sharded and use_kernels and not scorer_interpret and small:
+        # Decode rows: one direct round instead of XLA's (n - 1)-step ring.
+        gather = small_all_gather.all_gather_call(
+            row_axis, row_shards, local, selected, packed.dtype
+        )
+        packed = gather(packed).reshape(row_shards * local, selected)
+    elif sharded:
         packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
     rows = kpool.expand_packed_pools(packed, pos, kpool=kp, width=width)
     # Sparse MLA needs at least one key per row; padding rows read token 0.
