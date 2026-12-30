@@ -17,7 +17,9 @@
 layout (in xprof traces on a v6e, XLA prefetched such an operand while
 earlier ops ran); token blocks reuse it.
 `streamed_dense_matmul` is for a weight too large for VMEM (an lm_head): the
-tokens stay whole in VMEM and the weight streams through in row blocks. The
+tokens come in blocks of up to 512, and the weight streams through in row
+blocks once per token block. Each kernel shrinks its blocks until its
+buffers fit its VMEM limit, and raises when the smallest blocks don't. The
 product accumulates in f32 and is cast once to the output dtype (f32 for a
 router's logits). `dense_matmul` can add a bf16 `addend` to its bf16 result,
 as a separate bf16 add would: a latent MoE's up projection adds the shared
@@ -27,6 +29,7 @@ expert's output before their one all-reduce.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -41,6 +44,71 @@ _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 # `pltpu.get_tpu_info`.
 _LANES = 128
 _SUBLANES = 8
+
+
+def _fit(block: int, step: int, fits: Callable[[int], bool]) -> int:
+    """`block`, or the largest multiple of `step` at most half of it, and so
+    on down to `step`, the first that `fits`."""
+    while not fits(block) and block > step:
+        block = max(step, block // 2 // step * step)
+    return block
+
+
+def dense_block(
+    num_tokens: int,
+    k: int,
+    n: int,
+    out_bytes: int,
+    with_addend: bool,
+    block_tokens: int,
+    vmem_capacity: int,
+) -> int:
+    """`dense_matmul`'s tokens per grid step: the weight, double-buffered
+    token, output and addend blocks, and the f32 product within the kernel's
+    VMEM limit (3/8 of the chip's)."""
+    limit = vmem_capacity * 3 // 8
+    per_token = 2 * (2 * k + n * out_bytes + (2 * n if with_addend else 0)) + 4 * n
+
+    def need(block: int) -> int:
+        return 2 * n * k + block * per_token
+
+    block = _fit(min(block_tokens, num_tokens), _SUBLANES, lambda b: need(b) <= limit)
+    if need(block) > limit:
+        raise NotImplementedError(
+            f"dense_matmul needs {need(block) / 2**20:.1f} MiB of VMEM at "
+            f"{block} tokens per block, above its {limit / 2**20:.0f} MiB limit"
+        )
+    return block
+
+
+def streamed_blocks(
+    num_tokens: int,
+    k: int,
+    n: int,
+    out_bytes: int,
+    block_tokens: int,
+    block_rows: int,
+    vmem_capacity: int,
+) -> tuple[int, int]:
+    """`streamed_dense_matmul`'s `(tokens, rows)` per grid step: the
+    double-buffered token, weight and output blocks and the f32 product
+    within the kernel's VMEM limit (half the chip's). The weight rows shrink
+    first: fewer tokens per block read the weight more often."""
+    limit = vmem_capacity // 2
+
+    def need(tokens: int, rows: int) -> int:
+        return 4 * tokens * k + 4 * rows * k + tokens * rows * (2 * out_bytes + 4)
+
+    tokens, rows = min(block_tokens, num_tokens), min(block_rows, n)
+    rows = _fit(rows, _LANES, lambda r: need(tokens, r) <= limit)
+    tokens = _fit(tokens, _SUBLANES, lambda t: need(t, rows) <= limit)
+    if need(tokens, rows) > limit:
+        raise NotImplementedError(
+            f"streamed_dense_matmul needs {need(tokens, rows) / 2**20:.1f} MiB "
+            f"of VMEM at {tokens} tokens and {rows} weight rows per block, above "
+            f"its {limit / 2**20:.0f} MiB limit"
+        )
+    return tokens, rows
 
 
 def _kernel(x_ref, w_ref, *refs):
@@ -74,7 +142,8 @@ def dense_matmul(
         addend: `[T, N]` bf16, added to the bf16 product. Needs a bf16
             `out_dtype`.
         out_dtype: The output dtype.
-        block_tokens: tokens per grid step.
+        block_tokens: tokens per grid step at most (`dense_block`), a
+            multiple of 8.
 
     Returns:
         `[T, N]` in `out_dtype`.
@@ -83,6 +152,7 @@ def dense_matmul(
     n = w.shape[0]
     assert x.dtype == w.dtype == jnp.bfloat16, (x.dtype, w.dtype)
     assert w.shape == (n, k), (w.shape, k)
+    assert block_tokens % _SUBLANES == 0, block_tokens
     if addend is not None:
         assert addend.shape == (num_tokens, n), (addend.shape, num_tokens, n)
         assert addend.dtype == out_dtype == jnp.bfloat16, (addend.dtype, out_dtype)
@@ -93,7 +163,15 @@ def dense_matmul(
             f"dense_matmul keeps its weight in VMEM: {weight_bytes / 2**20:.1f} MiB "
             f"exceed a quarter of the chip's {vmem_capacity / 2**20:.0f} MiB"
         )
-    block = min(block_tokens, num_tokens)
+    block = dense_block(
+        num_tokens,
+        k,
+        n,
+        jnp.dtype(out_dtype).itemsize,
+        addend is not None,
+        block_tokens,
+        vmem_capacity,
+    )
     rows = pl.BlockSpec((block, n), lambda i: (i, 0))
     in_specs = [
         pl.BlockSpec((block, k), lambda i: (i, 0)),
@@ -139,8 +217,9 @@ def streamed_dense_matmul(
         x: `[T, K]` bf16 (a decode or sampling batch is one token block).
         w: `[N, K]` bf16.
         out_dtype: The output dtype.
-        block_tokens: tokens per block, a multiple of 8.
-        block_rows: weight rows per grid step, a multiple of 128.
+        block_tokens: tokens per block at most (`streamed_blocks`), a
+            multiple of 8.
+        block_rows: weight rows per grid step at most, a multiple of 128.
 
     Returns:
         `[T, N]` in `out_dtype`.
@@ -150,7 +229,16 @@ def streamed_dense_matmul(
     assert x.dtype == w.dtype == jnp.bfloat16, (x.dtype, w.dtype)
     assert w.shape == (n, k), (w.shape, k)
     assert block_tokens % _SUBLANES == 0 and block_rows % _LANES == 0
-    tokens, rows = min(block_tokens, num_tokens), min(block_rows, n)
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    tokens, rows = streamed_blocks(
+        num_tokens,
+        k,
+        n,
+        jnp.dtype(out_dtype).itemsize,
+        block_tokens,
+        block_rows,
+        vmem_capacity,
+    )
     token_blocks = pl.cdiv(num_tokens, tokens)
     out_shape = jax.ShapeDtypeStruct((num_tokens, n), out_dtype)
     return pl.pallas_call(
@@ -170,8 +258,8 @@ def streamed_dense_matmul(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
             # Double-buffered token, weight and output blocks: 23 MiB at
-            # K = 3072 with f32 output.
-            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes // 2,
+            # K = 3072 with f32 output (`streamed_blocks`).
+            vmem_limit_bytes=vmem_capacity // 2,
         ),
         name="streamed_dense_matmul",
     )(x, w)
