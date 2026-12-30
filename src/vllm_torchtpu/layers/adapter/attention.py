@@ -58,6 +58,7 @@ from vllm_torchtpu.block_major_pool import (
 from vllm_torchtpu.distributed.dcp import (
     dcp_group_spans_kv_heads,
     get_or_create_dcp_mesh,
+    get_or_create_kv_replica_cp_group,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
@@ -111,6 +112,10 @@ from vllm_torchtpu.layers.core.attention_interface import (
     uses_seq_along_lane_kv_page,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.cp_global_kv import (
+    CPGlobalKVConfig,
+    resolve_cp_global_kv_size,
+)
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
 from vllm_torchtpu.logger import init_logger
@@ -1119,9 +1124,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # streaming kernel.
         self._pcp_streaming = False
         # DCP (Decode Context Parallelism) state. Populated by initialize_kernel()
-        # when decode_context_parallel_size > 1.
+        # when decode_context_parallel_size > 1 or per-layer CP global-KV decode
+        # is enabled for replicated global KV heads.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        self.dcp_group: Any | None = None
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1562,6 +1569,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
             dcp_world_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
+            dcp_group=self.dcp_group,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
         )
@@ -1805,6 +1813,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                self.dcp_group = dcp_group
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
@@ -1818,6 +1827,69 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     decode_query_size=self.decode_query_size,
                 )
             return
+
+        if (
+            envs.TPU_CP_GLOBAL_KV_DECODE
+            and parallel_config is not None
+            and vllm_config is not None
+            and not self.kv_replicated_over_dcp
+            and self.use_causal_mask
+        ):
+            model_config = getattr(vllm_config, "model_config", None)
+            hf_text = getattr(model_config, "hf_text_config", None)
+            total_kv_heads = getattr(hf_text, "num_global_key_value_heads", None)
+            if total_kv_heads is None and model_config is not None:
+                get_total = getattr(model_config, "get_total_num_kv_heads", None)
+                total_kv_heads = get_total() if callable(get_total) else None
+            max_model_len = getattr(model_config, "max_model_len", None)
+            tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1))
+            cp_kv_size = (
+                resolve_cp_global_kv_size(
+                    int(total_kv_heads),
+                    tp_size,
+                    sliding_window=self.sliding_window,
+                    max_seq_len=max_model_len,
+                    config=CPGlobalKVConfig(
+                        enabled=True,
+                        min_seq_len=envs.TPU_CP_GLOBAL_KV_MIN_SEQ_LEN,
+                    ),
+                )
+                if total_kv_heads is not None
+                else 1
+            )
+            if cp_kv_size > 1:
+                if self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE and (
+                    not isinstance(self, PallasBatchedRPAAttentionBackendImpl)
+                    or self.head_size == 64
+                ):
+                    logger.warning_once(
+                        "TPU_CP_GLOBAL_KV_DECODE skipped for HND layout on "
+                        "%s with head_size=%d; staying on replicated KV path.",
+                        type(self).__name__,
+                        self.head_size,
+                    )
+                else:
+                    cp_group = get_or_create_kv_replica_cp_group(cp_kv_size)
+                    if cp_group is not None:
+                        self.dcp_world_size = int(cp_group.world_size)
+                        self.dcp_rank = int(cp_group.rank_in_group)
+                        self.dcp_group = cp_group
+                        (
+                            self.rpa_dcp_cache_kernel,
+                            self.rpa_dcp_new_kernel,
+                        ) = _build_dcp_kernels(
+                            sliding_window=self.sliding_window,
+                            sm_scale=self.scale,
+                            logits_soft_cap=self.logits_soft_cap,
+                            q_scale=q_scale,
+                            k_scale=k_scale,
+                            v_scale=v_scale,
+                            cp_group_size=self.dcp_world_size,
+                            cp_rank=self.dcp_rank,
+                            kv_layout=self.kv_layout,
+                            decode_query_size=self.decode_query_size,
+                        )
+                        return
 
         self.rpa_kernel = self._build_rpa_kernel(
             q_scale,

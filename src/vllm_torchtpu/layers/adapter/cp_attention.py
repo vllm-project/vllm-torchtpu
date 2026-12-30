@@ -285,6 +285,7 @@ def forward_with_dcp(
     kv_cache_quantized_dtype,
     dcp_world_size: int,
     dcp_rank: int,
+    dcp_group=None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -298,7 +299,8 @@ def forward_with_dcp(
             directly; no gather/combine needed.
 
     """
-    dcp_group = get_dcp_group()
+    if dcp_group is None:
+        dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
 
