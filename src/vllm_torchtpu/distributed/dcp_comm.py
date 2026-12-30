@@ -305,7 +305,6 @@ def cp_lse_packed_a2a(
     *,
     prebuilt_op: Any | None = None,
     max_tokens: int = _PACKED_A2A_MAX_TOKENS,
-    rs_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-exchange packed all_to_all GQA DCP merge via a prebuilt jax_op.
 
@@ -315,9 +314,8 @@ def cp_lse_packed_a2a(
     ``shape_variants.can_branch_on_token_count()`` before comparing
     ``output.shape[0] <= max_tokens`` so auxiliary compiles outside backbone
     warmup emit no token-count guards, while backbone warmup splits traces at
-    ``max_tokens`` and falls back cleanly to ``cp_lse_ag_out_rs`` (forwarding
-    ``rs_dtype``) on larger buckets, missing ``prebuilt_op``, or unsupported
-    dtypes.
+    ``max_tokens`` and falls back cleanly to ``cp_lse_ag_out_rs`` on larger
+    buckets, missing ``prebuilt_op``, or unsupported dtypes.
     """
     if group is None or int(group.world_size) == 1:
         return output, lse
@@ -326,16 +324,16 @@ def cp_lse_packed_a2a(
         f"and {tuple(lse.shape)}"
     )
     if prebuilt_op is None:
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
 
     if not (
         shape_variants.can_branch_on_token_count() and output.shape[0] <= max_tokens
     ):
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
     if not (
         lse.dtype == output.dtype
         or (lse.dtype == torch.float32 and output.dtype == torch.bfloat16)
     ):
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
 
     return prebuilt_op(output.contiguous(), lse.contiguous())
