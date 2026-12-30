@@ -224,21 +224,22 @@ def test_multi_tile_rows_match_single_tiles(tokens):
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
-@pytest.mark.parametrize("tokens", [48, 256])
+@pytest.mark.parametrize(
+    "tokens, row, early_prep", [(48, 27, True), (256, 131, True), (2048, 3, False)]
+)
 @pytest.mark.parametrize("poisoned", [0, 1, 2, 3])  # x, residual, post, comb
-def test_nonfinite_token_stays_in_its_own_row(tokens, poisoned):
+def test_nonfinite_token_stays_in_its_own_row(tokens, row, early_prep, poisoned):
     # The mix contracts over a group of tokens on the MXU. One token's NaN
     # must stay its own and leave every other row bitwise unchanged.
     args = _inputs(tokens)
     layout = {
         "unpadded_gates": True,
         "gate_input_mode": mhc.GateInputMode.HBM,
-        "early_prep": True,
+        "early_prep": early_prep,
         "fused_gates": True,
     }
     run = jax.jit(lambda *a: _layers(layout, *a))
     clean = run(*args)
-    row = tokens // 2 + 3
     args = list(args)
     args[poisoned] = args[poisoned].at[row].set(jnp.nan)
     got = run(*args)

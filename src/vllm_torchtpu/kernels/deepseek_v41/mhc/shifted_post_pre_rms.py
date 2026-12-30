@@ -250,9 +250,12 @@ def shifted_post_pre_rms(
                 ..., :tile
             ]
 
-        def prepare(tile_index, slot):
+        def prepare(tile_index, slot, lost=None):
             # Map tokens to block diagonals; accumulate BF16 parts low to high.
+            # lost [1, tile]: tokens whose rows all become NaN.
             post_tile = load_gate(por, tile_index)
+            if lost is not None:
+                post_tile = jnp.where(lost, jnp.nan, post_tile)
             comb_tile = load_gate(cr, tile_index)
             for ri in range(tile // group):
                 # Select, not multiply: a nonfinite gate times an off-diagonal
@@ -346,15 +349,6 @@ def shifted_post_pre_rms(
 
         def run_tile(tile_index, xr, rr, yr, vr):
             previous_projected = projection_buf[...]
-
-            if not early_prep:
-
-                @pl.when(tile_index == 0)
-                def wait_gates():
-                    for copy in copies:
-                        copy.wait()
-                    prepare(0, 0)
-
             pre_tile = load_gate(pr, tile_index)
             slot = tile_index % 2
             for ri in range(tile // group):
@@ -371,26 +365,14 @@ def shifted_post_pre_rms(
                 for ec in range(d // columns):
                     cs = pl.ds(ec * columns, columns)
                     a = acts[:, cs]
-                    # The dot contracts over every token of the group, so a
-                    # nonfinite input would reach the other tokens' rows
-                    # through their zero coefficients (0 * NaN). Feed it zeros
-                    # and keep the element nonfinite in its own token's rows.
-                    finite = jnp.abs(a) <= jnp.asarray(jnp.finfo(a.dtype).max, a.dtype)
-                    own = functools.reduce(
-                        jnp.logical_and,
-                        [finite[s * group : (s + 1) * group] for s in range(m + 1)],
-                    )
                     rhs = jnp.pad(
-                        jnp.concatenate([jnp.where(finite, a, 0)] * parts, axis=0),
+                        jnp.concatenate([a] * parts, axis=0),
                         ((0, -parts * (m + 1) * group % 256), (0, 0)),
                     )
                     result = jax.lax.dot(
                         c, rhs, preferred_element_type=jnp.float32
                     ).astype(jnp.bfloat16)
-                    mixed = [
-                        jnp.where(own, result[j * group : (j + 1) * group, :], jnp.nan)
-                        for j in range(m)
-                    ]
+                    mixed = [result[j * group : (j + 1) * group, :] for j in range(m)]
                     for j in range(m):
                         yr[r, pl.ds(j * d + ec * columns, columns)] = mixed[j]
                     terms = []
@@ -463,20 +445,59 @@ def shifted_post_pre_rms(
                 projected = part if projected is None else projected + part
             return projected
 
-        for index in range(input_buffers):
-            for copy in input_copies(index):
-                copy.start()
-            if index == 0:
-                for copy in weight_copies:
+        def start_copies():
+            for index in range(input_buffers):
+                for copy in input_copies(index):
                     copy.start()
+                if index == 0:
+                    for copy in weight_copies:
+                        copy.start()
+
+        start_copies()
         if early_prep:
             for copy in copies:
                 copy.wait()
             prepare(0, 0)
 
-        def body(tile_index, unused):
+        def confine_nonfinite(tile_index):
+            """Zero the tile's tokens that hold a nonfinite activation, and make
+            their coefficients NaN instead: only their own rows stay nonfinite."""
+            slot = tile_index % input_buffers
+            inputs = ((input_x.at[slot], d), (input_residual.at[slot], width))
+            largest = jnp.finfo(jnp.bfloat16).max
+            lost = jnp.zeros((tile, 1), jnp.float32)
+
+            def block(c):
+                return pl.ds(pl.multiple_of(c * columns, columns), columns)
+
+            for ref, size in inputs:
+
+                def find(c, lost, ref=ref):
+                    bad = jnp.where(jnp.abs(ref[:, block(c)]) <= largest, 0.0, 1.0)
+                    return jnp.maximum(lost, jnp.max(bad, axis=1, keepdims=True))
+
+                lost = jax.lax.fori_loop(0, size // columns, find, lost)
+            for ref, size in inputs:
+
+                def clear(c, unused, ref=ref):
+                    ref[:, block(c)] = jnp.where(lost > 0, 0, ref[:, block(c)])
+                    return unused
+
+                jax.lax.fori_loop(0, size // columns, clear, None)
+            prepare(tile_index, tile_index % 2, lost=lost.T > 0)
+
+        def body(tile_index, attempt):
             for copy in input_copies(tile_index):
                 copy.wait()
+            if not early_prep:
+
+                @pl.when(tile_index == 0)
+                def wait_gates():
+                    for copy in copies:
+                        copy.wait()
+                    prepare(0, 0)
+
+            pl.when(attempt > 0)(lambda: confine_nonfinite(tile_index))
             if num_tiles > output_buffers:
 
                 @pl.when(tile_index >= output_buffers)
@@ -503,7 +524,7 @@ def shifted_post_pre_rms(
                     for copy in input_copies(tile_index + input_buffers):
                         copy.start()
 
-            return unused
+            return attempt
 
         if fused_gates:
             # Lane-broadcast the gate parameters ahead of the tiles, not on the
@@ -512,32 +533,59 @@ def shifted_post_pre_rms(
                 copy.wait()
             for param, wide in zip(gate_params, gate_wide, strict=True):
                 wide[...] = jnp.broadcast_to(param[...][:, None], wide.shape)
-        jax.lax.fori_loop(0, num_tiles, body, None)
-        store_projection(projection_buf[...], num_tiles - 1)
-        if not fused_gates:
+
+        def drain():
             for index in range(num_tiles - output_buffers, num_tiles):
                 for copy in output_copies(index):
                     copy.wait()
-            return
-        block = _gate_block(gate_tokens)
-        scale_value, base_value = (
-            jnp.concatenate([wide[...]] * (block // 128), axis=1) for wide in gate_wide
-        )
-        for start in range(0, gate_tokens, block):
-            values = _gate_values(
-                mh[:, pl.ds(start, block)],
-                sh[:, pl.ds(start, block)],
-                scale_value,
-                base_value,
-                **gate_constants,
+
+        def emit_gates():
+            block = _gate_block(gate_tokens)
+            scale_value, base_value = (
+                jnp.concatenate([wide[...]] * (block // 128), axis=1)
+                for wide in gate_wide
             )
-            for output, value in zip(gate_outputs, values, strict=True):
-                output[..., pl.ds(start, min(block, gate_width))] = value[
-                    ..., : min(block, gate_width)
-                ]
-        for index in range(num_tiles - output_buffers, num_tiles):
-            for copy in output_copies(index):
-                copy.wait()
+            for start in range(0, gate_tokens, block):
+                values = _gate_values(
+                    mh[:, pl.ds(start, block)],
+                    sh[:, pl.ds(start, block)],
+                    scale_value,
+                    base_value,
+                    **gate_constants,
+                )
+                for output, value in zip(gate_outputs, values, strict=True):
+                    output[..., pl.ds(start, min(block, gate_width))] = value[
+                        ..., : min(block, gate_width)
+                    ]
+
+        # The mix contracts over every token of a group, so a nonfinite activation
+        # reaches the other tokens' rows through their zero coefficients
+        # (0 * NaN), and their square sums with them. A call that finds such a sum
+        # runs its tiles once more, that token confined. Guarding every element in
+        # the mix instead takes 95.8 us, not 80.5 (v7, 2,048 rows); a second copy
+        # of the mix for the rerun, 83.8.
+        def run(state):
+            attempt, _ = state
+            jax.lax.fori_loop(0, num_tiles, body, attempt)
+            store_projection(projection_buf[...], num_tiles - 1)
+            if fused_gates:
+                emit_gates()
+            # Bits, not a comparison: NaN compares false.
+            bits = jax.lax.bitcast_convert_type(sh[...], jnp.int32) & 0x7FFFFFFF
+            again = jnp.logical_and(attempt == 0, jnp.max(bits) >= 0x7F800000)
+
+            @pl.when(again)
+            def restart():
+                drain()
+                if not early_prep:
+                    for copy in copies:
+                        copy.start()
+                start_copies()
+
+            return attempt + 1, again
+
+        jax.lax.while_loop(lambda state: state[1], run, (jnp.int32(0), jnp.bool_(True)))
+        drain()
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
