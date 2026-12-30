@@ -24,22 +24,28 @@ vLLM's TPU path does.
 The weights are whole VMEM operands in vLLM's `[out, in]` layout: in xprof
 traces on a v6e, XLA prefetched them while the attention kernels ran. In the
 `[T, H, L]` attention output each 32-bit sublane holds a pair of heads (the
-low half
-head `2p`, the high half head `2p + 1`). The kernel reads a pair as bf16
-rows interleaved by head, multiplies them by both heads' `W_UV` and keeps
-each head's rows: the bf16 rounding of `v` then packs the pair back into
-32-bit words, from which each head's `v` is exact in f32. This costs a
+low half head `2p`, the high half head `2p + 1`). The kernel reads a pair as
+bf16 rows interleaved by head, multiplies them by both heads' `W_UV` and
+keeps each head's rows: the bf16 rounding of `v` then packs the pair back
+into 32-bit words, from which each head's `v` is exact in f32. This costs a
 second `W_UV` matmul per pair but no conversion of the inputs.
 
 For decode-sized steps, `mla_gated_output_all_reduce_shard` runs the TP
 all-reduce in the same kernel (`all_reduce.produce_all_reduce_shard`): the
 two-shot's barrier overlaps the output's computation, and the output goes
-to the other chips straight from VMEM.
+to the other chips straight from VMEM. For longer steps,
+`mla_gated_output_reduce_scatter_shard` runs the ring reduce-scatter of
+sequence parallelism in the kernel, computing each ring step's rows while
+the previous step's sums cross the links.
+
+Each entry point admits a shape only when its VMEM operands, buffers and
+f32 products fit its VMEM limit, and raises NotImplementedError otherwise.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -78,11 +84,16 @@ def _kernel(
     _project(y_buf, w_o, out_ref)
 
 
-def _gated_values(attn_ref, x_ref, w_uv, w_gate, y_buf):
+def _gated_values(attn_ref, x_ref, w_uv, w_gate, y_buf, *, interpret=False):
     """`y = v * sigmoid(x @ W_gate.T)` of a token block into `y_buf`."""
     heads, _, v_dim = w_uv.shape
     gate = _dot_nt(x_ref[...], w_gate[...]).astype(jnp.bfloat16)
-    attn_words = attn_ref.bitcast(jnp.uint32)  # [bt, H / 2, L]
+    if interpret:
+        # The interpreter can't index a bitcast ref. A bitcast of the loaded
+        # block packs the same head pairs into each word.
+        attn_words = pltpu.bitcast(attn_ref[...], jnp.uint32)
+    else:
+        attn_words = attn_ref.bitcast(jnp.uint32)  # [bt, H / 2, L]
     for pair in range(heads // 2):
         # Row 2t is token t's head 2p, row 2t + 1 its head 2p + 1.
         rows = pltpu.bitcast(attn_words[:, pair, :], jnp.bfloat16)
@@ -105,6 +116,38 @@ def _project(y_buf, w_o, out_ref):
     out_ref[...] = _dot_nt(y_buf[...], w_o[...]).astype(jnp.bfloat16)
 
 
+def _token_bytes(heads: int, latent: int, hidden: int, v_dim: int) -> tuple[int, int]:
+    """VMEM per token: (the attention output and hidden states in, the
+    output out), and (the gated values in bf16 with the gate and output
+    projections' f32 products)."""
+    io = (heads * latent + 2 * hidden) * 2
+    work = heads * v_dim * 2 + (heads * v_dim + hidden) * 4
+    return io, work
+
+
+def output_block(
+    num_tokens: int,
+    heads: int,
+    latent: int,
+    hidden: int,
+    v_dim: int,
+    *,
+    block_tokens: int,
+    vmem_capacity: int,
+) -> int | None:
+    """Tokens per grid step of `mla_gated_output`: `block_tokens`, halved
+    while the weights, the double-buffered blocks and their work buffers
+    don't fit its VMEM limit (3/8 of `vmem_capacity`); None if 8 don't."""
+    weights = (heads * latent * v_dim + 2 * heads * v_dim * hidden) * 2
+    io, work = _token_bytes(heads, latent, hidden, v_dim)
+    block = min(block_tokens, num_tokens)
+    while weights + block * (2 * io + work) > vmem_capacity * 3 // 8:
+        if block <= _SUBLANES:
+            return None
+        block = max(_SUBLANES, block // 2 // _SUBLANES * _SUBLANES)
+    return block
+
+
 def _check(attn, x, w_uv, w_gate, w_o) -> None:
     num_tokens, heads, latent = attn.shape
     hidden = x.shape[1]
@@ -123,7 +166,7 @@ def _check(attn, x, w_uv, w_gate, w_o) -> None:
         raise NotImplementedError(
             f"mla_gated_output takes a multiple of {_SUBLANES} tokens, got {num_tokens}"
         )
-    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    vmem_capacity = all_reduce.chip_vmem_bytes()
     weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
     if weight_bytes > vmem_capacity // 4:
         raise NotImplementedError(
@@ -164,7 +207,8 @@ def mla_gated_output(
         w_uv: `[H, L, V]` bf16 value up-projection.
         w_gate: `[H * V, D]` bf16 gate projection (this chip's heads).
         w_o: `[D, H * V]` bf16 output projection (this chip's heads).
-        block_tokens: tokens per grid step, a multiple of 8.
+        block_tokens: tokens per grid step, a multiple of 8; halved until
+            the blocks fit the VMEM limit (`output_block`).
 
     Returns:
         `[T, D]` bf16, before the all-reduce over the heads' chips.
@@ -175,8 +219,21 @@ def mla_gated_output(
     num_tokens, heads, latent = attn.shape
     hidden = x.shape[1]
     v_dim = w_uv.shape[2]
-    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    block = min(block_tokens, num_tokens)
+    vmem_capacity = all_reduce.chip_vmem_bytes()
+    block = output_block(
+        num_tokens,
+        heads,
+        latent,
+        hidden,
+        v_dim,
+        block_tokens=block_tokens,
+        vmem_capacity=vmem_capacity,
+    )
+    if block is None:
+        raise NotImplementedError(
+            f"mla_gated_output: 8 tokens of {heads} heads don't fit next to the "
+            f"weights in 3/8 of the chip's {vmem_capacity / 2**20:.0f} MiB"
+        )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     out_shape = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
     cost = _cost(attn, x, weights, out_shape)
@@ -225,8 +282,9 @@ def mla_gated_output_reduce_scatter_shard(
     and the hidden states stay in HBM and each step's rows load while the
     step before computes. `group` ring steps' blocks compute together
     (`all_reduce.produce_reduce_scatter_ring_shard`), by default as many as
-    make about `_PRODUCTION_ROWS` rows. Needs
-    `all_reduce.ring_rows_layout(T, D, n)`.
+    make about `_PRODUCTION_ROWS` rows, fewer while they don't fit half the
+    VMEM. Needs `all_reduce.ring_rows_layout(T, D, n)`; `interpret` runs
+    the Pallas interpreter (CPU tests on 8 host devices).
     """
     weights = (w_uv, w_gate, w_o)
     _check(attn, x, *weights)
@@ -240,6 +298,44 @@ def mla_gated_output_reduce_scatter_shard(
         group = max(1, _PRODUCTION_ROWS // (2 * block))
         while n % group:
             group //= 2
+    vmem_capacity = all_reduce.chip_vmem_bytes()
+    _, work = _token_bytes(heads, latent, hidden, w_uv.shape[2])
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
+
+    def scratch(rows: int) -> list[Any]:
+        return [
+            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+            pltpu.VMEM((rows, hidden), jnp.bfloat16),
+            pltpu.VMEM((rows, hidden), jnp.bfloat16),
+            pltpu.VMEM((rows, heads * w_uv.shape[2]), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((2, 2, rows // block)),
+        ]
+
+    def need(group: int) -> int:
+        rows = 2 * group * block
+        buffers = all_reduce.produce_scatter_vmem_bytes(
+            (attn, x, *weights),
+            (hbm, hbm, vmem, vmem, vmem),
+            out,
+            n,
+            group,
+            scratch(rows),
+        )
+        # The gate and output projections' f32 products of one production.
+        return buffers + rows * (work - heads * w_uv.shape[2] * 2)
+
+    # Fewer ring steps' rows at a time while they don't fit half the VMEM.
+    while group > 1 and need(group) > vmem_capacity // 2:
+        group //= 2
+    if need(group) > vmem_capacity // 2:
+        raise NotImplementedError(
+            f"mla_gated_output_reduce_scatter_shard: {num_tokens} tokens of "
+            f"{heads} heads need {need(group) / 2**20:.1f} MiB of VMEM, over "
+            f"half the chip's {vmem_capacity / 2**20:.0f} MiB"
+        )
     rows = 2 * group * block
 
     def copies(attn_hbm, x_hbm, starts, slot, attn_bufs, x_bufs, sems):
@@ -264,16 +360,16 @@ def mla_gated_output_reduce_scatter_shard(
     ):
         for copy in copies(attn_hbm, x_hbm, starts, slot, (a0, a1), (x0, x1), sems):
             copy.wait()
-        _gated_values((a0, a1)[slot], (x0, x1)[slot], w_uv, w_gate, y_buf)
+        _gated_values(
+            (a0, a1)[slot], (x0, x1)[slot], w_uv, w_gate, y_buf, interpret=interpret
+        )
 
-    def finish(*refs, slot, out):
-        w_o, y_buf = refs[4], refs[9]
+    def finish(
+        attn_hbm, x_hbm, w_uv, w_gate, w_o, a0, a1, x0, x1, y_buf, sems, *, slot, out
+    ):
         _project(y_buf, w_o, out)
 
-    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    out = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
-    limit = None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes // 2
+    limit = None if interpret else vmem_capacity // 2
     return all_reduce.produce_reduce_scatter_ring_shard(
         load,
         prepare,
@@ -288,14 +384,7 @@ def mla_gated_output_reduce_scatter_shard(
         cost_estimate=_cost(attn, x, weights),
         name="mla_gated_output_ring_scatter",
         group=group,
-        scratch_shapes=[
-            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
-            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
-            pltpu.VMEM((rows, hidden), jnp.bfloat16),
-            pltpu.VMEM((rows, hidden), jnp.bfloat16),
-            pltpu.VMEM((rows, heads * w_uv.shape[2]), jnp.bfloat16),
-            pltpu.SemaphoreType.DMA((2, 2, 2 * group)),
-        ],
+        scratch_shapes=scratch(rows),
         vmem_limit_bytes=limit,
         interpret=interpret,
     )
@@ -319,8 +408,24 @@ def mla_gated_output_all_reduce_shard(
     """
     weights = (w_uv, w_gate, w_o)
     _check(attn, x, *weights)
-    num_tokens, heads, _ = attn.shape
-    out = jax.ShapeDtypeStruct((num_tokens, x.shape[1]), jnp.bfloat16)
+    num_tokens, heads, latent = attn.shape
+    hidden = x.shape[1]
+    out = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
+    vmem_capacity = all_reduce.chip_vmem_bytes()
+    io, work = _token_bytes(heads, latent, hidden, w_uv.shape[2])
+    # The weights, the tokens' inputs and output and their work buffers, and
+    # the two-shot's receive buffers (the output's size) and sum (1/n of it).
+    need = (
+        nbytes(*weights)
+        + num_tokens * (io + work)
+        + nbytes(out) * (num_devices + 1) // num_devices
+    )
+    if need > vmem_capacity * 3 // 8:
+        raise NotImplementedError(
+            f"mla_gated_output_all_reduce_shard: {num_tokens} tokens of {heads} "
+            f"heads need {need / 2**20:.1f} MiB of VMEM, over 3/8 of the chip's "
+            f"{vmem_capacity / 2**20:.0f} MiB"
+        )
     return all_reduce.produce_all_reduce_shard(
         _kernel,
         (attn, x, *weights),
@@ -331,5 +436,5 @@ def mla_gated_output_all_reduce_shard(
         cost_estimate=_cost(attn, x, weights),
         name="mla_gated_output_all_reduce_twoshot",
         scratch_shapes=[pltpu.VMEM((num_tokens, heads * w_uv.shape[2]), jnp.bfloat16)],
-        vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 8,
+        vmem_limit_bytes=vmem_capacity * 3 // 8,
     )

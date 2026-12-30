@@ -26,8 +26,8 @@ to bf16, as vLLM's TPU path does.
 The weights are whole VMEM operands in vLLM's `[out, in]` layout: in xprof
 traces on a v6e, XLA prefetched them while earlier ops (the TP all-reduce)
 ran. Later token blocks reuse them. Heads are written two at a time: a pair
-of bf16 rows
-shares one 32-bit sublane, so the kernel packs a pair and stores whole words.
+of bf16 rows shares one 32-bit sublane, so the kernel packs a pair and
+stores whole words.
 `q_pe` can come out zero-padded to an attention kernel's lane width (it
 costs no HBM traffic: a 64-lane bf16 row takes a 128-lane tile anyway).
 
@@ -53,6 +53,46 @@ _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 
 def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
     return lax.dot_general(x, w, _NT, preferred_element_type=jnp.float32)
+
+
+# A tile's rows of 32-bit values, and its lanes.
+_SUBLANES, _LANES = 8, 128
+
+
+def prologue_block(
+    *,
+    hidden: int,
+    q_lora: int,
+    heads: int,
+    nope: int,
+    latent: int,
+    rope_dim: int,
+    q_pe_lanes: int,
+    weight_bytes: int,
+    block_tokens: int,
+    num_tokens: int,
+    vmem_capacity: int,
+) -> int | None:
+    """Tokens per grid step of `mla_prologue`: `block_tokens`, halved while
+    the weights, the double-buffered token blocks in and out (narrow rows
+    take whole 128-lane tiles) and the projections' f32 products don't fit
+    its VMEM limit (half of `vmem_capacity`); None if 8 tokens don't."""
+
+    def lanes(width: int) -> int:
+        return -(-width // _LANES) * _LANES
+
+    io = (
+        _LANES * 4  # the position, an int32 column
+        + hidden * 2
+        + 2 * (q_lora + heads * (latent + lanes(q_pe_lanes)) + latent + lanes(rope_dim))
+    )
+    work = 4 * (latent + rope_dim + q_lora + heads * (nope + rope_dim))
+    block = min(block_tokens, num_tokens)
+    while weight_bytes + block * (2 * io + work) > vmem_capacity // 2:
+        if block <= _SUBLANES:
+            return None
+        block = max(_SUBLANES, block // 2 // _SUBLANES * _SUBLANES)
+    return block
 
 
 def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
@@ -94,9 +134,9 @@ def _kernel(
     # Lane j rotates with inv_freq[j // 2].
     pair_of_lane = lax.broadcasted_iota(jnp.int32, (1, rope_dim), 1) // 2
     inv_freq = jnp.zeros((1, rope_dim), jnp.float32)
-    col = idx_ref[0]
+    layer_col = idx_ref[0]
     for i in range(rope_dim // 2):
-        inv_freq = jnp.where(pair_of_lane == i, inv_freq_ref[i, col], inv_freq)
+        inv_freq = jnp.where(pair_of_lane == i, inv_freq_ref[i, layer_col], inv_freq)
     freqs = pos_ref[...].astype(jnp.float32) * inv_freq
     cos = jnp.cos(freqs).astype(jnp.bfloat16).astype(jnp.float32)
     sin = jnp.sin(freqs).astype(jnp.bfloat16).astype(jnp.float32)
@@ -174,7 +214,8 @@ def mla_prologue(
         indices: `[3]` int32: this layer's column of `inv_freq` and its rows
             of `q_norm_weight` and `kv_norm_weight`.
         eps: RMSNorm epsilon of both norms.
-        block_tokens: tokens per grid step.
+        block_tokens: tokens per grid step; halved until the blocks fit the
+            VMEM limit (`prologue_block`).
         q_pe_lanes: `q_pe`'s last dimension, zeros past `R`; `R` if None.
 
     Returns:
@@ -205,7 +246,25 @@ def mla_prologue(
             f"MiB of weights exceed a quarter of the chip's "
             f"{vmem_capacity / 2**20:.0f} MiB; shard the heads over more chips"
         )
-    block = min(block_tokens, num_tokens)
+    block = prologue_block(
+        hidden=hidden,
+        q_lora=q_lora,
+        heads=heads,
+        nope=nope,
+        latent=latent,
+        rope_dim=rope_dim,
+        q_pe_lanes=q_pe_lanes,
+        weight_bytes=weight_bytes,
+        block_tokens=block_tokens,
+        num_tokens=num_tokens,
+        vmem_capacity=vmem_capacity,
+    )
+    if block is None:
+        raise NotImplementedError(
+            f"mla_prologue: no token block from block_tokens {block_tokens} down "
+            f"to 8 fits next to {weight_bytes / 2**20:.1f} MiB of weights in half "
+            f"the chip's {vmem_capacity / 2**20:.0f} MiB"
+        )
     rows = lambda width: pl.BlockSpec((block, width), lambda i, idx: (i, 0))  # noqa: E731
     heads_rows = lambda width: pl.BlockSpec(  # noqa: E731
         (block, heads, width), lambda i, idx: (i, 0, 0)
