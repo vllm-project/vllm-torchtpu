@@ -181,17 +181,12 @@ def collect(
     return steps
 
 
-def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
-    """Add fnrec_pytest's session rows to `totals`; return how many finished
-    sessions selected no test (a shard the splitter left empty), cleanly: no
-    errors and exit status 0 or 5 (no tests collected), so a shard that broke
-    during collection never counts as an empty one.
-
-    `unfinished_sessions` counts, per file (one per pytest process), the
-    collected rows no session row followed, so a session row in one file can
-    never hide an unfinished session in another.
-    """
+def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> tuple[int, bool]:
+    """Add one pytest.<pid>.jsonl's rows to `totals` (with its unfinished
+    sessions as `unfinished_sessions`); return how many of its sessions finished
+    cleanly having selected no test, and whether any selected a test."""
     empty = collected = finished = 0
+    selected = False
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
@@ -199,6 +194,8 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
             continue
         if not isinstance(row, dict):
             continue
+        if isinstance(row.get("selected"), int) and row["selected"] > 0:
+            selected = True
         if row.get("event") == "collected":
             totals["collected_sessions"] += 1
             collected += 1
@@ -215,7 +212,7 @@ def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> int:
                     totals[key] += row[key]
     if collected > finished:
         totals["unfinished_sessions"] += collected - finished
-    return empty
+    return empty, selected
 
 
 def build_step(
@@ -223,20 +220,14 @@ def build_step(
     paths: RepoPaths,
     outcome: str | None,
 ) -> dict[str, Any]:
-    """One step's row: its functions and its health.
-
-    A pod counts only once one of its processes recorded a function of this
-    repo, and a job only once one of its pods did or its pytest session
-    finished cleanly (no errors, exit status 0 or 5) having selected no test:
-    every pod writes pytest.installed when the recorder is installed, so a
-    directory alone proves nothing. A pod folder that never counts makes the
-    row thin (silent_pods).
-    """
+    """One step's row: its functions and its health. Which pods and jobs
+    count is in .buildkite/README.md ("Building the step → code map")."""
     functions: dict[str, set[str]] = defaultdict(set)
     tests: dict[str, int] = defaultdict(int)
     expected_jobs = 1
     pods_by_job: dict[int, list[str]] = {}
     processes = clean_exits = recorder_errors = recorder_failures = 0
+    missing_recordings = 0
     retries: set[int] = set()
     pod_folders: set[str] = set()
     for job, pods in jobs.items():
@@ -249,11 +240,20 @@ def build_step(
             if pod:
                 pod_folders.add(pod)
             pod_recorded = False
+            # pytest processes that ran tests, and processes with a recording,
+            # by pid: a pytest process with no recording of its own was lost,
+            # most likely to an upload that stopped part-way.
+            tested_pids: set[str] = set()
+            recorded_pids: set[str] = set()
             for path in files:
                 if path.name.startswith("pytest.") and path.suffix == ".jsonl":
-                    job_ran = _read_pytest(path, tests) > 0 or job_ran
+                    empty, selected = _read_pytest(path, tests)
+                    job_ran = empty > 0 or job_ran
+                    if selected:
+                        tested_pids.add(path.name.split(".")[1])
                 if not (path.name.startswith("fn.") and path.suffix == ".txt"):
                     continue
+                recorded_pids.add(path.name.split(".")[-2])
                 proc = read_process(path)
                 processes += 1
                 clean_exits += proc.clean_exit
@@ -267,6 +267,7 @@ def build_step(
                     if repo_path is not None:
                         functions[repo_path].add(qualname)
                         pod_recorded = True
+            missing_recordings += len(tested_pids - recorded_pids)
             if pod_recorded:
                 job_ran = True
                 if pod:
@@ -286,6 +287,7 @@ def build_step(
         "clean_exits": clean_exits,
         "recorder_errors": recorder_errors,
         "recorder_failures": recorder_failures,
+        "missing_recordings": missing_recordings,
         "retries": sorted(retries),
         "tests": dict(tests),
         "files": len(functions),
@@ -302,13 +304,8 @@ def build_step(
 def thin_reasons(
     health: Mapping[str, Any], pods_by_job: Mapping[int, list[str]]
 ) -> list[str]:
-    """Why a step's row is too weak to skip the step on. Empty means healthy.
-
-    A thin row may still say "run", never "skip" (as upstream ci-infra's
-    table builder rules). No rule asks for `#end` in every file: about a
-    quarter of a Nightly's recording files lack it, and in some healthy steps
-    most do, because those processes are killed rather than exiting.
-    """
+    """Why a step's row is too weak to skip the step on; empty means healthy.
+    The rules are in .buildkite/README.md ("Building the step → code map")."""
     reasons = []
     tests = health["tests"]
     if health["outcome"] is None:
@@ -341,6 +338,11 @@ def thin_reasons(
         )
     if health["recorder_errors"]:
         reasons.append(f"the recorder lost {health['recorder_errors']} record(s)")
+    if health["missing_recordings"]:
+        reasons.append(
+            f"{health['missing_recordings']} pytest process(es) that ran tests "
+            "left no recording"
+        )
     if tests.get("unfinished_sessions"):
         reasons.append("a pytest session did not finish")
     if (tests.get("sessions") or tests.get("collected_sessions")) and not tests.get(
@@ -383,15 +385,9 @@ def pr_name(key: str, keys: set[str]) -> str:
 
 
 def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
-    """The map row of the recorded steps (key, build_step row) that stand for
-    one PR step.
-
-    Today there is always one: each `*_pr` step's `if` is the opposite of its
-    `*_nightly` twin's, so no build records both. If one ever does, the row
-    keeps the union of their functions and is always thin; its top-level
-    health sums or unions theirs, with `outcome` "mixed" when they differ,
-    and `by_step` keeps each step's own.
-    """
+    """The row for the recorded steps (key, build_step row) standing for one PR
+    step: the step's own row, or, for several, an always-thin union with each
+    step's health under `by_step`."""
     keys = [key for key, _ in recorded]
     if len(recorded) == 1:
         return {**recorded[0][1], "recorded_as": keys}
@@ -415,7 +411,13 @@ def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     }
     for name in ("pods", "silent_pods", "retries"):
         health[name] = sorted({v for h in healths for v in h[name]})
-    for name in ("processes", "clean_exits", "recorder_errors", "recorder_failures"):
+    for name in (
+        "processes",
+        "clean_exits",
+        "recorder_errors",
+        "recorder_failures",
+        "missing_recordings",
+    ):
         health[name] = sum(h[name] for h in healths)
     health["thin"] = [
         f"{key}: {reason}" for key, row in recorded for reason in row["health"]["thin"]

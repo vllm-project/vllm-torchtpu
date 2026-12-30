@@ -20,6 +20,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -365,6 +366,7 @@ class BuildMapTest(unittest.TestCase):
         for exitstatus in (0, 5):
             with self.subTest(exitstatus=exitstatus):
                 self.download = self.tmp / f"download{exitstatus}"
+                self._n = 0
                 self._check_an_empty_session_counts(exitstatus)
 
     def _check_an_empty_session_counts(self, exitstatus: int) -> None:
@@ -533,6 +535,78 @@ class BuildMapTest(unittest.TestCase):
         row = self._row({step: "passed"}, "integration_a")
         self.assertEqual(row["health"]["retries"], [0, 1])
 
+    def test_a_pytest_process_whose_recording_is_missing_is_thin(self) -> None:
+        # pytest.7.jsonl says process 7 ran tests, but its fn.*.7.txt never
+        # arrived (an upload that stopped part-way); process 1's did.
+        step = "v7x_unit_tests_general_nightly"
+        self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
+        rows = [
+            {"event": "collected", "selected": 2},
+            {"event": "session", "selected": 2, "passed": 2, "exitstatus": 0},
+        ]
+        self._write(
+            step, 0, "\n".join(json.dumps(r) for r in rows), name="pytest.7.jsonl"
+        )
+        row = self._row({step: "passed"}, "unit_tests_general_pr")
+        self.assertEqual(row["health"]["missing_recordings"], 1)
+        self.assertEqual(
+            row["health"]["thin"],
+            ["1 pytest process(es) that ran tests left no recording"],
+        )
+        # With process 7's recording there, the step is healthy.
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "b.py", "g")]),
+            name="fn.host.nonce.7.txt",
+        )
+        self.assertTrue(self._row({step: "passed"}, "unit_tests_general_pr")["healthy"])
+
+    @unittest.skipIf(sys.version_info < (3, 12), "fnrec needs sys.monitoring")
+    def test_a_map_from_real_recorder_output(self) -> None:
+        # Real fnrec.py output, not _process(): if the recorder drops or renames
+        # BUILDKITE_PARALLEL_JOB_COUNT in its header or errors= in #end, this
+        # fails instead of a missing shard or lost records reading healthy.
+        pkg = self.tmp / "pkgsrc" / "fakepkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text(
+            "def entered():\n    return 1\n\n\ndef never_called():\n    return 2\n"
+        )
+        (self.repo / "src/fakepkg").mkdir()
+        step = "v7x_integration_a"
+        out = self.download / "diff_aware_recordings/fnrec" / step / "0"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("FNREC_", "BUILDKITE_")) and k != "PYTEST_PLUGINS"
+        }
+        env.update(
+            PYTHONPATH=os.pathsep.join([str(_DIFF_AWARE), str(pkg.parent)]),
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(out),
+            FNREC_ROOT=str(pkg),
+            BUILDKITE_PARALLEL_JOB="0",
+            BUILDKITE_PARALLEL_JOB_COUNT="2",
+        )
+        subprocess.run(
+            [sys.executable, "-c", "import fnrec, fakepkg\nfakepkg.entered()"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        (record,) = out.glob("fn.*.txt")
+        (end,) = [
+            line for line in record.read_text().splitlines() if line.startswith("#end")
+        ]
+        self.assertIn("errors", self.bm._fields(end.split("\t")[1:]))
+        row = self._row({step: "passed"}, "integration_a")
+        names = row["functions"]["src/fakepkg/__init__.py"]
+        self.assertIn("entered", names)
+        self.assertNotIn("never_called", names)
+        self.assertEqual(row["health"]["jobs_expected"], 2)
+        self.assertEqual(row["health"]["recorder_errors"], 0)
+        self.assertEqual(row["health"]["thin"], ["parallel jobs missing: [1]"])
+
     def test_merged_rows_count_both_steps(self) -> None:
         nightly, pr = "v7x_unit_tests_general_nightly", "v7x_unit_tests_general_pr"
         self._write(nightly, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
@@ -558,7 +632,7 @@ class BuildMapTest(unittest.TestCase):
             pr,
             0,
             json.dumps({"event": "session", "selected": 1, "passed": 1}),
-            name="pytest.2.jsonl",
+            name="pytest.3.jsonl",
         )
         row = self._row({nightly: "passed", pr: "failed"}, "unit_tests_general_pr")
         health = row["health"]
