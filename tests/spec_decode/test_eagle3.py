@@ -4086,15 +4086,30 @@ def test_forward_draft_suspends_target_padding_mask(
     try:
         target_captured = run_moe_paths()
 
-        proposer, run = _forward_draft_harness(monkeypatch)
+        proposer, _ = _forward_draft_harness(monkeypatch)
         proposer.runner._token_padding_state = state
         draft_captured = {}
+
+        def run_draft(step):
+            return proposer._forward_draft(
+                chunk=SimpleNamespace(pcp_draft_layout=None, num_reqs=valid),
+                input_ids=torch.zeros(padded, dtype=torch.int32),
+                positions=torch.zeros(padded, dtype=torch.int32),
+                target_hidden_states=torch.zeros((padded, 1)),
+                step_idx=step,
+                seq_lens_delta=0,
+                num_rejected_np=None,
+                num_tokens_padded=padded,
+                num_valid_tokens=valid,
+            )
 
         class _DraftProgram:
             def __init__(self):
                 self.model = SimpleNamespace(set_skip_topk=lambda _skip: None)
 
             def __call__(self, **kwargs):
+                draft_captured["suspended"] = token_padding.is_padding_mask_suspended()
+                draft_captured["state_is_none"] = token_padding._padding_state is None
                 draft_captured.update(run_moe_paths())
                 return kwargs["hidden_states"]
 
@@ -4105,8 +4120,11 @@ def test_forward_draft_suspends_target_padding_mask(
             proposer._mtp_loop_model = draft_prog
             proposer._mtp_loop_model_warm = True
 
-        run(step_idx)
+        run_draft(step_idx)
 
+        assert draft_captured["suspended"] is True
+        assert draft_captured["state_is_none"] is True
+        assert not token_padding.is_padding_mask_suspended()
         assert token_padding._padding_state is state
         assert torch.equal(draft_captured["routing_moe_weights"], weights)
         assert torch.equal(draft_captured["zero_weights"], weights)
@@ -4135,7 +4153,8 @@ def test_forward_draft_suspends_target_padding_mask(
         proposer.draft_model = failing_prog
         proposer._mtp_loop_model = failing_prog
         with pytest.raises(RuntimeError, match="draft failed"):
-            run(step_idx)
+            run_draft(step_idx)
+        assert not token_padding.is_padding_mask_suspended()
         assert token_padding._padding_state is state
     finally:
         token_padding.set_padding_state(None)
