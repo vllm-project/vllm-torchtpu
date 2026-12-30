@@ -50,6 +50,7 @@ a packed message.
 
 import copy
 import itertools
+import pickle
 import threading
 from array import array
 from collections import OrderedDict
@@ -127,6 +128,22 @@ class PromptIds(array):
 
     def copy(self) -> "TokenIds":
         return TokenIds(self, [])
+
+    def __reduce_ex__(self, protocol):
+        # The executor broadcasts the prompt on the engine loop. array's own
+        # reduce copies the ids into a bytes object first; a PickleBuffer lets
+        # vLLM's MessageQueue copy them once, straight into shared memory
+        # (690k tokens: 0.96 -> 0.11 ms).
+        if protocol < 5:
+            return super().__reduce_ex__(protocol)
+        return _prompt_ids_from_buffer, (pickle.PickleBuffer(self),)
+
+
+def _prompt_ids_from_buffer(buffer: Any) -> PromptIds:
+    # Copied: the buffer can be a slot of the queue's ring, reused later.
+    ids = PromptIds(TYPECODE)
+    ids.frombytes(buffer)
+    return ids
 
 
 class TokenIds(Sequence):
