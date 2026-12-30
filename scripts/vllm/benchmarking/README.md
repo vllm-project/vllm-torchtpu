@@ -576,10 +576,11 @@ nothing and exits `0`.
 `.github/workflows/ubench-eval.yml` provides a standalone request-only entry
 point supporting both manual `workflow_dispatch` runs and PR `issue_comment`
 commands to request an out-of-band uBench evaluation run on TPU hardware. The
-workflow declares `permissions: {}`, uses no checkout, secrets, or third-party
-actions, validates the event payload in an isolated Python script
-(`python3 -I`), writes a "Request Recorded" job summary, and exits within its
-5-minute timeout.
+workflow declares read-only `permissions: { contents: read }`, uses no secrets,
+sparse-checks out `.github/scripts` from the default branch (never PR code) with
+`persist-credentials: false`, validates the event payload with
+`python3 -I .github/scripts/ubench_eval_request.py`, writes a "Request Recorded"
+job summary, and exits within its 5-minute timeout.
 
 ### Trigger modes and inputs
 
@@ -597,21 +598,28 @@ separately by `vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`.
 
 #### PR comment trigger (`issue_comment`, `types: [created]`)
 
-Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'` and restricted to
-commenters with `OWNER`, `MEMBER`, or `COLLABORATOR` repository association.
+Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`. The workflow filters
+commenters by `author_association` (`OWNER`, `MEMBER`, or `COLLABORATOR`); this
+workflow gate is intentionally coarse so the workflow needs no API token or
+write permissions (`MEMBER` includes read-only org members and `COLLABORATOR`
+includes read-only collaborators), and the external uBench poller must enforce
+strict write-access and maintainer authorization before launching any run.
 
-Post a new pull-request comment containing exactly one unquoted, unfenced,
-non-indented command line:
+Post a new pull-request comment whose entire trimmed body matches:
 
 ```text
 /ubench <eval_id> <sha40>
 ```
 
-The workflow rejects bots, outside commenters (`author_association` outside
-`OWNER`/`MEMBER`/`COLLABORATOR`), non-PR issues, edited or deleted comments,
-blockquotes, fenced or CommonMark-indented code blocks, multiple `/ubench`
-lines, invalid `<eval_id>` tokens, non-40-char lowercase SHAs, and re-runs
-(`run_attempt != 1`).
+Both `workflow_dispatch` and `issue_comment` share the same allowlist of
+`<eval_id>` values in `.github/scripts/ubench_eval_request.py`
+(`qwen3_5_35b_a3b_fp8_eval` today; repo-manifest eval IDs such as
+`qwen3.5-35b-fp8-tp4-ep` will be added once the manifest recipe lands after
+#5035). The workflow rejects bots, outside commenters (`author_association`
+outside `OWNER`/`MEMBER`/`COLLABORATOR`), non-PR issues, edited or deleted
+comments, comments with any surrounding text, Markdown quotes, HTML comments,
+code fences, or multiple lines, unallowlisted `<eval_id>` tokens, non-40-char
+lowercase SHAs, and re-runs (`run_attempt != 1`).
 
 ### Repository variables and external poller wire protocol
 

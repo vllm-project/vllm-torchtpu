@@ -11,15 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Contract tests for `.github/workflows/ubench-eval.yml`."""
+"""Contract tests for `.github/workflows/ubench-eval.yml` and its request script."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -27,8 +29,15 @@ import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "ubench-eval.yml"
-_STEP_NAME = "Validate and record request"
+_SCRIPT_PATH = _REPO_ROOT / ".github" / "scripts" / "ubench_eval_request.py"
 
+_SPEC = importlib.util.spec_from_file_location("ubench_eval_request", _SCRIPT_PATH)
+assert _SPEC and _SPEC.loader
+ubench_eval_request = importlib.util.module_from_spec(_SPEC)
+sys.modules["ubench_eval_request"] = ubench_eval_request
+_SPEC.loader.exec_module(ubench_eval_request)
+
+_ALLOWLISTED_EVAL_ID = "qwen3_5_35b_a3b_fp8_eval"
 _VALID_SHA40 = "d692d7ba3bd52ab0be809073392d2886c9010e29"
 _OTHER_SHA40 = "61fafa7d90ce8383854f16c5b4ca84f61395b160"
 
@@ -57,22 +66,12 @@ _GITHUB_ENV_KEYS = (
 )
 
 
-def _load_step_script(step_name: str = _STEP_NAME) -> str:
-    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    step = next(
-        item
-        for item in workflow["jobs"]["ubench-eval"]["steps"]
-        if item.get("name") == step_name
-    )
-    return str(step["run"])
-
-
 def _base_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in _GITHUB_ENV_KEYS}
 
 
 def _make_dispatch_payload(
-    config_id: object = "qwen3_5_35b_a3b_fp8_eval",
+    config_id: object = _ALLOWLISTED_EVAL_ID,
     ref_type: object = "main",
     target_ref: object = "61fafa7",
 ) -> dict[str, Any]:
@@ -88,7 +87,7 @@ def _make_dispatch_payload(
 
 
 def _make_issue_comment_payload(
-    body: object = f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}",
+    body: object = f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}",
     *,
     action: object = "created",
     pr_number: object = 5035,
@@ -132,7 +131,38 @@ def _make_issue_comment_payload(
     }
 
 
-def _run_step(
+def _run_main(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    *,
+    event_name: str,
+    payload: object,
+    run_id: str = "19482710421",
+    run_attempt: str = "1",
+    step_summary: pathlib.Path | None = None,
+) -> tuple[int, str, str]:
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(payload), encoding="utf-8")
+    for key in _GITHUB_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event_name)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_RUN_ID", run_id)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", run_attempt)
+    if step_summary is not None:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
+
+    exit_code = 0
+    try:
+        ubench_eval_request.main()
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else 1
+    captured = capsys.readouterr()
+    return exit_code, captured.out, captured.err
+
+
+def _run_script_subprocess(
     tmp_path: pathlib.Path,
     *,
     event_name: str,
@@ -154,7 +184,7 @@ def _run_step(
     if step_summary is not None:
         env["GITHUB_STEP_SUMMARY"] = str(step_summary)
     return subprocess.run(
-        ["bash", "-c", _load_step_script()],
+        [sys.executable, "-I", str(_SCRIPT_PATH)],
         cwd=cwd or tmp_path,
         env=env,
         capture_output=True,
@@ -175,13 +205,15 @@ def test_ubench_eval_workflow_security_contract() -> None:
     inputs = triggers["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"config_id", "ref_type", "target_ref"}
     assert inputs["config_id"]["type"] == "choice"
-    assert inputs["config_id"]["options"] == ["qwen3_5_35b_a3b_fp8_eval"]
+    assert inputs["config_id"]["options"] == sorted(
+        ubench_eval_request.ALLOWED_EVAL_IDS
+    )
     assert inputs["ref_type"]["type"] == "choice"
     assert inputs["ref_type"]["default"] == "nightly"
     assert inputs["ref_type"]["options"] == ["nightly", "main", "pr"]
     assert inputs["target_ref"]["type"] == "string"
 
-    assert workflow["permissions"] == {}
+    assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in workflow_text
     assert "UBENCH_EVAL_STATUS_BASE_URL" not in workflow_text
     assert "format_ubench_eval_summary" not in workflow_text
@@ -208,16 +240,23 @@ def test_ubench_eval_workflow_security_contract() -> None:
     assert "github.event.comment.author_association" in job_if
     assert "contains(github.event.comment.body, '/ubench')" in job_if
 
-    # Zero third-party actions, zero checkout, zero expression interpolation
-    # inside step scripts or env blocks, and isolated Python execution.
-    assert len(job["steps"]) == 1
-    step = job["steps"][0]
-    assert "uses" not in step
-    assert "env" not in step
-    run_block = step["run"]
-    assert "${{" not in run_block
-    assert "python3 -I" in run_block
-    assert "GITHUB_EVENT_PATH" in run_block
+    # Sparse checkout of default-branch `.github/scripts` only, then isolated
+    # Python execution with zero expression interpolation or env forwarding.
+    assert len(job["steps"]) == 2
+    checkout_step, run_step = job["steps"]
+    assert checkout_step["uses"] == "actions/checkout@v4"
+    assert checkout_step["with"] == {
+        "ref": "${{ github.event.repository.default_branch }}",
+        "sparse-checkout": ".github/scripts",
+        "fetch-depth": 1,
+        "persist-credentials": False,
+    }
+    assert "uses" not in run_step
+    assert "env" not in run_step
+    assert (
+        run_step["run"].strip() == "python3 -I .github/scripts/ubench_eval_request.py"
+    )
+    assert "${{" not in run_step["run"]
 
 
 def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
@@ -245,11 +284,11 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
     dispatch_template = "uBench Eval | config={0} | ref_type={1} | target_ref={2}"
     assert dispatch_template in run_name
     for config_id, ref_type, target_ref in (
-        ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa7"),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", _OTHER_SHA40),
-        ("qwen3_5_35b_a3b_fp8_eval", "nightly", "20261210"),
+        (_ALLOWLISTED_EVAL_ID, "main", "61fafa7"),
+        (_ALLOWLISTED_EVAL_ID, "main", _OTHER_SHA40),
+        (_ALLOWLISTED_EVAL_ID, "nightly", "20261210"),
         ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}"),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}"),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40}"),
     ):
         rendered = dispatch_template.format(config_id, ref_type, target_ref)
         match = _DISPATCH_RUN_NAME_WIRE_PATTERN.match(rendered)
@@ -264,147 +303,113 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
 @pytest.mark.parametrize(
     ("config_id", "ref_type", "target_ref", "expected_rc"),
     [
-        ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa7", 0),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", _OTHER_SHA40, 0),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", _OTHER_SHA40.upper(), 0),
-        ("qwen3_5_35b_a3b_fp8_eval", "nightly", "20261210", 0),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}", 0),
+        (_ALLOWLISTED_EVAL_ID, "main", "61fafa7", 0),
+        (_ALLOWLISTED_EVAL_ID, "main", _OTHER_SHA40, 0),
+        (_ALLOWLISTED_EVAL_ID, "main", _OTHER_SHA40.upper(), 0),
+        (_ALLOWLISTED_EVAL_ID, "nightly", "20261210", 0),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40}", 0),
         ("qwen3.5-35b-fp8-tp4-ep", "main", "61fafa7", 1),
         ("qwen3.5-35b-fp8-tp4-ep", "nightly", "20261210", 1),
         ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}", 1),
         ("qwen3_5_397b_a17b_fp8_disagg_eval", "main", "61fafa7", 1),
         ("not_allowlisted_config", "main", "61fafa7", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", "not-a-hex-sha", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa7\n", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "nightly", "20260230", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "nightly", "2026121", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", "61fafa7", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", "5035@61fafa7", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"0@{_VALID_SHA40}", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"05035@{_VALID_SHA40}", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"-5@{_VALID_SHA40}", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40.upper()}", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}@extra", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "pr", f"5035@{_VALID_SHA40}\n", 1),
-        ("qwen3_5_35b_a3b_fp8_eval", "tag", "v1.0.0", 1),
+        (_ALLOWLISTED_EVAL_ID, "main", "61fafa", 1),
+        (_ALLOWLISTED_EVAL_ID, "main", "not-a-hex-sha", 1),
+        (_ALLOWLISTED_EVAL_ID, "main", "61fafa7\n", 1),
+        (_ALLOWLISTED_EVAL_ID, "nightly", "20260230", 1),
+        (_ALLOWLISTED_EVAL_ID, "nightly", "2026121", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", "61fafa7", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", "5035@61fafa7", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"0@{_VALID_SHA40}", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"05035@{_VALID_SHA40}", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"-5@{_VALID_SHA40}", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40.upper()}", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40}@extra", 1),
+        (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40}\n", 1),
+        (_ALLOWLISTED_EVAL_ID, "tag", "v1.0.0", 1),
     ],
 )
 def test_ubench_eval_workflow_dispatch_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     config_id: str,
     ref_type: str,
     target_ref: str,
     expected_rc: int,
 ) -> None:
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(config_id, ref_type, target_ref),
         run_attempt="2",
     )
-    assert result.returncode == expected_rc, result.stderr
+    assert rc == expected_rc, stderr
 
 
 @pytest.mark.parametrize(
     ("body", "expected_rc"),
     [
-        # Valid single command forms.
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 0),
-        (
-            f"Running eval after latest push:\r\n\r\n"
-            f"> /ubench qwen3.5-35b-fp8-tp4-ep {_OTHER_SHA40}\r\n"
-            f"```text\r\n"
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_OTHER_SHA40}\r\n"
-            f"```\r\n"
-            f"~~~sh\r\n"
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_OTHER_SHA40}\r\n"
-            f"~~~\r\n"
-            f"  /ubench\tqwen3.5-35b-fp8-tp4-ep   {_VALID_SHA40}  \r\n",
-            0,
-        ),
-        (
-            f"```/ubench ignored {_OTHER_SHA40}```\n"
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}",
-            0,
-        ),
-        (
-            f"> ```\n"
-            f"> /ubench qwen3.5-35b-fp8-tp4-ep {_OTHER_SHA40}\n"
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}",
-            0,
-        ),
-        (f"/ubench {'a' * 128} {_VALID_SHA40}", 0),
-        # Missing, quoted, fenced, indented, or smuggled commands.
+        # Exact trimmed single-line command forms.
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 0),
+        (f"  /ubench\t{_ALLOWLISTED_EVAL_ID}   {_VALID_SHA40}  \r\n", 0),
+        (f"\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n", 0),
+        # Surrounding prose, HTML comments, quotes, fences, or multiple lines.
         ("Can someone run /ubench on this PR?", 1),
-        (f"> /ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"  > /ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"```\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n```", 1),
-        (f"~~~\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n~~~", 1),
+        (f"Running eval:\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
+        (f"<!--\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n-->", 1),
+        (f"<!-- /ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40} -->", 1),
+        (f"> quoted\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
+        (f"> /ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
+        (f"```\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n```", 1),
+        (f"~~~\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n~~~", 1),
+        (f"> quoted\u2028/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
         (
-            f"```\n~~~\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n```",
+            f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n"
+            f"/ubench {_ALLOWLISTED_EVAL_ID} {_OTHER_SHA40}",
             1,
         ),
-        (
-            f"````markdown\n```\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n````",
-            1,
-        ),
-        (f"```\n/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"    /ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"\t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f" \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"  \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"   \t/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"> quoted\u2028/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        # Multiple command lines.
-        (
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n"
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_OTHER_SHA40}",
-            1,
-        ),
-        (
-            f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n/ubench",
-            1,
-        ),
-        # Wrong command casing, arity, or whitespace.
-        (f"/UBENCH qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\nThanks!", 1),
+        # Wrong command casing, arity, or non-ASCII whitespace.
+        (f"/UBENCH {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
         ("/ubench", 1),
-        ("/ubench qwen3.5-35b-fp8-tp4-ep", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40} extra", 1),
-        (f"/ubench\u00a0qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        # Invalid eval_id values.
-        (f"/ubench Qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"/ubench -leading-dash {_VALID_SHA40}", 1),
-        (f"/ubench .leading-dot {_VALID_SHA40}", 1),
-        (f"/ubench foo..bar {_VALID_SHA40}", 1),
-        (f"/ubench foo.yaml {_VALID_SHA40}", 1),
-        (f"/ubench foo.yml {_VALID_SHA40}", 1),
-        (f"/ubench {'a' * 129} {_VALID_SHA40}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40} extra", 1),
+        (f"/ubench\u00a0{_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
+        # Unallowlisted or malformed eval_id values.
+        (f"/ubench totally-made-up {_VALID_SHA40}", 1),
+        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
         (f"/ubench $(id) {_VALID_SHA40}", 1),
         (f"/ubench `id` {_VALID_SHA40}", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep;id {_VALID_SHA40}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID};id {_VALID_SHA40}", 1),
         # Invalid SHA40 values.
-        ("/ubench qwen3.5-35b-fp8-tp4-ep 61fafa7", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40[:-1]}", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}a", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40.upper()}", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {'g' * 40}", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40};id", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} 61fafa7", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40[:-1]}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}a", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40.upper()}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {'g' * 40}", 1),
+        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40};id", 1),
     ],
 )
 def test_ubench_eval_workflow_issue_comment_body_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     body: str,
     expected_rc: int,
 ) -> None:
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="issue_comment",
         payload=_make_issue_comment_payload(body=body),
         run_attempt="1",
     )
-    assert result.returncode == expected_rc, result.stderr
-    assert "Traceback" not in result.stderr
+    assert rc == expected_rc, stderr
+    assert "Traceback" not in stderr
 
 
 @pytest.mark.parametrize(
@@ -434,115 +439,132 @@ def test_ubench_eval_workflow_issue_comment_body_validation(
     ],
 )
 def test_ubench_eval_workflow_issue_comment_metadata_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     payload_kwargs: dict[str, Any],
     run_attempt: str,
     expected_error: str,
 ) -> None:
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="issue_comment",
         payload=_make_issue_comment_payload(**payload_kwargs),
         run_attempt=run_attempt,
     )
-    assert result.returncode == 1
-    assert expected_error in result.stderr
-    assert "Traceback" not in result.stderr
+    assert rc == 1
+    assert expected_error in stderr
+    assert "Traceback" not in stderr
 
 
 @pytest.mark.parametrize("bad_run_id", ["", "0", "abc", "12a", "-1", "19482710421\n"])
 def test_ubench_eval_workflow_rejects_invalid_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     bad_run_id: str,
 ) -> None:
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(),
         run_id=bad_run_id,
     )
-    assert result.returncode == 1
-    assert "Invalid GitHub run_id." in result.stderr
+    assert rc == 1
+    assert "Invalid GitHub run_id." in stderr
 
 
 @pytest.mark.parametrize("bad_attempt", ["", "0", "abc", "1a", "-1", "1\n"])
 def test_ubench_eval_workflow_rejects_invalid_run_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     bad_attempt: str,
 ) -> None:
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(),
         run_attempt=bad_attempt,
     )
-    assert result.returncode == 1
-    assert "Invalid GitHub run_attempt." in result.stderr
+    assert rc == 1
+    assert "Invalid GitHub run_attempt." in stderr
 
 
 def test_ubench_eval_workflow_rejects_unsupported_event_and_bad_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
 ) -> None:
-    unsupported = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="pull_request",
         payload=_make_dispatch_payload(),
     )
-    assert unsupported.returncode == 1
-    assert "Unsupported GitHub event." in unsupported.stderr
+    assert rc == 1
+    assert "Unsupported GitHub event." in stderr
 
-    non_object = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=["not", "an", "object"],
     )
-    assert non_object.returncode == 1
-    assert "JSON object" in non_object.stderr
-    assert "Traceback" not in non_object.stderr
+    assert rc == 1
+    assert "JSON object" in stderr
+    assert "Traceback" not in stderr
 
-    missing_inputs = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload={"ref": "refs/heads/main"},
     )
-    assert missing_inputs.returncode == 1
-    assert "Missing workflow_dispatch inputs object." in missing_inputs.stderr
+    assert rc == 1
+    assert "Missing workflow_dispatch inputs object." in stderr
 
     # GitHub API workflow_dispatch payloads may omit ref_type when relying on
     # `default: nightly`.
-    default_ref_type = _run_step(
+    rc, stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload={
             "inputs": {
-                "config_id": "qwen3_5_35b_a3b_fp8_eval",
+                "config_id": _ALLOWLISTED_EVAL_ID,
                 "target_ref": "20261210",
             },
             "ref": "refs/heads/main",
         },
     )
-    assert default_ref_type.returncode == 0, default_ref_type.stderr
-    assert "ref_type=nightly" in default_ref_type.stdout
+    assert rc == 0, stderr
+    assert "ref_type=nightly" in stdout
 
     malformed_path = tmp_path / "broken.json"
     malformed_path.write_text("{not-json", encoding="utf-8")
-    malformed = subprocess.run(
-        ["bash", "-c", _load_step_script()],
-        cwd=tmp_path,
-        env={
-            **_base_env(),
-            "GITHUB_EVENT_NAME": "issue_comment",
-            "GITHUB_EVENT_PATH": str(malformed_path),
-            "GITHUB_RUN_ID": "19482710421",
-            "GITHUB_RUN_ATTEMPT": "1",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert malformed.returncode == 1
-    assert "Failed to read or parse GITHUB_EVENT_PATH JSON." in malformed.stderr
-    assert "Traceback" not in malformed.stderr
+    for key in _GITHUB_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(malformed_path))
+    monkeypatch.setenv("GITHUB_RUN_ID", "19482710421")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    with pytest.raises(SystemExit) as exc:
+        ubench_eval_request.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Failed to read or parse GITHUB_EVENT_PATH JSON." in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
@@ -555,11 +577,11 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
     )
     (tmp_path / "json.py").write_text("raise RuntimeError('boom')", encoding="utf-8")
 
-    valid_nightly = _run_step(
+    valid_nightly = _run_script_subprocess(
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(
-            config_id="qwen3_5_35b_a3b_fp8_eval",
+            config_id=_ALLOWLISTED_EVAL_ID,
             ref_type="nightly",
             target_ref="20261210",
         ),
@@ -570,11 +592,11 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
         valid_nightly.stdout
     )
 
-    invalid_nightly = _run_step(
+    invalid_nightly = _run_script_subprocess(
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(
-            config_id="qwen3_5_35b_a3b_fp8_eval",
+            config_id=_ALLOWLISTED_EVAL_ID,
             ref_type="nightly",
             target_ref="20260230",
         ),
@@ -584,7 +606,7 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
     assert "must be a valid YYYYMMDD calendar date" in invalid_nightly.stderr
     assert "Traceback" not in invalid_nightly.stderr
 
-    valid_comment = _run_step(
+    valid_comment = _run_script_subprocess(
         tmp_path,
         event_name="issue_comment",
         payload=_make_issue_comment_payload(),
@@ -594,51 +616,57 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
 
 
 def test_ubench_eval_workflow_writes_safe_dispatch_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
 ) -> None:
     step_summary = tmp_path / "step_summary.md"
-    result = _run_step(
+    rc, _stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(
-            config_id="qwen3_5_35b_a3b_fp8_eval",
+            config_id=_ALLOWLISTED_EVAL_ID,
             ref_type="nightly",
             target_ref="20261211",
         ),
         run_attempt="2",
         step_summary=step_summary,
     )
-    assert result.returncode == 0, result.stderr
+    assert rc == 0, stderr
     written = step_summary.read_text(encoding="utf-8")
     assert "## uBench Eval Request Recorded" in written
     assert "| Request ID | `gh-run-19482710421-2` |" in written
     assert "| Event | `workflow_dispatch` |" in written
-    assert "| Config | `qwen3_5_35b_a3b_fp8_eval` |" in written
+    assert f"| Config | `{_ALLOWLISTED_EVAL_ID}` |" in written
     assert "| Ref Type | `nightly` |" in written
     assert "| Target Ref | `20261211` |" in written
 
     pr_summary = tmp_path / "pr_dispatch_summary.md"
-    pr_result = _run_step(
+    pr_rc, _pr_stdout, pr_stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="workflow_dispatch",
         payload=_make_dispatch_payload(
-            config_id="qwen3_5_35b_a3b_fp8_eval",
+            config_id=_ALLOWLISTED_EVAL_ID,
             ref_type="pr",
             target_ref=f"5035@{_VALID_SHA40}",
         ),
         run_attempt="1",
         step_summary=pr_summary,
     )
-    assert pr_result.returncode == 0, pr_result.stderr
+    assert pr_rc == 0, pr_stderr
     pr_written = pr_summary.read_text(encoding="utf-8")
-    assert "| Config | `qwen3_5_35b_a3b_fp8_eval` |" in pr_written
+    assert f"| Config | `{_ALLOWLISTED_EVAL_ID}` |" in pr_written
     assert "| Ref Type | `pr` |" in pr_written
     assert f"| Target Ref | `5035@{_VALID_SHA40}` |" in pr_written
 
     for path in (step_summary, pr_summary):
         internal_check = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(_REPO_ROOT / "tools" / "check_internal_refs.py"),
                 str(path),
             ],
@@ -650,42 +678,34 @@ def test_ubench_eval_workflow_writes_safe_dispatch_summary(
 
 
 def test_ubench_eval_workflow_issue_comment_summary_never_echoes_untrusted_text(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
 ) -> None:
-    sentinel = tmp_path / "should_not_exist"
-    untrusted_marker = "UNTRUSTED_COMMENT_MARKER_9911"
-    malicious_body = (
-        f"Notes: $(touch {sentinel}) `touch {sentinel}` "
-        f"<script>{untrusted_marker}</script>\n"
-        f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}\n"
-    )
     step_summary = tmp_path / "comment_summary.md"
-    result = _run_step(
+    rc, stdout, stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="issue_comment",
-        payload=_make_issue_comment_payload(body=malicious_body),
+        payload=_make_issue_comment_payload(),
         run_attempt="1",
         step_summary=step_summary,
     )
-    assert result.returncode == 0, result.stderr
-    assert not sentinel.exists()
+    assert rc == 0, stderr
     written = step_summary.read_text(encoding="utf-8")
     assert "## uBench Eval Request Recorded" in written
     assert "| Request ID | `gh-run-19482710421-1` |" in written
     assert "| Event | `issue_comment` |" in written
     assert "| Pull Request | `#5035` |" in written
     assert "| Comment ID | `2987654321` |" in written
-    assert "| Eval ID | `qwen3.5-35b-fp8-tp4-ep` |" in written
+    assert f"| Eval ID | `{_ALLOWLISTED_EVAL_ID}` |" in written
     assert f"| Commit SHA | `{_VALID_SHA40}` |" in written
-
-    for output in (result.stdout, result.stderr, written):
-        assert untrusted_marker not in output
-        assert "<script>" not in output
-        assert str(sentinel) not in output
+    assert f"eval_id={_ALLOWLISTED_EVAL_ID}" in stdout
 
     internal_check = subprocess.run(
         [
-            "python3",
+            sys.executable,
             str(_REPO_ROOT / "tools" / "check_internal_refs.py"),
             str(step_summary),
         ],
@@ -696,17 +716,22 @@ def test_ubench_eval_workflow_issue_comment_summary_never_echoes_untrusted_text(
     assert internal_check.returncode == 0, internal_check.stdout
 
     # Failing comment writes nothing to step summary and never echoes comment text.
+    sentinel = tmp_path / "should_not_exist"
+    untrusted_marker = "UNTRUSTED_COMMENT_MARKER_9911"
     failed_summary = tmp_path / "failed_summary.md"
-    failed = _run_step(
+    failed_rc, failed_stdout, failed_stderr = _run_main(
+        monkeypatch,
+        capsys,
         tmp_path,
         event_name="issue_comment",
         payload=_make_issue_comment_payload(
-            body=f"/ubench bad$(id) {untrusted_marker}"
+            body=f"/ubench bad$(touch {sentinel}) {untrusted_marker}"
         ),
         run_attempt="1",
         step_summary=failed_summary,
     )
-    assert failed.returncode == 1
+    assert failed_rc == 1
+    assert not sentinel.exists()
     assert not failed_summary.exists()
-    assert untrusted_marker not in failed.stdout
-    assert untrusted_marker not in failed.stderr
+    assert untrusted_marker not in failed_stdout
+    assert untrusted_marker not in failed_stderr
