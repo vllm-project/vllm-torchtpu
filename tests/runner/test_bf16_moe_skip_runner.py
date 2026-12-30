@@ -115,6 +115,7 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     runner.is_pooling_model = True
     runner._pp_is_last = True
     runner.speculative_config = None
+    runner._two_slot_ckpts = False
     runner._resolve_bf16_moe_skip_policy = lambda: None
     runner._prompt_logprobs_unsupported_reason = lambda: None
     runner._resolve_static_pooler = lambda: None
