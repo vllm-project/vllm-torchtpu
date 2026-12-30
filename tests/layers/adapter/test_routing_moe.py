@@ -1336,3 +1336,29 @@ def test_split_layer_experts_syncs_on_tpu_before_rebinding():
         bridge._split_layer_experts(layer, mesh="mesh", split=2)
     assert events == ["synced"]
     assert layer.w13_weight.data.data_ptr() == outs[0].data_ptr()
+
+
+def test_layer_scales_falls_back_to_nvfp4_weight_scale():
+    w13_scale = torch.ones((2, 1, 1, 32))
+    w2_scale = torch.ones((2, 1, 1, 16))
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros((2, 16, 32)),
+        w2_weight=torch.zeros((2, 16, 16)),
+        w13_weight_scale=w13_scale,
+        w2_weight_scale=w2_scale,
+        routing_moe_ep_shard_idx=torch.tensor([0], dtype=torch.int32),
+    )
+    assert bridge._layer_scales(layer) == (w13_scale, w2_scale)
+
+    op = MagicMock(return_value=torch.zeros((4, 16)))
+    owner = SimpleNamespace(**{bridge.ROUTING_MOE_OP_ATTR: op})
+    with patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False):
+        bridge.routing_moe(
+            owner,
+            layer,
+            torch.zeros((4, 16)),
+            torch.ones((4, 2)),
+            torch.zeros((4, 2), dtype=torch.int32),
+        )
+    assert op.call_args.args[5] is w13_scale
+    assert op.call_args.args[6] is w2_scale

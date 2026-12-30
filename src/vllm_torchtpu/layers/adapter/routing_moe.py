@@ -588,7 +588,12 @@ _EXPERT_SPLIT_ATTR = "_routing_moe_expert_split"
 
 
 def _layer_scales(layer):
-    return layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    # FP8 layers expose *_weight_scale_inv; NVFP4 layers expose *_weight_scale.
+    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
+    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
+    if w13_scale is None or w2_scale is None:
+        return layer.w13_weight_scale, layer.w2_weight_scale
+    return w13_scale, w2_scale
 
 
 def _split_layer_experts(layer, mesh, split: int) -> None:
