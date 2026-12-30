@@ -1297,3 +1297,51 @@ def test_rs3d_fuse_shared_down_unreduced_overlap(
     )
     assert out_small.shape == (64, d)
     assert shdn_calls == []
+
+    # Per-tensor weight_scale (shape (1,)) stays on the unfused path.
+    shdn_calls.clear()
+    down_proj.weight_scale = torch.ones((1,), dtype=torch.float32)
+    out_pt, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(1024))
+    assert out_pt.shape == (128, d)
+    assert shdn_calls == []
+
+
+def test_configure_sharded_residual_layers_sets_fp8_overlap_and_prequant_attrs(
+    monkeypatch,
+):
+    """Both backbone and MTP draft callers of configure_sharded_residual_layers
+    receive identical FP8 overlap and shared-expert prequant attributes."""
+    monkeypatch.setattr(qwen3_5_patch.envs, "TPU_SHARED_EXPERT_PREQUANT_FP8", True)
+    monkeypatch.setattr(qwen3_5_patch, "_overlap_min_tokens", lambda _h, _tp, _b: 128)
+    monkeypatch.setattr(
+        qwen3_5_patch, "_resolve_overlap_attn_fp8_mode", lambda _l, **_k: "full"
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch, "_resolve_attn_gate_fp8_enabled", lambda _l, **_k: True
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch, "_prequantized_fp8_reject_reason", lambda _p, **_k: None
+    )
+
+    shared_gu = SimpleNamespace()
+    layer = SimpleNamespace(
+        layer_idx=10,
+        layer_type="full_attention",
+        mlp=SimpleNamespace(
+            tp_size=8,
+            experts=SimpleNamespace(
+                shared_experts=SimpleNamespace(gate_up_proj=shared_gu)
+            ),
+        ),
+    )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+    min_tokens = qwen3_5_patch.configure_sharded_residual_layers(
+        [layer], cfg, hidden_size=4096
+    )
+    assert min_tokens == 128
+    assert layer.uses_sharded_residual is True
+    assert layer.fp8_overlap_min_tokens == 128
+    assert layer._tpu_overlap_attn_fp8_mode == "full"
+    assert layer._tpu_attn_gate_fp8 is True
+    assert layer._tpu_shared_expert_prequant_fp8 is True
+    assert getattr(shared_gu, qwen3_5_patch.SHARED_EXPERT_PREQUANT_ATTR) is True

@@ -565,6 +565,88 @@ def _patched_init(
     layer_any._tpu_attn_gate_fp8 = False
 
 
+def configure_sharded_residual_layers(
+    layers: list[Any],
+    vllm_config: VllmConfig,
+    *,
+    hidden_size: int,
+) -> int | None:
+    """Configure backbone or MTP decoder layers for sharded FP8 residual overlap."""
+    if not layers:
+        return None
+    model_dtype = vllm_config.model_config.dtype
+    if not isinstance(model_dtype, torch.dtype):
+        msg = (
+            "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER expects resolved torch.dtype "
+            f"in vllm_config.model_config.dtype, got {model_dtype!r}"
+        )
+        raise TypeError(msg)
+    tp_size: int = layers[0].mlp.tp_size
+    min_tokens = _overlap_min_tokens(hidden_size, tp_size, model_dtype.itemsize)
+    for layer in layers:
+        layer.uses_sharded_residual = True
+        layer.fp8_overlap_min_tokens = min_tokens
+        attn_mode = _resolve_overlap_attn_fp8_mode(layer, min_tokens=min_tokens)
+        attn_gate_fp8 = _resolve_attn_gate_fp8_enabled(
+            layer, min_tokens=_GATED_FP8_MIN_TOKENS
+        )
+        layer._tpu_overlap_attn_fp8_mode = attn_mode
+        layer._tpu_attn_gate_fp8 = attn_gate_fp8
+        shared_prequant = False
+        if envs.TPU_SHARED_EXPERT_PREQUANT_FP8:
+            shared = getattr(
+                getattr(layer.mlp, "experts", None), "shared_experts", None
+            )
+            shared_layer = None if shared is None else getattr(shared, "_layer", shared)
+            shared_gu = (
+                None
+                if shared_layer is None
+                else getattr(shared_layer, "gate_up_proj", None)
+            )
+            if (
+                shared_gu is not None
+                and _prequantized_fp8_reject_reason(shared_gu, min_tokens=min_tokens)
+                is None
+            ):
+                setattr(shared_gu, SHARED_EXPERT_PREQUANT_ATTR, True)
+                shared_prequant = True
+        layer._tpu_shared_expert_prequant_fp8 = shared_prequant
+        if getattr(layer, "layer_idx", -1) in (0, 1, 2, 3):
+            if layer.layer_type == "linear_attention":
+                attn_dbg: Any = layer.linear_attn
+                qkvz_reason = _prequantized_fp8_reject_reason(
+                    getattr(attn_dbg, "in_proj_qkvz", None),
+                    min_tokens=min_tokens,
+                )
+                ba_reason = _prequantized_fp8_reject_reason(
+                    getattr(attn_dbg, "in_proj_ba", None),
+                    min_tokens=min_tokens,
+                )
+                reason = f"qkvz={qkvz_reason},ba={ba_reason}"
+            else:
+                qkv_reason = _prequantized_fp8_reject_reason(
+                    getattr(layer.self_attn, "qkv_proj", None),
+                    min_tokens=min_tokens,
+                )
+                o_reason = _prequantized_fp8_reject_reason(
+                    getattr(layer.self_attn, "o_proj", None),
+                    min_tokens=_GATED_FP8_MIN_TOKENS,
+                    allow_attn_out_fence=True,
+                )
+                reason = f"qkv={qkv_reason},o={o_reason}"
+            logger.info(
+                "Qwen3.5 overlap FP8 AG layer %d (%s): attn_mode=%s, "
+                "attn_gate_fp8=%s, shared_prequant=%s, checks=(%s).",
+                getattr(layer, "layer_idx", -1),
+                layer.layer_type,
+                attn_mode,
+                attn_gate_fp8,
+                shared_prequant,
+                reason,
+            )
+    return min_tokens
+
+
 def _patched_model_init(
     self: Qwen3_5Model,
     *,
@@ -577,80 +659,11 @@ def _patched_model_init(
     layers: list[Any] = list(islice(self.layers, self.start_layer, self.end_layer))
     if layers:
         model_dtype = vllm_config.model_config.dtype
-        if not isinstance(model_dtype, torch.dtype):
-            msg = (
-                "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER expects resolved torch.dtype "
-                f"in vllm_config.model_config.dtype, got {model_dtype!r}"
-            )
-            raise TypeError(msg)
+        min_tokens = configure_sharded_residual_layers(
+            layers, vllm_config, hidden_size=self.config.hidden_size
+        )
+        assert min_tokens is not None and isinstance(model_dtype, torch.dtype)
         tp_size: int = layers[0].mlp.tp_size
-        hidden_size: int = self.config.hidden_size
-        min_tokens = _overlap_min_tokens(hidden_size, tp_size, model_dtype.itemsize)
-        for layer in layers:
-            layer.uses_sharded_residual = True
-            layer.fp8_overlap_min_tokens = min_tokens
-            attn_mode = _resolve_overlap_attn_fp8_mode(layer, min_tokens=min_tokens)
-            attn_gate_fp8 = _resolve_attn_gate_fp8_enabled(
-                layer, min_tokens=_GATED_FP8_MIN_TOKENS
-            )
-            layer._tpu_overlap_attn_fp8_mode = attn_mode
-            layer._tpu_attn_gate_fp8 = attn_gate_fp8
-            shared_prequant = False
-            if envs.TPU_SHARED_EXPERT_PREQUANT_FP8:
-                shared = getattr(
-                    getattr(layer.mlp, "experts", None), "shared_experts", None
-                )
-                shared_layer = (
-                    None if shared is None else getattr(shared, "_layer", shared)
-                )
-                shared_gu = (
-                    None
-                    if shared_layer is None
-                    else getattr(shared_layer, "gate_up_proj", None)
-                )
-                if (
-                    shared_gu is not None
-                    and _prequantized_fp8_reject_reason(
-                        shared_gu, min_tokens=min_tokens
-                    )
-                    is None
-                ):
-                    setattr(shared_gu, SHARED_EXPERT_PREQUANT_ATTR, True)
-                    shared_prequant = True
-            layer._tpu_shared_expert_prequant_fp8 = shared_prequant
-            if getattr(layer, "layer_idx", -1) in (0, 1, 2, 3):
-                if layer.layer_type == "linear_attention":
-                    attn_dbg: Any = layer.linear_attn
-                    qkvz_reason = _prequantized_fp8_reject_reason(
-                        getattr(attn_dbg, "in_proj_qkvz", None),
-                        min_tokens=min_tokens,
-                    )
-                    ba_reason = _prequantized_fp8_reject_reason(
-                        getattr(attn_dbg, "in_proj_ba", None),
-                        min_tokens=min_tokens,
-                    )
-                    reason = f"qkvz={qkvz_reason},ba={ba_reason}"
-                else:
-                    qkv_reason = _prequantized_fp8_reject_reason(
-                        getattr(layer.self_attn, "qkv_proj", None),
-                        min_tokens=min_tokens,
-                    )
-                    o_reason = _prequantized_fp8_reject_reason(
-                        getattr(layer.self_attn, "o_proj", None),
-                        min_tokens=_GATED_FP8_MIN_TOKENS,
-                        allow_attn_out_fence=True,
-                    )
-                    reason = f"qkv={qkv_reason},o={o_reason}"
-                logger.info(
-                    "Qwen3.5 overlap FP8 AG layer %d (%s): attn_mode=%s, "
-                    "attn_gate_fp8=%s, shared_prequant=%s, checks=(%s).",
-                    getattr(layer, "layer_idx", -1),
-                    layer.layer_type,
-                    attn_mode,
-                    attn_gate_fp8,
-                    shared_prequant,
-                    reason,
-                )
         if envs.TPU_ATTN_MOE_OVERLAP_MIN_TOKENS >= 0:
             logger.info(
                 "Qwen3.5 FP8 overlap all-gather is on for token buckets of at "
@@ -984,7 +997,7 @@ def _overlap_forward(
                 and w_down_raw is not None
                 and w_down_scale is not None
                 and w_down_raw.dtype == torch.float8_e4m3fn
-                and w_down_scale.ndim == 1
+                and w_down_scale.shape == (h_q_tok.shape[1],)
                 and shared_act.ndim == 2
                 and (sg_tok is None or (sg_tok.ndim == 2 and sg_tok.shape[1] == 1))
             )
@@ -1106,7 +1119,7 @@ def _overlap_forward(
                 and w_down_raw is not None
                 and w_down_scale is not None
                 and w_down_raw.dtype == torch.float8_e4m3fn
-                and w_down_scale.ndim == 1
+                and w_down_scale.shape == (h.shape[1],)
                 and shared_act.ndim == 2
                 and (sg_tok is None or (sg_tok.ndim == 2 and sg_tok.shape[1] == 1))
             )
