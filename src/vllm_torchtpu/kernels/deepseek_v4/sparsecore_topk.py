@@ -69,8 +69,25 @@ def _cdiv_dyn(x):
     return jnp.right_shift(x + (LANES - 1), 4)
 
 
+class _Bits:
+    """A score buffer read and written as int32 bits, whatever its dtype."""
+
+    def __init__(self, ref):
+        self.ref = ref
+
+    def __getitem__(self, index):
+        values = self.ref[index]
+        return values if values.dtype == jnp.int32 else values.view(jnp.int32)
+
+    def __setitem__(self, index, bits):
+        self.ref[index] = (
+            bits if self.ref.dtype == jnp.int32 else bits.view(self.ref.dtype)
+        )
+
+
 def _topk_body(
-    scores_hbm,  # i32[padded_b, slice_len] (fp32 score bits)
+    scores_hbm,  # i32[padded_b * slice_len], or [b // slices, slices * slice_len]
+    #              fp32 scores or their bits in the TensorCore tiling
     lengths_hbm,  # i32[padded_b, LANES]
     out_hbm,  # i32[padded_b, k]
     keys_hbm,  # i32[padded_b, k]          (fp32 winner score bits)
@@ -168,6 +185,7 @@ def _topk_body(
         )  # pytype: disable=bad-argument-type
 
     def pipeline_step(scores_vmem, len_slice_vmem, out_vmem, keys_vmem):
+        scores_vmem = _Bits(scores_vmem)
         w = pl.program_id(0)
         row = physical_row(w)
         active = row < b
@@ -333,11 +351,22 @@ def _topk_body(
 
         plsc.parallel_loop(0, k // LANES, unroll=4)(copy_out)
 
+    def score_block(w):
+        # Row r's slice s of the [b // slices, slices * slice_len] scores is
+        # block (r, s). Padding rows read any slice; they are inactive.
+        slot = w * cores_per_chip + flat
+        rows = b // slices
+        live = slot < b
+        return (
+            jnp.where(live, slot % rows, 0),
+            jnp.where(live, slot // rows, 0) if slices > 1 else 0,
+        )
+
     buf_count = 1 if num_waves == 1 else 2
     in_specs = (
         pl.BlockSpec(
-            (slice_len,),
-            lambda w: (physical_row(w),),
+            (None, slice_len) if scores_hbm.ndim == 2 else (slice_len,),
+            score_block if scores_hbm.ndim == 2 else lambda w: (physical_row(w),),
             pipeline_mode=pl.Buffered(buf_count),
         ),
         pl.BlockSpec(
@@ -432,18 +461,24 @@ def _sc_topk_direct(
     if sc is None:
         raise NotImplementedError("SparseCore is not available")
 
-    words = (
-        scores
-        if scores.dtype == jnp.int32
-        else jax.lax.bitcast_convert_type(scores, jnp.int32)
-    )
     slice_len = _align_to(n, LANES)
     num_waves = _cdiv(b, 32)
     padded_b = num_waves * 32
-    pad_b = padded_b - b
     pad_n = slice_len - n
-    if pad_b > 0 or pad_n > 0:
-        words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
+    # Slices that start on whole (8, 128) tiles are read in place from the
+    # scores' TensorCore layout; a flat view would relayout the whole array.
+    tiled = pad_n == 0 and slice_len % 128 == 0
+    if tiled:
+        words = scores.reshape(b // slices, slices * slice_len)
+    else:
+        words = (
+            scores
+            if scores.dtype == jnp.int32
+            else jax.lax.bitcast_convert_type(scores, jnp.int32)
+        )
+        if padded_b > b or pad_n > 0:
+            words = jnp.pad(words, ((0, padded_b - b), (0, pad_n)))
+        words = words.reshape(-1)
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
     lengths_2d = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1)))
@@ -476,12 +511,14 @@ def _sc_topk_direct(
         ),
         out_type=out_type,
         compiler_params=pltpu.CompilerParams(
-            disable_bounds_checks=True, needs_layout_passes=False
+            disable_bounds_checks=True,
+            needs_layout_passes=False,
+            use_tc_tiling_on_sc=tiled,
         ),
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_topk_direct_b{b}_n{n}_k{k}",
-    )(words.reshape(-1), lengths_2d.reshape(-1))
+    )(words, lengths_2d.reshape(-1))
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
             out, _scheduling_group_id=scheduling_group_id
