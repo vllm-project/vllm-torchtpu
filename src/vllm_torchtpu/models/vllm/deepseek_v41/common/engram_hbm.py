@@ -45,6 +45,9 @@ _ENV = "TPU_DEEPSEEK_V41_ENGRAM_HBM"
 # ``auto`` enables ``first`` from this EP size: measured faster at EP16; at EP8
 # the 11.8 GiB table costs ~37% of the KV pool.
 AUTO_MIN_EP_SIZE = 16
+# Token buckets from which the lookup reads a repeated tail once (``_tail_start``):
+# below it the extra ops cost more than the repeated reads.
+TAIL_DEDUP_MIN_TOKENS = 64
 
 
 def _tp_size() -> int:
@@ -156,6 +159,19 @@ def dequant(raw: jax.Array, scale: jax.Array, block_size: int) -> jax.Array:
     return jnp.where(invalid, 0.0, values * power).astype(jnp.bfloat16)
 
 
+def _tail_start(hashes: jax.Array) -> jax.Array:
+    """[..., T, C] -> [...]: first token of the trailing run of tokens whose
+    hash vector equals the last token's (a bucket's padding, an idle rank).
+
+    The run's tokens look up the same rows; reading them once matters because
+    thousands of reads of one row run ~10x slower than distinct rows on v7x
+    (1024-token bucket, 7 of 8 ranks padding: 457 -> 186 us on one core)."""
+    num_tokens = hashes.shape[-2]
+    differs = jnp.any(hashes != hashes[..., -1:, :], axis=-1)
+    after = jnp.arange(1, num_tokens + 1, dtype=jnp.int32)
+    return jnp.max(jnp.where(differs, after, 0), axis=-1)
+
+
 def make_lookup(
     mesh,
     n_cols: int,
@@ -216,7 +232,17 @@ def make_lookup(
             & (ids >= vocab_start[me])
             & (ids < vocab_end[me])
         )
-        row = jnp.clip(ids - vocab_start[me], 0, rows - 1).reshape(-1)
+        row = jnp.clip(ids - vocab_start[me], 0, rows - 1)
+        dedup = num_tokens >= TAIL_DEDUP_MIN_TOKENS
+        if dedup:
+            # A repeated tail token's rows are copied from the run's first
+            # token below, and an invalid id reads as zeros whatever its row:
+            # read distinct rows for both instead of one row many times.
+            tokens = jnp.arange(num_tokens, dtype=jnp.int32)
+            repeat = tokens[None, :] > _tail_start(hashes)[:, None]
+            distinct = jnp.arange(row.size, dtype=jnp.int32).reshape(row.shape)
+            row = jnp.where(repeat[..., None] | ~valid, distinct % rows, row)
+        row = row.reshape(-1)
         raw = jnp.take(table, row, axis=0).reshape(
             node_size, num_tokens, part_cols, dim
         )
@@ -228,6 +254,17 @@ def make_lookup(
         scale = jax.lax.all_to_all(
             scale, _AXIS, 0, 0, tiled=True, axis_index_groups=groups
         )
+        if dedup:
+            # [owner rank, own T, ...]: each owner sent real rows only for the
+            # tail's first token; copy those over the rest of the tail.
+            first = _tail_start(h)
+            tail = (jnp.arange(num_tokens, dtype=jnp.int32) > first)[
+                None, :, None, None
+            ]
+            raw = jnp.where(tail, jax.lax.dynamic_slice_in_dim(raw, first, 1, 1), raw)
+            scale = jnp.where(
+                tail, jax.lax.dynamic_slice_in_dim(scale, first, 1, 1), scale
+            )
         # [source rank, T, heads, ...] -> [T, source rank * heads, ...]: the
         # head shard order of the host exchange.
         raw = jnp.transpose(raw, (1, 0, 2, 3)).reshape(num_tokens, cols, dim)

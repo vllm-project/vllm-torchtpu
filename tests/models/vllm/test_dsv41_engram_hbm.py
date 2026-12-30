@@ -33,15 +33,15 @@ def _reference(raw, scale):
     return np.where(invalid, 0.0, values * power).astype(ml_dtypes.bfloat16)
 
 
-def test_lookup_matches_host_exchange_layout():
+def _run_on_world(check: str):
     if len(jax.devices()) >= WORLD:
-        _check_lookup()
+        globals()[check]()
         return
     code = (
         "import importlib.util, sys;"
         f"spec = importlib.util.spec_from_file_location('t', {__file__!r});"
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m);"
-        "m._check_lookup()"
+        f"m.{check}()"
     )
     env = dict(
         os.environ,
@@ -54,9 +54,44 @@ def test_lookup_matches_host_exchange_layout():
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
 
+def test_lookup_matches_host_exchange_layout():
+    _run_on_world("_check_lookup")
+
+
+def test_lookup_reads_a_repeated_tail_once_with_identical_rows():
+    _run_on_world("_check_lookup_repeated_tail")
+
+
 def _check_lookup():
-    assert len(jax.devices()) >= WORLD
     rng = np.random.default_rng(0)
+    offsets = np.arange(COLS) * HEAD_ROWS
+    hashes = np.stack(
+        [offsets + rng.integers(0, HEAD_ROWS, (TOKENS, COLS)) for _ in range(WORLD)]
+    ).astype(np.int32)
+    hashes[3, 1, 5] = -1  # a dead n-gram reads as zeros
+    _check_hashes(hashes, rng)
+
+
+def _check_lookup_repeated_tail():
+    # A bucket large enough for the tail dedup, with padded tails as served.
+    tokens = engram_hbm.TAIL_DEDUP_MIN_TOKENS
+    rng = np.random.default_rng(2)
+    offsets = np.arange(COLS) * HEAD_ROWS
+    hashes = np.stack(
+        [offsets + rng.integers(0, HEAD_ROWS, (tokens, COLS)) for _ in range(WORLD)]
+    ).astype(np.int32)
+    hashes[1, 9:] = hashes[1, 8]  # real tokens then padding
+    hashes[2, :] = hashes[2, 0]  # an idle rank: one repeated token
+    hashes[4, 30:] = -1  # a dead padding tail
+    hashes[5, 10] = hashes[5, -1]  # the last token's hashes earlier, not in the tail
+    hashes[6, -2] = hashes[6, -1]  # a two-token tail
+    hashes[7, 3, 2] = -1
+    _check_hashes(hashes, rng)
+
+
+def _check_hashes(hashes, rng):
+    assert len(jax.devices()) >= WORLD
+    tokens = hashes.shape[1]
     offsets = np.arange(COLS) * HEAD_ROWS  # global row id = head offset + id
     # Rank r holds the heads of node-local shard r % NODE, as the host does.
     meta = tuple(
@@ -73,24 +108,20 @@ def _check_lookup():
     full_scale = rng.integers(100, 150, (COLS * HEAD_ROWS, DIM // BLOCK), np.uint8)
     table = np.concatenate([full_raw[m[1] : m[2]] for m in meta])
     scales = np.concatenate([full_scale[m[1] : m[2]] for m in meta])
-    hashes = np.stack(
-        [offsets + rng.integers(0, HEAD_ROWS, (TOKENS, COLS)) for _ in range(WORLD)]
-    ).astype(np.int32)
-    hashes[3, 1, 5] = -1  # a dead n-gram reads as zeros
 
     mesh = Mesh(np.array(jax.devices()[:WORLD]), (engram_hbm._AXIS,))
     lookup = engram_hbm.make_lookup(mesh, COLS, PART_COLS, rows, DIM, BLOCK, NODE, meta)
     out = lookup(
-        jnp.asarray(hashes.reshape(WORLD * TOKENS, COLS)),
+        jnp.asarray(hashes.reshape(WORLD * tokens, COLS)),
         jnp.asarray(table),
         jnp.asarray(scales),
         jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1),
     )
-    out = np.asarray(out).reshape(WORLD, TOKENS, COLS, DIM)
+    out = np.asarray(out).reshape(WORLD, tokens, COLS, DIM)
 
     expected = np.zeros_like(out)
     for r in range(WORLD):
-        for t in range(TOKENS):
+        for t in range(tokens):
             for c in range(COLS):
                 g = hashes[r, t, c]
                 if g >= 0:
