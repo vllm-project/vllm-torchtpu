@@ -689,24 +689,6 @@ def test_init_probes_the_connector_only_when_the_key_is_set(
     assert (s._paw_probe is connector) if on else (s._paw_probe is None)
 
 
-def test_init_reads_a_config_without_a_kv_transfer_config_field():
-    """A config stand-in that carries only ``additional_config`` (as init
-    tests that replace vLLM's __init__ build it) is not a KV consumer, and
-    the connector probe is still found."""
-    probe = _Probe({})
-
-    def base_init(self, *args, **kwargs):
-        self.connector = probe
-        self.vllm_config = SimpleNamespace(
-            additional_config={"paw_connector_warmth": True}
-        )
-
-    with patch.object(AsyncScheduler, "__init__", base_init):
-        s = PrefixAwareScheduler()
-    assert s._is_kv_consumer is False
-    assert s._paw_probe is probe
-
-
 def test_init_rejects_a_non_bool_connector_warmth_value():
     def base_init(self, *args, **kwargs):
         self.connector = None

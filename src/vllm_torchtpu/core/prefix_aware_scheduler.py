@@ -88,9 +88,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
-        # vLLM's VllmConfig always has the field; a config without it (an
-        # init test that replaces vLLM's __init__) is not a KV consumer.
-        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
+        kv_transfer_config = self.vllm_config.kv_transfer_config
         # The decode-leg levers run only on a KV consumer; kv_both is also a
         # producer and keeps the admission alone.
         self._is_kv_consumer = (
