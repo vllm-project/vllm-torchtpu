@@ -734,6 +734,24 @@ def test_assign_row_splits_preserves_color_orders_when_weight_drops(
         pytest.param(
             {
                 "wave_ack_override": True,
+                "wave_ack_direct_vmem_override": True,
+                "wave_ack_db_override": True,
+                "wave_ack_neighbor_sync_override": True,
+            },
+            id="wave_ack_direct_vmem_db",
+        ),
+        pytest.param(
+            {
+                "wave_ack_override": True,
+                "wave_ack_direct_vmem_override": True,
+                "wave_ack_db_override": True,
+                "wave_ack_neighbor_sync_override": False,
+            },
+            id="wave_ack_direct_vmem_db_barrier",
+        ),
+        pytest.param(
+            {
+                "wave_ack_override": True,
                 "wave_ack_db_override": True,
                 "wave_ack_early_store_override": True,
                 "wave_ack_rd_override": 2,
