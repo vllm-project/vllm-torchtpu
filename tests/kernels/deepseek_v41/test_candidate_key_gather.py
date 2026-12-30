@@ -40,7 +40,6 @@ def _expected(bank, ids, layout):
     return out
 
 
-@pytest.mark.skipif(jax.default_backend() != "tpu", reason="SparseCore gather")
 @pytest.mark.parametrize(
     "rows,count,live_rows",
     [
@@ -50,6 +49,8 @@ def _expected(bank, ids, layout):
     ],
 )
 def test_candidate_key_gather(rows, count, live_rows):
+    if jax.default_backend() != "tpu":
+        pytest.skip("The SparseCore gather requires TPU")
     rng = np.random.default_rng(rows * count)
     layout = PackedFP8Layout(POOL, page_size=PAGE)
     bank = rng.integers(-(2**31), 2**31 - 1, (POOL * layout.page_rows, 128), np.int64)
