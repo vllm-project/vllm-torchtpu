@@ -292,7 +292,7 @@ def prepare_decode_inputs(
         staged_block_tables = {geometry.gids[0]: rest[0]}
         staged_mamba_products = None
     else:
-        staged_block_tables, staged_mamba_products = split_staged_walk_products(
+        staged_block_tables, staged_mamba_products, _ = split_staged_walk_products(
             geometry.gids,
             geometry.mamba_geom,
             geometry.ckpt_window,
