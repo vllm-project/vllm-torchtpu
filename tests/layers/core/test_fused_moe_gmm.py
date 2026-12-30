@@ -53,9 +53,22 @@ def test_ragged_gather_reduce_version_accepts_v3(monkeypatch):
 
 def test_ragged_gather_reduce_uses_configured_version():
     expected = fused_moe_gmm._select_ragged_gather_reduce(
-        envs.RAGGED_GATHER_REDUCE_VERSION
+        envs.RAGGED_GATHER_REDUCE_VERSION,
     )
     assert fused_moe_gmm.ragged_gather_reduce is expected
+
+
+def test_select_ragged_gather_reduce_v2_direct_bf16(monkeypatch):
+    getter = envs.environment_variables["RAGGED_GATHER_REDUCE_VERSION"]
+    monkeypatch.setenv("RAGGED_GATHER_REDUCE_VERSION", "v2_bf16")
+    assert getter() == "v2_bf16"
+    selected = fused_moe_gmm._select_ragged_gather_reduce("v2_bf16")
+    assert selected is fused_moe_gmm._ragged_gather_reduce_v2_bf16
+    assert selected.func is fused_moe_gmm.ragged_gather_reduce_v2
+    assert selected.keywords == {"direct_bf16": True}
+    monkeypatch.setenv("RAGGED_GATHER_REDUCE_VERSION", "invalid")
+    with pytest.raises(ValueError, match="RAGGED_GATHER_REDUCE_VERSION"):
+        getter()
 
 
 def test_owner_output_mode_defaults_to_off(monkeypatch):
