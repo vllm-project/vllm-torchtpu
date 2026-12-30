@@ -77,6 +77,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode_routed,
     plan_weight_ring,
     replica_holder_block,
     replica_source_block,
@@ -114,6 +115,15 @@ _SHARED_BUFFERS = (
 # the routed layer for the same reason. They are copies made at arming: a
 # weight update after load would leave them stale.
 _REPLICA_BUFFERS = ("_fmd_rw1", "_fmd_rw2", "_fmd_rw1s", "_fmd_rw2s")
+# A layer whose op routes in the kernel: its routing (scoring function, top-k,
+# renormalize, routed_scaling_factor) on the quant method, and its correction
+# bias (zeros for none) as an f32 buffer of the routed layer, copied at arming
+# (a weight update after load would leave it stale, as the replica slots).
+_ROUTE_ATTR = "_fused_moe_decode_route"
+_ROUTE_BIAS_BUFFER = "_fmd_bias"
+# Rows the in-kernel router takes (tokens on lanes); larger steps up to the
+# token cap route in XLA.
+_ROUTE_IN_KERNEL_MAX_ROWS = 128
 
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
@@ -234,11 +244,17 @@ def _layer(
     routed_scale=1.0,
     swiglu_limit=None,
     replica_weights=None,
+    route=None,
+    scores=None,
+    score_bias=None,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. replica_weights: the
-    kernel's replica slots (the GMM MoE needs none)."""
+    kernel's replica slots (the GMM MoE needs none). route: (topk,
+    renormalize, route_scale) when the kernel routes from `scores` and
+    `score_bias` itself, up to _ROUTE_IN_KERNEL_MAX_ROWS rows; tw and ti then
+    serve the larger steps only."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
         return _gmm_layer(
@@ -271,12 +287,41 @@ def _layer(
         n_ranks,
         w1.dtype,
     )
+    routed = (
+        route is not None
+        and x.shape[0] + (-x.shape[0]) % 16 <= _ROUTE_IN_KERNEL_MAX_ROWS
+    )
     logger.info(
-        "Fused MoE decode kernel traced for %d tokens (%s, ring %d)",
+        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, routing in %s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
+        "the kernel" if routed else "XLA",
     )
+    if routed:
+        topk_, renormalize, route_scale = route
+        return fused_moe_decode_routed(
+            rank[0, :1],
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            shared_w1,
+            shared_w1_scale.reshape(1, -1),
+            shared_w2,
+            shared_w2_scale.reshape(1, -1),
+            scores,
+            score_bias,
+            topk=topk_,
+            renormalize=renormalize,
+            n_ranks=n_ranks,
+            expert_start=start,
+            route_scale=route_scale,
+            routed_scale=routed_scale,
+            swiglu_limit=swiglu_limit,
+            replica_weights=replica_weights,
+        )
     return _kernel_body(
         rank[0, :1],
         x,
@@ -309,9 +354,13 @@ def _build_op(
     routed_scale: float = 1.0,
     swiglu_limit: float | None = None,
     replicas: bool = False,
+    route: tuple[int, bool, float] | None = None,
 ):
     """replicas: the op takes the layer's replica slots (w1, w2, w1 scale,
-    w2 scale, each [R, ...]) as four more per-rank operands, last."""
+    w2 scale, each [R, ...]) as four more per-rank operands. route: (topk,
+    renormalize, route_scale): the op also takes the router's scores [T, nE]
+    f32 and correction bias [nE] f32, replicated, last, and decode steps
+    route in the kernel (see _layer)."""
     key = (
         id(mesh),
         n_ranks,
@@ -322,6 +371,7 @@ def _build_op(
         routed_scale,
         swiglu_limit,
         replicas,
+        route,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -336,15 +386,28 @@ def _build_op(
         shared_gated=shared_gated,
         routed_scale=routed_scale,
         swiglu_limit=swiglu_limit,
+        route=route,
     )
 
-    specs = (spec,) * 9 + (PartitionSpec(), spec, spec, spec) + (spec,) * (4 * replicas)
+    specs = (
+        (spec,) * 9
+        + (PartitionSpec(), spec, spec, spec)
+        + (spec,) * (4 * replicas)
+        + (PartitionSpec(),) * (2 * (route is not None))
+    )
 
     def per_rank(*a):
-        # (13 operands, rank last) [+ 4 replica slot arrays]
+        # (13 operands, rank last) [+ 4 replica slot arrays] [+ scores, bias]
         rank = a[12]
-        repl = tuple(a[13:]) or None
-        return local(rank, *a[:12], replica_weights=repl)
+        repl = tuple(a[13 : 13 + 4 * replicas]) or None
+        routing = a[13 + 4 * replicas :] or (None, None)
+        return local(
+            rank,
+            *a[:12],
+            replica_weights=repl,
+            scores=routing[0],
+            score_bias=routing[1],
+        )
 
     def run(*operands):
         body = jax.shard_map(
@@ -354,9 +417,56 @@ def _build_op(
         operands[11] = operands[11].astype(jnp.int32)
         return body(*operands)
 
+    if route is not None:
+        # Same operands as the replica op below, then the routing's two.
+        assert replicas, "in-kernel routing is armed with replica slots only"
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            replica_w1: jax.Array,
+            replica_w2: jax.Array,
+            replica_w1_scale: jax.Array,
+            replica_w2_scale: jax.Array,
+            scores: jax.Array,
+            score_bias: jax.Array,
+        ) -> jax.Array:
+            return run(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                rank,
+                replica_w1,
+                replica_w2,
+                replica_w1_scale,
+                replica_w2_scale,
+                scores,
+                score_bias,
+            )
+
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
-    if not replicas:
+    elif not replicas:
 
         def fn(
             x: jax.Array,
@@ -835,6 +945,66 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
+def _in_kernel_route(runner, n_ranks: int) -> tuple | None:
+    """(scoring function, topk, renormalize, routed layer's
+    routed_scaling_factor) when the layer's decode steps may route inside
+    the kernel (fused_moe_decode_routed), else None.
+
+    The kernel reproduces moe_routing.select_experts' last branch only: top-k
+    of the scores plus an optional per-expert correction bias, the weights
+    gathered from the scores. A custom routing function, hash routing, grouped
+    top-k, a capture hook, a routing-simulation strategy other than
+    uniform_random (handed to the kernel as noise, see _route_operands), or
+    zeroed padding routes (TPU_MOE_SKIP_PADDED_TOKENS, whose mask the kernel
+    does not read) keep the XLA routing."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    if not envs.FUSED_MOE_DECODE_ROUTE_IN_KERNEL or envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return None
+    layer = runner.routed_experts
+    bias = getattr(layer, "e_score_correction_bias", None)
+    if (
+        layer.custom_routing_function is not None
+        or getattr(layer, "hash_indices_table", None) is not None
+        or getattr(layer, "capture_fn", None) is not None
+        or (
+            layer.use_grouped_topk
+            and layer.num_expert_group > 1
+            and layer.topk_group < layer.num_expert_group
+        )
+        or layer.scoring_func not in ("softmax", "sigmoid", "sqrtsoftplus")
+        or layer.global_num_experts != n_ranks * layer.w13_weight.shape[0]
+        or (bias is not None and tuple(bias.shape) != (layer.global_num_experts,))
+        or (
+            moe_routing._SIMULATION_STRATEGY is not None
+            and not moe_routing.is_uniform_random_simulation()
+        )
+    ):
+        return None
+    return (
+        layer.scoring_func,
+        layer.moe_config.experts_per_token,
+        bool(layer.renormalize),
+        float(layer.routed_scaling_factor),
+    )
+
+
+def _route_operands(layer, router_logits: torch.Tensor, scoring_func: str):
+    """The in-kernel router's scores [T, nE] f32 and bias [nE] f32: the
+    layer's scoring function of the logits, as select_experts scores them.
+    Under uniform_random routing simulation, the noise whose top-k is the
+    simulated draw and a zero bias, as fused_moe_ep's
+    _simulated_routing_operands hands its kernel: the experts are the
+    simulation's draw, the route weights the renormalized noise rather than
+    the GMM path's ones (profiling only)."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    bias = getattr(layer, _ROUTE_BIAS_BUFFER)
+    if moe_routing.is_uniform_random_simulation():
+        return moe_routing.uniform_random_logits(router_logits), torch.zeros_like(bias)
+    return moe_routing._apply_scoring_fn(scoring_func, router_logits.float()), bias
+
+
 def arm_fused_moe_decode(
     model: torch.nn.Module, what: str = "model", *, decode_steps_only: bool = False
 ) -> int:
@@ -883,6 +1053,7 @@ def arm_fused_moe_decode(
     armed = 0
     block_ranks = block_experts = None
     replica_seconds = 0.0
+    routed_in_kernel = 0
     for runner, shared, expert_parallel, routed_scale, swiglu_limit in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
@@ -943,6 +1114,9 @@ def arm_fused_moe_decode(
                     device=w13_weight.device,
                 ),
             )
+        route = (
+            _in_kernel_route(runner, n_ranks) if replicas and not shared_gated else None
+        )
         setattr(
             runner._quant_method,
             FUSED_MOE_DECODE_OP_ATTR,
@@ -956,10 +1130,26 @@ def arm_fused_moe_decode(
                 routed_scale,
                 swiglu_limit,
                 bool(replicas),
+                route[1:] if route is not None else None,
             ),
         )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
             layer.register_buffer(name, tensor, persistent=False)
+        if route is not None:
+            setattr(runner._quant_method, _ROUTE_ATTR, route)
+            bias = getattr(layer, "e_score_correction_bias", None)
+            layer.register_buffer(
+                _ROUTE_BIAS_BUFFER,
+                torch.zeros(
+                    (layer.global_num_experts,),
+                    dtype=torch.float32,
+                    device=w13_weight.device,
+                )
+                if bias is None
+                else bias.detach().to(torch.float32).contiguous(),
+                persistent=False,
+            )
+            routed_in_kernel += 1
         if replicas:
             started = time.perf_counter()
             copies = _gather_replicas(
@@ -979,8 +1169,8 @@ def arm_fused_moe_decode(
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, swiglu_limit %s, %d replica slots, up to %d tokens; "
-        "%s above)",
+        "routed_scale %s, swiglu_limit %s, %d replica slots, up to %d tokens, "
+        "%d routing in the kernel up to %d tokens; %s above)",
         armed,
         len(runners),
         what,
@@ -992,6 +1182,8 @@ def arm_fused_moe_decode(
         sorted({str(s[4]) for s in signature[2]}),
         envs.FUSED_MOE_DECODE_REPLICAS,
         max_tokens,
+        routed_in_kernel,
+        min(max_tokens, _ROUTE_IN_KERNEL_MAX_ROWS),
         "the runner's own path"
         if decode_steps_only and not envs.FUSED_MOE_DECODE_REPLICAS
         else "GMM MoE in the op",
@@ -1006,14 +1198,21 @@ def arm_fused_moe_decode(
 
 
 def fused_moe_decode(
-    quant_method: Any, layer: Any, x: torch.Tensor, topk_weights, topk_ids
+    quant_method: Any,
+    layer: Any,
+    x: torch.Tensor,
+    topk_weights,
+    topk_ids,
+    router_logits: torch.Tensor,
 ) -> torch.Tensor:
     """apply_monolithic of a layer armed for every step: the all-reduced
     (shared + routed) output.
 
     One torch op for every token count; above the cap the exported program
     runs the GMM MoE path (with its own all-reduce), so an armed layer always
-    returns the reduced sum.
+    returns the reduced sum. A layer that routes in the kernel also hands the
+    op the router's scores and bias; in the steps the kernel routes, nothing
+    reads topk_weights and topk_ids.
     """
     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
         getattr(layer, name) for name in _SHARED_BUFFERS
@@ -1024,6 +1223,8 @@ def fused_moe_decode(
         if hasattr(layer, _REPLICA_BUFFERS[0])
         else []
     )
+    route = getattr(quant_method, _ROUTE_ATTR, None)
+    routing = [] if route is None else _route_operands(layer, router_logits, route[0])
     return op(
         x,
         layer.w13_weight,
@@ -1039,6 +1240,7 @@ def fused_moe_decode(
         topk_ids,
         _RANK_BUFFER,
         *replica_slots,
+        *routing,
     )
 
 

@@ -28,6 +28,7 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode,
+    fused_moe_decode_routed,
     plan_weight_ring,
     replica_holder_block,
     replica_source_block,
@@ -507,3 +508,96 @@ def test_replica_placement():
                 assert replica_holder_block(block, j, n) == holder
                 held.add((block, j))
         assert held == {(b, j) for b in range(n) for j in range(REPLICAS)}
+
+
+def _xla_routes(scores, bias, renormalize=True):
+    """moe_routing.select_experts' noaux top-k in XLA: the routes the GMM path
+    hands the kernel (bf16 weights, global ids)."""
+    _, ids = jax.lax.top_k(scores + bias[None, :], TOPK)
+    w = jnp.take_along_axis(scores, ids, axis=-1)
+    if renormalize:
+        w = w / jnp.maximum(w.sum(-1, keepdims=True), 1e-20)
+    return w.astype(jnp.bfloat16), ids.astype(jnp.int32)
+
+
+# 20 rows: padded to 32, the padding rows route nowhere; 128: every lane of the
+# in-kernel top-k and the two-hop all-reduce.
+@pytest.mark.parametrize("m", [8, 20, 32, 128])
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("replicas", [0, REPLICAS])
+def test_routed_matches_xla_routing(setup, m, blocked, replicas):
+    """The in-kernel router picks the experts XLA's top-k picks (ties to the
+    lowest id) and weighs them as select_experts does, so the call matches
+    fused_moe_decode fed XLA's routes, up to a renormalization's last bits.
+    Must-fail control: dropping the correction bias changes the picks."""
+    mesh, sh, rank, weights, _ = setup
+    rng = np.random.default_rng(700 + m)
+    logits = rng.normal(size=(m, N * E)).astype(np.float32)
+    logits[:, :E] += 1.0  # a hot block, so replicas move
+    scores = jax.nn.sigmoid(jnp.asarray(logits))
+    bias = jnp.asarray(rng.normal(size=(N * E,)).astype(np.float32) * 0.1)
+    x = jnp.asarray(rng.normal(size=(m, H)), jnp.bfloat16)
+    tw, ti = _xla_routes(scores, bias)
+    i_block = 128 if blocked else None
+
+    def replica_slots(r, w1, w2, w1s, w2s):
+        if not replicas:
+            return None
+        j = jnp.arange(replicas)
+        source = replica_source_block(r.reshape(()), j, N)
+        return tuple(
+            jax.lax.all_gather(w[:replicas], "d")[source, j] for w in (w1, w2, w1s, w2s)
+        )
+
+    def routed(r, x, scores, bias, *ws, drop_bias=False):
+        return fused_moe_decode_routed(
+            r.reshape(-1),
+            x,
+            *ws,
+            scores,
+            None if drop_bias else bias,
+            topk=TOPK,
+            renormalize=True,
+            n_ranks=N,
+            expert_start=r.reshape(()) * E,
+            routed_scale=GLM_SCALE,
+            i_block=i_block,
+            swiglu_limit=CLAMP,
+            replica_weights=replica_slots(r, *ws[:4]),
+        )
+
+    def unfolded(r, x, tw, ti, *ws):
+        return fused_moe_decode(
+            r.reshape(-1),
+            x,
+            *ws,
+            None,
+            tw,
+            ti,
+            n_ranks=N,
+            expert_start=r.reshape(()) * E,
+            routed_scale=GLM_SCALE,
+            i_block=i_block,
+            swiglu_limit=CLAMP,
+            replica_weights=replica_slots(r, *ws[:4]),
+        )
+
+    def run(fn, a, b, c):
+        out = jax.jit(
+            jax.shard_map(
+                fn,
+                mesh=mesh,
+                in_specs=(P("d"), P(), P(), P()) + (P("d"),) * 8,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )(rank, a, b, c, *weights)
+        return np.asarray(out.astype(jnp.float32)).reshape(N, m, H)
+
+    got = run(routed, x, scores, bias)
+    ref = run(unfolded, x, tw, ti)
+    assert all(np.array_equal(got[0], got[r]) for r in range(N)), "ranks disagree"
+    assert np.isfinite(got).all()
+    assert _max_rel(got[0], ref[0]) < 1e-2
+    unbiased = run(functools.partial(routed, drop_bias=True), x, scores, bias)
+    assert _max_rel(unbiased[0], ref[0]) > 0.08

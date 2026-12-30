@@ -79,6 +79,102 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     assert start == (192 if expert_parallel else None)
 
 
+@pytest.mark.parametrize("tokens", [1, 128, 129, 256, 257])
+def test_routed_dispatch(monkeypatch, tokens):
+    """With in-kernel routing armed: up to 128 rows the routed kernel (scores
+    and bias, never tw/ti), then the kernel on XLA's routes up to the cap,
+    then the GMM MoE."""
+    calls = []
+
+    def routed(rank, x, *args, topk, renormalize, route_scale, **kwargs):
+        calls.append(("routed", args[8], args[9], topk, renormalize, route_scale))
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_decode_routed", routed)
+    monkeypatch.setattr(
+        bridge, "_kernel_body", lambda *a, **k: calls.append(("kernel",)) or a[1]
+    )
+    monkeypatch.setattr(
+        bridge, "_gmm_layer", lambda *a, **k: calls.append(("gmm",)) or a[0]
+    )
+    monkeypatch.setattr(bridge, "plan_weight_ring", lambda *a, **k: (None, 3))
+    w = np.zeros((1, 1), np.float32)
+    scores, bias = np.ones((tokens, 16), np.float32), np.zeros((16,), np.float32)
+    bridge._layer(
+        np.array([[3, 192]], np.int32),
+        np.zeros((tokens, H), np.float32),
+        *([w] * 9),
+        np.zeros((tokens, 2), np.float32),
+        np.zeros((tokens, 2), np.int32),
+        n_ranks=8,
+        topk=2,
+        expert_parallel=True,
+        max_tokens=256,
+        route=(2, True, 1.0),
+        scores=scores,
+        score_bias=bias,
+    )
+    assert len(calls) == 1
+    if tokens <= 128:
+        assert calls[0][0] == "routed"
+        assert calls[0][1] is scores and calls[0][2] is bias
+        assert calls[0][3:] == (2, True, 1.0)
+    else:
+        assert calls[0] == (("kernel",) if tokens <= 256 else ("gmm",))
+
+
+def _routing_runner(**overrides):
+    layer = SimpleNamespace(
+        custom_routing_function=None,
+        hash_indices_table=None,
+        capture_fn=None,
+        use_grouped_topk=False,
+        num_expert_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        global_num_experts=16,
+        w13_weight=torch.zeros((2, 1, 1)),
+        e_score_correction_bias=torch.zeros(16),
+        moe_config=SimpleNamespace(experts_per_token=4),
+        renormalize=True,
+        routed_scaling_factor=1.0,
+    )
+    for k, v in overrides.items():
+        setattr(layer, k, v)
+    return SimpleNamespace(routed_experts=layer)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"custom_routing_function": object()},
+        {"hash_indices_table": torch.zeros((4, 4))},
+        {"capture_fn": lambda ids: None},
+        {"use_grouped_topk": True, "num_expert_group": 4, "topk_group": 2},
+        {"scoring_func": "relu"},
+        {"global_num_experts": 32},
+        {"e_score_correction_bias": torch.zeros(8)},
+    ],
+)
+def test_in_kernel_route_declines_other_routing(monkeypatch, overrides):
+    monkeypatch.delenv("FUSED_MOE_DECODE_ROUTE_IN_KERNEL", raising=False)
+    monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+    assert bridge._in_kernel_route(_routing_runner(), 8) == ("sigmoid", 4, True, 1.0)
+    assert bridge._in_kernel_route(_routing_runner(**overrides), 8) is None
+
+
+def test_in_kernel_route_opt_out_and_padding_mask(monkeypatch):
+    monkeypatch.setenv("FUSED_MOE_DECODE_ROUTE_IN_KERNEL", "0")
+    assert bridge._in_kernel_route(_routing_runner(), 8) is None
+    monkeypatch.setenv("FUSED_MOE_DECODE_ROUTE_IN_KERNEL", "1")
+    monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+    assert bridge._in_kernel_route(_routing_runner(), 8) is None
+    # No bias is routed with zeros.
+    monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS")
+    runner = _routing_runner(e_score_correction_bias=None)
+    assert bridge._in_kernel_route(runner, 8) is not None
+
+
 class DeepseekV2MLP(torch.nn.Module):
     """Same class name and layout as vLLM's (the admission keys on both)."""
 
@@ -534,7 +630,8 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
     larger step runs the runner's own path: shared MLP + routed GMM x 2.5, one
     all-reduce, and the op is not called. With replica slots
     (FUSED_MOE_DECODE_REPLICAS) the layer is armed for every step instead: the
-    op serves every token count and takes the slots as four more operands."""
+    op serves every token count and takes the slots as four more operands (and,
+    ungated, routes in the kernel)."""
     import vllm.distributed
 
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
@@ -621,8 +718,16 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
             router_logits=torch.zeros((tokens, e * n_ranks), dtype=torch.float32),
         )
         torch.testing.assert_close(out, torch.full_like(out, 99.0))
-        assert calls["decode"] == 1 and len(operands) == 16
-        assert all(a is b for a, b in zip(operands[-4:], slots))
+        # An ungated layer routes in the kernel: the router's scores and bias
+        # follow the slots.
+        routing = 0 if gated else 2
+        assert calls["decode"] == 1 and len(operands) == 16 + routing
+        assert all(a is b for a, b in zip(operands[12:16], slots))
+        if routing:
+            scores, bias = operands[16:]
+            assert scores.shape == (tokens, e * n_ranks)
+            assert scores.dtype == bias.dtype == torch.float32
+            assert bias.shape == (e * n_ranks,)
         return
     # apply_monolithic keeps the GMM path; the runner keeps what it owns.
     assert not bridge.fused_moe_decode_supported(qm)

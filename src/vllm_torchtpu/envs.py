@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     FUSED_MOE_DECODE_REPLICAS: int = 0
+    FUSED_MOE_DECODE_ROUTE_IN_KERNEL: bool = True
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -801,6 +802,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # each rank streams. Costs N experts' weights of HBM per rank and MoE layer
     # (taken from the KV cache). The layers' op then serves every step.
     "FUSED_MOE_DECODE_REPLICAS": env_nonnegative_int("FUSED_MOE_DECODE_REPLICAS", 0),
+    # With FUSED_MOE_DECODE_KERNEL on an EP layer whose op serves every step
+    # (FUSED_MOE_DECODE_REPLICAS > 0) and whose routing is a plain top-k over
+    # its scores plus an optional correction bias: decode steps of up to 128
+    # tokens pick, weigh and balance the routes inside the kernel
+    # (fused_moe_decode_routed) instead of in XLA ahead of it. 0 keeps the
+    # XLA routing.
+    "FUSED_MOE_DECODE_ROUTE_IN_KERNEL": env_bool(
+        "FUSED_MOE_DECODE_ROUTE_IN_KERNEL", True
+    ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
     # paths). Within that cap the counting sort takes precedence unless it

@@ -53,6 +53,23 @@ out = fused_moe_decode(
   compile. `plan_weight_ring` returns the block width (None for whole
   experts) and ring depth one call uses.
 
+### Routing in the kernel
+
+`fused_moe_decode_routed` takes the router's scores `[T, n·E]` f32 (the
+scoring function's output over every global expert) and the noaux correction
+bias `[n·E]` f32 (None for none) in place of `topk_weights, topk_ids`, plus
+`topk`, `renormalize` and `route_scale` (the routed layer's
+`routed_scaling_factor`). EP experts, TP attention and an ungated shared
+expert only, up to 128 rows. The kernel picks each token's top-k of
+`scores + bias` (ties to the lowest id, as `kernels/router_topk.py`), weighs
+the picks by their scores as `moe_routing.select_experts` does, and builds
+the route-weight table, the touched experts and the replica balance itself;
+its small inputs are copied in at entry. The expert ids are XLA's; a route
+weight can differ from XLA's in its last bit (the renormalization's sum
+order), before the bf16 rounding both apply. The adapter arms it for decode
+steps of layers whose op serves every step (`FUSED_MOE_DECODE_REPLICAS > 0`),
+opt-out `FUSED_MOE_DECODE_ROUTE_IN_KERNEL=0`.
+
 ### Serving
 
 `layers/adapter/fused_moe_decode.py` arms eligible layers once after load. That
