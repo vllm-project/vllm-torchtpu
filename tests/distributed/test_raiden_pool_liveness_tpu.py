@@ -190,40 +190,43 @@ def _small_unified_materialization(device):
         geometry.key_head_dim,
         geometry.value_head_dim,
     )
+    fa_spec = type(
+        "S",
+        (),
+        {
+            "block_size": block_size,
+            "num_kv_heads": num_kv_heads,
+            "head_size": head_size,
+        },
+    )()
+    gdn_spec = type(
+        "S",
+        (),
+        {
+            "shapes": (conv_shape, ssm_shape),
+            "dtypes": ("torch.bfloat16", "torch.float32"),
+            "page_size_bytes": manager_page_bytes,
+        },
+    )()
+    gdn_names = (
+        "model.layers.0.linear_attn",
+        "model.layers.1.linear_attn",
+    )
     groups = (
         type(
             "G",
             (),
             {
                 "layer_names": ("model.layers.3.self_attn.attn",),
-                "kv_cache_spec": type(
-                    "S",
-                    (),
-                    {
-                        "block_size": block_size,
-                        "num_kv_heads": num_kv_heads,
-                        "head_size": head_size,
-                    },
-                )(),
+                "kv_cache_specs": {"model.layers.3.self_attn.attn": fa_spec},
             },
         )(),
         type(
             "G",
             (),
             {
-                "layer_names": (
-                    "model.layers.0.linear_attn",
-                    "model.layers.1.linear_attn",
-                ),
-                "kv_cache_spec": type(
-                    "S",
-                    (),
-                    {
-                        "shapes": (conv_shape, ssm_shape),
-                        "dtypes": ("torch.bfloat16", "torch.float32"),
-                        "page_size_bytes": manager_page_bytes,
-                    },
-                )(),
+                "layer_names": gdn_names,
+                "kv_cache_specs": dict.fromkeys(gdn_names, gdn_spec),
             },
         )(),
     )

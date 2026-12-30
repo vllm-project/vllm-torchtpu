@@ -160,20 +160,21 @@ def _logical_probe(shape: Sequence[int]) -> np.ndarray:
 
 def _manifest_for_tensor(tensor: Any, case: _CalibrationCase) -> rpm.PoolManifest:
     layer_name = "model.layers.3.self_attn.attn"
+    spec = type(
+        "Spec",
+        (),
+        {
+            "block_size": case.block_tokens,
+            "num_kv_heads": 2,
+            "head_size": 256,
+        },
+    )()
     group = type(
         "Group",
         (),
         {
             "layer_names": (layer_name,),
-            "kv_cache_spec": type(
-                "Spec",
-                (),
-                {
-                    "block_size": case.block_tokens,
-                    "num_kv_heads": 2,
-                    "head_size": 256,
-                },
-            )(),
+            "kv_cache_specs": {layer_name: spec},
         },
     )()
     return rpm.build_qwen35_pool_manifest(
