@@ -432,21 +432,24 @@ def plan_dense_rows(
     token_end: jax.Array,  # i32[]: rows at or past it are padding
     *,
     chunk_size: int,
+    row_align: int,
     max_keys: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Which `chunk_size`-row chunks to attend densely instead of sparsely.
+    """Which rows of each `chunk_size`-row chunk to attend densely.
 
     A row of a sequence with at least `DENSE_MIN_SEQ_ROWS` rows qualifies
     when it selected every causal key (its `kv_len` valid entries end at key
     `kv_len - 1`; a top-k holds distinct keys) or, with `max_keys`, when every
     key it selected is below `max_keys` (its selection then comes from
-    `selection_bitmap(topk_indices, max_keys)`). A chunk whose real rows all
-    qualify is dense. Returns `(chunk_dense, first_row, num_rows,
-    first_bound)`: the per-chunk flags and, per sequence, the run of its rows
-    in dense chunks with the key bound of the first, as
-    `causal_dense_nope_attention` takes them. Without `max_keys`, a sequence
-    whose dense rows are not one run of consecutive positions makes nothing
-    dense.
+    `selection_bitmap(topk_indices, max_keys)`). The rows of a chunk past its
+    last non-qualifying real row, rounded up to `row_align` rows from the
+    chunk start (the sparse attention writes whole `row_align`-row batches),
+    are dense. Returns `(sparse_end, first_row, num_rows, first_bound)`: the
+    first dense row of each chunk (its end if none) and, per sequence, the
+    run of its dense rows with the key bound of the first, as
+    `causal_dense_nope_attention` takes them. A sequence whose dense rows are
+    not one run (or, without `max_keys`, not of consecutive positions) makes
+    nothing dense.
     """
     num_tokens = topk_indices.shape[0]
     max_num_seqs = cu_q_lens.shape[0] - 1
@@ -466,13 +469,17 @@ def plan_dense_rows(
         qualifies = (kv_lens > 0) & (row_max == kv_lens - 1)
     qualifies &= q_lens[seq_of_row] >= DENSE_MIN_SEQ_ROWS
     chunk_of_row = rows // chunk_size
-    chunk_dense = (
-        jax.ops.segment_min(
-            (qualifies | ~real).astype(jnp.int32), chunk_of_row, num_chunks
-        )
-        > 0
+    chunk_start = jnp.arange(num_chunks, dtype=jnp.int32) * chunk_size
+    chunk_end = jnp.minimum(chunk_start + chunk_size, num_tokens)
+    last_sparse = jax.ops.segment_max(
+        jnp.where(qualifies | ~real, -1, rows), chunk_of_row, num_chunks
     )
-    dense = chunk_dense[chunk_of_row] & real
+    sparse_rows = jnp.maximum(last_sparse + 1 - chunk_start, 0)
+    sparse_end = jnp.minimum(
+        chunk_start + (sparse_rows + row_align - 1) // row_align * row_align,
+        chunk_end,
+    )
+    dense = (rows >= sparse_end[chunk_of_row]) & real
 
     def per_seq(op, values, fill):
         return op(jnp.where(dense, values, fill), seq_of_row, max_num_seqs)
@@ -496,8 +503,8 @@ def plan_dense_rows(
                 & (first_bound == per_seq(jax.ops.segment_max, offset, -big))
             )
         )
-    chunk_dense &= consistent
+    sparse_end = jnp.where(consistent, sparse_end, chunk_end)
     num_rows = jnp.where(consistent, num_rows, 0)
     first_row = jnp.where(num_rows > 0, first_row, 0)
     first_bound = jnp.where(num_rows > 0, first_bound + first_row, 0)
-    return chunk_dense, first_row, num_rows, first_bound
+    return sparse_end, first_row, num_rows, first_bound

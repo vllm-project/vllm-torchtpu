@@ -352,60 +352,67 @@ def _plan(segments, chunk=256, max_keys=0, rows=None, edit=None):
         jnp.asarray(cu),
         jnp.int32(len(positions)),
         chunk_size=chunk,
+        row_align=16,
         max_keys=max_keys,
     )
     return [np.asarray(x) for x in plan]
 
 
+def _starts(sparse_end, chunk=256):
+    """Each chunk's first dense row, relative to the chunk (chunk: none)."""
+    return (sparse_end - np.arange(len(sparse_end)) * chunk).tolist()
+
+
 def test_dense_plan_all_keys_rows():
     # 31 decodes, then a prefill from position 0: rows below position 2051
-    # select every key, so chunks 1..7 are dense (chunk 0 holds the decodes).
-    dense, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)])
-    assert dense.tolist() == [False] + [True] * 7 + [False] * 24
-    assert (first[31], num[31], bound[31]) == (256, 1792, 226)
-    assert num.sum() == 1792
+    # select every key. Chunk 0 is dense from its first 16-row batch past the
+    # decodes; chunk 8's all-keys rows are not a suffix, so it stays sparse.
+    sparse_end, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)])
+    assert _starts(sparse_end) == [32] + [0] * 7 + [256] * 24
+    assert (first[31], num[31], bound[31]) == (32, 2048 - 32, 32 - 31 + 1)
+    assert num.sum() == 2048 - 32
 
 
 def test_dense_plan_masked_rows():
     # Below 8192 keys every prefill row qualifies; decode rows (8623) do not.
-    dense, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=8192)
-    assert dense.tolist() == [False] + [True] * 31
-    assert (first[31], num[31]) == (256, 8192 - 256)
+    sparse_end, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=8192)
+    assert _starts(sparse_end) == [32] + [0] * 31
+    assert (first[31], num[31]) == (32, 8192 - 32)
     # The bound is one past the row's position: its tail holds the row itself.
-    assert bound[31] == 256 - 31 + 1
-    # Keys past max_keys keep their chunk sparse.
-    dense, *_ = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=4096)
-    assert dense.tolist() == [False] + [True] * 15 + [False] * 16
+    assert bound[31] == 32 - 31 + 1
+    # Keys past max_keys keep their rows sparse.
+    sparse_end, *_ = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=4096)
+    assert _starts(sparse_end) == [32] + [0] * 15 + [256] * 16
 
 
 def test_dense_plan_rows_of_two_sequences_share_a_chunk():
-    dense, first, num, bound = _plan([(1, 3000)] * 15 + [(1000, 0), (1033, 1500)])
+    sparse_end, first, num, bound = _plan([(1, 3000)] * 15 + [(1000, 0), (1033, 1500)])
     # Positions 1500..2050 of the second prefill still select every key.
-    assert dense.tolist() == [False, True, True, True, True, True, False, False]
-    assert (first[15], num[15], bound[15]) == (256, 1015 - 256, 256 - 15 + 1)
+    assert _starts(sparse_end) == [16, 0, 0, 0, 0, 0, 256, 256]
+    assert (first[15], num[15], bound[15]) == (16, 1015 - 16, 16 - 15 + 1)
     assert (first[16], num[16], bound[16]) == (1015, 1536 - 1015, 1501)
 
 
 def test_dense_plan_keeps_short_sequences_and_odd_rows_sparse():
     # A 100-row prefill is below DENSE_MIN_SEQ_ROWS.
-    dense, *_ = _plan([(100, 0)] * 2 + [(56, 0)], chunk=256)
-    assert not dense.any()
+    sparse_end, _, num, _ = _plan([(100, 0)] * 2 + [(56, 0)], chunk=256)
+    assert _starts(sparse_end) == [256] and not num.any()
 
     def drop_one_key(topk):  # row 300 skips key 0: not all keys
         topk[300, :-1] = topk[300, 1:]
         topk[300, -1] = -1
 
-    # Its chunk stays sparse, which splits the sequence's dense rows in two
-    # runs: one run per sequence is attended densely, so none is.
-    dense, *_ = _plan([(1024, 0)], edit=drop_one_key)
-    assert not dense.any()
-    dense, *_ = _plan([(1024, 0)], edit=drop_one_key, max_keys=8192)
-    assert dense.all()
+    # Rows up to its batch stay sparse, which splits the sequence's dense rows
+    # in two runs: one run per sequence is attended densely, so none is.
+    sparse_end, _, num, _ = _plan([(1024, 0)], edit=drop_one_key)
+    assert _starts(sparse_end) == [256] * 4 and not num.any()
+    sparse_end, _, num, _ = _plan([(1024, 0)], edit=drop_one_key, max_keys=8192)
+    assert _starts(sparse_end) == [0] * 4 and num[0] == 1024
 
 
 def test_dense_plan_needs_consecutive_positions():
     def reverse(topk):  # rows 256..511 hold the keys of positions in reverse
         topk[256:512] = topk[256:512][::-1]
 
-    dense, first, num, _ = _plan([(1024, 0)], edit=reverse)
-    assert not dense.any() and not num.any()
+    sparse_end, _, num, _ = _plan([(1024, 0)], edit=reverse)
+    assert _starts(sparse_end) == [256] * 4 and not num.any()

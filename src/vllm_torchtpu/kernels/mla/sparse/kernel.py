@@ -1440,6 +1440,8 @@ def sparse_ragged_paged_attention(
         and page_indices is not None
         and not return_lse
         and causal_dense.supports_page_size(page_size)
+        # Every chunk is whole, with one attention batch to align dense rows to.
+        and q.shape[0] % gather_and_attention_chunk_size == 0
     ):
         dense_plan = causal_dense.plan_dense_rows(
             topk_indices,
@@ -1447,6 +1449,12 @@ def sparse_ragged_paged_attention(
             cu_q_lens,
             token_end,
             chunk_size=gather_and_attention_chunk_size,
+            row_align=_chunk_kernel_batch_size(
+                min(gather_and_attention_chunk_size, q.shape[0]),
+                attention_kernel_batch_size,
+                small_chunk_tokens,
+                small_chunk_batch_size,
+            )[1],
             max_keys=masked_dense_max_keys,
         )
         dense_bitmap = (
@@ -1486,11 +1494,12 @@ def sparse_ragged_paged_attention(
             lse,
             start_pos=start_pos,
             end_pos=end_pos,
-            # A dense chunk is left to `causal_dense` below: no sparse rows.
+            # Rows from the chunk's first dense row on are left to
+            # `causal_dense` below.
             token_end=(
                 token_end
                 if dense_plan is None
-                else jnp.where(dense_plan[0][i], start_pos, token_end)
+                else jnp.minimum(token_end, dense_plan[0][i])
             ),
             sm_scale=sm_scale,
             k_scale=k_scale,
