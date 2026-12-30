@@ -1031,6 +1031,16 @@ class TPUModelRunner(GPUModelRunner):
 
         # Tracks token padding in each step.
         self._token_padding_state: token_padding.TokenPaddingState | None = None
+        # Last sampling params per (rows, dtype): host copies of the active
+        # rows and the padded device tensors uploaded from them
+        # (_build_padded_sampling_params).
+        self._padded_sampling_params: dict[
+            tuple[int, torch.dtype],
+            tuple[
+                tuple[np.ndarray, ...],
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ],
+        ] = {}
 
         self._init_phased_profiling()
         # The timings reach a metrics sink only through the KV connector's
@@ -7530,14 +7540,29 @@ class TPUModelRunner(GPUModelRunner):
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
+        # A batch keeps its sampling params from step to step: reuse the last
+        # upload when the active rows are unchanged (the consumers only read).
+        # The check reads numpy views; torch ops on tiny CPU tensors cost more
+        # host time than the whole comparison.
+        batch = self.input_batch
+        active = slice(cur_start_idx, cur_end_idx)
+        host = (
+            batch.temperature_cpu_tensor.numpy()[active],
+            batch.top_k_cpu_tensor.numpy()[active],
+            batch.top_p_cpu_tensor.numpy()[active],
+        )
+        key = (padded_num_reqs, logits.dtype)
+        cached = self._padded_sampling_params.get(key)
+        # A changed active row count changes the lengths, so it misses too.
+        if cached is not None and all(map(np.array_equal, cached[0], host)):
+            return cached[1]
+
         temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
-        temps_cpu[:num_active_reqs].copy_(
-            self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
-        )
-        active_top_k = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
+        temps_cpu[:num_active_reqs].copy_(batch.temperature_cpu_tensor[active])
+        active_top_k = batch.top_k_cpu_tensor[active]
         top_k_cpu[:num_active_reqs].copy_(
             torch.where(
                 active_top_k >= self.vocab_size,
@@ -7545,15 +7570,16 @@ class TPUModelRunner(GPUModelRunner):
                 active_top_k,
             )
         )
-        top_p_cpu[:num_active_reqs].copy_(
-            self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
-        )
+        top_p_cpu[:num_active_reqs].copy_(batch.top_p_cpu_tensor[active])
 
-        return (
+        params = (
             temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
         )
+        # The host rows are rewritten in place each step; the cache owns a copy.
+        self._padded_sampling_params[key] = (tuple(h.copy() for h in host), params)
+        return params
 
     def _init_fused_greedy_head(self) -> None:
         self._fused_greedy_head: FusedGreedyHead | None = None
