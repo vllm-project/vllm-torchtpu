@@ -219,34 +219,30 @@ def chunked_kda_per_seq(
         g_ref = g_row[:, :1, :]
 
         aqk_col_blocks = []
-        L_interaction_blocks = []
 
-        for c_b in range(num_blocks):
+        if r_b > 0:
+            # Off-diagonal: every column block before r_b at once, factored
+            # through g_ref, GEMM on the MXU. [H, 2*BC, K] @ [H, r_start, K]^T
+            # -> [H, 2*BC, r_start], giving both Aqk[r_b, :r_b] and
+            # L[r_b, :r_b] in one instruction.
+            up = jnp.exp(g_row - g_ref)
+            qk_scaled_merged = jnp.concat([q_row * up, (k_row * beta_row) * up], axis=1)
+            k_past_scaled = k[:, :r_start] * jnp.exp(g_ref - g_cumsum[:, :r_start])
+            gemm_out = jax.lax.dot(
+                qk_scaled_merged,
+                k_past_scaled,
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            b_aqk, L_past = jnp.split(gemm_out, 2, axis=1)
+            aqk_col_blocks.append(b_aqk)
+
+        for c_b in range(r_b, num_blocks):
             c_start, c_end = c_b * block_size, (c_b + 1) * block_size
             k_col = k[:, c_start:c_end]
             g_col = g_cumsum[:, c_start:c_end]
 
-            if c_b < r_b:
-                # Off-diagonal: factored through g_ref, GEMM on the MXU.
-                q_scaled = q_row * jnp.exp(g_row - g_ref)
-                k_beta_scaled = (k_row * beta_row) * jnp.exp(g_row - g_ref)
-                k_col_scaled = k_col * jnp.exp(g_ref - g_col)
-
-                # [H, 2*BC, K] @ [H, BC, K]^T -> [H, 2*BC, BC], giving
-                # both Aqk[r_b, c_b] and L[r_b, c_b] in one instruction.
-                qk_scaled_merged = jnp.concat([q_scaled, k_beta_scaled], axis=1)
-                gemm_out = jax.lax.dot(
-                    qk_scaled_merged,
-                    k_col_scaled,
-                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                    preferred_element_type=jnp.float32,
-                )
-                b_aqk, b_L = jnp.split(gemm_out, 2, axis=1)
-
-                aqk_col_blocks.append(b_aqk)
-                L_interaction_blocks.append(b_L)
-
-            elif c_b == r_b and factored_diag:
+            if c_b == r_b and factored_diag:
                 # Diagonal, bounded gate: factored through the sub-block's
                 # middle row (exponents bounded by `_factored_diagonal`), at
                 # full f32 precision as the exact VPU path it replaces.
@@ -298,7 +294,6 @@ def chunked_kda_per_seq(
 
         if r_b > 0:
             # Subtract the already-solved rows: L_past @ T_inv_past.
-            L_past = jnp.concat(L_interaction_blocks, axis=2)  # [H, BC, r_start]
             T_inv_past = jnp.concat(
                 t_inv_row_strips, axis=1
             )  # [H, r_start, chunk_size]
