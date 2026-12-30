@@ -38,17 +38,16 @@ Three variants take less time, with the same adds in the same order:
   when the partial is small (the live rows of a decode step).
 
 The barrier semaphore gets one signal from each rank the call writes to (its
-butterfly partners; every rank for the direct form) and from this rank at
-entry, and is waited for all of them before the first remote copy, so every
-peer's receive buffers are live. Every rank takes the same form, so it
-signals the ranks that wait for it. A rank can only signal
-its next call's entry after it received this rank's data of the current one,
-which this rank sends after its own wait, so signals never cross calls. The
-same holds against the other kernels on collective id 0 in one program (the
-barrier semaphore is the id's): the result depends on every rank, so once a
-rank has it, every rank has passed this call's barrier. Every copy is waited
-before exit, so every semaphore ends at 0.
-"""
+butterfly partners; for the pair form the pair and the same core on every other
+chip; every rank for the direct form) and from this rank at entry, and is
+waited for all of them before the first remote copy, so every peer's receive
+buffers are live. Every rank takes the same form, so it signals the ranks that
+wait for it. A rank can only signal its next call's entry after it received
+this rank's data of the current one, which this rank sends after its own wait,
+so signals never cross calls. The same holds against the other kernels on
+collective id 0 in one program (the barrier semaphore is the id's): the result
+depends on every rank, so once a rank has it, every rank has passed this call's
+barrier. Every copy is waited before exit, so every semaphore ends at 0."""
 
 import functools
 
@@ -175,14 +174,15 @@ def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n):
     _wait_recv(got_pair, recv_sem.at[0])
     acc = part.at[0, :, half]
     acc[...] = (src[:, mine].astype(F32) + got_pair[...].astype(F32)).astype(BF16)
-    # Slot k holds the half of rank me ^ 2k, which writes it into the same slot
-    # here as this rank does there (the relation is symmetric).
-    slots = [recv.at[1, :, half], recv.at[1, :, pl.ds(hw, hw)], recv.at[2, :, half]]
+    # Slot k - 1 (half-width column block k - 1 of recv[1:]) holds the half of
+    # rank me ^ 2k, which writes it into the same slot here as this rank does
+    # there (the relation is symmetric).
+    slots = [recv.at[1 + k // 2, :, pl.ds((k % 2) * hw, hw)] for k in range(len(cross))]
     for k, peer in enumerate(cross, start=1):
         sends.append(_remote(acc, slots[k - 1], send_sem.at[k], recv_sem.at[k], peer))
     for k in range(1, len(cross) + 1):
         _wait_recv(slots[k - 1], recv_sem.at[k])
-    sums = [acc[...]] + [slot[...] for slot in slots[: len(cross)]]
+    sums = [acc[...]] + [slot[...] for slot in slots]
     while len(sums) > 1:
         sums = [
             (sums[i].astype(F32) + sums[i + 1].astype(F32)).astype(BF16)

@@ -72,8 +72,8 @@ SELFTEST_TIMEOUT_S = 300
 # cross near 390 KiB (XLA 10.4 us + 8.4 ns/KiB, kernel 4.1 us + 24.5 ns/KiB);
 # 8 ranks over 4 chips between 128 KiB (kernel ahead) and 256 KiB (XLA ahead);
 # 2 ranks still favour the kernel 1.8x at 512 KiB. Where the kernel's pair
-# form fits (4 and 8 ranks) it halves the cross-chip bytes and serves up to
-# `butterfly.PAIR_MAX_BYTES`.
+# form fits (4 and 8 ranks) it cuts the cross-chip bytes per peer and serves
+# up to `butterfly.PAIR_MAX_BYTES`.
 MAX_KERNEL_STEP_BYTES = 512 * 1024
 
 # One jax_op per (mesh, takes the padding mask, kernel token counts): torch_tpu
