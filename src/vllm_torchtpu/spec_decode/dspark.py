@@ -91,12 +91,6 @@ class DSparkProposer(DFlashProposer):
         # forced off for probabilistic drafting (see load_model).
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
-        # Allocated lazily on first probabilistic write/warmup (see `_probs_store`).
-        self._draft_probs_store: DraftProbsStore | None = None
-        # See `_max_draft_rows`.
-        self._max_draft_rows_seen: int | None = None
-        # Whether the greedy fallback past those rows has been logged.
-        self._greedy_fallback_logged = False
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -196,14 +190,6 @@ class DSparkProposer(DFlashProposer):
 
     # --- Probabilistic drafting -------------------------------------------
 
-    @torch.no_grad()
-    def propose(self, *args, **kwargs):
-        # The previous step's q was consumed by the verify that ran before
-        # this propose; drop it before drafting the new one.
-        if self._draft_probs_store is not None:
-            self._draft_probs_store.reset()
-        return super().propose(*args, **kwargs)
-
     def _needs_sampling_inputs(
         self, chunk: DraftChunkInputs | None, warmup: bool, rows: int
     ) -> bool:
@@ -214,19 +200,8 @@ class DSparkProposer(DFlashProposer):
         if rows > self._max_draft_rows():
             # Past the rows the HBM reserve counted (see `_max_draft_rows`):
             # draft greedily, which keeps no q or noise; the drafts verify
-            # one-hot, which stays exact. Log it once; the flag also skips
-            # rebuilding the bucket list on every later call.
-            if not self._greedy_fallback_logged:
-                self._greedy_fallback_logged = True
-                logger.warning(
-                    "DSpark probabilistic drafting reserved HBM for %d-row "
-                    "draft chunks, and the request caps later raised the "
-                    "largest draft bucket to %d rows; buckets past %d rows "
-                    "draft greedily (still exact, with lower acceptance).",
-                    self._max_draft_rows(),
-                    max(self.draft_forward_buckets()) // self.block_size,
-                    self._max_draft_rows(),
-                )
+            # one-hot, which stays exact.
+            self._log_greedy_fallback_once("DSpark")
             return False
         if warmup:
             return True
@@ -309,16 +284,6 @@ class DSparkProposer(DFlashProposer):
             torch.float32.itemsize * float32_rows
             + cast(torch.dtype, model_config.dtype).itemsize * logits_rows
         )
-
-    def _max_draft_rows(self) -> int:
-        """Rows of one chunk's q at the largest draft bucket, as the HBM
-        reserve first read it: initialize_kv_cache can raise the request caps
-        later, and buckets past these rows then draft greedily."""
-        if self._max_draft_rows_seen is None:
-            self._max_draft_rows_seen = (
-                max(self.draft_forward_buckets()) // self.block_size
-            )
-        return self._max_draft_rows_seen
 
     def _probs_store(self) -> DraftProbsStore:
         """The q buffer store `[max_num_reqs + rows, K, vocab]`, created once

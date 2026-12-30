@@ -25,6 +25,7 @@ from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.custom_ops.draft_probs_update_op import (
     write_draft_probs_rows,
 )
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import SparseDraftProbs
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
@@ -211,11 +212,11 @@ class SamplingDrafter(Protocol):
         draft_lengths_cpu: np.ndarray,
         segment_ids: torch.Tensor,
         group_indices: torch.Tensor,
-    ) -> torch.Tensor | None: ...
+    ) -> torch.Tensor | SparseDraftProbs | None: ...
 
     def warmup_draft_probs(
         self, segment_ids: torch.Tensor, group_indices: torch.Tensor
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor | SparseDraftProbs: ...
 
     def probabilistic_hbm_reserve_bytes(self) -> int: ...
 

@@ -28,17 +28,21 @@ import contextlib
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import SparseDraftProbs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.draft_probs_store import DraftProbsStore
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs, sample_draft_tokens
 
 logger = init_logger(__name__)
 
-# TODO(#3602): remove this temporary gate once verification consumes q.
+# TODO(#3602): remove this temporary gate after end-to-end verification lands
+# in the follow-up PR.
 _PROBABILISTIC_ENABLED = False
 
 
@@ -114,10 +118,10 @@ class DFlash2Proposer(DFlashProposer):
             tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
         ] = {}
         if self.probabilistic and not _PROBABILISTIC_ENABLED:
-            # TODO(#3602): lift once verification consumes q.
+            # TODO(#3602): lift after end-to-end verification lands.
             raise NotImplementedError(
                 "Probabilistic DFlash2 drafting on TPU is not yet enabled "
-                "until verification consumes q; set draft_sample_method='greedy'."
+                "pending end-to-end verification; set draft_sample_method='greedy'."
             )
         if self.probabilistic:
             self._fallback_to_greedy_if_replicated("DFlash2")
@@ -213,6 +217,58 @@ class DFlash2Proposer(DFlashProposer):
             self._zero_sampling_cache[key] = cached
         return cached
 
+    def _probs_store(self) -> DraftProbsStore:
+        """Sparse `(candidate_ids, q)` buffer store, created lazily."""
+        if self._draft_probs_store is None:
+            assert self.draft_model is not None
+            K = self.speculative_config.num_speculative_tokens
+            top_k = int(self.draft_model.model.candidate_selector.top_k)
+            self._draft_probs_store = DraftProbsStore(
+                runner=self.runner,
+                num_steps=K,
+                max_rows=self._max_draft_rows(),
+                specs=(((top_k,), torch.int32), ((top_k,), torch.float32)),
+            )
+        return self._draft_probs_store
+
+    def probabilistic_hbm_reserve_bytes(self) -> int:
+        """HBM held for the sparse `(candidate_ids, q)` store and the verify
+        chunk's gathered `SparseDraftProbs` (0 when greedy)."""
+        if not self.probabilistic:
+            return 0
+        assert self.draft_model is not None
+        K = self.speculative_config.num_speculative_tokens
+        top_k = int(self.draft_model.model.candidate_selector.top_k)
+        entry_bytes = torch.int32.itemsize + torch.float32.itemsize
+        store = self._probs_store()
+        return (
+            store.buffer_rows * K * top_k * entry_bytes
+            + self.runner._max_spec_verify_len() * top_k * entry_bytes
+        )
+
+    def gather_draft_probs(
+        self,
+        req_ids: list[str],
+        draft_lengths_cpu: np.ndarray,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+    ) -> SparseDraftProbs | None:
+        """Sparse q for one verify chunk, `[padded_logits_length, top_k]` in
+        draft-token order; None when any request with drafts lacks a row or
+        has a draft length above `num_speculative_tokens`."""
+        if self._draft_probs_store is None:
+            return None
+        gathered = self._draft_probs_store.gather(
+            req_ids, draft_lengths_cpu, segment_ids, group_indices
+        )
+        return None if gathered is None else SparseDraftProbs(*gathered)
+
+    def warmup_draft_probs(
+        self, segment_ids: torch.Tensor, group_indices: torch.Tensor
+    ) -> SparseDraftProbs:
+        """Gather row 0 as `SparseDraftProbs` to compile the verify gather."""
+        return SparseDraftProbs(*self._probs_store().warmup(segment_ids, group_indices))
+
     def _draft_forward(
         self,
         forward_context: Callable[[], contextlib.AbstractContextManager[None]],
@@ -233,18 +289,37 @@ class DFlash2Proposer(DFlashProposer):
         top_k = int(self.draft_model.model.candidate_selector.top_k)
         shape = (padded_num_reqs, num_steps, top_k)
 
-        if chunk is None or self.runner.input_batch.all_greedy:
+        over_cap = padded_num_reqs > self._max_draft_rows()
+        record_live = False
+        if chunk is not None and not self.runner.input_batch.all_greedy:
+            if over_cap:
+                self._log_greedy_fallback_once("DFlash2")
+                temperatures, uniform = self._zero_sampling_inputs(
+                    padded_num_reqs, shape
+                )
+            else:
+                temperatures, uniform = self._make_draft_sampling_inputs(
+                    padded_num_reqs, chunk, shape
+                )
+                record_live = True
+        else:
             # Reuse cached zeros so all-greedy, padding, and warmup forwards
             # share the single compiled program without host RNG or H2D cost.
             temperatures, uniform = self._zero_sampling_inputs(padded_num_reqs, shape)
-        else:
-            temperatures, uniform = self._make_draft_sampling_inputs(
-                padded_num_reqs, chunk, shape
-            )
+
         with forward_context():
-            return self._dflash_forward_and_sample_probabilistic(
+            draft_ids, (cand_ids, q) = self._dflash_forward_and_sample_probabilistic(
                 input_ids, positions, block_size, temperatures, uniform
             )
+        if record_live:
+            assert chunk is not None
+            self._probs_store().record(
+                chunk, self.runner.input_batch.req_ids, (cand_ids, q), label="DFlash2"
+            )
+        elif chunk is None and warmup and not over_cap:
+            # Precompile forward: compile this bucket's buffer write.
+            self._probs_store().write(0, (cand_ids, q))
+        return draft_ids, (cand_ids, q)
 
     def _candidate_edges(
         self,

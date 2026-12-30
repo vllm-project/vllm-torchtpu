@@ -50,6 +50,9 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.spec_decode.draft_probs_store import DraftProbsStore
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -188,6 +191,41 @@ class DFlashProposer:
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
         self._zero_draft_lengths_cache: dict[int, torch.Tensor] = {}
+        # Shared probabilistic-draft q store state (used by subclasses that
+        # implement SamplingDrafter). Allocated lazily on first write/warmup.
+        self._draft_probs_store: DraftProbsStore | None = None
+        # See `_max_draft_rows`.
+        self._max_draft_rows_seen: int | None = None
+        # Whether the greedy fallback past `_max_draft_rows` has been logged.
+        self._greedy_fallback_logged = False
+
+    def _max_draft_rows(self) -> int:
+        """Rows of one chunk's draft buffer at the largest draft bucket,
+        latched when first read.
+
+        The HBM reserve is sized from this before `initialize_kv_cache` can
+        raise the request caps; buckets past these rows then draft greedily.
+        """
+        if self._max_draft_rows_seen is None:
+            self._max_draft_rows_seen = (
+                max(self.draft_forward_buckets()) // self.block_size
+            )
+        return self._max_draft_rows_seen
+
+    def _log_greedy_fallback_once(self, label: str) -> None:
+        """Log once when a draft bucket exceeds `_max_draft_rows`."""
+        if not self._greedy_fallback_logged:
+            self._greedy_fallback_logged = True
+            logger.warning(
+                "%s probabilistic drafting reserved HBM for %d-row "
+                "draft chunks, and the request caps later raised the "
+                "largest draft bucket to %d rows; buckets past %d rows "
+                "draft greedily (still exact, with lower acceptance).",
+                label,
+                self._max_draft_rows(),
+                max(self.draft_forward_buckets()) // self.block_size,
+                self._max_draft_rows(),
+            )
 
     @property
     def block_size(self) -> int:
@@ -877,6 +915,10 @@ class DFlashProposer:
         `SpeculativeDecodingManager` calls `propose` polymorphically across
         this and `Eagle3Proposer`, which does read them.
         """
+        # The previous step's q was consumed by the verify that ran before
+        # this propose; drop it before drafting the new one.
+        if self._draft_probs_store is not None:
+            self._draft_probs_store.reset()
         runner = self.runner
         num_reqs = runner.input_batch.num_reqs
         if num_reqs == 0:
