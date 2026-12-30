@@ -265,29 +265,24 @@ def test_prepare_inputs_sets_the_chunk_start_index():
     assert runner.chunk_start_index == 1
 
 
-def test_try_forward_reads_each_chunks_start_and_spec_metadata():
+def test_try_forward_reads_each_chunks_spec_metadata():
     """Inside each chunk's forward, where `try_forward` runs, the runner
-    holds that chunk's start row and spec decode metadata."""
+    holds that chunk's spec decode metadata. (This harness stubs
+    `_prepare_inputs`, which sets the chunk's start row:
+    `test_prepare_inputs_sets_the_chunk_start_index` covers that.)"""
     seen = []
 
     def setup(runner):
-        stock = runner._prepare_inputs
-
-        def prepare_inputs(so, start_index, *args):
-            runner.chunk_start_index = start_index  # as `_prepare_inputs` does
-            return stock(so, start_index, *args)
-
-        runner._prepare_inputs = prepare_inputs
         forward = runner.forward_model
 
         def record(*args, **kwargs):
-            seen.append((runner.chunk_start_index, runner.chunk_spec_decode_metadata))
+            seen.append(runner.chunk_spec_decode_metadata)
             return forward(*args, **kwargs)
 
         runner.forward_model = record
 
     _, _, mds = _verify_step(_VerifyLogitsRecorder(None), setup=setup)
-    assert seen == [(0, mds[0]), (1, mds[1])]
+    assert seen == [mds[0], mds[1]]
 
 
 def test_dummy_run_clears_the_chunk_state(monkeypatch):
