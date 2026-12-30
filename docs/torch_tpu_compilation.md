@@ -28,11 +28,12 @@ compilation buckets. If startup runs out of host memory, opt in to reclamation:
 export TPU_RECLAIM_COMPILE_MEMORY=1
 ```
 
-After each successful compiler `compile` or `load` call returns, the adaptor runs
-Python garbage collection and glibc `malloc_trim(0)`. Waiting until the call
-returns lets temporary compiler objects go out of scope before collection.
-Returned executables and their live references remain intact. Cache loading
-also uses this boundary because a cache miss can compile a graph.
+After each compile returns, the adaptor runs Python garbage collection and glibc
+`malloc_trim(0)`. Waiting until the call returns lets temporary compiler objects
+go out of scope before collection. Returned executables and their live
+references remain intact. A bucket replayed from the cache or from another
+rank's artifact compiles nothing and skips it: one collection takes up to 18 s
+on a rank with a large heap.
 
 The flag defaults to `0`. It requires Linux with glibc as the active host
 allocator; enabling it with another allocator raises an error before the

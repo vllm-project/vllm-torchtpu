@@ -581,6 +581,7 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         return unwrap_fn
 
+    @reclaim_after_compile(lambda: envs.TPU_RECLAIM_COMPILE_MEMORY)
     def _run_backend(
         self,
         graph: fx.GraphModule,
@@ -867,7 +868,6 @@ class TpuCompilerAdaptor(CompilerInterface):
                 os.remove(tmp)
             return False
 
-    @reclaim_after_compile(lambda: envs.TPU_RECLAIM_COMPILE_MEMORY)
     def compile(
         self,
         graph: fx.GraphModule,
@@ -997,7 +997,6 @@ class TpuCompilerAdaptor(CompilerInterface):
             shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
         return compiled_fn, handle
 
-    @reclaim_after_compile(lambda: envs.TPU_RECLAIM_COMPILE_MEMORY)
     def load(
         self,
         handle: Any,
