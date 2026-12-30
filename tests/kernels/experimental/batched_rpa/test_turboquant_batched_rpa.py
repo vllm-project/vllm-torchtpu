@@ -369,3 +369,56 @@ def test_pallas_rpa_kernel_batched_turboquant_wiring() -> None:
     ref = np.asarray(_causal_gqa_ref(q, k_dq, v_dq, 0, sm_scale))
     cos, rel_l2 = _cosine_and_rel_l2(np.asarray(out), ref)
     assert cos > 0.999 and rel_l2 < 0.04, f"cos={cos:.6f}, rel_l2={rel_l2:.6f}"
+
+
+def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(monkeypatch) -> None:
+    """4-D shared SEQ_ALONG_LANE pool (non-hybrid HMA) re-views cleanly for TQ."""
+    from jax.sharding import Mesh
+
+    import vllm_torchtpu.layers.adapter.attention as attn_adapter
+
+    monkeypatch.setattr(attn_adapter, "get_chip_version", lambda: "7x")
+    num_blocks, page_size, head_dim = 4, 128, 128
+    # SWA Hkv=4 (98,304 B/page) and Full Hkv=2 (49,152 B/page) share a 4-D pool.
+    pool_shape = (num_blocks, 192, 4, page_size)
+    mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
+    for num_kv_heads in (4, 2):
+        expected_native = attn_adapter._per_token_fp4_kv_cache_shape(
+            1, page_size, num_kv_heads, head_dim
+        )
+        pages_per_pool = int(np.prod(pool_shape[1:])) // int(np.prod(expected_native))
+        assert pages_per_pool >= 1
+        seen: list[tuple[int, ...]] = []
+
+        def _fake_rpa(q, k, v, kv_cache, *args, _seen=seen, **kwargs):
+            _seen.append(tuple(kv_cache.shape))
+            return jnp.zeros_like(q), kv_cache
+
+        kv_pool = jnp.zeros(pool_shape, dtype=jnp.uint8)
+        q = jnp.zeros((4, 8, head_dim), dtype=jnp.bfloat16)
+        k = jnp.zeros((4, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+        v = jnp.zeros((4, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+        new_pool, out = attn_adapter._pallas_rpa_kernel_impl(
+            kv_pool,
+            q,
+            k,
+            v,
+            jnp.array([4], dtype=jnp.int32),
+            jnp.arange(num_blocks, dtype=jnp.int32),
+            jnp.array([0, 4], dtype=jnp.int32),
+            jnp.array([0, 0, 1], dtype=jnp.int32),
+            None,
+            None,
+            None,
+            None,
+            mesh=mesh,
+            sliding_window=None,
+            skip_kv_update=False,
+            rpa_func=_fake_rpa,
+            shard=False,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            turboquant_preset="turboquant_4bit_nc",
+        )
+        assert seen == [(num_blocks * pages_per_pool, *expected_native[1:])]
+        assert tuple(new_pool.shape) == pool_shape
+        assert tuple(out.shape) == tuple(q.shape)

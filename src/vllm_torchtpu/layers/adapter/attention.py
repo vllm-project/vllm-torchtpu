@@ -345,7 +345,11 @@ def _pallas_rpa_kernel_impl(
         kv_cache = kernel_view(kv_cache)
     packed_pool_shape = None
     if kv_cache.ndim == 4:
-        if uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
+        if turboquant_preset is not None:
+            native_shape = _per_token_fp4_kv_cache_shape(
+                1, pool_shape[3], key.shape[1], query.shape[2]
+            )
+        elif uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
             native_shape = rpa_batched_wrapper.get_kv_cache_shape(
                 total_num_pages=1,
                 page_size=pool_shape[3],
