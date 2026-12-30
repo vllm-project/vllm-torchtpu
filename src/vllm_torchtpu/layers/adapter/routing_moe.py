@@ -40,6 +40,7 @@ import jax
 import jax.numpy as jnp
 import torch
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
@@ -50,6 +51,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.additional_config_flags import (
     MOE_REMOTE_SCATTER_KEY,
     additional_config_bool,
+    routing_moe_gmm_vmem_fraction,
 )
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
@@ -186,6 +188,21 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     return moe
 
 
+def _moe_plan(remote_scatter: bool, vmem_fraction: float | None):
+    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
+    asked for, None to leave every choice to tokamax."""
+    gmm_plan = (
+        None
+        if vmem_fraction is None
+        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction)
+    )
+    if not remote_scatter and gmm_plan is None:
+        return None
+    return tk_plan.RoutingMoEPlan(
+        remote_scatter=True if remote_scatter else None, gmm_plan=gmm_plan
+    )
+
+
 @functools.cache
 def _build_op(
     mesh,
@@ -193,16 +210,23 @@ def _build_op(
     mesh_expert_order: tuple[int, ...] | None,
     remote_scatter: bool,
     use_sp: bool,
+    vmem_fraction: float | None,
 ):
-    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=True) if remote_scatter else None
+    moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
     scatter = "remote" if remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
+    # An op name can't hold "." or "-": 0.8 reads "_vmem0p8".
+    vmem = (
+        ""
+        if vmem_fraction is None
+        else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
+    )
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
         _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
@@ -264,9 +288,9 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     # rank's copy is computed.
     moe_config = layer.moe_config
     use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
-    remote_scatter = additional_config_bool(
-        get_current_vllm_config_or_none(), MOE_REMOTE_SCATTER_KEY
-    )
+    vllm_config = get_current_vllm_config_or_none()
+    remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
+    vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
     if remote_scatter and not use_sp:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
@@ -282,11 +306,13 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     )
     order = tuple(order)
     logger.info_once(
-        "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s scatter.",
+        "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
+        "scatter; routing_gmm VMEM fraction %s.",
         ep,
         local_experts,
         "per-device" if use_sp else "replicated",
         "remote" if remote_scatter else "default",
+        "default" if vmem_fraction is None else vmem_fraction,
     )
     return _build_op(
         mesh,
@@ -294,6 +320,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         None if order == tuple(range(ep)) else order,
         remote_scatter,
         use_sp,
+        vmem_fraction,
     )
 
 

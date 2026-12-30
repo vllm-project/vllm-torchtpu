@@ -35,6 +35,7 @@ import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
 from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
+from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
 from vllm_torchtpu.models.olmo35.config import Olmo3MoeConfig, Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
@@ -451,8 +452,8 @@ def _build_kda(monkeypatch):
     monkeypatch.setattr(
         kda_attention, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_op)
-    monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled_op)
+    monkeypatch.setattr(kda_ops, "build_kimi_dispatched_kda_op", build_op)
+    monkeypatch.setattr(kda_ops, "build_kimi_pooled_kda_op", build_pooled_op)
     config = _small_kda_config()
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -839,8 +840,10 @@ class _Stub(nn.Module):
 
 def test_model_keys_the_compile_cache_on_its_prefix(monkeypatch):
     """The TPU compile-prefix patch keys the on-disk compile cache on
-    `self.prefix`. Without it the key falls back to a per-process
-    `_tpu_instance_N` counter and the cache never survives a restart."""
+    `self.prefix`. Without it the key falls back to the class name and the
+    instance's index within its class (`<module>.<qualname>_<index>`), which
+    a restart reuses only if it builds the class's instances in the same
+    order."""
     monkeypatch.setattr(model_mod, "VocabParallelEmbedding", _Stub)
     monkeypatch.setattr(model_mod, "Olmo35DecoderLayer", _Stub)
     vllm_config = SimpleNamespace(

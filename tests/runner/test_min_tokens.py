@@ -47,6 +47,15 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 NEG_INF = float("-inf")
 
 
+def _staging_runner(device="cpu"):
+    """The runner state that `stage_h2d_upload` uses."""
+    return SimpleNamespace(
+        device=torch.device(device),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+
+
 class TestTracker:
     def test_tracks_requests_with_min_tokens_and_stop_ids(self):
         tracker = min_tokens.MinTokensTracker()
@@ -201,7 +210,7 @@ class TestMask:
             min_tokens.plain_rows(state, 0, logits.shape[0]) if rows is None else rows
         )
         table = min_tokens.build_stop_table(state, rows, logits.shape[0])
-        return min_tokens.apply_stop_table(logits, *table)
+        return min_tokens.apply_stop_table(_staging_runner(), logits, *table)
 
     def test_masks_stop_tokens_of_masked_rows(self):
         logits = torch.arange(24, dtype=torch.float32).view(3, 8)
@@ -256,6 +265,17 @@ class TestMask:
         out = self._mask(logits, {0: (5, 0, (2,), True)})
         assert torch.isneginf(out[0, 2]) and torch.isneginf(out).sum() == 1
 
+    def test_stop_table_reaches_device_without_blocking(self, h2d_copies):
+        """The stop ids and restore rows reach the device without blocking,
+        so the host does not wait for the device's queued work."""
+        ids = tuple(range(1, min_tokens.STOP_IDS_WIDTH + 3))
+        copies = h2d_copies("vllm_torchtpu/runner/min_tokens.py")
+        out = self._mask(torch.zeros(2, 32), {0: (5, 0, ids, True)})
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged
+        assert torch.isneginf(out[0, list(ids)]).all()
+
 
 def _request(req_id, params, output):
     return CachedRequestState(
@@ -277,7 +297,10 @@ def _runner(input_batch, requests=(), tracked=()):
     runner.input_batch = input_batch
     runner.requests = {r.req_id: r for r in requests}
     runner._pre_async_results = None
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources, runner._registered_h2d_sources = [], set()
     runner._min_tokens = min_tokens.MinTokensTracker()
+    runner.drafter = None
     for r in requests:
         if r.req_id in tracked:
             runner._min_tokens.add(r.req_id, r.sampling_params)
@@ -466,7 +489,7 @@ def test_update_states_tracks_preempted_requests_again_on_resume(monkeypatch):
     runner.use_async_spec_decode = False
     runner.requests, runner.num_prompt_logprobs = {}, {}
     runner._pre_async_results = None
-    runner._last_sequence_layout_plan = None
+    runner.pcp_manager = None
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
     runner._install_spec_token_room_guard = lambda: None
@@ -612,7 +635,9 @@ def test_precompile_covers_the_mask_calls_serving_makes():
                 state, min_tokens.plain_rows(state, 0, 1), num_rows
             )
             assert table is not None
-            min_tokens.apply_stop_table(runner._dummy_logits(num_rows), *table)
+            min_tokens.apply_stop_table(
+                _staging_runner(), runner._dummy_logits(num_rows), *table
+            )
     assert len(calls) == 8  # mask and restore at 4 buckets
     assert calls <= precompiled
 
@@ -828,6 +853,7 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     for name in (
         "_sample_spec_verify_chunk",
+        "_gather_spec_draft_probs",
         "spec_bonus_and_target_logits",
         "spec_gather_bonus_and_target_logits",
     ):
@@ -1049,8 +1075,11 @@ def test_compiled_mask_on_tpu_matches_reference():
         state, min_tokens.plain_rows(state, 0, 12), logits.shape[0]
     )
     with torch.compiler.set_stance("force_eager"):
-        ref = min_tokens.apply_stop_table(logits, *table)
-    got = min_tokens.apply_stop_table(logits.to(torch.device("tpu")), *table).cpu()
+        ref = min_tokens.apply_stop_table(_staging_runner(), logits, *table)
+    tpu = torch.device("tpu")
+    # Holds the staged host chunks until `.cpu()` has synchronized.
+    tpu_runner = _staging_runner("tpu")
+    got = min_tokens.apply_stop_table(tpu_runner, logits.to(tpu), *table).cpu()
     assert torch.equal(got, ref)
     assert torch.isneginf(ref[0, [0, 5, 1023]]).all() and ref[3, 7] == 1.0
     assert torch.isneginf(ref[9, : min_tokens.STOP_IDS_WIDTH + 2]).all()

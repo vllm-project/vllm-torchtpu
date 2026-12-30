@@ -64,9 +64,6 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnInterleavedColumnParallelLinear,
 )
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
@@ -130,6 +127,7 @@ if TYPE_CHECKING:
         query_start_loc: torch.Tensor
         request_distribution: torch.Tensor
         mamba_state_indices: torch.Tensor | None
+        use_pcp_streaming: bool
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -937,13 +935,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
         return gdn_impl
 
+    @staticmethod
     def _prepare_pooled_gdn_input(
-        self,
         mixed_qkv: jax.Array,
         seq_lens: jax.Array,
         mesh: jax.sharding.Mesh,
+        num_spec_tokens: int,
     ) -> jax.Array | Conv1DInput:
-        """Keep the ordinary projection input unchanged."""
+        """Keep the ordinary projection input unchanged. Subclasses override it
+        as a staticmethod with the same signature: the shared op calls it off
+        the class, without a layer."""
         return mixed_qkv
 
     def _build_pooled_gdn_op(
@@ -984,12 +985,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # traced forward; no shape of it may reach a Python int).
         packed_size = 0
         if kernel_metadata is not None:
-            scheduler = getattr(vllm_config, "scheduler_config", None)
-            max_tokens = getattr(scheduler, "max_num_batched_tokens", None) or 16384
-            max_seqs = getattr(scheduler, "max_num_seqs", None) or 256
+            scheduler = vllm_config.scheduler_config
+            max_tokens = scheduler.max_num_batched_tokens
+            max_seqs = scheduler.max_num_seqs
+            if not max_tokens or not max_seqs:
+                raise ValueError(
+                    "VLLM_TPU_GDN_STEP_KERNEL_METADATA sizes the step metadata from "
+                    "scheduler_config.max_num_batched_tokens and max_num_seqs; got "
+                    f"{max_tokens} and {max_seqs}"
+                )
             packed_size = gdn_v3_wrapper.packed_kernel_metadata_size(
                 max_tokens, max_seqs, num_spec_tokens
             )
+
+        # Bound off the class so the shared cached op never holds a layer.
+        prepare_input = type(self)._prepare_pooled_gdn_input
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -1018,7 +1028,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             # pool adapters index flat kernel blocks along dim 0; both reshapes
             # compile to zero-copy bitcasts on the donated buffer.
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
-            prepared_qkv = self._prepare_pooled_gdn_input(mixed_qkv, seq_lens, mesh)
+            prepared_qkv = prepare_input(mixed_qkv, seq_lens, mesh, num_spec_tokens)
             result = gdn_attention_pooled_core_tpu(
                 prepared_qkv,
                 b,
@@ -1665,7 +1675,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
     ) -> torch.Tensor:
         """Run the mandatory fused path for an allocated pooled PCP call."""
-        if not is_pcp_streaming_attention_metadata(attn_metadata):
+        if not attn_metadata.use_pcp_streaming:
             raise RuntimeError(
                 "PCP is configured with a unified pool, but attention "
                 "metadata does not use the PCP streaming sequence layout."
@@ -1983,7 +1993,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 )
                 if mamba_request_distribution is not None:
                     request_distribution = mamba_request_distribution
-                use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+                use_pcp_streaming = attn_metadata.use_pcp_streaming
                 query_start_loc = attn_metadata.query_start_loc
                 seq_lens = attn_metadata.seq_lens
                 if sp_half is not None:
