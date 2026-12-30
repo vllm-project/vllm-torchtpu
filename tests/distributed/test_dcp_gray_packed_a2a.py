@@ -245,11 +245,20 @@ def test_prebuild_gray_packed_a2a_op_and_fallback(
     assert op is not None
     assert built_ops == [("dcp_lane/dcp", (0, 1, 3, 2))]
 
-    # Fallback on T > max_tokens routes through fallback_group + rank_tensor.
-    fb_calls: list[tuple[object, torch.Tensor | None]] = []
+    # Both fallback paths (T > max_tokens and unsupported dtype) route through
+    # fallback_group and forward rs_dtype, weight_in_out_dtype, and rank_tensor.
+    fb_calls: list[tuple[object, torch.dtype | None, bool, torch.Tensor | None]] = []
 
-    def _fake_ag_rs(out, lse, grp, return_lse=False, rs_dtype=None, rank_tensor=None):
-        fb_calls.append((grp, rank_tensor))
+    def _fake_ag_rs(
+        out,
+        lse,
+        grp,
+        return_lse=False,
+        rs_dtype=None,
+        weight_in_out_dtype=False,
+        rank_tensor=None,
+    ):
+        fb_calls.append((grp, rs_dtype, weight_in_out_dtype, rank_tensor))
         return out[:, :2], lse[:, :2]
 
     monkeypatch.setattr(dcp_comm, "cp_lse_ag_out_rs", _fake_ag_rs)
@@ -263,9 +272,26 @@ def test_prebuild_gray_packed_a2a_op_and_fallback(
         lse_big,
         dcp_grp,
         prebuilt_op=op,
+        rs_dtype=torch.bfloat16,
+        weight_in_out_dtype=True,
         fallback_group=gray_grp,
         rank_tensor=rank_t,
     )
     assert res_o.shape == (260, 2, 16)
     assert res_l.shape == (260, 2)
-    assert fb_calls == [(gray_grp, rank_t)]
+    assert fb_calls == [(gray_grp, torch.bfloat16, True, rank_t)]
+
+    fb_calls.clear()
+    out_f32 = torch.ones((16, 8, 16), dtype=torch.float32)
+    lse_bf16 = torch.zeros((16, 8), dtype=torch.bfloat16)
+    dcp_comm.cp_lse_gray_packed_a2a(
+        out_f32,
+        lse_bf16,
+        dcp_grp,
+        prebuilt_op=op,
+        rs_dtype=torch.bfloat16,
+        weight_in_out_dtype=True,
+        fallback_group=gray_grp,
+        rank_tensor=rank_t,
+    )
+    assert fb_calls == [(gray_grp, torch.bfloat16, True, rank_t)]

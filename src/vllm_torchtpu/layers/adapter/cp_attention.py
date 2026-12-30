@@ -36,6 +36,7 @@ from vllm_torchtpu.distributed.dcp_comm import (
     _GRAY_PACKED_A2A_MAX_TOKENS,
     cp_lse_ag_out_rs,
     cp_lse_gray_packed_a2a,
+    cp_lse_packed_a2a,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
@@ -313,10 +314,14 @@ def forward_with_dcp(
     gray_group: Any | None = None,
     dcp_gray_rank: torch.Tensor | None = None,
     gray_packed_a2a_op: Any | None = None,
+    gqa_rs_bf16: bool = False,
+    dcp_comm_packed_a2a: bool = False,
+    packed_a2a_op: Any | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
-        shard, then partials are merged by `cp_lse_ag_out_rs` back to own heads.
+        shard, then partials are merged by `cp_lse_ag_out_rs` (or opt-in
+        `cp_lse_packed_a2a` on small backbone decode buckets) back to own heads.
     2. NEW_TOKENS_ONLY: new tokens aren't DCP-sharded (every rank has the
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
@@ -373,6 +378,7 @@ def forward_with_dcp(
         else dcp_rank
     )
     rank_tensor = active_rank if isinstance(active_rank, torch.Tensor) else None
+    rs_dtype = ctx_output.dtype if gqa_rs_bf16 else None
     use_gray_packed_a2a = (
         gray_group is not None
         and gray_packed_a2a_op is not None
@@ -387,7 +393,19 @@ def forward_with_dcp(
             dcp_group,
             prebuilt_op=gray_packed_a2a_op,
             max_tokens=_GRAY_PACKED_A2A_MAX_TOKENS,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=gqa_rs_bf16,
             fallback_group=comm_group,
+            rank_tensor=rank_tensor,
+        )
+    elif dcp_comm_packed_a2a and vllm_compilation_backends.model_tag == "backbone":
+        ctx_output, ctx_lse = cp_lse_packed_a2a(
+            ctx_output,
+            ctx_lse,
+            comm_group,
+            prebuilt_op=packed_a2a_op,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=gqa_rs_bf16,
             rank_tensor=rank_tensor,
         )
     else:
@@ -396,6 +414,8 @@ def forward_with_dcp(
             ctx_lse,
             comm_group,
             return_lse=True,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=gqa_rs_bf16,
             rank_tensor=rank_tensor,
         )
 

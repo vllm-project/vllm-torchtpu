@@ -65,6 +65,12 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype. Off by default.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
 # `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
 # `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
@@ -74,6 +80,31 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# Opt-in bf16 reduce-scatter for GQA DCP CACHE_ONLY merge in forward_with_dcp.
+# When it helps: under GQA DCP (dcp_world_size > 1) on large [T, H * dcp, D]
+# prefill or high-token buckets where reduce-scatter ICI bytes and the
+# intermediate f32 [T, H * dcp, D] buffer dominate merge time; cuts
+# reduce-scatter traffic in half and skips materializing that f32 buffer while
+# keeping LSE all_gather, logsumexp, and weight > 0 masking in f32.
+# Kept opt-in (default false) so other GQA models keep f32 multiply and
+# reduce-scatter numerics (and MLA's existing TPU_DCP_RS_OUT_PRECISION
+# path keeps its f32 multiply via weight_in_out_dtype=False) until
+# cross-model GQA DCP evals cover them. Changes the compiled graph, so it
+# stays out of
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+DCP_GQA_RS_BF16_KEY = "tpu_dcp_gqa_rs_bf16"
+
+# Opt-in single-exchange packed all_to_all GQA decode merge under DCP (default
+# off; falls back to cp_lse_ag_out_rs above 512 tokens). Uses an
+# --additional-config boolean during rollout (R-6.2) with a 512-token cutoff
+# for single-exchange packed jax.lax.all_to_all pallas.jax_op over GQA
+# head_dim, kept separate from Sparse MLA's older TPU_DCP_LSE_MERGE_A2A
+# (64-token two-exchange all_to_all over kv_lora_rank in cp_mla_attention.py).
+# Changes the compiled graph, so it stays out of HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Removal condition (R-6.2): remove once packed all_to_all is validated as the
+# default GQA DCP decode merge path or superseded by a unified collective path.
+DCP_COMM_PACKED_A2A_KEY = "tpu_dcp_comm_packed_a2a"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host

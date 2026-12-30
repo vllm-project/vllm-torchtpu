@@ -56,6 +56,7 @@ from vllm_torchtpu.compilation.graph_fingerprint import (
     graph_is_rank_dependent,
 )
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
+from vllm_torchtpu.distributed.tpu_communicator import installed_model_all_reduce
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
 
@@ -334,7 +335,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
-    # Builds the single-mesh Gray packed A2A jax_op behind a custom-op boundary.
+    # Packed all_to_all DCP decode merge op (`pallas::dcp_packed_a2a_merge_*`)
+    # and single-mesh Gray packed A2A jax_op behind a custom-op boundary.
     "vllm_torchtpu/distributed/dcp_comm.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
@@ -639,6 +641,11 @@ def compute_tpu_compilation_hash(
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):
         factors["moe_routing_counts"] = True
+    # A model all-reduce installed at load (tpu_communicator) replaces vLLM's
+    # in the compiled programs; without one the key is unchanged.
+    model_all_reduce = installed_model_all_reduce()
+    if model_all_reduce is not None:
+        factors["model_all_reduce"] = model_all_reduce
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
