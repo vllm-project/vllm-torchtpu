@@ -1694,3 +1694,80 @@ class TestMoERequantizationChunks:
         monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", value)
         with pytest.raises(ValueError):
             envs.TPU_MOE_REQUANT_CHUNK_BYTES  # noqa: B018
+
+
+def test_fp8_moe_routing_moe_dequant_dispatch(monkeypatch):
+    """apply_monolithic uses routing_moe_dequant when prequant + dq op are active."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter import routing_moe as rm
+    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+    method = object.__new__(fp8_mod.VllmFp8MoEMethodTPU)
+    method._tpu_activation_str = "silu"
+    method._use_adaptive_fused_moe = False
+    method._tpu_topk_weights_float32 = False
+    setattr(method, rm.ROUTING_MOE_OP_ATTR, object())
+    setattr(method, rm.ROUTING_MOE_DQ_OP_ATTR, object())
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.fused_moe_ep.fused_moe_ep_supported",
+        lambda _owner: False,
+    )
+    calls = []
+    monkeypatch.setattr(
+        moe_routing,
+        "route",
+        lambda layer, x, router_logits, input_ids=None, **kw: (
+            calls.append(("route", kw.get("weights_dtype")))
+            or (torch.ones((2, 1)), torch.zeros((2, 1), dtype=torch.int32))
+        ),
+    )
+    monkeypatch.setattr(
+        rm,
+        "routing_moe_dequant",
+        lambda owner, layer, x_q, x_scale, tw, tid: (
+            calls.append(("dq", x_q.shape, x_scale.shape)) or torch.zeros((2, 4))
+        ),
+    )
+    monkeypatch.setattr(
+        rm,
+        "routing_moe",
+        lambda owner, layer, x, tw, tid: (calls.append(("std",)) or torch.ones((2, 4))),
+    )
+
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(is_sequence_parallel=False),
+        w13_weight=torch.zeros((2, 4, 8)),
+    )
+    x = torch.zeros((2, 4), dtype=torch.uint8)
+    logits = torch.zeros((2, 2))
+    x_q = torch.zeros((2, 4), dtype=torch.uint8)
+    x_scale = torch.ones((2, 1), dtype=torch.float32)
+
+    # Without _ACTIVE_MOE_PREQUANT -> standard routing_moe.
+    out_std = fp8_mod.VllmFp8MoEMethodTPU.apply_monolithic(method, layer, x, logits)
+    assert out_std.equal(torch.ones((2, 4)))
+    assert calls == [("route", None), ("std",)]
+
+    # With _ACTIVE_MOE_PREQUANT + _routing_moe_dq_op -> routing_moe_dequant.
+    calls.clear()
+    rm._ACTIVE_MOE_PREQUANT.append((x_q, x_scale))
+    try:
+        out_dq = fp8_mod.VllmFp8MoEMethodTPU.apply_monolithic(method, layer, x, logits)
+    finally:
+        rm._ACTIVE_MOE_PREQUANT.pop()
+    assert out_dq.equal(torch.zeros((2, 4)))
+    assert calls == [("route", torch.bfloat16), ("dq", (2, 4), (2, 1))]
+
+    # Without _routing_moe_dq_op -> standard routing_moe even if prequant active.
+    calls.clear()
+    setattr(method, rm.ROUTING_MOE_DQ_OP_ATTR, None)
+    rm._ACTIVE_MOE_PREQUANT.append((x_q, x_scale))
+    try:
+        out_fb = fp8_mod.VllmFp8MoEMethodTPU.apply_monolithic(method, layer, x, logits)
+    finally:
+        rm._ACTIVE_MOE_PREQUANT.pop()
+    assert out_fb.equal(torch.ones((2, 4)))
+    assert calls == [("route", None), ("std",)]
