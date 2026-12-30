@@ -73,6 +73,24 @@ def activate_gate(
     return cfg.gate_lower_bound * jax.nn.sigmoid(jnp.exp(a_log) * (a_f32 + dt_bias))
 
 
+# exp overflows float32 at ~88.7; keep the factored diagonal's largest
+# exponent well inside it.
+_MAX_DIAG_EXPONENT = 64.0
+
+
+def _factored_diagonal(cfg: config.GDNConfig, block_size: int) -> bool:
+    """Whether the diagonal sub-blocks can take the factored GEMM.
+
+    Factored through the sub-block's middle row, a diagonal block's factors
+    carry exponents up to |gate_lower_bound| * ceil(block_size / 2): 40 at
+    -5.0 and block_size 16. An unbounded gate (Kimi-Linear) has no such bound
+    and keeps the exact pairwise differences.
+    """
+    if cfg.gate_lower_bound is None:
+        return False
+    return -cfg.gate_lower_bound * ((block_size + 1) // 2) <= _MAX_DIAG_EXPONENT
+
+
 def chunked_kda_per_seq(
     q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
     k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
@@ -130,20 +148,16 @@ def chunked_kda_per_seq(
     # validates: the activated gate is <= 0, i.e. `gate_lower_bound` is
     # negative when given.
     #
-    # TODO(alynie): a bounded gate could take the factored path on the
-    # diagonal too, collapsing the rank-4 [H, BC, BC, K] VPU contraction into
-    # one more GEMM. The largest exponent that produces is the spread of
-    # g_cumsum across one sub-block, |lower_bound| * (block_size - 1): 75 at
-    # -5.0 and block_size=16, against float32's exp overflow at ~88.7. The
-    # headroom is thin and scales with block_size -- 32 gives 155 and
-    # overflows even bounded -- so it needs a guard on
-    # `triangular_block_size` as well as on the bound.
+    # A bounded gate lets the diagonal take the factored GEMM too (see
+    # `_factored_diagonal`), which replaces the rank-4 [H, BC, BC, K] VPU
+    # contraction and the pairwise decays of the forward substitution.
     block_size = min(cfg.triangular_block_size, cfg.chunk_size)
     assert cfg.chunk_size % block_size == 0, (
         f"chunk_size ({cfg.chunk_size}) must be divisible by "
         f"triangular block_size ({block_size})"
     )
     num_blocks = cfg.chunk_size // block_size
+    factored_diag = _factored_diagonal(cfg, block_size)
 
     identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)
     causal_mask_block = (
@@ -190,6 +204,26 @@ def chunked_kda_per_seq(
 
                 aqk_col_blocks.append(b_aqk)
                 L_interaction_blocks.append(b_L)
+
+            elif c_b == r_b and factored_diag:
+                # Diagonal, bounded gate: factored through the sub-block's
+                # middle row (exponents bounded by `_factored_diagonal`), at
+                # full f32 precision as the exact VPU path it replaces.
+                g_mid = g_row[:, block_size // 2 : block_size // 2 + 1, :]
+                up = jnp.exp(g_row - g_mid)
+                qk_scaled_merged = jnp.concat(
+                    [q_row * up, (k_row * beta_row) * up], axis=1
+                )
+                gemm_out = jax.lax.dot(
+                    qk_scaled_merged,
+                    k_row * jnp.exp(g_mid - g_row),
+                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                )
+                b_aqk, diag_L = jnp.split(gemm_out, 2, axis=1)
+                b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
+                aqk_col_blocks.append(b_aqk)
 
             elif c_b == r_b:
                 # Diagonal: exact pairwise differences on the VPU. [H, BC,
@@ -242,17 +276,22 @@ def chunked_kda_per_seq(
             if i == 0:
                 x_row = rhs_row
             else:
-                # Pairwise channel decay against strictly preceding
-                # tokens in this sub-block.
-                delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
-                k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
+                if factored_diag:
+                    L_row_i = diag_L[:, i, :i]  # [H, i]
+                else:
+                    # Pairwise channel decay against strictly preceding
+                    # tokens in this sub-block.
+                    delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
+                    k_decayed_prev = k_row[:, :i, :] * jnp.exp(
+                        jnp.minimum(delta_g_i, 0.0)
+                    )
 
-                # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
-                L_row_i = jnp.sum(
-                    (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
-                    * k_decayed_prev,
-                    axis=-1,
-                )  # [H, i]
+                    # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
+                    L_row_i = jnp.sum(
+                        (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
+                        * k_decayed_prev,
+                        axis=-1,
+                    )  # [H, i]
 
                 # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
                 solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
