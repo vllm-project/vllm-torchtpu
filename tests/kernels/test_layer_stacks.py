@@ -92,6 +92,7 @@ def test_reads_each_row_bit_for_bit_with_x64():
         (41, jnp.float32, 8),
         (70, jnp.int8, 32),
         (5, jnp.bfloat16, 5),
+        (100, jnp.int4, 64),
     ],
 )
 def test_row_block_bytes_count_the_block_row_spec_fetches(rows, dtype, block_rows):
@@ -99,4 +100,5 @@ def test_row_block_bytes_count_the_block_row_spec_fetches(rows, dtype, block_row
     stack = jnp.zeros((rows, 256), dtype)
     with v6e_device():
         assert row_spec(stack, lambda i: 0).block_shape == (block_rows, 256)
-        assert row_block_bytes(stack) == block_rows * 256 * jnp.dtype(dtype).itemsize
+        bits = block_rows * 256 * jax.dtypes.itemsize_bits(dtype)
+        assert row_block_bytes(stack) == bits // 8
