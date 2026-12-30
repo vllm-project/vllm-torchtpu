@@ -199,12 +199,13 @@ def _causal_dense_kernel(
             s *= sm_scale
             if k_scale != 1.0:
                 s *= k_scale
-            key_pos = p * BLOCK_KEYS + lax.broadcasted_iota(
-                jnp.int32, (tq, 1, BLOCK_KEYS), 2
-            )
-            keep = key_pos < row_bound
-            if masked:
-                keep &= selected(slot)[:, None, :]
+            if masked:  # a row's bitmap holds only keys below its bound
+                keep = selected(slot)[:, None, :]
+            else:
+                key_pos = p * BLOCK_KEYS + lax.broadcasted_iota(
+                    jnp.int32, (tq, 1, BLOCK_KEYS), 2
+                )
+                keep = key_pos < row_bound
             s = jnp.where(
                 keep, s.reshape(tq, num_heads, BLOCK_KEYS), _MASK_VALUE
             ).reshape(s.shape)

@@ -1231,13 +1231,14 @@ def sparse_ragged_paged_attention(
         gathering their "-1" padding, which the attention zeroes and masks.
         Same output; pays off when rows hold far fewer than `topk` live
         entries (early prefill positions).
-      causal_dense_rows: NoPE only, without `return_lse` (ignored otherwise):
-        chunks whose rows each selected every causal key skip the gather and
-        attend their sequence's pages densely (`causal_dense`). Same keys and
-        softmax, accumulated online across pages.
-      masked_dense_max_keys: With `causal_dense_rows`, also attend densely the
-        chunks whose rows selected only keys below this many, masked by a
-        SparseCore-built selection bitmap. 0 disables it.
+      causal_dense_rows: NoPE only, without `return_lse`, in whole chunks
+        (ignored otherwise): the rows of a chunk past its last row that did
+        not select every causal key skip the gather and attend their
+        sequence's pages densely (`causal_dense`). Same keys and softmax,
+        accumulated online across pages.
+      masked_dense_max_keys: With `causal_dense_rows`, rows that selected only
+        keys below this many qualify too, masked by a SparseCore-built
+        selection bitmap. 0 disables it.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1534,7 +1535,7 @@ def sparse_ragged_paged_attention(
             q = result
 
     if dense_plan is not None:
-        # Dense chunks' rows still hold their queries.
+        # Rows from each chunk's first dense row on still hold their queries.
         _, first_row, num_rows, first_bound = dense_plan
         q = causal_dense.causal_dense_nope_attention(
             q,
