@@ -24,7 +24,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import importlib
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import torch
@@ -119,6 +119,7 @@ def _pallas_rpa_kernel_dcp(
     verify_window: bool = False,
     q_is_fp8_u8: bool = False,
     use_dcp_new_decode_window: bool = False,
+    compact_lse: bool | Literal["auto"] = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
@@ -229,7 +230,7 @@ def _pallas_rpa_kernel_dcp(
         return_lse=True,
         # The metadata rule for unreached LSE rows assumes no window.
         init_lse=sliding_window is not None,
-        compact_lse="auto" if envs.TPU_BATCHED_RPA_COMPACT_LSE else False,
+        compact_lse=compact_lse,
         out_dtype=out_dtype,
         kv_layout=kv_layout,
         cache_run_ratio=cache_run_ratio,
@@ -372,6 +373,9 @@ def build_dcp_kernels(
     if cache_run_ratio < 1:
         raise ValueError(f"cache_run_ratio must be >= 1, got {cache_run_ratio}")
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
+    compact_lse: bool | Literal["auto"] = (
+        "auto" if envs.TPU_BATCHED_RPA_COMPACT_LSE else False
+    )
     base_key = (
         sliding_window,
         sm_scale,
@@ -386,6 +390,7 @@ def build_dcp_kernels(
         cache_run_ratio,
         cache_decode_block,
         verify_window,
+        compact_lse,
     )
     new_block = envs.TPU_BATCHED_RPA_DCP_NEW_DECODE_BLOCK
     new_bkv = new_block[0] if new_block is not None else None
@@ -424,6 +429,7 @@ def build_dcp_kernels(
             ),
             verify_window=verify_window,
             q_is_fp8_u8=direct_fp8_q,
+            compact_lse=compact_lse,
         )
         op_prefix = (
             f"pallas::rpa_dcp_cache_r{cache_run_ratio}"
@@ -452,6 +458,7 @@ def build_dcp_kernels(
             decode_block_bkv=new_bkv,
             decode_block_batch=new_batch,
             use_dcp_new_decode_window=use_dcp_new_decode_window,
+            compact_lse=compact_lse,
         )
         cached_new = _DCP_KERNEL_REGISTRY[new_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_new_{_alloc_instance_id()}", fn
