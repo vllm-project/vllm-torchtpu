@@ -399,6 +399,8 @@ def mhc_fused_post_pre(
         "norm_eps",
         "token_block_size",
         "vmem_limit_bytes",
+        "layer_out_tokens",
+        "layer_out_offset",
         "operands_in_hbm",
     ),
 )
@@ -421,6 +423,9 @@ def fused_post_pre_gated(
     *,
     token_block_size: int = 256,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    layer_out: jax.Array | None = None,
+    layer_out_tokens: int | None = None,
+    layer_out_offset: int = 0,
     operands_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The whole mHC seam as one Pallas kernel, with no XLA ops around it.
@@ -442,6 +447,11 @@ def fused_post_pre_gated(
             is paid once per block, so prefill takes the largest block that
             fits (256: 1075 vs 1483 us for two seams at 8192 tokens on
             tpu7x); a decode bucket is one block of its own size.
+        layer_out_tokens: when set, ``layer2d`` is a (layer_out_tokens,
+            hidden_size) buffer with this call's rows at ``layer_out_offset``,
+            so calls on row chunks of one step fill one layer input without a
+            concatenation. Rows outside are ``layer_out``'s, updated in place
+            (aliased), or unwritten without it.
         operands_in_hbm: keep every operand in HBM for the kernel's own
             pipeline to read. A seam right after a kernel that declares all
             of VMEM (the fused MoE) otherwise has XLA stage its small
@@ -485,7 +495,22 @@ def fused_post_pre_gated(
         vmem_need=_vmem_need,
         vmem_limit_bytes=vmem_limit_bytes,
     )
+    layer_tokens = padded_tokens if layer_out_tokens is None else layer_out_tokens
+    if layer_out_tokens is not None and (
+        padded_tokens != num_tokens
+        or layer_out_offset % tb
+        or layer_out_offset + num_tokens > layer_out_tokens
+    ):
+        raise ValueError(
+            f"{num_tokens} rows at {layer_out_offset} of a {layer_out_tokens}-row "
+            f"layer output: rows must fill whole {tb}-token blocks inside it."
+        )
+    if layer_out is not None and layer_out.shape != (layer_tokens, hidden_size):
+        raise ValueError(
+            f"layer_out {layer_out.shape} is not ({layer_tokens}, {hidden_size})"
+        )
     x2d, res2d, post2d, comb2d = utils.pad_to(padded_tokens, x2d, res2d, post2d, comb2d)
+    layer_block = layer_out_offset // tb
 
     declared_vmem, cost_estimate = utils.decode_seam_params(
         padded_tokens,
@@ -501,18 +526,28 @@ def fused_post_pre_gated(
     )
 
     resident = pl.BlockSpec((hc_mult3, hc_hidden), lambda i: (0, 0))
+    kernel = functools.partial(
+        _gated_kernel,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        sinkhorn_repeat=sinkhorn_repeat,
+        norm_eps=norm_eps,
+    )
+    aliased: tuple[jax.Array, ...] = ()
+    if layer_out is not None:
+        aliased = (layer_out,)
+        seam_kernel = kernel
+
+        def kernel(*refs):
+            # refs[9] is layer_out: the same buffer as the layer output.
+            seam_kernel(*refs[:9], *refs[10:])
+
     new_res, post_mix, comb_mix, layer2d = pl.pallas_call(
-        functools.partial(
-            _gated_kernel,
-            hc_mult=hc_mult,
-            hidden_size=hidden_size,
-            rms_eps=rms_eps,
-            hc_pre_eps=hc_pre_eps,
-            hc_sinkhorn_eps=hc_sinkhorn_eps,
-            hc_post_mult_value=hc_post_mult_value,
-            sinkhorn_repeat=sinkhorn_repeat,
-            norm_eps=norm_eps,
-        ),
+        kernel,
         grid=(padded_tokens // tb,),
         in_specs=[
             pl.BlockSpec((tb, hidden_size), lambda i: (i, 0)),
@@ -524,19 +559,21 @@ def fused_post_pre_gated(
             resident,
             pl.BlockSpec(utils.GATE_TABLE_SHAPE, lambda i: (0, 0)),
             pl.BlockSpec((1, hidden_size), lambda i: (0, 0)),
-        ],
+        ]
+        + [pl.BlockSpec(memory_space=pl.ANY)] * len(aliased),
         out_specs=[
             pl.BlockSpec((tb, hc_hidden), lambda i: (i, 0)),
             pl.BlockSpec((tb, hc_mult), lambda i: (i, 0)),
             pl.BlockSpec((tb, hc_mult * hc_mult), lambda i: (i, 0)),
-            pl.BlockSpec((tb, hidden_size), lambda i: (i, 0)),
+            pl.BlockSpec((tb, hidden_size), lambda i: (i + layer_block, 0)),
         ],
         out_shape=[
             jax.ShapeDtypeStruct((padded_tokens, hc_hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((padded_tokens, hc_mult), jnp.float32),
             jax.ShapeDtypeStruct((padded_tokens, hc_mult * hc_mult), jnp.float32),
-            jax.ShapeDtypeStruct((padded_tokens, hidden_size), jnp.bfloat16),
+            jax.ShapeDtypeStruct((layer_tokens, hidden_size), jnp.bfloat16),
         ],
+        input_output_aliases={9: 3} if aliased else {},
         compiler_params=compiler_params,
         cost_estimate=cost_estimate,
     )(
@@ -544,13 +581,14 @@ def fused_post_pre_gated(
             pltpu.with_memory_space_constraint(a, pltpu.HBM) if operands_in_hbm else a
             for a in (x2d, res2d, post2d, comb2d, fn_hi, fn_mid, fn_lo)
             + (gate_table, norm_weight)
-        )
+        ),
+        *aliased,
     )
 
-    return cast(
-        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-        utils.trim_to(num_tokens, new_res, post_mix, comb_mix, layer2d),
-    )
+    new_res, post_mix, comb_mix = utils.trim_to(num_tokens, new_res, post_mix, comb_mix)
+    if layer_out_tokens is None:
+        (layer2d,) = utils.trim_to(num_tokens, layer2d)
+    return new_res, post_mix, comb_mix, layer2d
 
 
 def mhc_fused_post_pre_gated(
@@ -572,11 +610,15 @@ def mhc_fused_post_pre_gated(
     *,
     token_block_size: int = 256,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    layer_out: jax.Array | None = None,
+    layer_out_tokens: int | None = None,
+    layer_out_offset: int = 0,
     operands_in_hbm: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``mhc_fused_post_pre`` with pre-split weights, its layer input
     RMS-normalized by ``norm_weight`` (hidden_size,), all in one kernel.
-    Returns (residual_cur, post_mix_cur, comb_mix_cur, normed_layer_input).
+    Returns (residual_cur, post_mix_cur, comb_mix_cur, normed_layer_input);
+    ``layer_out*`` as in ``fused_post_pre_gated`` (with token-major inputs).
     """
     outer_shape = residual.shape[:-2]
     hc_mult, hidden_size = residual.shape[-2:]
@@ -599,11 +641,16 @@ def mhc_fused_post_pre_gated(
         norm_eps,
         token_block_size=token_block_size,
         vmem_limit_bytes=vmem_limit_bytes,
+        layer_out=layer_out,
+        layer_out_tokens=layer_out_tokens,
+        layer_out_offset=layer_out_offset,
         operands_in_hbm=operands_in_hbm,
     )
     return (
         new_res2d.reshape(*outer_shape, hc_mult, hidden_size),
         post_mix.reshape(*outer_shape, hc_mult, 1),
         comb_mix.reshape(*outer_shape, hc_mult, hc_mult),
-        layer2d.reshape(*outer_shape, hidden_size),
+        layer2d
+        if layer_out_tokens is not None
+        else layer2d.reshape(*outer_shape, hidden_size),
     )

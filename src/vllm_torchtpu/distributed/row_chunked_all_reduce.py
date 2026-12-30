@@ -52,8 +52,10 @@ SC_ALL_REDUCE_OFFLOAD_FLAG = (
 # both the all-reduce and its consumer.
 MAX_ROW_CHUNKS = 8
 
-# Rows per chunk stay a multiple of the bf16 sublane tile.
-_ROW_ALIGN = 16
+# Rows per chunk stay a multiple of the mHC seam kernel's largest token block
+# (fused_post_pre_kernel.fused_post_pre_gated), whose smaller blocks divide it,
+# so the seam of a chunk fills whole blocks of the step's layer input.
+_ROW_ALIGN = 256
 
 
 def sc_all_reduce_offload_min_bytes() -> int | None:
@@ -97,28 +99,36 @@ def project_in_row_chunks(
 def all_reduce_rows_then(
     partial: jax.Array,
     axis_name: Any,
-    consumer: Callable[..., tuple[jax.Array, ...]],
+    consumer: Callable[..., tuple[tuple[jax.Array, ...], Any]],
     *rows: jax.Array,
-) -> tuple[jax.Array, ...]:
-    """`consumer(psum(partial, axis_name), *rows)` for a row-wise `consumer`
-    whose outputs are all token-major, with `partial` reduced in
-    :func:`row_chunks` chunks and each chunk's consumer beside the next
-    chunk's reduction. Inside a shard_map over `axis_name`."""
+    carry: Any = None,
+) -> tuple[tuple[jax.Array, ...], Any]:
+    """A row-wise `consumer` of `psum(partial, axis_name)`, with `partial`
+    reduced in :func:`row_chunks` chunks and each chunk's consumer beside the
+    next chunk's reduction. Inside a shard_map over `axis_name`.
+
+    `consumer(chunk, chunks, reduced, *rows, carry)` takes chunk `chunk` of
+    `chunks` (the reduced rows and the same rows of each of `rows`) and
+    returns its token-major outputs and the next `carry` (a buffer the chunks
+    fill in place, say). Returns the outputs concatenated over the chunks and
+    the last carry.
+    """
     n = row_chunks(
         partial.shape[0], partial.size // partial.shape[0] * partial.dtype.itemsize
     )
     if n == 1:
-        return consumer(jax.lax.psum(partial, axis_name), *rows)
+        return consumer(0, 1, jax.lax.psum(partial, axis_name), *rows, carry)
     parts = jnp.split(partial, n)
     chunk_rows = list(zip(*(jnp.split(r, n) for r in rows)))
     reduced = jax.lax.psum(parts[0], axis_name)
     outs: list[tuple[jax.Array, ...]] = []
     for k in range(n):
         if k + 1 < n:
-            after = (reduced, *(outs[-1] if outs else ()))
+            after = (reduced, *(outs[-1] if outs else ()), carry)
             operand, _ = jax.lax.optimization_barrier((parts[k + 1], after))
             next_reduced = jax.lax.psum(operand, axis_name)
-        outs.append(consumer(reduced, *chunk_rows[k]))
+        out, carry = consumer(k, n, reduced, *chunk_rows[k], carry)
+        outs.append(out)
         if k + 1 < n:
             reduced = next_reduced
-    return tuple(jnp.concatenate(chunks, axis=0) for chunks in zip(*outs))
+    return tuple(jnp.concatenate(chunks, axis=0) for chunks in zip(*outs)), carry

@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.distributed import row_chunked_all_reduce as rc
 
-ROWS, HIDDEN = 256, 128
+ROWS, HIDDEN = 1024, 128
 ROW_BYTES = HIDDEN * 2
 
 
@@ -46,6 +46,8 @@ def _set_threshold(monkeypatch, threshold):
         (4 << 20, 8192, 8),  # at most MAX_ROW_CHUNKS
         (16 << 20, 4096, 2),
         (16 << 20, 2048, 1),
+        # Chunks fill whole 256-row seam blocks: 4 x 3200 would not.
+        (16 << 20, 12800, 2),
         (16 << 20, 32, 1),  # decode
     ],
 )
@@ -56,9 +58,10 @@ def test_row_chunks(monkeypatch, threshold, rows, chunks):
 
 def test_row_chunks_split_rows_evenly(monkeypatch):
     _set_threshold(monkeypatch, 1)
-    assert rc.row_chunks(64, 2) == 4
-    assert rc.row_chunks(32, 2) == 2
-    assert rc.row_chunks(48, 2) == 1
+    assert rc.row_chunks(4096, 2) == 8
+    assert rc.row_chunks(3072, 2) == 4
+    assert rc.row_chunks(12800, 2) == 2
+    assert rc.row_chunks(768, 2) == 1
 
 
 def test_last_threshold_flag_wins(monkeypatch):
@@ -76,18 +79,29 @@ def _consumer(x, residual, scale):
 
 
 def _run(chunked: bool, x, residual, scale):
+    """The consumer's outputs, and with `chunked` the carry (a running sum of
+    the first output over the chunks) and that sum computed whole."""
     mesh = Mesh(np.array(jax.devices()[:1]), ("tp",))
 
     def per_rank(x, residual, scale):
-        if chunked:
-            return rc.all_reduce_rows_then(x, "tp", _consumer, residual, scale)
-        return _consumer(jax.lax.psum(x, "tp"), residual, scale)
+        if not chunked:
+            return _consumer(jax.lax.psum(x, "tp"), residual, scale)
+
+        def consumer(k, n, x, residual, scale, total):
+            outs = _consumer(x, residual, scale)
+            return outs, total + outs[0].sum()
+
+        outs, total = rc.all_reduce_rows_then(
+            x, "tp", consumer, residual, scale, carry=jnp.float32(0)
+        )
+        whole = _consumer(jax.lax.psum(x, "tp"), residual, scale)[0].sum()
+        return (*outs, total[None], whole[None])
 
     body = jax.shard_map(
         per_rank,
         mesh=mesh,
         in_specs=(P("tp"),) * 3,
-        out_specs=(P("tp"),) * 2,
+        out_specs=(P("tp"),) * (4 if chunked else 2),
         check_vma=False,
     )
     return jax.jit(body)(x, residual, scale)
@@ -103,9 +117,11 @@ def test_all_reduce_rows_then_matches_whole(monkeypatch, threshold):
     residual = jnp.asarray(rng.standard_normal((ROWS, HIDDEN)), jnp.float32)
     scale = jnp.asarray(rng.standard_normal((ROWS, HIDDEN)), jnp.float32)
     whole = _run(False, x, residual, scale)
-    chunked = _run(True, x, residual, scale)
+    *chunked, total, total_whole = _run(True, x, residual, scale)
     for a, b in zip(whole, chunked, strict=True):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    # The carry visits every chunk once (summed in another order).
+    np.testing.assert_allclose(np.asarray(total), np.asarray(total_whole), rtol=1e-4)
 
 
 def test_all_reduce_rows_then_keeps_row_order(monkeypatch):
@@ -114,7 +130,7 @@ def test_all_reduce_rows_then_keeps_row_order(monkeypatch):
     _set_threshold(monkeypatch, ROWS * ROW_BYTES // 4)
     x = jnp.ones((ROWS, HIDDEN), jnp.bfloat16)
     rows = jnp.arange(ROWS, dtype=jnp.float32)[:, None]
-    out, _ = _run(
+    out, *_ = _run(
         True, x, jnp.broadcast_to(rows, (ROWS, HIDDEN)), jnp.ones((ROWS, HIDDEN))
     )
     np.testing.assert_array_equal(np.asarray(out)[:, 0], np.arange(ROWS) + 1.0)

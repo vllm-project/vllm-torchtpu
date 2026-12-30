@@ -546,18 +546,32 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
     op = _mhc_op_cache.get(op_name)
     if op is not None:
         return op
-    seam = functools.partial(_mhc_fused_gated_jax, **_gated_kwargs(*consts))
+    seam = functools.partial(
+        fused_post_pre_kernel.mhc_fused_post_pre_gated, **_gated_kwargs(*consts)
+    )
     rows = P(EP_AXIS_NAME)
 
     def per_rank(x, residual, post_layer_mix, comb_res_mix, *weights):
-        return all_reduce_rows_then(
-            x,
-            EP_AXIS_NAME,
-            lambda xr, r, p, c: seam(xr, r, p, c, *weights),
-            residual,
-            post_layer_mix,
-            comb_res_mix,
+        tokens = x.shape[0]
+
+        def seam_chunk(k, n, xr, r, p, c, layer):
+            # Each chunk's layer input goes into one buffer, in place.
+            *streams, layer = seam(
+                xr,
+                r,
+                p,
+                c,
+                *weights,
+                layer_out=layer,
+                layer_out_tokens=tokens,
+                layer_out_offset=k * tokens // n,
+            )
+            return tuple(streams), layer
+
+        (new_residual, post, comb), layer = all_reduce_rows_then(
+            x, EP_AXIS_NAME, seam_chunk, residual, post_layer_mix, comb_res_mix
         )
+        return new_residual, post, comb, layer
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array.

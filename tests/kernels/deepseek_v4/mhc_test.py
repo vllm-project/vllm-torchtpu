@@ -709,6 +709,46 @@ class MhcGatedPallasTest(parameterized.TestCase):
             self.assertEqual(g.shape, w.shape)
             np.testing.assert_allclose(_to_np(g), _to_np(w), rtol=rtol, atol=atol)
 
+    @parameterized.parameters(2, 4)
+    def test_fused_row_chunks_fill_one_layer_input(self, chunks):
+        """Row chunks writing one layer input in place (layer_out*) match one
+        call over every row, bit for bit."""
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
+
+        rng = np.random.default_rng(15)
+        num_tokens, hidden_size = 512, 256
+        args = _fused_args(rng, num_tokens, hidden_size)
+        weights = _gated_weights(*args[4:7], hidden_size, rng)
+
+        def seam(x, res, plm, crm, **layer_out):
+            return fused_post_pre_kernel.mhc_fused_post_pre_gated(
+                x,
+                res,
+                plm,
+                crm,
+                *weights,
+                *args[7:],
+                GLM_NORM_EPS,
+                token_block_size=64,  # the same blocks for every call
+                **layer_out,
+            )
+
+        want = seam(*args[:4])
+        rows = num_tokens // chunks
+        layer = None
+        for k in range(chunks):
+            part = slice(k * rows, (k + 1) * rows)
+            got = seam(
+                *(a[part] for a in args[:4]),
+                layer_out=layer,
+                layer_out_tokens=num_tokens,
+                layer_out_offset=k * rows,
+            )
+            layer = got[3]
+            for g, w in zip(got[:3], want[:3]):
+                np.testing.assert_array_equal(_to_np(g), _to_np(w[part]))
+        np.testing.assert_array_equal(_to_np(layer), _to_np(want[3]))
+
     def test_padded_zero_rows_are_finite(self):
         """vLLM pads token buckets with all-zero rows; they must not NaN."""
         from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
