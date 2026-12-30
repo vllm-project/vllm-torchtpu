@@ -532,15 +532,15 @@ nothing, and `tests/` code that runs before that import (such as
 routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. Just before each
-upload, `record_env.sh` lists the folder's files in a
-`manifest.<retry>.<host>.<pid>.<random>.txt` of their own (`<retry>` is
+upload, `record_env.sh` lists the folder's files in a manifest of their own,
+`manifest.<retry>.<host>.<pid>.<random>.txt` (`<retry>` is
 `BUILDKITE_RETRY_COUNT`), so the map builder can tell a complete upload from
-one that stopped part-way. `ARTIFACTS_DIR`
-is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. For multi-pod
-JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
-GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
-and `kubernetes/multihost_entry.sh`: each pod writes under
+one that stopped part-way. `ARTIFACTS_DIR` is left alone. A pod without
+`buildkite-agent` (the prod image), or one where the recorder cannot be
+installed, runs the step unrecorded. For multi-pod JobSet steps launched
+through `kubernetes/run_multihost.sh`, the two-replica GPC, P/D disagg, and
+Ray manifests record in `kubernetes/single_host_engine.sh` and
+`kubernetes/multihost_entry.sh`: each pod writes under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
 name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
 not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
