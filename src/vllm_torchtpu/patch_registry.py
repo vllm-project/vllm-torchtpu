@@ -122,6 +122,7 @@ PATCHES = (
         _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
+    Patch("vllm_torchtpu.core.prefill_only_mtp:patch_prompt_end_cut", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
@@ -267,6 +268,20 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_prefill:"
+        "maybe_patch_qwen3_vl_sequence_parallel_prefill",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_vision:"
+        "maybe_patch_qwen3_vl_sequence_parallel_vision",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.vllm.qwen3_next_patch:maybe_patch_qwen3_next",
         ("platform_activation", "model_load"),
     ),
@@ -295,6 +310,12 @@ PATCHES = (
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_rmsnorm_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
     ),
 )
 

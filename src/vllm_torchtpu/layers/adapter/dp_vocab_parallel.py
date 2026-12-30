@@ -47,6 +47,12 @@ partial sums span every engine's tokens, DP x tokens x hidden per device; on a
 v7x-8 at DP4 x TP2 that temporary stayed under the forward's other temporaries,
 adding at most 0.15 GiB to peak HBM at 8,192 to 16,384 tokens per engine.
 
+Under speculative decoding only the embedding is sharded over DP, and only with
+an EAGLE or MTP draft sharded over the TP group: idle engines replay its
+forwards, so every engine runs each draft lookup too. The lm_head stays on the
+TP group there, since a verify step's logits batch exceeds the request bucket
+the runner pads it to.
+
 lm_head: every rank passes the same number of rows (TPUModelRunner pads each
 logits batch to the step's DP-wide request bucket before the call and slices
 the result back). All-gather the rows over the DP group (an engine's TP ranks
@@ -105,8 +111,19 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
         return "pipeline parallelism is on"
     if pc.prefill_context_parallel_size > 1 or pc.decode_context_parallel_size > 1:
         return "context parallelism is on"
-    if vllm_config.speculative_config is not None:
-        return "speculative decoding is on (its logits batches exceed max_num_reqs)"
+    spec = vllm_config.speculative_config
+    if spec is not None and not _draft_runs_on_every_engine(vllm_config):
+        return (
+            "speculative decoding is on with a draft other than an EAGLE or MTP "
+            "draft sharded over the TP group (TP > 1)"
+        )
+    if spec is not None and getattr(
+        vllm_config.model_config.hf_text_config, "tie_word_embeddings", False
+    ):
+        return (
+            "speculative decoding is on and the lm_head is tied to the embedding, "
+            "which then has to stay on the TP group with it"
+        )
     if vllm_config.lora_config is not None:
         return "LoRA is on"
     if vllm_config.model_config.runner_type == "pooling":
@@ -114,21 +131,57 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
             "pooling models compute no logits, so busy engines would skip the "
             "lm_head collectives that idle engines run"
         )
-    if vllm_config.model_config.is_multimodal_model:
-        # TODO: multimodal models embed outside the compiled forward, around
+    if vllm_config.model_config.supports_multimodal_inputs:
+        # TODO: multimodal inputs embed outside the compiled forward, around
         # rank-local merges; enable once a multimodal DP + EP test covers it.
-        return "multimodal models are not covered yet"
+        # Text-only runs (--language-model-only) embed in the forward.
+        return "multimodal inputs are not covered yet (--language-model-only runs are)"
     if envs.TPU_GREEDY_TOP_TOKENS:
         return "TPU_GREEDY_TOP_TOKENS reads TP-sharded logits"
     return None
 
 
+def _draft_runs_on_every_engine(vllm_config: "VllmConfig") -> bool:
+    """Whether every DP engine runs each draft forward at the same shapes, as
+    the embedding's collectives need: an EAGLE or MTP draft sharded over the
+    TP group, whose forwards idle engines replay
+    (`Eagle3Proposer.run_dp_dummy_draft`). Read from the config before the
+    model loads; TPUModelRunner.load_model checks that the loaded drafter's
+    `_dp_lockstep_sharded` agrees."""
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    return (
+        spec.method in ("eagle", "eagle3", "mtp")
+        and tp_size > 1
+        and spec.draft_tensor_parallel_size in (None, tp_size)
+    )
+
+
+def _lm_head_ineligible_reason(vllm_config: "VllmConfig") -> str | None:
+    """Why the lm_head stays on the TP group while the embedding shards over
+    every DP x TP rank, or None."""
+    if vllm_config.speculative_config is not None:
+        return "speculative decoding is on (its logits batches exceed max_num_reqs)"
+    return None
+
+
+def shards_lm_head(vllm_config: "VllmConfig") -> bool:
+    """Whether TPU_DP_VOCAB_PARALLEL may shard the lm_head too under
+    `vllm_config`, not only the embedding."""
+    return _lm_head_ineligible_reason(vllm_config) is None
+
+
 def group_for_new_layer(
-    num_embeddings: int, org_num_embeddings: int | None, padding_size: int
+    num_embeddings: int,
+    org_num_embeddings: int | None,
+    padding_size: int,
+    *,
+    lm_head: bool = False,
 ) -> "GroupCoordinator | None":
     """The EP group when a VocabParallelEmbedding being built with these
-    arguments should shard over every DP x TP rank, else None (keep vLLM's
-    TP-group sharding)."""
+    arguments (a ParallelLMHead when `lm_head`) should shard over every DP x TP
+    rank, else None (keep vLLM's TP-group sharding)."""
     if not envs.TPU_DP_VOCAB_PARALLEL:
         return None
     from vllm.config import get_current_vllm_config
@@ -146,6 +199,14 @@ def group_for_new_layer(
         return None
     if num_embeddings != vllm_config.model_config.get_vocab_size():
         return None  # Not a table over the text vocabulary.
+    lm_head_reason = _lm_head_ineligible_reason(vllm_config) if lm_head else None
+    if lm_head_reason is not None:
+        logger.warning_once(
+            "TPU_DP_VOCAB_PARALLEL shards only the embedding: %s. The lm_head "
+            "stays sharded over the TP group.",
+            lm_head_reason,
+        )
+        return None
     ep, dp, tp = get_ep_group(), get_dp_group(), get_tp_group()
     if ep.world_size != dp.world_size * tp.world_size or ep.rank_in_group != (
         utils.ep_rank(
@@ -176,8 +237,9 @@ def group_for_new_layer(
         )
         return None
     logger.info_once(
-        "TPU_DP_VOCAB_PARALLEL: the embedding and lm_head are sharded over all "
-        "%d DP x TP ranks (DP %d x TP %d).",
+        "TPU_DP_VOCAB_PARALLEL: the %s is sharded over all %d DP x TP ranks "
+        "(DP %d x TP %d).",
+        "lm_head" if lm_head else "embedding",
         ep.world_size,
         dp.world_size,
         tp.world_size,

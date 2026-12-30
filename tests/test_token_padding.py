@@ -623,3 +623,54 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
         assert mask.tolist() == [False, True, True, True, False, False, True, True]
     finally:
         token_padding.set_padding_state(None)
+
+
+def _count_writes(monkeypatch, state):
+    writes = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src, **kwargs):
+        writes.append(src.clone())
+        return real_copy(src, **kwargs)
+
+    monkeypatch.setattr(state.local_padding_mask, "copy_", counting_copy)
+    return writes
+
+
+def test_update_writes_only_changed_padded_rows(monkeypatch):
+    """Only `update` writes the mask, so a repeat of the last padded row range
+    writes nothing, with every shared feature at its default."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    writes = _count_writes(monkeypatch, state)
+    state.update(3, 6)
+    state.update(3, 6)
+    state.update(1, 4)
+    state.update(3, 6)
+    assert len(writes) == 3
+    # No padded row: the same mask whatever the counts.
+    state.update(6, 6)
+    state.update(2, 2)
+    state.update(4, 3)
+    assert len(writes) == 4
+    state.update(3, 6)
+    assert len(writes) == 5
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 3 + [True] * 3 + [False] * 2
+    )
+
+
+def test_mark_padding_describes_a_draft_forward():
+    """A drafter marks its own rows before it runs; the next target step's
+    mark replaces them."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    token_padding.set_padding_state(state)
+    try:
+        token_padding.mark_padding(5, 8)
+        assert state.get_local_padding_mask(8).tolist() == [False] * 5 + [True] * 3
+        token_padding.mark_padding(2, 6)
+        assert state.get_local_padding_mask(8).tolist() == (
+            [False] * 2 + [True] * 4 + [False] * 2
+        )
+    finally:
+        token_padding.set_padding_state(None)

@@ -19,14 +19,14 @@ from typing import Any, cast
 import jax
 import torch
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.mhc import mhc_post
-from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
-    get_pallas_op_mesh,
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41._mesh_op import (
+    get_mesh_jax_op,
 )
 
 _MHC_POST_OP_NAME = "pallas::dsv41_mhc_post"
+_MHC_POST_INPUT_PARTITION_SPECS = (P(), P(), P(), P())
 _mhc_post_op_cache: dict[str, Any] = {}
 
 
@@ -57,31 +57,18 @@ def get_mhc_post_op() -> Callable[
     ``post_layer_mix: f32[..., M, 1]`` and ``comb_res_mix: f32[..., M, M]``.
     Call outside ``torch.compile`` while ``VllmModelWrapperContext`` is active.
     """
-    mesh = get_pallas_op_mesh()
-    # Avoid colliding in PyTorch's global custom-op registry across mesh modes:
-    # registering a multi-device mesh under the same name would clobber mesh=None.
-    op_name = (
-        _MHC_POST_OP_NAME
-        if mesh is None
-        else (
-            f"{_MHC_POST_OP_NAME}_mesh_"
-            f"{'_'.join(f'{name}{size}' for name, size in mesh.shape.items())}"
-        )
-    )
-    op = _mhc_post_op_cache.get(op_name)
-    if op is None:
-        # Avoid inert PartitionSpec tuples on mesh=None calls; attach replicated
-        # P() specs only when distributing across a multi-device mesh.
-        input_partition_specs = (P(), P(), P(), P()) if mesh is not None else None
-        op = pallas.jax_op(
-            op_name,
+    return cast(
+        Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
+        get_mesh_jax_op(
+            _mhc_post_op_cache,
+            _MHC_POST_OP_NAME,
             _mhc_post_jax,
-            mesh=mesh,
-            input_partition_specs=cast(Any, input_partition_specs),
-        )
-        op.register_fake(_fake_mhc_post)
-        _mhc_post_op_cache[op_name] = op
-    return op
+            _fake_mhc_post,
+            input_partition_specs=_MHC_POST_INPUT_PARTITION_SPECS,
+        ),
+    )
 
 
 __all__ = ["get_mhc_post_op"]

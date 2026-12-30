@@ -24,6 +24,18 @@ from .cache import (
     RawCachePool,
     write_cache,
 )
+from .ced import (
+    DecoderReplayPlan,
+    build_decoder_inverse_rows,
+    plan_decoder_replay,
+    prefix_replay_enabled,
+    scatter_decoder_outputs,
+    sync_decoder_replay_plan,
+)
+from .compressor import (
+    CompressorStateCache,
+    DeepseekCompressor,
+)
 from .engram import (
     Engram,
     NgramHashState,
@@ -31,6 +43,13 @@ from .engram import (
     TpuDPSharedEngramStorage,
     dequant_fp8_rows,
 )
+from .indexer import (
+    DeepseekV41Indexer,
+    IndexerCache,
+    TpuSparseAttnIndexer,
+)
+from .metadata import AttentionBackend
+from .moe import DeepseekV41MoE
 
 __all__ = [
     "ROPE_COMPANION_DIVISOR",
@@ -38,13 +57,26 @@ __all__ = [
     "ROW_BYTES",
     "ROW_WORDS",
     "WORD_BYTES",
+    "AttentionBackend",
+    "CompressorStateCache",
+    "DecoderReplayPlan",
+    "DeepseekCompressor",
+    "DeepseekV41Indexer",
+    "DeepseekV41MoE",
     "DsV41CacheMixin",
     "Engram",
+    "IndexerCache",
     "NgramHashState",
     "PagedCacheRows",
     "ParallelEngramEmbedding",
     "RawCachePool",
     "TpuDPSharedEngramStorage",
+    "TpuSparseAttnIndexer",
+    "build_decoder_inverse_rows",
     "dequant_fp8_rows",
+    "plan_decoder_replay",
+    "prefix_replay_enabled",
+    "scatter_decoder_outputs",
+    "sync_decoder_replay_plan",
     "write_cache",
 ]
