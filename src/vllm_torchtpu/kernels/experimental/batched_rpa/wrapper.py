@@ -589,23 +589,32 @@ def calculate_block_sizes(
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
-    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
-    # case: TPU v7x with W=1024 (Gemma 4).
+    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to measured TPU v7x
+    # window sizes; W=512 also caps prefill tiles to the window size.
     decode_max_bkv_sz: int | None = None
-    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
-        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+    prefill_max_bkv_sz: int | None = None
+    if tpu_info.generation == 7 and model_cfgs.sliding_window in (512, 1024):
+        bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
-            max(decode_bkv_stride, model_cfgs.sliding_window // 2),
-            decode_bkv_stride,
+            max(bkv_stride, model_cfgs.sliding_window // 2),
+            bkv_stride,
         )
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5195):
+        # calculate_vmem_usage undercounts actual VMEM (~45.3 MiB estimated vs
+        # 67.87 MiB compiled for the Gemma 4 E4B (1792, 1792) prefill tile), so
+        # this cap only avoids that tile for sliding_window == 512.
+        if model_cfgs.sliding_window == 512:
+            prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+    )
     if tuned_tiles:
-        # The table's tiles get the VMEM check and cap the heuristic's prefill
-        # tiles get in find_best_block_sizes.
+        # The table's tiles get the VMEM check and the prefill bkv cap that the
+        # heuristic's prefill tiles get in find_best_block_sizes.
         prefill_block_sizes = tuned_prefill_block_sizes(
             prefill_block_sizes,
             model_cfgs,
@@ -613,6 +622,7 @@ def calculate_block_sizes(
             tpu_info,
             fits=lambda b: calculate_vmem_usage(b.batch_size, b.bq_sz, b.bkv_sz)
             < vmem_limit_bytes * _VMEM_FRACTION,
+            max_bkv_sz=prefill_max_bkv_sz,
         )
 
     return decode_block_sizes, prefill_block_sizes
@@ -654,10 +664,13 @@ def tuned_prefill_block_sizes(
     tpu_info: pltpu.TpuInfo,
     *,
     fits: Callable[[configs.BlockSizes], bool],
+    max_bkv_sz: int | None = None,
 ) -> configs.BlockSizes:
     """`_TUNED_PREFILL_TILES`'s tiles for this layer, with bq clamped as the
     heuristic clamps it, or `default`; every fallback logs once, except a miss
-    on a `_HEURISTIC_PREFILL_SHAPES` shape."""
+    on a `_HEURISTIC_PREFILL_SHAPES` shape. Tiles with a bkv over `max_bkv_sz`,
+    the cap `calculate_block_sizes` gives the heuristic's prefill tiles (for
+    sliding_window=512 on TPU v7x), fall back to `default`."""
     key = (
         tpu_info.chip_version,
         model_cfgs.num_q_heads,
@@ -684,6 +697,16 @@ def tuned_prefill_block_sizes(
             key,
             bkv,
             serve_cfgs.page_size,
+            default,
+        )
+        return default
+    if max_bkv_sz is not None and bkv > max_bkv_sz:
+        logger.warning_once(
+            "Batched RPA: the tuned prefill tiles %s for %s have a bkv over the "
+            "prefill bkv cap %d; using the heuristic's %s.",
+            tiles,
+            key,
+            max_bkv_sz,
             default,
         )
         return default
