@@ -129,6 +129,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER: tuple[int, ...] = ()
     MOE_FUSED_EP_V2_DISPATCH_CHUNKS: int = 1
     MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS: int = 4096
+    MOE_FUSED_EP_V2_SHARED_ADD: bool = False
     TPU_MOE_EPLB_DYNAMIC: bool = False
     TPU_MOE_EPLB_MODE: str = "decode_only"
     TPU_MOE_EPLB_WINDOW_STEPS: int = 16
@@ -1213,6 +1214,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS": env_int(
         "MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS", 4096
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=v2: compute the layer's FP8 shared expert in the
+    # MoE op, with the ops the model's MLP runs, and fold the runner's scale
+    # and add into the arrival combine, so the routed rows are not written to
+    # HBM and read back for the sum. Same values.
+    "MOE_FUSED_EP_V2_SHARED_ADD": env_bool("MOE_FUSED_EP_V2_SHARED_ADD"),
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many destination expert-visit
     # positions the SparseCore pushes before the TensorCore MoE kernel starts
     # (clamped to [1, experts per shard]); the kernel pushes the rest.

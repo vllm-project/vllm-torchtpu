@@ -82,6 +82,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
@@ -185,8 +186,13 @@ def _combine_arrivals(
     mirror_pos,
     topk_weights,
     out_dtype,
+    fold=None,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
+
+    `fold` = (keep [t_local, 1] bool, addend [t_local, hidden], scale) returns
+    addend + scale * (the combined rows, zero where not keep) instead, each op
+    in `out_dtype`; the kernel path does it before its rows leave VMEM.
 
     Two tables index two different objects, so each owns its own clamp.
     `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
@@ -227,8 +233,9 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            add_scale=None if fold is None else fold[2],
         )
-        return combine(arrivals, coef, rows)
+        return combine(arrivals, coef, rows, *(() if fold is None else fold[:2]))
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -238,7 +245,12 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    combined = sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    if fold is None:
+        return combined
+    keep, addend, scale = fold
+    combined = jnp.where(keep, combined, jnp.zeros_like(combined))
+    return addend + combined * jnp.asarray(scale, out_dtype)
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -500,6 +512,9 @@ def fused_ep_moe_v2(
     preprocess_topology: PreprocessTopology | None = None,
     plan_kernel: bool = False,
     dispatch_chunks: int = 1,
+    shared_expert=None,
+    shared_limit=None,
+    shared_output_scale=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -609,6 +624,12 @@ def fused_ep_moe_v2(
     input range by range then has each range's gather in flight while it
     computes the next. The chunks' gathers land end to end in one buffer and
     only the token-gather index follows them; values are unchanged.
+
+    shared_expert (w13, s13, w2, s2), replicated, is the layer's per-channel
+    FP8 shared expert (kernels/quantized_matmul/shared_expert.fp8_swiglu_mlp)
+    with swiglu limit shared_limit: the layer computes it on its own rows and
+    returns it plus shared_output_scale times the routed output, folded into
+    the combine (fused stage, unsplit token rows).
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -818,6 +839,19 @@ def fused_ep_moe_v2(
         )
     chunk_rows = t_local // dispatch_chunks
 
+    has_shared = shared_expert is not None
+    if has_shared and (
+        len(shared_expert) != 4
+        or shared_limit is None
+        or shared_output_scale is None
+        or stage != "fused"
+        or len(token_layout.groups[0]) != 1
+    ):
+        raise ValueError(
+            "shared_expert is (w13, s13, w2, s2) with a shared_limit and a "
+            "shared_output_scale, on the fused stage without token replicas"
+        )
+
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     plan_shape = PlanShape(
         ep=ep,
@@ -862,7 +896,8 @@ def fused_ep_moe_v2(
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
-        """(w1 scale, w2 scale, gate, hash ids, score bias, bias iterator)."""
+        """(w1 scale, w2 scale, gate, hash ids, score bias, expert slot,
+        expert load, shared expert, bias iterator)."""
         # The scales come before the gating logits and the biases after
         # them, which is the operand order the scaled formats have always
         # had: a format that supplies no scales drops them out of the middle
@@ -885,6 +920,7 @@ def fused_ep_moe_v2(
         score_bias_l = next(operands) if has_score_bias else None
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
+        shared_l = tuple(next(operands) for _ in range(4)) if has_shared else None
         return (
             w1s_l,
             w2s_l,
@@ -893,6 +929,7 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             operands,
         )
 
@@ -1120,6 +1157,7 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         updated_load,
+        shared_out,
     ):
         """Kernel and combine from the routing plan's tables."""
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
@@ -1152,10 +1190,16 @@ def fused_ep_moe_v2(
             mirror_pos,
             topk_weights,
             out_dtype,
+            fold=(
+                None
+                if shared_out is None
+                else (row_routes, shared_out, shared_output_scale)
+            ),
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if shared_out is None:
+            # A row that routed nowhere read arrival rows nobody wrote; its
+            # weight is zero, but zero times an unwritten NaN is not.
+            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
         return out if updated_load is None else (out, updated_load)
 
@@ -1190,11 +1234,13 @@ def fused_ep_moe_v2(
         out_dtype,
         expert_load_l=None,
         q_tail=None,
+        shared_out=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload.
 
         q_tail, with chunked dispatch, is the last chunk's gather, not yet
-        written into q_g.
+        written into q_g. shared_out is the shared expert's output for the
+        combine to fold in.
         """
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
@@ -1234,6 +1280,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 out_dtype,
                 updated_load,
+                shared_out,
             )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
@@ -1413,6 +1460,7 @@ def fused_ep_moe_v2(
             bias_it,
             out_dtype,
             updated_load,
+            shared_out,
         )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1425,9 +1473,14 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        shared_out = None
+        if shared_l is not None:
+            with jax.named_scope("moe_shared_expert"):
+                shared_out = fp8_swiglu_mlp(x_l, *shared_l, limit=shared_limit)
         q_tail = None
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
@@ -1492,6 +1545,7 @@ def fused_ep_moe_v2(
             x_l.dtype,
             expert_load_l,
             q_tail,
+            shared_out,
         )
 
     def gather_exchange(packed):
@@ -1513,7 +1567,7 @@ def fused_ep_moe_v2(
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _ = unpack_operands(
+        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _, _ = unpack_operands(
             scales_gating_biases
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
@@ -1529,7 +1583,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
+        w1s_l, w2s_l, _, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
         q_g = q_g.reshape(ep, t_wire, *q_g.shape[1:])[:, :t_local].reshape(
@@ -1588,10 +1642,12 @@ def fused_ep_moe_v2(
     # Replicated for the same reason: it is indexed by global expert id.
     expert_slot_args = (expert_slot,) if has_expert_slot else ()
     expert_load_args = (expert_load,) if has_expert_load else ()
+    # Replicated: every shard computes the shared expert on its own rows.
+    shared_args = tuple(shared_expert) if has_shared else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
-        + (P(),) * (len(expert_slot_args) + len(expert_load_args))
+        + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
         + (P(ax),) * len(bias_args)
     )
     args = (
@@ -1602,6 +1658,7 @@ def fused_ep_moe_v2(
         + score_bias_args
         + expert_slot_args
         + expert_load_args
+        + shared_args
         + bias_args
     )
     if routed is not None:
@@ -1649,6 +1706,12 @@ def fused_ep_moe_v2(
         logical_intermediate_size,
         dispatch_chunks,
         bool(tail_barrier),
+        has_shared
+        and (
+            tuple((a.shape, a.dtype) for a in shared_args),
+            float(shared_limit),
+            float(shared_output_scale),
+        ),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

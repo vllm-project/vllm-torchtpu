@@ -3308,7 +3308,9 @@ def combine_step_tokens(t_local):
     return 0
 
 
-def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype):
+def _build_combine_kernel(
+    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, add_scale=None
+):
     """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
@@ -3323,6 +3325,11 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     therefore runs in the ROW's layout and only its bf16 result is relaid out,
     so the sublane shuffle sees one bf16 token per group instead of topk
     packed-f8 rows, and the live accumulator is one token wide.
+
+    With `add_scale`, the call also takes a token mask and an addend of the
+    output's shape and returns addend + out * add_scale, out zero on masked
+    tokens: what the layer's caller makes of the two, each op in `out_dtype`,
+    without writing the combined rows to HBM and reading them back.
     """
     tb = combine_step_tokens(t_local)
     steps = t_local // tb
@@ -3330,9 +3337,22 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
 
-    def kernel(
-        pos_sm, coef_sm, arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems
-    ):
+    fold = add_scale is not None
+
+    def kernel(pos_sm, coef_sm, *refs):
+        if fold:
+            keep_sm, arr_hbm, add_hbm, *refs, add_vm, add_sems = refs
+        else:
+            arr_hbm, *refs = refs
+        out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems = refs
+
+        def add_copy(step, parity):
+            return pltpu.make_async_copy(
+                add_hbm.at[pl.ds(step * tb, tb)],
+                add_vm.at[parity],
+                add_sems.at[parity],
+            )
+
         def start_row(base, parity, i, k):
             # Alternate queues by slot: this kernel is one 4 KiB descriptor per
             # arrival row and an in-order queue retires descriptors at a fixed
@@ -3354,6 +3374,8 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                     * coef_sm[(base + i) * topk + k]
                 )
                 acc = term if acc is None else acc + term
+            if fold:
+                acc = jnp.where(keep_sm[base + i] != 0, acc, jnp.zeros_like(acc))
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
 
         def one_step(step, parity, starts):
@@ -3366,6 +3388,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
             pltpu.make_async_copy(
                 rows_vm.at[parity], rows_vm.at[parity], row_sems.at[parity]
             ).wait()
+            if fold:
+                add_copy(0, parity).wait()
+                if starts:
+                    add_copy(step + COMBINE_LEAD, npar).start()
 
             @pl.when(step >= COMBINE_PARITIES)
             def _():
@@ -3389,14 +3415,19 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 for i in range(g * gt, (g + 1) * gt):
                     for k in range(tail_slots):
                         start_row(nxt, npar, i, k)
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
-                )
+                tokens = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+                if fold:
+                    tokens = add_vm[parity, pl.ds(g * gt, gt)] + tokens * jnp.asarray(
+                        add_scale, out_dtype
+                    )
+                out_vm[parity, pl.ds(g * gt, gt)] = tokens
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
 
         def first(p, carry):
+            if fold:
+                add_copy(p, p).start()
             for i in range(tb):
                 for k in range(topk):
                     start_row(p * tb, p, i, k)
@@ -3428,8 +3459,8 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
-            in_specs=[hbm],
+            num_scalar_prefetch=2 + fold,
+            in_specs=[hbm] * (1 + fold),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM(
@@ -3439,6 +3470,14 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                *(
+                    (
+                        pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
+                        pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                    )
+                    if fold
+                    else ()
+                ),
             ),
             grid=(),
         ),
@@ -3446,10 +3485,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
-        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
+        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}" + ("_add" if fold else ""),
     )
 
-    def fn(arrivals, coef, pos):
+    def fn(arrivals, coef, pos, keep=None, addend=None):
         # Both tables flatten TOKEN-major, so a token's topk entries are one
         # contiguous SMEM run and its 2 * topk scalar reads share a single
         # address computation. That is also the order the plan builds them in,
@@ -3460,7 +3499,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"[{t_local}, {topk}] tables, got pos "
                 f"{pos.shape} and coef {coef.shape}"
             )
-        return call(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
+        tables = pos.astype(jnp.int32).reshape(-1), coef.reshape(-1)
+        if not fold:
+            return call(*tables, arrivals)
+        return call(*tables, keep.astype(jnp.int32).reshape(-1), arrivals, addend)
 
     return fn
 

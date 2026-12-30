@@ -126,11 +126,13 @@ _RANK_BUFFER: Any = None
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
 # Set beside the op when it was built with the layer's shared expert inside
-# (MOE_FUSED_EP_PUSH_SHARED_EXPERT): the swiglu limit it closed over.
+# (MOE_FUSED_EP_PUSH_SHARED_EXPERT, MOE_FUSED_EP_V2_SHARED_ADD): the swiglu
+# limit it closed over.
 FUSED_MOE_EP_SHARED_LIMIT_ATTR = "_fused_moe_ep_shared_limit"
 # Set beside it when the op also scales the routed output and adds the shared
-# expert's (MOE_FUSED_EP_PUSH_SHARED_ADD): the scale it applies. The op then
-# returns that one sum, and the MoE runner neither scales nor adds.
+# expert's (MOE_FUSED_EP_PUSH_SHARED_ADD, MOE_FUSED_EP_V2_SHARED_ADD): the
+# scale it applies. The op then returns that one sum, and the MoE runner
+# neither scales nor adds.
 FUSED_MOE_EP_SHARED_SCALE_ATTR = "_fused_moe_ep_shared_scale"
 # Set on a layer's routed experts by the TPU MoE runner that owns them: the
 # routed scale that runner applies to the routed output before the shared add.
@@ -264,8 +266,8 @@ def _build_op(
     replicated operand (expert_placement.py): the table's values are data, so
     every placed layer of a model shares this one op and one exported program
     per shape. A `shared_limit` adds the layer's FP8 shared expert (w13, s13,
-    w2, s2; replicated) as four trailing operands, computed inside the op
-    (push only), and the op returns (routed, shared); with
+    w2, s2; replicated) as four trailing operands, computed inside the op,
+    and the op returns (routed, shared) (push only); with
     `shared_output_scale` as well it returns the one output shared + routed *
     shared_output_scale, the MoE runner's combine of the two.
     """
@@ -362,8 +364,15 @@ def _build_op(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
     )
 
-    if shared_limit is not None and envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
-        raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs the push kernel")
+    if (
+        shared_limit is not None
+        and shared_output_scale is None
+        and envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+    ):
+        raise ValueError(
+            "a separate shared output needs the push kernel; the v2 op adds it "
+            "to its own (MOE_FUSED_EP_V2_SHARED_ADD) at the MoE runner's scale"
+        )
     if shared_output_scale is not None and shared_limit is None:
         raise ValueError("shared_output_scale needs the shared expert in the op")
     returns_shared = shared_limit is not None and shared_output_scale is None
