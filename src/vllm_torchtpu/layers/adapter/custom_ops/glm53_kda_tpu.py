@@ -65,16 +65,22 @@ from vllm_torchtpu.gdn_pool_layout import (
     pooled_gdn_ssm_state_bytes,
 )
 from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_enabled
+from vllm_torchtpu.layers.adapter.custom_ops.decode_matmul_op import (
+    decode_matmul,
+    prebuild_decode_matmul_op,
+    supports_torch_decode_matmul,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
     build_kimi_dispatched_kda_op,
     build_kimi_pooled_kda_op,
     build_kimi_split_pooled_kda_op,
 )
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.sequence_layout import (
     is_pcp_streaming_attention_metadata,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -265,6 +271,9 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             persistent=False,
         )
         self._conv_weight_folded = False
+        # Zero output columns `pad_in_proj_weight` appends to `in_proj_qkvgfab`.
+        self.in_proj_lane_padding = 0
+        prebuild_decode_matmul_op()
 
     def get_state_shape(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         return glm53_kda_state_shape(
@@ -293,11 +302,39 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         self.conv_weight_fused = fresh_buffer(fused)
         self._conv_weight_folded = True
 
+    def pad_in_proj_weight(self) -> None:
+        """Pad ``in_proj_qkvgfab``'s output columns to a multiple of 128.
+
+        The unquantized linear stores the weight ``[K, N]``, and torch_tpu's
+        default device layout of ``bf16[4096, 3208]`` keeps K minor, so the
+        decode matmul pushes every weight element through the MXU transposed.
+        With N a lane multiple the default layout is K-major: at 32 rows XLA's
+        dot and ``decode_matmul`` stream it 11% and 20% faster. The zero columns
+        are split off after the projection. Idempotent.
+        """
+        layer = self.in_proj_qkvgfab
+        weight = getattr(layer, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.dtype != torch.bfloat16
+            or not getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+        ):
+            return  # not the flipped bf16 [K, N] weight this layout is for
+        padding = -weight.shape[1] % 128
+        if not padding:
+            return
+        padded = torch.nn.functional.pad(weight.data, (0, padding))
+        layer.weight = nn.Parameter(padded, requires_grad=False)
+        if padded.device.type == "tpu":
+            synchronize_tensors([layer.weight])
+        self.in_proj_lane_padding = padding
+
     def process_weights_after_loading(
         self, act_dtype: torch.dtype | None = None
     ) -> None:
         del act_dtype
         self.fold_conv_weight()
+        self.pad_in_proj_weight()
 
     def _metadata(self) -> Any:
         """This layer's attention metadata, or None before the cache exists.
@@ -487,6 +524,15 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         )
         core_attn_out.copy_(output.reshape(core_attn_out.shape))
 
+    def _project_in(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``in_proj_qkvgfab``; steps of at most ``DECODE_MATMUL_MAX_ROWS`` rows
+        stream its padded (K-major) weight through ``decode_matmul``."""
+        if self.in_proj_lane_padding and hidden_states.device.type == "tpu":
+            weight = self.in_proj_qkvgfab.weight
+            if supports_torch_decode_matmul(hidden_states, weight):
+                return decode_matmul(hidden_states, weight)
+        return self.in_proj_qkvgfab(hidden_states)[0]
+
     def forward_direct(
         self,
         hidden_states: torch.Tensor,
@@ -499,7 +545,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         ``o_proj`` still run at the step's shapes, as in Kimi-K3.
         """
         del positions
-        projected = self.in_proj_qkvgfab(hidden_states)[0]
+        projected = self._project_in(hidden_states)
         if self.use_full_rank_gate:
             split_sizes = [
                 3 * self.local_projection_size,
@@ -509,16 +555,18 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             ]
             if self.in_proj_padding:
                 split_sizes.append(self.in_proj_padding)
+        else:
+            split_sizes = [
+                3 * self.local_projection_size,
+                self.local_num_heads,
+                self.head_dim,
+            ]
+        if self.in_proj_lane_padding:
+            split_sizes.append(self.in_proj_lane_padding)
+        if self.use_full_rank_gate:
             mixed_qkv, output_gate, f_a, beta = projected.split(split_sizes, dim=-1)[:4]
         else:
-            mixed_qkv, beta, f_a = projected.split(
-                [
-                    3 * self.local_projection_size,
-                    self.local_num_heads,
-                    self.head_dim,
-                ],
-                dim=-1,
-            )
+            mixed_qkv, beta, f_a = projected.split(split_sizes, dim=-1)[:3]
             output_gate = self.g_b_proj(self.g_a_proj(hidden_states)[0])[0]
         raw_gate = self.f_b_proj(f_a)[0]
 

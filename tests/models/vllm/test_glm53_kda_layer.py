@@ -42,6 +42,7 @@ from vllm_torchtpu import gdn_pool_layout
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.layers.adapter.custom_ops import glm53_kda_tpu as L
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 
 H, D, K = 2, 16, 4  # Local heads, head dim, conv taps.
 PROJ = H * D
@@ -92,6 +93,7 @@ def _base_init(conv_bias: bool, num_spec: int):
         self.gate_lower_bound = LB
         self.use_full_rank_gate = True
         self.in_proj_padding = 0
+        self.in_proj_qkvgfab = nn.Linear(HIDDEN, DIM + PROJ + D + H, bias=False)
         self.conv1d = _Conv(conv_bias)
         self.o_norm = _BaseNorm()
         self.A_log = nn.Parameter(torch.randn(H) * 0.3)
@@ -707,6 +709,76 @@ def test_forward_direct_profiles_with_zeros_before_the_cache_exists(
     _set_context(monkeypatch, _metadata())
     got = layer.forward_direct(torch.randn(T, HIDDEN), None)
     torch.testing.assert_close(got, mods.o_proj(torch.zeros(T, PROJ)))
+
+
+class _FlippedLinear(nn.Module):
+    """An unquantized linear after its linear method flipped it: bf16 ``[K, N]``."""
+
+    def __init__(self, weight_kn: torch.Tensor) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight_kn.to(torch.bfloat16), requires_grad=False)
+        setattr(self, WEIGHT_FLIPPED_ATTR, True)
+
+    def forward(self, x: torch.Tensor):
+        return (x @ self.weight.float(),)
+
+
+def test_pad_in_proj_weight_pads_the_flipped_weight_to_a_lane_multiple(
+    monkeypatch: pytest.MonkeyPatch, builders: dict
+) -> None:
+    layer = _make_layer(monkeypatch)
+    weight = torch.randn(HIDDEN, DIM + PROJ + D + H)
+    layer.in_proj_qkvgfab = _FlippedLinear(weight)
+    layer.pad_in_proj_weight()
+    padded = layer.in_proj_qkvgfab.weight
+    padding = -weight.shape[1] % 128
+    assert padding and padded.shape == (HIDDEN, weight.shape[1] + padding)
+    assert layer.in_proj_lane_padding == padding
+    torch.testing.assert_close(
+        padded[:, : weight.shape[1]], weight.to(torch.bfloat16), rtol=0, atol=0
+    )
+    assert torch.all(padded[:, weight.shape[1] :] == 0)
+    layer.process_weights_after_loading(torch.bfloat16)  # idempotent
+    assert layer.in_proj_qkvgfab.weight is padded
+    assert layer.in_proj_lane_padding == padding
+
+
+@pytest.mark.parametrize("case", ["unflipped", "float32"])
+def test_pad_in_proj_weight_leaves_other_weights_alone(
+    monkeypatch: pytest.MonkeyPatch, builders: dict, case: str
+) -> None:
+    layer = _make_layer(monkeypatch)
+    in_proj = _FlippedLinear(torch.randn(HIDDEN, DIM + PROJ + D + H))
+    if case == "unflipped":
+        delattr(in_proj, WEIGHT_FLIPPED_ATTR)
+    else:
+        in_proj.weight = nn.Parameter(in_proj.weight.float(), requires_grad=False)
+    layer.in_proj_qkvgfab = in_proj
+    weight = in_proj.weight
+    layer.pad_in_proj_weight()
+    assert layer.in_proj_qkvgfab.weight is weight
+    assert layer.in_proj_lane_padding == 0
+
+
+@torch.no_grad()
+def test_forward_direct_splits_off_the_lane_padding(
+    monkeypatch: pytest.MonkeyPatch, builders: dict
+) -> None:
+    calls = []
+    hidden = torch.randn(T, HIDDEN)
+    for pad in (False, True):
+        layer = _bound_layer(monkeypatch, [_pool()])
+        mods = _with_projections(layer)
+        layer.in_proj_qkvgfab = _FlippedLinear(mods.in_proj.weight.t())
+        if pad:
+            layer.pad_in_proj_weight()
+            assert layer.in_proj_lane_padding
+        op = layer.pooled_kda_op = _RecordingOp()
+        _set_context(monkeypatch, _metadata())
+        layer.forward_direct(hidden, None)
+        calls.append(op.calls[0])
+    for a, b in zip(calls[0][:4], calls[1][:4], strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
 
 
 # Multi-step batches through the unified pool, with the Pallas pieces replaced
