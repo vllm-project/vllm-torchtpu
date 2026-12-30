@@ -320,6 +320,98 @@ def test_lazy_evict_respects_grace_period_and_evicts_after_expiry() -> None:
     assert store.evict_calls == [sub_hashes(k0, 1)]
 
 
+def test_lazy_evict_counts_inflight_store_admissions_without_slru() -> None:
+    """Non-SLRU `_lazy_evict_before_insert` must count in-flight STORE keys
+    (excluding LOAD admissions and using logical key counts) in `live_est`;
+    otherwise earlier evictions push `stored - evicted` below capacity while
+    stores are still in flight and suppress JIT duplicate eviction."""
+    cap = 4
+    store = _ExtendedEvictableFakeStore(cap=cap)
+    mgr = RaidenOffloadingManager(
+        kernel_physical_blocks_capacity=cap,
+        offload_logical_blocks_capacity=cap,
+        device_block_size_factor=1,
+        world_size=1,
+        raiden_controller_port=27800,
+        raiden_job_name="test-lazy-inflight",
+        store=store,
+        store_types=_SUBSET_STORE_TYPES,
+    )
+    assert mgr._slru is None
+    assert mgr.enable_exclusive_restore("lazy_evict", lazy_evict_grace_s=0.0) == (
+        "lazy_evict"
+    )
+
+    # 1. Fill DRAM to capacity with [k0, k1, k2, k3] and mark [k0, k1] lazy.
+    k0, k1, k2, k3 = (_group_key(i, 0) for i in range(1, 5))
+    _store_keys(mgr, store, 1, [k0, k1, k2, k3], [1, 2, 3, 4])
+    _load_and_schedule(mgr, store, 2, "req-1", [k0, k1])
+    assert list(mgr._lazy_evict_pool.keys()) == [k1, k0]
+
+    # 2. Submit Batch 1 ([k4, k5]) WITHOUT completing its async save DMA.
+    # JIT lazy-evicts [k1, k0] synchronously (evicted_key_count -> 2 while
+    # stored_key_count stays 4 until DMA completes).
+    k4, k5 = _group_key(5, 0), _group_key(6, 0)
+    out_b1 = mgr.prepare_store([k4, k5], _ctx("store-b1"))
+    assert out_b1 is not None and out_b1.keys_to_store == [k4, k5]
+    mgr.submit_store_job(3, [k4, k5], [5, 6])
+    assert len(store.evict_calls) == 1
+    assert store.evict_calls[0] == sub_hashes(k1, 1) + sub_hashes(k0, 1)
+    assert mgr._stored_key_count == 4
+    assert mgr._evicted_key_count == 2
+
+    # 3. While Batch 1 is still in-flight, mark [k2, k3] lazy and submit
+    # Batch 2 ([k6, k7]). live_est = 4 + 2(inflight) - 2 = 4 -> deficit = 2.
+    _load_and_schedule(mgr, store, 4, "req-2", [k2, k3])
+    assert list(mgr._lazy_evict_pool.keys()) == [k3, k2]
+
+    k6, k7 = _group_key(7, 0), _group_key(8, 0)
+    out_b2 = mgr.prepare_store([k6, k7], _ctx("store-b2"))
+    assert out_b2 is not None and out_b2.keys_to_store == [k6, k7]
+    mgr.submit_store_job(5, [k6, k7], [7, 8])
+    assert len(store.evict_calls) == 2
+    assert store.evict_calls[1] == sub_hashes(k3, 1) + sub_hashes(k2, 1)
+    assert mgr.is_erased(k3) and mgr.is_erased(k2)
+
+    # 4. Complete both in-flight saves: live admissions clear cleanly.
+    store.complete_save(mgr._expand_keys([k4, k5, k6, k7]))
+    finished = mgr.poll_finished_jobs()
+    assert len(finished) == 2 and all(f.success for f in finished)
+    assert not mgr._admissions
+
+    # 5. Control (factor=2, cap=5): 2 completed + 2 in-flight STORE + 1
+    # in-flight LOAD + 1 new key. Counting only STORE logical keys gives
+    # live_est=4 (4 + 1 <= 5 -> 0 evictions); counting LOAD admissions (5+1>5)
+    # or sub-hashes (2+4+1>5) would wrongly evict h0.
+    store_hr = _ExtendedEvictableFakeStore(cap=10)
+    mgr_hr = RaidenOffloadingManager(
+        kernel_physical_blocks_capacity=10,
+        offload_logical_blocks_capacity=5,
+        device_block_size_factor=2,
+        world_size=1,
+        raiden_controller_port=27800,
+        raiden_job_name="test-lazy-headroom",
+        store=store_hr,
+        store_types=_SUBSET_STORE_TYPES,
+    )
+    mgr_hr.enable_exclusive_restore("lazy_evict", lazy_evict_grace_s=0.0)
+    h0, h1, h2, h3, h4 = (_group_key(100 + i, 0) for i in range(5))
+    _store_keys(mgr_hr, store_hr, 1, [h0, h1], [1, 2])
+    _load_and_schedule(mgr_hr, store_hr, 2, "req-hr", [h0])
+    # Keep a LOAD admission of h1 in flight (must NOT be counted as STORE).
+    load_ctx = _ctx("load-hr")
+    spec = mgr_hr.prepare_load([h1], load_ctx)
+    assert spec.pinned
+    mgr_hr.submit_load_job(
+        3, [h1], [20], "load-hr", pinned=True, host_block_ids=spec.host_block_ids
+    )
+    assert mgr_hr.prepare_store([h2, h3], _ctx("store-hr1")) is not None
+    mgr_hr.submit_store_job(4, [h2, h3], [3, 4])
+    assert mgr_hr.prepare_store([h4], _ctx("store-hr2")) is not None
+    mgr_hr.submit_store_job(5, [h4], [5])
+    assert store_hr.evict_calls == []
+
+
 def test_write_back_policy_accepts_lazy_evict_modes() -> None:
     p1 = WriteBackPolicy.from_extra_config(
         {

@@ -978,6 +978,113 @@ def test_asymmetric_e3_write_back_store_ahead_dedups_and_reuses_step_cache(
         assert len(global_rpcs) == 0
 
 
+@pytest.mark.parametrize(
+    ("dedup_remote_stores", "schedule_end_before_store"),
+    [(True, True), (True, False), (False, True)],
+)
+def test_write_through_build_connector_meta_shares_step_dedup_cache(
+    monkeypatch, dedup_remote_stores, schedule_end_before_store
+):
+    """Write-through `build_connector_meta` (e.g., Decode with
+    `allow_remote_reads=False, dedup_remote_stores=True`) keeps the per-step
+    dedup verdict cache alive across `on_schedule_end` (both pre-store and
+    post-store call orders), reuses verdicts across requests in the same step,
+    and clears it in `finally`, including on exceptions."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.2",
+        allow_remote_reads=False,
+        dedup_remote_stores=dedup_remote_stores,
+    )
+    assert mgr.remote_reads_enabled is False
+    assert mgr.dedup_remote_stores_enabled is dedup_remote_stores
+
+    s, _ = _scheduler(window_blocks=4, num_blocks=16)
+    s._write_back = None
+    s._store_chunk_min = 0
+    s._store_chunk_max = 4
+    s._raiden_manager = mgr
+    s.manager = mgr
+
+    keys = [_key(i) for i in range(4)]
+    for k in keys[:3]:
+        seed_global_entries(store, k)
+
+    r1_keys = [keys[0], keys[1], keys[2], keys[3]]
+    r2_keys = [keys[0], keys[1], keys[2]]
+    for rid, rkeys in (("r1", r1_keys), ("r2", r2_keys)):
+        s._req_status[rid] = SimpleNamespace(
+            req_context=_ctx(rid),
+            group_states=[SimpleNamespace(offload_keys=list(rkeys))],
+        )
+    store.calls.clear()
+
+    prepared: dict[str, list] = {}
+    end_ctx = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+
+    def fake_base(self, sched_out):
+        if schedule_end_before_store:
+            self.manager.on_schedule_end(end_ctx)
+        for rid in ("r1", "r2"):
+            st = self._req_status[rid]
+            out = self.manager.prepare_store(
+                st.group_states[0].offload_keys, st.req_context
+            )
+            prepared[rid] = list(out.keys_to_store) if out is not None else []
+        if not schedule_end_before_store:
+            self.manager.on_schedule_end(end_ctx)
+        return OffloadingConnectorMetadata(
+            load_jobs={}, store_jobs={}, jobs_to_flush=set()
+        )
+
+    sched_out = SimpleNamespace(finished_req_ids=set())
+    with patch.object(OffloadingConnectorScheduler, "build_connector_meta", fake_base):
+        s.build_connector_meta(sched_out)
+
+    global_rpcs = [c for c in store.calls_named("lookup") if c.args[1] is True]
+    assert mgr._store_dedup_cache is None
+
+    if dedup_remote_stores:
+        assert prepared["r1"] == [keys[3]]
+        assert prepared["r2"] == []
+        assert mgr._stats["store_keys_remote_skipped"] == 6
+        # r1 batch-probed keys[0..3] (1 prefix RPC resolved keys[0..2] as
+        # remote and stopped at cold keys[3]); r2 hit cache for all 3 keys ->
+        # exactly 1 global RPC total (2 without the step cache).
+        assert mgr._l3_stats["dedup_cache_hits"] == 3
+        assert len(global_rpcs) == 1
+    else:
+        assert prepared["r1"] == r1_keys
+        # keys[0..2] are already in _inflight_store_keys from r1.
+        assert prepared["r2"] == []
+        assert mgr._stats["store_keys_remote_skipped"] == 0
+        assert len(global_rpcs) == 0
+
+    # Exception safety: dedup cache must be cleared if base build raises.
+    def boom_base(self, sched_out):
+        if dedup_remote_stores:
+            assert mgr._store_dedup_cache is not None
+        raise RuntimeError("boom")
+
+    with (
+        patch.object(OffloadingConnectorScheduler, "build_connector_meta", boom_base),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        s.build_connector_meta(sched_out)
+    assert mgr._store_dedup_cache is None
+
+
 def test_asymmetric_e3_prefetch_crosses_multiple_remote_local_islands(monkeypatch):
     """Without a static chunk-range split, a prompt's blocks can alternate
     between Decode DRAM (REMOTE) and Prefill DRAM (LOCAL). Prefetch must cross

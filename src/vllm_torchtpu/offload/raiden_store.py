@@ -1511,7 +1511,15 @@ class RaidenOffloadingManager(OffloadingManager):
                 live_est = slru.tracked_count
                 new_count = sum(1 for k in keys if not slru.contains(k))
             else:
-                live_est = max(0, self._stored_key_count - self._evicted_key_count)
+                inflight_stored = sum(
+                    len(adm.keys)
+                    for adm in self._admissions.values()
+                    if adm.op == AdmissionOp.STORE
+                )
+                live_est = max(
+                    0,
+                    self._stored_key_count + inflight_stored - self._evicted_key_count,
+                )
                 new_count = len(keys)
             deficit = live_est + new_count - self._capacity_keys
             if deficit <= 0:
@@ -1991,9 +1999,10 @@ class RaidenOffloadingManager(OffloadingManager):
     def begin_store_dedup_cache(self) -> None:
         """Enable a single-step cache of global dedup probe verdicts.
 
-        Shared between per-block write-back's store-ahead scan (`keys_to_store`)
-        and the same step's `prepare_store`, avoiding duplicate global RPCs for
-        the same candidate keys within one scheduler step.
+        Shared across all store probes within one scheduler step (both
+        per-block write-back's store-ahead scan and every request's
+        `prepare_store` under write-back or write-through), avoiding duplicate
+        global RPCs for overlapping candidate keys in the same step.
         """
         if self._dedup_remote_stores:
             self._store_dedup_cache = {}
@@ -2920,7 +2929,6 @@ class RaidenOffloadingManager(OffloadingManager):
         if self._step_prepared_remote is not None:
             self._step_prepared_remote.clear()
         self._lookup_cache = None
-        self._store_dedup_cache = None
 
     def reset_cache(self) -> None:
         # Backstop only: TPURaidenOffloadingConnector.reset_cache() reports

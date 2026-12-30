@@ -417,7 +417,9 @@ def _make_valid_compact_vllm_config(
 
 
 def _make_compact_kv_spec(
-    *, target_bytes_per_layer: int = 4_700_160 // 60, draft_bytes_per_layer: int = 655_360 // 5
+    *,
+    target_bytes_per_layer: int = 4_700_160 // 60,
+    draft_bytes_per_layer: int = 655_360 // 5,
 ):
     kv_spec = {}
     for i in range(60):
@@ -485,9 +487,12 @@ def test_compact_draft_hbm_sizing_math_and_explicit_override(monkeypatch):
 
     # Capacity below min_draft_kv_hbm_slots must fail fast.
     vllm_config.cache_config.num_gpu_blocks_override = None
-    assert min_draft_kv_hbm_slots(
-        max_num_seqs=64, sliding_window=4096, logical_block_tokens=1024
-    ) == 384
+    assert (
+        min_draft_kv_hbm_slots(
+            max_num_seqs=64, sliding_window=4096, logical_block_tokens=1024
+        )
+        == 384
+    )
     monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_HBM_SLOTS", "200")
     with pytest.raises(ValueError, match="smaller than the minimum required 384"):
         mgr.compact_draft_hbm_sizing_info()
@@ -629,9 +634,7 @@ def test_cp_draft_attention_null_slot_drop_and_compact_bit_exact_parity():
     # active tail blocks 2..6 mapped to scattered slots [4, 5, 2, 7, 3].
     compact_tables = jnp.asarray([0, 0, 4, 5, 2, 7, 3], jnp.int32)
 
-    keys = jnp.asarray(
-        rng.standard_normal((1, num_tokens, 1, head_dim)), jnp.bfloat16
-    )
+    keys = jnp.asarray(rng.standard_normal((1, num_tokens, 1, head_dim)), jnp.bfloat16)
     values = jnp.asarray(
         rng.standard_normal((1, num_tokens, 1, head_dim)), jnp.bfloat16
     )
@@ -642,9 +645,7 @@ def test_cp_draft_attention_null_slot_drop_and_compact_bit_exact_parity():
     seq_len_read = jnp.asarray([num_tokens + q_block], jnp.int32)
 
     for rank in (0, 1):
-        full_cache = jnp.zeros(
-            (20, page, words, packing, head_dim), jnp.float8_e4m3fn
-        )
+        full_cache = jnp.zeros((20, page, words, packing, head_dim), jnp.float8_e4m3fn)
         compact_cache = jnp.zeros(
             (8, page, words, packing, head_dim), jnp.float8_e4m3fn
         )
@@ -709,9 +710,7 @@ def test_cp_draft_attention_null_slot_drop_and_compact_bit_exact_parity():
             np.asarray(out_compact.astype(jnp.float32)),
             np.asarray(out_full.astype(jnp.float32)),
         )
-        np.testing.assert_array_equal(
-            np.asarray(lse_compact), np.asarray(lse_full)
-        )
+        np.testing.assert_array_equal(np.asarray(lse_compact), np.asarray(lse_full))
 
 
 def test_pool_manifest_allows_compact_draft_only_when_enabled():
@@ -930,8 +929,8 @@ def test_offload_connector_bind_metadata_applies_slot_updates():
         draft_num_blocks=9,
         draft_layer_names={"draft_0"},
     )
-    runner.apply_draft_hbm_slot_updates = (
-        lambda updates: TPUModelRunner.apply_draft_hbm_slot_updates(runner, updates)
+    runner.apply_draft_hbm_slot_updates = lambda updates: (
+        TPUModelRunner.apply_draft_hbm_slot_updates(runner, updates)
     )
     conn = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
     conn._connector_metadata = None
@@ -979,9 +978,7 @@ def test_slot_exhaustion_backpressures_without_crashing_and_window_shift_succeed
     # -> 20 pinned + 1 reserved = 21/24 (3 remaining < 4+1 needed for 2nd load).
     rem0 = _make_req("rem-0", num_prompt_tokens=20480)
     assert (
-        mgr.allocate_slots(
-            rem0, num_new_tokens=0, num_external_computed_tokens=20480
-        )
+        mgr.allocate_slots(rem0, num_new_tokens=0, num_external_computed_tokens=20480)
         is not None
     )
     assert hbm_dir.pinned_blocks == 20
@@ -989,9 +986,7 @@ def test_slot_exhaustion_backpressures_without_crashing_and_window_shift_succeed
     # 2nd WAITING_FOR_REMOTE_KVS must backpressure (return None) instead of raising.
     rem1 = _make_req("rem-1", num_prompt_tokens=20480)
     assert (
-        mgr.allocate_slots(
-            rem1, num_new_tokens=0, num_external_computed_tokens=20480
-        )
+        mgr.allocate_slots(rem1, num_new_tokens=0, num_external_computed_tokens=20480)
         is None
     )
     assert mgr.get_blocks("rem-1") is None
@@ -1006,11 +1001,14 @@ def test_slot_exhaustion_backpressures_without_crashing_and_window_shift_succeed
     r0 = running[0]
     r0.num_computed_tokens = 20480
     r0.num_tokens = 20481
-    assert mgr.allocate_slots(r0, num_new_tokens=1) is not None  # now 21 blocks (16..20)
+    # now 21 blocks (16..20)
+    assert mgr.allocate_slots(r0, num_new_tokens=1) is not None
     filler = _make_req("fill", num_prompt_tokens=7168)
-    assert mgr.allocate_slots(filler, num_new_tokens=7168) is not None  # 4 tail blocks -> 21 pinned
+    # 4 tail blocks -> 21 pinned
+    assert mgr.allocate_slots(filler, num_new_tokens=7168) is not None
     filler2 = _make_req("fill2", num_prompt_tokens=3072)
-    assert mgr.allocate_slots(filler2, num_new_tokens=3072) is not None  # +3 -> 24/24 pinned
+    # +3 -> 24/24 pinned
+    assert mgr.allocate_slots(filler2, num_new_tokens=3072) is not None
     assert hbm_dir.pinned_blocks == 24
     # Once prev_computed clears spec_slack past block 16 (first_swa(21520-16)=17),
     # block 16 unpins (releasable_by_self=1) paying for block 21!
@@ -1037,7 +1035,8 @@ def test_can_satisfy_alloc_excludes_adopted_local_hit_blocks_probe_a():
     mgr.free(r1)  # 4 unpinned slots in _block_to_slot
 
     r_run = _make_req("r_run", num_prompt_tokens=4096)
-    assert mgr.allocate_slots(r_run, num_new_tokens=4096) is not None  # 4 pinned, 0 free
+    # 4 pinned, 0 free
+    assert mgr.allocate_slots(r_run, num_new_tokens=4096) is not None
     assert hbm_dir.active_slots == 8
     assert hbm_dir.pinned_blocks == 4
 
@@ -1072,9 +1071,7 @@ def test_async_load_first_step_reserve_prevents_deadlock_probe_b():
     for i in range(3):
         req = _make_req(f"load-{i}", num_prompt_tokens=8192)
         assert (
-            mgr.allocate_slots(
-                req, num_new_tokens=0, num_external_computed_tokens=8191
-            )
+            mgr.allocate_slots(req, num_new_tokens=0, num_external_computed_tokens=8191)
             is not None
         )
         req.num_computed_tokens = 8191
@@ -1084,9 +1081,7 @@ def test_async_load_first_step_reserve_prevents_deadlock_probe_b():
     # 4th async load would need 4 + 1 = 5 > 1 remaining slot -> backpressured!
     req4 = _make_req("load-3", num_prompt_tokens=8192)
     assert (
-        mgr.allocate_slots(
-            req4, num_new_tokens=0, num_external_computed_tokens=8191
-        )
+        mgr.allocate_slots(req4, num_new_tokens=0, num_external_computed_tokens=8191)
         is None
     )
 
@@ -1258,6 +1253,7 @@ def test_offload_urgent_vs_normal_store_and_slotless_victim_skip(monkeypatch):
         },
     )
     sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched._raiden_manager = SimpleNamespace()
     sched._staged = SimpleNamespace()
     sched._write_back = None
     sched._wb_urgent = {"urgent_req"}
@@ -1503,9 +1499,10 @@ def test_stage3_producer_prompt_minus_one_boundary_and_decode_sliding_window():
         kv_transfer_params={"num_tokens": 8191},
     )
     # Stage-3 async load for 8191 tokens (first_swa=4 -> pins blocks 4..7).
-    assert kv_d.allocate_slots(
-        d_req, num_new_tokens=0, num_external_computed_tokens=8191
-    ) is not None
+    assert (
+        kv_d.allocate_slots(d_req, num_new_tokens=0, num_external_computed_tokens=8191)
+        is not None
+    )
     d_blocks_init = [b.block_id for b in kv_d.get_blocks("d-long").blocks[0]]
     assert hbm_d.is_pinned(d_blocks_init[4])
     # First decode step (computed=8191 < prompt=8192): stays anchored to 8191.

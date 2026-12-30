@@ -1822,34 +1822,34 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if orig_finished:
                 self._step_out_of_range_draft_reqs = orig_finished
                 self._step_draft_candidates = draft_store_candidates
-        if self._write_back is not None and self._write_back.per_block:
-            dedup_cached = (
-                isinstance(self._raiden_manager, RaidenOffloadingManager)
-                and self._raiden_manager.dedup_remote_stores_enabled
-            )
-            if dedup_cached:
-                self._raiden_manager.begin_store_dedup_cache()
-            try:
+        dedup_cached = (
+            isinstance(self._raiden_manager, RaidenOffloadingManager)
+            and self._raiden_manager.dedup_remote_stores_enabled
+        )
+        if dedup_cached:
+            self._raiden_manager.begin_store_dedup_cache()
+        try:
+            if self._write_back is not None and self._write_back.per_block:
                 scheduler_output = self._write_back_output_blocks(scheduler_output)
                 meta = self._wb_build_partial(
                     scheduler_output, draft_candidates=draft_store_candidates
                 )
-            finally:
-                if dedup_cached:
-                    self._raiden_manager.end_store_dedup_cache()
-        else:
-            if self._write_back is not None:
-                scheduler_output = self._write_back_output(scheduler_output)
-            wrap_store = self._has_store_chunk_range() or (
-                draft_store_candidates is not None
-                and self.__dict__.get("manager") is not None
-            )
-            if wrap_store:
-                meta = self._build_meta_with_chunk_range(
-                    scheduler_output, draft_candidates=draft_store_candidates
-                )
             else:
-                meta = super().build_connector_meta(scheduler_output)
+                if self._write_back is not None:
+                    scheduler_output = self._write_back_output(scheduler_output)
+                wrap_store = self._has_store_chunk_range() or (
+                    draft_store_candidates is not None
+                    and self.__dict__.get("manager") is not None
+                )
+                if wrap_store:
+                    meta = self._build_meta_with_chunk_range(
+                        scheduler_output, draft_candidates=draft_store_candidates
+                    )
+                else:
+                    meta = super().build_connector_meta(scheduler_output)
+        finally:
+            if dedup_cached:
+                self._raiden_manager.end_store_dedup_cache()
         assert isinstance(meta, OffloadingConnectorMetadata)
         urgent_reqs = getattr(self, "_wb_urgent", None) or set()
         self._wb_urgent = set()
