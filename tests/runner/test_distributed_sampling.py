@@ -1746,6 +1746,16 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
             distributed_sampling_ops.sampled_token_logprobs,
             (h, torch.zeros((4, 1), dtype=torch.int64)),
         ),
+        (
+            distributed_sampling_ops.verify_pure_temp,
+            (
+                h,
+                torch.tensor([3, -1, 5000, 7], dtype=torch.int32),
+                temps,
+                torch.full((4,), 0.5, dtype=torch.float32),
+                u_temp,
+            ),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -2223,3 +2233,40 @@ def test_verify_pure_temp_recovers_from_p_without_the_draft(monkeypatch, draft):
         assert counts[d] == 0
     tvd = float(0.5 * (counts / n_draws - target).abs().sum())
     assert tvd < 0.06
+
+
+@pytest.mark.parametrize("case", ["one_hot_at_the_draft", "scaled_logits_overflow"])
+def test_verify_pure_temp_takes_the_argmax_without_finite_mass(monkeypatch, case):
+    """A row with no finite mass outside its draft on any shard takes the
+    raw-logit argmax: `p` one-hot at a non-zero draft (every other logit
+    -inf), or every shard's other scaled logits past float32 at a tiny
+    temperature, where no shard's sample is right."""
+    tp_size, vocab, hidden = 2, 3001, 16
+    weight = torch.zeros(vocab, hidden)
+    if case == "one_hot_at_the_draft":
+        # 16 * -1e38 rounds to -inf; the draft's logit is 16.
+        weight[:] = -1e38
+        draft, temp, want = 1234, 1.0, 1234
+        weight[draft] = 1.0
+    else:
+        # Logits 5e34 (shard 0) and 1e35 (shard 1); at T = 2e-5 both scale
+        # past float32 to +inf, and the draft's logit is 0.
+        weight[3] = 5e34 / hidden
+        weight[2000] = 1e35 / hidden
+        draft, temp, want = 0, 2e-5, 2000
+    owners, width = _verify_owners(weight, tp_size)
+    h = torch.ones(1, hidden)
+    temps = torch.tensor([[temp]])
+    drafts = torch.tensor([draft], dtype=torch.int32)
+    accept_u = torch.ones(1)  # never accepts a non-greedy draft
+    u = torch.full((1, width), 0.5)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_pure_temp(
+            owners[r], h, drafts, temps, accept_u, u
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for _, tokens in outs:
+        assert tokens.tolist() == [want]
