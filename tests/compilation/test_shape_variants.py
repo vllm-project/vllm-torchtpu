@@ -923,3 +923,36 @@ def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
 
     assert seen == [(32, tag)]
     assert not shape_variants.in_warmup()
+
+
+def test_same_length_reordered_lifted_tensors_hand_over_via_pick_inputs(monkeypatch):
+    """Two traces with the same input count and SymInt sources hand over via
+    _pick_inputs when lifted static tensors appear in a different order, while
+    genuine same-length mismatches still raise ShapeSpecializationError."""
+    w_bf16 = (("tensor", "l_self_w_bf16_"), ("torch.bfloat16", (1, 8192)))
+    w_fp8 = (("tensor", "l_self_w_fp8_"), ("torch.float8_e4m3fn", (256, 8192)))
+    w_bad = (("tensor", "l_self_w_fp8_"), ("torch.float8_e4m3fn", (128, 8192)))
+    graphs = {
+        "handed": (_X, _SIZE, w_bf16, w_fp8),
+        "reordered": (_X, _SIZE, w_fp8, w_bf16),
+        "mismatch": (_X, _SIZE, w_bad, w_bf16),
+    }
+    monkeypatch.setattr(shape_variants, "_inputs", graphs.__getitem__)
+    signatures = {g: tuple(sig for _, sig in v) for g, v in graphs.items()}
+    sources = {g: (_SIZE[0][1],) for g in graphs}
+    nones = {g: (None,) * len(v) for g, v in graphs.items()}
+    monkeypatch.setattr(shape_variants, "_signature", signatures.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_sources", sources.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_exprs", nones.__getitem__)
+
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", "handed", lambda *args: args)
+
+    x = torch.zeros((4, 8))
+    bf16_t = torch.ones((1, 8192), dtype=torch.bfloat16)
+    fp8_t = torch.zeros((256, 8192), dtype=torch.uint8)
+    got = session.get(None, "key", "reordered")(x, 4, fp8_t, bf16_t)
+    assert got == (x, 4, bf16_t, fp8_t)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", "mismatch")
