@@ -107,6 +107,7 @@ from vllm_torchtpu.core.prefill_only_mtp import prefill_only_mtp
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
+    has_external_kv_connector,
 )
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     KVSaveNanCheck,
@@ -215,6 +216,10 @@ from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracke
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
+from vllm_torchtpu.runner.kv_cache_qsa import (
+    QsaSideCaches,
+    qsa_side_caches,
+)
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
     SupportsAudioEncoderWarmup,
@@ -1055,6 +1060,10 @@ class TPUModelRunner(GPUModelRunner):
         # The model's runner hook points (no-ops unless a model registers
         # hooks; runner/model_adapters.py), set again in load_model.
         self.model_hooks: ModelHooks = ModelHooks()
+        # Indexer caches of the model's sparse QSA layers, set again in
+        # load_model; None for a model without such layers. Read it through
+        # `qsa_side_caches(self)`.
+        self._qsa_side_caches: QsaSideCaches | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -1115,10 +1124,7 @@ class TPUModelRunner(GPUModelRunner):
         # DecodeBench fills local state instead of transferring manager blocks,
         # so it can retain the compact request-indexed Mamba layout.
         transfer_config = self.vllm_config.kv_transfer_config
-        self._uniform_mamba_layout: bool = (
-            transfer_config is not None
-            and transfer_config.kv_connector != "DecodeBenchConnector"
-        )
+        self._uniform_mamba_layout: bool = has_external_kv_connector(transfer_config)
         # Unified layout: attention KV and mamba state are fungible
         # block-table blocks in one attention-shaped pool per cache tensor.
         self._unified_kv_layout: bool = unified_kv_layout_enabled(self.vllm_config)
@@ -2964,6 +2970,10 @@ class TPUModelRunner(GPUModelRunner):
             self, torch.tensor([dst for _, dst in pairs], dtype=torch.int32)
         )
         self._copy_mamba_state_blocks(self.kv_cache_raw_tensors, src_t, dst_t)
+        if (side_caches := qsa_side_caches(self)) is not None:
+            # QSA index pages are 1:1 with the pool's kernel-granular rows, so
+            # the compressed keys of a copied block follow it.
+            side_caches.copy_index_pages(src_t, dst_t)
 
     def _dense_kv_copy_supported(self) -> bool:
         """Whether CoW copies run on the per-layer KV cache tensors.
@@ -3318,6 +3328,8 @@ class TPUModelRunner(GPUModelRunner):
             if slot is not None:
                 self._free_mamba_slots.append(slot)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+        if (side_caches := qsa_side_caches(self)) is not None:
+            side_caches.release(invalidated_req_ids)
         if self._bounded_replay is not None:
             self._bounded_replay.discard(invalidated_req_ids)
         if self._pre_async_results is not None and invalidated_req_ids:
@@ -3343,6 +3355,12 @@ class TPUModelRunner(GPUModelRunner):
         use_dense_copy = bool(
             copies and not use_page_local_copy and self._dense_kv_copy_supported()
         )
+        if copies and not use_page_local_copy and qsa_side_caches(self) is not None:
+            raise NotImplementedError(
+                "KV block copies (partial prefix-cache hits) with sparse QSA need "
+                "the unified KV block pool: only its copy path also copies the "
+                "QSA index pool pages of a block."
+            )
         # The base implementation uses an advanced-index assignment which
         # TorchTPU functionalizes into a full raw-storage result. Hide only
         # the copy field from it; state updates stay intact. For DeepSeek-V4.1,
@@ -4298,6 +4316,16 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
 
+        # Sparse QSA: the raw-key ring slot of each request in this chunk.
+        # None for models without sparse QSA layers, which are unaffected.
+        qsa_raw_ring_indices = (
+            side_caches.build_chunk_ring_indices(
+                self, start_index, num_reqs, target_num_reqs
+            )
+            if (side_caches := qsa_side_caches(self)) is not None
+            else None
+        )
+
         # Spec decode with mamba layers: the GDN kernel's windowed segment
         # covers 1-token decodes AND speculative verify windows (the batch is
         # ordered [decode][verify][prefill/mixed] by _reorder_batch_for_rpa),
@@ -4397,6 +4425,7 @@ class TPUModelRunner(GPUModelRunner):
                 else None
             ),
             use_pcp_streaming=use_pcp_streaming,
+            qsa_raw_ring_indices=qsa_raw_ring_indices,
         )
         slot_mappings = self.empty_slot_mappings
         per_layer_attn_metadata, _unused_spec_decode_common_attn_metadata = (
@@ -7277,12 +7306,12 @@ class TPUModelRunner(GPUModelRunner):
                     "not one. Unset TPU_DP_VOCAB_PARALLEL for this draft."
                 )
 
+        # MTP shares embeddings with the target but has its own QSA layer.
+        # Discover both before the worker sizes the KV pool.
+        draft = self._async_drafter.draft_model if self._is_async_drafter else None
+        self._qsa_side_caches = QsaSideCaches.for_runner(self, draft)
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
-            # After any draft loads, so the sweep also covers the draft model.
-            self._patch_rope_in_graph(
-                self.model,
-                self._async_drafter.draft_model if self._is_async_drafter else None,
-            )
+            self._patch_rope_in_graph(self.model, draft)
 
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
@@ -7367,7 +7396,6 @@ class TPUModelRunner(GPUModelRunner):
         if envs.USE_MOE_TP_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.moe_tp_decode import arm
 
-            draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
         # After arming: a layer counts its routes only where route() picks its
         # experts. Before the first trace, which keeps the counting it saw.
@@ -7847,6 +7875,14 @@ class TPUModelRunner(GPUModelRunner):
                 if self._prefill_ckpt_units is not None
                 else None
             )
+            # Same shape as a serving step's ring slots, so warmup compiles the
+            # QSA op serving runs. No row has a slot: a dummy run must not
+            # write a live request's raw-key ring.
+            dummy_qsa_raw_ring_indices = (
+                side_caches.build_dummy_ring_indices(self, num_reqs)
+                if (side_caches := qsa_side_caches(self)) is not None
+                else None
+            )
             self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
                 num_reqs=num_reqs,
                 start_index=0,
@@ -7875,6 +7911,7 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
                 use_pcp_streaming=use_pcp_streaming,
+                qsa_raw_ring_indices=dummy_qsa_raw_ring_indices,
             )
             slot_mappings = self.empty_slot_mappings
             per_layer_attn_metadata, _unused_spec_decode_common_attn_metadata = (
@@ -9772,6 +9809,12 @@ class TPUModelRunner(GPUModelRunner):
         raw_sets: dict[tuple[int, ...], list[torch.Tensor]] = {}
         for _, raws in self._mamba_copy_plan:
             raw_sets.setdefault(tuple(id(r) for r in raws), raws)
+        qsa_caches = qsa_side_caches(self)
+        warm_qsa_index_copies = (
+            bool(self.kv_cache_raw_tensors)
+            and qsa_caches is not None
+            and bool(qsa_caches.index_pools)
+        )
         if self.kv_cache_raw_tensors:
             raw_sets.setdefault(
                 tuple(id(r) for r in self.kv_cache_raw_tensors),
@@ -9785,9 +9828,15 @@ class TPUModelRunner(GPUModelRunner):
                 dst = torch.zeros(n, dtype=torch.int32).to(self.device)
                 for raws in raw_sets.values():
                     self._copy_mamba_state_blocks(raws, src, dst)
+                if warm_qsa_index_copies:
+                    assert qsa_caches is not None
+                    qsa_caches.copy_index_pages(src, dst)
                 n *= 4
             for raws in raw_sets.values():
                 synchronize_tensors(raws)
+            if warm_qsa_index_copies:
+                assert qsa_caches is not None
+                synchronize_tensors(qsa_caches.index_pools)
 
     def _precompile_mamba_rollback_helpers(self) -> None:
         """Warm the compiled rollback scatters at every bucket length.

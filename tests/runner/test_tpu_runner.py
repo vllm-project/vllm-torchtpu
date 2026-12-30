@@ -78,6 +78,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
@@ -3625,7 +3626,7 @@ class TestBuildAttentionMetadataForLayers:
         group.metadata_builders[0].build.assert_not_called()
 
 
-def _dummy_run_stand_in(monkeypatch, forward_model):
+def _dummy_run_stand_in(monkeypatch, forward_model, *, qsa_side_caches=None):
     """A runner stand-in that `TPUModelRunner._dummy_run` can drive on CPU:
     attention metadata and input staging run for real, the forward is
     `forward_model`, and `compute_selected_logits` returns its input."""
@@ -3672,6 +3673,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _token_padding_state=None,
         _needs_host_schedule=False,
         _token_lookback=None,
+        _qsa_side_caches=qsa_side_caches,
         pcp_manager=None,
         maybe_select_dummy_loras=lambda *a, **kw: contextlib.nullcontext(),
         _dp_num_tokens_across_dp=lambda n: None,
@@ -3914,8 +3916,15 @@ class TestInputStagingFence:
         """Idle EP-DP engines run a dummy forward every step: its host-built
         inputs and logits index reach the device without blocking, so the host
         does not wait for the device's queued work."""
+        side_caches = QsaSideCaches(
+            [SimpleNamespace(main_attn_layer_name="attn.0")],
+            max_num_reqs=4,
+            num_speculative_tokens=0,
+        )
         runner = _dummy_run_stand_in(
-            monkeypatch, lambda **kw: (torch.zeros((4, 8)), None)
+            monkeypatch,
+            lambda **kw: (torch.zeros((4, 8)), None),
+            qsa_side_caches=side_caches,
         )
         runner.uses_mrope = uses_mrope
         runner._has_mamba_state = True
@@ -3927,6 +3936,54 @@ class TestInputStagingFence:
         assert copies.blocking == []
         assert copies.non_blocking == []
         assert copies.staged
+        qsa_copies = h2d_copies("vllm_torchtpu/runner/kv_cache_qsa.py")
+        TPUModelRunner._dummy_run(
+            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+        )
+        assert qsa_copies.blocking == []
+        assert qsa_copies.non_blocking == []
+        assert qsa_copies.staged == [(4,)]
+
+    @pytest.mark.parametrize("sparse_qsa", [True, False])
+    def test_dummy_run_gives_sparse_qsa_rows_no_ring_slot(
+        self, monkeypatch, sparse_qsa
+    ):
+        """Warmup and idle-DP dummy runs feed the QSA op the ring-slot shape a
+        serving step does, with no slot in any row, so they compile the same
+        program and never write a live request's raw-key ring. Models without
+        sparse QSA get no such input."""
+        seen = []
+
+        def set_forward_context(attn_metadata, *args, **kwargs):
+            seen.append(attn_metadata["attn.0"].qsa_raw_ring_indices)
+            return contextlib.nullcontext()
+
+        side_caches = (
+            QsaSideCaches(
+                [SimpleNamespace(main_attn_layer_name="attn.0")],
+                max_num_reqs=4,
+                num_speculative_tokens=0,
+            )
+            if sparse_qsa
+            else None
+        )
+        runner = _dummy_run_stand_in(
+            monkeypatch,
+            lambda **kw: (torch.zeros((4, 8), dtype=torch.float32), None),
+            qsa_side_caches=side_caches,
+        )
+        monkeypatch.setattr(tpu_runner, "set_forward_context", set_forward_context)
+
+        for dp_lockstep in (False, True):
+            TPUModelRunner._dummy_run(
+                runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
+            )
+        if not sparse_qsa:
+            assert seen == [None, None]
+            return
+        for ring_indices in seen:
+            assert ring_indices.dtype == torch.int32
+            assert ring_indices.tolist() == [NO_RING_SLOT] * 4
 
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
@@ -6261,6 +6318,11 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
     if drafter is not None:
         drafter._dp_lockstep_sharded = lambda: replayed
     is_async = drafter_cls in (Eagle3Proposer, DFlashProposer)
+
+    def load_draft():
+        events.append("draft")
+        drafter.draft_model = torch.nn.Identity()
+
     spec = (
         SimpleNamespace(method="mtp", num_speculative_tokens=2) if speculative else None
     )
@@ -6288,7 +6350,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         _pp_is_last=True,
         _two_slot_ckpts=False,
         _is_async_drafter=is_async,
-        _load_async_drafter=lambda: events.append("draft"),
+        _load_async_drafter=load_draft,
         _relayout_tables=lambda draft_model: None,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
