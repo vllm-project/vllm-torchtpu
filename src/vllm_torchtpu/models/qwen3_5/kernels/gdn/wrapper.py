@@ -355,6 +355,11 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "kernel_conv_weight_dtype",
 )
 
+# The fused_conv1d_gdn options the shared features gdn_kernel_options and
+# gdn_pooled_kernel_options may set (`gdn_attention_op.gdn_kernel_options`):
+# none.
+FUSED_CONV1D_GDN_OPTIONS: tuple[str, ...] = ()
+
 
 @jax.jit(
     donate_argnames=("states",),

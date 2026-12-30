@@ -127,6 +127,51 @@ def test_unknown_names_and_wrong_types_raise(monkeypatch, asked, error):
     assert model_features.current() == model_features.SharedFeatures()
 
 
+_GDN_COPY = {"gdn_kernel_module": "some_model.kernels.gdn.wrapper"}
+
+
+@pytest.mark.parametrize("field", ["gdn_kernel_options", "gdn_pooled_kernel_options"])
+@pytest.mark.parametrize(
+    "options, error, match",
+    [
+        pytest.param(("window_tile", True), TypeError, "pairs", id="flat_pair"),
+        pytest.param((["window_tile", True],), TypeError, "pairs", id="list"),
+        pytest.param((("window_tile",),), TypeError, "pairs", id="no_value"),
+        pytest.param((("window_tile", True, True),), TypeError, "pairs", id="triple"),
+        pytest.param((("window_tile", 1),), TypeError, "pairs", id="int_value"),
+        pytest.param(((1, True),), TypeError, "pairs", id="int_name"),
+        pytest.param(
+            (("window_tile", True), ("window_tile", False)),
+            ValueError,
+            "twice",
+            id="same_name_twice",
+        ),
+    ],
+)
+def test_gdn_kernel_options_must_be_unique_name_bool_pairs(
+    monkeypatch, field, options, error, match
+):
+    _directories(monkeypatch, fake_dir=lambda cfg: {**_GDN_COPY, field: options})
+    with pytest.raises(error, match=match):
+        model_features.configure(_config())
+    assert model_features.current() == model_features.SharedFeatures()
+
+
+@pytest.mark.parametrize("field", ["gdn_kernel_options", "gdn_pooled_kernel_options"])
+def test_gdn_kernel_options_need_a_gdn_kernel_module_that_takes_them(
+    monkeypatch, field
+):
+    """kernels/gdn/v3, the default module, takes none."""
+    asked = {field: (("window_tile", True),)}
+    _directories(monkeypatch, fake_dir=lambda cfg: asked)
+    with pytest.raises(ValueError, match="kernels/gdn/v3 takes none"):
+        model_features.configure(_config())
+    assert model_features.current() == model_features.SharedFeatures()
+    asked.update(_GDN_COPY)
+    model_features.configure(_config())
+    assert getattr(model_features.current(), field) == (("window_tile", True),)
+
+
 def test_config_without_a_model_does_not_count(monkeypatch):
     _directories(monkeypatch, fake_dir=lambda cfg: {"a": cfg.model_config.a})
     model_features.configure(SimpleNamespace(model_config=None))  # VllmConfig()
@@ -216,6 +261,24 @@ def test_graph_neutral_marker_is_read_only():
     with pytest.raises(TypeError):
         model_features.GRAPH_NEUTRAL["compile_key"] = True
     assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
+
+
+def test_internal_dcp_fine_prefix_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real fields are declared GRAPH_NEUTRAL, so turning them on keeps the
+    # TPU compile cache key.
+    from model_features_test_utils import turn_on
+
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    turn_on(
+        monkeypatch,
+        internal_dcp_fine_prefix=True,
+        internal_dcp_fine_prefix_seq_tail=True,
+    )
+    assert model_features.non_default() == {
+        "internal_dcp_fine_prefix": True,
+        "internal_dcp_fine_prefix_seq_tail": True,
+    }
+    assert model_features.compile_key_features() == {}
 
 
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
