@@ -5752,8 +5752,8 @@ def prepare_dedup_gather(
     num_rows: int,
     usable: bool,
     big: bool = True,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None:
-    """`dcp_gather_dedup`'s stream-marked rows and their plan for a call's
+) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    """`dcp_gather_dedup`'s plan of a call's stream-marked rows for its
     uncapped skip-dead chunks (`native_sc_dedup.dsa_gather_dedup_sc`'s
     operands after the caches).
 
@@ -5783,12 +5783,8 @@ def prepare_dedup_gather(
         native_sc_gather.DEAD_STREAM,
         physical_indices,
     )
-    marked = marked.reshape(-1)
-    return (
-        marked,
-        *native_sc_dedup.prepare_dedup_plan(
-            marked, kv_lens, topk=topk, num_rows=num_rows, big=big
-        ),
+    return native_sc_dedup.prepare_dedup_plan(
+        marked.reshape(-1), kv_lens, topk=topk, num_rows=num_rows, big=big
     )
 
 
@@ -5949,7 +5945,7 @@ def sparse_attention_chunk(
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
     dcp_loop_rows: int = 0,
-    dedup_plan: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+    dedup_plan: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,

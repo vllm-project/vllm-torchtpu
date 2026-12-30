@@ -24,8 +24,10 @@ Two kernels:
 
 - `prepare_dedup_plan` (once per attention call, for all its chunks) maps
   every live entry of the stream-marked row list to its row in its group's
-  union, and writes each group's union rows and size. A group whose union
-  exceeds `2 * cap` is gathered from HBM, as the skip-dead gather does.
+  union, in place, and writes each group's union rows and size. A group whose
+  union exceeds `2 * cap` keeps its rows and is gathered from HBM, as the
+  skip-dead gather does. Layers that share one top-k share one plan (XLA
+  CSEs their identical calls).
 - `dsa_gather_dedup_sc` gathers one chunk: each SparseCore serves every
   other group, its Spmem holding two groups' unions of up to `cap` rows
   ("small") or one of up to `2 * cap` ("big"). Per group, its subcores copy
@@ -135,9 +137,8 @@ def spmem_offset(pos, per_sub: int):
 
 
 def _prep_kernel(
-    idx_hbm,
     kv_hbm,
-    off_hbm,
+    ent_hbm,
     uni_hbm,
     meta_hbm,
     *,
@@ -183,7 +184,7 @@ def _prep_kernel(
         """Group n's row lists (contiguous in HBM) into rows buffer `slot`."""
         return (
             pltpu.make_async_copy(
-                idx_hbm.at[pl.ds(group_q0(n) * topk, rows_per_group)],
+                ent_hbm.at[pl.ds(group_q0(n) * topk, rows_per_group)],
                 row_vmem.at[pl.ds(slot * rows_per_group, rows_per_group)],
                 in_sem.at[slot],
             ),
@@ -289,8 +290,8 @@ def _prep_kernel(
 
             return total
 
-        # A group past the limit is gathered from HBM and its entries are
-        # never read: stop at the query that crosses it.
+        # A group past the limit is gathered from HBM by its own rows, which
+        # are never rewritten: stop at the query that crosses it.
         _, cnt = lax.while_loop(
             lambda qc: (qc[0] < GROUP_TOKENS) & (qc[1] <= limit),
             lambda qc: (qc[0] + 1, query(qc[0], qc[1])),
@@ -298,11 +299,12 @@ def _prep_kernel(
         )
         overflow = cnt > limit
 
+        # In place: only this subcore reads the group's rows, and it has.
         @pl.when(jnp.logical_not(overflow))
         def _entries():
             pltpu.sync_copy(
                 row_vmem.at[pl.ds(slot * rows_per_group, rows_per_group)],
-                off_hbm.at[pl.ds(q0 * topk, rows_per_group)],
+                ent_hbm.at[pl.ds(q0 * topk, rows_per_group)],
             )
 
         @pl.when(jnp.logical_not(overflow) & (cnt > 0))
@@ -349,11 +351,11 @@ def prepare_dedup_plan(
     rows, whole dead 16-slot streams `DEAD_STREAM`); `kv_lens`: i32[T], live
     slots per token; `num_rows`: rows in the cache.
 
-    Returns `(entries, union, meta)`. `entries`, i32[T * topk] in place of
-    `indices`: a live slot's row in its group's Spmem layout
-    (`spmem_offset` of its union position), 0 on a live stream's pad lanes, dead
-    streams unchanged; unwritten for a group whose union exceeds `2 * cap`
-    (`cap` without `big`; gathered from `indices`). `union`,
+    Returns `(entries, union, meta)`. `entries`, i32[T * topk], `indices`
+    rewritten: a live slot's row in its group's Spmem layout (`spmem_offset`
+    of its union position), 0 on a live stream's pad lanes, dead streams
+    unchanged; a group whose union exceeds `2 * cap` (`cap` without `big`)
+    keeps its rows, and is gathered from them. `union`,
     i32[T / 16 * 2 * cap]: each group's rows, 16-row streams dealt
     subcore-major. `meta`, i32[T / 16 * 16]: each group's union size
     broadcast, `OVERFLOW` past that limit.
@@ -376,7 +378,12 @@ def prepare_dedup_plan(
         subcore_axis_name="subcore",
     )
     vmem = pltpu.VMEM
-    return core_map_helper.kernel(
+    # Outputs start from `indices` and zeros, which XLA CSEs: fresh output
+    # buffers would make every call distinct, one plan per layer.
+    entries = jax.new_ref(indices)
+    union = jax.new_ref(jnp.zeros((num_groups * 2 * cap,), jnp.int32))
+    meta = jax.new_ref(jnp.zeros((num_groups * LANES,), jnp.int32))
+    core_map_helper.kernel(
         functools.partial(
             _prep_kernel,
             num_groups=num_groups,
@@ -385,11 +392,7 @@ def prepare_dedup_plan(
             num_owners=num_owners,
             big=big,
         ),
-        out_type=(
-            jax.ShapeDtypeStruct((num_tokens * topk,), jnp.int32),
-            jax.ShapeDtypeStruct((num_groups * 2 * cap,), jnp.int32),
-            jax.ShapeDtypeStruct((num_groups * LANES,), jnp.int32),
-        ),
+        out_type=(),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
             needs_layout_passes=False,
@@ -410,13 +413,13 @@ def prepare_dedup_plan(
         },
         mesh=mesh,
         name=f"sc_mla_dedup_plan_k{topk}_cap{cap}",
-    )(indices, kv_lens.astype(jnp.int32))
+    )(kv_lens.astype(jnp.int32), entries, union, meta)
+    return jax.freeze(entries), jax.freeze(union), jax.freeze(meta)
 
 
 def _gather_kernel(
     nope_hbm,
     rope_hbm,
-    idx_hbm,
     ent_hbm,
     uni_hbm,
     meta_hbm,
@@ -502,11 +505,11 @@ def _gather_kernel(
         col = (a % per_query) * NUM_SUBCORES + (k + q) % NUM_SUBCORES
         return (local_group(j) * GROUP_TOKENS + q) * topk + col * ATOM
 
-    def idx_copies(j, ib, src):
+    def idx_copies(j, ib):
         base = first_group * GROUP_TOKENS * topk
         return [
             pltpu.make_async_copy(
-                src.at[pl.ds(base + atom_entry(j, a), ATOM)],
+                ent_hbm.at[pl.ds(base + atom_entry(j, a), ATOM)],
                 idx_vmem.at[pl.ds((ib * atoms + a) * ATOM, ATOM)],
                 idx_sem.at[ib],
             )
@@ -514,17 +517,12 @@ def _gather_kernel(
         ]
 
     def start_idx(j, ib):
-        """Group j's atoms' entries, or its physical rows when it overflowed."""
-        overflow = size_of(j) == OVERFLOW
-        for src, when in ((idx_hbm, overflow), (ent_hbm, jnp.logical_not(overflow))):
-
-            @pl.when(when)
-            def _start(src=src):
-                for cp in idx_copies(j, ib, src):
-                    cp.start()
+        """Group j's atoms' entries (its physical rows when it overflowed)."""
+        for cp in idx_copies(j, ib):
+            cp.start()
 
     def wait_idx(j, ib):
-        for cp in idx_copies(j, ib, ent_hbm):
+        for cp in idx_copies(j, ib):
             cp.wait()
 
     def fill_atom(block):
@@ -811,7 +809,6 @@ def _gather_kernel(
 def dsa_gather_dedup_sc(
     nope_cache: jax.Array,
     rope_cache: jax.Array,
-    indices: jax.Array,
     entries: jax.Array,
     union: jax.Array,
     meta: jax.Array,
@@ -821,8 +818,8 @@ def dsa_gather_dedup_sc(
     topk: int,
     cap: int = DEDUP_CAP,
 ) -> tuple[jax.Array, jax.Array]:
-    """Chunk `chunk`'s gathered rows from `prepare_dedup_plan`'s plan of the
-    stream-marked rows `indices` (i32[T * topk], the plan's input).
+    """Chunk `chunk`'s gathered rows from `prepare_dedup_plan`'s plan
+    `(entries, union, meta)` of stream-marked rows.
 
     Returns what `dsa_gather_native_sc(..., skip_dead=True, packed_rope=True,
     packed_out=True)` returns for the chunk's stream-marked rows: u32[chunk_tokens
@@ -850,13 +847,10 @@ def dsa_gather_dedup_sc(
         subcore_axis_name="subcore",
     )
 
-    def body(
-        nope_r, rope_r, idx_r, ent_r, uni_r, meta_r, chunk_r, nope_o, rope_o, **scr
-    ):
+    def body(nope_r, rope_r, ent_r, uni_r, meta_r, chunk_r, nope_o, rope_o, **scr):
         _gather_kernel(
             nope_r,
             rope_r,
-            idx_r,
             ent_r,
             uni_r,
             meta_r,
@@ -902,4 +896,4 @@ def dsa_gather_dedup_sc(
         },
         mesh=mesh,
         name=f"sc_mla_dedup_gather_t{chunk_tokens}_k{topk}_cap{cap}",
-    )(nope, rope, indices, entries, union, meta, jnp.full((LANES,), chunk, jnp.int32))
+    )(nope, rope, entries, union, meta, jnp.full((LANES,), chunk, jnp.int32))

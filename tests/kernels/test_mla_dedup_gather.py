@@ -82,8 +82,9 @@ def test_plan_and_gather_match_skip_dead(pools):
         q = slice(g * 16, g * 16 + 16)
         size = meta[g * 16]
         assert (meta[g * 16 : g * 16 + 16] == size).all()
-        if size == dd.OVERFLOW:  # gathered from `rows`; its entries are unwritten
+        if size == dd.OVERFLOW:  # gathered from its rows, which it keeps
             assert np.unique(rows[q][live[q]]).size > rows_per_group
+            np.testing.assert_array_equal(entries[q], rows[q])
             continue
         # Subcore k's union piece, its streams in order, is exactly its rows of
         # the group's Spmem layout: the pieces back to back index by entry.
@@ -119,7 +120,6 @@ def test_plan_and_gather_match_skip_dead(pools):
         got = dd.dsa_gather_dedup_sc(
             nope,
             rope,
-            jnp.asarray(rows.reshape(-1)),
             jnp.asarray(entries.reshape(-1)),
             jnp.asarray(union),
             jnp.asarray(meta),
