@@ -70,7 +70,10 @@ off-cadence step preempts the longest chunk still running instead.
 With ``VLLM_TPU_SRPT_PACE_JOIN``, an off-cadence step that carries another
 prompt's chunk anyway, on this rank or (by the load board) on another one,
 runs the paced chunks too: that step is a chunk step for every decode
-already, and a paced chunk adds far less to it than a step of its own.
+already, and a paced chunk adds far less to it than a step of its own. A
+paced chunk that runs marks the board as well, so while two or more ranks
+hold a paced prompt they keep each other running on every step: pacing then
+stops, and their chunks share steps, which lockstep charges once each.
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -341,21 +344,17 @@ class SrptPrefillScheduler(AsyncScheduler):
         return len(prefilling) > len(paced) or self._load_budget.others_prefilling()
 
     def _publish_prefill(self, output: SchedulerOutput) -> None:
-        """Mark on the load board whether this step carries an unpaced prompt
-        chunk whose prompt has more to come (so the next step carries one
-        too). Paced prompts' chunks do not count: two ranks' paced chunks
-        would otherwise keep each other running on every step."""
-        prefilling = False
-        for rid, n in output.num_scheduled_tokens.items():
-            r = self.requests.get(rid)
-            if (
-                r is not None
-                and r.is_prefill_chunk
-                and self._remaining(r) + n <= self._pace_tokens
-            ):
-                prefilling = True
-                break
-        self._load_budget.publish_prefill(prefilling)
+        """Mark on the load board whether this step carries a prompt chunk
+        whose prompt has more to come (so the next step carries one too). A
+        paced chunk counts, so two ranks' paced prompts run on every step
+        together (each step costs what one chunk step costs under lockstep)
+        until one of them is no longer paced."""
+        self._load_budget.publish_prefill(
+            any(
+                (r := self.requests.get(rid)) is not None and r.is_prefill_chunk
+                for rid in output.num_scheduled_tokens
+            )
+        )
 
     @staticmethod
     def _remaining(request: Request) -> int:

@@ -679,17 +679,17 @@ def test_pacing_without_join_holds_beside_another_ranks_prefill(shared_model_con
     assert scheduler._load_budget.marks == []
 
 
-def test_only_unpaced_chunks_with_more_to_come_mark_the_board(shared_model_config):
+def test_chunks_with_more_to_come_mark_the_board(shared_model_config):
     scheduler, hasher = _pacing_scheduler(shared_model_config)
-    # The paced prompt's own chunks (before and on the cadence) never mark it.
+    # The paced prompt's chunks mark it whenever they run, on or off the cadence.
+    scheduler._load_budget.marks.clear()
     scheduler.schedule(throttle_prefills=False)
-    assert not any(scheduler._load_budget.marks)
-    # A prompt longer than the pacing threshold does not mark it either.
-    scheduler.add_request(_make_real_request("big", 40, hasher, seed=4))
+    assert scheduler._load_budget.marks == [True]
+    # Held off the cadence, with nothing else prefilling, the step marks nothing.
     scheduler._load_budget.marks.clear()
     scheduler.schedule(throttle_prefills=True)
     assert scheduler._load_budget.marks == [False]
-    scheduler.finish_requests("big", RequestStatus.FINISHED_ABORTED)
+    scheduler.finish_requests("long", RequestStatus.FINISHED_ABORTED)
     scheduler.add_request(_make_real_request("mid", 30, hasher, seed=3))
     scheduler._load_budget.marks.clear()
     for _ in range(3):
@@ -741,7 +741,7 @@ def test_pace_env_vars(shared_model_config, monkeypatch, tmp_path):
         scheduler._pace_tokens,
         scheduler._pace_min_load,
         scheduler._pace_join,
-    ) == (8192, 10.0, True)
+    ) == (8192, 16.0, True)
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_TOKENS", "0")
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_MIN_LOAD", "12")
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_JOIN", "0")

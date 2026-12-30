@@ -1220,8 +1220,8 @@ def _get_exponential_token_paddings(
 
 
 def _configure_srpt_load_levels(vllm_config: VllmConfig) -> None:
-    """Give SrptPrefillScheduler the base step budget its load levels
-    (core/dp_load_budget.py) were calibrated with: a larger
+    """Give SrptPrefillScheduler the base step budget its load levels and
+    pacing (core/dp_load_budget.py) were tuned with: a larger
     max_num_batched_tokens, given on the command line or vLLM's default, is
     lowered to it. Without chunked prefill a prompt must fit one step, so the
     budget is left as configured. With pacing (srpt.pacing_applies) the DP

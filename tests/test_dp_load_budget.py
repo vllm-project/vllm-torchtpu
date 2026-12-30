@@ -47,41 +47,13 @@ def test_select_level(level, load, expected):
     assert select_level(LEVELS, level, load) == expected
 
 
-@pytest.mark.parametrize(
-    ("loads", "tokens"),
-    [
-        # Busy c64-class load takes the 256 chunk; 128-class load drops to 128.
-        ((28.0,), 256),
-        ((30.0, 18.5), 256),
-        ((40.0,), 128),
-        # A growing queue returns to 256, then past 192 takes 512.
-        ((40.0, 150.0), 256),
-        ((150.0, 100.0), 256),
-        ((40.0, 150.0, 200.0), 512),
-        ((200.0, 150.0), 512),
-        ((200.0, 140.0), 256),
-        ((200.0, 90.0), 128),
-        ((150.0, 90.0), 128),
-        ((40.0, 25.0), 128),
-        ((40.0, 23.0), 256),
-    ],
-)
-def test_shipped_levels(loads, tokens):
-    levels = dp_load_budget.LEVELS
-    level = -1
+@pytest.mark.parametrize("loads", [(8.0,), (23.9,), (30.0, 17.9), (40.0, 150.0, 300.0)])
+def test_shipped_levels_keep_the_base_budget(loads):
+    budget = LoadBudget(0, 1, None, Clock(), tau_s=20.0)
     for load in loads:
-        level = select_level(levels, level, load)
-    assert levels[level].tokens == tokens
-    assert all(a.load < b.load for a, b in zip(levels, levels[1:]))
-    assert max(lv.tokens for lv in levels) < dp_load_budget.BASE_TOKENS
-
-
-@pytest.mark.parametrize("loads", [(8.0,), (23.9,), (30.0, 17.9)])
-def test_shipped_levels_keep_the_base_budget_below_24(loads):
-    level = -1
-    for load in loads:
-        level = select_level(dp_load_budget.LEVELS, level, load)
-    assert level == -1
+        budget.publish(int(load), 0)
+        assert budget.budget() is None
+    assert dp_load_budget.LEVELS == ()
 
 
 def test_budget_follows_the_smoothed_load():

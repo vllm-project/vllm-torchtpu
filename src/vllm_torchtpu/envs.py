@@ -216,7 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_LOAD_BUDGET: bool = True
     VLLM_TPU_SRPT_PACE_TOKENS: int = 8192
-    VLLM_TPU_SRPT_PACE_MIN_LOAD: float = 10.0
+    VLLM_TPU_SRPT_PACE_MIN_LOAD: float = 16.0
     VLLM_TPU_SRPT_PACE_JOIN: bool = True
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
@@ -1376,37 +1376,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
     ),
-    # SrptPrefillScheduler: cap each step's token budget by the smoothed
-    # server-wide request load (core/dp_load_budget.py); the TPU platform also
-    # lowers a larger max_num_batched_tokens, given or default, to the base
-    # budget the levels were calibrated with. 0 keeps max_num_batched_tokens
-    # as configured, at every load.
+    # SrptPrefillScheduler: keep a server-wide request load board for the DP
+    # ranks of one host (core/dp_load_budget.py), which caps each step's token
+    # budget at the load levels there (none by default) and gates pacing
+    # below; the TPU platform also lowers a larger max_num_batched_tokens,
+    # given or default, to the 1024-token base budget pacing was tuned with.
+    # 0 turns the board off and keeps max_num_batched_tokens as configured.
     "VLLM_TPU_SRPT_LOAD_BUDGET": env_bool("VLLM_TPU_SRPT_LOAD_BUDGET", default=True),
-    # SrptPrefillScheduler with its step budget by load: while no load level
-    # caps the step and the smoothed server-wide load is at least
+    # SrptPrefillScheduler with the load board: while no load level caps the
+    # step and the smoothed server-wide load is at least
     # VLLM_TPU_SRPT_PACE_MIN_LOAD, a running prefill chunk of a prompt with
     # more than this many tokens left to compute runs only on the DP group's
     # prefill-cadence steps (every PACE_INTERVAL-th lockstep step, which the
     # TPU platform sets), so its chunks no longer run back to back. 0 turns
-    # pacing off. Calibrated on DeepSeek-V4.1 AgentX, DP8 on one 2x2x1 host,
-    # where the smoothed load is above 10 half the time at client
-    # concurrency 64 and 4 % of the time at 32 (a replay of 32 lost p90
-    # interactivity with pacing from load 8). With paced chunks joining steps
-    # that carry prefill anyway (VLLM_TPU_SRPT_PACE_JOIN), a replay of 64 put
-    # p90 interactivity at +2.5 % for 8192 against 16384, and p90 time to
-    # first token at +27 % for 4096. A --prefill-schedule-interval
-    # given with this scheduler sets the pacing cadence instead of vLLM's
-    # deferral of every prefill; it cannot turn pacing off.
-    "VLLM_TPU_SRPT_PACE_TOKENS": env_nonnegative_int(
-        "VLLM_TPU_SRPT_PACE_TOKENS", 8192
-    ),
+    # pacing off. Tuned on DeepSeek-V4.1-Flash AgentX, DP8 on one 2x2x1 host:
+    # the smoothed load stays below 16 at client concurrency 32 and 64, which
+    # pacing from a lower load slowed; 4096 tokens raised p90 time to first
+    # token. A --prefill-schedule-interval given with this scheduler sets the
+    # pacing cadence instead of vLLM's deferral of every prefill; it cannot
+    # turn pacing off.
+    "VLLM_TPU_SRPT_PACE_TOKENS": env_nonnegative_int("VLLM_TPU_SRPT_PACE_TOKENS", 8192),
     "VLLM_TPU_SRPT_PACE_MIN_LOAD": env_nonnegative_float(
-        "VLLM_TPU_SRPT_PACE_MIN_LOAD", 10.0
+        "VLLM_TPU_SRPT_PACE_MIN_LOAD", 16.0
     ),
     # With VLLM_TPU_SRPT_PACE_TOKENS: an off-cadence step that carries another
     # prompt's chunk anyway (on this rank, or on another rank by the load
-    # board) runs the paced chunks too, instead of holding them for the next
-    # cadence step. 0 holds them on every off-cadence step.
+    # board, a paced chunk included) runs the paced chunks too, instead of
+    # holding them for the next cadence step. 0 holds them on every
+    # off-cadence step.
     "VLLM_TPU_SRPT_PACE_JOIN": env_bool("VLLM_TPU_SRPT_PACE_JOIN", default=True),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
