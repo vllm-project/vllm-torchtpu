@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING, Any
 import sympy
 import torch
 import torch.fx as fx
-from torch._dynamo.source import ConstantSource
+from torch._dynamo.source import ChainedSource, ConstantSource
 
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
@@ -181,8 +181,8 @@ def _signature(graph: fx.GraphModule) -> tuple:
 
 
 def _root_source(source: Any) -> Any:
-    while (base := getattr(source, "base", None)) is not None:
-        source = base
+    while isinstance(source, ChainedSource):
+        source = source.base
     return source
 
 
