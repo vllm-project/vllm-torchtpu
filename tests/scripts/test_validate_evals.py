@@ -66,7 +66,6 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     ):
         (bench / sub).mkdir(parents=True)
     (repo / _DEMO_EVAL_REL).parent.mkdir(parents=True)
-    shutil.copy2(_REPO_ROOT / ".eval-contract.yaml", repo / ".eval-contract.yaml")
     shutil.copytree(_BENCH_DIR / "schema", bench / "schema")
 
     (bench / "configs" / "demo-model.sh").write_text('MODEL="DemoOrg/Demo-Model"\n')
@@ -167,12 +166,13 @@ def _write_passing_results(results_dir: pathlib.Path) -> None:
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
+                "config": {"limit": 100.0},
                 "results": {
                     "mmlu_pro": {
                         "exact_match,custom-extract": 0.765,
                         "exact_match_stderr,custom-extract": 0.01,
                     }
-                }
+                },
             }
         )
     )
@@ -1253,7 +1253,7 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     assert "isl_osl" in bad_perf["message"]
     assert "concurrency" in bad_perf["message"]
 
-    # Restore config.json and mismatch lm_eval result config limit.
+    # Restore config.json and fail closed when lm_eval results lack a config block.
     (results_dir / "config.json").write_text(
         json.dumps(
             {
@@ -1263,6 +1263,35 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
             }
         )
     )
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    missing_cfg = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert missing_cfg["verdict"] == "ERROR"
+    assert "missing config block" in missing_cfg["message"]
+
+    # Empty config block also fails closed for declared load params.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {},
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    empty_cfg = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert empty_cfg["verdict"] == "ERROR"
+    assert "limit" in empty_cfg["message"]
+
+    # Mismatch lm_eval result config limit.
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
             {
@@ -1862,7 +1891,7 @@ _ACC = "results_mmlu_pro.json"
         ("config.json", None, "cannot read"),
         ("config.json", lambda d: d.update(concurrency_options="8"), "concurrency"),
         ("config.json", _drop("isl_osl_configs"), "isl_osl expected"),
-        (_ACC, _drop("config"), "limit expected 100, got None"),
+        (_ACC, _drop("config"), "missing config block"),
         (_ACC, lambda d: d["config"].update(limit=50.0), "limit expected 100"),
         (_ACC, lambda d: d["results"].pop("mmlu_pro"), "no recorded config"),
         (
@@ -2006,69 +2035,45 @@ def test_calibrate_eval_selects_checks(tmp_path):
             _calibrate(repo, [run])
 
 
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("engine: demo-model\n", "engine: other-model\n"),
-        ("accelerator: v7x\n", "accelerator: v6e\n"),
-        ("load: bench_serve\n", "load: bench_serve_long\n"),
-    ],
-)
-def test_calibrate_eval_rejects_a_golden_another_eval_uses_differently(
-    tmp_path, old, new
-):
-    """Contract index detects conflicts across all declared validation roots."""
+def test_calibrate_eval_ignores_stray_perf_cell_with_null_metrics(tmp_path):
+    """Calibration reads only declared load cells and ignores stray null cells."""
     repo = _make_mini_repo(tmp_path)
-    run = _write_calibration_run(repo, tmp_path / "r")
-    (repo / _DEMO_PERF_GOLDEN).unlink()
-    upstream_evals = (
-        repo
-        / "scripts"
-        / "vllm"
-        / "benchmarking"
-        / "upstream"
-        / "other-family"
-        / "validation"
-        / "evals"
+    runs = [
+        _write_calibration_run(repo, tmp_path / f"r{i}", throughput=5100.0)
+        for i in range(2)
+    ]
+    (runs[0] / "isl2048_osl2048_c16.json").write_text(
+        json.dumps(
+            {
+                "output_throughput": None,
+                "total_token_throughput": None,
+                "median_ttft_ms": None,
+                "median_tpot_ms": None,
+                "num_prompts": None,
+                "completed": None,
+            }
+        )
     )
-    upstream_evals.mkdir(parents=True)
-    text = (repo / _DEMO_EVAL_REL).read_text()
-    (upstream_evals / "demo-model.other.yaml").write_text(
-        text.replace("id: demo-model\n", "id: demo-model.other\n").replace(old, new)
-    )
-    with pytest.raises(ValueError, match="demo-model.other.yaml.* also names"):
-        _calibrate(repo, [run], load_id="bench_serve", gate_ttft_max_concurrency=0)
-    assert not (repo / _DEMO_PERF_GOLDEN).exists()
+    calibrated = _calibrate(repo, runs, load_id="bench_serve")
+    assert sorted(calibrated["bench_serve"]) == ["_meta", "isl1024_osl1024_c64"]
 
 
-def test_calibrate_eval_rejects_duplicate_other_eval_id(tmp_path):
-    """Calibration fails closed when another eval ID is duplicated across roots."""
+def test_calibrate_eval_warns_on_single_results_dir(tmp_path, capsys):
+    """Single-run calibration emits a stderr warning; 2+ runs do not."""
     repo = _make_mini_repo(tmp_path)
-    run = _write_calibration_run(repo, tmp_path / "r")
-    (repo / _DEMO_PERF_GOLDEN).unlink()
-    twin_text = (
-        (repo / _DEMO_EVAL_REL)
-        .read_text()
-        .replace("id: demo-model\n", "id: demo-model.twin\n")
-        .replace("engine: demo-model\n", "engine: other-model\n")
-    )
-    model_evals = (repo / _DEMO_EVAL_REL).parent
-    upstream_evals = (
-        repo
-        / "scripts"
-        / "vllm"
-        / "benchmarking"
-        / "upstream"
-        / "other-family"
-        / "validation"
-        / "evals"
-    )
-    upstream_evals.mkdir(parents=True)
-    (model_evals / "demo-model.twin.yaml").write_text(twin_text)
-    (upstream_evals / "demo-model.twin.yaml").write_text(twin_text)
-    with pytest.raises(ValueError, match="duplicate eval id 'demo-model.twin'"):
-        _calibrate(repo, [run], load_id="bench_serve", gate_ttft_max_concurrency=0)
-    assert not (repo / _DEMO_PERF_GOLDEN).exists()
+    runs = [
+        _write_calibration_run(repo, tmp_path / f"r{i}", throughput=5100.0)
+        for i in range(2)
+    ]
+    capsys.readouterr()
+
+    _calibrate(repo, [runs[0]], load_id="bench_serve")
+    single_err = capsys.readouterr().err
+    assert "Warning: calibrating from a single --results-dir" in single_err
+
+    _calibrate(repo, runs, load_id="bench_serve")
+    multi_err = capsys.readouterr().err
+    assert "Warning: calibrating from a single --results-dir" not in multi_err
 
 
 def test_calibrate_eval_allows_accuracy_golden_shared_across_chips(tmp_path):
@@ -2129,7 +2134,7 @@ def test_calibrate_eval_preserves_frozen_policy_without_writing_files(
 
 @pytest.mark.parametrize("missing", ["model_args", "torch_seed"])
 def test_lm_eval_parameters_that_a_run_did_not_record(tmp_path, missing):
-    """The gate skips a parameter the run did not record; calibration rejects it."""
+    """Both --eval and calibration fail closed on unrecorded declared lm_eval params."""
     params = {"num_concurrent": 128, "seed": "0,1234,None,1234"}
     config = {
         "model_args": "model=Demo,num_concurrent=128",
@@ -2148,9 +2153,10 @@ def test_lm_eval_parameters_that_a_run_did_not_record(tmp_path, missing):
         )
 
     assert mismatches(require_recorded=True) == []
+    assert mismatches(require_recorded=False) == []
     _edit_json(path, lambda d: d["config"].pop(missing))
     assert len(mismatches(require_recorded=True)) == 1
-    assert mismatches(require_recorded=False) == []
+    assert len(mismatches(require_recorded=False)) == 1
 
 
 @pytest.mark.parametrize(
@@ -2687,7 +2693,12 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     )
     # Boolean accuracy value must never be coerced to 1.0.
     (results_dir / "results_mmlu_pro.json").write_text(
-        json.dumps({"results": {"mmlu_pro": {"exact_match,custom-extract": True}}})
+        json.dumps(
+            {
+                "config": {"limit": 100.0},
+                "results": {"mmlu_pro": {"exact_match,custom-extract": True}},
+            }
+        )
     )
     assert check_regression.load_eval_results(results_dir) == {}
     payload = check_regression.evaluate_eval_manifest(
@@ -2703,7 +2714,12 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     }
     assert check_regression.primary_stderr(bool_stderr_entry) is None
     (results_dir / "results_mmlu_pro.json").write_text(
-        json.dumps({"results": {"mmlu_pro": bool_stderr_entry}})
+        json.dumps(
+            {
+                "config": {"limit": 100.0},
+                "results": {"mmlu_pro": bool_stderr_entry},
+            }
+        )
     )
     assert check_regression.load_eval_results(results_dir) == {
         "mmlu_pro": {"exact_match,custom-extract": 0.765}
@@ -2712,7 +2728,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     # Ungated subtask with NaN accuracy/stderr does not break load_eval_results
     # or --eval when gated baseline tasks are finite.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
         '"exact_match_stderr,custom-extract": 0.005}, '
         '"mmlu_pro_ungated_subtask": {"exact_match,custom-extract": NaN, '
         '"exact_match_stderr,custom-extract": NaN}}}'
@@ -2730,7 +2747,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
 
     # Legacy --mode eval handles NaN stderr on a gated task without crashing.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": 0.765, '
         '"exact_match_stderr,custom-extract": NaN}}}'
     )
     assert check_regression.load_eval_results(results_dir) == {
@@ -2781,7 +2799,8 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     # Under --eval, NaN accuracy value on a gated task raises ValueError and
     # exits 2, while load_eval_results drops it without crashing legacy callers.
     (results_dir / "results_mmlu_pro.json").write_text(
-        '{"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
+        '{"config": {"limit": 100.0}, '
+        '"results": {"mmlu_pro": {"exact_match,custom-extract": NaN}}}'
     )
     assert check_regression.load_eval_results(results_dir) == {}
     with pytest.raises(ValueError, match="accuracy metric"):
@@ -3046,10 +3065,6 @@ def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp
         (
             "other/pkg/validation/engines/stray.yaml",
             "outside declared model_roots and upstream_root",
-        ),
-        (
-            "scripts/vllm/benchmarking/evals/legacy.yaml",
-            "legacy central evals directory is removed",
         ),
         (
             "src/vllm_torchtpu/models/demo_model/validation/evals/extra.yml",

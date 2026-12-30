@@ -197,9 +197,6 @@ class _Flow:
         (self._bench_dir / "baselines" / "perf").mkdir(parents=True)
         for name in _COPIED_DIRS:
             shutil.copytree(_BENCHMARKING_SRC / name, self._bench_dir / name)
-        shutil.copy2(
-            _REPO_ROOT / ".eval-contract.yaml", self._repo / ".eval-contract.yaml"
-        )
         for name in (*_COPIED_FILES, _JSON_SCHEMA_PASS_RULE):
             shutil.copy2(_BENCHMARKING_SRC / name, self._bench_dir / name)
 
@@ -2527,15 +2524,29 @@ def _seed_eval_manifest_fixture(
     perf_fixture.unlink(missing_ok=True)
 
     if seed_results:
+        seed_parts = [p.strip() for p in mmlu_seed.split(",")]
+        if len(seed_parts) == 1:
+            seed_parts = seed_parts * 4
+        seed_vals = [None if p == "None" else int(p) for p in seed_parts]
         eval_fixture.write_text(
             json.dumps(
                 {
+                    "config": {
+                        "limit": float(mmlu_limit),
+                        "model_args": (
+                            f"model={_CONFIG_MODEL},num_concurrent={mmlu_num_concurrent}"
+                        ),
+                        "random_seed": seed_vals[0],
+                        "numpy_seed": seed_vals[1],
+                        "torch_seed": seed_vals[2],
+                        "fewshot_seed": seed_vals[3],
+                    },
                     "results": {
                         "mmlu_pro": {
                             "exact_match,custom-extract": eval_score,
                             "exact_match_stderr,custom-extract": 0.01,
                         }
-                    }
+                    },
                 }
             )
         )
@@ -2677,7 +2688,7 @@ def test_eval_manifest_flag_resolves_suites_and_writes_gate_result_json(flow):
 
 def test_eval_manifest_rejects_combining_with_config_or_skip_perf_check(flow):
     proc = flow.run_unchecked("--eval", _FIXTURE_CONFIG)
-    assert proc.returncode == 1
+    assert proc.returncode == 2
     assert "ERROR: --eval cannot be combined with --config" in proc.stdout
 
     eval_id = _seed_eval_manifest_fixture(flow)
@@ -2688,8 +2699,16 @@ def test_eval_manifest_rejects_combining_with_config_or_skip_perf_check(flow):
         *flow.host_args,
         env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
     )
-    assert proc_skip.returncode == 1
+    assert proc_skip.returncode == 2
     assert "ERROR: --skip-perf-check cannot be combined with --eval" in proc_skip.stdout
+
+    proc_missing = _run_eval_manifest(
+        flow,
+        "does-not-exist",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+    )
+    assert proc_missing.returncode == 2
 
 
 def test_eval_manifest_crash_replaces_stale_pass_and_cleans_up_booted_server(flow):
@@ -3044,7 +3063,7 @@ def test_eval_manifest_resolve_failure_clears_stale_pass(flow):
     proc_missing_eng = _run_eval_manifest(
         flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
-    assert proc_missing_eng.returncode == 1
+    assert proc_missing_eng.returncode == 2
     payload = json.loads(stale_gate.read_text())
     assert payload["verdict"] == "ERROR"
     assert payload["eval_id"] == eval_id
@@ -3056,7 +3075,7 @@ def test_eval_manifest_resolve_failure_clears_stale_pass(flow):
     proc_broken = _run_eval_manifest(
         flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
-    assert proc_broken.returncode == 1
+    assert proc_broken.returncode == 2
     assert not stale_gate.exists()
 
 
@@ -3089,7 +3108,7 @@ def test_eval_manifest_rejects_suite_and_baseline_override_flags(
         *flow.host_args,
         env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
     )
-    assert proc.returncode == 1
+    assert proc.returncode == 2
     assert f"ERROR: {expected_error}" in proc.stdout
     assert flow.argv("vllm") == []
     assert flow.argv("lm_eval") == []
@@ -3167,7 +3186,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     proc_url = _run_eval_manifest(
         flow, eval_id, "--base-url", "", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
-    assert proc_url.returncode == 1
+    assert proc_url.returncode == 2
     assert stale_explicit.exists()
     explicit_payload = json.loads(stale_explicit.read_text())
     assert explicit_payload["verdict"] == "ERROR"
@@ -3197,7 +3216,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
         capture_output=True,
         text=True,
     )
-    assert proc_default.returncode == 1
+    assert proc_default.returncode == 2
     assert stale_default.exists()
     default_payload = json.loads(stale_default.read_text())
     assert default_payload["verdict"] == "ERROR"
@@ -3227,7 +3246,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
         capture_output=True,
         text=True,
     )
-    assert proc_bad.returncode == 1
+    assert proc_bad.returncode == 2
     assert not stale_bad.exists()
 
     # 2c. Evaluation whose id differs from its engine clears $ARTIFACTS_DIR/<eval_id>.
@@ -3253,7 +3272,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
         capture_output=True,
         text=True,
     )
-    assert proc_split.returncode == 1
+    assert proc_split.returncode == 2
     assert stale_split.exists()
     split_payload = json.loads(stale_split.read_text())
     assert split_payload["verdict"] == "ERROR"
@@ -3468,6 +3487,61 @@ def test_run_benchmarks_eval_flag_needs_a_yaml_engine(flow):
     )
     assert proc.returncode == 1
     assert "ERROR: --eval needs a YAML engine" in proc.stdout
+
+
+def test_subfolder_legacy_config_loads_in_flow_and_benchmarks(flow):
+    """Configs under `configs/<subdir>/<name>.sh` keep loading in both entry points."""
+    flow.stub_python_script("upload_results")
+    subdir = flow._configs_dir / "nested-model"
+    subdir.mkdir(parents=True, exist_ok=True)
+    (subdir / "p1-c1.sh").write_text(_FIXTURE_CONFIG_BODY)
+
+    proc_flow = flow.run(
+        "--skip-perf-check",
+        *flow.host_args,
+        config="nested-model/p1-c1",
+    )
+    assert proc_flow.returncode == 0, proc_flow.stderr
+    assert "bench" in flow.argv("vllm")
+
+    proc_bench = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            "nested-model/p1-c1",
+            "--dry-run",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bench.returncode == 0, proc_bench.stderr
+    assert _CONFIG_MODEL in proc_bench.stdout
+
+    # Subfolder legacy config still rejects --eval and path traversal.
+    proc_eval = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            "nested-model/p1-c1",
+            "--eval",
+            _YAML_ENGINE,
+            "--dry-run",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_eval.returncode == 1
+    assert "ERROR: --eval needs a YAML engine" in proc_eval.stdout
+
+    proc_escape = flow.run_unchecked("--skip-perf-check", config="../configs/fixture")
+    assert proc_escape.returncode == 1
+    assert "ERROR: Config file not found:" in proc_escape.stdout
 
 
 def _split_eval(flow: _Flow, kind: str) -> str:

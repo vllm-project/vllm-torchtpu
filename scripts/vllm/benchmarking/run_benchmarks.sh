@@ -211,35 +211,49 @@ if [ "$SERVE_ONLY" = "1" ] && [ -n "$EVAL_REF" ]; then
 fi
 
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-_engine_lookup_rc=0
-_engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
-_engine_kind=""
-_engine_rel=""
-if [ "$_engine_lookup_rc" -eq 0 ]; then
-    IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
-fi
-
-if [ "$_engine_lookup_rc" -eq 2 ]; then
-    exit 1
-elif [ "$_engine_kind" = "yaml" ]; then
-    RENDER_ARGS=(--engine "$CONFIG_NAME")
-    if [ "$SERVE_ONLY" = "1" ]; then
-        RENDER_ARGS+=(--serve-only)
-    elif [ -n "$EVAL_REF" ]; then
-        RENDER_ARGS+=(--eval "$EVAL_REF")
+if [[ "$CONFIG_NAME" == */* ]]; then
+    if [ -n "$EVAL_REF" ]; then
+        echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
+        exit 1
     fi
-    CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
-elif [ -n "$EVAL_REF" ]; then
-    echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
-    exit 1
-elif [ "$_engine_kind" = "legacy" ]; then
-    CONFIG_FILE="$REPO_DIR/$_engine_rel"
+    if [[ "$CONFIG_NAME" == /* ]] || [[ "/$CONFIG_NAME/" == */../* ]] || [ ! -f "$CONFIG_FILE" ]; then
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        echo "Available configs:"
+        python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
+        exit 1
+    fi
     CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
 else
-    echo "ERROR: Config file not found: $CONFIG_FILE"
-    echo "Available configs:"
-    python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
-    exit 1
+    _engine_lookup_rc=0
+    _engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
+    _engine_kind=""
+    _engine_rel=""
+    if [ "$_engine_lookup_rc" -eq 0 ]; then
+        IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
+    fi
+
+    if [ "$_engine_lookup_rc" -eq 2 ]; then
+        exit 1
+    elif [ "$_engine_kind" = "yaml" ]; then
+        RENDER_ARGS=(--engine "$CONFIG_NAME")
+        if [ "$SERVE_ONLY" = "1" ]; then
+            RENDER_ARGS+=(--serve-only)
+        elif [ -n "$EVAL_REF" ]; then
+            RENDER_ARGS+=(--eval "$EVAL_REF")
+        fi
+        CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
+    elif [ -n "$EVAL_REF" ]; then
+        echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
+        exit 1
+    elif [ "$_engine_kind" = "legacy" ]; then
+        CONFIG_FILE="$REPO_DIR/$_engine_rel"
+        CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+    else
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        echo "Available configs:"
+        python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
+        exit 1
+    fi
 fi
 
 if [ -n "$EVAL_REF" ]; then

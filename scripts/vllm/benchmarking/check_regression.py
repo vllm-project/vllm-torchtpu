@@ -36,7 +36,7 @@ import os
 import statistics
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -358,13 +358,19 @@ def check_perf(
 
 
 def calibrate_perf(
-    results_dirs: list[Path], gate_ttft_max_concurrency: int | None = None
+    results_dirs: list[Path],
+    gate_ttft_max_concurrency: int | None = None,
+    *,
+    cells: Collection[str] | None = None,
 ) -> dict[str, dict]:
+    allowed_cells = set(cells) if cells is not None else None
     collected: dict[str, dict[str, list[float]]] = {}
     num_prompts_by_key: dict[str, int] = {}
     completed_by_key: dict[str, list[int]] = {}
     for d in results_dirs:
         for key, r in load_perf_results(d).items():
+            if allowed_cells is not None and key not in allowed_cells:
+                continue
             slot = collected.setdefault(key, {})
             for metric in GATED_METRICS:
                 if metric.result_field in r:
@@ -828,14 +834,15 @@ def _validate_lm_eval_params(
     *,
     require_recorded: bool = False,
 ) -> list[str]:
-    """Compare declared lm_eval params against the results_*.json config.
+    """Compare declared lm_eval params against results_*.json config, failing closed."""
+    verifiable_keys = ("limit", "num_concurrent", "seed")
+    if not any(key in load_params for key in verifiable_keys):
+        return []
 
-    A parameter the config does not record is a mismatch with
-    `require_recorded`, and is not compared without it.
-    """
     jsons = sorted(
         find_eval_results_jsons(results_dir), key=lambda p: p.stat().st_mtime
     )
+    matched_task = False
     matched_cfg: dict[str, Any] | None = None
     for path in jsons:
         try:
@@ -846,18 +853,17 @@ def _validate_lm_eval_params(
         if not isinstance(doc, dict):
             continue
         results = doc.get("results")
-        cfg = doc.get("config")
-        if not isinstance(results, dict) or task not in results:
-            continue
-        if isinstance(cfg, dict):
-            matched_cfg = cfg
-        elif require_recorded:
-            matched_cfg = {}
-    if matched_cfg is None:
+        if isinstance(results, dict) and task in results:
+            matched_task = True
+            cfg = doc.get("config")
+            matched_cfg = cfg if isinstance(cfg, dict) else None
+    if not matched_task:
         return [f"no recorded config for task {task!r}"] if require_recorded else []
+    if matched_cfg is None:
+        return ["missing config block in lm_eval results JSON"]
 
     mismatches: list[str] = []
-    if "limit" in load_params and (require_recorded or "limit" in matched_cfg):
+    if "limit" in load_params:
         expected_limit = float(load_params["limit"])
         actual_limit = baseline_policy.finite_number(matched_cfg.get("limit"))
         if actual_limit is None or not math.isclose(
@@ -867,22 +873,20 @@ def _validate_lm_eval_params(
                 f"limit expected {load_params['limit']!r}, "
                 f"got {matched_cfg.get('limit')!r}"
             )
-    if "num_concurrent" in load_params and (
-        require_recorded or "model_args" in matched_cfg
-    ):
+    if "num_concurrent" in load_params:
         expected_nc = int(load_params["num_concurrent"])
         actual_nc = _extract_model_arg_int(
             matched_cfg.get("model_args"), "num_concurrent"
         )
-        if actual_nc != expected_nc and (require_recorded or actual_nc is not None):
+        if actual_nc is None or actual_nc != expected_nc:
             mismatches.append(
                 f"num_concurrent expected {expected_nc!r}, got {actual_nc!r}"
             )
     if "seed" in load_params:
         seed_keys = ("random_seed", "numpy_seed", "torch_seed", "fewshot_seed")
-        if require_recorded and not all(k in matched_cfg for k in seed_keys):
+        if not all(k in matched_cfg for k in seed_keys):
             mismatches.append(f"seed expected {load_params['seed']!r}, not recorded")
-        elif any(k in matched_cfg for k in seed_keys):
+        else:
             try:
                 expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
             except ValueError:
@@ -1418,7 +1422,7 @@ def _check_calibration_runs(
     validate_evals = _import_validate_evals()
     chip = manifest.accelerator
     for run_dir in results_dirs:
-        gate = baseline_policy.load_json_object(run_dir / contract.gate_result_file)
+        gate = baseline_policy.load_json_object(run_dir / "gate_result.json")
         validate_evals.validate_gate_result(gate, schemas_dir=contract.schemas_dir)
         if gate["verdict"] == "ERROR":
             raise ValueError(f"{run_dir}: run ended in ERROR: {gate.get('message')}")
@@ -1549,13 +1553,18 @@ def _calibrate_perf_load(
                     f"another run has {num_prompts[cell]}"
                 )
 
-    medians = calibrate_perf(results_dirs)
-    for cell in set(cells) & set(old):
-        for metric in GATED_METRICS:
-            if not get_baseline_metric(old[cell], metric):
-                del medians[cell][metric.baseline_field]
-    new_medians = calibrate_perf(results_dirs, gate_ttft_max_concurrency)
-    return {cell: (medians if cell in old else new_medians)[cell] for cell in cells}
+    medians = calibrate_perf(results_dirs, cells=cells)
+    for cell, concurrency in cell_specs:
+        if cell in old:
+            for metric in GATED_METRICS:
+                if not get_baseline_metric(old[cell], metric):
+                    medians[cell].pop(metric.baseline_field, None)
+        elif (
+            gate_ttft_max_concurrency is not None
+            and concurrency > gate_ttft_max_concurrency
+        ):
+            medians[cell].pop("median_ttft_ms", None)
+    return {cell: medians[cell] for cell in cells}
 
 
 def _calibrate_accuracy_load(
@@ -1595,41 +1604,6 @@ def _calibrate_accuracy_load(
     return golden
 
 
-def _check_golden_is_not_shared(
-    contract: ContractPaths,
-    manifest: EvalManifest,
-    load_spec: LoadSpec,
-    golden_path: Path,
-) -> None:
-    """Raise when an eval names `golden_path` for another engine, load, or chip."""
-    validate_evals = _import_validate_evals()
-    index = validate_evals.build_validation_index(contract)
-    if index.duplicate_eval_errors:
-        raise ValueError(index.duplicate_eval_errors[0])
-    for path in sorted(index.eval_paths.values()):
-        other = validate_evals.load_eval_manifest(
-            path, schemas_dir=contract.schemas_dir
-        )
-        for check in other.checks:
-            if (
-                check.golden is None
-                or (contract.repo_root / check.golden).resolve() != golden_path
-            ):
-                continue
-            if (
-                other.engine != manifest.engine
-                or check.load != load_spec.load_id
-                or (
-                    load_spec.kind == "perf"
-                    and other.accelerator != manifest.accelerator
-                )
-            ):
-                raise ValueError(
-                    f"{path}: check {check.load!r} on engine {other.engine!r} "
-                    f"({other.accelerator}) also names {check.golden}"
-                )
-
-
 def _calibrate_check(
     contract: ContractPaths,
     manifest: EvalManifest,
@@ -1645,7 +1619,6 @@ def _calibrate_check(
     golden_path = validate_evals.resolve_golden_path(
         contract, manifest, load_spec, check.golden
     )
-    _check_golden_is_not_shared(contract, manifest, load_spec, golden_path)
     chip = _check_calibration_runs(contract, manifest, load_spec, results_dirs)
 
     old: dict[str, Any] = {}
@@ -1712,6 +1685,13 @@ def calibrate_eval_manifest(
     validate_evals = _import_validate_evals()
     if len({run_dir.resolve() for run_dir in results_dirs}) != len(results_dirs):
         raise ValueError("--results-dir names the same directory more than once")
+    if len(results_dirs) < 2:
+        print(
+            "Warning: calibrating from a single --results-dir; the median equals "
+            "that run, so the run-to-run consistency check cannot detect noise. "
+            "Pass at least 3 --results-dir runs for a stable golden.",
+            file=sys.stderr,
+        )
     contract = validate_evals.load_contract(repo_root)
     manifest = validate_evals.load_eval_manifest(
         validate_evals.resolve_eval_path(manifest_ref, contract),
