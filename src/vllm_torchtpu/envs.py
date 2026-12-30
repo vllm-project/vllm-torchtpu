@@ -922,8 +922,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in fused multi-pool Mamba/KV block copy kernel (compacts live
     # src != dst pairs in SMEM and alternates two VMEM slot buffers across pools
-    # with matching shape/dtype). Callers must supply non-overlapping src/dst
-    # pairs. Default False.
+    # with matching shape/dtype). Overlapping src/dst pairs fall back in-kernel
+    # to sequential pair copies. Default False.
     "TPU_MAMBA_COPY_BLOCKS_MULTI": env_bool(
         "TPU_MAMBA_COPY_BLOCKS_MULTI", default=False
     ),

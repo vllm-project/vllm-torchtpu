@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -205,9 +206,19 @@ def test_copy_blocks_multi_checks_vmem_budget_and_sets_limit():
 @pytest.mark.parametrize(
     "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
 )
-def test_copy_blocks_multi_handles_overlapping_pairs(mode, monkeypatch):
-    """Overlapping live pairs (RAW/WAR/WAW) run sequentially in order with no
-    DMA race, matching sequential copy_blocks semantics."""
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        pytest.param([(10, 11), (0, 0), (12, 13), (11, 20)], id="raw"),
+        pytest.param([(5, 6), (0, 0), (12, 13), (4, 5)], id="war"),
+        pytest.param([(2, 8), (0, 0), (12, 13), (3, 8)], id="waw"),
+        pytest.param([(2, 8), (0, 0), (3, 9), (4, 10)], id="no-overlap"),
+    ],
+)
+def test_copy_blocks_multi_handles_overlapping_pairs(mode, pairs, monkeypatch):
+    """Separate RAW, WAR, WAW, and disjoint live pair sets (each padded with
+    (0, 0) and spanning >1 chunk) copy cleanly with no DMA race, matching
+    sequential copy_blocks semantics."""
     monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
     interpret = mode == "interpret"
     vmem_budget = (
@@ -230,8 +241,6 @@ def test_copy_blocks_multi_handles_overlapping_pairs(mode, monkeypatch):
             for _ in range(3)
         ]
         before = [np.asarray(p) for p in pools]
-        # RAW chain (10->11, 11->20), WAR (5->6, 4->5), and WAW (2->8, 3->8).
-        pairs = [(10, 11), (0, 0), (11, 20), (5, 6), (4, 5), (2, 8), (3, 8)]
         src = jnp.asarray([s for s, _ in pairs], dtype=jnp.int32)
         dst = jnp.asarray([d for _, d in pairs], dtype=jnp.int32)
         with (
@@ -242,6 +251,9 @@ def test_copy_blocks_multi_handles_overlapping_pairs(mode, monkeypatch):
             out = pool_adapters.copy_blocks_multi(
                 pools, src, dst, vmem_budget_bytes=vmem_budget
             )
+            jax.block_until_ready(out)
+    if interpret:
+        assert ipc.races is not None and not ipc.races.races_found
     for got, orig in zip(out, before):
         want = orig.copy()
         for s, d in pairs:
