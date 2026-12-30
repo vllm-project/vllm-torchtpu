@@ -427,12 +427,13 @@ def has_multi_shapes_kv_caches() -> bool:
     drafter's full-attention K/V layers (DeepSeek-V3 with an EAGLE drafter)
     is not multi-shape: it goes down the single-shape path of
     `resolve_kernel_geometry`, which rejects it, as on main. The per-array
-    path takes full-attention leaves only next to MLA-family layers of two
-    or more geometries (MiniMax M3 with its DSpark drafter).
+    path takes full-attention leaves next to MLA-family layers of two or
+    more geometries (MiniMax M3 with its DSpark drafter).
 
     A model directory whose runner splits each sparse-MLA layer's cache into
     (nope, rope) arrays of different shapes declares its cache multi-shape
-    with one geometry too (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
+    with one geometry too (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`),
+    so the path then takes full-attention leaves next to one geometry.
 
     Raises RuntimeError when nothing was recorded.
     """
