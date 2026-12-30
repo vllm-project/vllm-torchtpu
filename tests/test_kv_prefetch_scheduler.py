@@ -56,6 +56,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
@@ -504,12 +505,34 @@ def test_the_option_is_refused_on_a_kv_producer(tmp_path):
     assert _make_sched(tmp_path, role="kv_producer")._kv_prefetch_n == 0
 
 
+@pytest.fixture
+def configs_with_the_change_log(tmp_path, monkeypatch):
+    """A prefetch scheduler's configs, with the registry's same-step patch and
+    then the prefix change log (``prefix_change_log.install``) applied on
+    upstream's methods, as engine start applies them. Whether the change log
+    is in place otherwise depends on what ran earlier in the process. The
+    configs are built first: building the VllmConfig applies the registry
+    patches, which would otherwise record the patches applied here. Every
+    method replaced here goes through `monkeypatch`, which puts back the
+    process's own after the test."""
+    configs = _make_configs(tmp_path, prefetch=2)
+    for name in ("_remove_cached_block_hashes", "reset_prefix_cache"):
+        monkeypatch.setattr(BlockPool, name, inspect.unwrap(getattr(BlockPool, name)))
+    apply_patch(monkeypatch)
+    assert prefix_change_log.install() is None
+    assert prefix_change_log.installed()
+    return configs
+
+
 @pytest.mark.parametrize("promote", [True, False])
-def test_the_lookup_memo_runs_only_with_the_promotion(tmp_path, promote):
+def test_the_lookup_memo_runs_only_with_the_promotion(
+    configs_with_the_change_log, promote
+):
     """The TP8 decode legs run kv_prefetch with promote_warmest off. Only the
     promotion reads the lookup memo, so without it the block pool keeps no
-    prefix-cache epoch and no change log."""
-    vllm_config, kv_cache_config = _make_configs(tmp_path, prefetch=2)
+    prefix-cache epoch and no change log, although the change log is
+    installed."""
+    vllm_config, kv_cache_config = configs_with_the_change_log
     vllm_config.additional_config["tpu_scheduler"]["promote_warmest"] = promote
     eng = _Engine(_build_sched(vllm_config, kv_cache_config, prefetch=2))
     assert eng.s._memo_xstep is promote
