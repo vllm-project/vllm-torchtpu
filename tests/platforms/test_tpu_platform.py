@@ -816,6 +816,87 @@ class TestTpuPlatform:
             mock_prepare_env.assert_not_called()
             assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
 
+    @pytest.mark.parametrize("num_hosts", [2, 1])
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env")
+    @patch(
+        "vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_multiport_dp_env"
+    )
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_multihost_multiport_dp_child_singlehost_env_setup(
+        self,
+        mock_prepare_env,
+        mock_multihost_multiport,
+        mock_multihost_dp,
+        mock_apply_patches,
+        num_hosts,
+        vllm_config,
+        monkeypatch,
+    ):
+        """With multihost=True, check_and_update_config runs the multi-port
+        rendezvous, skips _prepare_singlehost_tpu_env only when >1 host joined,
+        and falls back to _prepare_singlehost_tpu_env when all ranks share one
+        host."""
+        for key in (
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_BASE_PORT",
+            "TORCH_TPU_MP_RENDEZVOUS_PORT",
+            "TORCH_TPU_TOPOLOGY",
+        ):
+            monkeypatch.setenv(key, os.environ.get(key, ""))
+            monkeypatch.delenv(key)
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        monkeypatch.setattr(
+            TpuPlatform, "device_control_env_var", TpuPlatform.device_control_env_var
+        )
+
+        slots_per_host = 16 // num_hosts
+
+        def fake_rendezvous(pc, total_chips, *, rendezvous_port):
+            assert total_chips == 16
+            assert rendezvous_port == 29552
+            os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
+                f"10.0.0.{h + 1}:{8070 + slot}"
+                for h in range(num_hosts)
+                for slot in range(slots_per_host)
+            )
+            if num_hosts > 1:
+                os.environ["TORCH_TPU_TOPOLOGY"] = "2,2,4"
+
+        mock_multihost_multiport.side_effect = fake_rendezvous
+        vllm_config.additional_config = {
+            "tpu_multiport_dp": {"enabled": True, "multihost": True}
+        }
+        pc = vllm_config.parallel_config
+        pc.data_parallel_size = 4
+        pc.data_parallel_size_local = 1
+        pc.data_parallel_rank = 2
+        pc.data_parallel_external_lb = True
+        pc.enable_expert_parallel = True
+        pc.data_parallel_rpc_port = 29550
+        pc.data_parallel_master_ip = "10.0.0.1"
+        pc.tensor_parallel_size = 4
+        pc.world_size = 4
+        pc.world_size_across_dp = 16
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        mock_multihost_multiport.assert_called_once_with(pc, 16, rendezvous_port=29552)
+        mock_multihost_dp.assert_not_called()
+        assert os.environ["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.0.1"
+        assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "29551"
+        if num_hosts > 1:
+            mock_prepare_env.assert_not_called()
+            assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,4"
+        else:
+            mock_prepare_env.assert_called_once_with(16)
+            assert "TORCH_TPU_TOPOLOGY" not in os.environ
+
     @pytest.mark.parametrize(
         "nnodes,backend,external_lb,error,match",
         [
