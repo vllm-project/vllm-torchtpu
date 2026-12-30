@@ -17,7 +17,6 @@ import sys
 import types
 
 import pytest
-import torch
 
 from vllm_torchtpu.utils import record_fence_event
 
@@ -38,7 +37,6 @@ def test_record_fence_event_creates_records_and_returns_event(
     fake_tpu_mod = types.ModuleType("torch.tpu")
     fake_tpu_mod.Event = _FakeEvent  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu_mod)
-    monkeypatch.setattr(torch, "tpu", fake_tpu_mod, raising=False)
 
     event = record_fence_event()
 
