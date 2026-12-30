@@ -59,6 +59,8 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.gdn_attention import (
+    GdnKernelOptions,
+    gdn_kernel_wrapper,
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
@@ -106,6 +108,28 @@ def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
     )
 
 
+def gdn_kernel_options(*, pooled: bool) -> GdnKernelOptions:
+    """The keyword arguments the GDN layer's dense or pooled op passes to its
+    kernel module's `fused_conv1d_gdn`: the shared features
+    `gdn_kernel_options`, plus `gdn_pooled_kernel_options` on the pooled op.
+    Raises ValueError for a name the module does not list in its
+    `FUSED_CONV1D_GDN_OPTIONS`."""
+    features = model_features.current()
+    options = dict(features.gdn_kernel_options)
+    if pooled:
+        options.update(features.gdn_pooled_kernel_options)
+    if options:
+        kernel_module = features.gdn_kernel_module
+        declared = gdn_kernel_wrapper(kernel_module).FUSED_CONV1D_GDN_OPTIONS
+        unknown = sorted(set(options) - set(declared))
+        if unknown:
+            raise ValueError(
+                f"The GDN kernel {kernel_module} takes no option {unknown}; its "
+                f"FUSED_CONV1D_GDN_OPTIONS are {sorted(declared)}."
+            )
+    return tuple(sorted(options.items()))
+
+
 def gdn_attention_core_tpu(
     mixed_qkv: jax.Array,
     b: jax.Array,
@@ -130,6 +154,7 @@ def gdn_attention_core_tpu(
     kernel_size: int,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     # Speculative decoding: vLLM's MambaSpec widens the conv state by
     # `num_spec` columns per slot. The extra columns are unused on TPU
@@ -166,6 +191,7 @@ def gdn_attention_core_tpu(
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
         kernel_module=kernel_module,
+        kernel_options=kernel_options,
     )
     if state_len > kernel_size - 1:
         # Write the kernel result into the first kernel_size - 1 columns of the
@@ -207,6 +233,7 @@ def gdn_attention_pooled_core_tpu(
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -235,6 +262,7 @@ def gdn_attention_pooled_core_tpu(
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
         kernel_module=kernel_module,
+        kernel_options=kernel_options,
     )
 
 
@@ -667,6 +695,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
         else:
             op_name = f"pallas::gdn_attention_{self.prefix.replace('.', '_')}"
+            # The kernel variant the options pick is baked into the op.
+            kernel_options = gdn_kernel_options(pooled=False)
             wrapped_fn = functools.partial(
                 gdn_attention_core_tpu,
                 mesh=vllm_context.mesh,
@@ -677,6 +707,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 kernel_size=self.conv_kernel_size,
                 num_spec_tokens=num_spec_tokens,
                 kernel_module=kernel_module,
+                kernel_options=kernel_options,
             )
             gdn_jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3, 4))
 
@@ -743,6 +774,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # the request's state block; rejected drafts are rolled back by
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
         num_spec_tokens = self.num_spec
+        # The kernel variant the options pick is baked into the op and its key.
+        kernel_options = gdn_kernel_options(pooled=True)
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -802,6 +835,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
                 kernel_module=kernel_module,
+                kernel_options=kernel_options,
             )
             if not block_major:
                 return result
@@ -826,6 +860,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype,
                 num_spec_tokens,
                 kernel_module,
+                kernel_options,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),
