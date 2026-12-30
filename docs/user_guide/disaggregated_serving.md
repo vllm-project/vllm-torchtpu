@@ -244,7 +244,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
 
-The promotion runs where vLLM runs its cache-aware reorder (`_reorder_waiting_by_cached_prefix`), which it replaces: after vLLM's `new_step_starts()` and the running requests, so a prefix the previous step computed counts as cached, as it does for the waiting scan's own lookup. `--cache-aware-admission-window` and `--cache-aware-admission-threshold` therefore have no effect with this scheduler. vLLM skips that call on a step that preempted a request, while all requests are paused, and on a step that defers prefills (DP prefill balancing or `--prefill-schedule-interval` above 1); no promotion runs on those steps.
+The promotion runs where vLLM runs its cache-aware reorder (`_reorder_waiting_by_cached_prefix`), which it replaces: after vLLM's `new_step_starts()` and the running requests, so a prefix the previous step computed counts as cached, as it does for the waiting scan's own lookup. `--cache-aware-admission-window` and `--cache-aware-admission-threshold` therefore have no effect with this scheduler, and it logs a warning when the window is set. vLLM skips that call on a step that preempted a request, while all requests are paused, and on a step that defers prefills (DP prefill balancing or `--prefill-schedule-interval` above 1); no promotion runs on those steps.
 
 Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform then keeps the configured class and turns its pipeline chunk sizing off. Leave `--scheduler-cls` unset there, so that the platform installs its pipeline chunk scheduler.
 
