@@ -474,8 +474,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Libtpu startup flags; inspected when checking for SparseCore offload.
     "LIBTPU_INIT_ARGS": lambda: os.environ.get("LIBTPU_INIT_ARGS", ""),
-    # Opt-in sharded-residual collectives across Qwen3.5 MTP step-0 prefill
-    # (requires TPU_ATTN_MOE_OVERLAP=1 and TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=1).
+    # Opt-in sharded-residual collectives across Qwen3.5 MoE MTP
+    # (Qwen3_5MoeMTP) step-0 prefill (requires TPU_ATTN_MOE_OVERLAP=1 and
+    # TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=1). Only Qwen3_5MoeMTP with patched
+    # _overlap_forward is supported; dense Qwen3_5MTP and any other mtp draft
+    # fail at startup when enabled.
     # Note: when SparseCore collective offload is active in LIBTPU_INIT_ARGS
     # (such as --xla_tpu_enable_sparse_core_collective_offload_all_gather=true),
     # draft acceptance degrades on large overlap buckets (T >= 2048); keep

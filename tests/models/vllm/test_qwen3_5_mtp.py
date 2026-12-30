@@ -537,6 +537,15 @@ def test_dense_vocab_embed_op_and_out_of_shard_zeroing_on_tpu():
     emb.reduce_results = False
     emb.quant_method = vpe.UnquantizedEmbeddingMethod()
     emb.weight = torch.nn.Parameter(w, requires_grad=False)
+    from types import SimpleNamespace
+
+    emb.shard_indices = SimpleNamespace(
+        org_vocab_start_index=16,
+        org_vocab_end_index=32,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=32,
+        added_vocab_end_index=32,
+    )
     emb.org_vocab_start_index = torch.tensor(16, device=device)
     emb.org_vocab_end_index = torch.tensor(32, device=device)
     emb.num_org_vocab_padding = torch.tensor(0, device=device)
