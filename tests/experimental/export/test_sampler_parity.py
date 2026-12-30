@@ -30,13 +30,14 @@ def _runner_sample(*args, **kwargs):
     return TPUModelRunner.sample_from_logits.__wrapped__(runner, *args, **kwargs)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "all_greedy,apply_topk_topp", [(False, True), (False, False), (True, True)]
 )
-def test_exporter_sampler_matches_the_tpu_runner(all_greedy, apply_topk_topp):
+def test_exporter_sampler_matches_the_tpu_runner(dtype, all_greedy, apply_topk_topp):
     generator = torch.Generator().manual_seed(0)
     rows, vocab = 6, 97
-    logits = torch.randn(rows, vocab, generator=generator)
+    logits = torch.randn(rows, vocab, generator=generator).to(dtype)
     # Greedy rows (0 and below SAMPLING_EPS) next to sampled ones.
     temperatures = torch.tensor([[0.0], [0.5], [1.0], [1.5], [1e-6], [0.8]])
     u = torch.rand(rows, vocab, generator=generator)
