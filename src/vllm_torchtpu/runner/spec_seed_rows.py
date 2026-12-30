@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm_torchtpu.runner.gdn_two_slot import seeded_codes, start_block
+
 # Columns of a row before the checkpoint blocks: state source block, new-owner
 # flag, valid flag, destination block.
 _HEAD_COLUMNS = 4
@@ -59,7 +61,8 @@ def spec_seed_rows_impl(
     packed: torch.Tensor,
     split: int,
     out_len: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    two_slot: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Seed-copy (src, dst) pool rows for a step's speculative crossings.
 
     `packed` is int64 [B, 4 + window], one row per crossing: state source block,
@@ -72,13 +75,21 @@ def spec_seed_rows_impl(
     `out_len` of them); padding rows become (0, 0) null-block self-copies.
 
     The source rule (clamp, new-owner checkpoint 0) is the one of the eager
-    selection, `TPUModelRunner._spec_seed_sources`.
+    selection, `TPUModelRunner._spec_seed_sources`. With `two_slot` (two-slot
+    GDN checkpoints) it picks the start block instead, and the program also
+    returns each row's destination block and its seeded read code.
     """
     # Literal 4 (= _HEAD_COLUMNS): the graph reads no module global.
     state, dst, ckpt = packed[:, 0], packed[:, 3], packed[:, 4:]
-    off = read_offsets[state].long().clamp(0, ckpt.shape[1] - 1)
-    off = torch.where(packed[:, 1] != 0, 0, off)
+    new_owner = packed[:, 1] != 0
+    code = read_offsets[state]
+    if two_slot:
+        off = start_block(code).long()
+    else:
+        off = code.long().clamp(0, ckpt.shape[1] - 1)
+    off = torch.where(new_owner, 0, off)
     src = ckpt.gather(1, off.unsqueeze(1)).squeeze(1)
+    code_dst = dst
     valid = packed[:, 2] != 0
     if split > 1:
         j = torch.arange(split, dtype=src.dtype, device=src.device)
@@ -90,4 +101,7 @@ def spec_seed_rows_impl(
     if src.shape[0] > out_len:
         src = src[:out_len]
         dst = dst[:out_len]
+    if two_slot:
+        # Padding rows (new owners, destination 0) write code 0 to the null block.
+        return src, dst, code_dst, seeded_codes(code, new_owner)
     return src, dst

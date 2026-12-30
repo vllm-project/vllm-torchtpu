@@ -43,7 +43,10 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    gdn_two_slot_ckpts,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -109,16 +112,24 @@ def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
     )
 
 
-def gdn_kernel_options(*, pooled: bool) -> GdnKernelOptions:
+def gdn_kernel_options(
+    *, pooled: bool, two_slot_ckpts: bool = False
+) -> GdnKernelOptions:
     """The keyword arguments the GDN layer's dense or pooled op passes to its
-    kernel module's `fused_conv1d_gdn`: the shared features
-    `gdn_kernel_options`, plus `gdn_pooled_kernel_options` on the pooled op.
+    kernel module's `fused_conv1d_gdn`: the shared features `gdn_kernel_options`
+    (plus `gdn_pooled_kernel_options` when pooled), and `two_slot_ckpts`.
     Raises ValueError for a name the module does not list in its
     `FUSED_CONV1D_GDN_OPTIONS`."""
     features = model_features.current()
     options = dict(features.gdn_kernel_options)
     if pooled:
         options.update(features.gdn_pooled_kernel_options)
+    if "two_slot_ckpts" in options:
+        raise ValueError(
+            "gdn_kernel_options and gdn_pooled_kernel_options cannot set "
+            "two_slot_ckpts; the pooled GDN op passes it under the shared "
+            "feature gdn_two_slot_ckpts."
+        )
     if options:
         kernel_module = features.gdn_kernel_module
         declared = gdn_kernel_wrapper(kernel_module).FUSED_CONV1D_GDN_OPTIONS
@@ -128,6 +139,8 @@ def gdn_kernel_options(*, pooled: bool) -> GdnKernelOptions:
                 f"The GDN kernel {kernel_module} takes no option {unknown}; its "
                 f"FUSED_CONV1D_GDN_OPTIONS are {sorted(declared)}."
             )
+    if two_slot_ckpts:
+        options["two_slot_ckpts"] = True
     return tuple(sorted(options.items()))
 
 
@@ -405,6 +418,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
     conv1d: GdnColumnParallelLinear
+    # Read by upstream's `split_ba`, which `_project_inputs` calls. __init__
+    # sets it from the quant config (True only for the AWQ, GPTQ and INC
+    # configs, whose in_proj_ba is replicated); declared here, like
+    # _checkpoint_alignment, for a layer built without that __init__.
+    disable_tp_for_ba_proj: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -546,6 +564,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
+        if gdn_two_slot_ckpts(spec.num_speculative_blocks):
+            self._check_two_slot_ckpts_fit()
+            # The window's start state and its last state.
+            spec = dataclasses.replace(spec, num_speculative_blocks=1)
         spec = _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
@@ -565,6 +587,27 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_checkpoint_alignment=1,
             )
         return spec
+
+    def _check_two_slot_ckpts_fit(self) -> None:
+        """Refuse two-slot checkpoints without a `gdn_kernel_module` that
+        defines `two_slot_ckpts_fit`, or for heads it says it cannot run."""
+        kernel_module = model_features.current().gdn_kernel_module
+        fit = getattr(gdn_kernel_wrapper(kernel_module), "two_slot_ckpts_fit", None)
+        if fit is None:
+            raise ValueError(
+                "Two-slot GDN checkpoints (gdn_two_slot_ckpts) need a GDN kernel "
+                f"that runs them; {kernel_module} does not."
+            )
+        geometry = self.tp_head_geometry
+        n_kq, n_v = geometry.local_num_kq_heads, geometry.local_num_v_heads
+        d_k, d_v = self.head_k_dim, self.head_v_dim
+        if not fit(n_kq, n_v, d_k, d_v):
+            raise ValueError(
+                f"Two-slot GDN checkpoints: the GDN kernel {kernel_module} "
+                f"cannot run them for {self.prefix}, which has {n_kq} key and "
+                f"{n_v} value heads of {d_k} / {d_v} per rank (qkv width "
+                f"{2 * n_kq * d_k + n_v * d_v})."
+            )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
@@ -818,7 +861,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             else None
         )
         # The kernel variant the options pick is baked into the op and its key.
-        kernel_options = gdn_kernel_options(pooled=True)
+        # Two-slot checkpoints are the layer's choice (`get_kv_cache_spec`).
+        kernel_options = gdn_kernel_options(
+            pooled=True, two_slot_ckpts=gdn_two_slot_ckpts(num_spec_tokens)
+        )
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -1184,6 +1230,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         assert gdn_pooled_pcp_op is not None
         qkvz_weight, qkvz_weight_scale = self._require_pcp_projection_parameters()
         ba, _ = self.in_proj_ba(hidden_states)
+        # The PCP prefill ops keep contiguous b and a halves; the other GDN
+        # ops take split_ba's chunk views.
         b, a = ba.chunk(2, dim=-1)
         b = b.contiguous()
         a = a.contiguous()
@@ -1245,9 +1293,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            b = b.contiguous()
-            a = a.contiguous()
+            b, a = self.split_ba(ba)
         else:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -1259,9 +1305,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             z_size = self.value_dim // self.tp_size
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            b = b.contiguous()
-            a = a.contiguous()
+            b, a = self.split_ba(ba)
         return mixed_qkv, z, b, a
 
     def forward_projected(
@@ -1388,10 +1432,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                             "GDN PCP prefill op was not initialized during model "
                             "loading."
                         )
+                    # The PCP prefill ops keep contiguous b and a halves; the
+                    # other GDN ops take split_ba's chunk views.
                     core_attn_out = gdn_pcp_op(
                         mixed_qkv,
-                        b,
-                        a,
+                        b.contiguous(),
+                        a.contiguous(),
                         conv_state,
                         recurrent_state,
                         self.conv1d.weight,
