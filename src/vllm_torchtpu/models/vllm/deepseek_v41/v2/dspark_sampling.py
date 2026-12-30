@@ -6,11 +6,13 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import torch
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.kernels.logits_head import logits_head
-from vllm_torchtpu.kernels.markov_sampling import sample_slot
+from vllm_torchtpu.kernels.markov_sampling import gumbel_samples, sample_slot
+from vllm_torchtpu.kernels.uniform_draws import random_words
 from vllm_torchtpu.models.vllm.deepseek_v41.common.mhc import _collapse_flat
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import get_pallas_op_mesh
 
@@ -39,6 +41,43 @@ def initialize_samples():
     op.register_fake(
         lambda logits, e, mw, anchors: anchors.new_empty(
             (anchors.shape[0], logits.shape[0] // anchors.shape[0])
+        )
+    )
+    return op
+
+
+def gumbel_drafts(
+    logits: jax.Array,
+    embedding: jax.Array,
+    markov_weight: jax.Array,
+    anchors: jax.Array,
+    temperatures: jax.Array,
+    q_temperatures: jax.Array,
+    state: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``gumbel_samples`` with the noise ``uniform_draws`` gives for ``state``:
+    drafts [5m], q rows [5m, vocab], log q of the drafts [5m], next state."""
+    words, state = random_words(state, *logits.shape)
+    drafts, q, logq = gumbel_samples(
+        logits, words, embedding, markov_weight, anchors, temperatures, q_temperatures
+    )
+    return drafts, q, logq, state
+
+
+@functools.cache
+def initialize_gumbel_drafts():
+    op = pallas.jax_op(
+        "pallas::dspark_gumbel_drafts",
+        gumbel_drafts,
+        mesh=None,
+        input_partition_specs=cast(Any, (P(),) * 7),
+    )
+    op.register_fake(
+        lambda logits, e, mw, anchors, temps, q_temps, state: (
+            anchors.new_empty((logits.shape[0],), dtype=torch.int32),
+            torch.empty_like(logits),
+            q_temps.new_empty((logits.shape[0],)),
+            torch.empty_like(state),
         )
     )
     return op

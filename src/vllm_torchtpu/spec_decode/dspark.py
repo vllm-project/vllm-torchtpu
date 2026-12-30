@@ -354,20 +354,34 @@ class DSparkProposer(DFlashProposer):
             .reshape(padded_num_reqs * block_size, -1)
         )
         logits = self.draft_model.compute_draft_logits(valid_hidden)
+        ids_3d = input_ids[: padded_num_reqs * block_size].view(
+            padded_num_reqs, block_size
+        )
+        prev = ids_3d[:, 0]
+        scale = temps + rejection_sampler.TEMPERATURE_EPS
+        # Optional model capability: the loop below as one kernel, for drafts
+        # drawn from q as cached.
+        one_kernel = getattr(self.draft_model, "gumbel_drafts", None)
+        if one_kernel is not None and fused_verify and self.draft_temp_scale == 1.0:
+            drawn = one_kernel(logits, prev, temps, scale, gumbel_state)
+            if drawn is not None:
+                drafts, q, logq, gumbel_state = drawn
+                return (
+                    drafts.view(block_size, padded_num_reqs).t().to(torch.int64),
+                    hidden,
+                    (q, drafts),
+                    (temps.repeat(block_size), logq),
+                    gumbel_state,
+                )
         vocab = logits.shape[-1]
         u, _, gumbel_state = uniform_draws.uniform_draws(
             gumbel_state, padded_num_reqs * block_size, vocab, 0
         )
         u = u.clamp(min=1e-20, max=1.0 - 1e-7)
         noise = -torch.log(-torch.log(u)) * temps.repeat(block_size).view(-1, 1)
-        ids_3d = input_ids[: padded_num_reqs * block_size].view(
-            padded_num_reqs, block_size
-        )
-        prev = ids_3d[:, 0]
         draft_tokens = []
         q_list = []
         logq_list = []
-        scale = (temps + rejection_sampler.TEMPERATURE_EPS).view(padded_num_reqs, 1)
         for i in range(block_size):
             bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
             # Cached q is already divided by tau, so the rejection sampler's
@@ -381,7 +395,7 @@ class DSparkProposer(DFlashProposer):
             if fused_verify:
                 # log q(x) from the row already in hand: two reductions and
                 # one gather, nothing [rows, vocab] is written.
-                logq = torch.log_softmax(q_i / scale, dim=-1)
+                logq = torch.log_softmax(q_i / scale.view(-1, 1), dim=-1)
                 logq_list.append(logq.gather(1, draft.unsqueeze(1)).squeeze(1))
             step = self.draft_model.map_draft_to_target(draft)
             draft_tokens.append(step)

@@ -38,6 +38,15 @@ def _uniform(state: jax.Array, shape: tuple[int, ...]) -> tuple[jax.Array, jax.A
     return state, one_to_two - 1.0
 
 
+def random_words(state: jax.Array, rows: int, cols: int) -> tuple[jax.Array, jax.Array]:
+    """The u32 words behind ``uniform_draws(state, rows, cols, 0)``'s matrix,
+    for a kernel that makes the uniforms itself, and the same next state."""
+    key = jax.lax.bitcast_convert_type(state, jnp.uint32)
+    key, words = jax.lax.rng_bit_generator(key, (rows, cols), dtype=jnp.uint32)
+    key, _ = _uniform(key, (0,))
+    return words, jax.lax.bitcast_convert_type(key, jnp.int32)
+
+
 def uniform_draws(
     state: jax.Array, rows: int, cols: int, count: int
 ) -> tuple[jax.Array, jax.Array, jax.Array]:

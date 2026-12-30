@@ -389,6 +389,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         # The target's vocab-parallel heads (`prepare_tpu_draft_sampler`).
         self._vocab_parallel = None
+        self._gumbel_drafts = None
         self._logits_head_paired = False
 
     # --- Hooks consumed by DFlashProposer / DSparkProposer -----------------
@@ -440,16 +441,28 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         from vllm_torchtpu.kernels.markov_sampling import slot_rows
 
         from . import vocab_parallel
-        from .dspark_sampling import initialize_logits_head, initialize_samples
+        from .dspark_sampling import (
+            initialize_gumbel_drafts,
+            initialize_logits_head,
+            initialize_samples,
+        )
 
         self._decode_samples = None
         self._decode_logits = None
+        self._gumbel_drafts = None
         self._vocab_parallel = None
         self._slot_rows = slot_rows
         self._pallas_logits_shape = is_supported_shape
         if not (tp_size == 1 and sample_from_anchor and block_size == 5):
             return None
         assert self.lm_head is not None
+        markov = self.model.markov_head
+        markov_fits = all(
+            head.weight.shape == (129280, 256) and head.weight.dtype == torch.bfloat16
+            for head in (markov.markov_w1, markov.markov_w2)
+        )
+        if markov_fits:
+            self._gumbel_drafts = initialize_gumbel_drafts()
         if vocab_parallel_head.is_vocab_parallel(self.lm_head):
             if envs.TPU_DEEPSEEK_V41_DRAFT_VP_PICKS:
                 return self._prepare_vocab_parallel_picks(block_size)
@@ -464,14 +477,10 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             )
             return None
         weight = cast(torch.Tensor, self.lm_head.weight)
-        markov = self.model.markov_head
         if not (
-            weight.shape == (129280, 5120)
+            markov_fits
+            and weight.shape == (129280, 5120)
             and weight.dtype == torch.bfloat16
-            and markov.markov_w2.weight.shape == (129280, 256)
-            and markov.markov_w2.weight.dtype == torch.bfloat16
-            and markov.markov_w1.weight.shape == (129280, 256)
-            and markov.markov_w1.weight.dtype == torch.bfloat16
         ):
             return None
         self._decode_samples = initialize_samples()
@@ -584,6 +593,37 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             anchors,
         )
         return tokens if slot_reqs == num_reqs else tokens[:num_reqs]
+
+    def gumbel_drafts(
+        self,
+        logits: torch.Tensor,
+        anchors: torch.Tensor,
+        temperatures: torch.Tensor,
+        q_temperatures: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The proposer's sampled drafts of slot-major base ``logits`` in one
+        kernel (`dspark_sampling.gumbel_drafts`): the int32 drafts, their bf16
+        q rows, their log q and the next Gumbel state; None for a shape it
+        does not take."""
+        from vllm_torchtpu.kernels.markov_sampling import GUMBEL_ROWS
+
+        if (
+            self._gumbel_drafts is None
+            or anchors.shape[0] not in GUMBEL_ROWS
+            or logits.dtype != torch.bfloat16
+        ):
+            return None
+        markov = self.model.markov_head
+        return self._gumbel_drafts(
+            logits,
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            anchors.to(torch.int32),
+            temperatures,
+            q_temperatures,
+            state,
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
