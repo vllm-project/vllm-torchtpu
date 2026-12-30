@@ -294,8 +294,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-    from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
-
 
 @dataclass
 class ExecuteModelState:
@@ -9713,11 +9711,6 @@ class TPUModelRunner(GPUModelRunner):
     def _init_adaptive_verification(self) -> None:
         spec_warmup.init_adaptive_verification(self)
 
-    def _profile_adaptive_verification_costs(
-        self, max_num_reqs: int
-    ) -> "StepCostTable":
-        return spec_warmup.profile_adaptive_verification_costs(self, max_num_reqs)
-
     def _adaptive_verification_profile_plan(
         self, max_num_reqs: int
     ) -> list[tuple[int, int, list[int]]]:
@@ -9727,9 +9720,6 @@ class TPUModelRunner(GPUModelRunner):
         self,
     ) -> tuple[list[tuple[int, int]], int]:
         return spec_warmup.adaptive_verification_warmup_plan(self)
-
-    def _warmup_adaptive_verification(self, plan: list[tuple[int, int]]) -> None:
-        spec_warmup.warmup_adaptive_verification(self, plan)
 
     def _warmup_spec_batch(
         self,

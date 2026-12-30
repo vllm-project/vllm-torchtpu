@@ -244,8 +244,8 @@ def init_adaptive_verification(runner: TPUModelRunner) -> None:
     assert manager is not None
     warmup_plan, max_num_reqs = runner._adaptive_verification_warmup_plan()
     manager.max_num_reqs = max_num_reqs
-    manager.cost_table = runner._profile_adaptive_verification_costs(max_num_reqs)
-    runner._warmup_adaptive_verification(warmup_plan)
+    manager.cost_table = profile_adaptive_verification_costs(runner, max_num_reqs)
+    warmup_adaptive_verification(runner, warmup_plan)
     manager.reset()
 
 
