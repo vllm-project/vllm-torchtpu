@@ -122,6 +122,9 @@ class BuildMapTest(unittest.TestCase):
         (self.repo / ".buildkite/pipeline_tests.yml").write_text(_PIPELINE_TESTS)
         self.download = self.tmp / "download"
         self._n = 0
+        # _map() gives each folder without a manifest one listing its files, as
+        # record_env.sh does before an upload; tests of manifests turn it off.
+        self.seal = True
 
     def _write(
         self, step: str, job: int, text: str, pod: str = "", name: str = ""
@@ -133,7 +136,19 @@ class BuildMapTest(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / (name or f"fn.host.nonce{self._n}.{self._n}.txt")).write_text(text)
 
+    def _seal(self) -> None:
+        base = self.download / "diff_aware_recordings/fnrec"
+        if not self.seal or not base.is_dir():
+            return
+        for folder in sorted({p.parent for p in base.rglob("*") if p.is_file()}):
+            names = sorted(p.name for p in folder.iterdir() if p.is_file())
+            if not any(n.startswith("manifest.") for n in names):
+                (folder / "manifest.test.txt").write_text(
+                    "".join(f"{n}\n" for n in names)
+                )
+
     def _map(self, outcomes: dict[str, str]) -> dict:
+        self._seal()
         return self.bm.build_map(
             self.download, repo=self.repo, commit="abc123", outcomes=outcomes
         )
@@ -551,7 +566,7 @@ class BuildMapTest(unittest.TestCase):
         self.assertEqual(row["health"]["missing_recordings"], 1)
         self.assertEqual(
             row["health"]["thin"],
-            ["1 pytest process(es) that ran tests left no recording"],
+            ["1 pytest process(es) that selected tests left no recording"],
         )
         # With process 7's recording there, the step is healthy.
         self._write(
@@ -561,6 +576,90 @@ class BuildMapTest(unittest.TestCase):
             name="fn.host.nonce.7.txt",
         )
         self.assertTrue(self._row({step: "passed"}, "unit_tests_general_pr")["healthy"])
+
+    def test_a_recording_is_matched_only_in_its_own_pod_folder(self) -> None:
+        # The worker's pytest process 7 left no recording; the head's process 7
+        # (another pod, so another process) does not stand in for it.
+        step = "v7x_integration_gpc"
+        for pod, name in (("head", "fn.head.n.7.txt"), ("worker", "fn.worker.n.1.txt")):
+            self._write(
+                step, 0, _process(functions=[(_POD_ROOT + "a.py", pod)]), pod, name
+            )
+        rows = [
+            {"event": "collected", "selected": 2},
+            {"event": "session", "selected": 2, "passed": 2, "exitstatus": 0},
+        ]
+        self._write(
+            step,
+            0,
+            "\n".join(json.dumps(r) for r in rows),
+            pod="worker",
+            name="pytest.7.jsonl",
+        )
+        row = self._row({step: "passed"}, "integration_gpc")
+        self.assertEqual(row["health"]["pods"], ["head", "worker"])
+        self.assertEqual(
+            row["health"]["thin"],
+            ["1 pytest process(es) that selected tests left no recording"],
+        )
+
+    def test_an_upload_is_complete_only_when_every_listed_file_arrived(self) -> None:
+        self.seal = False
+        step = "v7x_integration_a"
+        folder = self.download / "diff_aware_recordings/fnrec" / step / "0"
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "a.py", "f")]),
+            name="fn.h.a.1.txt",
+        )
+
+        def thin() -> list[str]:
+            return self._row({step: "passed"}, "integration_a")["health"]["thin"]
+
+        # No manifest: the upload may have stopped before it.
+        self.assertEqual(thin(), ["incomplete uploads in ['0']"])
+        # Two uploads (a retried job): the first's files all arrived, the
+        # second's did not.
+        (folder / "manifest.h.1.1.txt").write_text("fn.h.a.1.txt\n")
+        (folder / "manifest.h.2.2.txt").write_text("fn.h.b.2.txt\npytest.2.jsonl\n")
+        self.assertEqual(thin(), ["incomplete uploads in ['0']"])
+        # Once they arrive it is whole; a file no manifest lists (written after
+        # its upload started) is fine.
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "b.py", "g")]),
+            name="fn.h.b.2.txt",
+        )
+        rows = [
+            {"event": "collected", "selected": 1},
+            {"event": "session", "selected": 1, "passed": 1, "exitstatus": 0},
+        ]
+        self._write(
+            step, 0, "\n".join(json.dumps(r) for r in rows), name="pytest.2.jsonl"
+        )
+        self._write(
+            step,
+            0,
+            _process(functions=[(_POD_ROOT + "c.py", "h")]),
+            name="fn.h.c.3.txt",
+        )
+        self.assertEqual(thin(), [])
+
+    def test_an_incomplete_pod_upload_names_its_job_and_pod(self) -> None:
+        step = "v7x_integration_gpc"
+        self._write(
+            step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]), pod="head"
+        )
+        self._seal()
+        self.seal = False
+        self._write(
+            step, 0, _process(functions=[(_POD_ROOT + "a.py", "g")]), pod="worker"
+        )
+        row = self._row({step: "passed"}, "integration_gpc")
+        self.assertEqual(row["health"]["incomplete_uploads"], ["0/worker"])
+        self.assertEqual(row["health"]["thin"], ["incomplete uploads in ['0/worker']"])
 
     @unittest.skipIf(sys.version_info < (3, 12), "fnrec needs sys.monitoring")
     def test_a_map_from_real_recorder_output(self) -> None:
@@ -707,6 +806,7 @@ class BuildMapTest(unittest.TestCase):
         self._write(step, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
         outcomes = self.tmp / "outcomes.json"
         outcomes.write_text(json.dumps({step: "passed"}))
+        self._seal()
         self.assertEqual(self.bm.main([*args, "--outcomes", str(outcomes)]), 0)
         written = json.loads(out.read_text())
         self.assertTrue(written["generations"]["v7x"]["integration_a"]["healthy"])

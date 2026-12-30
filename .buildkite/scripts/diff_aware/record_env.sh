@@ -50,9 +50,29 @@ fi
 
 diff_aware_upload_recordings() {
   if [ -n "${diff_aware_upload:-}" ]; then
+    _diff_aware_list_upload \
+      || echo "WARNING: could not list the diff-aware recordings to upload" >&2
     buildkite-agent artifact upload "$diff_aware_upload/**/*" \
       || echo "WARNING: could not upload the diff-aware recordings" >&2
   fi
+}
+
+# Before each upload, list the files in the recording folder in a manifest of
+# their own: build_map.py reads a folder with no manifest, or one where a
+# listed file never arrived, as an upload that stopped part-way. Every upload
+# (a retried job, a pod's SIGTERM trap) adds its own. An empty folder gets
+# none, as it uploads nothing.
+_diff_aware_list_upload() {
+  local dir="${FNREC_OUT:-}" names="" manifest f
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in manifest.*) continue ;; esac
+    names+="${f##*/}"$'\n'
+  done
+  [ -n "$names" ] || return 0
+  manifest="$dir/manifest.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
+  printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest"
 }
 
 # diff_aware_run <command> [args...]: run the command while recording and

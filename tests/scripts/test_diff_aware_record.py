@@ -221,6 +221,51 @@ class RecordEnvTest(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.splitlines(), ["rc=3"], proc.stderr)
 
+    def test_each_upload_first_lists_the_files_it_sends(self) -> None:
+        # build_map.py trusts a folder only when a manifest lists what it sent,
+        # so the manifest must be there when the upload starts. The agent stub
+        # counts the manifests it sees then.
+        seen = self.tmp / "seen.txt"
+        self._stub("python3", "echo /fake/vllm_torchtpu")
+        self._stub(
+            "buildkite-agent",
+            f'ls "$FNREC_OUT" | grep -c "^manifest\\." >> "{seen}"\nexit 0',
+        )
+        script = (
+            f". {_REPO_ROOT / _RECORD_ENV}\n"
+            "diff_aware_upload_recordings\n"
+            'touch "$FNREC_OUT/fn.h.a.1.txt" "$FNREC_OUT/pytest.1.jsonl"\n'
+            "diff_aware_upload_recordings\n"
+            'touch "$FNREC_OUT/fn.h.b.2.txt"\n'
+            "diff_aware_upload_recordings\n"
+        )
+        env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("WARNING", proc.stderr)
+        # None for the empty folder, then one more per upload.
+        self.assertEqual(seen.read_text(encoding="utf-8").split(), ["0", "1", "2"])
+        out = self.tmp / "diff_aware_recordings/fnrec/step/0"
+        manifests = sorted(out.glob("manifest.*.txt"))
+        self.assertEqual(
+            sorted(p.name for p in out.iterdir() if p not in manifests),
+            ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],
+        )
+        self.assertEqual(
+            sorted(sorted(p.read_text(encoding="utf-8").split()) for p in manifests),
+            [
+                ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],
+                ["fn.h.a.1.txt", "pytest.1.jsonl"],
+            ],
+        )
+
 
 class WiringTest(unittest.TestCase):
     def _pod_program(self) -> str:

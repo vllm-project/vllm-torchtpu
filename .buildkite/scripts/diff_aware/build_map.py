@@ -43,6 +43,8 @@ import tpu_generations  # noqa: E402
 MAP_VERSION = 1
 # Where record_env.sh uploads, relative to the download directory.
 RECORDINGS_DIR = pathlib.PurePosixPath("diff_aware_recordings/fnrec")
+# record_env.sh lists a folder's files in one of these before each upload.
+_MANIFEST_PREFIX = "manifest."
 # The file whose PR steps a Nightly step can stand for (see pr_name).
 TESTS_PIPELINE = ".buildkite/pipeline_tests.yml"
 _KEY_RE = re.compile(r"""^[ \t-]*key:[ \t]*["']?([A-Za-z0-9_-]+)""", re.MULTILINE)
@@ -181,6 +183,25 @@ def collect(
     return steps
 
 
+def upload_complete(files: list[pathlib.Path]) -> bool:
+    """Whether one job or pod folder arrived whole: it has a manifest, and
+    every file its manifests list is there. Files no manifest lists are fine:
+    processes may still write while an upload runs."""
+    present = {path.name for path in files}
+    manifests = [
+        path
+        for path in files
+        if path.name.startswith(_MANIFEST_PREFIX) and path.suffix == ".txt"
+    ]
+    listed = {
+        name
+        for path in manifests
+        for name in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if name
+    }
+    return bool(manifests) and listed <= present
+
+
 def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> tuple[int, bool]:
     """Add one pytest.<pid>.jsonl's rows to `totals` (with its unfinished
     sessions as `unfinished_sessions`); return how many of its sessions finished
@@ -228,6 +249,7 @@ def build_step(
     pods_by_job: dict[int, list[str]] = {}
     processes = clean_exits = recorder_errors = recorder_failures = 0
     missing_recordings = 0
+    incomplete_uploads: list[str] = []
     retries: set[int] = set()
     pod_folders: set[str] = set()
     for job, pods in jobs.items():
@@ -239,10 +261,12 @@ def build_step(
         for pod, files in pods.items():
             if pod:
                 pod_folders.add(pod)
+            if not upload_complete(files):
+                incomplete_uploads.append(f"{job}/{pod}" if pod else job)
             pod_recorded = False
-            # pytest processes that ran tests, and processes with a recording,
-            # by pid: a pytest process with no recording of its own was lost,
-            # most likely to an upload that stopped part-way.
+            # pytest processes that selected tests, and processes with a
+            # recording, by pid: a pytest process with no recording of its own
+            # was lost.
             tested_pids: set[str] = set()
             recorded_pids: set[str] = set()
             for path in files:
@@ -288,6 +312,7 @@ def build_step(
         "recorder_errors": recorder_errors,
         "recorder_failures": recorder_failures,
         "missing_recordings": missing_recordings,
+        "incomplete_uploads": sorted(incomplete_uploads),
         "retries": sorted(retries),
         "tests": dict(tests),
         "files": len(functions),
@@ -338,10 +363,12 @@ def thin_reasons(
         )
     if health["recorder_errors"]:
         reasons.append(f"the recorder lost {health['recorder_errors']} record(s)")
+    if health["incomplete_uploads"]:
+        reasons.append(f"incomplete uploads in {health['incomplete_uploads']}")
     if health["missing_recordings"]:
         reasons.append(
-            f"{health['missing_recordings']} pytest process(es) that ran tests "
-            "left no recording"
+            f"{health['missing_recordings']} pytest process(es) that selected "
+            "tests left no recording"
         )
     if tests.get("unfinished_sessions"):
         reasons.append("a pytest session did not finish")
@@ -409,7 +436,7 @@ def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
         "functions": sum(len(v) for v in functions.values()),
         "by_step": {key: row["health"] for key, row in recorded},
     }
-    for name in ("pods", "silent_pods", "retries"):
+    for name in ("pods", "silent_pods", "incomplete_uploads", "retries"):
         health[name] = sorted({v for h in healths for v in h[name]})
     for name in (
         "processes",
