@@ -242,33 +242,38 @@ def make_lookup(
             repeat = tokens[None, :] > _tail_start(hashes)[:, None]
             distinct = jnp.arange(row.size, dtype=jnp.int32).reshape(row.shape)
             row = jnp.where(repeat[..., None] | ~valid, distinct % rows, row)
-        row = row.reshape(-1)
-        raw = jnp.take(table, row, axis=0).reshape(
-            node_size, num_tokens, part_cols, dim
+        # Rows in [rank, head, token] order: tokens are the second-minor dim of
+        # the gathered and exchanged bytes, which then need no relayout (the
+        # 3 heads would be a padded tile dim). Rows are in range already.
+        row = jnp.swapaxes(row, 1, 2).reshape(-1)
+        raw = jnp.take(table, row, axis=0, mode="clip").reshape(
+            node_size, part_cols, num_tokens, dim
         )
-        scale = jnp.take(scales, row, axis=0).reshape(
-            node_size, num_tokens, part_cols, blocks
+        scale = jnp.take(scales, row, axis=0, mode="clip").reshape(
+            node_size, part_cols, num_tokens, blocks
         )
-        scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
+        valid = jnp.swapaxes(valid, 1, 2)[..., None]
+        scale = jnp.where(valid, scale, jnp.uint8(_INVALID_SCALE))
         raw = jax.lax.all_to_all(raw, _AXIS, 0, 0, tiled=True, axis_index_groups=groups)
         scale = jax.lax.all_to_all(
             scale, _AXIS, 0, 0, tiled=True, axis_index_groups=groups
         )
         if dedup:
-            # [owner rank, own T, ...]: each owner sent real rows only for the
-            # tail's first token; copy those over the rest of the tail.
+            # [owner rank, head, own token, ...]: each owner sent real rows only
+            # for the tail's first token; copy those over the rest of the tail.
+            # ``first`` equals what the owners computed from their copy of ``h``.
             first = _tail_start(h)
             tail = (jnp.arange(num_tokens, dtype=jnp.int32) > first)[
-                None, :, None, None
+                None, None, :, None
             ]
-            raw = jnp.where(tail, jax.lax.dynamic_slice_in_dim(raw, first, 1, 1), raw)
+            raw = jnp.where(tail, jax.lax.dynamic_slice_in_dim(raw, first, 1, 2), raw)
             scale = jnp.where(
-                tail, jax.lax.dynamic_slice_in_dim(scale, first, 1, 1), scale
+                tail, jax.lax.dynamic_slice_in_dim(scale, first, 1, 2), scale
             )
-        # [source rank, T, heads, ...] -> [T, source rank * heads, ...]: the
-        # head shard order of the host exchange.
-        raw = jnp.transpose(raw, (1, 0, 2, 3)).reshape(num_tokens, cols, dim)
-        scale = jnp.transpose(scale, (1, 0, 2, 3)).reshape(num_tokens, cols, blocks)
+        # [owner rank, head, T, ...] -> [T, owner rank * heads, ...]: the head
+        # shard order of the host exchange.
+        raw = jnp.transpose(raw, (2, 0, 1, 3)).reshape(num_tokens, cols, dim)
+        scale = jnp.transpose(scale, (2, 0, 1, 3)).reshape(num_tokens, cols, blocks)
         return dequant(raw, scale, block_size)
 
     def lookup(h: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:
