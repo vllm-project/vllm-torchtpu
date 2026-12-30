@@ -8894,9 +8894,12 @@ class TPUModelRunner(GPUModelRunner):
         produce so the real call is a cache hit. Shared sync + async.
 
         Both verify sub-branches are distinct ``dynamic=False`` graphs, so warm
-        each: greedy (``do_sampling=False`` ->
-        ``_greedy_rejection_sample_from_argmax`` with prelude
-        ``spec_verify_argmax.spec_bonus_and_target_argmax``, plus the dense
+        each: greedy (``do_sampling=False`` -> prelude
+        ``spec_verify_argmax.spec_bonus_and_target_argmax`` plus
+        ``_greedy_rejection_sample_from_argmax`` — the latter is skipped here
+        when ``self._greedy_head_owner is not None`` because
+        ``_precompile_top_token_verify_sweep`` warms it via
+        ``spec_verify_argmax.warmup_greedy_verify_from_argmax`` — plus the dense
         greedy fallback ``_greedy_rejection_sample_with_segment`` used when
         grammar or chunk processors require dense logits) and non-greedy
         (``do_sampling=True`` -> ``_random_rejection_sample_with_segment``,
