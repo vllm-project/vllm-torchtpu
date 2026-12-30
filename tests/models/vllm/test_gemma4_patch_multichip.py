@@ -44,8 +44,10 @@ HEAD_DIM = 32
 INTERMEDIATE = 512
 NUM_LAYERS = 2
 # 1024 // 8 == 128 == dense_sequence_parallel.MIN_TOKENS_PER_RANK (SP branch);
-# 64 < 1024 takes the small-bucket upstream all-reduce branch.
+# 256 in [256, 1024) takes the single-shot hierarchical RS + AG decode branch;
+# 64 < 256 takes the small-bucket upstream all-reduce branch.
 SP_TOKENS = 1024
+ONESHOT_TOKENS = 256
 AR_TOKENS = 64
 # Under the per-PR multichip lane's pytest --timeout=600.
 LAUNCH_TIMEOUT_SECONDS = 480
@@ -229,6 +231,10 @@ def _check(rank: int) -> dict:
             dtype=torch.bfloat16, device="tpu"
         )
         pos_sp = torch.arange(SP_TOKENS, dtype=torch.int32, device="tpu")
+        x_oneshot = (torch.randn(ONESHOT_TOKENS, HIDDEN, generator=gen) * 0.5).to(
+            dtype=torch.bfloat16, device="tpu"
+        )
+        pos_oneshot = torch.arange(ONESHOT_TOKENS, dtype=torch.int32, device="tpu")
         x_ar = (torch.randn(AR_TOKENS, HIDDEN, generator=gen) * 0.5).to(
             dtype=torch.bfloat16, device="tpu"
         )
@@ -337,69 +343,85 @@ def _check(rank: int) -> dict:
                     gemma4_patch._layer_state(layer).streaming_collectives is not None
                     for layer in layers
                 )
+                has_oneshot = all(
+                    gemma4_patch._layer_state(layer).oneshot_collectives is not None
+                    for layer in layers
+                )
                 out[f"hier_{wire_mode}/has_collectives"] = has_collectives
+                out[f"hier_{wire_mode}/has_oneshot"] = has_oneshot
                 out[f"hier_{wire_mode}/placement_recorded"] = bool(
                     ep_mesh.ep_device_placement_key()
                 )
-                for how in ("eager", "compiled"):
-                    try:
-                        if how == "eager":
-                            got = run_patched(pos_sp, x_sp).cpu().float()
-                            want = run_upstream(pos_sp, x_sp).cpu().float()
-                            fused_ops: list[str] = []
-                        else:
-                            fused_ops = []
-                            tpu_backend = torch._dynamo.lookup_backend("tpu")
-
-                            def _capture_tpu(
-                                gm,
-                                example_inputs,
-                                _seen=fused_ops,
-                                _backend=tpu_backend,
-                            ):
-                                _seen.extend(
-                                    str(n.target)
-                                    for n in gm.graph.nodes
-                                    if "dense_sp_rs_" in str(n.target)
-                                )
-                                return _backend(gm, example_inputs)
-
-                            torch._dynamo.reset()
-                            with torch.no_grad(), shape_variants.warmup():
-                                fn_patched = torch.compile(
-                                    run_patched,
-                                    backend=_capture_tpu,
-                                    fullgraph=True,
-                                    dynamic=False,
-                                )
-                                got = fn_patched(pos_sp, x_sp).cpu().float()
-                            torch._dynamo.reset()
-                            with torch.no_grad():
-                                fn_upstream = torch.compile(
-                                    run_upstream,
-                                    backend="tpu",
-                                    fullgraph=True,
-                                    dynamic=False,
-                                )
-                                want = fn_upstream(pos_sp, x_sp).cpu().float()
-                        diff = (got - want).abs()
-                        cos = float(
-                            torch.nn.functional.cosine_similarity(
-                                got.reshape(1, -1), want.reshape(1, -1)
-                            ).item()
+                for bucket, pos_b, x_b in (
+                    ("stream", pos_sp, x_sp),
+                    ("oneshot", pos_oneshot, x_oneshot),
+                ):
+                    for how in ("eager", "compiled"):
+                        key = (
+                            f"hier_{wire_mode}/{how}"
+                            if bucket == "stream"
+                            else f"hier_{wire_mode}/{bucket}/{how}"
                         )
-                        out[f"hier_{wire_mode}/{how}"] = {
-                            "shape": list(got.shape),
-                            "max_abs_err": float(diff.max()),
-                            "mean_abs_err": float(diff.mean()),
-                            "ref_max_abs": float(want.abs().max()),
-                            "cosine_sim": cos,
-                            "checksum": float(got.sum()),
-                            "fused_ops": fused_ops,
-                        }
-                    except Exception as exc:  # noqa: BLE001 - reported to the parent
-                        traceback.print_exc()
-                        out[f"hier_{wire_mode}/{how}/error"] = repr(exc)
+                        try:
+                            if how == "eager":
+                                with shape_variants.warmup():
+                                    got = run_patched(pos_b, x_b).cpu().float()
+                                want = run_upstream(pos_b, x_b).cpu().float()
+                                fused_ops: list[str] = []
+                            else:
+                                fused_ops = []
+                                tpu_backend = torch._dynamo.lookup_backend("tpu")
+
+                                def _capture_tpu(
+                                    gm,
+                                    example_inputs,
+                                    _seen=fused_ops,
+                                    _backend=tpu_backend,
+                                ):
+                                    _seen.extend(
+                                        str(n.target)
+                                        for n in gm.graph.nodes
+                                        if "dense_sp_rs_" in str(n.target)
+                                        or "dense_sp_oneshot_" in str(n.target)
+                                    )
+                                    return _backend(gm, example_inputs)
+
+                                torch._dynamo.reset()
+                                with torch.no_grad(), shape_variants.warmup():
+                                    fn_patched = torch.compile(
+                                        run_patched,
+                                        backend=_capture_tpu,
+                                        fullgraph=True,
+                                        dynamic=False,
+                                    )
+                                    got = fn_patched(pos_b, x_b).cpu().float()
+                                torch._dynamo.reset()
+                                with torch.no_grad():
+                                    fn_upstream = torch.compile(
+                                        run_upstream,
+                                        backend="tpu",
+                                        fullgraph=True,
+                                        dynamic=False,
+                                    )
+                                    want = fn_upstream(pos_b, x_b).cpu().float()
+                            diff = (got - want).abs()
+                            cos = float(
+                                torch.nn.functional.cosine_similarity(
+                                    got.reshape(1, -1), want.reshape(1, -1)
+                                ).item()
+                            )
+                            out[key] = {
+                                "shape": list(got.shape),
+                                "max_abs_err": float(diff.max()),
+                                "mean_abs_err": float(diff.mean()),
+                                "ref_max_abs": float(want.abs().max()),
+                                "cosine_sim": cos,
+                                "checksum": float(got.sum()),
+                                "fused_ops": fused_ops,
+                            }
+                        except Exception as exc:  # noqa: BLE001 - reported to the parent
+                            traceback.print_exc()
+                            out[f"{key}/error"] = repr(exc)
         return out
 
 
@@ -459,43 +481,79 @@ def test_gemma4_dense_sequence_parallel_on_real_collectives(tmp_path) -> None:
                 r["rank"],
                 wire_mode,
             )
+            assert r["check"][f"hier_{wire_mode}/has_oneshot"], (
+                r["rank"],
+                wire_mode,
+            )
             assert r["check"][f"hier_{wire_mode}/placement_recorded"], (
                 r["rank"],
                 wire_mode,
             )
-        for how in ("eager", "compiled"):
-            checksums = []
-            for r in results:
-                err_key = f"hier_{wire_mode}/{how}/error"
-                assert err_key not in r["check"], (
-                    f"rank={r['rank']} wire={wire_mode} how={how}: "
-                    f"{r['check'][err_key]}"
+        for bucket, expected_tokens, op_substr in (
+            ("stream", SP_TOKENS, "dense_sp_rs_"),
+            ("oneshot", ONESHOT_TOKENS, "dense_sp_oneshot_"),
+        ):
+            for how in ("eager", "compiled"):
+                key = (
+                    f"hier_{wire_mode}/{how}"
+                    if bucket == "stream"
+                    else f"hier_{wire_mode}/{bucket}/{how}"
                 )
-                case = r["check"][f"hier_{wire_mode}/{how}"]
-                assert case["shape"] == [SP_TOKENS, HIDDEN], (
-                    r["rank"],
-                    wire_mode,
-                    case,
-                )
-                if how == "compiled":
-                    # 2 layers -> 2 norm_add_next_norm + 1 norm_add_scale_next_norm
-                    # + 1 norm_add_scale = 4 fused ops with the requested wire dtype.
-                    assert len(case["fused_ops"]) == 4, (r["rank"], wire_mode, case)
-                    assert all(f"_{wire_mode}_" in op for op in case["fused_ops"]), (
+                checksums = []
+                for r in results:
+                    err_key = f"{key}/error"
+                    assert err_key not in r["check"], (
+                        f"rank={r['rank']} wire={wire_mode} bucket={bucket} how={how}: "
+                        f"{r['check'][err_key]}"
+                    )
+                    case = r["check"][key]
+                    assert case["shape"] == [expected_tokens, HIDDEN], (
                         r["rank"],
                         wire_mode,
-                        case["fused_ops"],
+                        bucket,
+                        case,
                     )
-                min_cos = 0.995 if wire_mode == "bf16" else 0.99
-                max_mae = 0.02 if wire_mode == "bf16" else 0.04
-                assert case["cosine_sim"] >= min_cos, (r["rank"], wire_mode, how, case)
-                assert case["mean_abs_err"] <= max_mae * max(
-                    case["ref_max_abs"], 1.0
-                ), (r["rank"], wire_mode, how, case)
-                checksums.append(case["checksum"])
-            assert max(checksums) - min(checksums) <= 1e-2 * max(
-                abs(checksums[0]), 1.0
-            ), (wire_mode, how, checksums)
+                    if how == "compiled":
+                        # 2 layers -> 2 norm_add_next_norm + 1 norm_add_scale_next_norm
+                        # + 1 norm_add_scale = 4 fused ops.
+                        assert len(case["fused_ops"]) == 4, (
+                            r["rank"],
+                            wire_mode,
+                            bucket,
+                            case,
+                        )
+                        assert all(op_substr in op for op in case["fused_ops"]), (
+                            r["rank"],
+                            wire_mode,
+                            bucket,
+                            case["fused_ops"],
+                        )
+                        if bucket == "stream":
+                            assert all(
+                                f"_{wire_mode}_" in op for op in case["fused_ops"]
+                            ), (
+                                r["rank"],
+                                wire_mode,
+                                case["fused_ops"],
+                            )
+                    # Single-shot hops are always lossless bf16.
+                    is_bf16_wire = bucket == "oneshot" or wire_mode == "bf16"
+                    min_cos = 0.995 if is_bf16_wire else 0.99
+                    max_mae = 0.02 if is_bf16_wire else 0.04
+                    assert case["cosine_sim"] >= min_cos, (
+                        r["rank"],
+                        wire_mode,
+                        bucket,
+                        how,
+                        case,
+                    )
+                    assert case["mean_abs_err"] <= max_mae * max(
+                        case["ref_max_abs"], 1.0
+                    ), (r["rank"], wire_mode, bucket, how, case)
+                    checksums.append(case["checksum"])
+                assert max(checksums) - min(checksums) <= 1e-2 * max(
+                    abs(checksums[0]), 1.0
+                ), (wire_mode, bucket, how, checksums)
 
 
 if __name__ == "__main__":
