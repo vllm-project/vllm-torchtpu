@@ -538,6 +538,16 @@ def _select_fp8_indexer_jax(
     )
     valid_requests = (requests >= 0) & (requests < page_table.shape[0])
     lengths = jnp.where(valid_requests, jnp.clip(lengths, 0, width), 0)
+    if prefill_chunk_rows is not None:
+        # Resident K tiles load whole, and tables hold the null page past a
+        # request's pages: its repeated reads serialize. Unused pages past
+        # each request's longest row are spread over distinct pages instead
+        # (their keys score -inf either way).
+        owners = safe_requests[None, :] == jnp.arange(pages.shape[0])[:, None]
+        longest = jnp.where(owners, lengths[None, :], 0).max(axis=1)
+        live = (longest + layout.page_size - 1) // layout.page_size
+        used = jnp.arange(pages.shape[1])[None, :] < live[:, None]
+        pages = jnp.where(used, pages, -1)
     inputs = (q, weights, lengths, candidates, safe_requests)
     inputs = tuple(
         jnp.pad(x, ((0, padded - tokens),) + ((0, 0),) * (x.ndim - 1)) for x in inputs
