@@ -501,6 +501,7 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     from unittest.mock import MagicMock
 
     import torch
+    from vllm.config import ModelConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,
@@ -511,7 +512,7 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     model_dir = str(tmp_path)
 
     def _fake_model_config(self):
-        mc = MagicMock()
+        mc = MagicMock(spec=ModelConfig)
         mc.use_mla = True
         mc.is_hybrid = False
         mc.is_deepseek_mla = True
