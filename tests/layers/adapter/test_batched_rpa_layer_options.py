@@ -23,10 +23,11 @@ from types import SimpleNamespace
 
 import jax.numpy as jnp
 import pytest
+from model_features_test_utils import turn_on
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, model_features
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs
 from vllm_torchtpu.layers.adapter import attention, cp_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -323,6 +324,113 @@ def test_a_model_kernel_module_refuses_the_options_it_would_drop(monkeypatch):
     assert built == []
     assert run() == "stub kernel call"
     assert built == [(4, {"kv_run_pages": None})]
+
+
+def _stub_kernel_module(monkeypatch):
+    """Turn on a model directory's batched RPA kernel module (a stub) for
+    the layers built after this; returns the kernel calls it builds."""
+    module = types.ModuleType("_batched_rpa_kernel_module_stub")
+    built = []
+
+    def build_rpa_func(decode_query_size, **kwargs):
+        built.append((decode_query_size, kwargs))
+        return "stub kernel call"
+
+    module.kernel_options = lambda vllm_config: ()
+    module.build_rpa_func = build_rpa_func
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    turn_on(monkeypatch, batched_rpa_kernel_module=module.__name__)
+    return built
+
+
+@pytest.mark.parametrize(
+    "additional_config",
+    [{TUNED: True}, {SKIP: True}, {TUNED: True, SKIP: True}],
+    ids=["tuned", "skip", "both"],
+)
+def test_a_layer_on_a_model_kernel_module_refuses_the_options_when_built(
+    monkeypatch, additional_config
+):
+    """A layer that runs the batched kernel from a model directory's module
+    refuses the options that module would drop when it is built, before the
+    weights load, naming each key that is on."""
+    _stub_kernel_module(monkeypatch)
+    stub = "_batched_rpa_kernel_module_stub"
+    with pytest.raises(NotImplementedError, match=stub) as e:
+        _layer_under(additional_config)
+    for key in (TUNED, SKIP):
+        assert (f"{key}=true" in str(e.value)) == (key in additional_config)
+    # Without the options, the layer builds with the module.
+    impl = _layer_under({})
+    assert impl._batched_rpa_module == stub
+
+
+@pytest.mark.parametrize(
+    "cls, head_size, dcp, pcp",
+    [
+        (attention.PallasAttentionBackendImpl, 256, 1, 1),
+        (attention.PallasBatchedRPAAttentionBackendImpl, 64, 1, 1),
+        (attention.PallasBatchedRPAAttentionBackendImpl, 256, 1, 2),
+        (attention.PallasBatchedRPAAttentionBackendImpl, 256, 2, 1),
+    ],
+    ids=["default-backend", "head-size-64", "pcp", "dcp"],
+)
+def test_a_layer_on_a_model_kernel_module_that_runs_no_batched_kernel_keeps_them(
+    monkeypatch, cls, head_size, dcp, pcp
+):
+    """A layer that does not run the batched kernel (another entry, the hd64
+    kernel, the PCP streaming kernel or the DCP kernels) keeps the options
+    with a model directory's module, as with the shared package."""
+    _stub_kernel_module(monkeypatch)
+    impl = _layer_under(
+        {TUNED: True, SKIP: True}, head_size=head_size, cls=cls, dcp=dcp, pcp=pcp
+    )
+    assert (impl.tuned_tiles, impl.skip_empty_mixed) == (True, True)
+
+
+def _bound_entry_keywords(monkeypatch, impl):
+    """The keyword arguments `_build_rpa_kernel` binds into the layer's
+    kernel entry."""
+    captured = []
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    def fake_jax_op(_name, wrapped_fn, **_kwargs):
+        captured.append(wrapped_fn)
+        return FakeOp()
+
+    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        attention.PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+    )
+    monkeypatch.setattr(attention.pallas, "jax_op", fake_jax_op)
+    mesh = SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
+    with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
+        impl._build_rpa_kernel(None, None, None)
+    return captured[-1].keywords
+
+
+def test_a_head_size_64_layer_binds_neither_option(monkeypatch):
+    """A head-size-64 layer runs the hd64 kernel, which takes neither
+    option, so its batched entry gets neither, and the entry's backstop
+    refusal for a model directory's module does not fire for it. A layer
+    of another head size gets both."""
+    _stub_kernel_module(monkeypatch)
+    options = {TUNED: True, SKIP: True}
+    hd64 = _layer_under(
+        options, layout="LBNHC", kv_cache_dtype="bfloat16", head_size=64
+    )
+    keywords = _bound_entry_keywords(monkeypatch, hd64)
+    assert "tuned_tiles" not in keywords and "skip_empty_mixed" not in keywords
+    assert keywords["rpa_kernel_module"] == "_batched_rpa_kernel_module_stub"
+    model_features.reset()
+    impl = _layer_under(options)
+    keywords = _bound_entry_keywords(monkeypatch, impl)
+    assert (keywords["tuned_tiles"], keywords["skip_empty_mixed"]) == (True, True)
 
 
 def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
