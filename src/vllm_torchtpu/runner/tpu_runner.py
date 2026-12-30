@@ -46,7 +46,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank
+from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -3473,7 +3473,10 @@ class TPUModelRunner(GPUModelRunner):
             or self.speculative_config.draft_tensor_parallel_size != 1
         ):
             return drafts
-        from vllm.distributed import get_tensor_model_parallel_world_size
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
 
         if get_tensor_model_parallel_world_size() <= 1:
             return drafts
