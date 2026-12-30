@@ -1259,6 +1259,13 @@ def _dcp_kv_rungs(value: str, topk: int, dcp_size: int) -> tuple[int, ...]:
     return tuple(int(r) for r in value.split(",") if r)
 
 
+def _dcp_loop_rows(value: str, topk: int, dcp_size: int) -> int:
+    """TPU_DCP_MLA_LOOP_ROWS -> `sparse_ragged_paged_attention(dcp_loop_rows=)`."""
+    if value == "auto":
+        return sparse_mla_kernel.dcp_share_loop_rows(topk, dcp_size)
+    return int(value)
+
+
 def _dcp_body_levers(value: str) -> tuple[str, ...]:
     """TPU_DCP_MLA_UNCAPPED_BODY -> the uncapped DCP body's lever tuple ("1" =
     `DCP_UNCAPPED_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
@@ -1892,6 +1899,9 @@ def sparse_mla_attention_dcp(
             dcp_gather_skip_dead=envs.TPU_DCP_MLA_GATHER_SKIP_DEAD,
             dcp_kv_rungs=_dcp_kv_rungs(
                 envs.TPU_DCP_MLA_KV_RUNGS, topk_idx.shape[-1], dcp_size
+            ),
+            dcp_loop_rows=_dcp_loop_rows(
+                envs.TPU_DCP_MLA_LOOP_ROWS, topk_idx.shape[-1], dcp_size
             ),
             dcp_gather_dedup=envs.TPU_DCP_MLA_GATHER_DEDUP,
             dcp_gather_dedup_big=envs.TPU_DCP_MLA_GATHER_DEDUP_BIG,

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_GATHER_SKIP_DEAD: int = 4
     TPU_DCP_MLA_KV_RUNGS: str = "auto"
+    TPU_DCP_MLA_LOOP_ROWS: str = "auto"
     TPU_DCP_MLA_GATHER_DEDUP: bool = True
     TPU_DCP_MLA_GATHER_DEDUP_BIG: bool = True
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
@@ -761,6 +762,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # topk / 8 * {1, 2, 4, 8}; else a comma list of ascending multiples of 128.
     # Same outputs bit for bit.
     "TPU_DCP_MLA_KV_RUNGS": lambda: os.getenv("TPU_DCP_MLA_KV_RUNGS", "auto"),
+    # Uncapped DCP sparse MLA: the kv rungs wider than this many rows run the
+    # body's "tok<N>" token loop instead of its unrolled form (code size).
+    # "auto" = `dcp_share_loop_rows` (1280 at DCP 2 and topk 2048, else 0);
+    # "0" = every rung unrolled; else an int. Same outputs bit for bit.
+    "TPU_DCP_MLA_LOOP_ROWS": lambda: os.getenv("TPU_DCP_MLA_LOOP_ROWS", "auto"),
     # Uncapped DCP sparse MLA, with TPU_DCP_MLA_GATHER_SKIP_DEAD: each 16-query
     # group's live KV rows are read from HBM once into SparseCore memory and
     # copied out per query from there (`native_sc_dedup`). Same outputs bit

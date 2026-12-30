@@ -2047,13 +2047,28 @@ MIXED_BODY_MAX_SKIP_TOKENS = 64
 # per-row zeroing on the NOPE words, the byte-transpose unpack, a NOPE-only
 # PV, no forced MXU/VPU dependency and the fix-up only on overflowing steps.
 MIXED_BODY_SMALL_DEFAULT = ("tr", "zu", "pv512", "noinf", "fxskip")
+# "tok<N>" (uncapped DCP body, on the kv rungs wider than `dcp_loop_rows`):
+# a grid step's tokens run as a runtime loop over groups of N tokens, each
+# group software-pipelined as the unrolled body is (token t's softmax beside
+# token t - 1's PV), instead of one straight-line body of all of them. That
+# rung's code is then N tokens long, not the step's, so the narrow rungs keep
+# their unrolled bodies while the kernel stays small. Same arithmetic.
+TOKEN_LOOP_LEVERS = {"tok2": 2, "tok4": 4, "tok8": 8}
 # Body levers of the uncapped DCP body (`dcp_body_levers`,
 # TPU_DCP_MLA_UNCAPPED_BODY): the bitwise-identical `MIXED_BODY_LEVERS` that
 # need neither the capped fix-up nor the in-kernel q rope, on every kv rung,
 # and "lrows": each token's fetch of its gathered tile moves only its live
 # rows (kv_len rounded up to whole rope rows) instead of the step's rung.
-DCP_UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair", "lrows")
-DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "lrows")
+DCP_UNCAPPED_BODY_LEVERS = (
+    "tr",
+    "zu",
+    "pv512",
+    "noinf",
+    "pair",
+    "lrows",
+    *TOKEN_LOOP_LEVERS,
+)
+DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "lrows", "tok4")
 
 
 def dcp_share_kv_rungs(topk: int, dcp_size: int) -> tuple[int, ...]:
@@ -2065,6 +2080,18 @@ def dcp_share_kv_rungs(topk: int, dcp_size: int) -> tuple[int, ...]:
     share = topk // dcp_size
     rungs = (share, share * 5 // 4, share * 3 // 2)
     return tuple(r for r in rungs if r % 128 == 0 and r < topk)
+
+
+def dcp_share_loop_rows(topk: int, dcp_size: int) -> int:
+    """`dcp_loop_rows` with `dcp_share_kv_rungs`: at DCP 2 and topk 2048 the
+    rungs past 5s/4 run the "tok<N>" loop. Each unrolled rung body costs
+    ~0.5K + 7.7 x rows bundles (16 tokens), and above ~33K bundles the kernel
+    ran off its width line, so two unrolled rungs (1152, 1280) fit beside the
+    prologue and the two looped ones. Other sizes were not measured: 0 (no
+    loop rungs)."""
+    if dcp_size != 2 or topk != 2048:
+        return 0
+    return topk // dcp_size * 5 // 4
 
 
 # TPU_DCP_MLA_SEND_LAYOUT: the decode kernel writes the DCP merge's packed
@@ -2219,6 +2246,7 @@ def _attention_kernel(
     fault: str | None = None,
     row_widths: tuple[int, ...] = (),
     kv_rung_rows: tuple[int, ...] = (),
+    loop_rows: int = 0,
     send_world: int = 0,
     out_row_offset: int = 0,
     out_in: bool = False,
@@ -2448,6 +2476,7 @@ def _attention_kernel(
         "quad",
         "lrows",
         *DECODE_STEP_LEVERS,
+        *TOKEN_LOOP_LEVERS,
     }, body_levers
     assert not ("quad" in body_levers and "pair" in body_levers)
     q128 = "q128" in body_levers
@@ -4176,13 +4205,31 @@ def _attention_kernel(
                 return run_quad(rows, levers)
             if "xqk" in levers:
                 return run_steps_xqk(rows, levers)
+            n = next(
+                (TOKEN_LOOP_LEVERS[v] for v in levers if v in TOKEN_LOOP_LEVERS), 0
+            )
+            # A step whose token count N does not divide keeps the unrolled body.
+            if 0 < n < batch_size and batch_size % n == 0:
+
+                def run_group(g, carry):
+                    run_tokens(g * n, n, rows, levers)
+                    return carry
+
+                lax.fori_loop(0, batch_size // n, run_group, 0)
+                return
+            run_tokens(0, batch_size, rows, levers)
+
+        def run_tokens(first, count, rows, levers):
+            """Tokens [first, first + count) of the step, token t's softmax
+            beside token t - 1's PV; `first` may be traced."""
             prev_p = None
             prev_bkv = None
             prev_l_sum = None
             prev_m = None
             prev_out = None
 
-            for batch_idx in range(batch_size):
+            for k in range(count):
+                batch_idx = first + k
                 kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
                 bkv = load_bkv(bi_sem_idx, batch_idx, rows, levers)
                 bq = load_bq(bi_sem_idx, batch_idx)
@@ -4215,8 +4262,8 @@ def _attention_kernel(
 
             # end of pipelining loop
             out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum, levers)
-            store_out(bo_sem_idx, batch_size - 1, out)
-            write_blse(batch_size - 1, prev_m, prev_l_sum)
+            store_out(bo_sem_idx, first + count - 1, out)
+            write_blse(first + count - 1, prev_m, prev_l_sum)
 
         if group_tab_ref is not None:
             # Live groups (DCP mixed buckets): the step's live atom blocks size
@@ -4272,8 +4319,13 @@ def _attention_kernel(
                 lo = 0
                 for i, rung in enumerate(kv_rungs):
                     hi_ok = True if i == len(kv_rungs) - 1 else batch_max_kv_len <= rung
+                    rung_levers = tuple(
+                        v
+                        for v in body_levers
+                        if 0 < loop_rows < rung or v not in TOKEN_LOOP_LEVERS
+                    )
                     pl.when((batch_max_kv_len > lo) & hi_ok)(
-                        functools.partial(run_steps, rung, tuple(body_levers))
+                        functools.partial(run_steps, rung, rung_levers)
                     )
                     lo = rung
         elif row_widths:
@@ -4524,6 +4576,7 @@ def prepare_outputs(
         "sparsecore_gather_skip_dead",
         "dcp_gather_skip_dead",
         "dcp_kv_rungs",
+        "dcp_loop_rows",
         "dcp_gather_dedup",
         "dcp_gather_dedup_big",
         "small_chunk_tokens",
@@ -4592,6 +4645,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
+    dcp_loop_rows: int = 0,
     dcp_gather_dedup: bool = False,
     dcp_gather_dedup_big: bool = True,
     small_chunk_tokens: int = 16,
@@ -4707,6 +4761,9 @@ def sparse_ragged_paged_attention(
         topk / 8 * {1, 2, 4, 8}. A grid step fetches and attends the smallest
         rung covering its tokens' longest kv_len; rows past kv_len are masked
         either way, so outputs are unchanged. Empty = the default ladder.
+      dcp_loop_rows: TPU_DCP_MLA_LOOP_ROWS. With a "tok<N>" body lever, the
+        kv rungs wider than this run the token loop (`TOKEN_LOOP_LEVERS`);
+        0 = every rung unrolled.
       dcp_gather_dedup: With `dcp_gather_skip_dead` on packed-rope chunks:
         each 16-query group's live rows are read from HBM once, into
         SparseCore memory, and copied out per query from there
@@ -4817,9 +4874,9 @@ def sparse_ragged_paged_attention(
         the attention body's levers on every kv rung (`DCP_UNCAPPED_BODY_LEVERS`,
         see `MIXED_BODY_LEVERS`): the NOPE words zeroed past kv_len in place of
         the fp8 tile mask, their byte-transpose unpack, a NOPE-only PV, no
-        forced MXU/VPU dependency, two tokens per softmax, and each token's
-        KV fetch cut to its live rows ("lrows"). Bit for bit the plain body's
-        output.
+        forced MXU/VPU dependency, two tokens per softmax, each token's
+        KV fetch cut to its live rows ("lrows") and the wide rungs' token loop
+        ("tok4", with `dcp_loop_rows`). Bit for bit the plain body's output.
       send_world: TPU_DCP_MLA_SEND_LAYOUT. With `lse_in_kernel` taking effect
         (lane-dense lse, one chunk) and split q, on `send_layout_supported`
         geometry: the kernel writes the DCP merge's packed real-rows send
@@ -5122,6 +5179,12 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in dcp_body_levers and "pv512" not in dcp_body_levers:
         raise ValueError("dcp_body_levers: 'zu' needs 'pv512'")
+    token_loops = set(dcp_body_levers) & set(TOKEN_LOOP_LEVERS)
+    if len(token_loops) > 1 or (token_loops and "pair" in dcp_body_levers):
+        raise ValueError(
+            f"dcp_body_levers: one tok<N> lever at most, and not with 'pair' "
+            f"(got {dcp_body_levers})"
+        )
     if dcp_kv_rungs and (
         list(dcp_kv_rungs) != sorted(set(dcp_kv_rungs))
         or any(r % 128 or not 0 < r < topk for r in dcp_kv_rungs)
@@ -5507,6 +5570,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_skip_dead=skip_dead,
             dcp_gather_skip_dead=dcp_gather_skip_dead,
             dcp_kv_rungs=dcp_kv_rungs,
+            dcp_loop_rows=dcp_loop_rows,
             dedup_plan=dedup_plan,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
@@ -5881,6 +5945,7 @@ def sparse_attention_chunk(
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
+    dcp_loop_rows: int = 0,
     dedup_plan: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
@@ -6389,6 +6454,7 @@ def sparse_attention_chunk(
                 if is_dcp_mode and capped_windows is None and live_views is None
                 else ()
             ),
+            loop_rows=dcp_loop_rows,
             send_world=send_world,
             out_row_offset=out_offset,
             out_in=out_carried is not None,

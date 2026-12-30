@@ -86,7 +86,15 @@ def pack_gathered_rope(rope_words):
     return packed.reshape(tokens, TOPK // 8, 128)
 
 
-def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False, kv_rungs=()):
+def attend(
+    chunk,
+    levers,
+    kv_lens=KV_LENS,
+    seed=0,
+    packed_gather=False,
+    kv_rungs=(),
+    loop_rows=0,
+):
     tokens = kv_lens.shape[0]
     rng = np.random.default_rng(seed + 1)
     q = jnp.asarray(rng.standard_normal((tokens, HEADS, NOPE)) * 0.5, jnp.bfloat16)
@@ -119,6 +127,7 @@ def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False, kv_rungs
             row_levers=levers,
             packed_gather=packed_gather,
             dcp_kv_rungs=kv_rungs,
+            dcp_loop_rows=loop_rows,
             pre_gathered=(nope, rope, None),
         )
 
@@ -141,7 +150,10 @@ def interpret_on_cpu(monkeypatch):
 
 LEVER_SETS = {
     "default": sparse_mla.DCP_UNCAPPED_BODY_DEFAULT,
-    "default_pair": sparse_mla.DCP_UNCAPPED_BODY_DEFAULT + ("pair",),
+    "default_pair": tuple(
+        v for v in sparse_mla.DCP_UNCAPPED_BODY_DEFAULT if v != "tok4"
+    )
+    + ("pair",),
     # The rung-wide fetch: rows past kv_len reach VMEM as gathered (NaN here).
     "no_lrows": tuple(v for v in sparse_mla.DCP_UNCAPPED_BODY_DEFAULT if v != "lrows"),
 }
@@ -201,9 +213,53 @@ def test_dcp_kv_rungs_attend_bit_identically(interpret_on_cpu, kv_rungs):
         np.testing.assert_array_equal(lse1, lse0)
 
 
+@pytest.mark.parametrize(
+    "kv_rungs, loop_rows",
+    [((1152, 1280, 1536), 1280), ((512, 1024, 1536), 512), ((), 128)],
+)
+def test_dcp_token_loop_rungs_attend_bit_identically(
+    interpret_on_cpu, kv_rungs, loop_rows
+):
+    """The token loop ("tok4") on the rungs wider than `dcp_loop_rows` (every
+    rung the steps reach, all-empty and partly empty steps included) gives
+    the unrolled body's output and lse bit for bit."""
+    chunk = gathered_chunk(seed=20261230)
+    out0, lse0 = attend(chunk, ())
+    out1, lse1 = attend(
+        chunk, LEVER_SETS["default"], kv_rungs=kv_rungs, loop_rows=loop_rows
+    )
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
+
+
+def test_dcp_token_loop_rungs_packed_rope_rows(interpret_on_cpu):
+    """The token loop on the packed rope gather (eight keys per row, 64-row
+    lrows fetches, `expand_packed_rope`), as served: the auto ladder's loop
+    rungs give the plain body's output and lse bit for bit."""
+    nope, rope = gathered_chunk(seed=20261231)
+    out0, lse0 = attend((nope, rope), ())
+    out1, lse1 = attend(
+        (nope, pack_gathered_rope(rope)),
+        LEVER_SETS["default"],
+        packed_gather=True,
+        kv_rungs=sparse_mla.dcp_share_kv_rungs(TOPK, 2),
+        loop_rows=sparse_mla.dcp_share_loop_rows(TOPK, 2),
+    )
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
+
+
 def test_dcp_share_kv_rungs():
     """TPU_DCP_MLA_KV_RUNGS=auto: the rank-share ladder at DCP 2 only."""
     assert sparse_mla.dcp_share_kv_rungs(2048, 2) == (1024, 1280, 1536)
     assert sparse_mla.dcp_share_kv_rungs(512, 2) == (256, 384)
     assert sparse_mla.dcp_share_kv_rungs(2048, 4) == ()
     assert sparse_mla.dcp_share_kv_rungs(2048, 8) == ()
+
+
+def test_dcp_share_loop_rows():
+    """TPU_DCP_MLA_LOOP_ROWS=auto: the rungs past 5s/4 loop at DCP 2, topk 2048."""
+    assert sparse_mla.dcp_share_loop_rows(2048, 2) == 1280
+    assert sparse_mla.dcp_share_loop_rows(1024, 2) == 0
+    assert sparse_mla.dcp_share_loop_rows(4096, 2) == 0
+    assert sparse_mla.dcp_share_loop_rows(2048, 4) == 0
