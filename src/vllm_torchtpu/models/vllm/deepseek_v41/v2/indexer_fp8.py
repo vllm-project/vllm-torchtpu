@@ -15,6 +15,7 @@ from vllm_torchtpu.kernels.deepseek_v41 import (
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
+    publication,
     streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
@@ -589,6 +590,15 @@ def _select_fp8_indexer_jax(
         and chunk_rows is not None
         and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
     )
+    # Publishing layers that select with the streaming top-k publish from the
+    # scorer's block maxima instead of reducing the scores again.
+    publish_maxima = (
+        publish_rows
+        and stream_select
+        and not block_select
+        and 1 < block_size <= PAGE_RECORDS
+        and PAGE_RECORDS % block_size == 0
+    )
     # Streamed top-k, the block-max publication and block top-k over the
     # scorer's block maxima read no score past a row's length, so tiles past
     # each query tile's longest row need no -inf fill.
@@ -598,7 +608,7 @@ def _select_fp8_indexer_jax(
     def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
         """Scores of `rows` queries from `start`; decode tiles share the inputs.
 
-        `maxima` also returns the scores' block maxima for block top-k.
+        `maxima` also returns the scores' block maxima, of `select_block` keys.
         """
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
@@ -697,6 +707,12 @@ def _select_fp8_indexer_jax(
                 maxima=maxima,
                 scheduling_group_id=group,
             )
+        block_scores = None
+        if publish_maxima:
+            scores, maxima = scores
+            block_scores = publication.visible_block_scores(
+                maxima, row_lengths, block_size=block_size
+            )
         selected = select_topk(
             scores, valid_lengths=row_lengths, scheduling_group_id=group
         )
@@ -707,6 +723,7 @@ def _select_fp8_indexer_jax(
                 candidates.shape[1],
                 block_size,
                 unordered,
+                block_scores=block_scores,
                 scheduling_group_id=group,
             )
         return selected
@@ -732,7 +749,12 @@ def _select_fp8_indexer_jax(
         padded // chunk_rows,
         lambda tile: tile * chunk_rows,
         lambda start, group: score(
-            start, chunk_rows, inputs, pipelined=True, group=group, maxima=block_select
+            start,
+            chunk_rows,
+            inputs,
+            pipelined=True,
+            group=group,
+            maxima=block_select or publish_maxima,
         ),
         select,
         write,
