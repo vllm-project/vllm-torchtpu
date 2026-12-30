@@ -71,7 +71,8 @@ def test_large_steps_use_large_chunks(monkeypatch, tokens):
     monkeypatch.delenv(ENV, raising=False)
 
     assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {
-        "gather_and_attention_chunk_size": 256
+        "gather_and_attention_chunk_size": 256,
+        "skip_dead_gather_atoms": True,
     }
 
 
@@ -82,8 +83,11 @@ def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
     assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {}
 
 
-@pytest.mark.parametrize("tokens", [32, 8192])
-def test_chunk_env_wins(monkeypatch, tokens):
+@pytest.mark.parametrize(
+    "tokens, kwargs", [(32, {}), (8192, {"skip_dead_gather_atoms": True})]
+)
+def test_chunk_env_wins(monkeypatch, tokens, kwargs):
+    # The env sets the chunk; large steps still skip gathering dead atoms.
     monkeypatch.setenv(ENV, "64")
 
-    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {}
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == kwargs

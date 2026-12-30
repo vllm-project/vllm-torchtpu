@@ -876,6 +876,7 @@ def _nope_ring_kernel(
     idx_sem: Any,  # DMA[ring_slots]
     live_vmem_ref: Any = None,
     live_sem_ref: Any = None,
+    alive_ref: Any = None,  # i32[ring_slots] SMEM, with `skip_dead_atoms`
     core_axis_name: str,
     subcore_axis_name: str,
     num_owners: int,
@@ -883,6 +884,7 @@ def _nope_ring_kernel(
     atom_rows: int,
     ring_slots: int,
     live: bool,
+    skip_dead_atoms: bool,
 ):
     """NoPE-only gather served by a `ring_slots`-deep DMA ring per owner.
 
@@ -892,7 +894,8 @@ def _nope_ring_kernel(
     and one contiguous DMA writes them back. Index loads run `ring_slots`
     atoms ahead and gathers `ring_slots - 1` atoms ahead of the write-back.
     The loop is unrolled by `ring_slots`, so every slot, semaphore and buffer
-    index is static.
+    index is static. With `skip_dead_atoms`, an atom whose first index is
+    negative is neither gathered nor written back.
     """
     live_hbm_ref, out_hbm_ref = io_refs if live else (None, *io_refs)
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
@@ -929,6 +932,22 @@ def _nope_ring_kernel(
             buf.at[slot], out_hbm_ref.at[rows(j)], write_sem.at[slot]
         )
 
+    def start_gather(slot):
+        """Starts the gather of the atom whose indices just landed in `slot`."""
+        if not skip_dead_atoms:
+            gather(slot).start()
+            return
+        alive = (idx_slot(slot)[pl.ds(0, NUM_LANES)][0] >= 0).astype(jnp.int32)
+        alive_ref[slot] = alive
+        pl.when(alive != 0)(lambda: gather(slot).start())
+
+    def when_alive(slot, cond=None):
+        """`pl.when(cond)`, further gated on `slot`'s atom being alive."""
+        if skip_dead_atoms:
+            alive = alive_ref[slot] != 0
+            cond = alive if cond is None else cond & alive
+        return (lambda f: f()) if cond is None else pl.when(cond)
+
     @pl.when(n > 0)
     def _run():
         for slot in range(ring_slots):
@@ -938,7 +957,7 @@ def _nope_ring_kernel(
             @pl.when(slot < n)
             def _(slot=slot):
                 load_idx(jnp.int32(slot), slot).wait()
-                gather(slot).start()
+                start_gather(slot)
 
         def group(g, carry):
             for slot in range(ring_slots):
@@ -947,19 +966,22 @@ def _nope_ring_kernel(
 
                 @pl.when(j < n)
                 def _step(j=j, slot=slot, prev=prev):
-                    gather(slot).wait()
-                    write(j, slot).start()
+                    @when_alive(slot)
+                    def _():
+                        gather(slot).wait()
+                        write(j, slot).start()
+
                     # Slot `slot`'s indices are consumed: load atom j + S's.
                     pl.when(j + ring_slots < n)(
                         lambda: load_idx(j + ring_slots, slot).start()
                     )
                     # Atom j-1's slot is refilled next: its write-back must be done.
-                    pl.when(j >= 1)(lambda: write(j - 1, prev).wait())
+                    when_alive(prev, j >= 1)(lambda: write(j - 1, prev).wait())
 
                     @pl.when(j + ring_slots - 1 < n)
                     def _():
                         load_idx(j + ring_slots - 1, prev).wait()
-                        gather(prev).start()
+                        start_gather(prev)
 
             return carry
 
@@ -968,12 +990,15 @@ def _nope_ring_kernel(
         lax.fori_loop(0, groups, group, 0)
         last = n - 1
         for slot in range(ring_slots):
-            pl.when(jnp.bitwise_and(last, ring_slots - 1) == slot)(
+            when_alive(slot, jnp.bitwise_and(last, ring_slots - 1) == slot)(
                 lambda slot=slot: write(last, slot).wait()
             )
 
 
-@functools.partial(jax.jit, static_argnames=("out_size", "atom_rows", "ring_slots"))
+@functools.partial(
+    jax.jit,
+    static_argnames=("out_size", "atom_rows", "ring_slots", "skip_dead_atoms"),
+)
 def dsa_gather_native_sc_nope_ring(
     nope_cache: jax.Array,
     indices: jax.Array,
@@ -982,6 +1007,7 @@ def dsa_gather_native_sc_nope_ring(
     atom_rows: int = 2 * OCCURRENCES_PER_ATOM,
     ring_slots: int = 4,
     num_live_indices: jax.Array | None = None,
+    skip_dead_atoms: bool = False,
 ) -> jax.Array:
     """``dsa_gather_native_sc_nope`` served by a per-owner DMA ring.
 
@@ -989,7 +1015,9 @@ def dsa_gather_native_sc_nope_ring(
     ``num_live_indices`` (traced) only the atoms (runs of ``atom_rows`` output
     rows) covering the first ``num_live_indices`` rows are written. Each atom
     is one indirect DMA; larger atoms amortize its fixed cost (128-row atoms
-    measured ~20% faster than 64 at GLM-5.3's 2176-wide rows).
+    measured ~20% faster than 64 at GLM-5.3's 2176-wide rows). With
+    ``skip_dead_atoms``, an atom whose first index is negative is skipped and
+    its output rows are left unwritten.
     """
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:
         raise ValueError("native-SC NOPE must be explicit uint32[...,128]")
@@ -1046,6 +1074,8 @@ def dsa_gather_native_sc_nope_ring(
         operands.append(jnp.full((2 * NUM_LANES,), live_atoms, jnp.int32))
         scratch_types["live_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
         scratch_types["live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
+    if skip_dead_atoms:
+        scratch_types["alive_ref"] = pltpu.SMEM((ring_slots,), jnp.int32)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
@@ -1061,6 +1091,7 @@ def dsa_gather_native_sc_nope_ring(
         atom_rows=atom_rows,
         ring_slots=ring_slots,
         live=live,
+        skip_dead_atoms=skip_dead_atoms,
     )
     return core_map_helper.kernel(
         body,
@@ -1074,6 +1105,6 @@ def dsa_gather_native_sc_nope_ring(
         mesh=mesh,
         name=(
             f"sc_native_sc_gather_nope_t{atom_rows}_ring{ring_slots}"
-            f"{'_live' if live else ''}"
+            f"{'_live' if live else ''}{'_skip' if skip_dead_atoms else ''}"
         ),
     )(*operands)

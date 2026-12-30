@@ -140,9 +140,16 @@ def _seq_inputs(chunk):
 
 @pytest.mark.parametrize("chunk", CHUNKS)
 @pytest.mark.parametrize(
-    "ring_slots,gather", [(4, "sc_native_sc_gather_nope_t128_ring4"), (0, "_pipe")]
+    "ring_slots,skip,gather",
+    [
+        (4, False, 'sc_native_sc_gather_nope_t128_ring4_live"'),
+        (4, True, "sc_native_sc_gather_nope_t128_ring4_live_skip"),
+        (0, True, "_pipe"),
+    ],
 )
-def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk, ring_slots, gather):
+def test_nope_only_sparse_attention_lowers_for_every_bucket(
+    chunk, ring_slots, skip, gather
+):
     def attend(q, nope, topk, pages, cu_q_lens, distribution):
         return sparse_kernel.sparse_ragged_paged_attention(
             q,
@@ -156,6 +163,7 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk, ring_slots, g
             cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
             gather_and_attention_chunk_size=chunk,
             sparsecore_gather_ring_slots=ring_slots,
+            skip_dead_gather_atoms=skip,
         )
 
     mlir = _export(attend, *_seq_inputs(chunk))
@@ -164,7 +172,8 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(chunk, ring_slots, g
 
 
 @pytest.mark.parametrize("out_size,atom_rows", [(16 * GLM_TOPK, 128), (192, 64)])
-def test_nope_ring_gather_lowers(out_size, atom_rows):
+@pytest.mark.parametrize("skip", [False, True])
+def test_nope_ring_gather_lowers(out_size, atom_rows, skip):
     def gather(nope, indices, num_live):
         return native_sc_gather.dsa_gather_native_sc_nope_ring(
             nope,
@@ -172,12 +181,14 @@ def test_nope_ring_gather_lowers(out_size, atom_rows):
             out_size=out_size,
             atom_rows=atom_rows,
             num_live_indices=num_live,
+            skip_dead_atoms=skip,
         )
 
     idx = jax.ShapeDtypeStruct((out_size,), jnp.int32)
     live = jax.ShapeDtypeStruct((), jnp.int32)
     mlir = _export(gather, _nope_cache(), idx, live)
-    assert f"sc_native_sc_gather_nope_t{atom_rows}_ring4_live" in mlir
+    name = f"sc_native_sc_gather_nope_t{atom_rows}_ring4_live"
+    assert (name + ("_skip" if skip else '"')) in mlir
     assert "AllocateBuffer" not in mlir
 
 

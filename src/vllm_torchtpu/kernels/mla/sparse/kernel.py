@@ -124,6 +124,7 @@ def _capped_window_indices_kernel(
     page_size: int,
     pages_per_seq: int,
     total_num_pages: int,
+    dead_atom_rows: int,
 ):
     """Translates logical top-k slots to physical memory rows for one tile.
 
@@ -176,7 +177,14 @@ def _capped_window_indices_kernel(
     token_offset = jnp.where(is_padding, scattered_offset, token_offset)
 
     # 4. Write physical row (page * page_size + offset) straight into output layout.
-    out_ref[...] = page * page_size + token_offset
+    physical = page * page_size + token_offset
+    if dead_atom_rows:
+        # Runs of `dead_atom_rows` slots wholly at or past the row's live count
+        # hold only padding: mark them -1 for the gather to skip.
+        kv_len = jnp.sum((~is_padding).astype(jnp.int32), axis=1, keepdims=True)
+        atom_start = col // dead_atom_rows * dead_atom_rows
+        physical = jnp.where(atom_start < kv_len, physical, -1)
+    out_ref[...] = physical
 
 
 def prepare_capped_window_indices(
@@ -190,6 +198,7 @@ def prepare_capped_window_indices(
     page_size: int,
     total_num_pages: int,
     block_tokens: int | None = None,
+    dead_atom_rows: int = 0,
 ) -> jax.Array:
     """Launches the TPU kernel to translate logical slots to physical rows.
 
@@ -209,6 +218,9 @@ def prepare_capped_window_indices(
         page_size: Tokens per physical page (e.g. 256).
         total_num_pages: Total physical cache pages allocated.
         block_tokens: Token sub-tile size inside each chunk (e.g. 16 or 32).
+        dead_atom_rows: If nonzero (one window only), runs of this many slots
+          wholly at or past a token's live-slot count are written as -1, which
+          the NoPE ring gather skips (`skip_dead_atoms`).
 
     Returns:
         Array of shape [num_chunks * num_windows * chunk_size, topk_cap]
@@ -228,6 +240,11 @@ def prepare_capped_window_indices(
             f"block_tokens ({block_tokens}) must divide chunk_size ({chunk_size})"
         )
     num_windows = topk // topk_cap
+    if dead_atom_rows and (num_windows != 1 or topk % dead_atom_rows):
+        raise ValueError(
+            f"dead_atom_rows ({dead_atom_rows}) needs one window whose width "
+            f"({topk_cap}) it divides"
+        )
     num_chunks = num_tokens // chunk_size
     blocks_per_chunk = chunk_size // block_tokens
     max_num_seqs = cu_q_lens.shape[0] - 1
@@ -259,6 +276,7 @@ def prepare_capped_window_indices(
         page_size=page_size,
         pages_per_seq=pages_per_seq,
         total_num_pages=total_num_pages,
+        dead_atom_rows=dead_atom_rows,
     )
     return pl.pallas_call(
         kernel,
@@ -1092,6 +1110,7 @@ def prepare_outputs(
         "live_gather_all_chunks",
         "topk_cap",
         "lse_lane_dense",
+        "skip_dead_gather_atoms",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1128,6 +1147,7 @@ def sparse_ragged_paged_attention(
     topk_cap: int | None = None,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
+    skip_dead_gather_atoms: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1202,6 +1222,11 @@ def sparse_ragged_paged_attention(
       lse_lane_dense: With `return_lse`, carry the log-sum-exp as f32[tokens,
         heads] through the kernel instead of f32[tokens, heads, 1] (lane-padded
         tiles). Same values.
+      skip_dead_gather_atoms: NoPE ring gather only (ignored otherwise): skip
+        gather atoms wholly past a token's live top-k count instead of
+        gathering their "-1" padding, which the attention zeroes and masks.
+        Same output; pays off when rows hold far fewer than `topk` live
+        entries (early prefill positions).
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1346,6 +1371,7 @@ def sparse_ragged_paged_attention(
     )
     window_indices_all = None
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
+    dead_atom_rows = 0
     if window_prep:
         assert topk_cap is not None
         chunk_window_rows = topk // topk_cap * uniform_chunk
@@ -1376,12 +1402,22 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
         )
     else:
+        nope_ring = (
+            skip_dead_gather_atoms
+            and nope_only
+            and topk_cap is None
+            and sparsecore_gather_ring_slots > 0
+            and page_indices is not None
+            and topk % NOPE_RING_ATOM_ROWS == 0
+        )
+        dead_atom_rows = NOPE_RING_ATOM_ROWS if nope_ring else 0
         kv_lens, physical_indices = prepare_gather_indices(
             topk_indices,
             page_indices,
             cu_q_lens,
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
+            dead_atom_rows=dead_atom_rows,
         )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -1437,6 +1473,7 @@ def sparse_ragged_paged_attention(
             ),
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
+            dead_atom_rows=dead_atom_rows,
         )
         if return_lse:
             q, lse = result
@@ -1460,6 +1497,7 @@ def prepare_gather_indices(
     page_size: int,
     total_num_pages: int,
     block_tokens: int | None = None,
+    dead_atom_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
@@ -1467,7 +1505,8 @@ def prepare_gather_indices(
     With a page table, the rows come from the one-window case of
     `prepare_capped_window_indices` (page lookup, offsets and the `-1` scatter
     in one kernel), in token tiles of `block_tokens` (default: the largest of
-    `PREPARE_GATHER_BLOCK_TOKENS` dividing the token count).
+    `PREPARE_GATHER_BLOCK_TOKENS` dividing the token count), with its
+    `dead_atom_rows` marking.
     """
     num_tokens, topk = topk_indices.shape
     # TODO: skip gather for padding tokens in topk_indices.
@@ -1495,8 +1534,11 @@ def prepare_gather_indices(
             page_size=page_size,
             total_num_pages=total_num_pages,
             block_tokens=block_tokens,
+            dead_atom_rows=dead_atom_rows,
         )
     else:
+        if dead_atom_rows:
+            raise ValueError("dead_atom_rows needs a page table")
         is_padding = topk_indices == -1
         flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
             num_tokens, topk
@@ -1545,6 +1587,7 @@ def sparse_attention_chunk(
     window_indices: jax.Array | None = None,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
+    dead_atom_rows: int = 0,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1565,6 +1608,8 @@ def sparse_attention_chunk(
     (unpadded, nope a multiple of 128) and `q_pe` its rope part; the kernel
     joins them in VMEM and the output (aliasing `q`) is `nope` wide.
     `lse_lane_dense`: `lse` is f32[max_num_tokens, num_q_heads].
+    `dead_atom_rows`: `physical_indices` carry `prepare_gather_indices`'s -1
+    runs of this width, which the NoPE ring gather skips (NoPE ring only).
     """
     return_lse = lse is not None
     if topk_override is not None:
@@ -1865,15 +1910,27 @@ def sparse_attention_chunk(
             )
         if cache_kv_rope is None and sparsecore_gather_ring_slots > 0:
             out_size = chunk_size * topk
+            atom_rows = (
+                NOPE_RING_ATOM_ROWS
+                if out_size % NOPE_RING_ATOM_ROWS == 0
+                else GATHER_ATOM_ROWS
+            )
+            # Marked runs hold only "-1" padding, which the attention zeroes
+            # and masks; a run is whole ring atoms (`prepare_gather_indices`).
+            skip_dead_atoms = dead_atom_rows > 0
+            if skip_dead_atoms and dead_atom_rows % atom_rows:
+                raise ValueError(
+                    f"dead_atom_rows ({dead_atom_rows}) must be whole "
+                    f"{atom_rows}-row gather atoms"
+                )
             gathered_nope_buffer = native_sc_gather.dsa_gather_native_sc_nope_ring(
                 cache_kv_nope,
                 indices,
                 out_size=out_size,
-                atom_rows=NOPE_RING_ATOM_ROWS
-                if out_size % NOPE_RING_ATOM_ROWS == 0
-                else GATHER_ATOM_ROWS,
+                atom_rows=atom_rows,
                 ring_slots=sparsecore_gather_ring_slots,
                 num_live_indices=live_kwargs.get("num_live_indices"),
+                skip_dead_atoms=skip_dead_atoms,
             )
             gathered_rope_buffer = None
         else:

@@ -104,7 +104,7 @@ SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS = 256
 SPARSE_MLA_NOPE_LARGE_STEP_TOKENS = 8 * SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS
 
 
-def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | None]:
+def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None]:
     """Chunking of a NoPE-only sparse MLA step of `num_tokens` tokens.
 
     A step of 17..32 tokens (the decode bucket at 32 running requests) is one
@@ -113,18 +113,25 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | None]:
     first chunk's attention. Both keep the full 16-row attention batch (a
     small chunk otherwise walks one token per grid step). Steps of at least
     `SPARSE_MLA_NOPE_LARGE_STEP_TOKENS` use `SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS`.
-    `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both.
+    `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both. Those large steps also skip
+    gathering the "-1" padding of short top-k rows (prefill positions below
+    the top-k width), which decode-sized steps rarely hold.
     """
+    large = num_tokens >= SPARSE_MLA_NOPE_LARGE_STEP_TOKENS
+    skip = {"skip_dead_gather_atoms": True} if large else {}
     if envs.TPU_SPARSE_MLA_CHUNK_TOKENS is not None:
-        return {}
+        return skip
     batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
     if batch < num_tokens <= 2 * batch:
         return {
             "gather_and_attention_chunk_size": batch,
             "small_chunk_batch_size": None,
         }
-    if num_tokens >= SPARSE_MLA_NOPE_LARGE_STEP_TOKENS:
-        return {"gather_and_attention_chunk_size": SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS}
+    if large:
+        return {
+            "gather_and_attention_chunk_size": SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS,
+            **skip,
+        }
     return {}
 
 
