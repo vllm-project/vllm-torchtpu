@@ -654,8 +654,10 @@ def _build_op(
     vmem_fraction: float | None,
     split: int = 1,
     sp_local_expert_counts: bool = False,
-    small_row_buckets: bool = False,
+    small_row_buckets: bool | None = None,
 ):
+    if small_row_buckets is None:
+        small_row_buckets = envs.TPU_RMOE_GMM_SMALL_ROW_BUCKETS
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
