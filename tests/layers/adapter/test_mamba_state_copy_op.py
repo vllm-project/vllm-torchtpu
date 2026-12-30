@@ -326,9 +326,9 @@ def test_copy_mamba_state_blocks_multi_groups_by_shape_and_writes_back(monkeypat
 
 
 def _multi_copy_on_tpu():
-    from vllm_torchtpu import envs
+    import os
 
-    envs.TPU_MAMBA_COPY_BLOCKS_MULTI = True
+    os.environ["TPU_MAMBA_COPY_BLOCKS_MULTI"] = "1"
     gen = torch.Generator().manual_seed(1)
     hosts = [
         torch.randn((64, 16, 2, 2, 128), generator=gen).to(torch.bfloat16),
@@ -340,7 +340,8 @@ def _multi_copy_on_tpu():
     src = torch.tensor([s for s, _ in pairs], dtype=torch.int32).to("tpu")
     dst = torch.tensor([d for _, d in pairs], dtype=torch.int32).to("tpu")
     with torch.no_grad():
-        mamba_state_copy_op.copy_mamba_state_blocks(pools, src, dst)
+        result = mamba_state_copy_op.copy_mamba_state_blocks(pools, src, dst)
+    assert result is None
     torch.accelerator.synchronize()
     for pool, host in zip(pools, hosts):
         want = host.clone()

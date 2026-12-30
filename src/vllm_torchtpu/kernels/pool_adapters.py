@@ -591,11 +591,12 @@ def copy_blocks_multi(
 
     Preserves `null_out_of_range_pairs` and `pl.enable_debug_checks`. Pairs
     with `src == dst` are no-ops and move no blocks, so only live pairs are
-    read and written. Each live block is read into a VMEM slot, with every
-    read of a chunk of slots in flight at once, and written out as soon as it
-    lands. Pools alternate two slot buffers so one pool's chunk reads overlap
-    the previous pool's pending writes. The pairs of one call must be
-    independent: no pair may read a block another pair writes.
+    read and written. For disjoint live pairs, each live block is read into a
+    VMEM slot with every read of a chunk of slots in flight at once, and
+    written out as soon as it lands; pools alternate two slot buffers so one
+    pool's chunk reads overlap the previous pool's pending writes. If any two
+    live pairs overlap (RAW, WAR, or WAW), the kernel falls back to strict
+    sequential one-pair-at-a-time copies matching `copy_blocks` order.
 
     pools: same-shaped block-major arrays; each output aliases its input.
     vmem_budget_bytes: staging VMEM byte budget (defaults to half of
@@ -672,13 +673,36 @@ def _copy_blocks_multi_unchecked(
         pools_out = refs[num_pools : 2 * num_pools]
         live_ref, pending_ref, buf, read_sems, write_sems = refs[2 * num_pools :]
 
-        def _compact(i, count):
+        def _compact(i, carry):
+            count, has_hazard = carry
             if ok_ref is not None:
                 pl.debug_check(ok_ref[i] != 0, message)
-            live_ref[count] = i
-            return count + (src_ref[i] != dst_ref[i]).astype(jnp.int32)
+            s_i = src_ref[i]
+            d_i = dst_ref[i]
+            is_live = s_i != d_i
 
-        num_live = lax.fori_loop(0, num_pairs, _compact, jnp.int32(0))
+            def _check_prev(j, haz):
+                prev = live_ref[j]
+                s_p = src_ref[prev]
+                d_p = dst_ref[prev]
+                return haz | ((s_i == d_p) | (d_i == s_p) | (d_i == d_p)).astype(
+                    jnp.int32
+                )
+
+            def _accept():
+                haz = lax.cond(
+                    has_hazard != 0,
+                    lambda: has_hazard,
+                    lambda: lax.fori_loop(0, count, _check_prev, jnp.int32(0)),
+                )
+                live_ref[count] = i
+                return count + jnp.int32(1), haz
+
+            return lax.cond(is_live, _accept, lambda: (count, has_hazard))
+
+        num_live, has_hazard = lax.fori_loop(
+            0, num_pairs, _compact, (jnp.int32(0), jnp.int32(0))
+        )
         # lax.div: integer `//` lowers through a sign op needing TPU info.
         num_chunks = lax.div(num_live + (slots - 1), jnp.int32(slots))
         pending_ref[0] = 0
@@ -696,42 +720,68 @@ def _copy_blocks_multi_unchecked(
             lax.fori_loop(0, pending_ref[b], _wait, 0)
             pending_ref[b] = 0
 
-        for p in range(num_pools):
-            b = p % 2
+        def _run_pipelined():
+            for p in range(num_pools):
+                b = p % 2
 
-            def _chunk(c, carry, p=p, b=b):
-                _drain(b, p)
-                first = c * slots
-                n = jnp.minimum(slots, num_live - first)
+                def _chunk(c, carry, p=p, b=b):
+                    _drain(b, p)
+                    first = c * slots
+                    n = jnp.minimum(slots, num_live - first)
 
-                def _read(i):
-                    return pltpu.make_async_copy(
-                        pools_in[p].at[src_ref[live_ref[first + i]]],
-                        buf.at[b, i],
-                        read_sems.at[b, i],
+                    def _read(i):
+                        return pltpu.make_async_copy(
+                            pools_in[p].at[src_ref[live_ref[first + i]]],
+                            buf.at[b, i],
+                            read_sems.at[b, i],
+                        )
+
+                    def _start_read(i, carry):
+                        _read(i).start()
+                        return carry
+
+                    def _write(i, carry):
+                        _read(i).wait()
+                        pltpu.make_async_copy(
+                            buf.at[b, i],
+                            pools_out[p].at[dst_ref[live_ref[first + i]]],
+                            write_sems.at[b],
+                        ).start()
+                        return carry
+
+                    lax.fori_loop(0, n, _start_read, 0)
+                    lax.fori_loop(0, n, _write, 0)
+                    pending_ref[b] = n
+                    return carry
+
+                lax.fori_loop(0, num_chunks, _chunk, 0)
+            for b in range(min(2, num_pools)):
+                _drain(b, b)
+
+        def _run_sequential():
+            for p in range(num_pools):
+
+                def _copy_one(i, carry, p=p):
+                    idx = live_ref[i]
+                    read = pltpu.make_async_copy(
+                        pools_in[p].at[src_ref[idx]],
+                        buf.at[0, 0],
+                        read_sems.at[0, 0],
                     )
-
-                def _start_read(i, carry):
-                    _read(i).start()
+                    read.start()
+                    read.wait()
+                    write = pltpu.make_async_copy(
+                        buf.at[0, 0],
+                        pools_out[p].at[dst_ref[idx]],
+                        write_sems.at[0],
+                    )
+                    write.start()
+                    write.wait()
                     return carry
 
-                def _write(i, carry):
-                    _read(i).wait()
-                    pltpu.make_async_copy(
-                        buf.at[b, i],
-                        pools_out[p].at[dst_ref[live_ref[first + i]]],
-                        write_sems.at[b],
-                    ).start()
-                    return carry
+                lax.fori_loop(0, num_live, _copy_one, 0)
 
-                lax.fori_loop(0, n, _start_read, 0)
-                lax.fori_loop(0, n, _write, 0)
-                pending_ref[b] = n
-                return carry
-
-            lax.fori_loop(0, num_chunks, _chunk, 0)
-        for b in range(min(2, num_pools)):
-            _drain(b, b)
+        lax.cond(has_hazard != 0, _run_sequential, _run_pipelined)
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     return pl.pallas_call(

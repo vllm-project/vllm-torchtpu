@@ -98,7 +98,7 @@ def copy_mamba_state_blocks(
 
     When ``TPU_MAMBA_COPY_BLOCKS_MULTI=1``, pools sharing ``(shape, dtype)``
     are copied inside one multi-pool Pallas kernel with ping-pong VMEM slots
-    (requires hazard-free / non-overlapping pairs).
+    (falling back in-kernel to sequential pair copies when live pairs overlap).
     """
     if envs.TPU_MAMBA_COPY_BLOCKS_MULTI:
         by_shape: dict[tuple, list[torch.Tensor]] = {}

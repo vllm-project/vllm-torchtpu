@@ -205,6 +205,109 @@ def test_copy_blocks_multi_checks_vmem_budget_and_sets_limit():
 @pytest.mark.parametrize(
     "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
 )
+def test_copy_blocks_multi_handles_overlapping_pairs(mode, monkeypatch):
+    """Overlapping live pairs (RAW/WAR/WAW) run sequentially in order with no
+    DMA race, matching sequential copy_blocks semantics."""
+    monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
+    interpret = mode == "interpret"
+    vmem_budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+        if interpret
+        else None
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        rng = np.random.default_rng(11)
+        nb = 24
+        pools = [
+            jnp.asarray(
+                rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+            )
+            for _ in range(3)
+        ]
+        before = [np.asarray(p) for p in pools]
+        # RAW chain (10->11, 11->20), WAR (5->6, 4->5), and WAW (2->8, 3->8).
+        pairs = [(10, 11), (0, 0), (11, 20), (5, 6), (4, 5), (2, 8), (3, 8)]
+        src = jnp.asarray([s for s, _ in pairs], dtype=jnp.int32)
+        dst = jnp.asarray([d for _, d in pairs], dtype=jnp.int32)
+        with (
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext()
+        ):
+            out = pool_adapters.copy_blocks_multi(
+                pools, src, dst, vmem_budget_bytes=vmem_budget
+            )
+    for got, orig in zip(out, before):
+        want = orig.copy()
+        for s, d in pairs:
+            want[d] = want[s]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_copy_blocks_multi_debug_check_raises_on_the_host():
+    """With pl.enable_debug_checks(True) in race-checked interpret mode on CPU,
+    valid pairs copy cleanly and out-of-range pairs raise RuntimeError."""
+    budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+    )
+    copy = jax.jit(
+        functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pl.enable_debug_checks(True),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
+    ):
+        pools = [_pool(), _pool()]
+        before = [np.asarray(p) for p in pools]
+        after = copy(
+            pools, jnp.asarray([2, 0], jnp.int32), jnp.asarray([3, 0], jnp.int32)
+        )
+        jax.effects_barrier()
+        for got, orig in zip(after, before):
+            np.testing.assert_array_equal(np.asarray(got)[3], orig[2])
+        with pytest.raises(
+            (RuntimeError, jax.errors.JaxRuntimeError),
+            match=r"outside \[0, 4\) replaced by the \(0, 0\) padding pair",
+        ):
+            copy(
+                pools,
+                jnp.asarray([2, NB], jnp.int32),
+                jnp.asarray([3, 1], jnp.int32),
+            )
+            jax.effects_barrier()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+def test_copy_blocks_multi_valid_pairs_on_tpu(debug_checks):
+    """Run copy_blocks_multi with valid pairs on TPU with and without debug
+    checks, matching test_copy_blocks."""
+    pools = [_pool(), _pool(), _pool()]
+    before = [np.asarray(p) for p in pools]
+    src = jnp.asarray([0, 2], dtype=jnp.int32)
+    dst = jnp.asarray([3, 1], dtype=jnp.int32)
+    with pl.enable_debug_checks(debug_checks):
+        after = pool_adapters.copy_blocks_multi(pools, src, dst)
+    for got, orig in zip(after, before):
+        arr = np.asarray(got)
+        np.testing.assert_array_equal(arr[3], orig[0])
+        np.testing.assert_array_equal(arr[1], orig[2])
+        np.testing.assert_array_equal(arr[0], orig[0])
+        np.testing.assert_array_equal(arr[2], orig[2])
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
 def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
     """The real copy kernel, on TPU or in Pallas's TPU interpret mode on the
     host (which raises on a block index outside the pool): each pair that
