@@ -105,12 +105,47 @@ def test_planner_hybrid_switch_slot(fake_ex: ExecSpec):
     ):
         planner.plan(bad_ms, fake_ex)
 
-    # Layer count not divisible by SwitchSlot period raises MegakernelConfigError
-    bad_period_ms = make_fake_model_spec(L=6, att_every=4, H=256)
-    with pytest.raises(
-        MegakernelConfigError, match="positive multiple of SwitchSlot period=4"
-    ):
-        planner.plan(bad_period_ms, fake_ex)
+    # Non-positive layer count raises MegakernelConfigError
+    bad_l_ms = make_fake_model_spec(L=0, att_every=4, H=256)
+    with pytest.raises(MegakernelConfigError, match="Layer count L=0 must be positive"):
+        planner.plan(bad_l_ms, fake_ex)
+
+    # Partial last cycle (`L % period != 0`) allocates remaining layers in branch order
+    p_part = planner.plan(make_fake_model_spec(L=6, att_every=4, H=256), fake_ex)
+    assert p_part.period == 4
+    assert p_part.branch_counts == (3, 1)
+    assert p_part.module_layer_counts["fake_gdn"] == 5
+    assert p_part.module_layer_counts["fake_gqa"] == 1
+    assert p_part.module_layer_counts["fake_moe"] == 6
+    assert 5 * p_part.branch_tiles[0] + 1 * p_part.branch_tiles[1] == p_part.T_TOTAL
+    wsh_part = planner.weight_shapes(
+        make_fake_model_spec(L=6, att_every=4, H=256), fake_ex, p_part
+    )
+    assert wsh_part["lin_in"][0][0] == 5
+    assert wsh_part["att_in"][0][0] == 1
+    assert wsh_part["router"][0][0] == 6
+
+    # 45-layer period-4 schedule `(1, 3)` (11 full cycles + 1 trailing branch-0 layer)
+    ms_l45 = ModelSpec(
+        name="partial_l45",
+        config=FakeGeometry(L=45, H=256),
+        layer_type=LayerType(
+            "l",
+            slots=(
+                SwitchSlot(
+                    "mixer",
+                    branches=(FakeMixerModule(), FakeAltMixerModule()),
+                    branch_counts=(1, 3),
+                ),
+            ),
+        ),
+    )
+    p_l45 = planner.plan(ms_l45, fake_ex)
+    assert p_l45.period == 4
+    assert p_l45.branch_counts == (1, 3)
+    assert p_l45.module_layer_counts["fake_gqa"] == 12
+    assert p_l45.module_layer_counts["fake_gdn"] == 33
+    assert 12 * p_l45.branch_tiles[0] + 33 * p_l45.branch_tiles[1] == p_l45.T_TOTAL
 
     # >2 allreduce slots per layer raises MegakernelConfigError
     class ExtraARModule(Module):
@@ -256,6 +291,43 @@ def test_planner_custom_module_extension(fake_ex: ExecSpec):
     assert p.dynamic_kinds == ()
     assert "mlp_scale" in p.smalls_layout
     assert p.shared_widths["acc"] >= 512 and p.shared_widths["xb2"] >= 512
+
+
+def test_planner_acc_fit_sizes_acc_to_declared_widths(fake_ex: ExecSpec):
+    """`Tiles.acc_fit=True` sizes `acc` to max declared width (floor 128)."""
+
+    class NarrowAccModule(Module):
+        name = "narrow_acc"
+        reduction = "none"
+
+        def __init__(self, width: int | None):
+            self._width = width
+
+        def shared_widths(self, g: FakeGeometry, ex: ExecSpec) -> dict[str, int]:
+            del g, ex
+            return {} if self._width is None else {"acc": self._width}
+
+    g = FakeGeometry(L=1, H=512)
+    ex_off = dataclasses.replace(
+        fake_ex, tiles=dataclasses.replace(fake_ex.resolved_tiles, acc_fit=False)
+    )
+    ex_on = dataclasses.replace(
+        fake_ex, tiles=dataclasses.replace(fake_ex.resolved_tiles, acc_fit=True)
+    )
+
+    # Declared width 256 < H=512: acc_fit=True uses 256, acc_fit=False keeps H=512.
+    ms_256 = ModelSpec(
+        "acc_256", config=g, layer_type=LayerType("l", (NarrowAccModule(256),))
+    )
+    assert planner.plan(ms_256, ex_off).shared_widths["acc"] == 512
+    assert planner.plan(ms_256, ex_on).shared_widths["acc"] == 256
+
+    # No declared acc width: acc_fit=True uses the 128 floor, acc_fit=False keeps H=512.
+    ms_none = ModelSpec(
+        "acc_none", config=g, layer_type=LayerType("l", (NarrowAccModule(None),))
+    )
+    assert planner.plan(ms_none, ex_off).shared_widths["acc"] == 512
+    assert planner.plan(ms_none, ex_on).shared_widths["acc"] == 128
 
 
 def test_unsupported_stream_ring_is_config_error(

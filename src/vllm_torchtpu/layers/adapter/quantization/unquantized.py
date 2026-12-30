@@ -54,7 +54,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import moe_routing, moe_skip_policy, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -63,6 +63,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
+    PrequantLinearMethod,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -90,7 +91,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
+class VllmUnquantizedLinearMethod(UnquantizedLinearMethod, PrequantLinearMethod):
     """Dense linear on the canonical (k, n) weight layout.
 
     vLLM's stock `UnquantizedLinearMethod` runs `F.linear(x, W)` with `W`
@@ -141,14 +142,39 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         weight = layer.weight
         if bias is None:
             return torch.matmul(x, weight)
-        # Fuse the bias via addmm rather than `matmul(...) + bias`: the latter
-        # rounds the product to the activation dtype before adding, which
-        # diverges from F.linear's single rounding and would silently change
-        # outputs for every bf16 model. addmm accumulates then rounds once,
-        # keeping this bit-identical to vLLM's stock path.
+        # Keep addmm rather than `matmul(...) + bias`: addmm fuses the bias
+        # before rounding to the activation dtype (single rounding, matching
+        # compiled graphs and more accurate), whereas stock F.linear on TPU
+        # rounds the product before adding the bias and can differ by up to one
+        # rounding step (see test_unquantized_linear.py).
         orig_out_shape = (*x.shape[:-1], weight.shape[-1])
         x_2d = x.reshape(-1, x.shape[-1])
         return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)
+
+    def apply_prequant(
+        self,
+        layer: torch.nn.Module,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply unquantized linear to pre-quantized FP8 rows `(x_q, x_s)`:
+        contract `x_q.to(weight.dtype) @ weight`, then scale the `[m, n_out]`
+        result by `x_s` in float32. The cast rows are an `[m, k]` buffer in
+        the weight's dtype unless XLA fuses the cast into the matmul; no
+        float32 dequantized rows are built. The product is rounded to the
+        weight's dtype before the scale and again after it."""
+        layer = cast("TpuLinear", layer)
+        weight = layer.weight
+        x_cast = x_q.to(weight.dtype)
+        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+            out = torch.nn.functional.linear(x_cast, weight)
+        else:
+            out = torch.matmul(x_cast, weight)
+        out_f32 = out.to(torch.float32) * x_s
+        if bias is not None:
+            out_f32 = out_f32 + bias.to(torch.float32)
+        return out_f32.to(weight.dtype)
 
 
 @register_quantization_config(get_tpu_quant_method(UNQUANTIZED))
@@ -243,6 +269,13 @@ class VllmUnquantizedConfig(QuantizationConfig, VllmQuantConfig):
         return None
 
 
+def is_unquantized_tpu_quant_config(
+    quant_config: QuantizationConfig | None,
+) -> bool:
+    """Return True when ``quant_config`` represents unquantized TPU weights."""
+    return quant_config is None or isinstance(quant_config, VllmUnquantizedConfig)
+
+
 class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMethod):
     """
     TPU-native implementation of unquantized RoutedExperts.
@@ -257,6 +290,17 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # Parent sets _is_monolithic=False on TPU and skips wiring
         # apply_monolithic.  Override both after super().__init__().
         self.apply_monolithic = self._select_monolithic()
+        # TPUModelRunner publishes its padded-token skipping policy while it
+        # builds the target and draft models. A layer built outside that scope
+        # (only unit tests do) runs the stock path.
+        policy = moe_skip_policy.get_active_bf16_policy()
+        self._skip_padded_tokens = policy is not None and policy.enabled
+        if policy is not None and policy.fallback_reason is not None:
+            logger.warning_once(
+                "TPU_MOE_SKIP_PADDED_TOKENS is not applied to the bf16 MoE "
+                "(%s); falling back to the stock path.",
+                policy.fallback_reason,
+            )
 
     @property
     def is_monolithic(self) -> bool:
@@ -274,6 +318,12 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
+        if (
+            getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+            and getattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, False)
+            and getattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, False)
+        ):
+            return  # already flipped; reload paths replace Parameter objects
 
         # Pre-compute activation string: layer.activation is a MoEActivation
         # enum in v0.17.1 but the Pallas kernel expects a plain string.
@@ -308,6 +358,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+        setattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, True)
+        setattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, True)
+        setattr(layer, WEIGHT_FLIPPED_ATTR, True)
 
         if self.moe.has_bias:
             assert layer.w13_bias is not None and layer.w2_bias is not None
@@ -351,9 +404,13 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            skip_padded_tokens=self._skip_padded_tokens,
+            # Skipping filters by the boolean padding mask, passed as row_info.
+            has_row_info=self._skip_padded_tokens,
         )
 
     def _forward_monolithic_tpu(
@@ -373,9 +430,36 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
 
-        kwargs = {
+        use_pipelined = enable_pipelined_collective_and_compute()
+        row_info = None
+        if self._skip_padded_tokens:
+            par = layer.moe_config.moe_parallel_config
+            assert not (use_pipelined and par.is_sequence_parallel), (
+                "BF16 MoE padded-token skipping does not support "
+                "TPU_MOE_SEQUENCE_PARALLEL=1 with TPU_MOE_COLLECTION_CHUNK_SIZE"
+            )
+            # 1-D boolean padding mask (True = padded) aligned with `x`:
+            # pipelined mode receives local rows and gathers the mask inside
+            # pipelined_fused_moe_gmm; non-pipelined mode gathers the mask
+            # across DP when DP > 1 to match the DP-gathered token buffer.
+            row_info = token_padding.get_padding_mask_for_tokens(
+                x.shape[0],
+                is_local_tensor=use_pipelined,
+                is_sequence_parallel=par.is_sequence_parallel,
+            )
+            assert row_info is not None, "TokenPaddingState is not initialized"
+            assert row_info.shape == (x.shape[0],), (
+                f"row_info shape ({tuple(row_info.shape)}) != expected ({x.shape[0]},)"
+            )
+        kwargs: dict[str, Any] = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,
@@ -388,8 +472,13 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             "experts_start": layer._experts_start,
             "topk": layer.moe_config.experts_per_token,
             "activation": activation_str,
+            "skip_padded_tokens": self._skip_padded_tokens,
+            "row_info": row_info,
         }
-        if enable_pipelined_collective_and_compute():
-            return pipelined_fused_moe_gmm(**kwargs)
+        if use_pipelined:
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)
