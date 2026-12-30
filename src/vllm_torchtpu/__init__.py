@@ -1560,6 +1560,39 @@ def _patch_vllm_free_skips_null_blocks() -> None:
     logger.info("Applied TPU patch: free request blocks without null placeholders.")
 
 
+def _patch_vllm_block_ids_skip_null_blocks() -> None:
+    """List a request's block ids without walking its null placeholders.
+
+    `KVCacheBlocks.get_block_ids` runs on the engine loop when a remote KV load
+    is admitted, when the loaded request is first scheduled and when it
+    finishes, over every entry of every group each time.
+    """
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+
+    if getattr(KVCacheBlocks.get_block_ids, "_tpu_skip_null_ids", False):
+        return
+
+    def block_ids(blocks) -> list[int]:
+        nulls = _leading_nulls(blocks)
+        if not nulls:
+            return [block.block_id for block in blocks]
+        return [blocks[0].block_id] * nulls + [b.block_id for b in blocks[nulls:]]
+
+    def get_block_ids(self, allow_none=False, *, group_ids=None):
+        groups = (
+            self.blocks
+            if group_ids is None
+            else tuple(self.blocks[group_id] for group_id in group_ids)
+        )
+        if allow_none and not any(groups):
+            return None
+        return tuple(block_ids(group) for group in groups)
+
+    get_block_ids._tpu_skip_null_ids = True  # type: ignore[attr-defined]
+    KVCacheBlocks.get_block_ids = get_block_ids
+    logger.info("Applied TPU patch: list block ids without null placeholders.")
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
