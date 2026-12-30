@@ -6149,7 +6149,8 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
         chunk_context: tuple[Any, int, Any] | None = None,
-        allow_shared_stop_mask: bool = True,
+        *,
+        allow_shared_stop_mask: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
@@ -6211,6 +6212,9 @@ class TPUModelRunner(GPUModelRunner):
             min_toks = min_toks or {}
             min_tokens_rows = None
             shared_stop_mask: tuple[np.ndarray, np.ndarray] | None = None
+            fused_greedy_prelude = (
+                all_greedy and grammar_output is None and not processors
+            )
             if min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks):
                 draft_lengths = md.draft_lengths_cpu[: cur_end_idx - cur_start_idx]
                 if grammar_output is None:
@@ -6224,10 +6228,9 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                         min_toks,
                         use_shared_where=(
-                            self._min_tokens_shared_stop_where
+                            fused_greedy_prelude
+                            and self._min_tokens_shared_stop_where
                             and allow_shared_stop_mask
-                            and all_greedy
-                            and not processors
                         ),
                     )
                 else:
@@ -6236,7 +6239,7 @@ class TPUModelRunner(GPUModelRunner):
                     min_tokens_rows = min_tokens_mask.verify_rows(
                         min_toks, cur_start_idx, draft_lengths.tolist()
                     )
-            if all_greedy and grammar_output is None and not processors:
+            if fused_greedy_prelude:
                 if shared_stop_mask is not None:
                     bonus_token_ids, target_argmax = (
                         min_tokens_mask.verify_shared_stop_argmax_masked(
@@ -8986,19 +8989,22 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 synchronize_tensors(out)
                 if self._min_tokens_shared_stop_where:
-                    synchronize_tensors(
+                    bonus_token_ids_m, target_argmax_m = (
                         min_tokens_mask.warmup_shared_stop_argmax_masked(
                             self,
                             dummy_logits,
-                            draft_token_ids,
-                            draft_lengths,
                             bonus_logits_indices,
                             target_logits_indices,
-                            segment_ids,
-                            group_indices,
-                            k,
-                            warm_accept_u,
                         )
+                    )
+                    self._precompile_rejection_sampler_from_argmax(
+                        draft_token_ids=draft_token_ids,
+                        draft_lengths=draft_lengths,
+                        bonus_token_ids=bonus_token_ids_m,
+                        target_argmax=target_argmax_m,
+                        segment_ids=segment_ids,
+                        group_indices=group_indices,
+                        warm_accept_u=warm_accept_u,
                     )
                 # --- non-greedy verify path (do_sampling=True) ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
@@ -9114,24 +9120,21 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                 )
 
-    def _precompile_top_token_verify(
+    def _precompile_rejection_sampler_from_argmax(
         self,
-        num_tokens: int,
+        *,
         draft_token_ids: torch.Tensor,
-        target_logits_indices: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        bonus_token_ids: torch.Tensor,
+        target_argmax: torch.Tensor,
         segment_ids: torch.Tensor,
         group_indices: torch.Tensor,
-        draft_lengths: torch.Tensor,
-        bonus_logits_indices: torch.Tensor,
         warm_accept_u: torch.Tensor,
     ) -> None:
-        """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS)."""
+        """Warm the from-argmax rejection-sampler graph shared by top-tokens
+        and shared-stop masked verify."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
-        tokens = torch.zeros((num_tokens, 1), dtype=torch.int64).to(self.device)
-        bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
-            tokens, bonus_logits_indices, target_logits_indices
-        )
         out = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=draft_lengths,
@@ -9144,6 +9147,32 @@ class TPUModelRunner(GPUModelRunner):
             target_argmax=target_argmax,
         )
         synchronize_tensors(out)
+
+    def _precompile_top_token_verify(
+        self,
+        num_tokens: int,
+        draft_token_ids: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        warm_accept_u: torch.Tensor,
+    ) -> None:
+        """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS)."""
+        tokens = torch.zeros((num_tokens, 1), dtype=torch.int64).to(self.device)
+        bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
+            tokens, bonus_logits_indices, target_logits_indices
+        )
+        self._precompile_rejection_sampler_from_argmax(
+            draft_token_ids=draft_token_ids,
+            draft_lengths=draft_lengths,
+            bonus_token_ids=bonus_token_ids,
+            target_argmax=target_argmax,
+            segment_ids=segment_ids,
+            group_indices=group_indices,
+            warm_accept_u=warm_accept_u,
+        )
 
     def _precompile_sampling_subgraphs(self) -> None:
         """Compile sampling-path subgraphs so their bottom-HBM reservations

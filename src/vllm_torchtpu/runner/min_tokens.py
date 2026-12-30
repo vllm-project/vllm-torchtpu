@@ -230,14 +230,7 @@ def extract_shared_stop_set(
     int32)`` when every masked row shares one valid width-8 stop-id set with no
     structured-output restore; otherwise return None to use ``apply_stop_table``.
     """
-    if (
-        stop_ids.ndim != 2
-        or stop_ids.shape[1] != STOP_IDS_WIDTH
-        or stop_ids.dtype != np.int32
-        or restore.ndim != 1
-        or restore.shape[0] != stop_ids.shape[0]
-        or restore.any()
-    ):
+    if stop_ids.shape[1] != STOP_IDS_WIDTH or restore.any():
         return None
     inactive = (stop_ids == -1).all(axis=1)
     active = ~inactive
@@ -323,35 +316,18 @@ def verify_shared_stop_argmax_masked(
 def warmup_shared_stop_argmax_masked(
     runner: Any,
     dummy_logits: torch.Tensor,
-    draft_token_ids: torch.Tensor,
-    draft_lengths: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
-    segment_ids: torch.Tensor,
-    group_indices: torch.Tensor,
-    max_draft_tokens: int,
-    warm_accept_u: torch.Tensor,
-) -> torch.Tensor:
-    """Precompile the shared-stop masked argmax verify prelude and sampler."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompile the shared-stop masked argmax verify prelude."""
     warm_active = torch.zeros(dummy_logits.shape[0], dtype=torch.bool).to(runner.device)
     warm_stop_ids = torch.zeros(STOP_IDS_WIDTH, dtype=torch.int32).to(runner.device)
-    bonus_token_ids_m, target_argmax_m = spec_bonus_and_target_argmax_masked(
+    return spec_bonus_and_target_argmax_masked(
         dummy_logits,
         bonus_logits_indices,
         target_logits_indices,
         warm_active,
         warm_stop_ids,
-    )
-    return runner.rejection_sampler(
-        draft_token_ids=draft_token_ids,
-        num_draft_tokens=draft_lengths,
-        target_logits=None,
-        bonus_token_ids=bonus_token_ids_m,
-        segment_ids=segment_ids,
-        group_indices=group_indices,
-        max_draft_tokens=max_draft_tokens,
-        accept_u=(warm_accept_u if runner.rejection_sampler.synthetic_mode else None),
-        target_argmax=target_argmax_m,
     )
 
 
@@ -366,7 +342,7 @@ def spec_bonus_and_target_argmax_masked(
     """Fused shared-stop-set ``min_tokens`` mask + argmax + 1D row gathers.
 
     Builds a 1D ``[vocab]`` boolean mask from ``STOP_IDS_WIDTH`` scalar
-    comparisons instead of scattering into a flattened ``[rows * vocab]`` copy.
+    comparisons instead of a 2D ``logits.scatter(1, index, values)`` copy.
     """
     vocab_ids = torch.arange(
         logits.shape[-1], dtype=shared_stop_ids.dtype, device=logits.device

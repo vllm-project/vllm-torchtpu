@@ -36,15 +36,22 @@ def _eager_kernels():
         yield
 
 
-def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleNamespace:
-    """Sampling at temperature 0.7 with top-k 2; strict verify with ``spec_k``."""
+def _runner(
+    *,
+    all_greedy: bool = True,
+    spec_k: int | None = None,
+    synthetic: bool = False,
+    min_tokens_shared_stop_where: bool = False,
+) -> SimpleNamespace:
+    """Sampling at temperature 0.7 with top-k 2; strict or synthetic verify
+    with ``spec_k``."""
     spec_config = (
         None
         if spec_k is None
         else SimpleNamespace(
             num_speculative_tokens=spec_k,
-            rejection_sample_method="strict",
-            synthetic_acceptance_rates=None,
+            rejection_sample_method="synthetic" if synthetic else "strict",
+            synthetic_acceptance_rates=[0.5] * spec_k if synthetic else None,
         )
     )
     runner = SimpleNamespace(
@@ -59,10 +66,12 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         ),
         _stage_timing=MagicMock(),
         drafter=None,
-        _min_tokens_shared_stop_where=False,
+        _min_tokens_shared_stop_where=min_tokens_shared_stop_where,
+        _hidden_states_dtype=torch.float32,
         # The state `stage_h2d_upload` uses for the min_tokens stop table.
         device=torch.device("cpu"),
         _unfenced_h2d_sources=[],
+        _free_h2d_sources={},
         _registered_h2d_sources=set(),
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_args: 0,
@@ -171,22 +180,55 @@ def test_plain_chunk_top_tokens_returns_the_greedy_tokens() -> None:
         sample(_below_min_tokens(12))
 
 
-def _verify_md(drafts: list[int], pad_tokens: int = 4, pad_reqs: int = 4):
-    """One request with ``drafts``; rows 0..n-1 are targets, row n is its bonus."""
-    n = len(drafts)
-    pad = pad_tokens - n
+def _verify_md(
+    drafts: list[int] | list[list[int]],
+    pad_tokens: int | None = None,
+    pad_reqs: int | None = None,
+):
+    """Verify metadata for one request (``list[int]``) or multiple requests
+    (``list[list[int]]``); request ``i`` owns ``len(d)`` target rows then its
+    bonus row."""
+    if not drafts or isinstance(drafts[0], int):
+        drafts_per_req: list[list[int]] = [drafts]  # type: ignore[list-item]
+        pad_tokens = 4 if pad_tokens is None else pad_tokens
+        pad_reqs = 4 if pad_reqs is None else pad_reqs
+    else:
+        drafts_per_req = drafts  # type: ignore[assignment]
+        pad_tokens = (
+            sum(len(d) for d in drafts_per_req) if pad_tokens is None else pad_tokens
+        )
+        pad_reqs = len(drafts_per_req) if pad_reqs is None else pad_reqs
+    flat_drafts: list[int] = []
+    target_idx: list[int] = []
+    bonus_idx: list[int] = []
+    seg_ids: list[int] = []
+    grp_ids: list[int] = []
+    row_cursor = 0
+    for req_i, req_drafts in enumerate(drafts_per_req):
+        n = len(req_drafts)
+        flat_drafts.extend(req_drafts)
+        target_idx.extend(range(row_cursor, row_cursor + n))
+        bonus_idx.append(row_cursor + n)
+        seg_ids.extend([req_i] * n)
+        grp_ids.extend(range(n))
+        row_cursor += n + 1
+    pad = pad_tokens - len(flat_drafts)
+    lengths = [len(d) for d in drafts_per_req]
     return SimpleNamespace(
-        draft_token_ids=torch.tensor(drafts + [0] * pad, dtype=torch.int32),
-        draft_lengths=torch.tensor([n] + [0] * (pad_reqs - 1), dtype=torch.int32),
-        draft_lengths_cpu=np.array([n]),
-        target_logits_indices=torch.tensor(
-            list(range(n)) + [0] * pad, dtype=torch.int32
+        draft_token_ids=torch.tensor(flat_drafts + [0] * pad, dtype=torch.int32),
+        draft_lengths=torch.tensor(
+            lengths + [0] * (pad_reqs - len(lengths)), dtype=torch.int32
         ),
+        draft_lengths_cpu=np.array(lengths, dtype=np.int32),
+        target_logits_indices=torch.tensor(target_idx + [0] * pad, dtype=torch.int32),
         bonus_logits_indices=torch.tensor(
-            [n] + [0] * (pad_reqs - 1), dtype=torch.int32
+            bonus_idx + [0] * (pad_reqs - len(bonus_idx)), dtype=torch.int32
         ),
-        segment_ids=torch.tensor([0] * n + [1] * pad, dtype=torch.int64),
-        group_indices=torch.tensor(list(range(n)) + [0] * pad, dtype=torch.int32),
+        final_logits_indices=torch.arange(row_cursor, dtype=torch.int32),
+        segment_ids=torch.tensor(
+            seg_ids + [len(drafts_per_req)] * pad, dtype=torch.int64
+        ),
+        group_indices=torch.tensor(grp_ids + [0] * pad, dtype=torch.int32),
     )
 
 

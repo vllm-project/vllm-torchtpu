@@ -262,6 +262,9 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
         return bonus_logits_indices, target_logits_indices
 
     runner.spec_bonus_and_target_tokens = tokens
+    runner._precompile_rejection_sampler_from_argmax = functools.partial(
+        TPUModelRunner._precompile_rejection_sampler_from_argmax, runner
+    )
     runner._precompile_top_token_verify = functools.partial(
         TPUModelRunner._precompile_top_token_verify, runner
     )
@@ -391,6 +394,9 @@ def test_rotated_sweep_holds_no_collective(
     token_graphs: list[torch.fx.GraphModule] = []
     runner.spec_bonus_and_target_tokens = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_tokens, token_graphs), None
+    )
+    runner._precompile_rejection_sampler_from_argmax = functools.partial(
+        TPUModelRunner._precompile_rejection_sampler_from_argmax, runner
     )
     runner._precompile_top_token_verify = functools.partial(
         TPUModelRunner._precompile_top_token_verify, runner

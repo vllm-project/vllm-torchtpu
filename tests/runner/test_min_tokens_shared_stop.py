@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,12 +25,12 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_output_test_utils import (
-    plain_step_runner,
-    run_sample_tokens,
-)
+from runner_input_test_utils import _make_sample_runner
+from runner_output_test_utils import run_sample_tokens
 from vllm import SamplingParams
 
+from tests.runner.test_chunk_sampling import _runner as _verify_runner
+from tests.runner.test_chunk_sampling import _verify_md
 from vllm_torchtpu.additional_config_flags import (
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     additional_config_bool,
@@ -37,74 +38,6 @@ from vllm_torchtpu.additional_config_flags import (
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 from vllm_torchtpu.runner import min_tokens, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-
-def _make_runner(
-    *,
-    synthetic: bool = False,
-    min_tokens_shared_stop_where: bool = False,
-    max_draft_tokens: int = 3,
-) -> SimpleNamespace:
-    spec_config = SimpleNamespace(
-        num_speculative_tokens=max_draft_tokens,
-        rejection_sample_method="synthetic" if synthetic else "strict",
-        synthetic_acceptance_rates=[0.5] * max_draft_tokens if synthetic else None,
-    )
-    runner = SimpleNamespace(
-        device="cpu",
-        _hidden_states_dtype=torch.float32,
-        _min_tokens_shared_stop_where=min_tokens_shared_stop_where,
-        speculative_config=spec_config,
-        rejection_sampler=rs.RejectionSampler(spec_config, torch.device("cpu")),
-        _registered_h2d_sources=set(),
-        _unfenced_h2d_sources=[],
-        _free_h2d_sources={},
-        _apply_temperature=lambda logits, temps: logits
-        / torch.where(temps == 0.0, 1.0, temps),
-        _sampler_applies_topk_topp=lambda: False,
-        _build_padded_sampling_params=lambda _s, _e, logits: (
-            torch.full((logits.shape[0], 1), 0.7),
-            torch.zeros((logits.shape[0], 1), dtype=torch.int32),
-            torch.ones((logits.shape[0], 1)),
-        ),
-        _sampler_topk_candidates=lambda *_args: 0,
-        _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
-        _gather_spec_draft_probs=lambda *_args: None,
-    )
-    for name in (
-        "_sample_spec_verify_chunk",
-        "_sample_chunk_logits",
-        "_mask_min_tokens",
-        "spec_bonus_and_target_logits",
-        "spec_bonus_and_target_tokens",
-        "spec_gather_bonus_and_target_logits",
-    ):
-        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
-    runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
-    return runner
-
-
-def _make_md(draft_lengths: list[int], draft_tokens: list[int]) -> SimpleNamespace:
-    offsets = np.cumsum([0, *(n + 1 for n in draft_lengths)])
-    target_idx = []
-    bonus_idx = []
-    seg_ids = []
-    grp_ids = []
-    for req_idx, n in enumerate(draft_lengths):
-        start = int(offsets[req_idx])
-        target_idx.extend(range(start, start + n))
-        bonus_idx.append(start + n)
-        seg_ids.extend([req_idx] * n)
-        grp_ids.extend(range(n))
-    return SimpleNamespace(
-        draft_token_ids=torch.tensor(draft_tokens, dtype=torch.int32),
-        draft_lengths=torch.tensor(draft_lengths, dtype=torch.int32),
-        draft_lengths_cpu=np.array(draft_lengths, dtype=np.int32),
-        target_logits_indices=torch.tensor(target_idx, dtype=torch.int32),
-        bonus_logits_indices=torch.tensor(bonus_idx, dtype=torch.int32),
-        segment_ids=torch.tensor(seg_ids, dtype=torch.int64),
-        group_indices=torch.tensor(grp_ids, dtype=torch.int32),
-    )
 
 
 def _tracker_state(
@@ -126,6 +59,10 @@ def _tracker_state(
 def test_flag_defaults_off() -> None:
     assert TPUModelRunner._min_tokens_shared_stop_where is False
     assert additional_config_bool(None, MIN_TOKENS_SHARED_STOP_WHERE_KEY) is False
+    sig = inspect.signature(TPUModelRunner._sample_spec_verify_chunk)
+    param = sig.parameters["allow_shared_stop_mask"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is False
 
 
 def test_extract_shared_stop_set_contracts() -> None:
@@ -173,13 +110,6 @@ def test_extract_shared_stop_set_contracts() -> None:
     )
     # out-of-vocab id rejected
     assert min_tokens.extract_shared_stop_set(valid, restore_off, vocab_size=5) is None
-    # non-int32 dtype rejected
-    assert (
-        min_tokens.extract_shared_stop_set(
-            valid.astype(np.int64), restore_off, vocab_size=8
-        )
-        is None
-    )
     # all inactive rejected
     all_inactive = np.full((2, 8), -1, dtype=np.int32)
     assert (
@@ -219,7 +149,7 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
         dtype=dtype,
     )
     snapshot = logits.clone()
-    md = _make_md([3, 1], [2, 6, 1, 7])
+    md = _verify_md([[2, 6, 1], [7]])
     min_toks = _tracker_state(
         [
             ("r0", 5, 3, [5, 1], False),
@@ -228,7 +158,9 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
     )
 
     def run(enabled: bool) -> tuple[torch.Tensor, int, int]:
-        runner = _make_runner(synthetic=synthetic, min_tokens_shared_stop_where=enabled)
+        runner = _verify_runner(
+            spec_k=3, synthetic=synthetic, min_tokens_shared_stop_where=enabled
+        )
         dense_spy = MagicMock(wraps=runner.spec_bonus_and_target_logits)
         masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
         runner.spec_bonus_and_target_logits = dense_spy
@@ -247,6 +179,7 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
                 all_greedy=True,
                 sampling_generator=gen,
                 min_toks=min_toks,
+                allow_shared_stop_mask=enabled,
             )
         if enabled:
             assert len(runner._unfenced_h2d_sources) == 2
@@ -286,11 +219,11 @@ def test_shared_stop_where_masks_every_stop_slot(
         if descending
         else torch.arange(vocab_size, dtype=torch.float32)
     ).repeat(4, 1)
-    md = _make_md([3], [0, 0, 0])
+    md = _verify_md([[0, 0, 0]])
     min_toks = _tracker_state([("r0", 10, 0, [0, 1, 2, 3, 4, 5, 6, 7], False)])
 
     def run(enabled: bool) -> tuple[torch.Tensor, int]:
-        runner = _make_runner(min_tokens_shared_stop_where=enabled)
+        runner = _verify_runner(spec_k=3, min_tokens_shared_stop_where=enabled)
         masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
         with (
             patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy),
@@ -306,6 +239,7 @@ def test_shared_stop_where_masks_every_stop_slot(
                 all_greedy=True,
                 sampling_generator=None,
                 min_toks=min_toks,
+                allow_shared_stop_mask=enabled,
             )
         return out, masked_spy.call_count
 
@@ -334,10 +268,10 @@ def test_shared_stop_where_fallbacks(case: str) -> None:
     logits = torch.zeros(6, 16, dtype=torch.float32)
     logits[:, 1] = 5.0
     logits[:, 4] = 2.0
-    md = _make_md([3, 1], [4, 4, 4, 4])
+    md = _verify_md([[4, 4, 4], [4]])
 
     def build_case(enabled: bool):
-        runner = _make_runner(min_tokens_shared_stop_where=enabled)
+        runner = _verify_runner(spec_k=3, min_tokens_shared_stop_where=enabled)
         allow_shared = True
         all_greedy = True
         grammar_output = None
@@ -439,41 +373,42 @@ def test_sample_tokens_gates_shared_stop_where_on_logprobs(
     logits = torch.zeros(4, 16, dtype=torch.float32)
     logits[:, 3] = 5.0
     logits[:, 5] = 2.0
-    runner = plain_step_runner(logits)
-    runner._min_tokens_shared_stop_where = True
-    runner._min_tokens.add("r0", SamplingParams(min_tokens=6, stop_token_ids=[3]))
-    runner.requests["r0"] = SimpleNamespace(
+    req = SimpleNamespace(
         req_id="r0",
         num_computed_tokens=0,
         num_tokens=1,
         output_token_ids=[0],
-        prompt_token_ids=None,
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(min_tokens=6, stop_token_ids=[3]),
     )
-    runner.input_batch.req_output_token_ids = [runner.requests["r0"].output_token_ids]
-    md = _make_md([3], [5, 5, 5])
-    md.final_logits_indices = torch.arange(logits.shape[0], dtype=torch.int32)
-    runner.execute_model_state.spec_decode_metadata_list = [md]
-    spec_config = SimpleNamespace(
-        method="ngram",
-        num_speculative_tokens=3,
-        rejection_sample_method="strict",
-        synthetic_acceptance_rates=None,
+    runner = _make_sample_runner(
+        None,  # type: ignore[arg-type]
+        ["r0"],
+        {"r0": req},  # type: ignore[dict-item]
+        vocab_size=16,
+        spec_k=3,
+        min_tokens_shared_stop_where=True,
     )
-    runner.speculative_config = spec_config
-    runner.rejection_sampler = rs.RejectionSampler(spec_config, torch.device("cpu"))
-    runner.spec_logprob_row_tokens = TPUModelRunner.spec_logprob_row_tokens.__get__(
-        runner
-    )
-    runner.gather_logprobs = TPUModelRunner.gather_logprobs.__get__(runner)
-    runner._sample_spec_verify_chunk = TPUModelRunner._sample_spec_verify_chunk.__get__(
-        runner
-    )
-    runner._gather_spec_draft_probs = lambda *_args: None
-    runner.spec_bonus_and_target_logits = (
-        TPUModelRunner.spec_bonus_and_target_logits.__get__(runner)
-    )
-    runner.spec_gather_bonus_and_target_logits = (
-        TPUModelRunner.spec_gather_bonus_and_target_logits.__get__(runner)
+    runner.input_batch.req_output_token_ids = [req.output_token_ids]
+    md = _verify_md([[5, 5, 5]])
+    runner.execute_model_state = SimpleNamespace(
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens={"r0": 1},
+            finished_req_ids=set(),
+            has_structured_output_requests=False,
+            scheduled_spec_decode_tokens={},
+        ),
+        draft_chunks=[],
+        logits_list=[logits],
+        num_reqs_list=[1],
+        spec_decode_metadata_list=[md],
+        mamba_state_indices_list=None,
+        mamba_boundary_plans=None,
+        pooler_output_list=[],
+        top_tokens=False,
+        distributed_sampling_modes=[],
+        kv_save_nan_check=None,
+        prompt_logprobs_chunks=[],
     )
     if needs_logprobs:
         runner.input_batch.max_num_logprobs = 1
@@ -655,6 +590,9 @@ def test_precompile_warms_shared_stop_masked_helper(
     runner.spec_gather_bonus_and_target_logits = (
         TPUModelRunner.spec_gather_bonus_and_target_logits.__get__(runner)
     )
+    runner._precompile_rejection_sampler_from_argmax = (
+        TPUModelRunner._precompile_rejection_sampler_from_argmax.__get__(runner)
+    )
 
     with torch.compiler.set_stance("force_eager"):
         TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
@@ -677,3 +615,55 @@ def test_precompile_warms_shared_stop_masked_helper(
             assert (kw["accept_u"] is not None) is is_synthetic
     else:
         assert len(masked_calls) == 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_compiled_shared_stop_argmax_masked_on_tpu_matches_reference(
+    dtype: torch.dtype,
+) -> None:
+    import torch_tpu  # noqa: F401
+
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(6, 1024, generator=gen, dtype=dtype)
+    # Stop token 5 leads every row; distinct non-stop runner-ups ensure active
+    # rows pick the runner-up while inactive rows keep stop token 5.
+    logits[:, 5] = 20.0
+    for row, runner_up in enumerate((17, 31, 42, 55, 73, 99)):
+        logits[row, runner_up] = 10.0
+
+    # r0: num_out=3, min_tokens=5 -> rows 0..1 masked, rows 2..3 unmasked.
+    # r1: num_out=0, min_tokens=5 -> rows 4..5 masked.
+    state = _tracker_state([("r0", 5, 3, [5, 11], False), ("r1", 5, 0, [5, 11], False)])
+    rows = min_tokens.verify_logits_rows(state, 0, [3, 1])
+    table = min_tokens.build_stop_table(state, rows, logits.shape[0])
+    assert table is not None
+    shared = min_tokens.extract_shared_stop_set(*table, logits.shape[-1])
+    assert shared is not None
+
+    md = _verify_md([[0, 0, 0], [0]])
+    ref_runner = _verify_runner(spec_k=3)
+    with torch.compiler.set_stance("force_eager"):
+        ref_logits = min_tokens.apply_stop_table(ref_runner, logits, *table)
+        ref_bonus, ref_target = ref_runner.spec_bonus_and_target_logits(
+            ref_logits, md.bonus_logits_indices, md.target_logits_indices
+        )
+        ref_target_argmax = torch.argmax(ref_target, dim=-1)
+
+    tpu = torch.device("tpu")
+    tpu_runner_stub = SimpleNamespace(
+        device=tpu,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+    got_bonus, got_target = min_tokens.verify_shared_stop_argmax_masked(
+        tpu_runner_stub,
+        logits.to(tpu),
+        md.bonus_logits_indices.to(tpu),
+        md.target_logits_indices.to(tpu),
+        shared,
+    )
+    assert torch.equal(got_bonus.cpu(), ref_bonus)
+    assert torch.equal(got_target.cpu(), ref_target_argmax)
+    assert got_bonus.cpu().tolist() == [5, 99]
+    assert got_target.cpu().tolist() == [17, 31, 5, 73]
