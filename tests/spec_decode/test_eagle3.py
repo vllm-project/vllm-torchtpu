@@ -3925,6 +3925,7 @@ def test_forward_draft_suspends_target_padding_mask(
         target_captured = run_moe_paths()
 
         proposer, run = _forward_draft_harness(monkeypatch)
+        proposer.runner._token_padding_state = state
         draft_captured = {}
 
         class _DraftProgram:
