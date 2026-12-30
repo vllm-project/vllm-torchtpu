@@ -847,11 +847,18 @@ def gather_candidate_keys(
     rotate = physical_block_ids.shape[1] % (units * group) == 0
     steps_per_group = max(1, physical_block_ids.shape[1] // (units * group))
     mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    rows = count // per_page * PAGE_ROWS
+    # Only steps holding a valid ID write their span, so the result needs no
+    # room for padding IDs: the one step that straddles the last ID writes
+    # only its leading pages. A padded result would cost XLA a copy of all K.
+    # A span holds its IDs page by page (per_page IDs x PAGE_ROWS rows each),
+    # so with both guards its first count % group IDs are whole leading pages.
+    exact = count % per_page == 0 and group % per_page == 0
+    out_rows = rows if exact else units * per_unit // per_page * PAGE_ROWS
+    tail_step, tail_span = count // group, count % group * PAGE_ROWS
 
     @pl.kernel(
-        out_type=jax.ShapeDtypeStruct(
-            (units * per_unit // per_page * PAGE_ROWS, PAGE_RECORDS), jnp.int32
-        ),
+        out_type=jax.ShapeDtypeStruct((out_rows, PAGE_RECORDS), jnp.int32),
         scratch_types=(
             pltpu.VMEM((meta_steps, group), jnp.int32),
             pltpu.VMEM((meta_steps,), jnp.int32),
@@ -991,14 +998,21 @@ def gather_candidate_keys(
 
         def write(step, wait=False):
             slot = step % buffers
+            target = destination(step)
 
-            @pl.when(live(step))
-            def transfer():
-                target = out.reshape(-1, block).at[
-                    pl.ds(destination(step) * span, span)
-                ]
-                copy = pltpu.make_async_copy(words.at[slot], target, write_sem.at[slot])
+            def transfer(size):
+                copy = pltpu.make_async_copy(
+                    words.at[slot, pl.ds(0, size)],
+                    out.reshape(-1, block).at[pl.ds(target * span, size)],
+                    write_sem.at[slot],
+                )
                 (copy.wait if wait else copy.start)()
+
+            if exact and tail_span:
+                pl.when(live(step) & (target != tail_step))(lambda: transfer(span))
+                pl.when(live(step) & (target == tail_step))(lambda: transfer(tail_span))
+            else:
+                pl.when(live(step))(lambda: transfer(span))
 
         for step in range(min(buffers - 1, steps)):
             pl.when(step < active)(
@@ -1025,4 +1039,4 @@ def gather_candidate_keys(
                 lambda last=last: write(active - last - 1, wait=True)
             )
 
-    return kernel(banks, ids, control)[: count // per_page * PAGE_ROWS]
+    return kernel(banks, ids, control)[:rows]
