@@ -62,3 +62,16 @@ def test_candidate_block_scores_bitexact(rows, width, live):
     np.testing.assert_array_equal(
         np.asarray(result).view(np.int32), expected.astype(np.float32).view(np.int32)
     )
+
+    # Callers that read no block at or past a row's length may skip the fill.
+    unfilled = candidate_block_scores(
+        jnp.asarray(scores),
+        jnp.asarray(lengths),
+        block_size=BLOCK,
+        fill_unscored=False,
+    )
+    visible = np.arange(expected.shape[1])[None, :] < -(-lengths[:, None] // BLOCK)
+    np.testing.assert_array_equal(
+        np.where(visible, np.asarray(unfilled).view(np.int32), 0),
+        np.where(visible, expected.astype(np.float32).view(np.int32), 0),
+    )

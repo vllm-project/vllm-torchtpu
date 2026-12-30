@@ -178,13 +178,15 @@ def _publish_candidate_blocks(
     """Match vLLM candidate_blocks.py: per-query block maxima and newest block."""
     rows, width = scores.shape
     lengths = jnp.clip(lengths, 0, width)
+    blocks = -(-width // block_size)
+    cand_k = min(count, blocks)
+    # The SparseCore selection reads no block at or past a row's length.
+    sparse = unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0
     if block_scores is None:
         block_scores = publication.candidate_block_scores(
-            scores, lengths, block_size=block_size
+            scores, lengths, block_size=block_size, fill_unscored=not sparse
         )
-    blocks = block_scores.shape[1]
-    cand_k = min(count, blocks)
-    if unordered and blocks >= 2048 and blocks % 16 == 0 and cand_k % 16 == 0:
+    if sparse:
         block_lengths = (lengths + block_size - 1) // block_size
         published = _sparsecore_top_k(
             block_scores,

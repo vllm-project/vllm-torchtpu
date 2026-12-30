@@ -158,11 +158,20 @@ class Radix:
             )
 
 
-@functools.partial(jax.jit, static_argnames=("block_size",))
+@functools.partial(jax.jit, static_argnames=("block_size", "fill_unscored"))
 def candidate_block_scores(
-    scores: jax.Array, lengths: jax.Array, *, block_size: int
+    scores: jax.Array,
+    lengths: jax.Array,
+    *,
+    block_size: int,
+    fill_unscored: bool = True,
 ) -> jax.Array:
-    """Reduce visible token scores by block and force the newest block to win."""
+    """Reduce visible token scores by block and force the newest block to win.
+
+    ``fill_unscored=False`` may leave the blocks of score tiles past a row
+    tile's longest row unwritten instead of -inf, for callers that read no
+    block at or past a row's length.
+    """
     rows, width = scores.shape
     blocks = pl.cdiv(width, block_size)
     lengths = jnp.clip(lengths, 0, width)
@@ -178,7 +187,9 @@ def candidate_block_scores(
         if width % pltpu.get_tpu_info().num_lanes:
             config = None  # Score windows are read in whole lanes.
     if config is not None:
-        return _candidate_block_scores(scores, lengths, block_size, config)
+        return _candidate_block_scores(
+            scores, lengths, block_size, config, fill_unscored
+        )
     masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
     reduced = (
         jnp.pad(
@@ -208,7 +219,7 @@ def _block_max_config(rows, width, block_size):
     return row_tile, block_tile
 
 
-def _candidate_block_scores(scores, lengths, block_size, config):
+def _candidate_block_scores(scores, lengths, block_size, config, fill_unscored):
     rows, width = scores.shape
     row_tile, block_tile = config
     lanes = pltpu.get_tpu_info().num_lanes
@@ -221,7 +232,7 @@ def _candidate_block_scores(scores, lengths, block_size, config):
     # Score tiles past a row tile's longest row hold no visible key: they are
     # not read, and their blocks are -inf, so the cost follows the context,
     # not the width. One grid step per row tile streams its live tiles and
-    # writes every -inf tile with concurrent copies of one buffer.
+    # writes every -inf tile, when asked, with concurrent copies of a buffer.
     longest = lengths.reshape(rows // row_tile, row_tile).max(axis=1)
     live_tiles = pl.cdiv(longest, token_tile)
 
@@ -266,9 +277,10 @@ def _candidate_block_scores(scores, lengths, block_size, config):
                 pl.when(tile < tiles - 1)(lambda: copy(token_tile))
                 pl.when(tile == tiles - 1)(lambda: copy(tail))
 
+        unscored = tiles if fill_unscored else live
         empty[...] = jnp.full(empty.shape, -jnp.inf, empty.dtype)
 
-        @pl.loop(live, tiles)
+        @pl.loop(live, unscored)
         def fill(tile):
             pltpu.make_async_copy(empty, output_tile(tile), fill_sem).start()
 
@@ -323,7 +335,7 @@ def _candidate_block_scores(scores, lengths, block_size, config):
                 outputs.at[slot], output_tile(tile), output_sems.at[slot]
             ).wait()
 
-        @pl.loop(live, tiles)
+        @pl.loop(live, unscored)
         def filled(tile):
             pltpu.make_async_copy(empty, output_tile(tile), fill_sem).wait()
 
