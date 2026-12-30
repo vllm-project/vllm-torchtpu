@@ -663,9 +663,12 @@ def prepare_routed_gmm_inputs(
     """Prepare the local-only routing layout using already-local expert ids.
 
     ``rows_dtype``: ``hidden_states_local`` are 32-bit words holding rows of
-    that dtype (`ragged_gather_v2`'s). ``row_scale`` (f32 [T, 1]): the
-    routed rows come as (rows, their scales [T * topk, 1]), both from the
-    permute. Only the SparseCore ragged permute takes either.
+    that dtype (`ragged_gather_v2`'s); only the SparseCore ragged permute
+    takes it. ``row_scale`` (f32 [T, 1]): the routed rows come as (rows,
+    their scales [T * topk, 1]): on the ragged permute both from the
+    permute; on the non-EP paths the scales ride the argsort as its payload
+    (a TensorCore gather of 32,768 of them costs ~150 us, the payload next
+    to nothing), or are gathered where that sort does not run.
 
     With `defer_bounded_permute`, the routed rows are None where the bounded
     one-hot permute would build them (the caller runs it, or folds it into
@@ -721,12 +724,13 @@ def prepare_routed_gmm_inputs(
     token_bits = max(1, (num_tokens_local - 1).bit_length())
     packable = (local_num_experts + 1).bit_length() + token_bits < 31
     flat_bits = max(1, (token_indices_flat.shape[0] - 1).bit_length())
+    flat_packable = (local_num_experts + 1).bit_length() + flat_bits < 31
     single_sort = (
         _SINGLE_SORT
         and argsort_revert_indices is None
         and not ragged_permute
         and token_indices_flat.shape[0] <= _SINGLE_SORT_MAX_ROWS
-        and (local_num_experts + 1).bit_length() + flat_bits < 31
+        and flat_packable
     )
     token_indices_sorted: jax.Array | None = None
     if (
@@ -739,13 +743,32 @@ def prepare_routed_gmm_inputs(
             .at[argsort_revert_indices]
             .set(token_indices_flat, unique_indices=True)
         )
-    sorted_indices = (
-        jnp.argsort(sort_keys)
-        if token_indices_sorted is None
+    # Non-EP e4m3 rows: each route's row scale, sorted with the routes.
+    scale_flat = (
+        None
+        if row_scale is None or ragged_permute
+        else jnp.repeat(row_scale[:, 0], topk)
+    )
+    sorted_indices = sorted_scale = None
+    if (
+        token_indices_sorted is None
         and not single_sort
         and (argsort_revert_indices is None or not packable)
-        else None
-    )
+    ):
+        if scale_flat is None or not flat_packable:
+            sorted_indices = jnp.argsort(sort_keys)
+        else:
+            # The scales ride the sort as its payload. Keys packed with route
+            # ids are unique, so this is jnp.argsort's stable order, and the
+            # packed key|token sort's below: equal keys keep route order,
+            # which is token order.
+            iota = jnp.arange(sort_keys.shape[0], dtype=jnp.int32)
+            packed_ki, sorted_scale = jax.lax.sort(
+                (jnp.left_shift(sort_keys, flat_bits) | iota, scale_flat),
+                num_keys=1,
+                is_stable=False,
+            )
+            sorted_indices = jnp.bitwise_and(packed_ki, (1 << flat_bits) - 1)
 
     if argsort_revert_indices is not None:
         group_sizes_local = bucket_counts[:local_num_experts]
@@ -843,9 +866,15 @@ def prepare_routed_gmm_inputs(
         x = pair_gather.pair_gather(hidden_states_local, token_indices_sorted)
     else:
         x = hidden_states_local[token_indices_sorted]
-    assert (rows_dtype is None and row_scale is None) or (
-        use_ep and use_sparse_core and ragged_permute
-    )
+    assert rows_dtype is None or ragged_permute
+    assert row_scale is None or ragged_permute or not use_ep
+    if scale_flat is not None:
+        x = (
+            x,
+            row_scale[token_indices_sorted]
+            if sorted_scale is None
+            else sorted_scale[:, None],
+        )
     out = (
         x,
         group_sizes_local,
@@ -2240,6 +2269,9 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype, padded_hidden_size=padded_hidden_size,
     ):
         # TPU_MOE_NONEP_ROWS "e4m3": quantize each token once, move e4m3.
+        # The rows are permuted as e4m3: a uint32 word view needs a
+        # [T, H // 4, 4] relayout that costs 3x the routed step (j-a22dddfb,
+        # 22.3 vs 6.8 ms at T 16384).
         rows8, row_scale = quantize_rows_fp8(hidden_states)
     (
         x,
@@ -2263,15 +2295,12 @@ def fused_moe_func(
         defer_bounded_permute=fold is not None,
         defer_dense_permute=fold is not None and _fold_dense_permute(),
         rows_dtype=rows_dtype,
-        row_scale=hidden_scale,
+        row_scale=hidden_scale if hidden_scale is not None else row_scale,
     )
-    # SP e4m3 rows (hidden_scale): the permute returns (rows, row scales).
-    x, lhs_scale = x if hidden_scale is not None else (x, None)
-    if rows8 is not None:
-        # Each gathered e4m3 row's scale. The rows are gathered as e4m3: a
-        # uint32 word view needs a [T, H // 4, 4] relayout that costs 3x
-        # the routed step (j-a22dddfb, 22.3 vs 6.8 ms at T 16384).
-        lhs_scale = row_scale[token_indices_sorted]
+    # e4m3 rows (SP hidden_scale, rows8): the permute returns (rows, scales).
+    x, lhs_scale = (
+        x if hidden_scale is not None or rows8 is not None else (x, None)
+    )
     if fold is not None and x is not None:
         fold = None  # the bounded permute did not apply; nothing deferred
     if fold is not None:

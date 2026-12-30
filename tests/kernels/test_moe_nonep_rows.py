@@ -28,6 +28,7 @@ import pytest
 jax = pytest.importorskip("jax")
 
 import jax.numpy as jnp  # noqa: E402
+from jax.extend import core as jax_core  # noqa: E402
 
 from vllm_torchtpu.kernels.megablox import pair_combine as pc  # noqa: E402
 from vllm_torchtpu.kernels.megablox import pair_gather as pg  # noqa: E402
@@ -326,6 +327,54 @@ def test_items_e4m3():
     assert fmg._nonep_rows_items("combine+e4m3") == {"combine", "e4m3"}
     assert fmg._nonep_rows_items("all+e4m3") == {"sort", "combine", "permute", "e4m3"}
     assert "e4m3" not in fmg._nonep_rows_items("all")
+
+
+def _f32_gathers(jaxpr):
+    n = 0
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "gather" and eqn.outvars[0].aval.dtype == jnp.float32:
+            n += 1
+        for sub in jax_core.jaxprs_in_params(eqn.params):
+            n += _f32_gathers(sub)
+    return n
+
+
+@pytest.mark.parametrize(
+    "t,skip,pad",
+    [(1024, True, 37), (2048, False, 0), (512, True, 5)],  # 4096, 8192, 2048 routes
+)
+def test_e4m3_row_scales_sorted_with_routes(monkeypatch, t, skip, pad):
+    """prepare_routed_gmm_inputs(row_scale=...) on the non-EP path: the routed
+    rows come with row_scale[tokens], bit for bit, invalid routes included.
+    Past the counting sort's envelope the scales ride the argsort's payload,
+    so no f32 gather is traced; within it they are gathered."""
+    monkeypatch.setattr(fmg, "_NONEP_ROWS", frozenset(("e4m3",)))
+    monkeypatch.setattr(fmg, "_COUNTING_SORT", True)
+    monkeypatch.setattr(fmg, "_SINGLE_SORT", True)
+    e = 128
+    ids, w = _routing(t, e, seed=t, empty=(3,), pad_tokens=pad)
+    x = jnp.zeros((t, 256), jnp.float8_e4m3fn)
+    scale = jax.random.uniform(jax.random.key(t), (t, 1), jnp.float32)
+
+    def prep(s):
+        return fmg.prepare_routed_gmm_inputs(
+            x,
+            ids,
+            w,
+            local_num_experts=e,
+            topk=TOPK,
+            use_ep=False,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=2048,
+            skip_padded_tokens=skip,
+            with_valid_count=True,
+            row_scale=s,
+        )
+
+    (_, got), *_, tokens, _ = prep(scale)
+    _assert_bitwise(got, scale[tokens])
+    payload = t * TOPK > fmg._SINGLE_SORT_MAX_ROWS
+    assert _f32_gathers(jax.make_jaxpr(prep)(scale).jaxpr) == (0 if payload else 1)
 
 
 @pytest.mark.parametrize("t,skip,pad", [(1024, True, 37), (768, False, 0)])
