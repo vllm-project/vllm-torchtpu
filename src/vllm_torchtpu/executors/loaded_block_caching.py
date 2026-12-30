@@ -21,9 +21,11 @@ group in the block pool, ~4k entries for a 131k-token DeepSeek-V4.1 request,
 on the engine loop between taking a step's output and sending the next step,
 which every data-parallel rank's workers wait for.
 
-No lookup can use those entries before the next `schedule()`: a block hashed
+No lookup can use those entries before the step is sent: a block hashed
 during a step counts as a miss until `KVCacheManager.new_step_starts`
-(`vllm_torchtpu._patch_vllm_same_step_prefix_hits`). So `install` wraps the
+(`vllm_torchtpu._patch_vllm_same_step_prefix_hits`), which the next
+`schedule()` calls, or an admission in the wait before it
+(`core/admit_off.py`). So `install` wraps the
 KV cache coordinator's `cache_blocks`; once an executor calls `enable`, the
 calls made for a request whose load just completed are kept, in order, and
 run as they were made when the executor calls `flush` right after it sends

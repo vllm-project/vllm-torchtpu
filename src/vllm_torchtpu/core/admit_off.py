@@ -245,6 +245,9 @@ def admit_one(sched: Any, request: Any) -> bool:
     request_id = request.request_id
     boundary_before = request.shared_prefix_boundary
 
+    # schedule() does this before its lookups: the last step is sent, so the
+    # blocks it fills are written before this request runs and count as hits.
+    kvm.new_step_starts()
     (
         new_computed_blocks,
         num_new_local_computed_tokens,
