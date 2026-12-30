@@ -50,6 +50,8 @@ fi
 # Prompts reach the engine core as one array: decoding, packing and hashing a 300K-token list holds the
 # GIL for ~19 ms on the input thread, and the step loop waits for it (s214a: 0.43 ms off the mean step).
 export VLLM_TPU_PACKED_PROMPT_IDS=1 VLLM_TPU_ENGINE_ARRAY_PROMPT=1
+# An arriving prompt is admitted while the engine core waits for a step, and enters the prefix cache once the step is sent.
+export VLLM_TPU_ADMIT_OFF=4 VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND=1
 # An explicit collection stops all 16 ranks for 20 to 60 ms and frees almost nothing; the default is every
 # 500 steps (s213a: 0.26 ms off the mean step).
 export TPU_GC_COLLECT_EVERY=5000
