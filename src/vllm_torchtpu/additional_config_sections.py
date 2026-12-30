@@ -76,6 +76,13 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # Read with additional_config_flags.additional_config_bool by
 # platforms/tpu_platform.py, models/gemma4/patch.py and runner/tpu_runner.py.
 FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype, off by default: read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py
+# and distributed/tpu_communicator.py.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens, off
 # by default: read with additional_config_flags.additional_config_bool by
@@ -154,6 +161,12 @@ TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY = "tpu_auto_runai_memory_limit"
 TPU_COMPILE_KEY = "tpu_compile"
 # worker/cpu_pinning.py
 TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
+# models/qwen3_5/experimental/decode_switches.py: the decode fast paths (its
+# `enabled` switch and `off` list).
+TPU_DECODE_FAST_PATHS_KEY = "tpu_decode_fast_paths"
+# models/qwen3_5/experimental/decode_switches.py: the ragged all-to-all MoE
+# exchange (`MoeExchange`), the parent switch of its decode paths.
+TPU_MOE_EXCHANGE_KEY = "tpu_moe_exchange"
 # distributed/tpu_multiport_dp.py: single-host multi-port DP. Launch topology
 # only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 TPU_MULTIPORT_DP_KEY = "tpu_multiport_dp"
@@ -181,6 +194,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         DENSE_SP_HIER_RS_KEY,
         EMIT_PLACEMENT_KEY,
         FUSED_RMSNORM_FP8_KEY,
+        MOE_PACKED_DISPATCH_KEY,
         MOE_REMOTE_SCATTER_KEY,
         MOE_ROUTING_COUNTS_DIR_KEY,
         NEWREQ_BLKARR_KEY,
@@ -200,6 +214,8 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         TPU_COMPILE_KEY,
         TPU_CPU_PINNING_KEY,
+        TPU_DECODE_FAST_PATHS_KEY,
+        TPU_MOE_EXCHANGE_KEY,
         TPU_MULTIPORT_DP_KEY,
         TPU_NUM_CHIPS_KEY,
         TPU_ONLINE_FP8_KEY,
