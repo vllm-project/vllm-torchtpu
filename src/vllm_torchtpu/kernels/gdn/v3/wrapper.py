@@ -468,7 +468,9 @@ def fused_conv1d_gdn(
         prefill_only: Run only PER_SEQ, leaving decode/verify checkpoints
             untouched. Mutually exclusive with batched_only.
         zero_initialize_out: Whether to zero-initialize the output buffer before
-            executing non-batched sequences.
+            executing non-batched sequences. Ignored with `output_gate`: the
+            norm zeroes rows past the step's tokens and every row before
+            them is written, so no caller sees an unwritten row.
         compute_precision: Computation precision dtype.
         kernel_act_dtype: Dtype qkv, b and a are cast to before the kernel.
         kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
@@ -837,7 +839,11 @@ def fused_conv1d_gdn(
 
         in_out_spec = None
         out_shape = cfg.get_out_shape()
-        if in_act is None and zero_initialize_out:
+        # With the output norm (non-speculative calls) the buffer needs no
+        # zero fill: the norm zeroes rows past the step's tokens, every row
+        # before them belongs to a sequence of [0, distribution[-1]), and the
+        # BATCHED and PER_SEQ copy-outs write exactly each sequence's rows.
+        if in_act is None and zero_initialize_out and output_gate is None:
             in_act = jnp.zeros_like(out_shape)
         if in_act is not None:
             out_shape = in_act
