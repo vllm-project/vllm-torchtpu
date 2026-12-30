@@ -8208,13 +8208,10 @@ class TPUModelRunner(GPUModelRunner):
         do, hence the min.
         """
         assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
         return _get_padded_token_len(
             self.num_tokens_paddings,
-            min(
-                self.max_num_reqs
-                * (self.speculative_config.num_speculative_tokens + 1),
-                self.num_tokens_paddings[-1],
-            ),
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
 
     @contextlib.contextmanager
