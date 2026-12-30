@@ -435,13 +435,10 @@ def glm53_dsa_indexer_select(
             out = out.at[begin : begin + cur].set(packed_rows(q_start, cur))
         return out
 
-    def causal_packed() -> jax.Array:
-        return kpool.causal_packed_pools(
-            rows_slice(pos, row_start, local), selected, kpool=kp
-        )
-
-    max_len = jnp.max(jnp.where(valid, pos + 1, 0))
-    packed = jax.lax.cond(max_len <= spec.dense_len, causal_packed, sparse_packed)
+    # No short-context branch: a row with at most `selected` visible pools
+    # selects all of them either way, and a conditional would wall the scorer
+    # and the SparseCore top-k off from the attention work that can overlap them.
+    packed = sparse_packed()
     if sharded:
         packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
     rows = kpool.expand_packed_pools(packed, pos, kpool=kp, width=width)
