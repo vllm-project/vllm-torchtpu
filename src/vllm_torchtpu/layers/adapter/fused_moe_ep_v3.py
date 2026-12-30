@@ -323,12 +323,29 @@ DEFAULT_STEP_MIN_TOKENS = 64
 STEP_MIN_TOKENS_BY_LAYOUT: dict[tuple[int, int], int] = {(4, 2): 32, (1, 8): 33}
 
 
+def _parallel_layout(parallel_config: Any = None) -> tuple[int, int] | None:
+    """(data_parallel_size, tensor_parallel_size) of ``parallel_config``, or of
+    this process's initialized model-parallel groups; None when neither is
+    available (for example, before the workers set up their groups)."""
+    if parallel_config is not None:
+        return (
+            int(parallel_config.data_parallel_size),
+            int(parallel_config.tensor_parallel_size),
+        )
+    from vllm.distributed import parallel_state
+
+    if not parallel_state.model_parallel_is_initialized():
+        return None
+    return (
+        int(parallel_state.get_dp_group().world_size),
+        int(parallel_state.get_tp_group().world_size),
+    )
+
+
 def step_min_tokens(parallel_config: Any = None) -> int:
     """The per-rank row gate for the layout of ``parallel_config``, or of this
     process's model-parallel groups when it is None."""
-    from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
-
-    layout = _sp.parallel_layout(parallel_config)
+    layout = _parallel_layout(parallel_config)
     if layout is None:
         return DEFAULT_STEP_MIN_TOKENS
     return STEP_MIN_TOKENS_BY_LAYOUT.get(layout, DEFAULT_STEP_MIN_TOKENS)
@@ -462,9 +479,8 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
     parallel_config = _current_parallel_config()
     gate = step_min_tokens(parallel_config)
     if tp > 1:
-        from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
-
-        start = _sp.min_rows(parallel_config)
+        # No step runs replicated: every sequence-parallel step is sliced.
+        start = 0
         # Under tensor parallelism the fused kernel takes only the
         # sequence-parallel steps. A step below `start` rows keeps its rows
         # replicated and is served by the few-token kernel up to `cap` rows and
@@ -499,8 +515,7 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
         raise ValueError(
             "The MoE kernel thresholds leave steps between the two kernels ("
             f"{rule}). The few-token cap and this layout's entries in "
-            "STEP_MIN_TOKENS_BY_LAYOUT and sequence_parallel's row table "
-            "must meet."
+            "STEP_MIN_TOKENS_BY_LAYOUT must meet."
         )
     logger.info_once("MoE kernels: %s.", rule)
 
@@ -545,9 +560,9 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
     # collapses to width 1.
     tp = _tensor_parallel_size()
     parallel_config = _current_parallel_config()
-    from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
-
-    if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
+    if tp > 1 and not (
+        envs.TPU_MOE_SEQUENCE_PARALLEL and layer.moe_config.is_sequence_parallel
+    ):
         logger.warning_once(
             "Fused EP MoE not engaged on layer %s: under tensor parallelism "
             "(tp_size=%d) without sequence parallelism (layer_is_sp=%s) the "
@@ -892,7 +907,7 @@ def _current_parallel_config() -> Any:
     """The parallel config of the vLLM config in context, or None outside one.
 
     Weight load reads the layout here rather than off the model-parallel
-    groups (`sequence_parallel.parallel_layout(None)`), for the reason
+    groups (`_parallel_layout(None)`), for the reason
     `_tensor_parallel_size` gives.
     """
     from vllm.config import get_current_vllm_config
