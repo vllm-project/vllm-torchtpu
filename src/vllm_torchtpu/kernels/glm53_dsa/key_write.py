@@ -138,17 +138,20 @@ def _key_write_kernel(
     stage_k_ref,
     stage_g_ref,
     stage_w_ref,
+    row_raw_ref,
     seg_ref,
     rec_ref,
     cand_ref,
     stage_ref,
     ring_ref,
+    done_ref,
     sems,
     *,
     layout: Glm53DsaPoolLayout,
     max_segments: int,
     pad: int,
     rowwise: bool,
+    decode_tiles: int,
 ):
     del aux_in  # aliased to aux_ref
     tokens = k_ref.shape[0]
@@ -162,104 +165,34 @@ def _key_write_kernel(
     halves = records // _LANES  # page rows per record field
     sem_read, sem_write, sem_ring = sems.at[0], sems.at[1], sems.at[2]
 
-    # 1. Segments: the rows of one request inside one block. Per segment s:
-    #    seg_ref[:, s] = (first row, rows, first position, block, completions,
-    #    first completing position). Segments with completions are listed in
-    #    rec_ref (their block rows [0, rows) are read now and written back at
-    #    the end); the last ring_size rows of every segment are staged for the
-    #    ring, and those of segments without completions listed in ring_ref.
     num_seqs = jnp.clip(nseq_ref[0], 0, num_seqs_cap)
     k_copy = pltpu.make_async_copy(k_hbm, k_ref, sems.at[3])
     gate_copy = pltpu.make_async_copy(gate_hbm, gate_ref, sems.at[4])
     k_copy.start()
     gate_copy.start()
 
-    def page_copy(s, *, write: bool):
-        hbm = aux_ref.at[seg_ref[3, s], pl.ds(0, rows)]
-        vmem = pages_ref.at[s, pl.ds(0, rows)]
-        src, dst = (vmem, hbm) if write else (hbm, vmem)
-        return pltpu.make_async_copy(src, dst, sem_write if write else sem_read)
+    # 2. Keys and gates in f32: rows load at any offset from 32-bit scratch.
+    def keys_to_f32():
+        k_copy.wait()
+        gate_copy.wait()
 
-    def per_request(i, counts):
-        start = jnp.clip(qsl_ref[i], 0, tokens)
-        end = jnp.clip(qsl_ref[i + 1], start, tokens)
-
-        def cond(c):
-            return (c[0] < end) & (c[1] < max_segments)
-
-        def body(c):
-            t, n_seg, n_rec_seg, n_staged, n_ring = c
-            p = pos_ref[t]
-            b = block_ref[t]
-            n = jnp.minimum(end - t, bs - jax.lax.rem(jnp.maximum(p, 0), bs))
-            keep = (b >= 0) & (p >= 0)
-            q0 = p + (kp - 1) - jax.lax.rem(p, kp)
-            n_rec = jnp.where(keep & (q0 < p + n), (p + n - 1 - q0) // kp + 1, 0)
-            last = jnp.where(keep, jnp.minimum(n, rs), 0)
-            # A rowwise tile converts every row; otherwise rows are staged.
-            first_key = t + n - last if rowwise else n_staged
-            # Stores past this segment's entries (a dropped segment, staged rows
-            # past `last`) are overwritten by the next segment or never read:
-            # stores cost less than branches here.
-            for i, v in enumerate((t, n, p, b, n_rec, q0, first_key)):
-                seg_ref[i, n_seg] = v
-
-            @pl.when(n_rec > 0)
-            def _():
-                rec_ref[n_rec_seg] = n_seg
-                page_copy(n_seg, write=False).start()
-
-            spare = ring_ref.shape[0] - 1
-            for i in range(rs):
-                key = first_key + i
-                stage_ref[0, key] = t + n - last + i
-                stage_ref[1, key] = n_seg
-                stage_ref[2, key] = jax.lax.rem(p + n - last + i, rs)
-                # Rows of segments with completions go out with the page.
-                ring_ref[jnp.where(n_rec > 0, spare, n_ring + i)] = key
-
-            ring_only = jnp.where(n_rec > 0, 0, last)
-            return (
-                t + n,
-                n_seg + keep.astype(jnp.int32),
-                n_rec_seg + (n_rec > 0).astype(jnp.int32),
-                n_staged + last,
-                n_ring + ring_only,
+        def widen(start, size):
+            kf_ref[pl.ds(pad + start, size)] = k_ref[pl.ds(start, size)].astype(
+                jnp.float32
+            )
+            gf_ref[pl.ds(pad + start, size)] = gate_ref[pl.ds(start, size)].astype(
+                jnp.float32
             )
 
-        return jax.lax.while_loop(cond, body, (start, *counts))[1:]
+        chunks, tail = divmod(tokens, _WIDEN_ROWS)
 
-    zero = jnp.int32(0)
-    _, num_rec_segments, num_staged, num_ring = jax.lax.fori_loop(
-        0, num_seqs, per_request, (zero, zero, zero, zero)
-    )
-
-    def for_record_segments(action):
-        def body(i, carry):
-            action(rec_ref[i])
+        def widen_chunk(i, carry):
+            widen(pl.multiple_of(i * _WIDEN_ROWS, _WIDEN_ROWS), _WIDEN_ROWS)
             return carry
 
-        jax.lax.fori_loop(0, num_rec_segments, body, 0)
-
-    # 2. Keys and gates in f32: rows load at any offset from 32-bit scratch.
-    k_copy.wait()
-    gate_copy.wait()
-
-    def widen(start, size):
-        kf_ref[pl.ds(pad + start, size)] = k_ref[pl.ds(start, size)].astype(jnp.float32)
-        gf_ref[pl.ds(pad + start, size)] = gate_ref[pl.ds(start, size)].astype(
-            jnp.float32
-        )
-
-    chunks, tail = divmod(tokens, _WIDEN_ROWS)
-
-    def widen_chunk(i, carry):
-        widen(pl.multiple_of(i * _WIDEN_ROWS, _WIDEN_ROWS), _WIDEN_ROWS)
-        return carry
-
-    jax.lax.fori_loop(0, chunks, widen_chunk, 0)
-    if tail:
-        widen(chunks * _WIDEN_ROWS, tail)
+        jax.lax.fori_loop(0, chunks, widen_chunk, 0)
+        if tail:
+            widen(chunks * _WIDEN_ROWS, tail)
 
     # 3. Ring words, 8 rows at a time: of every row of a rowwise tile, else of
     #    the staged rows.
@@ -269,63 +202,6 @@ def _key_write_kernel(
             jax.lax.bitcast_convert_type(src_k[rows_], jnp.uint32),
             jax.lax.bitcast_convert_type(src_g[rows_], jnp.uint32),
         )
-
-    if rowwise:
-        for i in range(pl.cdiv(tokens, _SUBLANES)):
-            to_ring(kf_ref, gf_ref, pad + _SUBLANES * i, _SUBLANES * i)
-    else:
-
-        def gather_staged(i, carry):
-            row = pad + stage_ref[0, i]
-            stage_k_ref[pl.ds(i, 1)] = kf_ref[pl.ds(row, 1)]
-            stage_g_ref[pl.ds(i, 1)] = gf_ref[pl.ds(row, 1)]
-            return carry
-
-        jax.lax.fori_loop(0, num_staged, gather_staged, 0)
-
-        def convert_ring(i, carry):
-            start = pl.multiple_of(i * _SUBLANES, _SUBLANES)
-            to_ring(stage_k_ref, stage_g_ref, start, start)
-            return carry
-
-        jax.lax.fori_loop(0, pl.cdiv(num_staged, _SUBLANES), convert_ring, 0)
-
-    def ring_copy(i):
-        row = ring_ref[i]
-        return pltpu.make_async_copy(
-            stage_w_ref.at[pl.ds(row, 1)],
-            aux_ref.at[
-                seg_ref[3, stage_ref[1, row]], pl.ds(ring0 + stage_ref[2, row], 1)
-            ],
-            sem_ring,
-        )
-
-    def for_ring_only_rows(action):
-        def body(i, carry):
-            action(i)
-            return carry
-
-        jax.lax.fori_loop(0, num_ring, body, 0)
-
-    # Segments without a completion read nothing: their ring rows go out now.
-    for_ring_only_rows(lambda i: ring_copy(i).start())
-
-    def wait_pages():
-        for_record_segments(lambda s: page_copy(s, write=False).wait())
-
-    # Ring rows of segments with records go out with their page, after every
-    # ring read of the page.
-    def write_page(s):
-        first = seg_ref[6, s]
-        for i in range(rs):
-
-            @pl.when(i < jnp.minimum(seg_ref[1, s], rs))
-            def _():
-                row = first + i
-                entry = ring0 + stage_ref[2, row]
-                pages_ref[s, pl.ds(entry, 1)] = stage_w_ref[pl.ds(row, 1)]
-
-        page_copy(s, write=True).start()
 
     # 4. Records, one compute tile of up to 128 at a time.
     lane = jax.lax.broadcasted_iota(jnp.int32, (_FIELDS, _LANES), 1)
@@ -384,205 +260,457 @@ def _key_write_kernel(
         rows_ = pl.ds(half, _FIELDS, stride=halves)
         pages_ref[s, rows_, :] = jnp.where(mask, words, pages_ref[s, rows_, :])
 
-    def ring_slot(s, token, j, index):
-        """Slot j of tile row ``index`` from segment s's ring entry of ``token``."""
-        word = pages_ref[s, pl.ds(ring0 + jax.lax.rem(token, rs), 1), :]
-        ring_k, ring_g = _ring_to_rows(jnp.broadcast_to(word, (_SUBLANES, _LANES)))
-        slot_k_ref[j, pl.ds(index, 1)] = ring_k[:1]
-        slot_g_ref[j, pl.ds(index, 1)] = ring_g[:1]
+    # Decode: every request holds one row, request i in row i (a single-row
+    # segment). Rows are read and written by row: no segment walk or staging,
+    # and tile row t is batch row t, its other pool tokens from the ring.
+    def one_row_requests():
+        def body(i, ok):
+            return ok & (qsl_ref[i] == i)
 
-    if rowwise:
-        # 4. Steps of at most 128 rows: tile row t is batch row t. Slot j of
-        #    row t is row t - (kp - 1 - j) when that row holds the same block and
-        #    the previous position, else its ring row, from the page read.
-        def splat(t, carry):
-            pos_v_ref[pl.ds(pad + t, 1)] = jnp.full((1, _LANES), pos_ref[t], jnp.int32)
-            blk_v_ref[pl.ds(pad + t, 1)] = jnp.full(
-                (1, _LANES), block_ref[t], jnp.int32
-            )
-            return carry
+        return jax.lax.fori_loop(0, num_seqs + 1, body, num_seqs <= tokens)
 
-        jax.lax.fori_loop(0, tokens, splat, 0)
-        here = pl.ds(pad, _TILE)
-        row = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _LANES), 0)
-        pos_v, blk_v = pos_v_ref[here], blk_v_ref[here]
-        slot_k_ref[kp - 1] = kf_ref[here]
-        slot_g_ref[kp - 1] = gf_ref[here]
-        wait_pages()
+    def decode_step():
+        def row_page_copy(c, t, *, write: bool):
+            hbm = aux_ref.at[block_ref[t], pl.ds(0, rows)]
+            vmem = pages_ref.at[c, pl.ds(0, rows)]
+            src, dst = (vmem, hbm) if write else (hbm, vmem)
+            return pltpu.make_async_copy(src, dst, sem_write if write else sem_read)
 
-        def ring_rows(s):
-            """Segment s's ring rows of its first completion, to tile rows
-            ``kp * row + j`` (slot j of tile row ``row``)."""
-            t, p, q0 = seg_ref[0, s], seg_ref[2, s], seg_ref[5, s]
+        def completes(t):
+            p = pos_ref[t]
+            return (block_ref[t] >= 0) & (p >= 0), jax.lax.rem(p, kp) == kp - 1
 
-            @pl.when(q0 - (kp - 1) < p)
+        # Rows that complete a pool read their block rows [0, rows) now; done_ref
+        # lists them in row order, ends[i] counts those of tiles <= i.
+        def read_page(t, n):
+            keep, done = completes(t)
+
+            @pl.when(keep & done)
             def _():
-                first = ring0 + jax.lax.rem(q0 - (kp - 1), rs)
-                ring_raw_ref[pl.ds(kp * (t + q0 - p), kp - 1)] = pages_ref[
-                    s, pl.ds(first, kp - 1)
-                ]
+                done_ref[n] = t
+                row_page_copy(n, t, write=False).start()
 
-        for_record_segments(ring_rows)
-        for j in range(kp - 1):
-            back = kp - 1 - j
-            prev = pl.ds(pad - back, _TILE)
-            in_batch = (
-                (row >= back)
-                & (blk_v_ref[prev] == blk_v)
-                & (pos_v_ref[prev] == pos_v - back)
+            return n + (keep & done).astype(jnp.int32)
+
+        ends = []
+        for i in range(decode_tiles):
+            stop = jnp.minimum((i + 1) * _TILE, num_seqs)
+            ends.append(
+                jax.lax.fori_loop(i * _TILE, stop, read_page, ends[-1] if ends else 0)
             )
-            ring_k, ring_g = _ring_to_rows(ring_raw_ref[pl.ds(j, _TILE, stride=kp)])
-            slot_k_ref[j] = jnp.where(in_batch, kf_ref[prev], ring_k)
-            slot_g_ref[j] = jnp.where(in_batch, gf_ref[prev], ring_g)
-        tile_words = compute_words()
+        num_done = ends[-1]
 
-        def merge_segment(s):
-            t, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 2, 4, 5))
+        keys_to_f32()
+        for i in range(pl.cdiv(min(tokens, num_seqs_cap), _SUBLANES)):
+            to_ring(kf_ref, gf_ref, pad + _SUBLANES * i, _SUBLANES * i)
 
-            def merge_record(i, carry):
-                q = q0 + kp * i
-                c = t + q - p
-                r = jax.lax.rem(q // kp, records)
-                target = r % _LANES
-                moved = pltpu.roll(tile_words, (target - c) % _LANES, 1)[:_FIELDS]
-                merge(s, r // _LANES, moved, lane == target)
+        def ring_copy(t):
+            entry = ring0 + jax.lax.rem(pos_ref[t], rs)
+            return pltpu.make_async_copy(
+                stage_w_ref.at[pl.ds(t, 1)],
+                aux_ref.at[block_ref[t], pl.ds(entry, 1)],
+                sem_ring,
+            )
+
+        # Rows without a completion write their ring row now.
+        def write_ring(t, n):
+            keep, done = completes(t)
+            alone = keep & jnp.logical_not(done)
+            pl.when(alone)(lambda: ring_copy(t).start())
+            return n + alone.astype(jnp.int32)
+
+        num_alone = jax.lax.fori_loop(0, num_seqs, write_ring, 0)
+
+        def for_done(lo, hi, action):
+            def body(c, carry):
+                action(c)
                 return carry
 
-            jax.lax.fori_loop(0, n_rec, merge_record, 0)
-            write_page(s)
+            jax.lax.fori_loop(lo, hi, body, 0)
 
-        for_record_segments(merge_segment)
-    else:
-        wait_pages()  # sparse tiles read ring rows from the pages
+        for_done(0, num_done, lambda c: row_page_copy(c, 0, write=False).wait())
 
-        # 4a. Long segments: 128 consecutive records per tile, slot j of record lane l
-        #     at row base_j + kp * l (strided loads), merged with one lane mask.
-        def dense_segment(s):
-            t, n, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 1, 2, 4, 5))
-            r0 = jax.lax.rem(q0, bs) // kp
-            r1 = r0 + n_rec - 1
-            for h in range(halves):
+        def ring_rows(c):
+            """Row t's earlier pool tokens, to rows ``kp * t + j``."""
+            t = done_ref[c]
+            first = ring0 + jax.lax.rem(pos_ref[t] - (kp - 1), rs)
+            row_raw_ref[pl.ds(kp * t, kp - 1)] = pages_ref[c, pl.ds(first, kp - 1)]
 
-                @pl.when(
-                    (n_rec >= _DENSE_RECORDS)
-                    & (r0 < (h + 1) * _LANES)
-                    & (r1 >= h * _LANES)
-                )
+        for_done(0, num_done, ring_rows)
+
+        def merge_row(c, base):
+            t = done_ref[c]
+            p = pos_ref[t]
+            r = jax.lax.rem(p // kp, records)
+            target = r % _LANES
+            moved = pltpu.roll(words_ref[...], (target - t + base) % _LANES, 1)
+            merge(c, r // _LANES, moved[:_FIELDS], lane == target)
+            pages_ref[c, pl.ds(ring0 + jax.lax.rem(p, rs), 1)] = stage_w_ref[
+                pl.ds(t, 1)
+            ]
+            row_page_copy(c, t, write=True).start()
+
+        for i in range(decode_tiles):
+            lo = ends[i - 1] if i else 0
+
+            @pl.when(ends[i] > lo)
+            def _():
+                here = pl.ds(pad + i * _TILE, _TILE)
+                slot_k_ref[kp - 1] = kf_ref[here]
+                slot_g_ref[kp - 1] = gf_ref[here]
+                for j in range(kp - 1):
+                    ring_k, ring_g = _ring_to_rows(
+                        row_raw_ref[pl.ds(kp * i * _TILE + j, _TILE, stride=kp)]
+                    )
+                    slot_k_ref[j] = ring_k
+                    slot_g_ref[j] = ring_g
+                compute_words()
+                for_done(lo, ends[i], lambda c: merge_row(c, i * _TILE))
+
+        for_done(0, num_done, lambda c: row_page_copy(c, 0, write=True).wait())
+        for_done(0, num_alone, lambda c: ring_copy(0).wait())
+
+    def general_step():
+        # 1. Segments: the rows of one request inside one block. Per segment s:
+        #    seg_ref[:, s] = (first row, rows, first position, block, completions,
+        #    first completing position). Segments with completions are listed in
+        #    rec_ref (their block rows [0, rows) are read now and written back at
+        #    the end); the last ring_size rows of every segment are staged for the
+        #    ring, and those of segments without completions listed in ring_ref.
+        def page_copy(s, *, write: bool):
+            hbm = aux_ref.at[seg_ref[3, s], pl.ds(0, rows)]
+            vmem = pages_ref.at[s, pl.ds(0, rows)]
+            src, dst = (vmem, hbm) if write else (hbm, vmem)
+            return pltpu.make_async_copy(src, dst, sem_write if write else sem_read)
+
+        def per_request(i, counts):
+            start = jnp.clip(qsl_ref[i], 0, tokens)
+            end = jnp.clip(qsl_ref[i + 1], start, tokens)
+
+            def cond(c):
+                return (c[0] < end) & (c[1] < max_segments)
+
+            def body(c):
+                t, n_seg, n_rec_seg, n_staged, n_ring = c
+                p = pos_ref[t]
+                b = block_ref[t]
+                n = jnp.minimum(end - t, bs - jax.lax.rem(jnp.maximum(p, 0), bs))
+                keep = (b >= 0) & (p >= 0)
+                q0 = p + (kp - 1) - jax.lax.rem(p, kp)
+                n_rec = jnp.where(keep & (q0 < p + n), (p + n - 1 - q0) // kp + 1, 0)
+                last = jnp.where(keep, jnp.minimum(n, rs), 0)
+                # A rowwise tile converts every row; otherwise rows are staged.
+                first_key = t + n - last if rowwise else n_staged
+                # Stores past this segment's entries (a dropped segment, staged rows
+                # past `last`) are overwritten by the next segment or never read:
+                # stores cost less than branches here.
+                for i, v in enumerate((t, n, p, b, n_rec, q0, first_key)):
+                    seg_ref[i, n_seg] = v
+
+                @pl.when(n_rec > 0)
                 def _():
-                    base = pad + t - jax.lax.rem(p, bs) + kp * _LANES * h
-                    for j in range(kp):
-                        rows_ = pl.ds(base + j, _TILE, stride=kp)
-                        slot_k_ref[j] = kf_ref[rows_]
-                        slot_g_ref[j] = gf_ref[rows_]
-                    first = r0 - h * _LANES
+                    rec_ref[n_rec_seg] = n_seg
+                    page_copy(n_seg, write=False).start()
 
-                    @pl.when((first >= 0) & (q0 - (kp - 1) < p))
-                    def _():
-                        for j in range(kp - 1):
-                            token = q0 - (kp - 1) + j
-                            pl.when(token < p)(lambda: ring_slot(s, token, j, first))
+                spare = ring_ref.shape[0] - 1
+                for i in range(rs):
+                    key = first_key + i
+                    stage_ref[0, key] = t + n - last + i
+                    stage_ref[1, key] = n_seg
+                    stage_ref[2, key] = jax.lax.rem(p + n - last + i, rs)
+                    # Rows of segments with completions go out with the page.
+                    ring_ref[jnp.where(n_rec > 0, spare, n_ring + i)] = key
 
-                    words = compute_words()[:_FIELDS]
-                    mask = (lane >= first) & (lane <= r1 - h * _LANES)
-                    merge(s, h, words, mask)
+                ring_only = jnp.where(n_rec > 0, 0, last)
+                return (
+                    t + n,
+                    n_seg + keep.astype(jnp.int32),
+                    n_rec_seg + (n_rec > 0).astype(jnp.int32),
+                    n_staged + last,
+                    n_ring + ring_only,
+                )
 
-        for_record_segments(dense_segment)
+            return jax.lax.while_loop(cond, body, (start, *counts))[1:]
 
-        # 4b. Short segments (decode, verify windows): records gathered row by row
-        #     into tile rows; ring tokens staged raw and converted per tile.
-        def compute_sparse(count):
-            def convert(i, carry):
-                rows_ = pl.ds(pl.multiple_of(i * _SUBLANES, _SUBLANES), _SUBLANES)
-                for j in range(kp - 1):
-                    ring_k, ring_g = _ring_to_rows(ring_raw_ref[j, rows_])
-                    ring_raw_ref[j, rows_] = jax.lax.bitcast_convert_type(
-                        ring_k, jnp.uint32
-                    )
-                    ring_raw_ref[kp - 1 + j, rows_] = jax.lax.bitcast_convert_type(
-                        ring_g, jnp.uint32
-                    )
+        zero = jnp.int32(0)
+        _, num_rec_segments, num_staged, num_ring = jax.lax.fori_loop(
+            0, num_seqs, per_request, (zero, zero, zero, zero)
+        )
+
+        def for_record_segments(action):
+            def body(i, carry):
+                action(rec_ref[i])
                 return carry
 
-            jax.lax.fori_loop(0, pl.cdiv(count, _SUBLANES), convert, 0)
+            jax.lax.fori_loop(0, num_rec_segments, body, 0)
 
-            def place(c, carry):
-                from_ring = cand_ref[2, c]
-                for j in range(kp - 1):
+        keys_to_f32()
 
-                    @pl.when((from_ring >> j) & 1 == 1)
-                    def _():
-                        slot_k_ref[j, pl.ds(c, 1)] = jax.lax.bitcast_convert_type(
-                            ring_raw_ref[j, pl.ds(c, 1)], jnp.float32
-                        )
-                        slot_g_ref[j, pl.ds(c, 1)] = jax.lax.bitcast_convert_type(
-                            ring_raw_ref[kp - 1 + j, pl.ds(c, 1)], jnp.float32
-                        )
+        if rowwise:
+            for i in range(pl.cdiv(tokens, _SUBLANES)):
+                to_ring(kf_ref, gf_ref, pad + _SUBLANES * i, _SUBLANES * i)
+        else:
 
+            def gather_staged(i, carry):
+                row = pad + stage_ref[0, i]
+                stage_k_ref[pl.ds(i, 1)] = kf_ref[pl.ds(row, 1)]
+                stage_g_ref[pl.ds(i, 1)] = gf_ref[pl.ds(row, 1)]
                 return carry
 
-            jax.lax.fori_loop(0, count, place, 0)
+            jax.lax.fori_loop(0, num_staged, gather_staged, 0)
+
+            def convert_ring(i, carry):
+                start = pl.multiple_of(i * _SUBLANES, _SUBLANES)
+                to_ring(stage_k_ref, stage_g_ref, start, start)
+                return carry
+
+            jax.lax.fori_loop(0, pl.cdiv(num_staged, _SUBLANES), convert_ring, 0)
+
+        def ring_copy(i):
+            row = ring_ref[i]
+            return pltpu.make_async_copy(
+                stage_w_ref.at[pl.ds(row, 1)],
+                aux_ref.at[
+                    seg_ref[3, stage_ref[1, row]], pl.ds(ring0 + stage_ref[2, row], 1)
+                ],
+                sem_ring,
+            )
+
+        def for_ring_only_rows(action):
+            def body(i, carry):
+                action(i)
+                return carry
+
+            jax.lax.fori_loop(0, num_ring, body, 0)
+
+        # Segments without a completion read nothing: their ring rows go out now.
+        for_ring_only_rows(lambda i: ring_copy(i).start())
+
+        def wait_pages():
+            for_record_segments(lambda s: page_copy(s, write=False).wait())
+
+        # Ring rows of segments with records go out with their page, after every
+        # ring read of the page.
+        def write_page(s):
+            first = seg_ref[6, s]
+            for i in range(rs):
+
+                @pl.when(i < jnp.minimum(seg_ref[1, s], rs))
+                def _():
+                    row = first + i
+                    entry = ring0 + stage_ref[2, row]
+                    pages_ref[s, pl.ds(entry, 1)] = stage_w_ref[pl.ds(row, 1)]
+
+            page_copy(s, write=True).start()
+
+        def ring_slot(s, token, j, index):
+            """Slot j of tile row ``index`` from segment s's ring entry of ``token``."""
+            word = pages_ref[s, pl.ds(ring0 + jax.lax.rem(token, rs), 1), :]
+            ring_k, ring_g = _ring_to_rows(jnp.broadcast_to(word, (_SUBLANES, _LANES)))
+            slot_k_ref[j, pl.ds(index, 1)] = ring_k[:1]
+            slot_g_ref[j, pl.ds(index, 1)] = ring_g[:1]
+
+        if rowwise:
+            # 4. Steps of at most 128 rows: tile row t is batch row t. Slot j of
+            #    row t is row t - (kp - 1 - j) when that row holds the same block and
+            #    the previous position, else its ring row, from the page read.
+            def splat(t, carry):
+                pos_v_ref[pl.ds(pad + t, 1)] = jnp.full(
+                    (1, _LANES), pos_ref[t], jnp.int32
+                )
+                blk_v_ref[pl.ds(pad + t, 1)] = jnp.full(
+                    (1, _LANES), block_ref[t], jnp.int32
+                )
+                return carry
+
+            jax.lax.fori_loop(0, tokens, splat, 0)
+            here = pl.ds(pad, _TILE)
+            row = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _LANES), 0)
+            pos_v, blk_v = pos_v_ref[here], blk_v_ref[here]
+            slot_k_ref[kp - 1] = kf_ref[here]
+            slot_g_ref[kp - 1] = gf_ref[here]
+            wait_pages()
+
+            def ring_rows(s):
+                """Segment s's ring rows of its first completion, to tile rows
+                ``kp * row + j`` (slot j of tile row ``row``)."""
+                t, p, q0 = seg_ref[0, s], seg_ref[2, s], seg_ref[5, s]
+
+                @pl.when(q0 - (kp - 1) < p)
+                def _():
+                    first = ring0 + jax.lax.rem(q0 - (kp - 1), rs)
+                    ring_raw_ref[pl.ds(kp * (t + q0 - p), kp - 1)] = pages_ref[
+                        s, pl.ds(first, kp - 1)
+                    ]
+
+            for_record_segments(ring_rows)
+            for j in range(kp - 1):
+                back = kp - 1 - j
+                prev = pl.ds(pad - back, _TILE)
+                in_batch = (
+                    (row >= back)
+                    & (blk_v_ref[prev] == blk_v)
+                    & (pos_v_ref[prev] == pos_v - back)
+                )
+                ring_k, ring_g = _ring_to_rows(ring_raw_ref[pl.ds(j, _TILE, stride=kp)])
+                slot_k_ref[j] = jnp.where(in_batch, kf_ref[prev], ring_k)
+                slot_g_ref[j] = jnp.where(in_batch, gf_ref[prev], ring_g)
             tile_words = compute_words()
 
-            def merge_one(c, carry):
-                s, r = cand_ref[0, c], cand_ref[1, c]
-                target = r % _LANES
-                moved = pltpu.roll(tile_words, (target - c) % _LANES, 1)[:_FIELDS]
-                merge(s, r // _LANES, moved, lane == target)
-                return carry
+            def merge_segment(s):
+                t, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 2, 4, 5))
 
-            jax.lax.fori_loop(0, count, merge_one, 0)
+                def merge_record(i, carry):
+                    q = q0 + kp * i
+                    c = t + q - p
+                    r = jax.lax.rem(q // kp, records)
+                    target = r % _LANES
+                    moved = pltpu.roll(tile_words, (target - c) % _LANES, 1)[:_FIELDS]
+                    merge(s, r // _LANES, moved, lane == target)
+                    return carry
 
-        def sparse_segment(s, count):
-            t, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 2, 4, 5))
-            n_rec = jnp.where(n_rec < _DENSE_RECORDS, n_rec, 0)
+                jax.lax.fori_loop(0, n_rec, merge_record, 0)
+                write_page(s)
 
-            def per_record(i, count):
-                q = q0 + kp * i
-                c = count
-                from_ring = jnp.int32(0)
-                for j in range(kp):
-                    token = q - (kp - 1) + j
-                    row = pad + t + token - p
-                    in_batch = token >= p
+            for_record_segments(merge_segment)
+        else:
+            wait_pages()  # sparse tiles read ring rows from the pages
 
-                    @pl.when(in_batch)
+            # 4a. Long segments: 128 consecutive records per tile, slot j of record
+            #     lane l at row base_j + kp * l (strided loads), merged with one
+            #     lane mask.
+            def dense_segment(s):
+                t, n, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 1, 2, 4, 5))
+                r0 = jax.lax.rem(q0, bs) // kp
+                r1 = r0 + n_rec - 1
+                for h in range(halves):
+
+                    @pl.when(
+                        (n_rec >= _DENSE_RECORDS)
+                        & (r0 < (h + 1) * _LANES)
+                        & (r1 >= h * _LANES)
+                    )
                     def _():
-                        slot_k_ref[j, pl.ds(c, 1)] = kf_ref[pl.ds(row, 1)]
-                        slot_g_ref[j, pl.ds(c, 1)] = gf_ref[pl.ds(row, 1)]
+                        base = pad + t - jax.lax.rem(p, bs) + kp * _LANES * h
+                        for j in range(kp):
+                            rows_ = pl.ds(base + j, _TILE, stride=kp)
+                            slot_k_ref[j] = kf_ref[rows_]
+                            slot_g_ref[j] = gf_ref[rows_]
+                        first = r0 - h * _LANES
 
-                    if j < kp - 1:
-
-                        @pl.when(jnp.logical_not(in_batch))
+                        @pl.when((first >= 0) & (q0 - (kp - 1) < p))
                         def _():
-                            entry = ring0 + jax.lax.rem(token, rs)
-                            word = pages_ref[s, pl.ds(entry, 1), :]
-                            ring_raw_ref[j, pl.ds(c, 1)] = word
+                            for j in range(kp - 1):
+                                token = q0 - (kp - 1) + j
+                                pl.when(token < p)(
+                                    lambda: ring_slot(s, token, j, first)
+                                )
 
-                        from_ring = from_ring | (
-                            jnp.logical_not(in_batch).astype(jnp.int32) << j
+                        words = compute_words()[:_FIELDS]
+                        mask = (lane >= first) & (lane <= r1 - h * _LANES)
+                        merge(s, h, words, mask)
+
+            for_record_segments(dense_segment)
+
+            # 4b. Short segments (decode, verify windows): records gathered row by row
+            #     into tile rows; ring tokens staged raw and converted per tile.
+            def compute_sparse(count):
+                def convert(i, carry):
+                    rows_ = pl.ds(pl.multiple_of(i * _SUBLANES, _SUBLANES), _SUBLANES)
+                    for j in range(kp - 1):
+                        ring_k, ring_g = _ring_to_rows(ring_raw_ref[j, rows_])
+                        ring_raw_ref[j, rows_] = jax.lax.bitcast_convert_type(
+                            ring_k, jnp.uint32
                         )
-                cand_ref[0, c] = s
-                cand_ref[1, c] = jax.lax.rem(q // kp, records)
-                cand_ref[2, c] = from_ring
-                count = count + 1
+                        ring_raw_ref[kp - 1 + j, rows_] = jax.lax.bitcast_convert_type(
+                            ring_g, jnp.uint32
+                        )
+                    return carry
 
-                def flush():
-                    compute_sparse(_TILE)
-                    return jnp.int32(0)
+                jax.lax.fori_loop(0, pl.cdiv(count, _SUBLANES), convert, 0)
 
-                return jax.lax.cond(count == _TILE, flush, lambda: count)
+                def place(c, carry):
+                    from_ring = cand_ref[2, c]
+                    for j in range(kp - 1):
 
-            return jax.lax.fori_loop(0, n_rec, per_record, count)
+                        @pl.when((from_ring >> j) & 1 == 1)
+                        def _():
+                            slot_k_ref[j, pl.ds(c, 1)] = jax.lax.bitcast_convert_type(
+                                ring_raw_ref[j, pl.ds(c, 1)], jnp.float32
+                            )
+                            slot_g_ref[j, pl.ds(c, 1)] = jax.lax.bitcast_convert_type(
+                                ring_raw_ref[kp - 1 + j, pl.ds(c, 1)], jnp.float32
+                            )
 
-        left = jax.lax.fori_loop(
-            0, num_rec_segments, lambda i, c: sparse_segment(rec_ref[i], c), zero
-        )
-        pl.when(left > 0)(lambda: compute_sparse(left))
+                    return carry
 
-    if not rowwise:
-        for_record_segments(write_page)
-    for_record_segments(lambda s: page_copy(s, write=True).wait())
-    for_ring_only_rows(lambda i: ring_copy(i).wait())
+                jax.lax.fori_loop(0, count, place, 0)
+                tile_words = compute_words()
+
+                def merge_one(c, carry):
+                    s, r = cand_ref[0, c], cand_ref[1, c]
+                    target = r % _LANES
+                    moved = pltpu.roll(tile_words, (target - c) % _LANES, 1)[:_FIELDS]
+                    merge(s, r // _LANES, moved, lane == target)
+                    return carry
+
+                jax.lax.fori_loop(0, count, merge_one, 0)
+
+            def sparse_segment(s, count):
+                t, p, n_rec, q0 = (seg_ref[i, s] for i in (0, 2, 4, 5))
+                n_rec = jnp.where(n_rec < _DENSE_RECORDS, n_rec, 0)
+
+                def per_record(i, count):
+                    q = q0 + kp * i
+                    c = count
+                    from_ring = jnp.int32(0)
+                    for j in range(kp):
+                        token = q - (kp - 1) + j
+                        row = pad + t + token - p
+                        in_batch = token >= p
+
+                        @pl.when(in_batch)
+                        def _():
+                            slot_k_ref[j, pl.ds(c, 1)] = kf_ref[pl.ds(row, 1)]
+                            slot_g_ref[j, pl.ds(c, 1)] = gf_ref[pl.ds(row, 1)]
+
+                        if j < kp - 1:
+
+                            @pl.when(jnp.logical_not(in_batch))
+                            def _():
+                                entry = ring0 + jax.lax.rem(token, rs)
+                                word = pages_ref[s, pl.ds(entry, 1), :]
+                                ring_raw_ref[j, pl.ds(c, 1)] = word
+
+                            from_ring = from_ring | (
+                                jnp.logical_not(in_batch).astype(jnp.int32) << j
+                            )
+                    cand_ref[0, c] = s
+                    cand_ref[1, c] = jax.lax.rem(q // kp, records)
+                    cand_ref[2, c] = from_ring
+                    count = count + 1
+
+                    def flush():
+                        compute_sparse(_TILE)
+                        return jnp.int32(0)
+
+                    return jax.lax.cond(count == _TILE, flush, lambda: count)
+
+                return jax.lax.fori_loop(0, n_rec, per_record, count)
+
+            left = jax.lax.fori_loop(
+                0, num_rec_segments, lambda i, c: sparse_segment(rec_ref[i], c), zero
+            )
+            pl.when(left > 0)(lambda: compute_sparse(left))
+
+        if not rowwise:
+            for_record_segments(write_page)
+        for_record_segments(lambda s: page_copy(s, write=True).wait())
+        for_ring_only_rows(lambda i: ring_copy(i).wait())
+
+    decode = one_row_requests()
+    pl.when(decode)(decode_step)
+    pl.when(jnp.logical_not(decode))(general_step)
 
 
 def max_segments(tokens: int, num_seqs: int, layout: Glm53DsaPoolLayout) -> int:
@@ -596,6 +724,7 @@ class _Plan(NamedTuple):
     segments: int
     rowwise: bool
     pad: int
+    decode_tiles: int
     vmem: list[tuple[tuple[int, ...], jnp.dtype]]
     smem: list[tuple[int, ...]]
 
@@ -624,6 +753,8 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
     stage_slots = staged + layout.ring_size  # room for the walk's spare stores
     page_rows = -(-(layout.ring_row0 + layout.ring_size) // _SUBLANES) * _SUBLANES
     flags = padded if rowwise else _SUBLANES
+    # A decode step (one row per request) has at most num_seqs rows.
+    decode_tiles = -(-min(tokens, num_seqs) // _TILE)
     f32, u32, i32 = jnp.float32, jnp.uint32, jnp.int32
     vmem = [
         ((tokens, _LANES), jnp.bfloat16),  # k
@@ -642,6 +773,7 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
         ((staged, _LANES), f32),  # staged k
         ((staged, _LANES), f32),  # staged gate
         ((staged, _LANES), u32),  # ring words
+        ((kp * decode_tiles * _TILE, _LANES), u32),  # decode ring rows
     ]
     smem = [
         (7, segments),
@@ -649,8 +781,9 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
         (3, _TILE),
         (3, stage_slots),
         (stage_slots + 1,),
+        (decode_tiles * _TILE,),
     ]
-    return _Plan(segments, rowwise, pad, vmem, smem)
+    return _Plan(segments, rowwise, pad, decode_tiles, vmem, smem)
 
 
 def supports(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> bool:
@@ -709,6 +842,7 @@ def write_pool_keys(
         max_segments=plan.segments,
         pad=plan.pad,
         rowwise=plan.rowwise,
+        decode_tiles=plan.decode_tiles,
     )
     return pl.pallas_call(
         kernel,
