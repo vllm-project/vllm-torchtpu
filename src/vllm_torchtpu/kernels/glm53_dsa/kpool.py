@@ -180,16 +180,25 @@ def indexer_weights(weights: jax.Array, q_scale: jax.Array) -> jax.Array:
     return weights.astype(jnp.float32) * q_scale * jnp.float32(INDEXER_WEIGHT_SCALE)
 
 
-def pool_compress(slot_k: jax.Array, slot_gate: jax.Array, ape: jax.Array) -> jax.Array:
+def pool_compress(
+    slot_k: jax.Array, slot_gate: jax.Array, ape: jax.Array, round_bf16: bool = True
+) -> jax.Array:
     """Softmax-pool ``kpool`` tokens per dimension, then FWHT-128.
+
+    On TPU, XLA elides both bf16 rounds below (excess precision), so the
+    compiled op returns the fp32 rotation of the fp32 pooled key, as does the
+    TPU kernel ``key_write.write_pool_keys``; ``round_bf16=False`` computes that
+    on any backend.
 
     Args:
         slot_k: ``[N, kpool, 128]`` bf16 LayerNorm'd keys in position order.
         slot_gate: ``[N, kpool, 128]`` bf16 gate scores.
         ape: ``[kpool, 128]`` fp32 per-slot position bias.
+        round_bf16: Round the pooled and the rotated keys to bf16.
 
     Returns:
-        ``[N, 128]`` bf16 rotated pooled keys, ready for :func:`ue8m0_quantize`.
+        ``[N, 128]`` rotated pooled keys (bf16, or fp32 without rounding),
+        ready for :func:`ue8m0_quantize`.
     """
     kpool = slot_k.shape[1]
     scores = [
@@ -205,8 +214,10 @@ def pool_compress(slot_k: jax.Array, slot_gate: jax.Array, ape: jax.Array) -> ja
         prob = jnp.exp(score - max_score)
         denom = denom + prob
         acc = acc + slot_k[:, j].astype(jnp.float32) * prob
-    pooled = (acc / denom).astype(jnp.bfloat16)
-    return fwht128(pooled).astype(jnp.bfloat16)
+    pooled = acc / denom
+    if not round_bf16:
+        return fwht128(pooled)
+    return fwht128(pooled.astype(jnp.bfloat16)).astype(jnp.bfloat16)
 
 
 def pack_index_records(values: jax.Array, scales: jax.Array) -> jax.Array:

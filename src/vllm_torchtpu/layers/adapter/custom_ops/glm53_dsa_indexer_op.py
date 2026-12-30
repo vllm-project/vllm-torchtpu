@@ -44,7 +44,7 @@ from jax.sharding import Mesh, PartitionSpec
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
-from vllm_torchtpu.kernels.glm53_dsa import kpool, pool_sort, selection
+from vllm_torchtpu.kernels.glm53_dsa import key_write, kpool, pool_sort, selection
 from vllm_torchtpu.kernels.glm53_dsa.query_quant import quantize_query_weights
 from vllm_torchtpu.kernels.index_selection.fp8.cache import (
     PackedFP8Layout,
@@ -178,6 +178,8 @@ def glm53_dsa_indexer_write(
     request_distribution: jax.Array,
     *,
     spec: Glm53DsaIndexerSpec,
+    use_kernels: bool | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
     """Write this step's completed pools and ring entries into ``aux``.
 
@@ -191,6 +193,10 @@ def glm53_dsa_indexer_write(
         block_tables: ``[S * pages_per_seq]`` int32 manager block ids.
         query_start_loc: ``[S + 1]`` int32.
         request_distribution: ``[3]`` int32, ``[2]`` is the request count.
+        use_kernels: Use the TPU kernel :func:`key_write.write_pool_keys` for
+            the steps it supports (default: on TPU); otherwise the XLA ops
+            below, which it matches bit for bit on TPU.
+        interpret: Run the kernel in interpret mode (CPU tests).
 
     Returns:
         The updated ``aux``.
@@ -199,6 +205,8 @@ def glm53_dsa_indexer_write(
     kp = spec.kpool
     num_blocks = aux.shape[0]
     tokens = k.shape[0]
+    if use_kernels is None:
+        use_kernels = jax.default_backend() == "tpu"
     step = _step_rows(
         tokens,
         num_blocks,
@@ -210,6 +218,19 @@ def glm53_dsa_indexer_write(
         layout,
     )
     pos, block = step.pos, step.block
+    if use_kernels and key_write.supports(layout, tokens, query_start_loc.shape[0] - 1):
+        return key_write.write_pool_keys(
+            aux,
+            k,
+            gate,
+            ape,
+            pos,
+            block,
+            query_start_loc,
+            step.num_seqs.reshape(1),
+            layout=layout,
+            interpret=interpret,
+        )
 
     # 1. Pool completion, reading earlier tokens from this block's ring.
     def read_ring(slots: jax.Array, phys: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -473,7 +494,16 @@ def glm53_dsa_indexer_core(
         ``(aux, rows)``.
     """
     meta = (positions, seq_lens, block_tables, query_start_loc, request_distribution)
-    aux = glm53_dsa_indexer_write(aux, k, gate, ape, *meta, spec=spec)
+    aux = glm53_dsa_indexer_write(
+        aux,
+        k,
+        gate,
+        ape,
+        *meta,
+        spec=spec,
+        use_kernels=use_kernels,
+        interpret=scorer_interpret,
+    )
     rows = glm53_dsa_indexer_select(
         aux,
         q,
