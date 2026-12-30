@@ -1108,16 +1108,26 @@ def _attend_step(
             for half in range(halves)
         ]
 
-    def tail_only(r):
-        return functools.reduce(jnp.minimum, cached_rows(r)) >= keys - tail
-
     def lane_span(lo, hi):
-        # Over both halves, the least and greatest of `lane_pos` (a page
-        # row's position past its page's first block start) of rows
-        # [lo, hi) of a page; static.
+        # Over both halves, the least and greatest of `lane_pos` (a row's
+        # position past its page's first block start) of rows [lo, hi) of
+        # a page, or of the window past its first block (`_valid_rows`);
+        # static.
         row = np.arange(lo, hi)[:, None] * halves + np.arange(halves)[None, :]
         off = row // page_size * head_ranks * page_size + row % page_size
         return int(off.min()), int(off.max())
+
+    def row_cached(r, row, half_bound):
+        """Whether window row ``row`` holds a cached key in every half
+        (``half_bound`` 1) or in none (0): `cached_rows` are a prefix, so
+        this is its last (first) half's position against the cached
+        length; a few scalar ops instead of `_valid_rows`."""
+        pos = blocks_ref[r * num_cols] * page_size + lane_span(row, row + 1)[half_bound]
+        return pos < cache_ref[r] if half_bound else pos >= cache_ref[r]
+
+    def tail_only(r):
+        """Every row before the last `tail` holds cached keys."""
+        return row_cached(r, keys - tail - 1, 1) if keys > tail else True
 
     def trim_ok(r):
         """With `tail_only(r)` (rows before keys - tail >= bare_end cached):
@@ -1127,7 +1137,7 @@ def _attend_step(
         first_seen = cache_len - (sliding_window - 1)
         second = blocks_ref[r * num_cols + 1] * page_size + lane_span(0, 1)[0]
         ok = qlen_ref[r] == q_block
-        ok &= functools.reduce(jnp.maximum, cached_rows(r)) <= kept
+        ok &= row_cached(r, kept, 0)
         return ok & (second >= first_seen + q_block - 1)
 
     def mask_values(j):
