@@ -11,5 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3.5-only Pallas kernels. Their torch custom-op bridges are in ``ops/``
-and the rules that turn them on in ``hooks.py``."""
+"""Qwen3.5 kernels.
+
+``gdn/`` holds kernel copies; each file carries a provenance header naming its
+source path and commit. The other kernels are Qwen3.5-only Pallas kernels: their
+torch custom-op bridges are in ``ops/`` and the rules that turn them on in
+``hooks.py``."""
