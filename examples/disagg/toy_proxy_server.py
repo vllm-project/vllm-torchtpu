@@ -486,8 +486,9 @@ def parse_args(argv: Sequence[str] | None = None):
         default="round_robin",
         help="How a request picks its prefill instance: round_robin, or "
         "sticky (chat conversation-prefix hash affinity on first system + "
-        "user messages and exact-prompt hash affinity for string "
-        "/v1/completions; token-ID prompts fall back to round_robin, with "
+        "user messages and capped prompt-prefix hash affinity for string "
+        f"/v1/completions, first {pd_routing._MAX_HASH_CHARS:,} characters "
+        "per message/prompt; token-ID prompts fall back to round_robin, with "
         "KV/queue-aware placement).",
     )
     parser.add_argument(

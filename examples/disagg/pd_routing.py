@@ -201,9 +201,10 @@ def hash_sticky_key(payload: Mapping[str, Any]) -> str | None:
 
     For ``/v1/chat/completions`` payloads, hashes the first ``system`` and
     first ``user`` messages for conversation-prefix affinity. For
-    ``/v1/completions`` payloads, hashes the exact string ``prompt`` (only
-    identical prompts stick). Token-ID ``list[int]`` prompts and empty or
-    delimiter-only inputs return ``None``, falling back to round-robin.
+    ``/v1/completions`` payloads, hashes the first ``_MAX_HASH_CHARS``
+    characters of the string ``prompt`` (prompts sharing that prefix share a
+    key; shorter distinct prompts differ). Token-ID ``list[int]`` prompts and
+    empty or delimiter-only inputs return ``None``, falling back to round-robin.
     Streams chunks (capped at ``_MAX_HASH_CHARS`` characters per message/prompt)
     without materializing full-payload UTF-8 copies and handles unpaired UTF-16
     surrogates via ``errors='replace'``.
@@ -464,7 +465,8 @@ class StickyPrefillRouter:
     """Bounded-LRU sticky prefill router with live KV/queue awareness and TTL.
 
     Sticks chat requests by conversation prefix (first system + user messages)
-    and string completion requests by exact prompt hash.
+    and string completion requests by prompt-prefix hash (first
+    ``_MAX_HASH_CHARS`` characters).
     """
 
     def __init__(

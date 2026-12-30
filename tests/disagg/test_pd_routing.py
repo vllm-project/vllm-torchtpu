@@ -667,7 +667,9 @@ def test_sticky_key_streaming_hash_and_surrogates() -> None:
         pd_routing.hash_sticky_key({"prompt": prefix + "suffix-1"})
         == hashlib.sha256(prefix.encode("utf-8")).hexdigest()
     )
-    half = cap // 2
+    # Use an uneven split so the second part ends mid-_HASH_CHUNK_CHARS and
+    # exercises `end = min(start + _HASH_CHUNK_CHARS, limit)`.
+    half = (cap // 2) + 1
     part_a = "B" * half
     part_b = "C" * (cap - half)
     multipart_1 = pd_routing.hash_sticky_key(
@@ -701,12 +703,29 @@ def test_sticky_key_streaming_hash_and_surrogates() -> None:
         multipart_1 == hashlib.sha256(f"\n---\n{part_a}{part_b}".encode()).hexdigest()
     )
     # Delimiter-only prefix of length >= _MAX_HASH_CHARS returns None even if
-    # followed by non-delimiter text.
+    # followed by non-delimiter text (including across multiple content parts).
     delim_prefix = "-" * cap
     assert pd_routing.hash_sticky_key({"prompt": delim_prefix + "real"}) is None
     assert (
         pd_routing.hash_sticky_key(
             {"messages": [{"role": "user", "content": delim_prefix + "real"}]}
+        )
+        is None
+    )
+    assert (
+        pd_routing.hash_sticky_key(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "-" * half},
+                            {"type": "text", "text": "-" * (cap - half)},
+                            {"type": "text", "text": "real"},
+                        ],
+                    }
+                ]
+            }
         )
         is None
     )
