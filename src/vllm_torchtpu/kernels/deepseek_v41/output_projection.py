@@ -13,10 +13,10 @@ group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 
 One kernel step holds at most LARGE_TILE tokens in VMEM; a tile of more than
 MAX_TILE tokens makes room with shallower weight rings (LARGE_RINGS). Longer
-inputs (prefill) run equal token tiles as grid steps of one kernel, then a
-shorter last tile as a second, static call, each writing its rows of one
-shared output. Every quantization is per row, so tiling does not change any
-bits.
+inputs (prefill) run equal token tiles, as grid steps of one kernel or, for
+large tiles, as one call each, then a shorter last tile as a static call, each
+writing its rows of one shared output. Every quantization is per row, so
+tiling does not change any bits.
 """
 
 import functools
@@ -136,6 +136,14 @@ def _kernel(
     elif start:
         refs = refs[1:]
     _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, b_issue=b_issue)
+
+
+def _start_operand_kernel(start, x, wa, sa, wb, sb, out_in, *refs, tokens, b_issue):
+    # One tile at the row ``start`` (an SMEM operand), so every such call
+    # shares one kernel body; out_in is the output it aliases.
+    del out_in
+    first = pl.multiple_of(start[0], QUANT_ROWS)
+    _tile(x, wa, sa, wb, sb, *refs, start=first, tokens=tokens, b_issue=b_issue)
 
 
 def _aligned(start, size):
@@ -553,9 +561,11 @@ def _call(
     count: int,
     start: int | None,
     rings: Rings,
+    start_operand: int | None = None,
 ):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
-    tile at a static ``start``, written into ``out`` (fresh when None)."""
+    tile at a static ``start``, written into ``out`` (fresh when None). With
+    ``start_operand``, one tile at that row, passed at run time, into ``out``."""
     total, heads, head_dim = x.shape
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
@@ -572,38 +582,57 @@ def _call(
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
+    scratch = (
+        pltpu.VMEM((x_depth, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+        pltpu.VMEM((w_depth, reduction, width), fp8),
+        pltpu.VMEM((2, rows, reduction), fp8),
+        pltpu.VMEM((2, rows, 1), f32),
+        pltpu.VMEM((rows, features), x.dtype),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((rows, k), fp8),
+        pltpu.VMEM((rows, 1), f32),
+        pltpu.VMEM((window_depth, k, WINDOW), fp8),
+        pltpu.VMEM((1, features), f32),
+        pltpu.VMEM((n,), f32),
+        pltpu.VMEM((2, rows, WINDOW), x.dtype),
+        pltpu.SemaphoreType.DMA((x_depth,)),
+        pltpu.SemaphoreType.DMA((w_depth,)),
+        pltpu.SemaphoreType.DMA((window_depth,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
+        if count == 1 and tokens <= DECODE_TILE
+        else VMEM_LIMIT_BYTES,
+    )
+    out_shape = jax.ShapeDtypeStruct((padded, n), x.dtype)
+    if start_operand is not None:
+        assert out is not None and count == 1
+        return pl.pallas_call(
+            functools.partial(_start_operand_kernel, tokens=tokens, b_issue=b_issue),
+            out_shape=out_shape,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=(1,),
+                in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
+                out_specs=pl.BlockSpec(memory_space=hbm),
+                scratch_shapes=scratch,
+            ),
+            input_output_aliases={len(inputs): 0},
+            compiler_params=params,
+            name="fused_output_projection",
+        )(jnp.full((1,), start_operand, jnp.int32), *inputs)
     return pl.pallas_call(
         functools.partial(_kernel, tokens=tokens, start=start, b_issue=b_issue),
-        out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
+        out_shape=out_shape,
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
         out_specs=pl.BlockSpec(memory_space=hbm),
-        scratch_shapes=(
-            pltpu.VMEM((x_depth, rows, HEADS_PER_GROUP, head_dim), x.dtype),
-            pltpu.VMEM((w_depth, reduction, width), fp8),
-            pltpu.VMEM((2, rows, reduction), fp8),
-            pltpu.VMEM((2, rows, 1), f32),
-            pltpu.VMEM((rows, features), x.dtype),
-            pltpu.VMEM((rows, 1), f32),
-            pltpu.VMEM((rows, k), fp8),
-            pltpu.VMEM((rows, 1), f32),
-            pltpu.VMEM((window_depth, k, WINDOW), fp8),
-            pltpu.VMEM((1, features), f32),
-            pltpu.VMEM((n,), f32),
-            pltpu.VMEM((2, rows, WINDOW), x.dtype),
-            pltpu.SemaphoreType.DMA((x_depth,)),
-            pltpu.SemaphoreType.DMA((w_depth,)),
-            pltpu.SemaphoreType.DMA((window_depth,)),
-            pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((2,)),
-        ),
+        scratch_shapes=scratch,
         input_output_aliases={} if out is None else {5: 0},
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
-            if count == 1 and tokens <= DECODE_TILE
-            else VMEM_LIMIT_BYTES,
-        ),
+        compiler_params=params,
         name="fused_output_projection",
     )(*inputs)
 
@@ -628,10 +657,29 @@ def fused_output_projection(
     def rings(rows):
         return LARGE_RINGS if rows > MAX_TILE else RINGS
 
-    # At most two kernels for any token count: the full tiles as grid steps
-    # of one, a shorter remainder tile as a second, static call.
+    # The full tiles as grid steps of one kernel, then a shorter remainder
+    # tile as a static call. Large tiles run as one call each instead (the
+    # first at a static start, the rest sharing one body): as grid steps,
+    # every such call after the first in a program ran ~16 us slower. v7, 8
+    # chained calls, us each, first / the rest: T1024 grid 104 / 120, calls
+    # 2 x 53 / 2 x 53; T2048 grid 206 / 221, calls 4 x 53.
     out = None
-    if count:
+    if count and tokens > MAX_TILE:
+        for i in range(count):
+            out = _call(
+                x,
+                wa,
+                sa,
+                wb,
+                sb,
+                out,
+                tokens=tokens,
+                count=1,
+                start=0 if i == 0 else None,
+                rings=LARGE_RINGS,
+                start_operand=i * tokens if i else None,
+            )
+    elif count:
         out = _call(
             x,
             wa,
