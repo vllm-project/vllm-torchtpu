@@ -43,6 +43,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 _INT8_MAX = 127.0
@@ -62,12 +63,32 @@ _LANES = 128
 def quantize_rows(w: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`(wq, scale)`: `w [N, K]` as int8 rows times a `[1, N]` f32 scale,
     symmetric, so that `wq[n] * scale[0, n]` is within half a step of `w[n]`
-    (up to the f32 division's rounding)."""
-    w = w.astype(jnp.float32)
-    amax = jnp.max(jnp.abs(w), axis=1)
-    scale = jnp.where(amax > 0, amax / _INT8_MAX, 1.0)
-    wq = jnp.clip(jnp.round(w / scale[:, None]), -_INT8_MAX, _INT8_MAX)
-    return wq.astype(jnp.int8), scale[None, :]
+    (up to the f32 division's rounding): `quantize_block` per row."""
+    wq, scale = quantize_block(w.astype(jnp.float32), axis=1, target_dtype=jnp.int8)
+    return wq, scale.T
+
+
+def top_tokens_rows(t: int, k: int, n: int, block_rows: int, vmem_capacity: int) -> int:
+    """Weight rows per grid step: the double-buffered token, weight and
+    scale blocks, the rows' two int8 parts, and the int32 product with its
+    f32 logits and masks within the kernel's VMEM limit (half the chip's).
+    Halves the block until it fits."""
+    limit = vmem_capacity // 2
+
+    def need(rows: int) -> int:
+        # A [1, rows] f32 block takes 8 sublanes of each tile.
+        return 4 * t * k + 2 * rows * k + 64 * rows + _PARTS * t * k + 32 * t * rows
+
+    rows = min(block_rows, n)
+    while need(rows) > limit and rows > _LANES:
+        rows = max(_LANES, rows // 2 // _LANES * _LANES)
+    if need(rows) > limit:
+        raise NotImplementedError(
+            f"int8_top_tokens needs {need(rows) / 2**20:.1f} MiB of VMEM for "
+            f"{t} rows at {rows} weight rows per block, above its "
+            f"{limit / 2**20:.0f} MiB limit"
+        )
+    return rows
 
 
 def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, with_sum, with_second):
@@ -162,8 +183,10 @@ def int8_top_tokens(
         x: `[T, K]` bf16 rows.
         wq: `[N, K]` int8 weight rows (`quantize_rows`).
         scale: `[1, N]` f32 per-row weight scales.
-        valid: Only the first `valid` weight rows compete (default `N`).
-        block_rows: Weight rows per grid step, a multiple of 128.
+        valid: Only the first `valid` weight rows compete (default `N`). A
+            static value: the TP caller passes its own shard's count.
+        block_rows: Weight rows per grid step at most (`top_tokens_rows`),
+            a multiple of 128.
         with_sum: Also return each row's `sum(exp(logits - maximum))` over
             the valid columns, from which a softmax over shards follows.
         with_second: Also return each row's runner-up: the largest logit at
@@ -182,7 +205,13 @@ def int8_top_tokens(
     assert wq.dtype == jnp.int8 and wq.shape == (n, k), (wq.dtype, wq.shape, k)
     assert scale.shape == (1, n) and scale.dtype == jnp.float32, scale.shape
     assert 0 < valid <= n and block_rows % _LANES == 0, (valid, n, block_rows)
-    rows = min(block_rows, n)
+    info = pltpu.get_tpu_info()
+    if not info.is_matmul_supported(jnp.int8, jnp.int8):
+        raise NotImplementedError(
+            f"int8_top_tokens multiplies int8 by int8 on the MXU, which "
+            f"{info.chip_version} doesn't"
+        )
+    rows = top_tokens_rows(t, k, n, block_rows, info.vmem_capacity_bytes)
     pair = (
         jax.ShapeDtypeStruct((t, 1), jnp.float32),
         jax.ShapeDtypeStruct((t, 1), jnp.int32),
@@ -219,7 +248,7 @@ def int8_top_tokens(
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes // 2,
+            vmem_limit_bytes=info.vmem_capacity_bytes // 2,
         ),
         name="int8_top_tokens",
     )(x, wq, scale)

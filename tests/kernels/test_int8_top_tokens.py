@@ -15,9 +15,11 @@
 dequantized weight (only the rows' quantization differs): on a TPU, and at a
 small shape in the Pallas interpreter."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.utils.cost_estimates import kernel_cost_estimates
 from tests.utils.interpret import v6e_interpreter
@@ -63,7 +65,8 @@ def test_int8_top_tokens_finds_the_largest_logit(num_rows, n, valid, block_rows)
     k = 3072 if n == 15104 else 512
     x = _rows(rng, num_rows, k)
     w = (rng.standard_normal((n, k)) * k**-0.5).astype(jnp.bfloat16)
-    # The best row of half the rows sits past `valid`, where it must lose.
+    # Row 0's best weight row, scaled up, sits past `valid`, where it must
+    # lose.
     if valid < n:
         x64 = x.astype(np.float64)
         top = (x64 @ w.astype(np.float64).T).argmax(1)
@@ -97,6 +100,7 @@ def test_int8_top_tokens_finds_the_tokens_in_the_interpreter():
     and runner-up outputs, over a partial last block with masked rows."""
     with v6e_interpreter():
         test_int8_top_tokens_finds_the_largest_logit(13, 2944, 2900, 1024)
+        test_int8_top_tokens_sums_the_softmax_denominator(2900, 1024)
         test_int8_top_tokens_finds_the_runner_up(13, 2944, 2900, 1024)
 
 
@@ -204,3 +208,36 @@ def test_int8_top_tokens_finds_the_runner_up(num_rows, n, valid, block_rows):
     )
     np.testing.assert_array_equal(np.asarray(plain[1])[:, 0], idx)
     np.testing.assert_array_equal(np.asarray(plain[2]), np.asarray(total))
+
+
+V6E, V7X = 128 * 2**20, 64 * 2**20  # VMEM bytes per TensorCore
+
+
+@pytest.mark.parametrize("vmem", [V6E, V7X])
+def test_top_tokens_rows_keep_hy4_flashs_block(vmem):
+    # 32 padded rows against the [15104, 3072] lm_head shard: 15.4 MB.
+    assert itt.top_tokens_rows(32, 3072, 15104, 2048, vmem) == 2048
+
+
+def test_top_tokens_rows_shrink_to_fit_vmem():
+    # 32 rows at k = 8192 on a v7x: 2,048 weight rows need 36.6 MB of the
+    # 32 MiB limit, 1,024 need 19.8 MB.
+    assert itt.top_tokens_rows(32, 8192, 15104, 2048, V7X) == 1024
+    with pytest.raises(NotImplementedError, match="above its 0 MiB limit"):
+        itt.top_tokens_rows(32, 8192, 15104, 2048, 2**20)
+
+
+def test_int8_top_tokens_needs_an_int8_mxu():
+    """Traced for a v7x, whose MXU has no int8 x int8 (JAX's
+    `TpuInfo.is_matmul_supported`), on any host."""
+    v7x = AbstractMesh((), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    shapes = (
+        jax.ShapeDtypeStruct((8, 3072), jnp.bfloat16),
+        jax.ShapeDtypeStruct((15104, 3072), jnp.int8),
+        jax.ShapeDtypeStruct((1, 15104), jnp.float32),
+    )
+    with (
+        use_abstract_mesh(v7x),
+        pytest.raises(NotImplementedError, match="int8 by int8"),
+    ):
+        jax.eval_shape(itt.int8_top_tokens, *shapes)
