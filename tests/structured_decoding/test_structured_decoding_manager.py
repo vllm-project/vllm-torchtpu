@@ -763,3 +763,426 @@ class TestMaskLogitsWithTrace:
             in name
             for name in events_none
         ), f"SD:PrepareSpecInput (target=None) not found in {events_none}"
+
+
+def _make_sharded_owner(
+    *,
+    vocab_size: int,
+    shard_vocab: int,
+    padded_start: int,
+    org_start: int | None = None,
+    num_pad: int = 0,
+):
+    head = SimpleNamespace(
+        num_embeddings_per_partition=shard_vocab,
+        org_vocab_size=vocab_size,
+        shard_indices=SimpleNamespace(
+            padded_org_vocab_start_index=padded_start,
+            org_vocab_start_index=padded_start if org_start is None else org_start,
+            num_org_vocab_padding=num_pad,
+            num_added_elements=0,
+        ),
+    )
+    return SimpleNamespace(lm_head=head)
+
+
+class TestShardedStructuredDecodingInput:
+    def test_sharded_identity_fast_path_and_slicing(self):
+        # 256 vocab -> 8 words across TP=4 (2 words = 64 tokens per rank).
+        vocab_size = 256
+        full_rows = [
+            [100 + w for w in range(8)],
+            [200 + w for w in range(8)],
+            [300 + w for w in range(8)],
+        ]
+        grammar_output = make_grammar_output(["req0", "req1", "req2"], full_rows)
+
+        for rank in range(4):
+            manager = make_manager(
+                vocab_size=vocab_size,
+                max_num_reqs=8,
+                req_id_to_index={"req0": 0, "req1": 1, "req2": 2},
+            )
+            manager.configure_sharded_vocab(
+                _make_sharded_owner(
+                    vocab_size=vocab_size, shard_vocab=64, padded_start=rank * 64
+                )
+            )
+            require, bitmask, arange = (
+                manager.prepare_sharded_structured_decoding_input(
+                    padded_num_reqs=4,
+                    device=torch.device("cpu"),
+                    grammar_output=grammar_output,
+                    cur_start_idx=0,
+                    cur_end_idx=3,
+                )
+            )
+            assert require.shape == (4, 1)
+            assert bitmask.shape == (4, 2)
+            assert require[:, 0].tolist() == [True, True, True, False]
+            ws = rank * 2
+            assert bitmask[0].tolist() == full_rows[0][ws : ws + 2]
+            assert bitmask[1].tolist() == full_rows[1][ws : ws + 2]
+            assert bitmask[2].tolist() == full_rows[2][ws : ws + 2]
+            assert arange.tolist() == list(range(32))
+
+    def test_sharded_mixed50_skips_zeroing_unconstrained_rows(self):
+        vocab_size = 128  # 4 words, TP=2 -> 2 words/rank.
+        manager = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=8,
+            req_id_to_index={"req0": 0, "req1": 1, "req2": 2, "req3": 3},
+        )
+        manager.configure_sharded_vocab(
+            _make_sharded_owner(vocab_size=vocab_size, shard_vocab=64, padded_start=64)
+        )
+        # Pre-seed slot 0 with non-zero sentinel bytes to prove .zero_() is skipped.
+        sentinel = 0x5A5A5A5A
+        manager._sharded_bitmask_ring_cpu[0].fill_(sentinel)
+
+        grammar_output = make_grammar_output(
+            ["req0", "req2"],
+            [[1, 2, 11, 12], [3, 4, 21, 22]],
+        )
+        require, bitmask, _ = manager.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=grammar_output,
+            cur_start_idx=0,
+            cur_end_idx=4,
+        )
+        assert require[:, 0].tolist() == [True, False, True, False]
+        assert bitmask[0].tolist() == [11, 12]
+        assert bitmask[2].tolist() == [21, 22]
+        # Unconstrained rows keep the sentinel because ~require_sd gates them.
+        assert bitmask[1].tolist() == [sentinel, sentinel]
+        assert bitmask[3].tolist() == [sentinel, sentinel]
+
+    def test_sharded_permuted_scheduler_order_and_later_chunk(self):
+        # Includes the classic [0, 2, 1, 3] permutation where first==0 and last==3.
+        vocab_size = 128
+        manager = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=8,
+            req_id_to_index={"req0": 0, "reqA": 4, "reqB": 6, "reqC": 5, "reqD": 7},
+        )
+        manager.configure_sharded_vocab(
+            _make_sharded_owner(vocab_size=vocab_size, shard_vocab=64, padded_start=64)
+        )
+        grammar_output = make_grammar_output(
+            ["req0", "reqA", "reqB", "reqC", "reqD"],
+            [
+                [0, 0, 1, 2],
+                [0, 0, 10, 11],
+                [0, 0, 20, 21],
+                [0, 0, 30, 31],
+                [0, 0, 40, 41],
+            ],
+        )
+        require, bitmask, _ = manager.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=grammar_output,
+            cur_start_idx=4,
+            cur_end_idx=8,
+        )
+        assert require[:, 0].tolist() == [True, True, True, True]
+        assert bitmask[0].tolist() == [10, 11]  # reqA at global 4 -> local 0
+        assert bitmask[1].tolist() == [30, 31]  # reqC at global 5 -> local 1
+        assert bitmask[2].tolist() == [20, 21]  # reqB at global 6 -> local 2
+        assert bitmask[3].tolist() == [40, 41]  # reqD at global 7 -> local 3
+
+    def test_sharded_finished_request_and_single_offset_row(self):
+        vocab_size = 128
+        manager = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=8,
+            req_id_to_index={"req1": 2},
+        )
+        manager.configure_sharded_vocab(
+            _make_sharded_owner(vocab_size=vocab_size, shard_vocab=64, padded_start=0)
+        )
+        grammar_output = make_grammar_output(
+            ["req0_finished", "req1"],
+            [[99, 99, 0, 0], [77, 88, 0, 0]],
+        )
+        require, bitmask, _ = manager.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=grammar_output,
+            cur_start_idx=0,
+            cur_end_idx=4,
+        )
+        assert require[:, 0].tolist() == [False, False, True, False]
+        assert bitmask[2].tolist() == [77, 88]
+
+    def test_sharded_grammar_output_none_and_empty_chunk_zero_copy(self):
+        vocab_size = 128
+        manager = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=8,
+            req_id_to_index={"req0": 0, "req1": 1},
+        )
+        manager.configure_sharded_vocab(
+            _make_sharded_owner(vocab_size=vocab_size, shard_vocab=64, padded_start=0)
+        )
+        # grammar_output is None (e.g. mid-chunked-prefill step).
+        req_none, bm_none, _ = manager.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=None,
+            cur_start_idx=0,
+            cur_end_idx=2,
+        )
+        assert req_none.data_ptr() == manager.device_all_false_require.data_ptr()
+        assert bm_none.data_ptr() == manager.device_dummy_sharded_bitmask.data_ptr()
+        assert req_none.shape == (4, 1)
+        assert bm_none.shape == (4, 2)
+
+        # Empty structured request list in this chunk.
+        empty_go = make_grammar_output([], np.empty((0, 4), dtype=np.int32).tolist())
+        empty_go.grammar_bitmask = np.empty((0, 4), dtype=np.int32)
+        req_empty, bm_empty, _ = manager.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=empty_go,
+            cur_start_idx=0,
+            cur_end_idx=2,
+        )
+        assert req_empty.data_ptr() == manager.device_all_false_require.data_ptr()
+        assert bm_empty.data_ptr() == manager.device_dummy_sharded_bitmask.data_ptr()
+
+    def test_sharded_trailing_partial_and_all_padding_ranks(self):
+        # vocab_size=80 -> 3 total words. shard_vocab=64 (2 words/rank), TP=4.
+        # Rank 0: words [0, 2) (avail=2); Rank 1: word [2, 3) (avail=1);
+        # Rank 2: padded_start=128 >= 80 (avail=0 -> zero-copy dummy path).
+        vocab_size = 80
+        grammar_output = make_grammar_output(
+            ["req0", "req1"],
+            [[10, 11, 12], [20, 21, 22]],
+        )
+        # Rank 1: avail=1 < shard_words=2 (both identity and scatter paths).
+        m1 = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=4,
+            req_id_to_index={"req0": 1, "req1": 0},  # permuted -> scatter branch
+        )
+        m1.configure_sharded_vocab(
+            _make_sharded_owner(
+                vocab_size=vocab_size, shard_vocab=64, padded_start=64, num_pad=48
+            )
+        )
+        assert m1._sharded_avail_words == 1
+        req1, bm1, _ = m1.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=grammar_output,
+            cur_start_idx=0,
+            cur_end_idx=2,
+        )
+        assert req1[:, 0].tolist() == [True, True, False, False]
+        assert bm1[0, 0].item() == 22  # req1 word 2
+        assert bm1[1, 0].item() == 12  # req0 word 2
+
+        # Rank 2: all-padding rank (padded_start=128, org_start=80, avail=0).
+        m2 = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=4,
+            req_id_to_index={"req0": 0, "req1": 1},
+        )
+        m2.configure_sharded_vocab(
+            _make_sharded_owner(
+                vocab_size=vocab_size,
+                shard_vocab=64,
+                padded_start=128,
+                org_start=80,
+                num_pad=64,
+            )
+        )
+        assert m2._sharded_avail_words == 0
+        req2, bm2, _ = m2.prepare_sharded_structured_decoding_input(
+            padded_num_reqs=4,
+            device=torch.device("cpu"),
+            grammar_output=grammar_output,
+            cur_start_idx=0,
+            cur_end_idx=2,
+        )
+        assert req2.data_ptr() == m2.device_all_false_require.data_ptr()
+        assert bm2.data_ptr() == m2.device_dummy_sharded_bitmask.data_ptr()
+
+    def test_sharded_ring_cycling_event_sync_and_non_blocking_h2d(self, monkeypatch):
+        vocab_size = 128
+        manager = make_manager(
+            vocab_size=vocab_size,
+            max_num_reqs=4,
+            req_id_to_index={"req0": 0},
+        )
+        manager.configure_sharded_vocab(
+            _make_sharded_owner(vocab_size=vocab_size, shard_vocab=64, padded_start=0)
+        )
+
+        sync_log: list[int] = []
+        created_events: list[int] = []
+
+        class _FakeEvent:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+
+            def synchronize(self) -> None:
+                sync_log.append(self.idx)
+
+        def _fake_record(_device):
+            idx = len(created_events)
+            created_events.append(idx)
+            return _FakeEvent(idx)
+
+        monkeypatch.setattr(manager, "_record_h2d_event", _fake_record)
+
+        # Wrap ring CPU buffers to verify non_blocking=True on BOTH require and bitmask
+        # when target device reports type == "tpu".
+        to_calls: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
+
+        class _SpyTensor:
+            def __init__(self, tensor: torch.Tensor) -> None:
+                self._t = tensor
+
+            def __getitem__(self, item):
+                return _SpyTensor(self._t[item])
+
+            def to(self, _device, non_blocking: bool = False):
+                to_calls.append((tuple(self._t.shape), self._t.dtype, non_blocking))
+                return self._t.clone()
+
+        manager._sharded_require_ring_cpu = [
+            _SpyTensor(t) for t in manager._sharded_require_ring_cpu
+        ]
+        manager._sharded_bitmask_ring_cpu = [
+            _SpyTensor(t) for t in manager._sharded_bitmask_ring_cpu
+        ]
+        fake_tpu_device = SimpleNamespace(type="tpu")
+
+        for step in range(6):
+            go = make_grammar_output(["req0"], [[step, step + 10, 0, 0]])
+            req, bm, _ = manager.prepare_sharded_structured_decoding_input(
+                padded_num_reqs=4,
+                device=fake_tpu_device,
+                grammar_output=go,
+                cur_start_idx=0,
+                cur_end_idx=1,
+            )
+            assert req[0, 0].item() is True
+            assert bm[0].tolist() == [step, step + 10]
+
+        # 6 steps -> 12 H2D transfers, EVERY ONE with non_blocking=True!
+        assert len(to_calls) == 12
+        assert all(nb is True for _, _, nb in to_calls)
+        # Slots 0..3 fill on steps 0..3; steps 4 & 5 wrap and sync slots 0 & 1.
+        assert created_events == [0, 1, 2, 3, 4, 5]
+        assert sync_log == [0, 1]
+
+    def test_configure_sharded_vocab_rejects_unaligned_shard(self):
+        manager = make_manager(vocab_size=128, max_num_reqs=4)
+        with pytest.raises(ValueError, match="shard_vocab % 32 == 0"):
+            manager.configure_sharded_vocab(
+                _make_sharded_owner(vocab_size=128, shard_vocab=48, padded_start=0)
+            )
+        with pytest.raises(ValueError, match="32-aligned shard start"):
+            manager.configure_sharded_vocab(
+                _make_sharded_owner(vocab_size=128, shard_vocab=64, padded_start=16)
+            )
+
+
+class TestPatchXgrammarPrewarm:
+    def test_prewarms_only_explicit_xgrammar_backend(self, monkeypatch):
+        import logging
+
+        import vllm.v1.structured_output as so_mod
+
+        from vllm_torchtpu.structured_decoding.engine_core_patches import (
+            patch_xgrammar_prewarm,
+        )
+
+        # Save original class state so the test leaves StructuredOutputManager clean.
+        monkeypatch.setattr(
+            so_mod.StructuredOutputManager,
+            "__init__",
+            so_mod.StructuredOutputManager.__init__,
+        )
+        monkeypatch.delattr(
+            so_mod.StructuredOutputManager, "_tpu_xgrammar_prewarm_patch", raising=False
+        )
+
+        built_backends: list[tuple[int, object]] = []
+        allocated_sizes: list[int] = []
+
+        class _FakeXgrammarBackend:
+            def __init__(self, vllm_config, tokenizer, vocab_size):
+                built_backends.append((vocab_size, tokenizer))
+
+            def allocate_token_bitmask(self, max_rows: int):
+                allocated_sizes.append(max_rows)
+                return torch.zeros((max_rows, 4), dtype=torch.int32)
+
+        def _fake_orig_init(self, vllm_config):
+            self.backend = None
+            self.backend_name = None
+            self._grammar_bitmask = None
+            self.vllm_config = vllm_config
+            if not vllm_config.model_config.skip_tokenizer_init:
+                self.tokenizer = "fake_tok"
+
+        monkeypatch.setattr(so_mod.StructuredOutputManager, "__init__", _fake_orig_init)
+        monkeypatch.setattr(so_mod, "XgrammarBackend", _FakeXgrammarBackend)
+
+        patch_xgrammar_prewarm()
+        # Idempotent re-application must not double-wrap.
+        wrapped = so_mod.StructuredOutputManager.__init__
+        patch_xgrammar_prewarm()
+        assert so_mod.StructuredOutputManager.__init__ is wrapped
+
+        def _cfg(backend: str, skip_tok: bool = False, num_spec: int = 0):
+            return SimpleNamespace(
+                structured_outputs_config=SimpleNamespace(backend=backend),
+                model_config=SimpleNamespace(
+                    skip_tokenizer_init=skip_tok, get_vocab_size=lambda: 248320
+                ),
+                scheduler_config=SimpleNamespace(max_num_seqs=64),
+                num_speculative_tokens=num_spec,
+            )
+
+        # 1. backend="auto" MUST stay lazy (never lock backend_name="xgrammar").
+        mgr_auto = so_mod.StructuredOutputManager(_cfg("auto"))
+        assert mgr_auto.backend is None
+        assert mgr_auto.backend_name is None
+        assert mgr_auto._grammar_bitmask is None
+        assert built_backends == []
+
+        # 2. skip_tokenizer_init=True stays lazy.
+        mgr_skip = so_mod.StructuredOutputManager(_cfg("xgrammar", skip_tok=True))
+        assert mgr_skip.backend is None
+        assert built_backends == []
+
+        # 3. backend="xgrammar" pre-warms backend + bitmask and logs timing.
+        records: list[logging.LogRecord] = []
+        handler = logging.Handler(logging.INFO)
+        handler.emit = records.append  # type: ignore[method-assign]
+        vllm_log = logging.getLogger("vllm")
+        old_level = vllm_log.level
+        old_disable = logging.root.manager.disable
+        vllm_log.addHandler(handler)
+        vllm_log.setLevel(logging.INFO)
+        logging.disable(logging.NOTSET)
+        try:
+            mgr_xgr = so_mod.StructuredOutputManager(_cfg("xgrammar", num_spec=2))
+        finally:
+            vllm_log.removeHandler(handler)
+            vllm_log.setLevel(old_level)
+            logging.disable(old_disable)
+
+        assert isinstance(mgr_xgr.backend, _FakeXgrammarBackend)
+        assert mgr_xgr.backend_name == "xgrammar"
+        assert built_backends == [(248320, "fake_tok")]
+        assert allocated_sizes == [64 * 3]
+        assert mgr_xgr._grammar_bitmask is not None
+        assert mgr_xgr._grammar_bitmask.shape == (192, 4)
+        assert any("Pre-warmed XgrammarBackend" in r.getMessage() for r in records)
