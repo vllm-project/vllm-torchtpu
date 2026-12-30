@@ -21,7 +21,7 @@ package keeps copies of them from vLLM v0.33.0. utils.py holds the v0.33.0
 helpers these copies call that v0.34.0 deleted. The layout mirrors upstream's
 vllm/v1/ so each file diffs cleanly against its source.
 
-Only imports differ from upstream, except in five files. worker/gpu_model_runner.py
+Only imports differ from upstream, except in six files. worker/gpu_model_runner.py
 keeps only the GPUModelRunner methods TPUModelRunner reaches (including the
 ones vLLM's WorkerBase looks up by name) and drops the GPU-only drafter,
 sampler, CUDA graph and n-gram GPU code; its _update_states follows the
@@ -36,6 +36,8 @@ runner/thinking_budget_tracker.py. worker/gpu_input_batch.py also keeps the
 sampling metadata on the host: the TPU sampler builds its own padded device
 copies of temperature, top_p and top_k, and nothing on TPU reads device copies
 of the penalties, the allowed-token mask or the prompt token ids.
+spec_decode/ngram_proposer.py puts torch's thread count back after starting
+numba's OpenMP pool moves it, since torch.compile guards on that count.
 
 TPUModelRunner applies no custom logits processors, so config-time
 logits_processors are rejected (platforms/tpu_platform.py
