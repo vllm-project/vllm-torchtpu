@@ -25,6 +25,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
 )
 from vllm_torchtpu.layers.adapter.sample.uniform_draws import uniform_draws
+from vllm_torchtpu.layers.adapter.softmax_stats import token_logprobs
 from vllm_torchtpu.layers.core import table_lookup
 
 if TYPE_CHECKING:
@@ -854,6 +855,32 @@ def _matmul_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     return (rows.unsqueeze(1) == index).to(values.dtype) @ values
 
 
+def _slot_logprobs(
+    logits: torch.Tensor,
+    target_indices: torch.Tensor,
+    live: torch.Tensor,
+    temperatures: torch.Tensor,
+    token_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each draft slot's target row at its request's temperature: the row's
+    logsumexp and its log probability of the slot's token. One pass over
+    ``logits`` in the order its rows lie, each scored for the one ``live``
+    slot it belongs to."""
+    rows = torch.arange(logits.shape[0], dtype=torch.int32, device=logits.device)
+    at_row = live.unsqueeze(0) & (target_indices.unsqueeze(0) == rows.unsqueeze(1))
+
+    def by_row(values: torch.Tensor) -> torch.Tensor:
+        return torch.where(at_row, values.unsqueeze(0), 0).sum(1, dtype=values.dtype)
+
+    lse, logp = token_logprobs(
+        logits, by_row(temperatures) + TEMPERATURE_EPS, by_row(token_ids)
+    )
+    return (
+        table_lookup.take(lse, target_indices),
+        table_lookup.take(logp, target_indices),
+    )
+
+
 def _sample_one_row_per_request(
     logits: torch.Tensor,
     bonus_indices: torch.Tensor,
@@ -905,18 +932,20 @@ def _sample_one_row_per_request(
     group_indices = group_indices.to(torch.int32)
     num_draft_tokens = num_draft_tokens.to(torch.int32)
 
+    # [num_reqs, slots]: slot t holds draft group_indices[t] of its request;
+    # only declared draft slots take part.
+    requests = torch.arange(batch_size, dtype=torch.int32, device=device)
+    in_request = (segment_ids.unsqueeze(0) == requests.unsqueeze(1)) & (
+        group_indices.unsqueeze(0) < num_draft_tokens.unsqueeze(1)
+    )
+
     if drafts is not None:
-        # [num_tokens, vocab] target rows at their request's temperature, read
-        # by the logsumexp's reductions and one gather; no softmax is formed.
-        target_logits = torch.index_select(logits, 0, target_indices).to(
-            torch.float32
-        ) / (temperatures[segment_ids].to(torch.float32) + TEMPERATURE_EPS)
-        target_lse = torch.logsumexp(target_logits, dim=-1)
-        target_logp = (
-            target_logits.gather(
-                -1, draft_token_ids.clamp(min=0).to(torch.int64).unsqueeze(-1)
-            ).squeeze(-1)
-            - target_lse
+        target_lse, target_logp = _slot_logprobs(
+            logits,
+            target_indices,
+            in_request.any(dim=0),
+            temperatures[segment_ids].squeeze(-1).to(torch.float32),
+            draft_token_ids.clamp(min=0),
         )
         draft_rows = drafts.rows.to(torch.int32)
         cached_rows = draft_rows.clamp(min=0)
@@ -956,12 +985,6 @@ def _sample_one_row_per_request(
         accepted = target_token_probs >= accept_u
     accepted = accepted & (draft_token_ids >= 0)
 
-    # [num_reqs, slots]: slot t holds draft group_indices[t] of its request;
-    # only declared draft slots take part.
-    requests = torch.arange(batch_size, dtype=torch.int32, device=device)
-    in_request = (segment_ids.unsqueeze(0) == requests.unsqueeze(1)) & (
-        group_indices.unsqueeze(0) < num_draft_tokens.unsqueeze(1)
-    )
     first_rejection = (
         torch.where(in_request & ~accepted, group_indices, total_tokens)
         .min(dim=1)
