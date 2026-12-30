@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import jax
@@ -25,21 +26,33 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from transformers import Qwen4ExpTextConfig
+from vllm.config import (
+    CacheConfig,
+    CompilationMode,
+    DeviceConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.model_executor.layers import rotary_embedding as rope_lib
+from vllm.platforms import current_platform
 
+import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+from vllm_torchtpu import rope_in_graph, rope_in_graph_flag
 from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
 from vllm_torchtpu.models.qwen4_exp.kernels.qsa import (
     qsa_attention as qsa_attention_kernel,
 )
+from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-def _apply_partial_rope(
-    x: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor
-) -> torch.Tensor:
+def _apply_partial_rope(x: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
+    """NeoX RoPE on ``x`` [T, heads, dim] with per-token ``cos_sin`` rows."""
     rotary_dim = cos_sin.shape[-1]
-    cos, sin = cos_sin[positions].float().unsqueeze(1).chunk(2, dim=-1)
+    cos, sin = cos_sin.float().unsqueeze(1).chunk(2, dim=-1)
     rot, rest = x[..., :rotary_dim].float(), x[..., rotary_dim:]
     x1, x2 = rot.chunk(2, dim=-1)
     rot = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
@@ -66,8 +79,28 @@ def _cos_sin(max_pos: int) -> torch.Tensor:
     return torch.cat([freqs.cos(), freqs.sin()], dim=-1)
 
 
+def _cos_sin_rows(
+    cos_sin: torch.Tensor, positions: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """(index, pooled) per-token rows the model gathers for ``_qsa_attention``."""
+    table = jnp.asarray(cos_sin.numpy())
+    return table[positions], table[jnp.maximum(positions - (RATIO - 1), 0)]
+
+
 def _gemma_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * (1 + weight)
+
+
+def _reference_pooled_keys(
+    seq: dict[str, torch.Tensor],
+    num_blocks: int,
+    k_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+) -> torch.Tensor:
+    raw = seq["raw"][: num_blocks * RATIO].view(num_blocks, RATIO, DI)
+    pooled = _gemma_norm(raw.mean(1), k_norm_weight)
+    starts = torch.arange(num_blocks) * RATIO
+    return _apply_partial_rope(pooled[:, None], cos_sin[starts])[:, 0]
 
 
 def _reference(
@@ -81,13 +114,8 @@ def _reference(
     num_blocks = visible // RATIO
     selected = list(range(visible))
     if num_blocks > 0:
-        raw = seq["raw"][: num_blocks * RATIO].view(num_blocks, RATIO, DI)
-        pooled = _gemma_norm(raw.mean(1), k_norm_weight)
-        starts = torch.arange(num_blocks) * RATIO
-        keys = _apply_partial_rope(pooled[:, None], starts, cos_sin)[:, 0]
-        iq_roped = _apply_partial_rope(
-            seq["iq"][p : p + 1], torch.tensor([p]), cos_sin
-        )[0]
+        keys = _reference_pooled_keys(seq, num_blocks, k_norm_weight, cos_sin)
+        iq_roped = _apply_partial_rope(seq["iq"][p : p + 1], cos_sin[p : p + 1])[0]
         scores = torch.relu(iq_roped @ keys.T).sum(0) / math.sqrt(DI)
         top = scores.topk(min(TOPK, num_blocks)).indices
         selected = [b * RATIO + i for b in top.tolist() for i in range(RATIO)]
@@ -183,18 +211,21 @@ def _run_any_chunking_matches_reference_math(
             [_dense(seqs[r], p) for r, p in flat] + [torch.zeros(H, D)] * pad
         )
         positions = [p for _, p in flat] + [0] * pad
+        pos_arr = jnp.asarray(positions, jnp.int32)
+        index_cos_sin, pooled_cos_sin = _cos_sin_rows(cos_sin, pos_arr)
         out, index_pool = qsa_attention_kernel(
             q=jnp.asarray(q.numpy()),
             index_q=jnp.asarray(iq.numpy()),
             raw_keys=jnp.asarray(raw.numpy()),
             dense_out=jnp.asarray(dense.numpy()),
-            positions=jnp.asarray(positions, jnp.int32),
+            positions=pos_arr,
             query_start_loc=jnp.asarray(query_start_loc, jnp.int32),
             seq_lens=jnp.asarray(done, jnp.int32),
             block_tables=jnp.asarray(tables.reshape(-1).numpy(), jnp.int32),
             main_pool=jnp.asarray(main_pool.numpy()),
             index_pool=index_pool,
-            cos_sin=jnp.asarray(cos_sin.numpy()),
+            index_cos_sin=index_cos_sin,
+            pooled_cos_sin=pooled_cos_sin,
             k_norm_weight=jnp.asarray(k_norm_weight.numpy()),
             kv_scales=jnp.ones(2, jnp.float32),
             **_QSA_KWARGS,
@@ -206,6 +237,21 @@ def _run_any_chunking_matches_reference_math(
             expected = _reference(seqs[r], p, k_norm_weight, cos_sin)
             torch.testing.assert_close(out[i], expected, rtol=1e-5, atol=1e-5)
 
+    # Index pool stores raw_keys in head 0 and pooled keys in head 1.
+    pool_t = torch.from_numpy(np.asarray(index_pool).copy()).reshape(
+        -1, 2 * KVH, 1, 128
+    )
+    for r, length in enumerate(lengths):
+        num_blocks = length // RATIO
+        block_ends = [b * RATIO + RATIO - 1 for b in range(num_blocks)]
+        slots = [int(tables[r, p // PAGE]) * PAGE + (p % PAGE) for p in block_ends]
+        expected_keys = _reference_pooled_keys(
+            seqs[r], num_blocks, k_norm_weight, cos_sin
+        )
+        torch.testing.assert_close(
+            pool_t[slots, 1, 0, :DI], expected_keys, rtol=1e-5, atol=1e-5
+        )
+
 
 def test_short_queries_return_dense_output_unchanged() -> None:
     """Steps whose queries all see at most TOPK complete blocks skip the
@@ -213,18 +259,21 @@ def test_short_queries_return_dense_output_unchanged() -> None:
     torch.manual_seed(1)
     n = (TOPK + 1) * RATIO - 1
     dense = torch.randn(n, H, D)
+    positions = jnp.arange(n, dtype=jnp.int32)
+    index_cos_sin, pooled_cos_sin = _cos_sin_rows(_cos_sin(64), positions)
     out, _ = qsa_attention_kernel(
         q=jnp.zeros((n, H, D)),
         index_q=jnp.zeros((n, IH, DI)),
         raw_keys=jnp.zeros((n, DI)),
         dense_out=jnp.asarray(dense.numpy()),
-        positions=jnp.arange(n, dtype=jnp.int32),
+        positions=positions,
         query_start_loc=jnp.asarray([0, n], jnp.int32),
         seq_lens=jnp.asarray([n], jnp.int32),
         block_tables=jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
         main_pool=jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128)),
         index_pool=jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128)),
-        cos_sin=jnp.asarray(_cos_sin(64).numpy()),
+        index_cos_sin=index_cos_sin,
+        pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=jnp.zeros(DI),
         kv_scales=jnp.ones(2, jnp.float32),
         **_QSA_KWARGS,
@@ -247,12 +296,14 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
         .set(jnp.ones((n, 2 * KVH, 1, 128), dtype=jnp.float8_e4m3fn))
         .reshape(main_pool.shape)
     )
+    positions = jnp.arange(n, dtype=jnp.int32)
+    index_cos_sin, pooled_cos_sin = _cos_sin_rows(_cos_sin(64), positions)
     out, _ = qsa_attention_kernel(
         q=jnp.ones((n, H, D), dtype=jnp.bfloat16),
         index_q=jnp.ones((n, IH, DI), dtype=jnp.bfloat16),
         raw_keys=jnp.ones((n, DI), dtype=jnp.bfloat16),
         dense_out=jnp.zeros((n, H, D), dtype=jnp.bfloat16),
-        positions=jnp.arange(n, dtype=jnp.int32),
+        positions=positions,
         query_start_loc=jnp.asarray([0, n], jnp.int32),
         seq_lens=jnp.asarray([n], jnp.int32),
         block_tables=jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
@@ -260,7 +311,8 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
         index_pool=jnp.zeros(
             (1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128), dtype=jnp.float8_e4m3fn
         ),
-        cos_sin=jnp.asarray(_cos_sin(64).numpy()),
+        index_cos_sin=index_cos_sin,
+        pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=jnp.zeros(DI, dtype=jnp.bfloat16),
         kv_scales=jnp.ones(2, jnp.float32),
         **_QSA_KWARGS,
@@ -272,23 +324,40 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
 def test_mismatched_input_shapes_are_rejected() -> None:
     n = 4
     pool = jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128))
+    rows = jnp.zeros((n, ROTARY), dtype=jnp.float32)
+    one_row = jnp.zeros((1, ROTARY), dtype=jnp.float32)
+    common = {
+        "q": jnp.zeros((n, H, D)),
+        "index_q": jnp.zeros((n, IH, DI)),
+        "raw_keys": jnp.zeros((n, DI)),
+        "positions": jnp.arange(n, dtype=jnp.int32),
+        "query_start_loc": jnp.asarray([0, n], jnp.int32),
+        "seq_lens": jnp.asarray([n], jnp.int32),
+        "block_tables": jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
+        "main_pool": pool,
+        "index_pool": pool,
+        "k_norm_weight": jnp.zeros(DI),
+        "kv_scales": jnp.ones(2, jnp.float32),
+        **_QSA_KWARGS,
+    }
     with pytest.raises(ValueError, match="q and dense_out"):
         qsa_attention_kernel(
-            q=jnp.zeros((n, H, D)),
-            index_q=jnp.zeros((n, IH, DI)),
-            raw_keys=jnp.zeros((n, DI)),
             dense_out=jnp.zeros((n, H, D + 1)),
-            positions=jnp.arange(n, dtype=jnp.int32),
-            query_start_loc=jnp.asarray([0, n], jnp.int32),
-            seq_lens=jnp.asarray([n], jnp.int32),
-            block_tables=jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
-            main_pool=pool,
-            index_pool=pool,
-            cos_sin=jnp.asarray(_cos_sin(64).numpy()),
-            k_norm_weight=jnp.zeros(DI),
-            kv_scales=jnp.ones(2, jnp.float32),
-            **_QSA_KWARGS,
+            index_cos_sin=rows,
+            pooled_cos_sin=rows,
+            **common,
         )
+    for name, index_rows, pooled_rows in (
+        ("index_cos_sin", one_row, rows),
+        ("pooled_cos_sin", rows, one_row),
+    ):
+        with pytest.raises(ValueError, match=name):
+            qsa_attention_kernel(
+                dense_out=jnp.zeros((n, H, D)),
+                index_cos_sin=index_rows,
+                pooled_cos_sin=pooled_rows,
+                **common,
+            )
 
 
 def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
@@ -311,13 +380,15 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
     _write_main(main_pool, tables[None], 0, range(n), seq)
     index_pool = jnp.zeros((num_pages, PAGE, 2 * KVH, 1, 128), jnp.bfloat16)
 
+    positions = jnp.arange(n, dtype=jnp.int32)
+    index_cos_sin, pooled_cos_sin = _cos_sin_rows(cos_sin, positions)
     with jax.default_matmul_precision("highest"):
         out, _ = qsa_attention_kernel(
             q=jnp.asarray(seq["q"].float().numpy(), jnp.bfloat16),
             index_q=jnp.asarray(seq["iq"].float().numpy(), jnp.bfloat16),
             raw_keys=jnp.asarray(seq["raw"].float().numpy(), jnp.bfloat16),
             dense_out=jnp.zeros((n, H, D), jnp.bfloat16),
-            positions=jnp.arange(n, dtype=jnp.int32),
+            positions=positions,
             query_start_loc=jnp.asarray([0, n], jnp.int32),
             seq_lens=jnp.asarray([n], jnp.int32),
             block_tables=jnp.asarray(tables.numpy(), jnp.int32),
@@ -325,7 +396,8 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
                 jnp.float8_e4m3fn
             ),
             index_pool=index_pool,
-            cos_sin=jnp.asarray(cos_sin.numpy()),
+            index_cos_sin=index_cos_sin,
+            pooled_cos_sin=pooled_cos_sin,
             k_norm_weight=jnp.asarray(k_norm_weight.float().numpy(), jnp.bfloat16),
             kv_scales=jnp.asarray([k_scale, v_scale], jnp.float32),
             **_QSA_KWARGS,
@@ -368,10 +440,136 @@ def test_qsa_attention_op_traces_with_symbolic_fake_tensors() -> None:
             block_tables=torch.empty((PAGES_PER_REQ,), dtype=torch.int32),
             main_pool=pool,
             index_pool=index_pool,
-            cos_sin_cache=torch.empty((64, ROTARY), dtype=torch.float32),
+            index_cos_sin=torch.empty((num_tokens, ROTARY), dtype=torch.float32),
+            pooled_cos_sin=torch.empty((num_tokens, ROTARY), dtype=torch.float32),
             k_norm_weight=torch.empty((DI,), dtype=torch.bfloat16),
             kv_scales=torch.empty((2,), dtype=torch.float32),
             **_QSA_KWARGS,
         )
         assert out.shape == (num_tokens, H, D)
         assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("in_graph", [False, True], ids=["tensor_table", "in_graph"])
+def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    cpu_model_tests: object,  # noqa: ARG001
+    in_graph: bool,
+) -> None:
+    """Qwen4ExpQSA hands qsa_attention per-token rows in both RoPE modes."""
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    # Resolve dist_ctx after monkeypatching current_platform so distributed
+    # initialization sees the CPU platform rather than TPU.
+    request.getfixturevalue("dist_ctx")
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    text_cfg = Qwen4ExpTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+        },
+        max_position_embeddings=64,
+        dtype="float32",
+    )
+    vllm_cfg = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=16),
+        additional_config={rope_in_graph_flag.KEY: in_graph},
+    )
+    vllm_cfg.model_config = SimpleNamespace(
+        max_model_len=64,
+        hf_config=text_cfg,
+        hf_text_config=text_cfg,
+        dtype=torch.float32,
+        multimodal_config=None,
+        is_mm_prefix_lm=False,
+        rswa_window=None,
+    )  # type: ignore[assignment]
+    vllm_cfg.compilation_config.mode = CompilationMode.NONE
+
+    with set_current_vllm_config(vllm_cfg):
+        layer = Qwen4ExpAttention(
+            text_cfg,
+            model_config=vllm_cfg.model_config,
+            cache_config=vllm_cfg.cache_config,
+            quant_config=None,
+            prefix="model.layers.0.self_attn",
+        )
+
+    qsa = layer.indexer
+    assert qsa is not None
+    cos_sin_cache = layer.rotary_emb.cos_sin_cache
+    if in_graph:
+        assert isinstance(cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    else:
+        assert isinstance(cos_sin_cache, torch.Tensor)
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def _fake_qsa_attention(**kwargs: object) -> torch.Tensor:
+        index_rows = kwargs["index_cos_sin"]
+        pooled_rows = kwargs["pooled_cos_sin"]
+        dense_arg = kwargs["dense_out"]
+        assert isinstance(index_rows, torch.Tensor)
+        assert isinstance(pooled_rows, torch.Tensor)
+        assert isinstance(dense_arg, torch.Tensor)
+        captured["index_cos_sin"] = index_rows
+        captured["pooled_cos_sin"] = pooled_rows
+        return dense_arg.clone()
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.layers.attention.qsa.qsa_attention",
+        _fake_qsa_attention,
+    )
+
+    num_tokens = 8
+    generator = torch.Generator().manual_seed(0)
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    dense_out = torch.randn(
+        num_tokens, layer.num_heads * layer.head_dim, generator=generator
+    )
+    out = qsa(
+        q=torch.zeros(num_tokens, layer.num_heads, layer.head_dim),
+        kv=(
+            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
+            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
+        ),
+        positions=positions,
+        hidden_states=torch.randn(
+            num_tokens, text_cfg.hidden_size, generator=generator
+        ),
+        main_pool=torch.zeros(2, 16, 2, 1, 16),
+        metadata=SimpleNamespace(
+            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+            block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
+        ),
+        kv_scales=torch.ones(2),
+        cos_sin_cache=cos_sin_cache,
+        dense_attn=lambda _q, _k, _v: dense_out,
+    )
+
+    assert torch.equal(out, dense_out.view(-1, layer.num_heads, layer.head_dim))
+    rows_shape = (num_tokens, layer.rotary_emb.rotary_dim)
+    for name, row_positions in (
+        ("index_cos_sin", positions),
+        # A literal list also rules out unshifted positions.
+        ("pooled_cos_sin", torch.tensor([0, 0, 0, 0, 1, 2, 3, 4])),
+    ):
+        assert isinstance(captured[name], torch.Tensor)
+        assert captured[name].shape == rows_shape
+        assert torch.equal(captured[name], cos_sin_cache[row_positions])

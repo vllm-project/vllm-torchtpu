@@ -42,7 +42,7 @@ def quantize_array(
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
     dtype_max = float(dtype_info.max)
 
-    # TODO(kyuyeunk): Investigate performance gain from non xlu transpose.
+    # TODO: Investigate performance gain from non xlu transpose.
     scale = jnp.transpose(x_abs_max / dtype_max)
     return (x / scale).astype(quant_dtype), scale.astype(jnp.float32)
 
@@ -221,7 +221,7 @@ def matmul_kernel(
         if is_last_step:
             acc *= w_scale_ref[...]
             if quantize_activation:
-                # TODO(kyuyeunk): Investigate caching broadcast.
+                # TODO: Investigate caching broadcast.
                 acc *= x_scale_tmp
             out_ref[...] = acc.astype(x_ref_dtype)
         else:

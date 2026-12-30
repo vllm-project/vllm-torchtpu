@@ -35,6 +35,7 @@ import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
 from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
+from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
 from vllm_torchtpu.models.olmo35.config import Olmo3MoeConfig, Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
@@ -432,13 +433,15 @@ def _small_kda_config():
 
 def _build_kda(monkeypatch):
     built = {}
+    pooled = {}
 
     def build_op(prefix, **kwargs):
         built.update(kwargs, prefix=prefix)
         return lambda *args: None
 
-    def build_pooled_op(*args, **kwargs):
-        raise AssertionError("the pooled KDA op does not support OLMo 3.5")
+    def build_pooled_op(prefix, **kwargs):
+        pooled.update(kwargs, prefix=prefix)
+        return lambda *args: None
 
     for name in (
         "ColumnParallelLinear",
@@ -449,12 +452,8 @@ def _build_kda(monkeypatch):
     monkeypatch.setattr(
         kda_attention, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_op)
-    monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled_op)
-    # TPUOlmo35Config rejects the unified pool before any layer is built.
-    monkeypatch.setattr(
-        kda_attention, "unified_kv_layout_enabled_for_architecture", lambda a: False
-    )
+    monkeypatch.setattr(kda_ops, "build_kimi_dispatched_kda_op", build_op)
+    monkeypatch.setattr(kda_ops, "build_kimi_pooled_kda_op", build_pooled_op)
     config = _small_kda_config()
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -468,15 +467,16 @@ def _build_kda(monkeypatch):
     # Pinned to CPU: the default device detection can fail on CPU CI.
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
         layer = model_mod.olmo35_kda(vllm_config, "model.layers.0.mixer")
-    return layer, vllm_config, built
+    return layer, vllm_config, built, pooled
 
 
 def test_kda_construction_wires_wide_value_heads_and_state(monkeypatch):
     """The shared KDA layer built from the OLMo config: projections sized for
-    d_v != d_k, a biased output gate, the op built with the config's beta
-    scale and no pooled op, the layer registered under its prefix, and the
-    per-layer state shape equal to the one the KV cache is sized with."""
-    layer, vllm_config, built = _build_kda(monkeypatch)
+    d_v != d_k, a biased output gate, both the dispatched and the pooled op
+    built with the config's beta scale, the layer registered under its
+    prefix, and the per-layer state shape equal to the one the KV cache is
+    sized with."""
+    layer, vllm_config, built, pooled = _build_kda(monkeypatch)
 
     assert (layer.num_heads, layer.head_k_dim, layer.head_v_dim) == (2, 4, 8)
     assert layer.fused_qkvb_proj.output_sizes == [8, 8, 16, 2]
@@ -484,7 +484,9 @@ def test_kda_construction_wires_wide_value_heads_and_state(monkeypatch):
     assert layer.f_b_proj.weight.shape == (8, 8)
     assert layer.g_b_proj.weight.shape == (16, 8) and layer.g_b_proj.bias is not None
     assert built["beta_scale"] == 2.0 and built["prefix"] == "model.layers.0.mixer"
-    assert built["lower_bound"] is None and layer.pooled_kda_op is None
+    assert built["lower_bound"] is None
+    assert pooled["beta_scale"] == 2.0 and pooled["prefix"] == "model.layers.0.mixer"
+    assert pooled["lower_bound"] is None and layer.pooled_kda_op is not None
     context = vllm_config.compilation_config.static_forward_context
     assert context["model.layers.0.mixer"] is layer
     assert layer.get_state_shape() == ((3, 1, 32), (2, 4, 8))
@@ -508,7 +510,7 @@ class _Fn(nn.Module):
 def test_kda_forward_feeds_the_op_wide_value_shapes(monkeypatch):
     """forward splits the projections into the op's inputs at d_v != d_k
     widths, hands it both caches, and reshapes its [T, heads, d_v] output."""
-    layer, _, _ = _build_kda(monkeypatch)
+    layer, _, _, _ = _build_kda(monkeypatch)
     tokens, hidden = 3, 32
     layer.fused_qkvb_proj = _Fn(lambda x: torch.arange(34.0).expand(x.shape[0], 34))
     layer.fused_fa_ga_proj = _Fn(lambda x: torch.ones(x.shape[0], 16))

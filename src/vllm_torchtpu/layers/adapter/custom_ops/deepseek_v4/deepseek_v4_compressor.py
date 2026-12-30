@@ -47,7 +47,7 @@ logger = init_logger(__name__)
 _compressor_op_cache = {}
 
 # The mesh has no batch axis today, so every batch-axis spec resolves to None.
-# TODO(patemotter): name it here once the DP-attention PR adds the axis.
+# TODO: name it here once the DP-attention PR adds the axis.
 BATCH_AXIS = None
 
 
@@ -56,7 +56,7 @@ def _run_compressor(
     wkv_wgate: jax.Array,
     ape: jax.Array,
     norm_weight: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     positions: jax.Array,
     state_block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -81,7 +81,7 @@ def _run_compressor(
         wkv_wgate=wkv_wgate,
         ape=ape,
         norm_weight=norm_weight,
-        cos_sin_cache=cos_sin_cache,
+        cos_sin=cos_sin,
         positions=positions,
         block_table=state_block_tables,
         query_start_loc=query_start_loc,
@@ -107,7 +107,7 @@ def _compressor_jax_csa(
     wkv_wgate: jax.Array,
     ape: jax.Array,
     norm_weight: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     positions: jax.Array,
     state_block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -131,7 +131,7 @@ def _compressor_jax_csa(
         wkv_wgate=wkv_wgate,
         ape=ape,
         norm_weight=norm_weight,
-        cos_sin_cache=cos_sin_cache,
+        cos_sin=cos_sin,
         positions=positions,
         state_block_tables=state_block_tables,
         query_start_loc=query_start_loc,
@@ -157,7 +157,7 @@ def _compressor_jax_hca(
     wkv_wgate: jax.Array,
     ape: jax.Array,
     norm_weight: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     positions: jax.Array,
     state_block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -181,7 +181,7 @@ def _compressor_jax_hca(
         wkv_wgate=wkv_wgate,
         ape=ape,
         norm_weight=norm_weight,
-        cos_sin_cache=cos_sin_cache,
+        cos_sin=cos_sin,
         positions=positions,
         state_block_tables=state_block_tables,
         query_start_loc=query_start_loc,
@@ -207,7 +207,7 @@ def _compressor_jax_indexer(
     wkv_wgate: jax.Array,
     ape: jax.Array,
     norm_weight: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     positions: jax.Array,
     state_block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -230,7 +230,7 @@ def _compressor_jax_indexer(
         wkv_wgate=wkv_wgate,
         ape=ape,
         norm_weight=norm_weight,
-        cos_sin_cache=cos_sin_cache,
+        cos_sin=cos_sin,
         positions=positions,
         state_block_tables=state_block_tables,
         query_start_loc=query_start_loc,
@@ -524,7 +524,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
             P(),  # wkv_wgate
             P(),  # ape
             P(),  # norm_weight
-            P(),  # cos_sin_cache
+            P(attn_data_axis, None),  # cos_sin
             P(attn_data_axis),  # positions
             P(batch_axis),  # state_block_tables
             P(),  # query_start_loc
@@ -552,7 +552,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
                 wkv_wgate,
                 ape,
                 norm_weight,
-                cos_sin_cache,
+                cos_sin,
                 positions,
                 state_block_tables,
                 query_start_loc,
@@ -570,7 +570,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
                 wkv_wgate,
                 ape,
                 norm_weight,
-                cos_sin_cache,
+                cos_sin,
                 positions,
                 state_block_tables,
                 query_start_loc,
@@ -680,12 +680,19 @@ class VllmDeepseekCompressor(DeepseekCompressor):
             "quant_config=None, so it never reaches a TPU linear method and "
             "the canonical (k, n) flip does not apply to it."
         )
+        compressed_positions = (
+            torch.div(positions, self.compress_ratio, rounding_mode="floor")
+            * self.compress_ratio
+        )
+        cos_sin = cast(torch.Tensor, rotary_emb.cos_sin_cache).index_select(
+            0, compressed_positions
+        )
         operands = (
             hidden_states,
             self.fused_wkv_wgate.weight,
             self.ape,
             self.norm.weight,
-            rotary_emb.cos_sin_cache,
+            cos_sin,
             positions,
             state_block_tables,
             state_metadata.query_start_loc,

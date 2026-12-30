@@ -365,7 +365,7 @@ def test_patched_model_init_marks_backbone_layers_and_logs_threshold(
     assert f"{expected_min_tokens} tokens at {dtype_label}, TP{tp_size}" in logged[0]
 
 
-def test_first_layer_token_check_runs_only_when_sharded(
+def test_first_layer_token_check_runs_only_on_the_fp8_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Layer-0 token-count check fires only when the FP8 sharded path is active."""
@@ -394,6 +394,12 @@ def test_first_layer_token_check_runs_only_when_sharded(
     assert residual_out is not None
 
     layer.uses_sharded_residual = True
+    # Below the FP8 threshold the check is skipped: the warmup hand-over
+    # matches SymInt inputs by source, so it may differ between traces.
+    layer.fp8_overlap_min_tokens = pos.shape[-1] + 1
+    out, residual_out = _overlap_forward(layer, x, None, pos)
+    assert out.shape == (10, hidden_size)
+
     layer.fp8_overlap_min_tokens = 0
     with pytest.raises(RuntimeError, match="token counts must match"):
         _overlap_forward(layer, x, None, pos)
@@ -1113,8 +1119,8 @@ class _FakeFullAttn(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
-        """Combine projected hidden states with broadcast positions."""
-        return (hidden_states @ self.w) + positions.unsqueeze(-1).to(
+        """Add (3, N) positions to the projected rows, as mrope rotary does."""
+        return (hidden_states @ self.w) + positions.sum(0).unsqueeze(-1).to(
             hidden_states.dtype
         )
 
@@ -1232,16 +1238,18 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
         captured.append((gm, split_gm, outputs))
         return gm
 
+    # The positions symbol survives unification, and only the trace above
+    # the threshold runs the layer-0 check.
     compiled = torch.compile(
-        model, backend=custom_backend, fullgraph=True, dynamic=False
+        model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
 
     cache_dir = str(tmp_path / "aot_cache")
     with shape_variants.warmup() as session:
         ids_small = torch.randint(0, vocab_size, (small_tokens,), dtype=torch.int64)
-        pos_small = torch.arange(small_tokens, dtype=torch.int32)
+        pos_small = torch.arange(small_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_small, 0)
-        mark_dynamic(pos_small, 0)
+        mark_dynamic(pos_small, 1)
         out_small = compiled(ids_small, pos_small)
         assert out_small.shape == (small_tokens, d)
 
@@ -1260,17 +1268,26 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
 
         reset_dynamo()
         compiled2 = torch.compile(
-            model, backend=custom_backend, fullgraph=True, dynamic=False
+            model.forward, backend=custom_backend, fullgraph=True, dynamic=False
         )
         ids_large = torch.randint(0, vocab_size, (large_tokens,), dtype=torch.int64)
-        pos_large = torch.arange(large_tokens, dtype=torch.int32)
+        pos_large = torch.arange(large_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_large, 0)
-        mark_dynamic(pos_large, 0)
+        mark_dynamic(pos_large, 1)
         out_large = compiled2(ids_large, pos_large)
         assert out_large.shape == (large_tokens, d)
 
         _, _, outputs2 = captured[-1]
         assert outputs2
+        # The layer-0 check moves the token SymInt within a subgraph's inputs.
+        signatures1 = {
+            item.submod_name: shape_variants.graph_signature(item.graph)
+            for item in outputs1
+        }
+        assert any(
+            signatures1[item.submod_name] != shape_variants.graph_signature(item.graph)
+            for item in outputs2
+        )
         for item in outputs2:
             assert (
                 shape_variants.unsupported_reason(
@@ -1278,11 +1295,13 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
                 )
                 is not None
             )
+            # Without a bucket size only a match or a SymInt permutation can
+            # hand the bucket over, not the fixed-bucket binding.
             runnable = shape_variants.runnable_for(
                 cache_dir,
                 f"{item.submod_name}_{small_tokens}",
                 item.graph,
-                size=small_tokens,
+                size=None,
             )
             assert runnable is not None
 

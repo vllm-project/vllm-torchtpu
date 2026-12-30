@@ -35,7 +35,8 @@ def qsa_attention(
     block_tables: torch.Tensor,
     main_pool: torch.Tensor,
     index_pool: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
+    index_cos_sin: torch.Tensor,
+    pooled_cos_sin: torch.Tensor,
     k_norm_weight: torch.Tensor,
     kv_scales: torch.Tensor,
     num_kv_heads: int,
@@ -57,7 +58,8 @@ def qsa_attention(
         block_tables.to(torch.int32),
         main_pool,
         index_pool,
-        cos_sin_cache,
+        index_cos_sin,
+        pooled_cos_sin,
         k_norm_weight,
         kv_scales,
         num_kv_heads,
@@ -87,7 +89,8 @@ def _qsa_op(
     block_tables: jax.Array,
     main_pool: jax.Array,
     index_pool: jax.Array,
-    cos_sin: jax.Array,
+    index_cos_sin: jax.Array,
+    pooled_cos_sin: jax.Array,
     k_norm_weight: jax.Array,
     kv_scales: jax.Array,
     num_kv_heads: int,
@@ -108,7 +111,8 @@ def _qsa_op(
         block_tables=block_tables,
         main_pool=main_pool,
         index_pool=index_pool,
-        cos_sin=cos_sin,
+        index_cos_sin=index_cos_sin,
+        pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=k_norm_weight,
         kv_scales=kv_scales,
         num_kv_heads=num_kv_heads,
@@ -132,7 +136,8 @@ def _(
     block_tables: torch.Tensor,
     main_pool: torch.Tensor,
     index_pool: torch.Tensor,
-    cos_sin: torch.Tensor,
+    index_cos_sin: torch.Tensor,
+    pooled_cos_sin: torch.Tensor,
     k_norm_weight: torch.Tensor,
     kv_scales: torch.Tensor,
     num_kv_heads: int,
@@ -143,6 +148,6 @@ def _(
     token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del q, index_q, raw_keys, positions, query_start_loc, seq_lens, block_tables
-    del main_pool, cos_sin, k_norm_weight, kv_scales, num_kv_heads, compress_ratio
-    del topk_blocks, scale, norm_eps, token_batch
+    del main_pool, index_cos_sin, pooled_cos_sin, k_norm_weight, kv_scales
+    del num_kv_heads, compress_ratio, topk_blocks, scale, norm_eps, token_batch
     return torch.empty_like(dense_out), torch.empty_like(index_pool)

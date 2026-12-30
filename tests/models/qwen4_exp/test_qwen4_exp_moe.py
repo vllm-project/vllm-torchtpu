@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from jax.sharding import PartitionSpec as P
 from tokamax._src.ops.experimental.routing_moe.layer.plan import RoutingMoEPlan
 from torch import nn
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
@@ -124,6 +125,7 @@ def _make_stub_block(
     capture_fn: Callable[[torch.Tensor], None] | None = None,
     expert_map: torch.Tensor | None = None,
     mesh_size: int | None = None,
+    tp_rank: int = 0,
     moe_fn: Callable[..., torch.Tensor] | None = None,
     moe_output_complete: bool = True,
     gate_logits: torch.Tensor | None = None,
@@ -225,6 +227,9 @@ def _make_stub_block(
     monkeypatch.setattr(moe_layer, "build_mesh", _fake_build_mesh)
     monkeypatch.setattr(moe_layer, "build_moe", _fake_build_moe)
     monkeypatch.setattr(moe_layer, "softmax_topk", _torch_softmax_topk)
+    monkeypatch.setattr(
+        moe_layer, "tp_rank_buffer", lambda: torch.tensor([tp_rank], dtype=torch.int32)
+    )
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -249,19 +254,82 @@ def _make_stub_block(
 # CPU unit tests
 # ---------------------------------------------------------------------------
 @pytest.mark.usefixtures("cpu_model_tests")
-def test_scale_shapes_validation() -> None:
-    assert moe_adapter._scale_shapes(None, has_tp=False) == (None, None)
-    assert moe_adapter._scale_shapes(3, has_tp=False) == ((1, 1, 1), (1, 1, 1))
-    assert moe_adapter._scale_shapes(4, has_tp=False) == (
-        (1, 1, 1, 1),
-        (1, 1, 1, 1),
+@pytest.mark.parametrize(
+    ("ep_axis", "tp_axis", "scale_ndim", "sequence_parallel", "want"),
+    [
+        pytest.param(
+            "x",
+            None,
+            4,
+            True,
+            (P("x"), P("x", None, None, None), P("x", None, None, None)),
+            id="ep_subchannel_sp",
+        ),
+        pytest.param(
+            None,
+            "x",
+            4,
+            False,
+            (P(None), P(None, None, None, "x"), P(None, "x", None, None)),
+            id="tp_subchannel",
+        ),
+        pytest.param(
+            "x",
+            None,
+            3,
+            False,
+            (P(None), P("x", None, None), P("x", None, None)),
+            id="ep_block_scaled",
+        ),
+        pytest.param(
+            None,
+            "x",
+            3,
+            True,
+            (P("x"), P(None, None, "x"), P(None, "x", None)),
+            id="tp_block_scaled_sp",
+        ),
+        pytest.param(
+            "x",
+            None,
+            None,
+            False,
+            (P(None), P("x", None, None, None), P("x", None, None, None)),
+            id="ep_bf16",
+        ),
+    ],
+)
+def test_representative_spec_partition_specs(
+    ep_axis: str | None,
+    tp_axis: str | None,
+    scale_ndim: int | None,
+    sequence_parallel: bool,
+    want: tuple[P, P, P],
+) -> None:
+    spec = moe_adapter._representative_spec(
+        mesh=jax.sharding.AbstractMesh((2,), ("x",)),
+        ep_axis=ep_axis,
+        tp_axis=tp_axis,
+        activation="silu",
+        sequence_parallel=sequence_parallel,
+        scale_ndim=scale_ndim,
+        reduce_output=True,
     )
-    assert moe_adapter._scale_shapes(4, has_tp=True) == (
-        (1, 1, 1, 1),
-        (1, 2, 1, 1),
-    )
+    assert (spec.act_pspec, spec.w1_scale_pspec, spec.w2_scale_pspec) == want
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_representative_spec_rejects_scale_ndim() -> None:
     with pytest.raises(ValueError, match="Unsupported scale_ndim=2"):
-        moe_adapter._scale_shapes(2, has_tp=False)
+        moe_adapter._representative_spec(
+            mesh=jax.sharding.AbstractMesh((2,), ("x",)),
+            ep_axis="x",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=2,
+            reduce_output=True,
+        )
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
@@ -474,6 +542,59 @@ def test_moe_block_router_capture_and_scale_forwarding(
     else:
         assert kw["w1_scale"] is None
         assert kw["w2_scale"] is None
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    ("sequence_parallel", "tp_rank", "num_valid", "want_kept"),
+    [
+        pytest.param(False, 0, 2, [True, True, False], id="replicated"),
+        pytest.param(False, 0, 3, [True, True, True], id="no_padding"),
+        # Rank 1's shard holds step rows 3 to 5; rows 4 and 5 are padding.
+        pytest.param(True, 1, 4, [True, False, False], id="sp_rank1"),
+        pytest.param(True, 0, 4, [True, True, True], id="sp_rank0"),
+    ],
+)
+def test_moe_block_zeroes_padded_routing_weights(
+    monkeypatch: pytest.MonkeyPatch,
+    sequence_parallel: bool,
+    tp_rank: int,
+    num_valid: int,
+    want_kept: list[bool],
+) -> None:
+    """Padded rows reach the routing MoE op with zero weights and their ids."""
+    torch.manual_seed(0)
+    logits = torch.randn(3, 8)
+    seen: list[dict[str, object]] = []
+
+    def _record_moe(**kwargs: object) -> torch.Tensor:
+        seen.append(kwargs)
+        hidden = kwargs["hidden_states"]
+        assert isinstance(hidden, torch.Tensor)
+        return torch.zeros_like(hidden)
+
+    block, _ = _make_stub_block(
+        monkeypatch,
+        tp_size=2 if sequence_parallel else 1,
+        sequence_parallel=sequence_parallel,
+        tp_rank=tp_rank,
+        gate_logits=logits,
+        moe_fn=_record_moe,
+    )
+    block(
+        torch.randn(3, 16, dtype=torch.bfloat16),
+        num_valid_tokens=torch.tensor([num_valid], dtype=torch.int32),
+    )
+
+    (kw,) = seen
+    want_w, want_ids = _torch_softmax_topk(logits, k=2, renormalize=True)
+    want_w = torch.where(
+        torch.tensor(want_kept)[:, None], want_w, torch.zeros_like(want_w)
+    )
+    torch.testing.assert_close(
+        kw["topk_weights"], want_w.to(torch.bfloat16), rtol=0, atol=0
+    )
+    torch.testing.assert_close(kw["topk_ids"], want_ids, rtol=0, atol=0)
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
@@ -761,9 +882,10 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
-# Two EP ranks: one TPU7x chip has two TensorCores, each a torchrun worker.
+# Two EP ranks, each a torchrun worker on one device of the multichip pod.
 _EP_WORLD_SIZE = 2
-# Under the TPU lane's pytest --timeout=600.
+# With torchrun_worker_env_in_child's 100 s, under the multichip lane's pytest
+# --timeout=600.
 _EP_LAUNCH_TIMEOUT_SECONDS = 480
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -850,7 +972,9 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     return results
 
 
-@pytest.mark.tpu_test
+# multichip, not tpu_test: on the single-chip pod, the next process that
+# initializes the TPU after a two-rank job can stall for minutes (#4405).
+@pytest.mark.multichip
 @pytest.mark.spawns_tpu_workers
 def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
     """EP=2 with sequence parallelism matches the reference on two real ranks.
@@ -864,7 +988,7 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
     from tests.distributed.tpu_test_utils import (  # noqa: PLC0415
         launch_torchrun_workers,
         read_worker_results,
-        torchrun_worker_env,
+        torchrun_worker_env_in_child,
     )
 
     result_dir = tmp_path / "ep_sp_moe"
@@ -873,7 +997,8 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
         Path(__file__).resolve(),
         result_dir,
         world_size=_EP_WORLD_SIZE,
-        env=torchrun_worker_env(_EP_WORLD_SIZE),
+        # In a child: the lane's other tests launch eight ranks.
+        env=torchrun_worker_env_in_child(_EP_WORLD_SIZE, tmp_path),
         cwd=_REPO_ROOT,
         timeout=_EP_LAUNCH_TIMEOUT_SECONDS,
     )

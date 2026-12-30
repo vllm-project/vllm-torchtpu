@@ -51,6 +51,9 @@ QWEN_GDN_ARCHITECTURES = frozenset(
 )
 POOLED_GDN_ARCHITECTURES = QWEN_GDN_ARCHITECTURES | frozenset(
     {
+        # Bailing V3 runs its KDA layers through build_kimi_pooled_kda_op.
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
         # Kimi-Linear and Kimi-K3 run their KDA layers through the gather/scatter
         # pooled op (build_kimi_pooled_kda_op, around the fused conv1d + GDN v3
         # kernel). Kimi-K3's TP32 geometry is validated: prefix-cache hits are
@@ -75,6 +78,17 @@ DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32"
 _ITEMSIZE_BY_DTYPE = {"torch.bfloat16": 2, "torch.float32": 4}
 
 GRANULE_BYTES = 512
+GRANULE_FP32_WORDS = GRANULE_BYTES // 4
+
+
+def pooled_gdn_ssm_is_wide(head_v_dim: int) -> bool:
+    """Whether a value head is wider than one granule of fp32 words.
+
+    The pool stores such a state row-major, `(heads, d_k, d_v)`, like any
+    other; GDN v3 always holds pool states in a compact VMEM layout
+    (`memory_ref.create_allocs`).
+    """
+    return head_v_dim > GRANULE_FP32_WORDS
 
 
 def pooled_gdn_state_dtypes(
@@ -113,11 +127,27 @@ def unified_kv_layout_enabled_for_architecture(architecture: str | None) -> bool
 def pooled_gdn_conv_state_bytes(*, kernel_size: int, conv_dim: int) -> int:
     """Live bytes of one slot's conv region: (kernel_size - 1) dense bf16
     rows of conv_dim channels. The kernel keeps no spec-decode widening in
-    the pool (verify windows roll back via per-slot checkpoints instead)."""
+    the pool (verify windows roll back via per-slot checkpoints instead);
+    two-slot checkpoints store their window's tokens after it
+    (`pooled_gdn_two_slot_conv_bytes`)."""
     return (
         (kernel_size - 1)
         * conv_dim
         * pooled_gdn_state_itemsize(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE)
+    )
+
+
+def pooled_gdn_two_slot_conv_bytes(
+    *, kernel_size: int, conv_dim: int, num_speculative_tokens: int
+) -> int:
+    """Bytes of one state block's conv region under two-slot checkpoints: the
+    conv state, then each of the verify window's first `num_speculative_tokens`
+    tokens' conv inputs and one granule row each of its b and a values."""
+    itemsize = pooled_gdn_state_itemsize(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE)
+    window_tokens = num_speculative_tokens * (conv_dim + 2 * GRANULE_FP32_WORDS)
+    return (
+        pooled_gdn_conv_state_bytes(kernel_size=kernel_size, conv_dim=conv_dim)
+        + window_tokens * itemsize
     )
 
 
@@ -192,6 +222,15 @@ def derive_pooled_gdn_state_layout(
         ssm_tokens=ssm_tokens,
         conv_tokens=conv_tokens,
     )
+
+
+def gdn_two_slot_ckpts(num_speculative_tokens: int) -> bool:
+    """Whether pooled GDN layers keep two state blocks per request (shared
+    feature `gdn_two_slot_ckpts`); only from two drafts up, where it saves
+    blocks."""
+    from vllm_torchtpu import model_features
+
+    return model_features.current().gdn_two_slot_ckpts and num_speculative_tokens >= 2
 
 
 def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:

@@ -46,6 +46,7 @@ def _model(arch: str, heads: int = 32, kv_heads: int = 4) -> SimpleNamespace:
             total_num_attention_heads=heads, total_num_kv_heads=kv_heads
         ),
         get_total_num_kv_heads=lambda: kv_heads,
+        verify_eplb_config=lambda parallel_config: None,
         multimodal_config=None,
     )
 
@@ -74,7 +75,7 @@ def test_patch_is_registered_at_plugin_load() -> None:
     plugin_load = [
         p.target for p in patch_registry.PATCHES if "plugin_load" in p.stages
     ]
-    assert plugin_load == ["vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit"]
+    assert "vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit" in plugin_load
 
 
 def test_registered_architecture_spans_kv_heads() -> None:

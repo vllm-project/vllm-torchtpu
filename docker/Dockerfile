@@ -14,7 +14,7 @@ ARG WITH_EXPERIMENTAL_RVLLM=false
 ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
 
 # Build toolchain shared by deps-builder (for compiling Python dependencies into
-# base) and ci/dev (for test/benchmarking/omni extras and editable installs).
+# base) and ci/dev (for test/benchmarking extras and editable installs).
 # Declared once before the first FROM so both stages stay in sync.
 ARG BUILD_TOOLCHAIN_PKGS="build-essential cmake git ninja-build"
 
@@ -206,7 +206,12 @@ RUN apt-get update && \
 
 # tcmalloc for every derived image. Set after the install above, so that
 # intermediate steps do not fail preloading a library that is not there yet.
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+# Symlink to an arch-agnostic, root-owned absolute path so both x86_64 and
+# aarch64 work without bare-soname LD_PRELOAD search-path hijacking.
+RUN LIB="/usr/lib/$(uname -m)-linux-gnu/libtcmalloc.so.4" && \
+    test -f "$LIB" && \
+    ln -sf "$LIB" /usr/local/lib/libtcmalloc.so.4
+ENV LD_PRELOAD=/usr/local/lib/libtcmalloc.so.4
 
 # The interpreter lives in /usr/local, so Debian's usual /usr/bin/python3 does
 # not exist. Nothing in this repo needs it, but third-party tooling run inside
@@ -238,12 +243,16 @@ RUN if [ -e /usr/local/bin/vllm-rs ]; then \
 COPY --from=rvllm /out/ /usr/local/bin/
 
 # Verify that LD_PRELOAD resolves and core third-party runtime modules import
-# cleanly in the minimal base image (before ci/dev/omni install additional
+# cleanly in the minimal base image (before ci/dev install additional
 # system packages), so every build catches missing runtime libraries before
-# prod is published.
+# prod is published. One interpreter imports all of them, so that a conflict
+# between their native libraries also fails the build. On x86_64, import
+# tpu_sync.api.torch.reshard_client rather than the bare tpu_sync namespace
+# package so the _tpu_raiden_torch extension and torch_tpu common library load.
 RUN test -e "$LD_PRELOAD" && \
+    if [ "$(uname -m)" = "x86_64" ]; then TPU_SYNC="tpu_sync.api.torch.reshard_client,"; fi && \
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
-    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, tpu_sync, transformers, vllm"
+    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, ${TPU_SYNC} transformers, vllm"
 
 
 # Variant 2: The CI Environment (CI/CD Variant)
@@ -258,7 +267,7 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
 ARG BUILD_TOOLCHAIN_PKGS
-# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, openssh-client, psmisc)
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, nodejs, openssh-client, psmisc)
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ${BUILD_TOOLCHAIN_PKGS} \
@@ -268,6 +277,7 @@ RUN apt-get update && \
       less \
       lsof \
       lsb-release \
+      nodejs \
       openssh-client \
       psmisc && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
@@ -357,28 +367,7 @@ ENV PYTHONPATH="/workspace/vllm-torchtpu/src:/workspace/vllm-torchtpu"
 CMD ["/bin/bash"]
 
 
-# Variant 4: Omni Image (Omni Variant with dev + omni dependencies)
-FROM dev AS omni
-
-# vllm-omni depends on opencv-python (not -headless), whose cv2 links libGL and
-# glib; without them multi-rank diffusion workers crash at startup.
-RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      libgl1 libglib2.0-0t64 && \
-    rm -rf /var/lib/apt/lists/*
-
-# --group vllm keeps vLLM's source pin in this resolution, so vllm-omni cannot
-# replace it with a PyPI vllm. --group omni-git supplies the omni extra's
-# vllm-omni from its git tag until the release is on PyPI (see pyproject.toml).
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system \
-      -r pyproject.toml \
-      --group vllm \
-      --extra omni \
-      --group omni-git
-
-
-# Variant 5: Production/Full Image (Production/Minimal Variant)
+# Variant 4: Production/Full Image (Production/Minimal Variant)
 # This variant copies all source code and installs the package regularly
 # without extra dev/testing tools, starting directly from the runtime base.
 FROM base AS prod

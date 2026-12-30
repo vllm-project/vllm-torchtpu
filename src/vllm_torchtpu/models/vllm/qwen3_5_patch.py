@@ -167,6 +167,7 @@ def _overlap_forward(
     num_tokens = positions.shape[-1]
     mlp: Any = self.mlp
     tp_size: int = mlp.tp_size
+    layer_any: Any = self
     fp8_overlap = _is_sharded_residual_active(self, num_tokens)
     is_first_layer = residual is None
 
@@ -174,6 +175,9 @@ def _overlap_forward(
         if fp8_overlap:
             # Unify input_ids.shape[0] and positions.shape[-1] in ShapeEnv so
             # layer 0's reduce-scatter matches subsequent narrows to num_tokens.
+            # Only the FP8 trace needs it. The check moves the token SymInt in
+            # the backbone subgraph's inputs, and the warmup hand-over matches
+            # SymInt inputs by source, not by position.
             torch_check(
                 hidden_states.shape[0] == num_tokens,
                 lambda: "hidden_states and positions token counts must match",
@@ -195,7 +199,6 @@ def _overlap_forward(
     if self.layer_scale:
         attn = attn * (self.attn_layer_scale.to(attn.dtype)[0] + 1)
 
-    layer_any: Any = self
     if layer_any.uses_sharded_residual:
         overlap = fp8_overlap
     else:
@@ -283,6 +286,8 @@ def maybe_patch_qwen3_5_attn_moe_overlap(
         return False
     if envs.USE_MOE_FUSED_EP_KERNEL:
         raise ValueError("TPU_ATTN_MOE_OVERLAP requires USE_MOE_FUSED_EP_KERNEL=False")
+    if envs.TPU_USE_ROUTING_MOE:
+        raise ValueError("TPU_ATTN_MOE_OVERLAP requires TPU_USE_ROUTING_MOE=False")
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         raise ValueError(
             "TPU_ATTN_MOE_OVERLAP requires TPU_MOE_SEQUENCE_PARALLEL=False"

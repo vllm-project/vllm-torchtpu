@@ -66,8 +66,6 @@ EXEMPT_PATHS = {
 #                           value; the registry has no equivalent.
 #   raiden_store.py         checks whether PYTHONHASHSEED is set, not its
 #                           value, and it is a CPython knob, not one of ours.
-#   omni/platform.py        os.environ["MASTER_PORT"] (exported per worker by
-#                           vLLM-Omni's DiffusionWorker) must raise when unset.
 #   model_loader_patches.py RUNAI_STREAMER_PROCESS_GROUP_SIZE is exported by
 #                           the Run:AI streamer's first host-rank discovery in
 #                           the process; unset means that has not run yet.
@@ -80,13 +78,13 @@ EXEMPT_PATHS = {
 # Only names actually read in this package are listed. Adding a new bootstrap
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
-#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX inside a stdlib-only Ray
-#                           probe closure that must not import vllm_torchtpu.
+#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX, TPU_WORKER_HOSTNAMES and
+#                           TPU_WORKER_ID inside a stdlib-only Ray probe
+#                           closure that must not import vllm_torchtpu.
 BOOTSTRAP_VARS = {
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
     "LWS_WORKER_INDEX",
-    "MASTER_PORT",
     "PYTHONHASHSEED",
     "RANK",
     "RUNAI_STREAMER_PROCESS_GROUP_SIZE",
@@ -97,7 +95,8 @@ BOOTSTRAP_VARS = {
     "TORCH_TPU_TOPOLOGY",
     "TORCH_TPU_XPROF_SESSION_ID",
     "TPU_NUM_HOSTS",
-    "TPU_VISIBLE_CHIPS",
+    "TPU_WORKER_HOSTNAMES",
+    "TPU_WORKER_ID",
     "WORLD_SIZE",
 }
 

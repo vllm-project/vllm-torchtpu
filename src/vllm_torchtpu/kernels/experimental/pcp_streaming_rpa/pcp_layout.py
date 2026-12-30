@@ -221,28 +221,3 @@ def apply_pcp_rank_major_token_order(
         mrope_positions_cpu[:, :] = 0
         mrope_positions_cpu[:, valid] = original_mrope[:, token_order[valid]]
     return inverse_order
-
-
-def build_pcp_logits_indices(
-    num_scheduled_tokens_per_req: list[int] | np.ndarray,
-    pcp_size: int,
-    interleave_size: int,
-    padded_num_tokens: int,
-    token_offset: int = 0,
-    token_owner_start_offsets_per_req: list[int] | np.ndarray | None = None,
-    *,
-    token_start_offsets_per_req: list[int] | np.ndarray | None = None,
-) -> np.ndarray:
-    """Return global packed indices for each request's last query token."""
-    _, inverse_order = build_pcp_rank_major_token_order(
-        num_scheduled_tokens_per_req,
-        pcp_size,
-        interleave_size,
-        padded_num_tokens,
-        token_owner_start_offsets_per_req,
-        token_start_offsets_per_req=token_start_offsets_per_req,
-    )
-    if len(num_scheduled_tokens_per_req) == 0:
-        return np.empty((0,), dtype=np.int64)
-    local_request_ends = np.cumsum(num_scheduled_tokens_per_req, dtype=np.int64) - 1
-    return inverse_order[local_request_ends] + token_offset

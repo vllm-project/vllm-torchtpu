@@ -4782,3 +4782,72 @@ def test_prefill_recommend_parallelism_uses_batch1_and_inherits_base_fields() ->
         ),
     )
     assert decode_dcp.tp * decode_dcp.pcp >= decode_dcp.dcp
+
+
+def test_advise_regimes_rejects_empty_and_falsy_measurements() -> None:
+    """Verify `advise_regimes` rejects empty dict or blank string measurements."""
+    for falsy_measurements in ({}, ""):
+        with pytest.raises(MegakernelConfigError):
+            advisor.advise_regimes(
+                "qwen3.5-397b", "tpu7x", measurements=falsy_measurements
+            )
+
+
+def test_advise_regimes_isolates_host_head_by_phase_and_workload_by_batch() -> None:
+    """Verify sweeps keep hardware priors globally while isolating phase/workload."""
+    batch_16 = 16
+    tp_8 = 8
+    step_time_b16 = 5000.0
+    host_head_decode = 123.0
+    decode_cal = {
+        "schema": constants.MEASUREMENTS_SCHEMA,
+        "source": {
+            "kind": "xplane",
+            "file": "decode_b16.xplane.pb",
+            "chip": "tpu7x",
+            "model": "qwen3.5-397b",
+            "phase": "decode",
+            "batch": batch_16,
+            "tp": tp_8,
+            "dcp": 4,
+        },
+        "launch_gap_us": {"p50": 1.25, "p90": 1.5, "n": 10},
+        "host_head_us": {"p50": host_head_decode, "p90": 200.0, "n": 4},
+        "step_time_us": {"p50": step_time_b16, "p90": 5100.0, "n": 4},
+        "step_coverage": {"fused_eligible_fraction": 0.9, "basis": "trace", "n": 4},
+    }
+    sweep = advisor.advise_regimes("qwen3.5-397b", "tpu7x", measurements=decode_cal)
+    decode_small = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Decode Small")
+    )
+    decode_med = sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    verify_small = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Spec Verify Small")
+    )
+    chunked_prefill = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Chunked Prefill")
+    )
+
+    assert decode_med.metrics["per_op_step_us"]["tag"] == "MEASURED"
+    assert decode_med.metrics["per_op_step_us"]["value"] == pytest.approx(step_time_b16)
+    assert decode_med.metrics["calibrated_host_head_us"]["tag"] == "MEASURED"
+    assert decode_med.metrics["calibrated_host_head_us"]["value"] == pytest.approx(
+        host_head_decode
+    )
+    assert decode_med.metrics["launch_gap_us"]["tag"] == "MEASURED"
+
+    assert decode_small.metrics["per_op_step_us"]["tag"] == "ASSUMED"
+    assert decode_small.metrics["step_coverage"]["tag"] == "ASSUMED"
+    assert "calibrated_host_head_us" not in decode_small.metrics
+    assert decode_small.metrics["host_head_us"]["tag"] == "ASSUMED"
+    assert decode_small.metrics["launch_gap_us"]["tag"] == "MEASURED"
+    assert any(
+        flag.startswith("workload_measurements_dropped(") for flag in decode_small.flags
+    )
+
+    for other_phase in (verify_small, chunked_prefill):
+        assert other_phase.metrics["per_op_step_us"]["tag"] == "ASSUMED"
+        assert other_phase.metrics["step_coverage"]["tag"] == "ASSUMED"
+        assert "calibrated_host_head_us" not in other_phase.metrics
+        assert other_phase.metrics["host_head_us"]["tag"] == "ASSUMED"
+        assert other_phase.metrics["launch_gap_us"]["tag"] == "MEASURED"

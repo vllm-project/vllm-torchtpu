@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Grammar-as-a-Draft (GaaD): grammar-forced tokens in speculative draft rows.
+"""Grammar-as-a-Drafter (GaaD): grammar-forced tokens in speculative draft rows.
 
 Where a structured-output request's grammar admits exactly one continuation
 string, the tokens of that string are known before the model runs. GaaD plans
@@ -22,7 +22,8 @@ accepts a ``GRAMMAR`` slot without comparing it with the target, and a rejected
 Each row is planned in ``Scheduler.schedule()``, before the step is dispatched,
 from the grammar state after the previous step's tokens and from the drafter's
 proposal for this step. Both are on the host only with async scheduling off, so
-GaaD requires async scheduling to be off (``check_config``).
+TPU turns unrequested async scheduling off for GaaD and rejects explicit
+``async_scheduling=True`` (``_tpu_async_scheduling_incompatibility``).
 
 GaaD is on when ``--additional-config`` has a ``gaad`` entry, for example
 ``{"gaad": {"draft_tokens": 3}}``. A row has ``num_speculative_tokens`` slots.
@@ -34,11 +35,16 @@ the bonus slot.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vllm_torchtpu.logger import init_logger
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
@@ -98,11 +104,6 @@ def check_config(vllm_config: VllmConfig) -> None:
         raise ValueError(
             'additional_config["gaad"]["draft_tokens"] must be an integer from '
             f"1 to num_speculative_tokens ({k}), got {draft_tokens!r}."
-        )
-    if vllm_config.scheduler_config.async_scheduling:
-        raise ValueError(
-            "GaaD plans each draft row from the previous step's tokens on the "
-            "host and requires async_scheduling=False (pass --no-async-scheduling)."
         )
 
 
@@ -247,6 +248,22 @@ def plan_request(
     return flags
 
 
+def plan_running_requests(scheduler: Any) -> dict[str, list[int]]:
+    """Plans every running request's draft row; returns flags by request id."""
+    manager = scheduler.structured_output_manager
+    k = scheduler.num_spec_tokens
+    flags_by_req: dict[str, list[int]] = {}
+    limit = draft_limit(scheduler.vllm_config)
+    for request in scheduler.running:
+        flags = plan_request(request, manager, k, limit)
+        if flags is not None:
+            flags_by_req[request.request_id] = flags
+        elif len(request.spec_token_ids) > limit:
+            # A request GaaD skips keeps only the drafter's share of the row.
+            request.spec_token_ids = request.spec_token_ids[:limit]
+    return flags_by_req
+
+
 def scheduled_flags(
     flags_by_req: dict[str, list[int]],
     scheduled_spec_decode_tokens: dict[str, list[int]],
@@ -257,3 +274,38 @@ def scheduled_flags(
         for req_id, tokens in scheduled_spec_decode_tokens.items()
         if req_id in flags_by_req
     }
+
+
+def patch_scheduler() -> None:
+    """Plans GaaD rows in ``Scheduler.schedule`` in the engine-core process.
+
+    The scheduler sends the flags of each scheduled row to the runner as
+    ``SchedulerOutput.scheduled_spec_decode_flags``; a request without flags
+    has only ``MODEL`` drafts. Whether GaaD is on comes from each scheduler's
+    config, so the patch is installed always and does nothing when it is off.
+    """
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if getattr(Scheduler, "_tpu_gaad_patched", False):
+        return
+    SchedulerOutput.scheduled_spec_decode_flags = None
+    original_schedule = Scheduler.schedule
+
+    @functools.wraps(original_schedule)
+    def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if not is_enabled(self.vllm_config):
+            return original_schedule(self, *args, **kwargs)
+        flags_by_req = plan_running_requests(self)
+        # Any: vLLM's SchedulerOutput does not declare the flags field added
+        # above; the runner reads it with getattr.
+        output: Any = original_schedule(self, *args, **kwargs)
+        if flags_by_req:
+            output.scheduled_spec_decode_flags = scheduled_flags(
+                flags_by_req, output.scheduled_spec_decode_tokens
+            )
+        return output
+
+    Scheduler.schedule = schedule
+    Scheduler._tpu_gaad_patched = True
+    logger.info("Applied TPU patch: GaaD draft rows in Scheduler.schedule.")

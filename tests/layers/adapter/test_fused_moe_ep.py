@@ -378,12 +378,41 @@ def test_qwen_4096_bucket_is_not_refused_by_smem():
     assert _prebuild(layer, topk=10, node_tokens=32768) == "op"
 
 
-def test_fixed_smem_working_set_is_still_checked():
-    gather_bytes = token_gather_smem_bytes(bridge._TILE_M)
-    assert gather_bytes == 2048
+@pytest.mark.parametrize(
+    "taller,gather_bytes",
+    [
+        (None, 2048),  # the real gate with no chip record: _TILE_M's
+        (False, 2048),
+        (True, 3072),  # a layer whose prefill steps take 256-row tiles
+    ],
+)
+def test_fixed_smem_working_set_is_still_checked(taller, gather_bytes):
+    """The token-gather windows are sized for the tile this layer's prefill
+    steps take, as the kernel's rule decides it for the layer's expert."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import host
+
+    asked = []
+
+    def tile_rows(*args, **kwargs):
+        asked.append(args)
+        return host.PREFILL_TILE_M if taller else host.TILE_M
+
+    tile = host.PREFILL_TILE_M if taller else host.TILE_M
+    assert token_gather_smem_bytes(tile) == gather_bytes
     needed = bridge._SMEM_OVERHEAD_BYTES + gather_bytes
-    assert _prebuild(_layer(), smem_bytes=needed) == "op"
-    assert _prebuild(_layer(), smem_bytes=needed - 1) is None
+    # taller=None runs the real rule with no chip record, as on a CPU host,
+    # whatever host this runs on.
+    rule = (
+        patch.object(bridge, "prefill_tile_rows", side_effect=tile_rows)
+        if taller is not None
+        else patch.object(host, "tpu_info_or_none", return_value=None)
+    )
+    with rule:
+        assert _prebuild(_layer(), smem_bytes=needed) == "op"
+        assert _prebuild(_layer(), smem_bytes=needed - 1) is None
+    if taller is not None:
+        # The layer's own expert: 4 local experts of 8 x 16, fp8 weights.
+        assert asked[0] == (4, 8, 16, "fp8", None)
 
 
 @pytest.mark.parametrize(
@@ -410,7 +439,7 @@ def test_refused_when_the_expert_blocks_are_not_equal():
     assert _prebuild(_layer(global_num_experts=4 * _STUB_EP)) == "op"
 
 
-@pytest.mark.parametrize("activation", ["gelu", "silu_bf16"])
+@pytest.mark.parametrize("activation", ["gelu", "silu_bf16", "swiglustep:4.0"])
 def test_refused_on_a_non_silu_activation(activation):
     # "silu_bf16" (additional_config tpu_moe_silu_bf16) needs bfloat16
     # roundings this kernel does not fuse, so such a layer must stay on gmm_v2.
@@ -1326,3 +1355,27 @@ def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
         assert buf in dict(layer.named_buffers())
         assert isinstance(weight, torch.nn.Parameter) and not weight.requires_grad
         assert weight.shape == ref.shape and weight.data_ptr() == table.data_ptr()
+
+
+def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
+    """The adapter hands the kernel capacity=None: the tile height is the
+    kernel's per-step choice (host.step_tile_rows), not the adapter's."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    closures = []
+
+    def build(name, fn, **kwargs):
+        closures.append(fn)
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
+    bridge._build_op(None, 2, True, "silu", None, True)
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    rank = jnp.zeros((1, 1), dtype=jnp.int32)
+    closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
+    assert kernel.call_args.kwargs["capacity"] is None

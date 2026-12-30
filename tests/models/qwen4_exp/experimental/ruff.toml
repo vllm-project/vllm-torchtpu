@@ -14,5 +14,12 @@
 
 extend = "../../../../pyproject.toml"
 
+# Nested ruff.toml resolves `src` relative to its own folder; declare the
+# first-party package explicitly.
 [lint.isort]
-known-first-party = ["vllm_torchtpu"]
+known-first-party = ["vllm_torchtpu", "tests"]
+
+# The megakernel tests keep their source branch's long comments, strings and
+# table rows, which `ruff format` cannot wrap.
+[lint.extend-per-file-ignores]
+"megakernel/**" = ["E501", "B023"]

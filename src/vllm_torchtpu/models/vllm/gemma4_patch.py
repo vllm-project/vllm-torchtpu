@@ -13,42 +13,25 @@
 # limitations under the License.
 """Gemma 4: sequence parallelism for dense tensor-parallel decoder layers.
 
-When `use_sequence_parallel` admits a padded token bucket (`>=
-MIN_TOKENS_PER_RANK` tokens per TP rank, TP-divisible, during backbone warmup),
-each sublayer reduce-scatters its `o_proj` / `down_proj` partial sum along the
-token axis, runs RMSNorms, residual adds, and FP8 activation quantization on
-`num_tokens // tp_size` tokens per rank, and all-gathers 1-byte FP8 rows plus
-f32 row scales into `qkv_proj` / `gate_up_proj`. Layer 0 slices its token shard
-from the replicated embedding output and the final layer all-gathers the
-residual back to `[num_tokens, H]`.
-
-`_attention_partial_sum` and `_sequence_parallel_forward` are adapted from
-upstream vLLM `vllm/model_executor/models/gemma4.py` (`Gemma4Attention` and
-`Gemma4DecoderLayer` at `v0.33.0`) with these changes:
-- `o_proj` and `down_proj` keep their upstream `reduce_results` so small
-  buckets delegate directly to upstream `Gemma4DecoderLayer.forward`, while
-  `_sequence_parallel_forward` invokes `quant_method.apply(..., None)` followed
-  by `reduce_scatter`.
-- `_sequence_parallel_forward` feeds `qkv_proj` and `gate_up_proj` via
-  `quantize_all_gather_linear` (quantizing each rank's shard to FP8 before the
-  gather). Upstream `k_eq_v` global-attention layers load `K` weights into both
-  `K` and `V` slots of `QKVParallelLinear`, so the `[q_size, kv_size, kv_size]`
-  split is unchanged.
-- Layer 0 applies `replicated_tokens` (all-reduce) or `slice_token_shard`
-  (sequence-parallel) using a per-rank int32 buffer `_tpu_sp_tp_rank` so both
-  paths lift identical Dynamo symbolic inputs and all TP ranks trace one graph
-  fingerprint for peer replay. The final layer gathers the token shard back to
-  `[num_tokens, H]`.
+Replaces sublayer all-reduces with token-axis reduce-scatter, sharded RMSNorms /
+residual adds / FP8 activation quantization, and FP8 all-gather into the next
+linear. When `additional_config['tpu_dense_sp_hier_rs']` is `'bf16'` or `'fp8'`
+on a 4- or 8-TensorCore tpu7x TP group, eligible buckets fuse the reduce-scatter
+and epilogue into one hierarchical Pallas kernel (row-streaming for
+`>= 128 * TP` tokens, and single-shot reduce-scatter + gather on `TP=8` for
+`256 <= tokens < 1024`); see `docs/user_guide/parallelism.md`.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import tensor_model_parallel_reduce_scatter
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.models.gemma4 import (
     Gemma4Attention,
     Gemma4DecoderLayer,
@@ -56,8 +39,12 @@ from vllm.model_executor.models.gemma4 import (
 )
 
 from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
-from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+from vllm_torchtpu.layers.adapter.custom_ops import (
+    fp8_linear_op,
+    fused_rs_epilogue_op,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -67,6 +54,13 @@ logger = init_logger(__name__)
 
 _orig_layer_init = Gemma4DecoderLayer.__init__
 _orig_layer_forward = Gemma4DecoderLayer.forward
+_CarriedSublayerTail = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+@dataclass(frozen=True)
+class _DenseSpLayerState:
+    streaming_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
+    oneshot_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
 
 
 def _validate_layer_norms(layer: Gemma4DecoderLayer) -> None:
@@ -82,12 +76,19 @@ def _validate_layer_norms(layer: Gemma4DecoderLayer) -> None:
                 "tpu_dense_sequence_parallel requires vLLM RMSNorm decoder norms, "
                 f"got {type(norm).__name__}"
             )
+    epsilons = {norm.variance_epsilon for norm in norms}
+    if len(epsilons) != 1:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel requires matching variance_epsilon across "
+            f"decoder norms, got {sorted(epsilons)}"
+        )
 
 
 def _configure_layer(
     layer: Gemma4DecoderLayer, *, num_hidden_layers: int | None = None
 ) -> None:
-    if layer.mlp.down_proj.tp_size <= 1:
+    tp_size = layer.mlp.down_proj.tp_size
+    if tp_size <= 1:
         raise ValueError("tpu_dense_sequence_parallel requires TP > 1")
     if (
         layer.enable_moe_block
@@ -123,11 +124,58 @@ def _configure_layer(
             ),
             persistent=False,
         )
+    payload = additional_config_flags.dense_sp_hier_rs_mode(
+        get_current_vllm_config_or_none()
+    )
+    streaming_collectives = oneshot_collectives = None
+    if payload != "off":
+        hidden = layer.input_layernorm.weight.shape[0]
+        eps = layer.input_layernorm.variance_epsilon
+        if fused_rs_epilogue_op.supports_streaming_sublayer(
+            fused_rs_epilogue_op.MIN_STREAMING_RS_TOKENS, hidden
+        ):
+            streaming_collectives = (
+                fused_rs_epilogue_op.build_streaming_sublayer_collectives(
+                    eps, fp8_wire=payload == "fp8"
+                )
+            )
+        else:
+            logger.warning_once(
+                "tpu_dense_sp_hier_rs=%r is set, but hidden=%d does not fit "
+                "the streaming epilogue; keeping XLA reduce-scatter.",
+                payload,
+                hidden,
+            )
+        if fused_rs_epilogue_op.supports_oneshot_sublayer(
+            fused_rs_epilogue_op.MIN_ONESHOT_RS_AG_TOKENS, hidden, tp_size
+        ):
+            oneshot_collectives = (
+                fused_rs_epilogue_op.build_oneshot_sublayer_collectives(
+                    eps, wire=payload
+                )
+            )
+        elif tp_size in fused_rs_epilogue_op.ONESHOT_SUPPORTED_TP_SIZES:
+            logger.warning_once(
+                "tpu_dense_sp_hier_rs=%r is set, but hidden=%d does not fit "
+                "the single-shot decode kernel; keeping XLA all-reduce below "
+                "%d tokens.",
+                payload,
+                hidden,
+                dense_sequence_parallel.MIN_TOKENS_PER_RANK * tp_size,
+            )
     cast("Any", layer)._tpu_dense_sp_num_layers = (
         num_hidden_layers
         if num_hidden_layers is not None
         else layer.self_attn.config.num_hidden_layers
     )
+    cast("Any", layer)._tpu_dense_sp = _DenseSpLayerState(
+        streaming_collectives=streaming_collectives,
+        oneshot_collectives=oneshot_collectives,
+    )
+
+
+def _layer_state(layer: Gemma4DecoderLayer) -> _DenseSpLayerState:
+    return cast("_DenseSpLayerState", cast("Any", layer)._tpu_dense_sp)
 
 
 def _is_last_layer(layer: Gemma4DecoderLayer) -> bool:
@@ -223,19 +271,144 @@ def _sequence_parallel_forward(
     return hidden_states
 
 
+def _apply_quantized_linear(
+    linear: LinearBase,
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    num_tokens: int | torch.SymInt,
+    *,
+    outputs_gathered: bool,
+) -> torch.Tensor:
+    if not outputs_gathered:
+        return dense_sequence_parallel.all_gather_prequantized_fp8_linear(
+            linear, x_q, x_scale, num_tokens
+        )
+    return dense_sequence_parallel.apply_prequantized_fp8_linear(linear, x_q, x_scale)
+
+
+def _fused_sequence_parallel_forward(
+    layer: Gemma4DecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    carried: _CarriedSublayerTail | None,
+    collectives: fused_rs_epilogue_op.FusedSublayerCollectives,
+) -> tuple[torch.Tensor, _CarriedSublayerTail | None]:
+    """Sequence-parallel forward fusing each sublayer's RS + residual epilogue.
+
+    Because `down_proj`'s fused epilogue consumes the next layer's
+    `input_layernorm.weight`, non-final layers return the un-reduced `down_proj`
+    partial sum plus `carried = (residual, post_feedforward_layernorm.weight,
+    layer_scalar)` via `Gemma4Model`'s `residual` carry slot. When
+    `collectives.outputs_gathered` is True (single-shot decode), `x_q`,
+    `x_scale`, and the final layer's residual come back already gathered in TP
+    rank order, and layer 0 runs `qkv_proj` directly on the replicated rows.
+    """
+    num_tokens = positions.shape[0]
+    attn = layer.self_attn
+    if carried is None:
+        residual = dense_sequence_parallel.slice_token_shard(
+            hidden_states,
+            num_tokens,
+            cast("torch.Tensor", cast("Any", layer)._tpu_sp_tp_rank),
+            attn.o_proj.tp_size,
+        )
+        if collectives.outputs_gathered:
+            qkv, _ = attn.qkv_proj(
+                layer.input_layernorm(hidden_states.narrow(0, 0, num_tokens))
+            )
+        else:
+            qkv = dense_sequence_parallel.quantize_all_gather_linear(
+                attn.qkv_proj, layer.input_layernorm(residual), num_tokens
+            )
+    else:
+        residual, post_norm_weight, scale = carried
+        residual, x_q, x_scale = collectives.norm_add_scale_next_norm(
+            hidden_states,
+            residual,
+            post_norm_weight,
+            scale,
+            layer.input_layernorm.weight,
+        )
+        qkv = _apply_quantized_linear(
+            attn.qkv_proj,
+            x_q,
+            x_scale,
+            num_tokens,
+            outputs_gathered=collectives.outputs_gathered,
+        )
+
+    residual, x_q, x_scale = collectives.norm_add_next_norm(
+        _attention_partial_sum(attn, positions, qkv),
+        residual,
+        layer.post_attention_layernorm.weight,
+        layer.pre_feedforward_layernorm.weight,
+    )
+    gate_up = _apply_quantized_linear(
+        layer.mlp.gate_up_proj,
+        x_q,
+        x_scale,
+        num_tokens,
+        outputs_gathered=collectives.outputs_gathered,
+    )
+    mlp_partial = _mlp_partial_sum(layer.mlp, gate_up)
+    post_norm_weight = layer.post_feedforward_layernorm.weight
+    if not _is_last_layer(layer):
+        return mlp_partial, (residual, post_norm_weight, layer.layer_scalar)
+    residual = collectives.norm_add_scale(
+        mlp_partial, residual, post_norm_weight, layer.layer_scalar
+    )
+    if not collectives.outputs_gathered:
+        residual = dense_sequence_parallel.all_gather_tokens(residual, num_tokens)
+    return residual, None
+
+
+def _require_no_carried_tail(residual: _CarriedSublayerTail | None) -> None:
+    if residual is not None:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel cannot carry a fused tail into a "
+            "layer without matching fused collectives"
+        )
+
+
 def _dense_sequence_parallel_forward(
     self: Gemma4DecoderLayer,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    residual: torch.Tensor | None,
+    residual: _CarriedSublayerTail | None,
     per_layer_input: torch.Tensor | None = None,
     **kwargs: object,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, _CarriedSublayerTail | torch.Tensor | None]:
     num_tokens = positions.shape[0]
-    if dense_sequence_parallel.use_sequence_parallel(
-        num_tokens, self.mlp.down_proj.tp_size
-    ):
+    tp_size = self.mlp.down_proj.tp_size
+    hidden = hidden_states.shape[-1]
+    state = _layer_state(self)
+    if dense_sequence_parallel.use_sequence_parallel(num_tokens, tp_size):
+        if (
+            state.streaming_collectives is not None
+            and fused_rs_epilogue_op.supports_streaming_sublayer(num_tokens, hidden)
+        ):
+            return _fused_sequence_parallel_forward(
+                self,
+                positions,
+                hidden_states,
+                residual,
+                state.streaming_collectives,
+            )
+        _require_no_carried_tail(residual)
         return _sequence_parallel_forward(self, positions, hidden_states), None
+    if (
+        shape_variants.can_branch_on_token_count()
+        and state.oneshot_collectives is not None
+        and fused_rs_epilogue_op.supports_oneshot_sublayer(num_tokens, hidden, tp_size)
+    ):
+        return _fused_sequence_parallel_forward(
+            self,
+            positions,
+            hidden_states,
+            residual,
+            state.oneshot_collectives,
+        )
+    _require_no_carried_tail(residual)
     if self.layer_idx == 0:
         hidden_states = dense_sequence_parallel.replicated_tokens(
             hidden_states,
@@ -246,7 +419,7 @@ def _dense_sequence_parallel_forward(
         self,
         positions,
         hidden_states,
-        residual,
+        None,
         per_layer_input=per_layer_input,
         **kwargs,
     )
@@ -264,9 +437,11 @@ def maybe_patch_gemma4_dense_sequence_parallel(
     """
     if vllm_config is None:
         vllm_config = get_current_vllm_config_or_none()
-    if not additional_config_flags.additional_config_bool(
+    enabled = additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    )
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
         return False
     if model_config is None:
         return False
