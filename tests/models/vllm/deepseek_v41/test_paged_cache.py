@@ -31,43 +31,6 @@ from vllm_torchtpu.models.vllm.deepseek_v41 import (
 from vllm_torchtpu.runner.kv_cache_dsv41 import is_cache_for_ds_v41
 
 
-@pytest.fixture
-def mock_cache_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _gather(pool: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-        pool_2d = pool.reshape(-1, 128)
-        valid = (idx >= 0) & (idx < pool_2d.shape[0])
-        safe = idx.masked_fill(~valid, 0).long()
-        return pool_2d.index_select(0, safe).masked_fill(~valid.unsqueeze(-1), 0)
-
-    def _write(
-        bank: torch.Tensor,
-        updates: torch.Tensor,
-        slots: torch.Tensor,
-        *,
-        after: torch.Tensor | None = None,
-        page_tokens: int = 16,
-    ) -> torch.Tensor:
-        del after
-        assert page_tokens > 0 and (page_tokens & (page_tokens - 1)) == 0, (
-            f"page_tokens must be a positive power of two; got {page_tokens}"
-        )
-        sub = bank.view(-1, updates.shape[1])
-        loc = slots.long()
-        valid = (loc >= 0) & (loc < sub.shape[0])
-        sub[loc[valid]] = updates[valid]
-
-    def _pack_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n = x.shape[0]
-        return (
-            torch.ones((n, 128), dtype=torch.int32),
-            torch.ones((n, 32), dtype=torch.int32) * 2,
-        )
-
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_gather_cache_rows", _gather)
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_write_sub_rows_in_place", _write)
-    monkeypatch.setattr(cache_mod.cache_op, "dsv41_pack_fp8_kv_rows", _pack_fp8)
-
-
 def test_should_reject_invalid_bank_or_layout_when_constructing_paged_cache_rows() -> (
     None
 ):
