@@ -1799,6 +1799,29 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             )
         pair_mlps(mlps)
 
+    def pair_engram_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT: split every Engram layer's
+        decode-step wkv projection with the chip-mate; the runner calls this
+        once the weights are processed."""
+        from ..common.chip_groups import ep_mesh_and_chip_groups
+        from .csa2_adapter import chip_pair_rank, chip_pair_table
+
+        model = self.model
+        engrams = [
+            layer.engram
+            for layer in islice(model.layers, model.start_layer, model.end_layer)
+            if isinstance(getattr(layer, "engram", None), Engram)
+        ]
+        mesh, groups = ep_mesh_and_chip_groups()
+        pairs, rank = chip_pair_table(), chip_pair_rank()
+        for engram in engrams:
+            engram.pair_chip_mate(mesh, pairs, rank)
+        logger.info(
+            "[DSV41] %d Engram wkv projections split over chip pairs %s",
+            len(engrams),
+            groups,
+        )
+
     def forward(self, *args, **kwargs):
         # Materialize upstream's persistent history outside the compiled model.
         # Its lazy first-use zeros allocation must not become an operation that

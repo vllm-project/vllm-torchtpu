@@ -17,6 +17,12 @@ from vllm_torchtpu.kernels.quantized_matmul.buffered import (
 from vllm_torchtpu.kernels.quantized_matmul.buffered import (
     is_supported as is_buffered_matmul_supported,
 )
+from vllm_torchtpu.kernels.quantized_matmul.matmul_pair import (
+    fp8_matmul_pair,
+)
+from vllm_torchtpu.kernels.quantized_matmul.matmul_pair import (
+    is_pair_supported as is_matmul_pair_supported,
+)
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_mlp as fp8_swiglu_mlp_jax,
 )
@@ -327,6 +333,71 @@ def fp8_swiglu_mlp_pairs(
     return jax.shard_map(
         local, mesh=mesh, in_specs=specs, out_specs=out_spec, check_vma=False
     )(x, w13, s13, w2, s2, rank)
+
+
+# One op for every layer and token bucket; never evicted, or a rebuilt op
+# would re-register the same op name while serving.
+@functools.cache
+def quantized_matmul_pairs_op(
+    mesh: Mesh, chip_pairs: tuple[tuple[int, int], ...]
+) -> Callable:
+    """Torch op ``(x, w, s, rank [1, 1]) -> quantized_matmul(x, w, s)`` for a
+    per-channel FP8 weight over the 1-D ``mesh``, with each chip's two ranks
+    splitting decode-sized steps (``quantized_matmul_pairs``). ``rank`` is the
+    rank's mesh index and ``chip_pairs[r]`` (mesh index r's chip-mate, r's
+    half). Every rank calls it in the same order. Build it before tracing."""
+    specs, out_spec = _matmul_pairs_specs(mesh)
+
+    # jax_op reads the annotations.
+    def matmul_pairs(
+        x: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array
+    ) -> jax.Array:
+        return quantized_matmul_pairs(x, w, s, rank, mesh=mesh, chip_pairs=chip_pairs)
+
+    op = pallas.jax_op(
+        "pallas::quantized_matmul_pairs",
+        matmul_pairs,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_spec,
+    )
+    op.register_fake(lambda x, w, s, rank: x.new_empty((x.shape[0], w.shape[1])))
+    return op
+
+
+def _matmul_pairs_specs(mesh: Mesh):
+    """(input specs, output spec) of ``quantized_matmul_pairs``, laid out as
+    ``_mlp_pairs_specs``."""
+    axis = mesh.axis_names[0]
+    rows, flat = P(axis, None), P(axis)
+    return (rows, rows, flat, rows), rows
+
+
+def quantized_matmul_pairs(
+    x: jax.Array,
+    w: jax.Array,
+    s: jax.Array,
+    rank: jax.Array,
+    *,
+    mesh: Mesh,
+    chip_pairs: tuple[tuple[int, int], ...],
+) -> jax.Array:
+    """``quantized_matmul_pairs_op``'s computation on the ranks' stacked
+    shards (``rank``: [ranks, 1] mesh indices). The pair reproduces
+    xla_quantized_matmul, which ``_quantized_matmul_jax`` runs at the pair's
+    shapes (no buffered entry there). Both cores of a pair must take the same
+    branch: under DP+EP lockstep every rank runs the same token bucket."""
+    specs, out_spec = _matmul_pairs_specs(mesh)
+
+    def local(x, w, s, rank):
+        if is_matmul_pair_supported(x, w, s):
+            return fp8_matmul_pair(x, w, s, rank.reshape(-1), chip_pairs=chip_pairs)
+        # Other steps run the linear's own matmul on each shard, in this op.
+        return _quantized_matmul_jax(x, w, s)
+
+    return jax.shard_map(
+        local, mesh=mesh, in_specs=specs, out_specs=out_spec, check_vma=False
+    )(x, w, s, rank)
 
 
 def fp8_swiglu_mlp(

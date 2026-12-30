@@ -999,6 +999,10 @@ def _gather_engram_rows(rows, dim):
 class Engram(upstream.Engram):
     """Inherit projections, staging and collective head gather from upstream."""
 
+    # The wkv projection split with the chip-mate in decode-sized steps
+    # (TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT; pair_chip_mate).
+    _wkv_pairs_op: Callable | None = None
+
     # Upstream's embed with the TPU row gather; ``embed`` adds the HBM path.
     _device_embed = bind_device_ops(
         upstream.Engram.embed, tensor_model_parallel_all_gather=_gather_engram_rows
@@ -1394,6 +1398,71 @@ class Engram(upstream.Engram):
         local = gathered[:, rank * chunk : (rank + 1) * chunk]
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
+    def pair_chip_mate(
+        self, mesh, chip_pairs: tuple[tuple[int, int], ...], rank: int
+    ) -> None:
+        """Split decode-sized steps of the wkv projection with the chip-mate
+        (``linear_common.quantized_matmul_pairs_op``): ``rank`` is this rank's
+        index in the 1-D ``mesh``, whose ranks must all run this layer at the
+        same token count. Call once the weights are processed."""
+        from vllm_torchtpu.layers.adapter.linear_common import (
+            quantized_matmul_pairs_op,
+        )
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            VllmFp8LinearMethodTPU,
+        )
+
+        # _project_kv passes wkv's weight and scale to the matmul its FP8
+        # linear method runs, which is wkv's forward only for a whole (not
+        # TP-sharded) FP8 weight with per-channel scales.
+        weight = self.wkv.weight
+        scale = getattr(self.wkv, "weight_scale", None)
+        if (
+            not isinstance(
+                getattr(self.wkv, "quant_method", None), VllmFp8LinearMethodTPU
+            )
+            or getattr(self.wkv, "tp_size", 1) != 1
+            or getattr(self.wkv, "bias", None) is not None
+            or weight.dtype != torch.float8_e4m3fn
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.shape != (self._wkv_weight().shape[1],)
+        ):
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT=1 needs an unsharded FP8 "
+                "wkv with per-channel scales"
+            )
+        self._wkv_pairs_op = quantized_matmul_pairs_op(mesh, chip_pairs)
+        self.register_buffer(
+            "_wkv_pair_rank",
+            torch.tensor([[rank]], dtype=torch.int32, device=weight.device),
+            persistent=False,
+        )
+
+    def _wkv_weight(self) -> torch.Tensor:
+        """wkv's weight in the (k, n) layout its FP8 linear method passes to
+        ``quantized_matmul``."""
+        from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+
+        weight = self.wkv.weight
+        if getattr(self.wkv, KEEP_VLLM_LAYOUT_ATTR, False):
+            weight = weight.transpose(0, 1)
+        return weight
+
+    def _project_kv(self, x: torch.Tensor) -> torch.Tensor:
+        if self._wkv_pairs_op is None:
+            return self.wkv(x)
+        # Bypasses wkv's forward: pair_chip_mate admits only the bias-free
+        # per-channel FP8 method whose apply is this same quantized matmul.
+        weight = self._wkv_weight()
+        out = self._wkv_pairs_op(
+            x.reshape(-1, x.shape[-1]),
+            weight,
+            self.wkv.weight_scale,
+            self._wkv_pair_rank,
+        )
+        return out.reshape(*x.shape[:-1], weight.shape[1])
+
     def forward(self, hidden_states, hash_ids, token_mask=None):
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
@@ -1408,7 +1477,7 @@ class Engram(upstream.Engram):
             embedded = self._sp_embed(hash_ids)
         else:
             embedded = self.embed(hash_ids)
-        kv = self.wkv(embedded.flatten(-2))
+        kv = self._project_kv(embedded.flatten(-2))
         keys = (
             kv[:, : self.hc_mult * self.dim]
             .unflatten(-1, (self.hc_mult, self.dim))

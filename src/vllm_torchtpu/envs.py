@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
@@ -554,6 +555,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT", default=False
+    ),
+    # DP>1 / EP / TP1 / FP8: in steps of 16 or 32 tokens per rank, each
+    # chip's two TensorCores split every Engram layer's wkv projection: each
+    # multiplies both cores' rows by half of its columns, so a core streams
+    # half of the weight (matmul_pair.fp8_matmul_pair). Same outputs as the
+    # per-core matmul. Every rank must run the same token bucket.
+    "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

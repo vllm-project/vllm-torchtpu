@@ -5143,6 +5143,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_output_projection_pairs()
         self._init_q_projection_pairs()
         self._init_shared_expert_pairs()
+        self._init_engram_projection_pairs()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -7624,6 +7625,12 @@ class TPUModelRunner(GPUModelRunner):
             self._lockstep_deepseek_v41(
                 "TPU_DEEPSEEK_V41_SHARED_CHIP_SPLIT"
             ).pair_shared_experts()
+
+    def _init_engram_projection_pairs(self) -> None:
+        if envs.TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT:
+            self._lockstep_deepseek_v41(
+                "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT"
+            ).pair_engram_projections()
 
     def _init_draft_projection_pairs(self, draft_model) -> None:
         """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT, TPU_DEEPSEEK_V41_QB_CHIP_SPLIT

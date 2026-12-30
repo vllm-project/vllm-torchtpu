@@ -842,6 +842,57 @@ class TestEngramModule:
         out_nonsp_nomask = engram.forward(hidden_full, hash_ids, token_mask=None)
         assert out_nonsp_nomask.shape == (num_tokens, hc_mult, dim)
 
+    def test_engram_wkv_chip_pair_routing(self, monkeypatch: pytest.MonkeyPatch):
+        from vllm_torchtpu.layers.adapter import linear_common
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            VllmFp8LinearMethodTPU,
+        )
+
+        k, n, rank = 64, 256, 5
+        engram = object.__new__(common_engram.Engram)
+        nn.Module.__init__(engram)
+        wkv = nn.Module()
+        wkv.weight = nn.Parameter(
+            torch.zeros(k, n, dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        wkv.weight_scale = nn.Parameter(torch.ones(n), requires_grad=False)
+        wkv.bias = None
+        engram.wkv = wkv
+        x = torch.randn(3, 2, k // 2, dtype=torch.bfloat16)
+
+        # Unpaired: the linear's own forward.
+        wkv.forward = lambda inp: torch.full((*inp.shape[:-1], n), 7.0)
+        assert torch.all(engram._project_kv(x.flatten(-2)) == 7)
+
+        # Only the TPU FP8 linear method's forward is what the pair computes.
+        with pytest.raises(ValueError, match="unsharded FP8"):
+            engram.pair_chip_mate("mesh", ((1, 0), (0, 1)), rank)
+        wkv.quant_method = object.__new__(VllmFp8LinearMethodTPU)
+        calls = []
+
+        def fake_op(*args):
+            calls.append(args)
+            return torch.zeros(args[0].shape[0], args[1].shape[1])
+
+        built = []
+        monkeypatch.setattr(
+            linear_common,
+            "quantized_matmul_pairs_op",
+            lambda mesh, pairs: built.append((mesh, pairs)) or fake_op,
+        )
+        engram.pair_chip_mate("mesh", ((1, 0), (0, 1)), rank)
+        assert built == [("mesh", ((1, 0), (0, 1)))]
+        out = engram._project_kv(x.flatten(-2))
+        assert out.shape == (3, n)
+        (x2d, weight, scale, rank_buffer) = calls[0]
+        assert x2d.shape == (3, k) and weight is wkv.weight
+        assert scale is wkv.weight_scale and rank_buffer.tolist() == [[rank]]
+
+        # A blockwise-scaled wkv is refused.
+        wkv.weight_scale = nn.Parameter(torch.ones(1, 1, 1, n), requires_grad=False)
+        with pytest.raises(ValueError, match="per-channel"):
+            engram.pair_chip_mate("mesh", ((1, 0), (0, 1)), rank)
+
 
 # ==============================================================================
 # 4. v2.engram tests (lines 1-39)
