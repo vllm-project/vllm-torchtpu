@@ -147,6 +147,7 @@ class ScenarioOverrides:
     ttft_slo_ms: float | None = None
     tpot_slo_ms: float | None = None
     kv_working_set_turns: float | None = None
+    kv_offload_gb: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +205,8 @@ class PoolMeshPlan:
     resident_batch_cap: int | None = None
     residual: Literal["replicated", "sp"] = "replicated"
     physical_batch_cap: int | None = None
+    pp_layer_partition: tuple[int, ...] | None = None
+    kv_offload_gb: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,11 +452,15 @@ class CeilingRow(TypedDict):
     is_pareto: bool
     decode_topology: str
     decode_parallelism: str
+    decode_pp_layer_partition: tuple[int, ...] | None
     prefill_topology: str | None
     prefill_parallelism: str | None
+    prefill_pp_layer_partition: tuple[int, ...] | None
 
 
-type PoolStructKey = tuple[str, int, int, int, int, int, int, int, str]
+type PoolStructKey = tuple[
+    str, int, int, int, int, int, int, int, str, tuple[int, ...] | None
+]
 
 
 def effective_slo_verdict(point: ParetoPoint) -> SloVerdict:
@@ -753,6 +760,7 @@ def _pool_key(pool: PoolMeshPlan | None) -> PoolStructKey | None:
         pool.pcp,
         pool.kv_split,
         pool.residual,
+        pool.pp_layer_partition,
     )
 
 
