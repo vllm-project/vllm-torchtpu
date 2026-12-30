@@ -673,11 +673,14 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         to_compile, to_hand_over = [], []
         for backend in backends:
+            deferred = getattr(backend, "_tpu_deferred", None)
+            if deferred is None:
+                continue
+            del backend._tpu_deferred
             for range_entry in backend.range_entries.values():
-                mode = getattr(range_entry, "_tpu_deferred", None)
+                mode = deferred.get(range_entry.compile_range)
                 if mode is None:
                     continue
-                del range_entry._tpu_deferred
                 range_entry.compiled = False
                 range_entry.runnable = None
                 if mode == "compile":
@@ -2096,6 +2099,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
                     arg["num_embeddings"],
                     arg["org_num_embeddings"],
                     arg["padding_size"],
+                    lm_head=type(self) is vpe.ParallelLMHead,
                 )
             if dp_vocab_group is not None:
                 kwargs["parallel_group"] = dp_vocab_group

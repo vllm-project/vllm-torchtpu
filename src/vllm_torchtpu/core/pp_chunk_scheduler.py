@@ -220,7 +220,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         # A waiting request with one prompt token left after its prefix hit
         # arrives padded to 1 + num_spec_tokens rows of a verify step. A
         # pipeline runs MTP over the prompt only and never verifies
-        # (TPUModelRunner._prefill_only_mtp), so the chunk ends at the last
+        # (core.prefill_only_mtp.prefill_only_mtp), so the chunk ends at the last
         # prompt token and the base scheduler drops the padding.
         # TODO(https://github.com/vllm-project/vllm/pull/72572):
         # remove this cut once the vLLM pin exposes
