@@ -78,6 +78,12 @@ BATCHED_RPA_TUNED_TILES_KEY = "tpu_batched_rpa_tuned_tiles"
 # passes. Off by default; no model sets it, only an explicit value.
 BATCHED_RPA_SKIP_EMPTY_MIXED_KEY = "tpu_batched_rpa_skip_empty_mixed"
 
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype. Off by default.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
 # `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
 # `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
