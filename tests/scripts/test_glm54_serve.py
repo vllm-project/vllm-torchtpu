@@ -119,7 +119,10 @@ def model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config = {
         "model_type": "glm_loop",
         "text_config": {"model_type": "glm_loop_text", "num_hidden_layers": 78},
-        "quantization_config": {"quant_method": "fp8"},
+        "quantization_config": {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+        },
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
     return tmp_path
@@ -322,6 +325,90 @@ def test_invalid_checkpoint(model, section, key, value, error) -> None:
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match=error):
         serve._check_model(model, "decode")
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_official_fp8_checkpoint_accepted(tmp_path: Path, mode: str) -> None:
+    config = {
+        "architectures": ["GlmLoopForConditionalGeneration"],
+        "model_type": "glm_loop",
+        "text_config": {
+            "model_type": "glm_loop_text",
+            "num_hidden_layers": 78,
+            "loop_prelude_layers": 26,
+            "loop_layers": 28,
+            "loop_cycles": 2,
+            "loop_coda_layers": 24,
+            "num_nextn_predict_layers": 1,
+        },
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": [
+                "model.language_model.embed_tokens",
+                "lm_head",
+            ],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    serve._check_model(tmp_path, mode)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    ("quant_config", "expected"),
+    [
+        (
+            {
+                "quant_method": "mxfp8",
+                "weight_block_size": [1, 32],
+                "scale_fmt": "ue8m0",
+            },
+            r"MXFP8.*zai-org/GLM-5\.4.*zai-org/GLM-5\.4-FP8",
+        ),
+        (
+            {"quant_method": "fp8"},
+            r"78-layer.*block-128x128 FP8.*zai-org/GLM-5\.4-FP8",
+        ),
+        (
+            {"quant_method": "fp8", "weight_block_size": [64, 64]},
+            r"78-layer.*block-128x128 FP8.*zai-org/GLM-5\.4-FP8",
+        ),
+    ],
+)
+def test_invalid_quantization_config(
+    model: Path, mode: str, quant_config: dict[str, object], expected: str
+) -> None:
+    path = model / "config.json"
+    config = json.loads(path.read_text())
+    config["quantization_config"] = quant_config
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=expected):
+        serve._check_model(model, mode)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_strips_blockwise_requantization_env(
+    model: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in (
+        ("REQUANTIZE_BLOCK_SIZE", "128"),
+        ("MOE_REQUANTIZE_BLOCK_SIZE", "128"),
+        ("ENABLE_QUANTIZED_MATMUL_KERNEL", "1"),
+    ):
+        monkeypatch.setenv(key, value)
+    with (
+        patch.object(sys, "argv", _argv(model, mode)),
+        patch.object(os, "execve") as run,
+    ):
+        serve.main()
+    env = run.call_args.args[2]
+    assert "REQUANTIZE_BLOCK_SIZE" not in env
+    assert "MOE_REQUANTIZE_BLOCK_SIZE" not in env
+    assert "ENABLE_QUANTIZED_MATMUL_KERNEL" not in env
+    assert env["TPU_PALLAS_LOWERING_CACHE"] == "1"
 
 
 def test_prefill_isolates_decode_settings(model, monkeypatch):
