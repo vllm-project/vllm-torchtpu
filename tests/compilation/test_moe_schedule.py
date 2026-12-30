@@ -254,7 +254,7 @@ def test_native_plan_kernel_submits_activation_before_routing():
 
 
 @pytest.mark.cpu_test
-def test_payload_sized_gather_submits_before_the_plan_reads_the_payload():
+def test_ragged_gather_follows_the_payload_and_completes_after_the_plan():
     module = Module(entry_computation_id=1)
     comp = module.computations.add(id=1)
 
@@ -269,23 +269,20 @@ def test_payload_sized_gather_submits_before_the_plan_reads_the_payload():
 
     node(1, "parameter")
     node(4, "fusion", [1], "gate")
-    node(5, "async-start", [4], "all_gather", ("0",))
-    node(6, "async-done", [5], "all_gather")
-    # The row count is held behind the routing payload by a barrier.
     node(50, "fusion", [4], "row_count")
-    node(51, "opt-barrier", [50, 6])
-    node(52, "get-tuple-element", [51])
-    node(53, "get-tuple-element", [51])
     node(40, "fusion", [1], "rowquant")
-    node(2, "async-start", [40, 52], "moe_activation_ag/compute_on", ("1",))
+    # In program order the rows come first; the payload must go before them.
+    node(2, "async-start", [40, 50], "moe_ragged_activation_ag/compute_on", ("1",))
     node(3, "async-done", [2])
+    node(5, "async-start", [4], "all_gather", ("1",))
+    node(6, "async-done", [5], "all_gather")
     node(60, "fusion", [3, 40], "own_rows")
     # The routing plan reads the payload; its scatter feeds the kernel.
-    node(32, "fusion", [53], "plan")
+    node(32, "fusion", [6], "plan")
     node(7, "async-start", [32], "scatter-add", ("0",))
     node(8, "async-done", [7])
     operands = [1] * 17
-    operands[10], operands[11] = 8, 60
+    operands[0], operands[10], operands[11] = 32, 8, 60
     node(9, "custom-call", operands, "fused_ep_moe_v2_fp4w_test")
     node(14, "tuple", [9])
     comp.root_id = 14
@@ -294,13 +291,17 @@ def test_payload_sized_gather_submits_before_the_plan_reads_the_payload():
     assert rewritten is not None
     instructions = Module.FromString(rewritten).computations[0].instructions
     by_id = {n.id: n for n in instructions}
-    # The plan's first read of the payload waits on the submission and on
-    # the submission's operands; the count chain and the rows do not.
-    assert {2, 40, 52} <= set(by_id[53].control_predecessor_ids)
-    for kept in (4, 5, 6, 50, 51, 52, 40, 32):
+    assert json.loads(by_id[5].backend_config)["sparse_core_config"]["core_ids"] == [
+        "0"
+    ]
+    assert 5 in by_id[2].control_predecessor_ids
+    # Everything else the kernel reads from the payload completes first.
+    assert {8, 32} <= set(by_id[3].control_predecessor_ids)
+    for kept in (4, 50, 40, 32, 7):
         assert 2 not in by_id[kept].control_predecessor_ids
     positions = {n.id: i for i, n in enumerate(instructions)}
-    assert positions[2] < positions[53] < positions[32]
+    assert positions[5] < positions[2] < positions[3]
+    assert positions[8] < positions[3] < positions[60]
     for n in instructions:
         for dependency in (*n.operand_ids, *n.control_predecessor_ids):
             assert positions[dependency] < positions[n.id]

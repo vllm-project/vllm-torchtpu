@@ -345,27 +345,35 @@ def _router_roots(
     ]
 
 
-def _submit_before_payload_readers(activation, payload, activation_deps, by_id, edge):
-    """Order `activation` and its operands before the first op on every path
-    from `payload` that the submission does not itself depend on."""
-    users: dict[int, list[int]] = {}
+def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> None:
+    """Place a layer's ragged activation gather (fused_moe/v2 layer.py
+    ragged_dispatch) between its routing payload gather and the routing plan.
+
+    The rows are submitted right after the payload: ahead of it they would
+    hold it up on the links, and later they lose lead on the expert kernel.
+    The gather's completion is ordered after everything else the kernel
+    reads from the payload, so the routing plan runs while the rows travel
+    rather than behind their completion.
+    """
+    edge(payload, gather)
+    gather_done = next(
+        (
+            n
+            for n in by_id.values()
+            if n.opcode == "async-done" and list(n.operand_ids) == [gather.id]
+        ),
+        None,
+    )
+    if gather_done is None:
+        return
+    users: dict[int, list[int]] = {n: [] for n in by_id}
     for node in by_id.values():
         for p in node.operand_ids:
-            users.setdefault(p, []).append(node.id)
-    seen = set()
-    frontier = list(users.get(payload.id, []))
-    while frontier:
-        n = frontier.pop()
-        if n in seen or n == activation.id:
-            continue
-        seen.add(n)
-        if n in activation_deps:
-            frontier.extend(users.get(n, []))
-            continue
-        # The operands too: the submission hands them over in an update of
-        # its own, which the scheduler places once they exist.
-        for before in (activation, *(by_id[o] for o in activation.operand_ids)):
-            edge(before, by_id[n])
+            users[p].append(node.id)
+    from_payload = _reach([payload_done.id], users)
+    for operand in kernel.operand_ids:
+        if operand in from_payload:
+            edge(by_id[operand], gather_done)
 
 
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
@@ -467,7 +475,11 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             activation = _nearest(
                 by_id[kernel.operand_ids[11]],
                 by_id,
-                ("moe_activation_ag", "topology_three_phase_ag"),
+                (
+                    "moe_activation_ag",
+                    "moe_ragged_activation_ag",
+                    "topology_three_phase_ag",
+                ),
                 "async-start",
                 stop_at_other_starts=True,
             )
@@ -492,14 +504,12 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             for node, core_id in ((activation, 1), (metadata_start, 0), (scatter, 0)):
                 if node is not None and _pin_sparse_core(node, core_id):
                     comp_changed = changed = True
-            activation_deps = _ancestors(activation, by_id)
-            if metadata_done.id in activation_deps:
-                # A gather sized from the routing payload: submit it before the
-                # routing plan, which reads the same payload and then runs in
-                # the gather's shadow.
-                _submit_before_payload_readers(
-                    activation, metadata_done, activation_deps, by_id, edge
+            ragged = "moe_ragged_activation_ag" in activation.metadata.op_name
+            if ragged:
+                _order_ragged_layer(
+                    kernel, activation, metadata_start, metadata_done, by_id, edge
                 )
+            activation_deps = _ancestors(activation, by_id)
             for done in multicore_done:
                 # Serialized instruction order is not execution order. edge()
                 # rejects downstream completions that would create a cycle.
@@ -515,7 +525,8 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                     and "moe_early_ag_route" in node.metadata.op_name
                 ):
                     edge(activation, node)
-            edge(activation, metadata_start)
+            if not ragged:
+                edge(activation, metadata_start)
             for index in (15, 16):
                 copy = by_id[kernel.operand_ids[index]]
                 while (

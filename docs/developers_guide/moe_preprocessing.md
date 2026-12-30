@@ -59,9 +59,10 @@ the plan kernel and the early-activation pass, and with
 256 or more local tokens and FP8 activations send each rank's rows only up to
 its last routed row (`ragged_all_gather` in `topology_all_gather.py`): a
 SparseCore kernel forwards each rank's rows in two halves along two chains of
-chips (X-Y-X and Y-X-Y) and to the other die. The rows go after the routing
-payload gather, and the scheduling pass submits them before the routing plan
-reads the payload, so the plan runs while they travel. A startup log line says
+chips (X-Y-X and Y-X-Y) and to the other die. The scheduling pass submits the
+rows right after the routing payload gather (ahead of it they would hold it up
+on the links) and completes them after the routing plan, so the plan runs
+while they travel. A startup log line says
 when the path applies; `MOE_FUSED_EP_V2_RAGGED_DISPATCH=0` keeps the
 all-gather.
 

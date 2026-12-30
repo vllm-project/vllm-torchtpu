@@ -1307,14 +1307,10 @@ def fused_ep_moe_v2(
             exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
                 ep, layout[-1]
             )
-            # The rows go after the routing payload: queued behind them on the
-            # links, the payload the plan waits for would arrive late.
-            count, exchange = lax.optimization_barrier(
-                (
-                    jnp.maximum(_live_rows(row_routes), RAGGED_DISPATCH_MIN_ROWS),
-                    exchange,
-                )
-            )
+            # The scheduling pass submits the rows right after the payload:
+            # ahead of it on the links, they would hold up the payload the
+            # routing plan waits for (compilation/moe_schedule.py).
+            count = jnp.maximum(_live_rows(row_routes), RAGGED_DISPATCH_MIN_ROWS)
             q_g = lax.dynamic_update_slice_in_dim(
                 ragged_all_gather(q_l, count, ax, gather_topology.masks),
                 q_l,

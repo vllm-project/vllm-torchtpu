@@ -336,7 +336,7 @@ def ragged_all_gather(
         # slices; the kernel reads the first of each shard's words.
         return kernel(x, lax.all_gather(count, axis_name, axis=0, tiled=True))
 
-    with jax.named_scope("moe_activation_ag"):
+    with jax.named_scope("moe_ragged_activation_ag"):
         return compute_on(
             exchange,
             compute_type="tpu_sparsecore",
