@@ -1484,7 +1484,8 @@ class TpuPlatform(Platform):
             # backend offers no SEQ_ALONG_LANE pages, or seq_along_lane_reason
             # returned None (a hard blocker, a speculative method not measured
             # on them such as EAGLE3, or sub-page packing that leaves some
-            # layer's page below the largest SEQ_ALONG_LANE page).
+            # layer's page below what a layer region takes on SEQ_ALONG_LANE
+            # pages).
             logger.info_once(
                 "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) are "
                 "padded on HEAD_ALONG_SUBLANE (NHD) pages. %s",

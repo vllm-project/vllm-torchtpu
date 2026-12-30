@@ -447,8 +447,8 @@ def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
 
 def _subpage_packing_beats_seq_along_lane(vllm_config: VllmConfig) -> bool:
     """Whether the runner would sub-page pack this model's LBNHC pages and
-    leave some layer's page below the largest LBHNC page, which every layer
-    pads to without packing."""
+    leave some layer's page below what a layer region takes per token on
+    LBHNC pages, where packing is off (`_region_bytes_per_token`)."""
     from vllm_torchtpu.kv_cache_spec_normalizer import (
         _subpage_packing_blocker,
         subpage_packing_config_allows,
@@ -466,7 +466,7 @@ def _subpage_packing_beats_seq_along_lane(vllm_config: VllmConfig) -> bool:
     lbnhc_pages = _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
     if not subpage_page_sizes_packable(lbnhc_pages):
         return False
-    if min(lbnhc_pages) >= max(
+    if min(lbnhc_pages) >= _region_bytes_per_token(
         _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)
     ):
         return False

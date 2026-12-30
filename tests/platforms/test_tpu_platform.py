@@ -1932,6 +1932,10 @@ class TestTpuPlatform:
             # SEQ_ALONG_LANE pages of 256 and 1024 pad both layers to 1024,
             # more than the packed 512.
             ((128, 512), (1, 1), 1, True, True),
+            # FP8 pages of 1024 and 2048 bytes per token: packing pools them.
+            # SEQ_ALONG_LANE pages of 768 and 1024 do not divide, so each
+            # region takes their sum, 1792, more than the packed 1024.
+            ((128, 512), (3, 1), 1, True, True),
             # Gemma-4-26B at TP8. FP8 pages of 1024 and 2048 bytes per token:
             # packing would pool them, but SEQ_ALONG_LANE pages of 512 and
             # 1024 pad both layers to 1024, no larger than either packed page.
@@ -1961,7 +1965,7 @@ class TestTpuPlatform:
     ):
         """SEQ_ALONG_LANE pages turn sub-page packing off, so "unpadded"
         applies only where packing would not run or would leave no layer's
-        page below the largest SEQ_ALONG_LANE page."""
+        page below what a layer region takes on SEQ_ALONG_LANE pages."""
         from vllm_torchtpu.layers.adapter import attention
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
