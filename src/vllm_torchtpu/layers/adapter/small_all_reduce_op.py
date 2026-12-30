@@ -899,18 +899,18 @@ def _padding_mask() -> torch.Tensor | None:
 
 
 def retain(out: torch.Tensor) -> torch.Tensor:
-    """``out`` plus a zero read from the rank buffer (and, with the valid-rows
-    all-reduce, the padding mask), for a token-count branch that skips the
-    kernel while its other side calls it: the warmup hands a bucket over only
-    between traces that lift the same buffers. A read whose result is dead
-    would be eliminated, so the zero rides on ``out``."""
+    """``out`` with the rank buffer (and, with the valid-rows all-reduce, the
+    padding mask) lifted into the trace, for a token-count branch that skips
+    the kernel while its other side calls it: the warmup hands a bucket over
+    only between traces that lift the same buffers. Lifted without a read
+    (``attention._retain_buffers``): a zero added to ``out`` costs a full pass
+    over it wherever XLA cannot fuse the add into the producer (a Pallas
+    kernel, or an o_proj part behind its ordering barrier)."""
     if _RANK is None or not shape_variants.in_warmup():
         return out
-    value = _RANK[0].to(out.dtype)
-    mask = _padding_mask()
-    if mask is not None:
-        value = value + mask[0].to(out.dtype)
-    return out + (value - value)
+    from vllm_torchtpu.layers.adapter.attention import _retain_buffers
+
+    return _retain_buffers(out, _RANK, _padding_mask())
 
 
 def _valid_rows(rows: int, mask: torch.Tensor) -> torch.Tensor:
@@ -955,13 +955,7 @@ def all_reduce_or(x: torch.Tensor, ranks, fallback) -> torch.Tensor:
         return fallback(x)
     if x.shape[0] <= max_rows():
         return _small_all_reduce(x)
-    if envs.TPU_FUSED_ADD_RMSNORM:
-        # The zero rides on the all-reduce INPUT, where XLA fuses it into the
-        # producer's epilogue (sum of zeros is zero). On the output it cannot
-        # fuse into the Pallas RMSNorm that reads it, and costs a full pass
-        # (plus a relayout to the kernel's operand tiling).
-        return fallback(retain(x))
-    return retain(fallback(x))
+    return fallback(retain(x))
 
 
 def small_all_reduce_f32_or(x: torch.Tensor, fallback) -> torch.Tensor:

@@ -1472,8 +1472,8 @@ def _retain_rank(out: torch.Tensor) -> torch.Tensor:
     """`out` plus a zero read from the rank buffer, on the merge branch that
     does not run the ragged exchange: the backbone warmup hands a bucket over
     only between traces that lift the same buffers (as
-    `small_all_reduce_op.retain`). A dead read would be eliminated, so the
-    zero rides on `out`."""
+    `small_all_reduce_op.retain`, which lifts without a read). A dead read
+    would be eliminated, so the zero rides on `out`."""
     from vllm_torchtpu.compilation import shape_variants
 
     if _DCP_RANK is None or not shape_variants.in_warmup():

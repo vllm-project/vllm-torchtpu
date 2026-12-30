@@ -133,8 +133,8 @@ def test_all_reduce_cap_env_zero_keeps_the_default(armed, monkeypatch):
 
 
 def test_large_block_fallback_depends_on_the_rank_buffer(armed, monkeypatch):
-    """The retain is a live read: a NaN rank buffer poisons the result, which a
-    read the compiler could drop would not."""
+    """Off TPU the retain is a live read (a NaN rank buffer poisons the
+    result); on TPU it lifts the buffer through an identity op instead."""
     monkeypatch.setattr(op, "_RANK", torch.tensor([float("nan")]))
     out = op.all_reduce_or(_block(op.MAX_ROWS + 1), MESH, _fallback)
     assert torch.isnan(out).all()
@@ -643,8 +643,8 @@ def test_unarmed_or_outside_warmup_keeps_the_layer_forward(armed, monkeypatch):
 
 
 def test_fused_input_depends_on_the_rank_buffer(fused, monkeypatch):
-    """The fused side reads the rank buffer (retain), as the other side of the row fork
-    does, so both warmup traces lift the same buffers."""
+    """The fused side lifts the rank buffer (retain; a live read off TPU), as the
+    other side of the row fork does, so both warmup traces lift the same buffers."""
     monkeypatch.setattr(op, "_RANK", torch.tensor([float("nan")]))
     op.row_parallel_or(_block(4, hidden=K_OPROJ), _RowParallel())
     (block, *_), _ = fused.call_args
