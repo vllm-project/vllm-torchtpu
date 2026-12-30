@@ -1154,6 +1154,21 @@ def test_split_refusal_checks_constraints():
     bad_inter = _layer(inter=192)
     assert "128-column slices" in bridge._split_refusal(bad_inter, ep=4, split=2)
 
+    nvfp4_like = _layer(inter=256)
+    del nvfp4_like.w13_weight_scale_inv
+    del nvfp4_like.w2_weight_scale_inv
+    nvfp4_like.w13_weight_scale = torch.ones(4, 1, 1, 512)
+    nvfp4_like.w2_weight_scale = torch.ones(4, 1, 1, 8)
+    assert bridge._split_refusal(nvfp4_like, ep=4, split=1) is None
+    assert "w13_weight_scale_inv" in bridge._split_refusal(nvfp4_like, ep=4, split=2)
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", 2),
+        pytest.raises(ValueError, match="w13_weight_scale_inv"),
+    ):
+        _prebuild(nvfp4_like)
+    with patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", 1):
+        assert _prebuild(nvfp4_like) == "op"
+
 
 def test_prebuild_routing_moe_arms_and_refuses_expert_split():
     bad = _layer(inter=192)
