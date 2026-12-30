@@ -205,8 +205,12 @@ def test_streaming_topk_contract(
         valid_ids = raw_ids[raw_ids >= 0]
         if exclude_neg_inf:
             assert np.all(scores[row, valid_ids] > -np.inf)
-        ids = valid_ids[scores[row, valid_ids] > -np.inf]
-        eligible = np.flatnonzero((np.arange(width) < length) & (scores[row] > -np.inf))
+            eligible = np.flatnonzero(
+                (np.arange(width) < length) & (scores[row] > -np.inf)
+            )
+        else:
+            eligible = np.flatnonzero(np.arange(width) < length)
+        ids = valid_ids
         bits = scores[row, eligible].view(np.uint32)
         keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
         order = np.lexsort((eligible, ~keys))[:512]
