@@ -31,6 +31,8 @@ from typing import Any
 
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
 # The prepare program calls the stock walk's own `_staged_walk_products`,
 # so a device step stages what the stock path would.
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -227,9 +229,7 @@ def _prepare_decode_impl(
     return tuple(outs)
 
 
-_prepare_decode_compiled = torch.compile(
-    _prepare_decode_impl, backend="tpu", fullgraph=True, dynamic=False
-)
+_prepare_decode_compiled = tpu_compile(_prepare_decode_impl)
 
 
 def prepare_decode_inputs(

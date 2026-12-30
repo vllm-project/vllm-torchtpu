@@ -545,11 +545,10 @@ class RunnerSteps(ModelHooks):
             for num_tokens in self.runner.num_tokens_paddings:
                 if num_tokens > max_logits_len:
                     break
-                # dtypes mirror get_spec_decode_metadata.
-                dummy_logits = torch.zeros(
-                    (num_tokens, self.runner.vocab_size),
-                    dtype=self.runner._hidden_states_dtype,
-                ).to(self.runner.device)
+                # dtypes mirror get_spec_decode_metadata. The logits are in
+                # the dtype the samplers see (`_dummy_logits`), which
+                # `_sample_spec_verify_fused` stages its temperatures in.
+                dummy_logits = self.runner._dummy_logits(num_tokens)
                 draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32).to(
                     self.runner.device
                 )
