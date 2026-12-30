@@ -37,8 +37,8 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheType,
     SparseMLAKVCacheSpec,
 )
+from vllm_torchtpu.kernels.mla.sparse import causal_dense, native_sc_gather
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
-from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
 
 # GLM-5.3 dsa rows: 512 selected pools of 4 tokens plus the 3-token tail,
 # padded to a multiple of 128.
@@ -142,7 +142,7 @@ def _seq_inputs(chunk):
 @pytest.mark.parametrize(
     "ring_slots,skip,gather",
     [
-        (4, False, 'sc_native_sc_gather_nope_t128_ring4_live"'),
+        (4, False, "sc_native_sc_gather_nope_t128_ring4_live"),
         (4, True, "sc_native_sc_gather_nope_t128_ring4_live_skip"),
         (0, True, "_pipe"),
     ],
@@ -168,12 +168,14 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(
 
     mlir = _export(attend, *_seq_inputs(chunk))
     assert "sc_native_sc_gather_nope" in mlir and gather in mlir
+    # The skip only serves the DMA ring.
+    assert ("_skip" in mlir) == (skip and ring_slots > 0)
     assert "MLA-sparsecore-p_nope" in mlir
 
 
 @pytest.mark.parametrize("chunk", (256, 2048))
 @pytest.mark.parametrize(
-    "max_keys,dense", [(0, 'MLA-dense-nope"'), (8192, "MLA-dense-nope-masked")]
+    "max_keys,dense", [(0, "MLA-dense-nope"), (8192, "MLA-dense-nope-masked")]
 )
 def test_nope_only_sparse_attention_dense_rows_lower(chunk, max_keys, dense):
     def attend(q, nope, topk, pages, cu_q_lens, distribution):
@@ -195,6 +197,7 @@ def test_nope_only_sparse_attention_dense_rows_lower(chunk, max_keys, dense):
 
     mlir = _export(attend, *_seq_inputs(chunk))
     assert dense in mlir
+    assert ("MLA-dense-nope-masked" in mlir) == bool(max_keys)
     assert ("sc_selection_bitmap" in mlir) == bool(max_keys)
     assert "sc_native_sc_gather_nope_t128_ring4_live_skip" in mlir
 
@@ -216,7 +219,7 @@ def test_nope_ring_gather_lowers(out_size, atom_rows, skip):
     live = jax.ShapeDtypeStruct((), jnp.int32)
     mlir = _export(gather, _nope_cache(), idx, live)
     name = f"sc_native_sc_gather_nope_t{atom_rows}_ring4_live"
-    assert (name + ("_skip" if skip else '"')) in mlir
+    assert name in mlir and (name + "_skip" in mlir) == skip
     assert "AllocateBuffer" not in mlir
 
 
@@ -315,3 +318,94 @@ def test_nope_only_cache_update_matches_the_split_writer():
     )
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     assert int(jnp.count_nonzero(got)) > 0
+
+
+def _kpool_rows(positions, rng, topk=GLM_TOPK, pools=512, kpool=4):
+    """GLM-5.3 indexer rows: `pools` sorted random visible pools, then the tail."""
+    out = np.full((len(positions), topk), -1, np.int32)
+    for r, p in enumerate(positions):
+        visible = (p + 1) // kpool
+        chosen = np.sort(rng.choice(visible, min(pools, visible), replace=False))
+        row = np.concatenate(
+            [(chosen[:, None] * kpool + np.arange(kpool)).reshape(-1)]
+            + [np.arange(visible * kpool, p + 1)]
+        )
+        out[r, : len(row)] = row
+    return out
+
+
+def _plan(segments, chunk=256, max_keys=0, rows=None, edit=None):
+    """`plan_dense_rows` on rows of `segments` [(q_len, first position)]."""
+    rng = np.random.default_rng(3)
+    positions = np.concatenate([np.arange(s, s + n) for n, s in segments])
+    topk = _kpool_rows(positions, rng)
+    if edit is not None:
+        edit(topk)
+    rows = rows or len(positions)
+    topk = np.pad(topk, ((0, rows - len(positions)), (0, 0)), constant_values=-1)
+    cu = np.zeros(33, np.int32)
+    cu[1 : len(segments) + 1] = np.cumsum([n for n, _ in segments])
+    cu[len(segments) + 1 :] = cu[len(segments)]
+    plan = causal_dense.plan_dense_rows(
+        jnp.asarray(topk),
+        jnp.sum(jnp.asarray(topk) != -1, axis=1),
+        jnp.asarray(cu),
+        jnp.int32(len(positions)),
+        chunk_size=chunk,
+        max_keys=max_keys,
+    )
+    return [np.asarray(x) for x in plan]
+
+
+def test_dense_plan_all_keys_rows():
+    # 31 decodes, then a prefill from position 0: rows below position 2051
+    # select every key, so chunks 1..7 are dense (chunk 0 holds the decodes).
+    dense, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)])
+    assert dense.tolist() == [False] + [True] * 7 + [False] * 24
+    assert (first[31], num[31], bound[31]) == (256, 1792, 226)
+    assert num.sum() == 1792
+
+
+def test_dense_plan_masked_rows():
+    # Below 8192 keys every prefill row qualifies; decode rows (8623) do not.
+    dense, first, num, bound = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=8192)
+    assert dense.tolist() == [False] + [True] * 31
+    assert (first[31], num[31]) == (256, 8192 - 256)
+    # The bound is one past the row's position: its tail holds the row itself.
+    assert bound[31] == 256 - 31 + 1
+    # Keys past max_keys keep their chunk sparse.
+    dense, *_ = _plan([(1, 8623)] * 31 + [(8161, 0)], max_keys=4096)
+    assert dense.tolist() == [False] + [True] * 15 + [False] * 16
+
+
+def test_dense_plan_rows_of_two_sequences_share_a_chunk():
+    dense, first, num, bound = _plan([(1, 3000)] * 15 + [(1000, 0), (1033, 1500)])
+    # Positions 1500..2050 of the second prefill still select every key.
+    assert dense.tolist() == [False, True, True, True, True, True, False, False]
+    assert (first[15], num[15], bound[15]) == (256, 1015 - 256, 256 - 15 + 1)
+    assert (first[16], num[16], bound[16]) == (1015, 1536 - 1015, 1501)
+
+
+def test_dense_plan_keeps_short_sequences_and_odd_rows_sparse():
+    # A 100-row prefill is below DENSE_MIN_SEQ_ROWS.
+    dense, *_ = _plan([(100, 0)] * 2 + [(56, 0)], chunk=256)
+    assert not dense.any()
+
+    def drop_one_key(topk):  # row 300 skips key 0: not all keys
+        topk[300, :-1] = topk[300, 1:]
+        topk[300, -1] = -1
+
+    # Its chunk stays sparse, which splits the sequence's dense rows in two
+    # runs: one run per sequence is attended densely, so none is.
+    dense, *_ = _plan([(1024, 0)], edit=drop_one_key)
+    assert not dense.any()
+    dense, *_ = _plan([(1024, 0)], edit=drop_one_key, max_keys=8192)
+    assert dense.all()
+
+
+def test_dense_plan_needs_consecutive_positions():
+    def reverse(topk):  # rows 256..511 hold the keys of positions in reverse
+        topk[256:512] = topk[256:512][::-1]
+
+    dense, first, num, _ = _plan([(1024, 0)], edit=reverse)
+    assert not dense.any() and not num.any()

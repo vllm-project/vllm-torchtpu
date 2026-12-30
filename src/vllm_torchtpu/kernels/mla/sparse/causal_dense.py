@@ -41,13 +41,19 @@ from jax.experimental.pallas import tpu_sc as plsc
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
-DEFAULT_QUERY_TILE = 128
+# Score rows (query rows x heads) of a tile: f32[1024, page_size] per page.
+_TILE_SCORE_ROWS = 1024
 # Bit `k % 8` of word `k // 8` of a bitmap row marks key `k` selected: a
 # 1024-key page is then one 128-lane row of words.
 BITMAP_WORD_BITS = 8
 # Tile row offsets into the bitmap (HBM rows tile by 8) stay aligned.
 _ROW_ALIGN = 8
 _MASK_VALUE = jnp.finfo(jnp.float32).min
+
+
+def query_tile(num_heads: int) -> int:
+    """Query rows per tile: `_TILE_SCORE_ROWS` score rows, 8-row aligned."""
+    return max(_ROW_ALIGN, _TILE_SCORE_ROWS // num_heads // _ROW_ALIGN * _ROW_ALIGN)
 
 
 def _causal_dense_kernel(
@@ -205,7 +211,11 @@ def _causal_dense_kernel(
             return carry
 
         lax.fori_loop(0, num_pages, page_step, 0)
-        out = acc_ref[...] * pl.reciprocal(l_ref[...][:, :1], approx=True)
+        denom = l_ref[...][:, :1]
+        if o_vmem.dtype == jnp.float32:
+            out = lax.div(acc_ref[...], denom)
+        else:
+            out = acc_ref[...] * pl.reciprocal(denom, approx=True)
         o_vmem.bitcast(jnp.uint32).reshape(rows_per_tile // packing, head_dim)[...] = (
             pltpu.bitcast(out.astype(o_vmem.dtype), jnp.uint32)
         )
@@ -237,7 +247,7 @@ def causal_dense_nope_attention(
     *,
     sm_scale: float,
     k_scale: float = 1.0,
-    tq: int = DEFAULT_QUERY_TILE,
+    tq: int | None = None,
     vmem_limit_bytes: int = 100 * 1024 * 1024,
 ) -> jax.Array:
     """Attends rows `[first_row[s], first_row[s] + num_rows[s])` of each
@@ -246,9 +256,12 @@ def causal_dense_nope_attention(
     Row `first_row[s] + i` has `bound = first_bound[s] + i` and attends every
     key below it, or, with `bitmap`, those of its bitmap row (which must lie
     below the bound). Rows outside those ranges keep their values in `out`,
-    so the caller may fill them by other means before or after.
+    so the caller may fill them by other means before or after. `tq` query
+    rows per tile default to `query_tile(num_heads)`.
     """
     num_tokens, num_heads, head_dim = out.shape
+    if tq is None:
+        tq = query_tile(num_heads)
     total_pages, page_size, lanes = cache_kv_nope.shape
     if cache_kv_nope.dtype != jnp.uint32 or lanes != 128:
         raise ValueError("the NoPE cache must be u32[pages, page_size, 128]")
@@ -397,7 +410,7 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
 
 
 # Rows of a sequence below this attend sparsely: a dense tile pays per page.
-DENSE_MIN_SEQ_ROWS = DEFAULT_QUERY_TILE
+DENSE_MIN_SEQ_ROWS = 128
 
 
 def plan_dense_rows(

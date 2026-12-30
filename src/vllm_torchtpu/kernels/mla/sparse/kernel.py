@@ -1452,7 +1452,7 @@ def sparse_ragged_paged_attention(
             causal_dense.selection_bitmap(
                 topk_indices,
                 masked_dense_max_keys,
-                q.shape[0] + causal_dense.DEFAULT_QUERY_TILE,
+                q.shape[0] + causal_dense.query_tile(num_q_heads),
             )
             if masked_dense_max_keys
             else None
@@ -1577,23 +1577,30 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
+        padded_tokens = num_tokens
         if block_tokens is None:
+            # Pad to the smallest tile (with "-1" rows) rather than take the
+            # whole step as one tile.
+            padded_tokens = align_to(num_tokens, PREPARE_GATHER_BLOCK_TOKENS[-1])
             block_tokens = next(
-                (b for b in PREPARE_GATHER_BLOCK_TOKENS if num_tokens % b == 0),
-                num_tokens,
+                b for b in PREPARE_GATHER_BLOCK_TOKENS if padded_tokens % b == 0
             )
         physical_indices = prepare_capped_window_indices(
-            topk_indices,
+            jnp.pad(
+                topk_indices,
+                ((0, padded_tokens - num_tokens), (0, 0)),
+                constant_values=-1,
+            ),
             page_indices,
             cu_q_lens,
             jnp.ones((), jnp.int32),
-            chunk_size=num_tokens,
+            chunk_size=padded_tokens,
             topk_cap=topk,
             page_size=page_size,
             total_num_pages=total_num_pages,
             block_tokens=block_tokens,
             dead_atom_rows=dead_atom_rows,
-        )
+        )[:num_tokens]
     else:
         if dead_atom_rows:
             raise ValueError("dead_atom_rows needs a page table")
