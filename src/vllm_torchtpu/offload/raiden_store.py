@@ -190,6 +190,7 @@ def _store_server_ip(store_server_ip: str) -> str:
 
 
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_IP_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
@@ -206,6 +207,61 @@ def _get_ephemeral_port_range(
     except (OSError, ValueError):
         pass
     return _DEFAULT_EPHEMERAL_PORT_RANGE
+
+
+def _get_reserved_port_ranges(
+    path: str = _IP_LOCAL_RESERVED_PORTS_PATH,
+) -> tuple[tuple[int, int], ...]:
+    """Read kernel-reserved local ports from ``ip_local_reserved_ports``.
+
+    The procfs file contains a comma-separated list of single ports and
+    inclusive ``low-high`` ranges (or is empty when none are reserved).
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token:
+                lo_str, hi_str = token.split("-", 1)
+                lo, hi = int(lo_str), int(hi_str)
+            else:
+                lo = hi = int(token)
+        except ValueError:
+            continue
+        if 0 <= lo <= hi <= 65535:
+            ranges.append((lo, hi))
+    return tuple(ranges)
+
+
+def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
+    """Fail startup when a controller port lies in the ephemeral range and is
+    not excluded via ``ip_local_reserved_ports``, where a listener bound to
+    port 0 can hold it and take its workers' registrations."""
+    lo, hi = _get_ephemeral_port_range()
+    reserved = _get_reserved_port_ranges()
+    inside = [
+        port
+        for port in ports
+        if lo <= port <= hi and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
+    ]
+    if inside:
+        raise ValueError(
+            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
+            f"ephemeral range {lo}-{hi} and are not listed in "
+            f"{_IP_LOCAL_RESERVED_PORTS_PATH}, where a listener bound to port 0 "
+            "can hold one and take its workers' registrations; reserve them via "
+            "net.ipv4.ip_local_reserved_ports or set raiden_controller_port "
+            f"outside {lo}-{hi}"
+        )
 
 
 # Host bytes behind one offloaded block, summed over every worker rank, as
@@ -381,6 +437,10 @@ def has_multi_shapes_kv_caches() -> bool:
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
     return len(geometries) > 1
+
+
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -1173,9 +1233,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -3115,29 +3178,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if dp_rank_local is None:
             dp_rank_local = dp_rank
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        base_controller_port = int(
+        self._dp_rank_local = dp_rank_local
+        self._controller_port_base = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + base_controller_port
+        self.raiden_controller_port = dp_rank_local + self._controller_port_base
         if isinstance(self.raiden_controller_port, int):
-            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
-            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
-                logger.warning(
-                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
-                    "(base=%d + dp_rank_local=%d) falls inside the host "
-                    "ephemeral port range %d..%d (%s); a client socket on this "
-                    "host may claim the port before KVCacheStore binds it. Set "
-                    "'raiden_controller_port' in kv_connector_extra_config "
-                    "outside ip_local_port_range (for example, < %d such as %d).",
-                    self.raiden_controller_port,
-                    base_controller_port,
-                    dp_rank_local,
-                    ephemeral_low,
-                    ephemeral_high,
-                    _IP_LOCAL_PORT_RANGE_PATH,
-                    ephemeral_low,
-                    _DEFAULT_CONTROLLER_PORT,
-                )
+            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
