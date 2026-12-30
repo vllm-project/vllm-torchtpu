@@ -642,14 +642,21 @@ def test_moe_remote_scatter_validation_skips_model_less_config(
 
 
 @pytest.fixture(scope="module")
-def validate_attn_batched_rpa(configure_sp_moe):
-    """Yields `_validate_attn_batched_rpa` with platform stubs active."""
+def qwen4_exp_attn_validators(configure_sp_moe):
+    """Yields Qwen4Exp attention flag validators with platform stubs active."""
     del configure_sp_moe
-    from vllm_torchtpu.platforms.tpu_platform import _validate_attn_batched_rpa
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _validate_attn_batched_rpa,
+        _validate_attn_tokamax_qsa,
+    )
 
-    return _validate_attn_batched_rpa
+    return {
+        "tpu_attn_batched_rpa": _validate_attn_batched_rpa,
+        "tpu_attn_tokamax_qsa": _validate_attn_tokamax_qsa,
+    }
 
 
+@pytest.mark.parametrize("flag_key", ["tpu_attn_batched_rpa", "tpu_attn_tokamax_qsa"])
 @pytest.mark.parametrize(
     ("enabled", "model_type", "warns"),
     [
@@ -659,9 +666,10 @@ def validate_attn_batched_rpa(configure_sp_moe):
         (False, "qwen3_5_text", False),
     ],
 )
-def test_attn_batched_rpa_warns_once_on_models_that_ignore_it(
+def test_qwen4_exp_attn_flag_warns_once_on_models_that_ignore_it(
     monkeypatch: pytest.MonkeyPatch,
-    validate_attn_batched_rpa,
+    qwen4_exp_attn_validators,
+    flag_key: str,
     enabled: bool,
     model_type: str,
     warns: bool,
@@ -670,25 +678,36 @@ def test_attn_batched_rpa_warns_once_on_models_that_ignore_it(
 
     warn = MagicMock()
     monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
-    validate_attn_batched_rpa(
+    qwen4_exp_attn_validators[flag_key](
         SimpleNamespace(
-            additional_config={"tpu_attn_batched_rpa": True} if enabled else {},
+            additional_config={flag_key: True} if enabled else {},
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(model_type=model_type)
             ),
         )
     )
     assert warn.called is warns
+    if warns:
+        message, *args = warn.call_args.args
+        formatted = message % tuple(args)
+        assert flag_key in formatted
+        assert model_type in formatted
 
 
-def test_attn_batched_rpa_validation_skips_model_less_config(
-    validate_attn_batched_rpa,
+@pytest.mark.parametrize("flag_key", ["tpu_attn_batched_rpa", "tpu_attn_tokamax_qsa"])
+def test_qwen4_exp_attn_flag_validation_skips_model_less_config(
+    monkeypatch: pytest.MonkeyPatch,
+    qwen4_exp_attn_validators,
+    flag_key: str,
 ) -> None:
-    validate_attn_batched_rpa(
-        SimpleNamespace(
-            additional_config={"tpu_attn_batched_rpa": True}, model_config=None
-        )
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    qwen4_exp_attn_validators[flag_key](
+        SimpleNamespace(additional_config={flag_key: True}, model_config=None)
     )
+    assert not warn.called
 
 
 def test_hier_rs_platform_validation(validate_dense_sp) -> None:

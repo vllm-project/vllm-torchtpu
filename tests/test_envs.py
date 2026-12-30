@@ -106,6 +106,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
+        "tpu_attn_tokamax_qsa",
         "tpu_emit_placement",
         "tpu_stage3_park_send_registration",
         "tpu_newreq_blkarr",
@@ -119,6 +120,28 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
 
     with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+@pytest.mark.parametrize("key", ["tpu_attn_batched_rpa", "tpu_attn_tokamax_qsa"])
+def test_startup_warns_on_qwen4_exp_attn_flags_for_other_models(
+    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config, key
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {key: True}
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5_text"
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    TpuPlatform.check_and_update_config(vllm_config)
+
+    formatted_warnings = [
+        call.args[0] % tuple(call.args[1:]) for call in warn.call_args_list if call.args
+    ]
+    assert any(key in msg and "qwen3_5_text" in msg for msg in formatted_warnings)
 
 
 @pytest.mark.parametrize(
