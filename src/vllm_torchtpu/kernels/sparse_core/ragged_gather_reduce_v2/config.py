@@ -51,6 +51,7 @@ class Config:
     core_axis_name: str
     subcore_axis_name: str
     tpu_info: pltpu.TpuInfo
+    direct_bf16: bool = False
 
     def __post_init__(self):
         # Only supports either bf16 or fp32 for now.
@@ -89,7 +90,22 @@ class Config:
     @property
     def padded_input_size(self) -> int:
         align_val = self.num_row_partitions * self.reduce_group_size
+        if self.direct_bf16:
+            # 16 BF16 rows (one T(8, 128)(2, 1) tile) per partition for disjoint writes.
+            align_val *= 16
         return _align_to(self.input_size, align_val)
+
+    @property
+    def padded_out_rows(self) -> int:
+        return self.padded_input_size // self.reduce_group_size
+
+    def direct_bf16_unsupported_reason(self) -> str | None:
+        """Returns why ``direct_bf16`` cannot run for this config, or ``None``."""
+        if self.in_dtype != jnp.bfloat16:
+            return f"requires bfloat16 input, got {self.in_dtype}"
+        if self.output_size <= 0:
+            return f"requires positive output_size, got {self.output_size}"
+        return None
 
     @property
     def should_fallback(self) -> bool:
@@ -136,6 +152,9 @@ class Config:
             + 2 * num_simd_lanes
             + 10 * self.row_chunk_size
         )
+        if self.direct_bf16:
+            # +carry row, +is_odd_vmem, +dma_valid_vmem, -dma_src_row_vmem.
+            fixed += self.col_size + self.row_chunk_size
         window = (int(words_per_subcore * 0.9) - fixed) // self.row_chunk_size
         return max(1, min(window, max(1, self.max_blocks_per_partition)))
 

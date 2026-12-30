@@ -25,7 +25,6 @@ from jax.sharding import PartitionSpec as P
 from torch._dynamo import mark_dynamic
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch_tpu._internal import pallas
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.mhc import mhc_post
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
@@ -44,24 +43,10 @@ def _reset_mhc_post_op_cache() -> Iterator[None]:
     mhc_op._mhc_post_op_cache.clear()  # noqa: SLF001 -- isolate mesh-scoped cache
 
 
-def _capture_jax_op_registrations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[dict[str, object]]:
-    recorded: list[dict[str, object]] = []
-    real_jax_op = pallas.jax_op
-
-    def _spy_jax_op(*args: object, **kwargs: object):
-        recorded.append({"name": args[0], **kwargs})
-        return real_jax_op(*args, **kwargs)
-
-    monkeypatch.setattr(pallas, "jax_op", _spy_jax_op)
-    return recorded
-
-
 def test_should_cache_and_trace_mhc_post_custom_op_across_mesh_modes(
-    monkeypatch: pytest.MonkeyPatch,
+    jax_op_registrations: list[dict[str, object]],
 ) -> None:
-    recorded_registrations = _capture_jax_op_registrations(monkeypatch)
+    recorded_registrations = jax_op_registrations
 
     single_mesh = Mesh(np.array([jax.devices()[0]]), ("data",))
     with set_vllm_model_wrapper_context(mesh=single_mesh):
@@ -141,9 +126,9 @@ def test_should_cache_and_trace_mhc_post_custom_op_across_mesh_modes(
 
 
 def test_should_key_mhc_post_op_cache_by_per_axis_mesh_shape(
-    monkeypatch: pytest.MonkeyPatch,
+    jax_op_registrations: list[dict[str, object]],
 ) -> None:
-    recorded_registrations = _capture_jax_op_registrations(monkeypatch)
+    recorded_registrations = jax_op_registrations
     mesh_2x4 = AbstractMesh((2, 4), ("data", "model"))
     mesh_4x2 = AbstractMesh((4, 2), ("data", "model"))
 
