@@ -81,6 +81,7 @@ from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
+    skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _dflash_proposer_cls
 from vllm_torchtpu.runner.tpu_runner_async_output import (
@@ -6093,8 +6094,10 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
         return packed[:num_seq], packed[num_seq:]
 
     def record_extract(input_ids, logits_indices, target_logits_indices, skipped_id):
-        # `skipped_id` is the drafter's token id or None, not a tensor.
-        warmed_extract.add(_shapes(input_ids, logits_indices, target_logits_indices))
+        # `skipped_id` is the drafter's token id or None, a static argument:
+        # each value compiles its own program.
+        shapes = _shapes(input_ids, logits_indices, target_logits_indices)
+        warmed_extract.add((*shapes, skipped_id))
         return logits_indices
 
     monkeypatch.setattr(
@@ -6110,12 +6113,40 @@ def test_skipped_draft_token_id_is_the_dflash_drafters():
     runner reads it there, and reads none without one."""
     drafter = DFlashProposer.__new__(DFlashProposer)
     runner = SimpleNamespace(drafter=drafter)
-    assert tpu_runner._skipped_draft_token_id(runner) is None
+    assert skipped_draft_token_id(runner) is None
     drafter.skipped_draft_token_id = 7
-    assert tpu_runner._skipped_draft_token_id(runner) == 7
+    assert skipped_draft_token_id(runner) == 7
     for other in (None, Eagle3Proposer.__new__(Eagle3Proposer)):
         runner = SimpleNamespace(drafter=other)
-        assert tpu_runner._skipped_draft_token_id(runner) is None
+        assert skipped_draft_token_id(runner) is None
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_host_drafts_read_the_skipped_mark_as_no_draft(defer):
+    """With sync scheduling (or a chunk with nothing substituted) the drafts
+    come from `input_ids_cpu`: the drafter's skipped mark becomes -1 there
+    too, on the first and on the cached call."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
+    # Two requests of 1 + 2 tokens: bonus, then two drafts each; 7 is the mark.
+    input_ids = torch.tensor([5, 7, 9, 6, 8, 7], dtype=torch.int32)
+    manager = _fresh_metadata_manager(torch.device("cpu"), input_ids)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = 7
+    manager.runner.drafter = drafter
+    for _ in range(2):
+        md = manager.get_spec_decode_metadata(
+            num_draft_tokens=np.array([2, 2], dtype=np.int32),
+            cu_num_scheduled_tokens=np.array([3, 6], dtype=np.int32),
+            padded_num_reqs=2,
+            defer_draft_token_ids=defer,
+        )
+        drafts = (
+            md.deferred_draft_token_ids_cpu
+            if defer
+            else md.draft_token_ids.cpu().numpy()
+        )
+        np.testing.assert_array_equal(drafts[:4], [-1, 9, 8, -1])
 
 
 def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
@@ -6165,10 +6196,9 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
             final, target = md.final_logits_indices, md.target_logits_indices
             assert final.shape == target.shape
             input_ids = ((num_tokens,), torch.int32)
-            assert (input_ids, *_shapes(final, target)) in warmed_extract, (
-                num_verify,
-                total,
-            )
+            # No drafter here, so serving passes no skipped mark (None).
+            key = (input_ids, *_shapes(final, target), None)
+            assert key in warmed_extract, (num_verify, total)
             int32 = torch.int32
             # `_stage_seq_lens_positions`: seq_lens then positions.
             assert (
@@ -6353,3 +6383,100 @@ def test_mixed_warmup_fills_each_smaller_target_bucket():
         [248],
         [504],
     ]
+
+
+def test_async_spec_glue_precompile_passes_the_drafters_skipped_mark(monkeypatch):
+    """The extract glue compiles per skipped-mark value, so the precompile
+    warms it with the drafter's mark, the value serving passes."""
+    runner = _glue_runner()
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = 7
+    runner.drafter = drafter
+    _, warmed_extract = _record_glue(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    assert warmed_extract
+    assert {key[-1] for key in warmed_extract} == {7}
+
+
+def _many_bucket_warmup_runner(execute_model, num_blocks=100_000):
+    """A runner for `_warmup_spec_batch` with 16-token blocks, K=3 and the
+    buckets 4 to 8,192: many smaller target buckets give many mixed steps."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    return SimpleNamespace(
+        max_model_len=8192,
+        max_num_tokens=8192,
+        num_tokens_paddings=[4 << i for i in range(12)],
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)],
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+
+@pytest.mark.parametrize("R", [1, 2])
+def test_spec_batch_warmup_decoder_blocks_cover_every_verify_step(R):
+    """Each mixed step is one more verify step of the R decoders. With many
+    target buckets those steps outnumber the decode steps' spare positions,
+    and the decoders' blocks must still hold every position a verify step
+    writes (nct to nct + K), or they write into reserved block 0."""
+    blocks: dict[str, list[int]] = {}
+    steps: list[dict[str, int]] = []
+
+    def execute_model(so):
+        for r in so.scheduled_new_reqs:
+            blocks[r.req_id] = r.block_ids[0]
+        cached = so.scheduled_cached_reqs
+        if cached.req_ids:
+            steps.append(dict(zip(cached.req_ids, cached.num_computed_tokens)))
+
+    runner = _many_bucket_warmup_runner(execute_model)
+    TPUModelRunner._warmup_spec_batch(runner, R, 4, short=True, mixed=True)
+
+    K = runner.speculative_config.num_speculative_tokens
+    # 3 decode steps, then more mixed steps than the K * 2 = 6 spare
+    # positions of the decode steps' sizing.
+    assert len(steps) > 3 + 6
+    for step in steps:
+        for rid, nct in step.items():
+            assert nct + 1 + K <= 16 * len(blocks[rid]), (rid, nct)
+
+
+def test_spec_batch_warmup_stops_the_mixed_steps_at_the_block_budget():
+    """With the pool one block short of the third mixed step, the warm-up runs
+    the first two, stops, logs it, and every block id stays in the pool."""
+    reqs: list = []
+
+    def record(so):
+        reqs.extend(so.scheduled_new_reqs)
+
+    probe = _many_bucket_warmup_runner(record)
+    TPUModelRunner._warmup_spec_batch(probe, 1, 4, short=True, mixed=True)
+    nblk = len(reqs[0].block_ids[0])
+    mix_nblk = len(reqs[1].block_ids[0])
+    # Step vi needs top > 1 + nblk + (2 * vi + len(prefills)) * mix_nblk + 1;
+    # the third step (vi = 2) has one prefill.
+    top = 1 + nblk + (2 * 2 + 1) * mix_nblk + 1
+    reqs.clear()
+    runner = _many_bucket_warmup_runner(record, num_blocks=top)
+    log = MagicMock()
+    with patch.object(tpu_runner, "logger", log):
+        TPUModelRunner._warmup_spec_batch(runner, 1, 4, short=True, mixed=True)
+
+    # The decoder, the full-step prefill, then the two prefills sharing a step.
+    assert len(reqs) == 1 + 1 + 2
+    flat = [i for r in reqs for ids in r.block_ids for i in ids]
+    assert max(flat) < top
+    assert any("not enough kv blocks" in c.args[0] for c in log.warning.call_args_list)

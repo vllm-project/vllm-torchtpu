@@ -141,9 +141,11 @@ def build_draft_proposer(
 def build_dflash_proposer(
     runner: TPUModelRunner,
     vllm_config: VllmConfig,
-    default: type[DFlashProposer],
+    default: Callable[[], type[DFlashProposer]],
 ) -> DFlashProposer:
-    """Build the DFlash proposer: the registered one, else `default`.
+    """Build the DFlash proposer: the registered one, else the class
+    `default()` picks. The registry is asked first, so a factory registered
+    for a draft architecture that the default pick refuses still runs.
 
     The runner sizes the token padding for the draft forward, replays the
     draft on idle data-parallel ranks and hands the draft context over to a
@@ -158,9 +160,9 @@ def build_dflash_proposer(
     # A DFlash config without a draft model config has no architecture that a
     # registered factory could match.
     if spec is None or spec.draft_model_config is None:
-        return default(runner, vllm_config)
+        return default()(runner, vllm_config)
     drafter = _build_registered(runner, vllm_config, DFlashProposer)
-    return default(runner, vllm_config) if drafter is None else drafter
+    return default()(runner, vllm_config) if drafter is None else drafter
 
 
 def _build_registered[P](
