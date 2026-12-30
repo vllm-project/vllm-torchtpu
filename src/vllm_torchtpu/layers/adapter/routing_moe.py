@@ -70,6 +70,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
 )
+from vllm_torchtpu.kernels import routing_moe_replicated
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
@@ -430,14 +431,36 @@ def _moe_fn(
             topk_weights, topk_ids, mesh_expert_order, w1.shape[0], ep, split
         )
         is_remote = bool(moe_plan is not None and moe_plan.remote_scatter)
+        num_tokens = x.shape[0]
+        use_replicated_dispatch = (
+            is_remote
+            and not spec.use_sp
+            and envs.TPU_ROUTING_MOE_REPLICATED_DISPATCH
+            and split == 1
+            and not spec.tp_axis
+            and spec.reduce_output
+            and isinstance(num_tokens, int)
+            and not (
+                moe_plan is not None
+                and moe_plan.gmm_plan is not None
+                and moe_plan.gmm_plan.live_group_walk
+            )
+            and routing_moe_replicated.supported(
+                num_tokens, topk_ids.shape[1], w1.shape[0], ep
+            )
+        )
         base_gmm = None if moe_plan is None else moe_plan.gmm_plan
         call_gmm_plan = _gmm_plan_for_call(
             base_gmm,
-            num_tokens=x.shape[0],
+            num_tokens=num_tokens,
             topk=topk_ids.shape[1],
             num_experts=w1.shape[0],
             intermediate_size=w2.shape[1],
-            remote_scatter=is_remote,
+            remote_scatter=(
+                use_replicated_dispatch
+                if (is_remote and not spec.use_sp)
+                else is_remote
+            ),
             split=split,
             small_row_buckets=small_row_buckets,
         )
@@ -447,6 +470,29 @@ def _moe_fn(
             plan = tk_plan.RoutingMoEPlan(gmm_plan=call_gmm_plan)
         else:
             plan = dataclasses.replace(moe_plan, gmm_plan=call_gmm_plan)
+        if use_replicated_dispatch and plan is not None:
+            return routing_moe_replicated.routing_moe(
+                x,
+                topk_weights,
+                topk_ids,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                ep_shard_idx,
+                mesh=mesh,
+                activation=spec.activation,
+                ep_axis=spec.ep_axis,
+                plan=plan,
+            )
+        if is_remote and not spec.use_sp:
+            # Shapes outside replicated dispatch fall back to local mode so
+            # non-divisible, prefill, or symbolic token buckets stay valid.
+            plan = (
+                None
+                if call_gmm_plan is None
+                else tk_plan.RoutingMoEPlan(gmm_plan=call_gmm_plan)
+            )
         if (
             sp_local_expert_counts
             and spec.use_sp
@@ -749,7 +795,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     vllm_config = get_current_vllm_config_or_none()
     remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
     vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
-    if remote_scatter and not use_sp:
+    replicated_dispatch = (
+        remote_scatter and not use_sp and envs.TPU_ROUTING_MOE_REPLICATED_DISPATCH
+    )
+    if remote_scatter and not use_sp and not replicated_dispatch:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
