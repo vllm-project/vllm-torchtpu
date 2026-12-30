@@ -55,7 +55,7 @@ For `Qwen4Exp` (`Qwen/Qwen3.8-Flash-Next-FP8`), MTP is opt-in with these current
 
 ### KV cache layout on TPU v7x
 
-With `--attention-backend CUSTOM` on TPU v7x and `VLLM_KV_CACHE_LAYOUT` unset, MTP uses SEQ_ALONG_LANE (`LBHNC`, HND) KV pages where HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages would pad. That is an FP8 KV cache with an odd number of KV heads per rank; at one head per rank, half of each FP8 `LBNHC` page is padding. A BF16 KV cache keeps `LBNHC`. It also needs `TP > 1` with the draft at the target's TP, and no PCP, DCP, KV connector or `--kv-offloading-size`. The server logs once when it picks `LBHNC`. [Automatic KV cache layout](../reference/env_vars.md#automatic-kv-cache-layout) lists every condition, and the larger scheduler block that `LBHNC` pages bring on hybrid models such as Qwen3.5.
+With `--attention-backend CUSTOM` on TPU v7x and `VLLM_KV_CACHE_LAYOUT` unset, MTP uses SEQ_ALONG_LANE (`LBHNC`, HND) KV pages where HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages would pad. That is an FP8 KV cache with an odd number of KV heads per rank; at one head per rank, half of each FP8 `LBNHC` page is padding. A BF16 KV cache keeps `LBNHC`. It also needs `TP > 1` with the draft at the target's TP, and no PCP, DCP, KV connector or `--kv-offloading-size`. Qwen4Exp keeps `LBNHC` when it has PLE layers, sparse QSA or Batched RPA (`tpu_attn_batched_rpa`), none of which run on `LBHNC` pages. The server logs once when it picks `LBHNC`. [Automatic KV cache layout](../reference/env_vars.md#automatic-kv-cache-layout) lists every condition, and the larger scheduler block that `LBHNC` pages bring on hybrid models such as Qwen3.5.
 
 `VLLM_KV_CACHE_LAYOUT=NHD` keeps `LBNHC` pages.
 

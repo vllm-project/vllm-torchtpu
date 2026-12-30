@@ -634,29 +634,67 @@ def test_config_rejects_block_major_pool(
 
 
 @pytest.mark.parametrize(
-    ("max_model_len", "env_layout", "config_layout", "block_major", "expected"),
+    (
+        "max_model_len",
+        "text_overrides",
+        "batched_rpa",
+        "env_layout",
+        "config_layout",
+        "block_major",
+        "expected",
+    ),
     [
-        (4096, None, None, False, "LBNHC"),
+        (4096, {}, False, None, None, False, "LBNHC"),
         # Dense QSA runs on either layout.
-        (2048, None, None, False, None),
+        (2048, {}, False, None, None, False, None),
+        # PLE refuses LBHNC pages whatever the QSA length.
+        (
+            2048,
+            {"ple_layer_ids": [1], "eos_token_id": 3},
+            False,
+            None,
+            None,
+            False,
+            "LBNHC",
+        ),
+        # Batched RPA reads only LBNHC pages.
+        (2048, {}, True, None, None, False, "LBNHC"),
         # An explicit layout is the user's, and fails at load if it is LBHNC.
-        (4096, "HND", None, False, None),
-        (4096, None, "LBHNC", False, "LBHNC"),
+        (4096, {}, False, "HND", None, False, None),
+        (4096, {}, False, None, "LBHNC", False, "LBHNC"),
         # Block-major KV off the unified pool keeps FLASH_ATTN's BLNHC. Hybrid
         # KV needs the unified pool, so only a QSA-only stack gets here.
-        (4096, None, None, True, None),
+        (
+            4096,
+            {"layer_types": ["full_attention"] * len(LAYER_TYPES)},
+            False,
+            None,
+            None,
+            True,
+            None,
+        ),
     ],
-    ids=["sparse", "dense", "env_layout", "config_layout", "block_major"],
+    ids=[
+        "sparse_qsa",
+        "dense_qsa",
+        "ple",
+        "batched_rpa",
+        "env_layout",
+        "config_layout",
+        "block_major",
+    ],
 )
-def test_config_pins_lbnhc_for_sparse_qsa(
+def test_config_pins_lbnhc_for_layers_without_an_lbhnc_path(
     monkeypatch: pytest.MonkeyPatch,
     max_model_len: int,
+    text_overrides: dict[str, object],
+    batched_rpa: bool,
     env_layout: str | None,
     config_layout: str | None,
     block_major: bool,
     expected: str | None,
 ) -> None:
-    """Sparse QSA has no attention plan on LBHNC pages, so an open layout
+    """PLE, sparse QSA and Batched RPA have no LBHNC path, so an open layout
     choice is closed before the platform can prefer LBHNC."""
     if block_major:
         monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
@@ -668,13 +706,12 @@ def test_config_pins_lbnhc_for_sparse_qsa(
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     else:
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
-    text_overrides: dict[str, object] = dict(_QSA)
-    if block_major:
-        text_overrides["layer_types"] = ["full_attention"] * len(LAYER_TYPES)
     vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), max_model_len=max_model_len
+        _text_config(**{**_QSA, **text_overrides}), max_model_len=max_model_len
     )
     vllm_config.cache_config.kv_cache_layout = config_layout
+    if batched_rpa:
+        vllm_config.additional_config = {"tpu_attn_batched_rpa": True}
     # An engine started earlier in this process caches vllm.envs reads.
     was_cached = vllm_envs._is_envs_cache_enabled()
     vllm_envs.disable_envs_cache()

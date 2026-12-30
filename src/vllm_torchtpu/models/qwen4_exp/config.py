@@ -425,12 +425,17 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp PLE/QSA does not support block-major unified KV pools; "
                 "unset VLLM_TPU_BLOCK_MAJOR_KV."
             )
-        # Sparse QSA has no attention plan on LBHNC pages, which the platform
-        # may pick for FP8 pages that pad. Left open under
-        # VLLM_TPU_BLOCK_MAJOR_KV, whose FLASH_ATTN layout is BLNHC and under
-        # which the platform never prefers LBHNC.
+        # The platform may pick LBHNC pages where FP8 pages pad. PLE refuses
+        # them, sparse QSA has no attention plan on them, and opt-in Batched
+        # RPA reads only LBNHC pages. Left open under VLLM_TPU_BLOCK_MAJOR_KV,
+        # whose FLASH_ATTN layout is BLNHC.
+        needs_lbnhc = (
+            has_ple
+            or has_sparse_qsa
+            or additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
+        )
         if (
-            has_sparse_qsa
+            needs_lbnhc
             and vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
             and not envs.VLLM_TPU_BLOCK_MAJOR_KV

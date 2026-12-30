@@ -235,7 +235,7 @@ The platform keeps `LBNHC` with any of these:
 - a hybrid model on the unified KV pool whose `LBHNC` page would not be a whole number of 512-byte granules per token, such as FP8 at `head_dim` 128 with one KV head per rank
 - a speculative method other than MTP, a draft at another TP, or a draft layer with `head_dim` 64
 - sub-page packing that would pool the attention pages and leave some layer's `LBNHC` page smaller than what a layer region takes on `LBHNC` pages: the largest page, or the pages' sum when some page does not divide it (`LBHNC` turns packing off)
-- Qwen4Exp with sparse QSA, which pins `LBNHC` unless `VLLM_TPU_BLOCK_MAJOR_KV` is set
+- Qwen4Exp with PLE layers, sparse QSA or Batched RPA (`tpu_attn_batched_rpa`), which pins `LBNHC` unless `VLLM_TPU_BLOCK_MAJOR_KV` is set
 
 `VLLM_KV_CACHE_LAYOUT=NHD` keeps `LBNHC`, and `VLLM_KV_CACHE_LAYOUT=HND` selects `LBHNC` where the kernel supports it. The server logs once when it picks `LBHNC`, and once when it keeps padded `LBNHC` pages that cost KV cache.
 
