@@ -1436,7 +1436,6 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
             "sc_prepush",
             "tc_exchange",
             "height_rungs_override",
-            "tail_barrier",
             "onehot_slots",
             "hbm_staging",
             "dispatch_ahead",
@@ -1450,6 +1449,46 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
             "kernel_plan_tables",
         ):
             assert knob not in forwarded
+        # A default build keeps the v2 kernel's own tail-barrier default.
+        assert "tail_barrier" not in forwarded
+
+
+@pytest.mark.parametrize("tail_barrier", [True, False])
+def test_build_op_passes_v2_tail_barrier_only_when_dropped(monkeypatch, tail_barrier):
+    """The v2 op leaves its tail barrier to the kernel's default unless the
+    caller drops it."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    closures = []
+
+    def build(name, fn, **kwargs):
+        closures.append(fn)
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    v2_kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", v2_kernel)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", "v2")
+    bridge._build_op(None, 2, True, "silu", None, False, tail_barrier=tail_barrier)
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    operands = (
+        x,
+        None,
+        None,
+        None,
+        None,
+        jnp.zeros((8, 4)),
+        jnp.zeros((1, 1), dtype=jnp.int32),
+    )
+    assert closures[0](*operands) is x
+    forwarded = v2_kernel.call_args.kwargs
+    if tail_barrier:
+        assert "tail_barrier" not in forwarded
+    else:
+        assert forwarded["tail_barrier"] is False
 
 
 def test_shared_expert_operands_reach_the_push_layer(monkeypatch):

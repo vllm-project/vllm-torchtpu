@@ -402,6 +402,7 @@ def fused_ep_moe_v2(
     routed_scaling_factor=1.0,
     token_replica_groups=None,
     logical_intermediate_size=None,
+    tail_barrier=True,
     stage="fused",
     routed=None,
     gather_positions=None,
@@ -503,6 +504,9 @@ def fused_ep_moe_v2(
     selected ids are mapped to slots before dispatch. Each token therefore
     gets the same experts and the same arithmetic, on whichever shard holds
     them. None is the identity: slot e holds expert e.
+
+    tail_barrier=False builds the kernel without its all-pairs barrier after
+    the transport drain (kernel.py's builder says when that is safe).
 
     expert_load [e_total] i32, replicated, is a routed-row accumulator: with
     it the layer returns (output, expert_load + this step's rows per physical
@@ -753,6 +757,7 @@ def fused_ep_moe_v2(
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
         **({"packed_tables": True} if use_plan_kernel else {}),
+        **({} if tail_barrier else {"tail_barrier": False}),
     )
 
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
@@ -1482,6 +1487,7 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        bool(tail_barrier),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),
