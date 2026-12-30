@@ -33,19 +33,6 @@ SUBLANE = 8
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 
 
-def _select_tile_n(num_tokens: int, *, cap: int, align_sublane: bool) -> int:
-    """Pick token tile size dividing ``num_tokens`` (at most ``cap``).
-
-    For 2D inputs, dim 0 is the sublane-tiled axis so multi-tile slicing
-    requires ``tile_n`` to be a multiple of ``SUBLANE`` (8). Callers fall back
-    to the 3D path when ``num_tokens > cap`` is not divisible by 8.
-    """
-    if align_sublane and num_tokens > cap:
-        assert num_tokens % SUBLANE == 0
-        return largest_divisor(num_tokens // SUBLANE, cap=cap // SUBLANE) * SUBLANE
-    return largest_divisor(num_tokens, cap=cap)
-
-
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
     """``out[b..., i] = operand[b..., indices[i]]`` over the last axis.
 
@@ -524,6 +511,7 @@ def qnorm_rope(
 
     num_tokens = x.shape[0]
     rotary_dim = cos_sin.shape[1]
+    tile_cap = 64
 
     if x.ndim == 2:
         if head_dim is None:
@@ -532,24 +520,24 @@ def qnorm_rope(
             raise ValueError(
                 f"channels {x.shape[1]} must be divisible by head_dim {head_dim}"
             )
-        # Fall back to the 3D path when num_tokens > 64 is not divisible by
-        # SUBLANE (8), so custom serving buckets never fail.
-        if num_tokens > 64 and num_tokens % SUBLANE != 0:
+        # Multi-tile 2D slicing tiles dim 0 on SUBLANE (8); fall back to 3D
+        # when unaligned so custom serving buckets never fail.
+        if num_tokens > tile_cap and num_tokens % SUBLANE != 0:
             logger.warning_once(
-                "qnorm_rope: 2D input has num_tokens=%d > 64 not divisible by "
+                "qnorm_rope: 2D input has num_tokens=%d > %d not divisible by "
                 "SUBLANE=%d; falling back to 3D reshape path.",
                 num_tokens,
+                tile_cap,
                 SUBLANE,
             )
             x = x.reshape(num_tokens, x.shape[1] // head_dim, head_dim)
-
-    tile_n = _select_tile_n(num_tokens, cap=64, align_sublane=(x.ndim == 2))
 
     if x.ndim == 3:
         if head_dim is not None and head_dim != x.shape[-1]:
             raise ValueError(
                 f"head_dim={head_dim} does not match 3D x.shape[-1]={x.shape[-1]}"
             )
+        tile_n = largest_divisor(num_tokens, cap=tile_cap)
         resolved_head_dim = int(x.shape[-1])
         rows_per_token = x.shape[1]
         in_block_shape: tuple[int, ...] = (tile_n, rows_per_token, resolved_head_dim)
@@ -558,6 +546,11 @@ def qnorm_rope(
         input_output_aliases = {0: 0}
     else:
         assert head_dim is not None
+        tile_n = (
+            largest_divisor(num_tokens // SUBLANE, cap=tile_cap // SUBLANE) * SUBLANE
+            if num_tokens > tile_cap
+            else num_tokens
+        )
         resolved_head_dim = head_dim
         rows_per_token = x.shape[1] // resolved_head_dim
         in_block_shape = (tile_n, x.shape[1])

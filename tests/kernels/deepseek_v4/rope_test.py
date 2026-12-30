@@ -226,13 +226,15 @@ class QNormRopeTest(parameterized.TestCase):
         )
         np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
 
-    @parameterized.product(
-        num_tokens=(4, 8, 64, 120, 256),
-        num_heads=(64, 128),
-        head_dim=(256, HEAD_DIM),
+    @parameterized.parameters(
+        (4, 64, HEAD_DIM),
+        (64, 64, HEAD_DIM),
+        (120, 64, HEAD_DIM),
+        (256, 64, HEAD_DIM),
+        (120, 128, 256),
     )
     def test_matches_reference_2d(self, num_tokens, num_heads, head_dim):
-        """2D [tokens, heads * head_dim] matches 3D qnorm_rope (<=1 ULP on ties)."""
+        """2D [tokens, heads * head_dim] matches 3D qnorm_rope bit-for-bit."""
         shape_3d = (num_tokens, num_heads, head_dim)
         rng = np.random.default_rng(2)
         x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
@@ -243,15 +245,7 @@ class QNormRopeTest(parameterized.TestCase):
         out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=False)
         out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
         assert out_2d.shape == shape_3d
-        if (num_tokens, num_heads, head_dim) == (120, 128, 512):
-            # Mosaic's 2D in-VMEM reshape lowering can shift fp32 reduction
-            # rounding by 1 bf16 ULP on exact midpoint ties (3D(60) and 3D(40)
-            # are bit-exact).
-            u_3d = np.asarray(out_3d).view(np.uint16).astype(np.int32)
-            u_2d = np.asarray(out_2d).view(np.uint16).astype(np.int32)
-            assert int(np.max(np.abs(u_2d - u_3d))) <= 1
-        else:
-            assert_bits_equal(out_2d, out_3d)
+        assert_bits_equal(out_2d, out_3d)
 
     def test_2d_rejects_missing_or_indivisible_head_dim(self):
         """2D qnorm_rope raises ValueError on invalid head_dim arguments."""

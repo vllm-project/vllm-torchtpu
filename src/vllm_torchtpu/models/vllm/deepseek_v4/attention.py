@@ -479,11 +479,7 @@ class VllmDeepseekV4MLAAttention(
 
         eps = float(self.mla_attn.eps)
         head_dim = int(self.mla_attn.head_dim)
-        n_local_heads = int(self.mla_attn.n_local_heads)
-        op_name = (
-            f"pallas::deepseek_v4_qnorm_rope_e{_name_float(eps)}"
-            f"_h{n_local_heads}_d{head_dim}"
-        )
+        op_name = f"pallas::deepseek_v4_qnorm_rope_e{_name_float(eps)}_d{head_dim}"
         op = _pallas_op_cache.get(op_name)
         if op is None:
             op = pallas.jax_op(
@@ -498,7 +494,7 @@ class VllmDeepseekV4MLAAttention(
 
             def _fake_qnorm_rope(q, _cos_sin):
                 return torch.empty(
-                    (q.shape[0], n_local_heads, head_dim),
+                    (q.shape[0], q.shape[1] // head_dim, head_dim),
                     dtype=q.dtype,
                     device=q.device,
                 )
