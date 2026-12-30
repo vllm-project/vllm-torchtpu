@@ -454,11 +454,12 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
     )
 
 
-@pytest.mark.parametrize("query_size", [6, 8])
-def test_resident_single_tile_key_reuse_matches_reference(query_size):
-    """Auto-detected resident 1-tile key reuse handles causal & non-monotonic groups."""
+@pytest.mark.parametrize("query_size,tiles", [(6, 1), (8, 1), (8, 8)])
+def test_resident_key_reuse_matches_reference(query_size, tiles):
+    """Auto-detected resident key reuse handles causal & non-monotonic groups."""
     _require_tpu_v7()
-    rng, page_size, max_model_len = np.random.default_rng(29), 256, 16384
+    rng, page_size = np.random.default_rng(29), 256
+    max_model_len = 16384 if tiles == 1 else tiles * 65536
     per_request = max_model_len // page_size
     counts = np.full(2, 4 * query_size, dtype=np.int32)
     # Req 0: causal prefill; Req 1: non-monotonic + hole + NaN tail.
@@ -468,6 +469,8 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
             for b in (300, 600, 12000, 15000, 10000, 300, 4200, 14000)
         ]
     ).astype(np.int32)
+    # Several tiles: these lengths end in tiles 0 to 3, all of them held at once.
+    lengths = lengths if tiles == 1 else 16 * lengths
     layout = PackedFP8Layout(per_request + 1, page_size=page_size)
     table = np.stack([rng.permutation(per_request) for _ in range(2)]).astype(np.int32)
     table[1, 5] = -1

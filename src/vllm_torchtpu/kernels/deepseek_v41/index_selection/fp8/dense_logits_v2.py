@@ -158,6 +158,8 @@ class _DenseKernel(common.DenseKernel):
         )
         self.valid_pages, self.row_shift = smem[3], row_shift
         self.tile_pages = self.key_tile // layout.page_size
+        # Several tiles can stay loaded only where sanitize_keys() leaves them be.
+        self.can_reside = self.tiles == 1 or not self.plan
         self.frag_parts = self.mxu_size // PAGE_RECORDS
         self.group_parts = _GROUP * self.frag_parts
         self.transfers = [(self.scores, self.out, self.write_sem)]
@@ -224,6 +226,26 @@ class _DenseKernel(common.DenseKernel):
         length = reduce(jnp.maximum, (n for _, n in self.rows(query)), jnp.int32(0))
         return jnp.minimum(length, self.score_cols)
 
+    def keys_fit(self):
+        """Whether every row's keys fit the K buffers at once."""
+        if self.tiles <= self.keys.shape[0]:
+            return True
+        longest, chunk = jnp.int32(0), 8
+        rows = self.out.shape[0]
+
+        def widest(first, count, longest):
+            lengths = (self.lengths[first + i] for i in range(count))
+            return reduce(jnp.maximum, lengths, longest)
+
+        longest = lax.fori_loop(
+            0,
+            rows // chunk,
+            lambda i, longest: widest(self.begin + i * chunk, chunk, longest),
+            longest,
+        )
+        longest = widest(self.begin + rows // chunk * chunk, rows % chunk, longest)
+        return longest <= self.keys.shape[0] * self.key_tile
+
     def run(self):
         zero = jnp.int32(0)
         query = self.next_query(common.QueryTile(self.begin, zero, zero))
@@ -240,8 +262,8 @@ class _DenseKernel(common.DenseKernel):
             self.sanitize_buf[0] = jnp.zeros(
                 self.sanitize_buf.shape[1:], self.sanitize_buf.dtype
             )
-        if self.tiles == 1:
-            self.resident = _detect_resident(
+        if self.can_reside:
+            self.resident = self.keys_fit() & _detect_resident(
                 self.query_bounds[0], self.lengths, self.begin, self.end, self.q_tile
             )
         self.copy_queries(query, 0)
@@ -268,7 +290,7 @@ class _QueryBlock(common.DenseQueryBlock):
     def key_slot(self, tile):
         k = self.k
         slot = (self.tile_base + tile) % k.keys.shape[0]
-        return jnp.where(k.resident, 0, slot) if k.tiles == 1 else slot
+        return jnp.where(k.resident, tile, slot) if k.can_reside else slot
 
     def prefetch_slot(self, tile):
         return (self.tile_base + tile + 2) % self.k.keys.shape[0]
@@ -317,10 +339,15 @@ class _QueryBlock(common.DenseQueryBlock):
         chunks = jnp.maximum(0, pages - first) // lanes
         lax.fori_loop(0, chunks, lambda i, _: load(first + i * lanes, lanes), None)
         lax.fori_loop(first + chunks * lanes, pages, lambda i, _: load(i, 1), None)
-        if self.k.tiles == 1:
-            pl.when(self.k.resident & (pages > first))(
-                partial(self.k.wait_keys, slot, pages - first)
-            )
+
+    def fresh_pages(self, tile):
+        """[first, end) pages of a resident tile that this group loads."""
+        pages = pl.cdiv(self.limits[0], self.k.layout.page_size)
+        first = tile * self.k.tile_pages
+        first, end = (
+            jnp.clip(n - first, 0, self.k.tile_pages) for n in (self.ready, pages)
+        )
+        return first, jnp.maximum(first, end)
 
     def key_rows(self, tile, part, field, count):
         """In a page of P parts, row field * P + part starts a strided field load."""
@@ -590,20 +617,16 @@ class _QueryBlock(common.DenseQueryBlock):
         self.live = self.live_keys(tile, self.limits[0])
         count = pl.cdiv(self.live, k.mxu_size)
         pages = pl.cdiv(self.live, k.layout.page_size)
-        if k.tiles == 1:
-
-            @pl.when(jnp.logical_not(k.resident))
-            def wait_streamed():
-                pl.when(tile + _TABLE_AHEAD < self.table_tiles)(
-                    partial(self.load_table, tile + _TABLE_AHEAD)
-                )
-                k.wait_keys(self.key_slot(tile), pages)
-
+        slot, more_tables = self.key_slot(tile), tile + _TABLE_AHEAD < self.table_tiles
+        if k.can_reside:
+            more_tables &= jnp.logical_not(k.resident)
+        pl.when(more_tables)(partial(self.load_table, tile + _TABLE_AHEAD))
+        if k.can_reside:
+            first, end = self.fresh_pages(tile)
+            landing = jnp.where(k.resident, end - first, pages)
+            pl.when(landing > 0)(partial(k.wait_keys, slot, landing))
         else:
-            pl.when(tile + _TABLE_AHEAD < self.table_tiles)(
-                partial(self.load_table, tile + _TABLE_AHEAD)
-            )
-            k.wait_keys(self.key_slot(tile), pages)
+            k.wait_keys(slot, pages)
         k.wait_slot(output, k.counts[output])
 
         first_invalid = jnp.maximum(
@@ -663,7 +686,7 @@ class _QueryBlock(common.DenseQueryBlock):
 
         active = (
             jnp.logical_not(k.resident) & (future < self.total_tiles)
-            if k.tiles == 1
+            if k.can_reside
             else future < self.total_tiles
         )
         # A coarse window issues as many pages as it scores: what is left of
@@ -690,7 +713,7 @@ class _QueryBlock(common.DenseQueryBlock):
         pl.when(active & jnp.logical_not(has_coarse))(partial(fetch, sent))
 
         coarse_branches = tuple(partial(emit, s, prefetch=True) for s in coarse_sizes)
-        if k.tiles == 1:
+        if k.can_reside:
             coarse_noprefetch = tuple(
                 partial(emit, s, prefetch=False) for s in coarse_sizes
             )
@@ -710,7 +733,7 @@ class _QueryBlock(common.DenseQueryBlock):
         )
         wait_spare = (
             jnp.logical_not(k.resident) & has_coarse & (spare > 0)
-            if k.tiles == 1
+            if k.can_reside
             else has_coarse & (spare > 0)
         )
 
@@ -742,7 +765,7 @@ class _QueryBlock(common.DenseQueryBlock):
         k.wait_padding(q_slot)
         scored = self.tile_count > 0
 
-        if k.tiles == 1:
+        if k.can_reside:
 
             def _prepare_resident():
                 pages = pl.cdiv(self.limits[0], k.layout.page_size)
@@ -750,10 +773,14 @@ class _QueryBlock(common.DenseQueryBlock):
 
                 @pl.when(need_load)
                 def load_resident():
-                    first_table = self.ready == 0
-                    pl.when(first_table)(partial(self.load_table, 0))
-                    pl.when(first_table)(partial(self.load_table, 0, wait=True))
-                    self.prefill(0, pages, self.ready, wait=False)
+                    tables = pl.cdiv(self.ready, k.tile_pages), self.tile_count
+                    pl.loop(*tables)(self.load_table)
+                    pl.loop(*tables)(partial(self.load_table, wait=True))
+
+                    @pl.loop(self.ready // k.tile_pages, self.tile_count)
+                    def load_tile(tile):
+                        first, end = self.fresh_pages(tile)
+                        self.prefill(tile, end, first, wait=False)
 
                 # Direct q=8 never mutates k.keys in sanitize_keys(), so loaded
                 # pages remain reusable across causal and non-monotonic groups.
@@ -820,7 +847,7 @@ class _QueryBlock(common.DenseQueryBlock):
 
         base = (
             jnp.where(k.resident, self.tile_base, self.tile_base + self.tile_count)
-            if k.tiles == 1
+            if k.can_reside
             else self.tile_base + self.tile_count
         )
         return *self.groups[1:], self.limits[1:], sent, self.step + 1, base, ready
@@ -850,8 +877,9 @@ def fp8_paged_mqa_logits(
     banks store keys and scales. Weights and optional query scales are FP32
     [T,32]; omitting q_scale skips scaling weights. Weighted BF16 products must
     be finite. query_start_loc delimits requests in block_table.
-    query_start/query_count select the output rows. Single-tile multi-group
-    requests automatically retain resident keys across query groups. With
+    query_start/query_count select the output rows. Multi-group requests whose
+    keys fit the K buffers (one tile, or all of them with 8-query tiles) load
+    them once for all their query groups. With
     visible_only, read only the first context_lens scores per row.
     block_maxima=b adds FP32 [rows, ceil(max_model_len/b)] maxima for
     power-of-two b dividing 128; read only blocks containing visible keys.
@@ -881,6 +909,8 @@ def fp8_paged_mqa_logits(
         if inner:
             plan.append((_INNER, inner, slice(0, inner)))
     direct = packed_shape and aligned and not plan and tile == slots
+    if direct:
+        config = replace(config, key_buffers=tuned.PACKED_FP8_DIRECT_KEY_BUFFERS)
     if config.key_buffers < 4:
         raise ValueError("Tiles t to t + 3 each need their own K buffer")
     if not (plan or direct):

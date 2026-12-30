@@ -68,8 +68,8 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
         non_causal=non_causal,
     )
     swa = random((97, page_size, 512)).at[0].set(0)
-    word_banks = (words[:113], words[113:]) if banked else words
-    scale_banks = (scales[:113], scales[113:]) if banked else scales
+    word_banks = (words[:112], words[112:]) if banked else words
+    scale_banks = (scales[:112], scales[112:]) if banked else scales
     swa_banks = (swa[:48], swa[48:]) if banked else swa
     angles = jnp.asarray(rng.standard_normal((tokens, 64)) * 0.1)
     rope = jnp.stack(

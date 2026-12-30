@@ -31,6 +31,9 @@ class PagedMQAConfig:
 
 # TPU v7, H32/D128, transposed packed FP8 pages.
 PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
+# K buffers of the 8-query prefill tile, as many as VMEM holds: requests of up to
+# that many key tiles (786K tokens at ratio 2) load their keys once per call.
+PACKED_FP8_DIRECT_KEY_BUFFERS = 6
 PACKED_FP8_PREPARED_MQA_CONFIG = PagedMQAConfig(2, 32768, 12, 6)
 # Query pairs per gathered-scorer iteration; they share one MXU issue window.
 PACKED_FP8_PREPARED_PAIRS = 2
