@@ -9,6 +9,7 @@ import pytest
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import (
     candidate_block_scores,
+    visible_block_scores,
 )
 
 BLOCK = 8
@@ -74,4 +75,25 @@ def test_candidate_block_scores_bitexact(rows, width, live):
     np.testing.assert_array_equal(
         np.where(visible, np.asarray(unfilled).view(np.int32), 0),
         np.where(visible, expected.astype(np.float32).view(np.int32), 0),
+    )
+
+
+@pytest.mark.parametrize("width", [1 << 20, 98816])
+def test_visible_block_scores_match_candidate_block_scores(width):
+    """The publish-from-maxima path equals the reduction over visible scores."""
+    rng = np.random.default_rng(width)
+    rows = 8
+    scores = rng.normal(size=(rows, width)).astype(np.float32)
+    lengths = np.array([0, 1, 7, 9, 65537, 154446, width - 3, width], np.int32)
+    blocks = -(-width // BLOCK)
+    padded = np.pad(scores, ((0, 0), (0, blocks * BLOCK - width)))
+    maxima = padded.reshape(rows, blocks, BLOCK).max(-1)
+    # Blocks at or past a row's length may hold anything.
+    maxima[np.arange(blocks)[None, :] * BLOCK >= lengths[:, None]] = np.nan
+    result = visible_block_scores(
+        jnp.asarray(maxima), jnp.asarray(lengths), block_size=BLOCK
+    )
+    np.testing.assert_array_equal(
+        np.asarray(result).view(np.int32),
+        _reference(scores, lengths).astype(np.float32).view(np.int32),
     )
