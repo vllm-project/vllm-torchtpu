@@ -116,6 +116,8 @@ EXCLUDED = {
         AuxOutputConfig(enable_return_routed_experts=True),
     ),
     "enforce_eager": lambda r: setattr(r.model_config, "enforce_eager", True),
+    "model adapter": lambda r: setattr(r, "model_adapter", object()),
+    "megakernel": lambda r: setattr(r, "_megakernel", object()),
 }
 
 
