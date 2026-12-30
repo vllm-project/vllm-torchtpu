@@ -1149,6 +1149,7 @@ def _attend_step(
     # Per half, a page row's position past its page's first block start
     # (`page_key_positions`): the same for every page.
     page_lane = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
+
     def mask_values(j):
         """Zeroes the value entries of the uncached keys of request ``j``
         in its page buffer, unless they are all in the last rows."""
