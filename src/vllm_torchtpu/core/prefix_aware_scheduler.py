@@ -15,11 +15,14 @@
 
 Promotes the waiting request with the fewest uncached prompt tokens within a
 lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
-decoders ahead of partial prefills, promotes in both waiting queues, memoises
+decoders ahead of partial prefills, promotes in each waiting queue, memoises
 prefix-cache lookups across steps and logs telemetry; see
 docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
 vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
-pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off.
+pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off. The
+promotion takes the place of vLLM's cache-aware reorder, so
+``--cache-aware-admission-window`` and ``--cache-aware-admission-threshold``
+have no effect with this scheduler.
 
 Cached means resident in HBM or, with ``--additional-config
 '{"paw_connector_warmth": true}'`` and a KV connector that implements
@@ -114,7 +117,9 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
-        kv_transfer_config = self.vllm_config.kv_transfer_config
+        # vLLM's VllmConfig always has the field; a config without it (an
+        # init test that replaces vLLM's __init__) is not a KV consumer.
+        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
         # The decode-leg levers run only on a KV consumer; kv_both is also a
         # producer and keeps the admission alone.
         self._is_kv_consumer = (
@@ -135,6 +140,9 @@ class PrefixAwareScheduler(AsyncScheduler):
             else None
         )
         self._paw_external_cache = {}
+        # vLLM calls _reorder_waiting_by_cached_prefix, which runs the
+        # promotion here, only while cache_aware_window is set.
+        self.cache_aware_window = self.WINDOW
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
@@ -255,8 +263,8 @@ class PrefixAwareScheduler(AsyncScheduler):
 
     def schedule(self, throttle_prefills: bool = False):
         if not self._is_kv_consumer:
-            # Off a decode leg: the warmest-first admission alone.
-            self._promote_warmest(self.kv_holding_waiting or self.waiting)
+            # The promotion runs inside vLLM's schedule(), from
+            # _reorder_waiting_by_cached_prefix.
             return super().schedule(throttle_prefills)
         # Decoders first (stable): a prefill ahead of a decoder can take the
         # step's token budget, and FCFS preemption then takes a prefill first.
@@ -271,9 +279,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         if getattr(self, "_memo_xstep", False):
             self._memo_trim_log()
         try:
-            # Warmest-first promotion, once per step, before vLLM's waiting
-            # scan (vLLM's own reorder runs only with cache_aware_window set).
-            self._select_waiting_queue_for_scheduling()
+            # The promotion runs inside vLLM's schedule(), from
+            # _reorder_waiting_by_cached_prefix.
             out = super().schedule(throttle_prefills)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
             self._record_step_telemetry(out, waiting_at_start, stop)
@@ -304,6 +311,23 @@ class PrefixAwareScheduler(AsyncScheduler):
             return out
         finally:
             self._step_wait_event = None
+
+    def _reorder_waiting_by_cached_prefix(self) -> None:
+        """Runs the warmest-first promotion in place of vLLM's cache-aware
+        reorder. vLLM's schedule() calls this once per step, after
+        ``kv_cache_manager.new_step_starts()`` and the running requests and
+        before its waiting scan, so the promotion reads the prefix cache as
+        the scan's own lookups do: blocks hashed in the previous step count
+        as cached. vLLM does not call it on a step that preempted a request
+        or while all requests are paused (no waiting request is admitted on
+        either), nor on a step that defers prefills (DP prefill balancing or
+        ``prefill_schedule_interval`` > 1).
+        """
+        if not self._is_kv_consumer:
+            # Off a decode leg: the warmest-first admission alone.
+            self._promote_warmest(self.kv_holding_waiting or self.waiting)
+            return
+        self._select_waiting_queue_for_scheduling()
 
     def _waiting_loop_stop_reason(self, out, waiting_at_start: int) -> str:
         """Names what ended vLLM's waiting loop on this step: ``align0`` (a
@@ -486,13 +510,15 @@ class PrefixAwareScheduler(AsyncScheduler):
         return (tier, cold_tokens, request.arrival_time), warmth
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        """Promotes the warmest request of ``kv_holding_waiting`` and of
-        ``waiting``; returns the queue vLLM's scan reads first.
+        """Promotes the warmest request of ``kv_holding_waiting``, of
+        ``waiting`` and of ``async_kv_waiting`` (vLLM's
+        ``--max-num-inflight-kv-loads``, which vLLM also reads while no
+        running slot is free); returns ``kv_holding_waiting`` if it holds a
+        request, else ``waiting``.
         """
-        if self.kv_holding_waiting:
-            self._promote_warmest(self.kv_holding_waiting)
-        if self.waiting:
-            self._promote_warmest(self.waiting)
+        for queue in (self.kv_holding_waiting, self.waiting, self.async_kv_waiting):
+            if queue:
+                self._promote_warmest(queue)
         return self.kv_holding_waiting or self.waiting
 
     def _promote_warmest(self, queue: RequestQueue) -> None:

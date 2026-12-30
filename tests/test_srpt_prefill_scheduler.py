@@ -266,9 +266,9 @@ def test_failed_hold_backs_off_exponentially_per_target(shared_model_config):
 def test_a_decode_leg_runs_the_queue_selection_once_per_step(
     shared_model_config, monkeypatch
 ):
-    """vLLM 0.34's Scheduler.schedule has no waiting-queue selection hook of
-    its own, so on a decode leg the warmest-first promotion runs once per
-    step, from PrefixAwareScheduler.schedule."""
+    """vLLM 0.34's Scheduler.schedule calls _reorder_waiting_by_cached_prefix
+    once per step, and PrefixAwareScheduler runs its warmest-first promotion
+    there, so on a decode leg the queue selection runs once per step."""
     scheduler, hasher = _build_real_scheduler(
         shared_model_config, scheduler_cls=PrefixAwareScheduler
     )
