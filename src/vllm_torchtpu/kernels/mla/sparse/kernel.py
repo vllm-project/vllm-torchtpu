@@ -199,6 +199,7 @@ def prepare_capped_window_indices(
     total_num_pages: int,
     block_tokens: int | None = None,
     dead_atom_rows: int = 0,
+    num_live_tokens: jax.Array | None = None,
 ) -> jax.Array:
     """Launches the TPU kernel to translate logical slots to physical rows.
 
@@ -221,6 +222,8 @@ def prepare_capped_window_indices(
         dead_atom_rows: If nonzero (one window only), runs of this many slots
           wholly at or past a token's live-slot count are written as -1, which
           the NoPE ring gather skips (`skip_dead_atoms`).
+        num_live_tokens: If given (one chunk only), only the token tiles
+          holding rows below it are translated; later rows are left unwritten.
 
     Returns:
         Array of shape [num_chunks * num_windows * chunk_size, topk_cap]
@@ -247,6 +250,13 @@ def prepare_capped_window_indices(
         )
     num_chunks = num_tokens // chunk_size
     blocks_per_chunk = chunk_size // block_tokens
+    grid_blocks = blocks_per_chunk
+    if num_live_tokens is not None:
+        if num_chunks != 1:
+            raise ValueError("num_live_tokens needs a single chunk")
+        grid_blocks = jnp.clip(
+            (num_live_tokens + block_tokens - 1) // block_tokens, 0, blocks_per_chunk
+        )
     max_num_seqs = cu_q_lens.shape[0] - 1
     pages_per_seq = page_indices.shape[0] // max_num_seqs
 
@@ -299,7 +309,7 @@ def prepare_capped_window_indices(
                 (block_tokens, topk_cap),
                 lambda w, c, tb, lw: ((c * num_windows + w) * blocks_per_chunk + tb, 0),
             ),
-            grid=(live_windows, num_chunks, blocks_per_chunk),
+            grid=(live_windows, num_chunks, grid_blocks),
         ),
         out_shape=jax.ShapeDtypeStruct(
             (num_chunks * num_windows * chunk_size, topk_cap), jnp.int32
@@ -1384,6 +1394,9 @@ def sparse_ragged_paged_attention(
     window_indices_all = None
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
     dead_atom_rows = 0
+    dense_plan = None
+    num_live_tokens = None
+    token_end = cu_q_lens[distribution[2]]
     if window_prep:
         assert topk_cap is not None
         chunk_window_rows = topk // topk_cap * uniform_chunk
@@ -1414,6 +1427,36 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
         )
     else:
+        if (
+            causal_dense_rows
+            and nope_only
+            and page_indices is not None
+            and not return_lse
+            and causal_dense.supports_page_size(page_size)
+            # Whole chunks, with one attention batch to align dense rows to.
+            and q.shape[0] % gather_and_attention_chunk_size == 0
+        ):
+            dense_plan = causal_dense.plan_dense_rows(
+                topk_indices,
+                jnp.sum(topk_indices != -1, axis=-1),
+                cu_q_lens,
+                token_end,
+                chunk_size=gather_and_attention_chunk_size,
+                row_align=_chunk_kernel_batch_size(
+                    min(gather_and_attention_chunk_size, q.shape[0]),
+                    attention_kernel_batch_size,
+                    small_chunk_tokens,
+                    small_chunk_batch_size,
+                )[1],
+                max_keys=masked_dense_max_keys,
+            )
+            # The gather reads rows below each chunk's first dense row only.
+            chunk_start = jnp.arange(dense_plan[0].shape[0]) * (
+                gather_and_attention_chunk_size
+            )
+            num_live_tokens = jnp.max(
+                jnp.where(dense_plan[0] > chunk_start, dense_plan[0], 0)
+            )
         nope_ring = (
             skip_dead_gather_atoms
             and nope_only
@@ -1430,34 +1473,10 @@ def sparse_ragged_paged_attention(
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
             dead_atom_rows=dead_atom_rows,
+            num_live_tokens=num_live_tokens,
         )
 
-    token_end = cu_q_lens[distribution[2]]
-    dense_plan = None
-    if (
-        causal_dense_rows
-        and nope_only
-        and physical_indices is not None
-        and page_indices is not None
-        and not return_lse
-        and causal_dense.supports_page_size(page_size)
-        # Every chunk is whole, with one attention batch to align dense rows to.
-        and q.shape[0] % gather_and_attention_chunk_size == 0
-    ):
-        dense_plan = causal_dense.plan_dense_rows(
-            topk_indices,
-            kv_lens,
-            cu_q_lens,
-            token_end,
-            chunk_size=gather_and_attention_chunk_size,
-            row_align=_chunk_kernel_batch_size(
-                min(gather_and_attention_chunk_size, q.shape[0]),
-                attention_kernel_batch_size,
-                small_chunk_tokens,
-                small_chunk_batch_size,
-            )[1],
-            max_keys=masked_dense_max_keys,
-        )
+    if dense_plan is not None:
         dense_bitmap = (
             causal_dense.selection_bitmap(
                 topk_indices,
@@ -1567,6 +1586,7 @@ def prepare_gather_indices(
     total_num_pages: int,
     block_tokens: int | None = None,
     dead_atom_rows: int = 0,
+    num_live_tokens: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
@@ -1575,7 +1595,8 @@ def prepare_gather_indices(
     `prepare_capped_window_indices` (page lookup, offsets and the `-1` scatter
     in one kernel), in token tiles of `block_tokens` (default: the largest of
     `PREPARE_GATHER_BLOCK_TOKENS` dividing the token count), with its
-    `dead_atom_rows` marking.
+    `dead_atom_rows` marking and, given `num_live_tokens`, rows from it on
+    left unwritten.
     """
     num_tokens, topk = topk_indices.shape
     # TODO: skip gather for padding tokens in topk_indices.
@@ -1611,10 +1632,11 @@ def prepare_gather_indices(
             total_num_pages=total_num_pages,
             block_tokens=block_tokens,
             dead_atom_rows=dead_atom_rows,
+            num_live_tokens=num_live_tokens,
         )[:num_tokens]
     else:
-        if dead_atom_rows:
-            raise ValueError("dead_atom_rows needs a page table")
+        if dead_atom_rows or num_live_tokens is not None:
+            raise ValueError("dead_atom_rows and num_live_tokens need a page table")
         is_padding = topk_indices == -1
         flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
             num_tokens, topk
