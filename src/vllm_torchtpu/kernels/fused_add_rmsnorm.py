@@ -475,7 +475,7 @@ def _fetch_part_tile(parts, x_buf, x_sem):
         for k, part in enumerate(parts):
 
             @pl.when(tile // per_part == k)
-            def _():
+            def _(*, part=part):
                 pltpu.make_async_copy(
                     part.at[pl.ds(row, block_rows)], x_buf.at[slot], x_sem.at[slot]
                 ).start()
