@@ -86,6 +86,8 @@ _ROW_TILE = 16
 # Pieces per ring block. 8 needs 2 * 2 * 7 * 8 receive and 2 * 7 * 8 load
 # semaphores at 8 devices, a count the kernel compiled with on a v6e-8.
 _MAX_RING_PIECES = 8
+# Row chunks `ring_chunks` tries at most. The kernel unrolls one ring pass per
+# chunk, so this bounds its size.
 _MAX_RING_CHUNKS = 16
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
@@ -100,16 +102,21 @@ def _vmem_limit(interpret: bool) -> int | None:
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2
 
 
-def ring_vmem_budget() -> int:
-    """VMEM for the ring's buffers (2.75 times the rows reduced at once): 3/8
-    of the chip's, which is 3/4 of the kernels' limit (`_vmem_limit`) and
-    48 MiB on a v6e. A host with no TPU (the interpreter, a CPU test) plans
-    with a v6e's VMEM."""
+def chip_vmem_bytes() -> int:
+    """The chip's VMEM bytes. A host with no TPU (the interpreter, a CPU
+    test) plans with a v6e's."""
     if pltpu.is_tpu_device():
         info = pltpu.get_tpu_info()
     else:
         info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
-    return info.vmem_capacity_bytes * 3 // 8
+    return info.vmem_capacity_bytes
+
+
+def ring_vmem_budget() -> int:
+    """VMEM for the ring's buffers (2.75 times the rows reduced at once): 3/8
+    of the chip's (`chip_vmem_bytes`), which is 3/4 of the kernels' limit
+    (`_vmem_limit`) and 48 MiB on a v6e."""
+    return chip_vmem_bytes() * 3 // 8
 
 
 def _cost_estimate(x: jax.Array, n: int, *, oneshot: bool) -> pl.CostEstimate:
@@ -140,7 +147,11 @@ def two_shot_split(rows: int, cols: int, n: int) -> tuple[int, int] | None:
     col_splits = n
     while col_splits >= 1:
         row_splits = n // col_splits
-        if cols % (col_splits * _LANES) == 0 and rows % (row_splits * _ROW_TILE) == 0:
+        if (
+            n % col_splits == 0
+            and cols % (col_splits * _LANES) == 0
+            and rows % (row_splits * _ROW_TILE) == 0
+        ):
             return row_splits, col_splits
         col_splits //= 2
     return None
@@ -451,7 +462,11 @@ def ring_layout(rows: int, cols: int, n: int) -> tuple[int, ...] | None:
     col_splits = 2 * n
     while col_splits >= 1:
         row_splits = 2 * n // col_splits
-        if cols % (col_splits * _LANES) == 0 and rows % (row_splits * _ROW_TILE) == 0:
+        if (
+            2 * n % col_splits == 0
+            and cols % (col_splits * _LANES) == 0
+            and rows % (row_splits * _ROW_TILE) == 0
+        ):
             break
         col_splits //= 2
     else:
@@ -494,6 +509,12 @@ def ring_row_blocks(device: jax.Array, ring: tuple[int, ...]) -> tuple[Any, Any]
     return lax.rem(pos + 1, n), n + lax.rem(pos + n - 1, n)
 
 
+def ring_buffer_bytes(rows: int, cols: int, n: int, itemsize: int) -> float:
+    """VMEM for one ring pass over `[rows, cols]`: the rows it reduces and
+    its receive and sum buffers, each `(n - 1) / n` of them."""
+    return rows * cols * itemsize * (1 + 2 * (n - 1) / n)
+
+
 def ring_chunks(
     rows: int, cols: int, n: int, itemsize: int, budget: int | None = None
 ) -> int | None:
@@ -506,7 +527,7 @@ def ring_chunks(
     while chunks <= _MAX_RING_CHUNKS:
         if rows % chunks == 0:
             part = rows // chunks
-            buffers = part * cols * itemsize * (1 + 2 * (n - 1) / n)
+            buffers = ring_buffer_bytes(part, cols, n, itemsize)
             if buffers <= budget and ring_layout(part, cols, n) is not None:
                 return chunks
         chunks *= 2
@@ -852,17 +873,24 @@ def _ring_rows_call(
     if layout is None:
         raise ValueError(f"ring cannot split {rows} rows {2 * n} ways")
     _, _, piece_h, piece_w, pieces = layout
+    sends = (n - 1) / n
     if phase == "scatter":
+        # The whole input sits in VMEM with the receive and sum buffers.
+        need = ring_buffer_bytes(rows, cols, n, x.dtype.itemsize)
+        if need > ring_vmem_budget():
+            raise ValueError(
+                f"ring reduce-scatter of {x.shape} {x.dtype} needs "
+                f"{need / 2**20:.1f} MiB of VMEM, over the ring's "
+                f"{ring_vmem_budget() / 2**20:.0f} MiB (`ring_vmem_budget`)"
+            )
         out_rows = rows // n
         scratch = [
             pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
             pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
         ]
-        sends = (n - 1) / n
     else:
         out_rows = rows
         scratch = []
-        sends = (n - 1) / n
     whole = jax.ShapeDtypeStruct((rows, cols), x.dtype)
     kernel: Callable[..., None] = _ring_kernel
     params: dict[str, Any] = {"phase": phase}
@@ -875,10 +903,22 @@ def _ring_rows_call(
     ]
     remote_bytes = sends * nbytes(whole)
     if rider is not None:
-        if phase != "gather" or rider.shape[0] != x.shape[0]:
-            raise ValueError("only the gather carries a rider, of the same rows")
+        if phase != "gather" or rider.ndim != 2 or rider.shape[0] != x.shape[0]:
+            raise ValueError(
+                "only the gather carries a rider, [rows, C] of the same rows: "
+                f"got {rider.shape} for {x.shape}"
+            )
         if rider.shape[1] % _LANES:
             raise ValueError(f"rider width {rider.shape[1]} is not lane aligned")
+        # A rider block's DMAs need whole tiles of its dtype: 8 rows of 32
+        # bits, 32 of 8 bits. An int8 rider in 16-row blocks halted a v6e
+        # core on a DMA bounds check.
+        tile = 256 // jax.dtypes.itemsize_bits(rider.dtype)
+        if (rows // (2 * n)) % tile:
+            raise ValueError(
+                f"rider {rider.dtype} blocks of {rows // (2 * n)} rows are not "
+                f"whole tiles of {tile} rows"
+            )
         kernel, params = _ring_gather_rider_kernel, {}
         inputs.append(rider)
         out_shape.append(jax.ShapeDtypeStruct((rows, rider.shape[1]), rider.dtype))
@@ -1047,6 +1087,30 @@ def _produce_scatter_kernel(
                 remote(recv_d, recv_d, d, s, k).wait_send()
 
 
+def produce_scatter_vmem_bytes(
+    operands: Sequence[jax.Array],
+    in_specs: Sequence[Any],
+    out: jax.ShapeDtypeStruct,
+    n: int,
+    group: int,
+    scratch_shapes: Sequence[Any] = (),
+) -> int:
+    """VMEM that `produce_reduce_scatter_ring_shard` allocates: the operands
+    `in_specs` place in VMEM, the caller's VMEM scratch, the two production
+    buffers of `group` steps' blocks, and the receive and sum buffers."""
+
+    def in_vmem(x: Any) -> bool:
+        return getattr(x, "memory_space", None) == pltpu.VMEM
+
+    placed = sum(
+        nbytes(a) for a, spec in zip(operands, in_specs, strict=True) if in_vmem(spec)
+    )
+    scratch = sum(nbytes(s) for s in scratch_shapes if in_vmem(s))
+    rows, cols = out.shape
+    blocks = (2 * group + 2 * (n - 1)) * rows // n
+    return placed + scratch + nbytes(jax.ShapeDtypeStruct((blocks, cols), out.dtype))
+
+
 def produce_reduce_scatter_ring_shard(
     load: Callable[..., None],
     prepare: Callable[..., None],
@@ -1084,7 +1148,9 @@ def produce_reduce_scatter_ring_shard(
     blocks, which ran faster on a v6e's MXU (measured), and with `group` 2
     every step holds one part. `in_specs` places the operands;
     `cost_estimate` counts the computation with its operands. Needs
-    `ring_rows_layout(T, D, n)` and `group` dividing `n`.
+    `ring_rows_layout(T, D, n)` and `group` dividing `n`. Raises ValueError
+    when its VMEM (`produce_scatter_vmem_bytes`) is over
+    `vmem_limit_bytes`, by default half the chip's.
     """
     n = num_devices
     assert sorted(ring) == list(range(n)), ring
@@ -1096,6 +1162,14 @@ def produce_reduce_scatter_ring_shard(
     _, _, piece_h, piece_w, pieces = layout
     ring_buffer = pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), out.dtype)
     limit = None if interpret else vmem_limit_bytes
+    cap = chip_vmem_bytes() // 2 if vmem_limit_bytes is None else vmem_limit_bytes
+    need = produce_scatter_vmem_bytes(operands, in_specs, out, n, group, scratch_shapes)
+    if need > cap:
+        raise ValueError(
+            f"{name}: ring reduce-scatter producing {out.shape} with group "
+            f"{group} needs {need / 2**20:.1f} MiB of VMEM, over its "
+            f"{cap / 2**20:.0f} MiB limit"
+        )
     return pl.pallas_call(
         functools.partial(
             _produce_scatter_kernel,
@@ -1154,8 +1228,9 @@ def all_gather_ring_shard(
 ) -> Any:
     """Inside `shard_map`: the inverse of `reduce_scatter_ring_shard`'s
     split. `x` `[T / n, D]` holds this device's two row blocks; returns the
-    `[T, D]` tensor of every device's blocks in place. With `rider`, a
-    `[T / n, C]` tensor of the same rows (`C` lane aligned, any dtype), the
+    `[T, D]` tensor of every device's blocks in place. With `rider`, a 2D
+    `[T / n, C]` tensor of the same rows (`C` lane aligned, its `T / (2n)`
+    row blocks whole tiles of its dtype), the
     same ring steps gather it too, and both come back as a pair."""
     return _ring_rows_call(
         x,
@@ -1199,7 +1274,7 @@ def take_ring_rows(
     A kernel: the device's mesh index is a kernel value (with the pinned
     `libtpu` on a v6e-8, XLA didn't partition a program with a
     `partition-id` outside a kernel)."""
-    assert len(ring) == num_devices
+    assert sorted(ring) == list(range(num_devices)), ring
     rows = x.shape[0]
     assert rows % (2 * num_devices) == 0, rows
     height = rows // (2 * num_devices)

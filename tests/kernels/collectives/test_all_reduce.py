@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Pallas all-reduce on 8 interpreted CPU devices.
-
-The check runs in a subprocess: the CPU device count is fixed when JAX
-starts, and the rest of the session expects one CPU device.
+"""The Pallas collectives: their checks (`collective_checks.py`) on 8
+interpreted CPU devices and on 8 TPU chips, their split helpers, VMEM
+admission and cost estimates.
 """
 
 import functools
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -26,314 +26,30 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
-from jax.sharding import PartitionSpec as P
-
-from tests.utils.cost_estimates import kernel_cost_estimates
-from vllm_torchtpu.kernels.collectives import all_reduce
-
-_CHECK = """
-import functools
-import jax
-import jax.numpy as jnp
-import numpy as np
-from jax.sharding import Mesh, PartitionSpec as P
-
-from vllm_torchtpu.kernels.collectives import all_reduce
-
-n = 8
-mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
-# Two-shot splits: 8 column slices, a 2 x 4 grid ([64, 1536] and
-# [128, 512]) and a 4 x 2 grid ([128, 256]).
-cases = (
-    (True, 16, 2048),
-    (False, 16, 2048),
-    (False, 64, 1536),
-    (False, 128, 512),
-    (False, 128, 256),
-)
-assert [all_reduce.two_shot_split(r, c, n) for _, r, c in cases[1:]] == [
-    (1, 8),
-    (2, 4),
-    (2, 4),
-    (4, 2),
-]
-for oneshot, rows, cols in cases:
-    x = jax.random.normal(jax.random.key(cols), (n * rows, cols), jnp.float32)
-    x = x.astype(jnp.bfloat16)
-    total = x.astype(jnp.float32).reshape(n, rows, cols).sum(0)
-    want = np.asarray(total.astype(jnp.bfloat16).astype(jnp.float32))
-    kernel = functools.partial(
-        all_reduce.all_reduce_shard,
-        axis_name="x",
-        num_devices=n,
-        oneshot=oneshot,
-        collective_id=0,
-        interpret=True,
-    )
-    run = jax.jit(
-        jax.shard_map(
-            kernel,
-            mesh=mesh,
-            in_specs=P("x"),
-            out_specs=P("x"),
-            check_vma=False,
-        )
-    )
-    got = np.asarray(run(x).astype(jnp.float32)).reshape(n, rows, cols)
-    for device in range(n):
-        np.testing.assert_array_equal(got[device], want)
-
-# The fused matmul: each device's product rounded as `dense_matmul` rounds
-# it with an addend, then summed as the two-shot sums.
-nt = (((1,), (1,)), ((), ()))
-for rows, k, cols in ((16, 256, 2048), (64, 128, 1536)):
-    x = jax.random.normal(jax.random.key(1), (n, rows, k), jnp.float32)
-    w = jax.random.normal(jax.random.key(2), (cols, k), jnp.float32) / 16
-    addend = jax.random.normal(jax.random.key(3), (n, rows, cols), jnp.float32)
-    x, w, addend = (a.astype(jnp.bfloat16) for a in (x, w, addend))
-    total = 0
-    for device in range(n):
-        product = jax.lax.dot_general(
-            x[device], w, nt, preferred_element_type=jnp.float32
-        ).astype(jnp.bfloat16)
-        each = product.astype(jnp.float32) + addend[device].astype(jnp.float32)
-        total = total + each.astype(jnp.bfloat16).astype(jnp.float32)
-    want = np.asarray(total.astype(jnp.bfloat16).astype(jnp.float32))
-    kernel = functools.partial(
-        all_reduce.matmul_all_reduce_shard,
-        axis_name="x",
-        num_devices=n,
-        collective_id=0,
-        interpret=True,
-    )
-    run = jax.jit(
-        jax.shard_map(
-            kernel,
-            mesh=mesh,
-            in_specs=(P("x"), P(), P("x")),
-            out_specs=P("x"),
-            check_vma=False,
-        )
-    )
-    got = run(x.reshape(n * rows, k), w, addend.reshape(n * rows, cols))
-    got = np.asarray(got.astype(jnp.float32)).reshape(n, rows, cols)
-    for device in range(n):
-        np.testing.assert_array_equal(got[device], want)
-
-# The ring in the link order of a 2 x 4 grid of devices (not mesh order).
-# Its layouts: [32, 2048] in 16 column blocks of 2 row pieces, [32, 8192] in
-# 16 column blocks of 4 column pieces, [64, 1536] in 4 x 4 blocks and
-# [256, 384] in 16 row blocks, unsplit.
-# With a 400 KiB VMEM budget, [64, 2048] is reduced in 2 row chunks and
-# [64, 4096] in 4, one ring pass each.
-ring = (0, 2, 4, 6, 7, 5, 3, 1)
-budget = all_reduce.ring_vmem_budget()
-small = 400 * 1024
-ring_cases = (
-    (32, 2048, budget),
-    (32, 8192, budget),
-    (64, 1536, budget),
-    (256, 384, budget),
-    (64, 2048, small),
-    (64, 4096, small),
-)
-assert [all_reduce.ring_layout(r, c, n) for r, c, _ in ring_cases[:4]] == [
-    (1, 16, 16, 128, 2),
-    (1, 16, 32, 128, 4),
-    (4, 4, 16, 384, 1),
-    (16, 1, 16, 384, 1),
-]
-chunks = [all_reduce.ring_chunks(r, c, n, 2, b) for r, c, b in ring_cases]
-assert chunks == [1, 1, 1, 1, 2, 4], chunks
-for rows, cols, vmem_budget in ring_cases:
-    x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
-    x = x.astype(jnp.bfloat16)
-    want = np.asarray(x.astype(jnp.float32).reshape(n, rows, cols).sum(0))
-    kernel = functools.partial(
-        all_reduce.all_reduce_ring_shard,
-        axis_name="x",
-        num_devices=n,
-        ring=ring,
-        collective_id=0,
-        vmem_budget=vmem_budget,
-        interpret=True,
-    )
-    run = jax.jit(
-        jax.shard_map(
-            kernel, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
-        )
-    )
-    got = np.asarray(run(x).astype(jnp.float32)).reshape(n, rows, cols)
-    for device in range(n):
-        np.testing.assert_array_equal(got[device], got[0])
-    # Rounded to bf16 at each of the 7 hops, as XLA's ring all-reduce is.
-    np.testing.assert_allclose(got[0], want, rtol=0, atol=0.02 * np.abs(want).max())
-"""
-
-
-_CHECK_ROWS = """
-import functools
-import jax
-import jax.numpy as jnp
-import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import Mesh, PartitionSpec as P
+from jax.sharding import AbstractDevice, AbstractMesh, Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
+from tests.kernels.collectives import collective_checks
+from tests.utils.cost_estimates import kernel_cost_estimates
+from vllm_torchtpu.kernels import dense_matmul
 from vllm_torchtpu.kernels.collectives import all_reduce
 
-n = 8
-mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
-ring = (0, 2, 4, 6, 7, 5, 3, 1)
-# Row blocks of 16 rows unsplit, of 32 rows in 8 column pieces and of 64
-# rows in 4 row pieces.
-cases = ((256, 384), (512, 1024), (1024, 256))
-assert [all_reduce.ring_rows_layout(r, c, n) for r, c in cases] == [
-    (16, 1, 16, 384, 1),
-    (16, 1, 32, 128, 8),
-    (16, 1, 16, 256, 4),
-]
-assert all_reduce.ring_rows_layout(128, 384, n) is None
+_CHECKS = pathlib.Path(__file__).with_name("collective_checks.py")
 
 
-def shard(kernel, **kw):
-    fn = functools.partial(kernel, axis_name="x", num_devices=n, ring=ring, **kw)
-    return jax.jit(
-        jax.shard_map(fn, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False)
-    )
-
-
-scatter = shard(all_reduce.reduce_scatter_ring_shard, collective_id=0, interpret=True)
-gather = shard(all_reduce.all_gather_ring_shard, collective_id=1, interpret=True)
-take = shard(all_reduce.take_ring_rows, interpret=True)
-
-
-def gather_rider(x, rider):
-    return all_reduce.all_gather_ring_shard(
-        x, "x", n, ring=ring, collective_id=2, interpret=True, rider=rider
-    )
-
-
-pair = jax.jit(
-    jax.shard_map(
-        gather_rider,
-        mesh=mesh,
-        in_specs=(P("x"), P("x")),
-        out_specs=(P("x"), P("x")),
-        check_vma=False,
-    )
-)
-for rows, cols in cases:
-    x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
-    x = x.astype(jnp.bfloat16)
-    want = np.asarray(x.astype(jnp.float32).reshape(n, rows, cols).sum(0))
-    height = rows // (2 * n)
-    parts = np.asarray(scatter(x).astype(jnp.float32)).reshape(n, 2 * height, cols)
-    whole = gather(scatter(x))
-    gathered = np.asarray(whole.astype(jnp.float32)).reshape(n, rows, cols)
-    taken = np.asarray(take(whole).astype(jnp.float32)).reshape(n, 2 * height, cols)
-    for device in range(n):
-        pos = ring.index(device)
-        blocks = ((pos + 1) % n, n + (pos - 1) % n)
-        mine = np.concatenate([want[b * height : (b + 1) * height] for b in blocks])
-        # Rounded to bf16 at each of the 7 hops.
-        np.testing.assert_allclose(
-            parts[device], mine, rtol=0, atol=0.02 * np.abs(want).max()
-        )
-        np.testing.assert_array_equal(gathered[device], gathered[0])
-        for i, b in enumerate(blocks):
-            np.testing.assert_array_equal(
-                gathered[device][b * height : (b + 1) * height],
-                parts[device][i * height : (i + 1) * height],
-            )
-        np.testing.assert_array_equal(taken[device], parts[device])
-    # A rider of the same rows (int32 bits) rides the gather's ring steps.
-    rider = jax.random.randint(
-        jax.random.key(cols), (rows, 128), -(2**31), 2**31 - 1, jnp.int32
-    )
-    with_rider, gathered_rider = pair(scatter(x), rider)
-    np.testing.assert_array_equal(np.asarray(with_rider), np.asarray(whole))
-    gathered_rider = np.asarray(gathered_rider).reshape(n, rows, 128)
-    local = np.asarray(rider).reshape(n, 2 * height, 128)
-    for device in range(n):
-        pos = ring.index(device)
-        for i, b in enumerate(((pos + 1) % n, n + (pos - 1) % n)):
-            mine = local[device][i * height : (i + 1) * height]
-            for viewer in range(n):
-                np.testing.assert_array_equal(
-                    gathered_rider[viewer][b * height : (b + 1) * height], mine
-                )
-
-
-# The reduce-scatter of 2 * x, computed in the ring's kernel two row blocks
-# at a time from x in HBM.
-def doubled_scatter(x):
-    rows, cols = x.shape
-    block = rows // (2 * n)
-
-    def copies(x_hbm, buf0, buf1, sems, starts, slot):
-        for i, start in enumerate(starts):
-            yield pltpu.make_async_copy(
-                x_hbm.at[pl.ds(start, block)],
-                (buf0, buf1)[slot].at[pl.ds(i * block, block)],
-                sems.at[slot, i],
-            )
-
-    def load(*refs, starts, slot):
-        for copy in copies(*refs, starts, slot):
-            copy.start()
-
-    def prepare(*refs, starts, slot):
-        for copy in copies(*refs, starts, slot):
-            copy.wait()
-
-    def finish(*refs, slot, out):
-        rows_in = (refs[1], refs[2])[slot][...].astype(jnp.float32)
-        out[...] = (2 * rows_in).astype(out.dtype)
-
-    return all_reduce.produce_reduce_scatter_ring_shard(
-        load,
-        prepare,
-        finish,
-        (x,),
-        (pl.BlockSpec(memory_space=pltpu.HBM),),
-        jax.ShapeDtypeStruct(x.shape, x.dtype),
-        axis_name="x",
-        num_devices=n,
-        ring=ring,
-        collective_id=3,
-        cost_estimate=pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=0),
-        name="doubled_scatter",
-        scratch_shapes=[pltpu.VMEM((2 * block, cols), x.dtype)] * 2
-        + [pltpu.SemaphoreType.DMA((2, 2))],
-        interpret=True,
-    )
-
-
-produced = jax.jit(
-    jax.shard_map(
-        doubled_scatter, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
-    )
-)
-for rows, cols in cases:
-    x = jax.random.normal(jax.random.key(rows + 1), (n * rows, cols), jnp.float32)
-    x = x.astype(jnp.bfloat16)
-    np.testing.assert_array_equal(
-        np.asarray(produced(x).astype(jnp.float32)),
-        np.asarray(scatter(2 * x).astype(jnp.float32)),
-    )
-"""
-
-
-def _run_on_cpu_devices(script: str) -> None:
+def _run_on_cpu_devices(check: str) -> None:
+    """`collective_checks.py CHECK` on 8 interpreted CPU devices, in a
+    subprocess: the CPU device count is fixed when JAX starts, and the rest
+    of the session expects one CPU device."""
     env = {
         **os.environ,
         "JAX_PLATFORMS": "cpu",
         "XLA_FLAGS": "--xla_force_host_platform_device_count=8",
     }
     result = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, str(_CHECKS), check, "--interpret"],
         env=env,
         capture_output=True,
         text=True,
@@ -343,14 +59,110 @@ def _run_on_cpu_devices(script: str) -> None:
 
 
 @pytest.mark.timeout(900)
-def test_ring_reduce_scatter_and_all_gather_split_whole_rows():
-    """Each device's reduce-scatter rows are its two blocks of the sum; the
-    all-gather puts every device's rows back in place on all of them, with a
-    rider tensor's rows too, and `take_ring_rows` takes the same rows. A
-    reduce-scatter whose kernel computes its input as the ring goes
-    (`produce_reduce_scatter_ring_shard`) gives the same rows bit for
-    bit."""
-    _run_on_cpu_devices(_CHECK_ROWS)
+@pytest.mark.parametrize("check", sorted(collective_checks.CHECKS))
+def test_collectives_match_the_sum_on_cpu_devices(check):
+    """The one- and two-shot all-reduce and the fused matmul bit for bit;
+    the ring all-reduce, reduce-scatter, all-gather with riders,
+    `take_ring_rows` and the producing reduce-scatter
+    (`collective_checks.check_rows`)."""
+    _run_on_cpu_devices(check)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("check", sorted(collective_checks.CHECKS))
+def test_collectives_match_the_sum_on_tpu_chips(check):
+    """The same checks compiled, on 8 TPU chips: real DMAs and semaphores."""
+    devices = jax.devices()
+    if len(devices) < 8 or devices[0].platform != "tpu":
+        pytest.skip("needs 8 TPU chips")
+    mesh = Mesh(np.array(devices[:8]), ("x",))
+    collective_checks.CHECKS[check](mesh, interpret=False)
+
+
+@pytest.mark.parametrize("n", [3, 5, 6, 7, 8])
+def test_splits_cover_every_device(n):
+    """A two-shot grid has `n` blocks and a ring layout `2n`, each tile
+    aligned, for device counts that are not powers of two too."""
+    for rows in (16, 32, 48, 64, 96, 112, 224, 256):
+        for cols in (128, 256, 384, 640, 768, 896, 1024):
+            split = all_reduce.two_shot_split(rows, cols, n)
+            if split is not None:
+                row_splits, col_splits = split
+                assert row_splits * col_splits == n
+                assert rows % (row_splits * 16) == 0
+                assert cols % (col_splits * 128) == 0
+            layout = all_reduce.ring_layout(rows, cols, n)
+            if layout is not None:
+                row_splits, col_splits, *_ = layout
+                assert row_splits * col_splits == 2 * n
+                assert rows % (row_splits * 16) == 0
+                assert cols % (col_splits * 128) == 0
+    # Before: (2, 2) for 5 devices, and (4, 3) for 7 devices' 14 blocks.
+    assert all_reduce.two_shot_split(32, 256, 5) is None
+    assert all_reduce.ring_layout(64, 384, 7) is None
+
+
+def test_ring_reduce_scatter_refuses_what_its_vmem_cannot_hold():
+    """[4096, 3072] bf16 on 8 devices needs 66 MiB with its receive and sum
+    buffers, over a v6e's 48 MiB ring budget."""
+    if jax.default_backend() == "tpu":
+        pytest.skip("plans with a v6e's VMEM off a TPU")
+    x = jax.ShapeDtypeStruct((4096, 3072), jnp.bfloat16)
+    with pytest.raises(ValueError, match="needs 66.0 MiB of VMEM"):
+        all_reduce.reduce_scatter_ring_shard(
+            x, "x", 8, ring=collective_checks.RING, collective_id=0, interpret=True
+        )
+
+
+@pytest.mark.parametrize(
+    "rider, match",
+    [
+        # 16-row blocks of int8: half a tile (it halted a v6e core).
+        (jax.ShapeDtypeStruct((32, 128), jnp.int8), "whole tiles of 32 rows"),
+        (jax.ShapeDtypeStruct((32, 128, 1), jnp.int32), r"\[rows, C\]"),
+        (jax.ShapeDtypeStruct((32, 96), jnp.int32), "not lane aligned"),
+    ],
+)
+def test_ring_gather_refuses_riders_it_cannot_move(rider, match):
+    x = jax.ShapeDtypeStruct((32, 384), jnp.bfloat16)
+    with pytest.raises(ValueError, match=match):
+        all_reduce.all_gather_ring_shard(
+            x, "x", 8, ring=collective_checks.RING, collective_id=0, rider=rider
+        )
+
+
+def test_hy4_gated_output_scatter_fits_half_a_v6e_vmem():
+    """Hy4-Flash's gated output producing the ring reduce-scatter at 2,048
+    tokens, 8 heads per device: 26 MiB of weights, 8 MiB of scratch and
+    24 MiB of ring and production buffers, within the kernel's 64 MiB limit
+    on a v6e and over a v7x's 32 MiB."""
+    tokens, heads, latent, v_dim, hidden, rows = 2048, 8, 512, 256, 3072, 256
+
+    def a(*shape):
+        return jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    operands = (
+        a(tokens, heads, latent),
+        a(tokens, hidden),
+        a(heads, latent, v_dim),
+        a(heads * v_dim, hidden),
+        a(hidden, heads * v_dim),
+    )
+    scratch = [
+        pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+        pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+        pltpu.VMEM((rows, hidden), jnp.bfloat16),
+        pltpu.VMEM((rows, hidden), jnp.bfloat16),
+        pltpu.VMEM((rows, heads * v_dim), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((2, 2, 2)),
+    ]
+    need = all_reduce.produce_scatter_vmem_bytes(
+        operands, (hbm, hbm, vmem, vmem, vmem), a(tokens, hidden), 8, 1, scratch
+    )
+    assert need == (26 + 8 + 24) * 2**20
+    assert 32 * 2**20 < need <= 64 * 2**20
 
 
 @pytest.mark.parametrize(
@@ -371,23 +183,6 @@ def test_ring_vmem_budget_follows_the_chip(device_kind, expected):
         )
     if jax.default_backend() != "tpu":
         assert all_reduce.ring_vmem_budget() == 48 * 1024 * 1024
-
-
-@pytest.mark.timeout(900)
-def test_all_reduce_matches_sum():
-    env = {
-        **os.environ,
-        "JAX_PLATFORMS": "cpu",
-        "XLA_FLAGS": "--xla_force_host_platform_device_count=8",
-    }
-    result = subprocess.run(
-        [sys.executable, "-c", _CHECK],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    assert result.returncode == 0, result.stderr[-4000:]
 
 
 @pytest.mark.parametrize(
@@ -470,10 +265,6 @@ def test_matmul_all_reduce_matches_the_matmul_then_the_all_reduce(rows):
     devices = jax.devices()
     if len(devices) < 8 or devices[0].platform != "tpu":
         pytest.skip("needs 8 TPU chips")
-    from jax.sharding import Mesh
-
-    from vllm_torchtpu.kernels import dense_matmul
-
     n, k, cols = 8, 1536, 3072
     mesh = Mesh(np.array(devices[:n]), ("x",))
     keys = jax.random.split(jax.random.key(0), 3)
