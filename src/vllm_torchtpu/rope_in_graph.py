@@ -233,9 +233,8 @@ def _one_segment_spec(
     is_mrope: bool = False,
     dim_modalities: tuple[int, ...] | None = None,
 ) -> RopeInGraphSpec:
-    inv_tuple = to_f32_tuple(inv_freq)
     return RopeInGraphSpec(
-        segments=(CosSinSegment(0, num_rows, inv_tuple, mscale),),
+        segments=(CosSinSegment(0, num_rows, to_f32_tuple(inv_freq), mscale),),
         num_rows=num_rows,
         rotary_dim=int(rope.rotary_dim),
         cache_dtype=rope.dtype if cache_dtype is None else cache_dtype,
@@ -583,8 +582,11 @@ def rotate_fp32(
     rotary_dim: int,
     is_neox_style: bool,
 ) -> torch.Tensor:
-    """Rotates `x[..., :rotary_dim]` in FP32, skipping trailing identity pairs
-    when `cos`/`sin` are narrower than `rotary_dim // 2`."""
+    """Rotates `x[..., :rotary_dim]` in FP32 and preserves trailing channels.
+
+    `cos`/`sin` arrive already rounded to the cache dtype; callers may pass
+    narrower `cos`/`sin` only when the dropped trailing pairs are exact identity.
+    """
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
     active = cos.shape[-1]

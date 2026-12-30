@@ -658,18 +658,17 @@ def test_tpu_oot_custom_inv_freq_ropes_match_and_support_get_cos_sin(
     _assert_cache_buffers_gone(tier2_rope)
 
     is_proportional = rope_params.get("rope_type") == "proportional"
+    if is_proportional:
+        cache = tier1_rope.cos_sin_cache
+        assert isinstance(cache, rope_in_graph.InGraphCosSinCache)
+        assert cache.shape == (1024, tier1_rope.head_size)
+        assert cache[positions].shape == (positions.numel(), tier1_rope.head_size)
+
     for candidate in (tier1_rope, tier2_rope):
         spec = candidate._in_graph_spec
         assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
         if is_proportional:
             assert spec.active_angles == 16
-            cache = candidate.cos_sin_cache
-            if isinstance(cache, rope_in_graph.InGraphCosSinCache):
-                assert cache.shape == (1024, candidate.head_size)
-                assert cache[positions].shape == (
-                    positions.numel(),
-                    candidate.head_size,
-                )
         else:
             assert spec.active_angles is None
         for method in (
@@ -1681,3 +1680,15 @@ def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
         dim_modalities=(0,) * (rope.rotary_dim // 2),
     )
     assert mrope_spec.active_angles is None
+
+    inv_tuple = rope_in_graph.to_f32_tuple(inv_freq)
+    multi_spec = rope_in_graph.RopeInGraphSpec(
+        segments=(
+            rope_in_graph.CosSinSegment(0, 512, inv_tuple, 1.0),
+            rope_in_graph.CosSinSegment(512, 512, inv_tuple, 1.25),
+        ),
+        num_rows=1024,
+        rotary_dim=rope.rotary_dim,
+        cache_dtype=torch.float32,
+    )
+    assert multi_spec.active_angles is None
