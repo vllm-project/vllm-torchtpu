@@ -36,7 +36,17 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_off_tpu
 from vllm_torchtpu.models.hy_v4_flash.kernels import indexpool
+
+
+@pytest.fixture(autouse=True)
+def _v6e_off_tpu():
+    """Off a TPU, the kernels' `row_spec` asks `pltpu.get_tpu_info()` for a
+    v6e's tiling."""
+    with v6e_off_tpu():
+        yield
+
 
 RATIO = 4
 THETA = 10000.0
