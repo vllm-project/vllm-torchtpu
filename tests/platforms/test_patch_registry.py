@@ -223,6 +223,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_engine_core",
         "install_byte_block_hasher",
         "install_prompt_prepack",
+        "install",  # loaded_block_caching
         "install_admission_gate",
         "install",  # prefix_swa_tail
         "install",  # admit_off

@@ -8,7 +8,8 @@ instead of all 14 shapes sharing a single window and timing out.
 It also sends new requests' prompts to the workers as one buffer
 (`_pack_new_request_prompts`), packed in the engine core's input thread
 (`install_prompt_prepack`), and their block ids as one buffer per KV cache
-group (`_pack_new_request_block_ids`).
+group (`_pack_new_request_block_ids`). Once a step is sent, it runs the work
+the engine core kept for its wait (`loaded_block_caching`).
 """
 
 import weakref
@@ -22,6 +23,8 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.executors import loaded_block_caching
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.logger import init_logger
 
@@ -177,12 +180,30 @@ class TpuMultiprocExecutor(MultiprocExecutor):
             "New requests' prompts go to the workers as %s.",
             "array('i')" if self._pack_prompts else "lists",
         )
+        if envs.VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND:
+            loaded_block_caching.enable()
 
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             _pack_new_request_prompts(scheduler_output)
         _pack_new_request_block_ids(scheduler_output)
-        return super().execute_model(scheduler_output, non_block)
+        output = super().execute_model(scheduler_output, non_block)
+        if (
+            # No sample_tokens follows a step that schedules no tokens.
+            not scheduler_output.total_num_scheduled_tokens
+            # One that waits for a grammar is sampled only after aborts and the
+            # previous step's output, which may free a loaded request.
+            or scheduler_output.pending_structured_output_tokens
+        ):
+            loaded_block_caching.flush()
+        return output
+
+    def sample_tokens(self, grammar_output, non_block: bool = False):
+        output = super().sample_tokens(grammar_output, non_block)
+        # The step is sent: with async scheduling the engine core now waits for
+        # the workers' output.
+        loaded_block_caching.flush()
+        return output
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()

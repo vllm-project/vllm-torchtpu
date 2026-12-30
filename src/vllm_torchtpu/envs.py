@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_PART_CHARS: int = 0
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
@@ -1672,6 +1673,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # while the engine core waits for a step's output instead of in schedule()
     # (core/admit_off.py). 0: vLLM's admission.
     "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Multiproc executor, decode engine (KV consumer): record a remote-KV
+    # request's blocks in the prefix cache after the step that first schedules
+    # it is sent instead of while the engine core prepares it
+    # (executors/loaded_block_caching.py). Off: vLLM's timing.
+    "VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND": env_bool(
+        "VLLM_TPU_CACHE_LOADED_BLOCKS_AFTER_SEND"
+    ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
