@@ -44,6 +44,14 @@ def test_envelope(monkeypatch, tokens, expected, generation):
     assert not rq.is_supported(*_abstract(tokens, k=rq.MAX_WIDTH + 128))
 
 
+@pytest.mark.cpu_test
+def test_single_block_stays_within_compiled_size():
+    assert rq.block_rows(320, 5120) == 320
+    assert rq.block_rows(480, 2304) == 480
+    assert rq.block_rows(448, 5120) is None
+    assert rq.block_rows(512, 5120) == rq.BLOCK_ROWS
+
+
 def _on_tpu7x():
     return jax.default_backend() == "tpu" and rq.get_tpu_version() == 7
 

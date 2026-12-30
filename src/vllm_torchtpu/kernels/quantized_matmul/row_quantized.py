@@ -39,6 +39,9 @@ MAX_WIDTH = 5120
 # as one block, in FP8 row tiles (v7: 320 rows measured); fewer rows keep
 # XLA's two small passes.
 MAX_SINGLE_BLOCK_ROWS = 512
+# A single block takes the default scoped VMEM; compiled up to this many
+# elements (320 x 5120, 480 x 2304), wider blocks keep XLA's passes.
+MAX_SINGLE_BLOCK_ELEMENTS = 320 * 5120
 _FP8_ROW_TILE = 32
 
 
@@ -48,7 +51,11 @@ def block_rows(tokens: int, width: int) -> int | None:
         return None
     if tokens % BLOCK_ROWS == 0:
         return BLOCK_ROWS
-    if BLOCK_ROWS < tokens < MAX_SINGLE_BLOCK_ROWS and tokens % _FP8_ROW_TILE == 0:
+    if (
+        BLOCK_ROWS < tokens < MAX_SINGLE_BLOCK_ROWS
+        and tokens % _FP8_ROW_TILE == 0
+        and tokens * width <= MAX_SINGLE_BLOCK_ELEMENTS
+    ):
         return tokens
     return None
 
