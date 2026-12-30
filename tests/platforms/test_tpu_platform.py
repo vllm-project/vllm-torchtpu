@@ -2324,6 +2324,59 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.compilation_config.splitting_ops == []
 
 
+@pytest.mark.parametrize(
+    ("initial_dtype", "with_quant", "has_kv_scheme", "expected_dtype"),
+    [
+        ("auto", True, True, "fp8"),
+        ("auto", True, False, "auto"),
+        ("bfloat16", True, True, "bfloat16"),
+        ("auto", False, False, "auto"),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_resolves_compressed_tensors_kv_cache_dtype(
+    _mock_prepare_env,
+    _mock_apply_patches,
+    initial_dtype,
+    with_quant,
+    has_kv_scheme,
+    expected_dtype,
+):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+
+    kv_cache_scheme = (
+        {
+            "type": "float",
+            "num_bits": 8,
+            "strategy": "tensor",
+            "symmetric": True,
+            "dynamic": False,
+        }
+        if has_kv_scheme
+        else None
+    )
+    quant_config = (
+        CompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="compressed-tensors",
+            kv_cache_scheme=kv_cache_scheme,
+        )
+        if with_quant
+        else None
+    )
+    with _device_left_unset():
+        vllm_config = VllmConfig(
+            cache_config=CacheConfig(cache_dtype=initial_dtype),
+            quant_config=quant_config,
+        )
+
+    assert vllm_config.cache_config.cache_dtype == expected_dtype
+
+
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 def test_check_and_update_config_configures_features_before_activation(
     mock_prepare_env, monkeypatch

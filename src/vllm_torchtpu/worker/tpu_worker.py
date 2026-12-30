@@ -61,7 +61,6 @@ from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter import moe_routing_counts
-from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -306,18 +305,6 @@ class TPUWorker(WorkerBase):
         # TPU-specific extras not in WorkerBase.
         self.devices = devices if devices is not None else []
         self.device_ranks = set(device.id for device in self.devices)
-
-        if self.cache_config.cache_dtype == "auto":
-            model_dtype = self.model_config.dtype
-            self.kv_cache_dtype = (
-                TPU_STR_DTYPE_TO_TORCH_DTYPE[model_dtype]
-                if isinstance(model_dtype, str)
-                else model_dtype
-            )
-        else:
-            self.kv_cache_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
-                self.cache_config.cache_dtype
-            ]
 
         # TPU profiler: every worker captures the chips it owns into its own
         # sandbox, and the captures are merged into one run directory on stop
