@@ -570,6 +570,17 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
         "get_device_name",
         classmethod(lambda cls, device_id=0: "TPU v7x"),
     )
+    monkeypatch.setattr(
+        TpuPlatform,
+        "uses_host_device_handling",
+        classmethod(lambda cls: True),
+    )
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, *args, **kwargs: None),
+    )
+    monkeypatch.setattr("vllm_torchtpu.patch_registry.apply", lambda *a, **kw: None)
 
     # Sanity-check that upstream returns bare string indices ("0", "1", ...).
     boundary = TurboQuantConfig.get_boundary_skip_layers(_fake_model_config(None))
