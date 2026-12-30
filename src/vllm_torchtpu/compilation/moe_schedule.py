@@ -345,6 +345,29 @@ def _router_roots(
     ]
 
 
+def _submit_before_payload_readers(activation, payload, activation_deps, by_id, edge):
+    """Order `activation` and its operands before the first op on every path
+    from `payload` that the submission does not itself depend on."""
+    users: dict[int, list[int]] = {}
+    for node in by_id.values():
+        for p in node.operand_ids:
+            users.setdefault(p, []).append(node.id)
+    seen = set()
+    frontier = list(users.get(payload.id, []))
+    while frontier:
+        n = frontier.pop()
+        if n in seen or n == activation.id:
+            continue
+        seen.add(n)
+        if n in activation_deps:
+            frontier.extend(users.get(n, []))
+            continue
+        # The operands too: the submission hands them over in an update of
+        # its own, which the scheduler places once they exist.
+        for before in (activation, *(by_id[o] for o in activation.operand_ids)):
+            edge(before, by_id[n])
+
+
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
     """Match by kernel operands, never frontend argument names or module order.
 
@@ -470,6 +493,13 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 if node is not None and _pin_sparse_core(node, core_id):
                     comp_changed = changed = True
             activation_deps = _ancestors(activation, by_id)
+            if metadata_done.id in activation_deps:
+                # A gather sized from the routing payload: submit it before the
+                # routing plan, which reads the same payload and then runs in
+                # the gather's shadow.
+                _submit_before_payload_readers(
+                    activation, metadata_done, activation_deps, by_id, edge
+                )
             for done in multicore_done:
                 # Serialized instruction order is not execution order. edge()
                 # rejects downstream completions that would create a cycle.

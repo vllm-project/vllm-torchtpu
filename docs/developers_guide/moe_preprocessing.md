@@ -49,6 +49,22 @@ trace inspection are required when upgrading the compiler. The transformation
 preserves protobuf fields it does not inspect and retains other backend options.
 There is no JAX lowering monkeypatch or scheduling-group dependency.
 
+## Ragged activation gather (native backend, prefill buckets)
+
+In a DP lockstep step every rank pads its rows to the largest rank's bucket,
+so at prefill buckets most rows of the activation all-gather are padding that
+routes nowhere. On the same 2x2x1 TPU7x mesh, under the native backend with
+the plan kernel and the early-activation pass, and with
+`--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0`, layers with
+256 or more local tokens and FP8 activations send each rank's rows only up to
+its last routed row (`ragged_all_gather` in `topology_all_gather.py`): a
+SparseCore kernel forwards each rank's rows in two halves along two chains of
+chips (X-Y-X and Y-X-Y) and to the other die. The rows go after the routing
+payload gather, and the scheduling pass submits them before the routing plan
+reads the payload, so the plan runs while they travel. A startup log line says
+when the path applies; `MOE_FUSED_EP_V2_RAGGED_DISPATCH=0` keeps the
+all-gather.
+
 ## Validation and limits
 
 Validation used JAX/jaxlib 0.11.2, libtpu 0.0.50 and TorchTPU 0.2.0rc1, with

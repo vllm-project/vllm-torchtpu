@@ -348,6 +348,24 @@ def _unpermute_load_to_ep_rank_order(counts, *, g_local, mesh_ep_ranks):
 # plan is long enough to pay for it.
 AGQ_MIN_LOCAL_TOKENS = 1024
 
+# Local tokens at or above which the fused stage gathers each shard's rows
+# only up to its last routed row (gather_topology). A DP lockstep step pads
+# every shard to the largest shard's bucket, so at prefill buckets most rows
+# are padding that routes nowhere; decode buckets keep the all-gather.
+RAGGED_DISPATCH_MIN_LOCAL_TOKENS = 256
+# Rows every shard sends at least: the kernel's empty slab rows read row 0.
+# One block of the gather's row alignment (topology_all_gather.py
+# _RAGGED_ROW_ALIGN).
+RAGGED_DISPATCH_MIN_ROWS = 8
+
+
+def _live_rows(row_routes):
+    """i32 [1]: one past this shard's last row that routes to an expert. No
+    row past it is in any expert's slab."""
+    row_end = lax.broadcasted_iota(jnp.int32, row_routes.shape, 0) + 1
+    return jnp.max(jnp.where(row_routes, row_end, 0)).reshape(1)
+
+
 # Per-config cache of the shard_map'd MoE callable; a fresh shard_map
 # body would re-trace the whole kernel for every hidden layer.
 _LAYER_SM_CACHE = {}
@@ -388,6 +406,7 @@ def fused_ep_moe_v2(
     routed=None,
     gather_positions=None,
     preprocess_topology: PreprocessTopology | None = None,
+    gather_topology: PreprocessTopology | None = None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -453,6 +472,12 @@ def fused_ep_moe_v2(
     shard's q concatenated on axis 0, and returns what "fused" returns.
     gather_positions[i] is the block of q_g holding mesh index i's rows;
     None means mesh order.
+
+    gather_topology, the mesh's chip and die rank masks, lets the fused stage
+    at prefill-sized local token counts (RAGGED_DISPATCH_MIN_LOCAL_TOKENS)
+    send each shard's activation rows only up to its last routed row, over
+    a forwarding SparseCore gather, instead of all-gathering every padded
+    row. None keeps the all-gather.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -701,6 +726,17 @@ def fused_ep_moe_v2(
         and form.quantized_activations
         and not use_split_sc
         and plan_kernel_fits(plan_shape)
+    )
+    # gather_topology is only set with MOE_FUSED_EP_V2_PLAN_KERNEL on, for
+    # the scheduling pass that comes with it; the plan kernel itself never
+    # fits these local token counts.
+    ragged_dispatch = (
+        gather_topology is not None
+        and stage == "fused"
+        and form.quantized_activations
+        and not use_split_sc
+        and not use_plan_kernel
+        and t_local >= RAGGED_DISPATCH_MIN_LOCAL_TOKENS
     )
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
@@ -1098,7 +1134,9 @@ def fused_ep_moe_v2(
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
-        if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
+        # The ragged gather runs on the other SparseCore, so its scatters
+        # do not queue behind it.
+        if not use_split_sc and not ragged_dispatch and t_local >= AGQ_MIN_LOCAL_TOKENS:
             slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
         merged_scale_bits = None
         if use_split_sc:
@@ -1258,6 +1296,31 @@ def fused_ep_moe_v2(
                     out_memory_spaces=jax.memory.Space.Device,
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
+        elif ragged_dispatch:
+            from vllm_torchtpu.kernels.fused_moe.v2.topology_all_gather import (
+                ragged_all_gather,
+            )
+
+            topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
+                gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
+            )
+            exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
+                ep, layout[-1]
+            )
+            # The rows go after the routing payload: queued behind them on the
+            # links, the payload the plan waits for would arrive late.
+            count, exchange = lax.optimization_barrier(
+                (
+                    jnp.maximum(_live_rows(row_routes), RAGGED_DISPATCH_MIN_ROWS),
+                    exchange,
+                )
+            )
+            q_g = lax.dynamic_update_slice_in_dim(
+                ragged_all_gather(q_l, count, ax, gather_topology.masks),
+                q_l,
+                rank_l[0, 0] * t_local,
+                axis=0,
+            )
         else:
             q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
@@ -1404,6 +1467,7 @@ def fused_ep_moe_v2(
         token_layout,
         bool(sharded_plan),
         use_plan_kernel,
+        gather_topology,
         x.dtype,
         w1.dtype,
         w2.dtype,

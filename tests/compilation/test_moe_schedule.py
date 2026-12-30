@@ -254,6 +254,59 @@ def test_native_plan_kernel_submits_activation_before_routing():
 
 
 @pytest.mark.cpu_test
+def test_payload_sized_gather_submits_before_the_plan_reads_the_payload():
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands=(), marker="", cores=()):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+        if cores:
+            instruction.backend_config = json.dumps(
+                {"sparse_core_config": {"core_ids": list(cores)}}
+            ).encode()
+
+    node(1, "parameter")
+    node(4, "fusion", [1], "gate")
+    node(5, "async-start", [4], "all_gather", ("0",))
+    node(6, "async-done", [5], "all_gather")
+    # The row count is held behind the routing payload by a barrier.
+    node(50, "fusion", [4], "row_count")
+    node(51, "opt-barrier", [50, 6])
+    node(52, "get-tuple-element", [51])
+    node(53, "get-tuple-element", [51])
+    node(40, "fusion", [1], "rowquant")
+    node(2, "async-start", [40, 52], "moe_activation_ag/compute_on", ("1",))
+    node(3, "async-done", [2])
+    node(60, "fusion", [3, 40], "own_rows")
+    # The routing plan reads the payload; its scatter feeds the kernel.
+    node(32, "fusion", [53], "plan")
+    node(7, "async-start", [32], "scatter-add", ("0",))
+    node(8, "async-done", [7])
+    operands = [1] * 17
+    operands[10], operands[11] = 8, 60
+    node(9, "custom-call", operands, "fused_ep_moe_v2_fp4w_test")
+    node(14, "tuple", [9])
+    comp.root_id = 14
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    assert rewritten is not None
+    instructions = Module.FromString(rewritten).computations[0].instructions
+    by_id = {n.id: n for n in instructions}
+    # The plan's first read of the payload waits on the submission and on
+    # the submission's operands; the count chain and the rows do not.
+    assert {2, 40, 52} <= set(by_id[53].control_predecessor_ids)
+    for kept in (4, 5, 6, 50, 51, 52, 40, 32):
+        assert 2 not in by_id[kept].control_predecessor_ids
+    positions = {n.id: i for i, n in enumerate(instructions)}
+    assert positions[2] < positions[53] < positions[32]
+    for n in instructions:
+        for dependency in (*n.operand_ids, *n.control_predecessor_ids):
+            assert positions[dependency] < positions[n.id]
+
+
+@pytest.mark.cpu_test
 def test_native_layer_without_activation_gather_is_left_alone():
     module = Module(entry_computation_id=1)
     comp = module.computations.add(id=1)

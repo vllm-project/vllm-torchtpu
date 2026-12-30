@@ -224,7 +224,10 @@ def _build_op(
     w2, s2; replicated) as four trailing operands, computed inside the op
     (push only), and the op returns (routed, shared).
     """
-    from vllm_torchtpu.compilation.moe_preprocessing import prepare_moe_preprocessing
+    from vllm_torchtpu.compilation.moe_preprocessing import (
+        prepare_moe_preprocessing,
+        ragged_gather_topology,
+    )
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
     moe_layer = fused_ep_moe_v2
@@ -260,6 +263,14 @@ def _build_op(
             impl_kw.update(sc_prepush=1, height_rungs_override=2)
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
+    if envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
+        gather_topology = ragged_gather_topology(mesh)
+        if gather_topology is not None:
+            logger.info_once(
+                "Fused EP MoE: prefill-bucket layers gather only routed rows "
+                "(MOE_FUSED_EP_V2_RAGGED_DISPATCH)"
+            )
+        impl_kw["gather_topology"] = gather_topology
 
     key = (
         preprocess_topology,

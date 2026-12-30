@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_PLAN_KERNEL: bool = False
     MOE_FUSED_EP_V2_EARLY_ACTIVATION_AG: bool = True
+    MOE_FUSED_EP_V2_RAGGED_DISPATCH: bool = True
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     TPU_MOE_EPLB_DYNAMIC: bool = False
     TPU_MOE_EPLB_MODE: str = "decode_only"
@@ -1032,6 +1033,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # metadata all-gather on different SparseCores (compilation/moe_schedule.py).
     "MOE_FUSED_EP_V2_EARLY_ACTIVATION_AG": env_bool(
         "MOE_FUSED_EP_V2_EARLY_ACTIVATION_AG", default=True
+    ),
+    # On a 2 x 2 x 1 TPU7x mesh at prefill-sized local token counts, send
+    # each shard's activation rows only up to its last routed row over a
+    # forwarding SparseCore gather instead of all-gathering every padded row
+    # (fused_moe/v2/layer.py RAGGED_DISPATCH_MIN_LOCAL_TOKENS).
+    "MOE_FUSED_EP_V2_RAGGED_DISPATCH": env_bool(
+        "MOE_FUSED_EP_V2_RAGGED_DISPATCH", default=True
     ),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
