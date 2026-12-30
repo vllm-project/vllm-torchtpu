@@ -71,45 +71,16 @@ class SparseMQAIndexer(torch.nn.Module):
         """Rows follow ascending request IDs; any padding follows the last request."""
         topk = self.topk_tokens
         block_size = max(1, self.candidate_block_size)
-        sparse_logits = self.candidate_blocks is not None and not self.candidate_write
-        if (
-            sparse_logits
-            and stage_cache is not None
-            and q.shape[0] > 0
-            and candidates.shape[1] > 0
-            and can_gather_candidate_keys(block_size, candidates.shape[1], score_width)
-        ):
-            assert self.candidate_source_layer is not None
-            key = (
-                "packed_fp8_candidate_keys",
-                self.k_cache.prefix,
-                stage_cache.get(("candidate_index_version", self.k_cache.prefix), 0),
-                self.candidate_source_layer,
-                stage_cache.get(
-                    ("candidate_publication", self.candidate_source_layer), 0
-                ),
-                # This cache lives within one batch. Hashing its symbolic row count
-                # would force Dynamo to specialize the dynamic token dimension.
-                candidates.shape[1],
-                block_size,
-                score_width,
-                topk,
-                cache.layout,
-            )
-            gathered_candidates = stage_cache.get(key)
-            if gathered_candidates is None:
-                gathered_candidates = _ops["prepare_candidates"](
-                    cache.banks,
-                    page_table.int(),
-                    candidates.int(),
-                    requests.int(),
-                    batch_max.reshape(1).int(),
-                    cache._layout_args(),
-                    block_size,
-                    score_width,
-                    topk,
-                )
-                stage_cache[key] = gathered_candidates
+        gathered_candidates = self.gather_candidates(
+            cache,
+            page_table,
+            requests,
+            candidates=candidates,
+            batch_max=batch_max,
+            score_width=score_width,
+            stage_cache=stage_cache,
+        )
+        if gathered_candidates is not None:
             selected = _ops["select_prepared"](
                 q,
                 weights,
@@ -141,11 +112,69 @@ class SparseMQAIndexer(torch.nn.Module):
             topk,
             block_size,
             self.candidate_write,
-            sparse_logits,
+            self.candidate_blocks is not None and not self.candidate_write,
             unordered,
             score_width,
         )
         return selected, published
+
+    def gather_candidates(
+        self,
+        cache: "PackedFP8IndexCacheRows",
+        page_table: torch.Tensor,
+        requests: torch.Tensor,
+        *,
+        candidates: torch.Tensor,
+        batch_max: torch.Tensor,
+        score_width: int,
+        stage_cache: dict[Any, Any] | None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """The candidate keys `forward` scores, gathered once per publication.
+
+        None when this layer scores without a separate gather.
+        """
+        block_size = max(1, self.candidate_block_size)
+        if (
+            self.candidate_blocks is None
+            or self.candidate_write
+            or stage_cache is None
+            or requests.shape[0] == 0
+            or candidates.shape[1] == 0
+            or not can_gather_candidate_keys(
+                block_size, candidates.shape[1], score_width
+            )
+        ):
+            return None
+        assert self.candidate_source_layer is not None
+        key = (
+            "packed_fp8_candidate_keys",
+            self.k_cache.prefix,
+            stage_cache.get(("candidate_index_version", self.k_cache.prefix), 0),
+            self.candidate_source_layer,
+            stage_cache.get(("candidate_publication", self.candidate_source_layer), 0),
+            # This cache lives within one batch. Hashing its symbolic row count
+            # would force Dynamo to specialize the dynamic token dimension.
+            candidates.shape[1],
+            block_size,
+            score_width,
+            self.topk_tokens,
+            cache.layout,
+        )
+        gathered = stage_cache.get(key)
+        if gathered is None:
+            gathered = _ops["prepare_candidates"](
+                cache.banks,
+                page_table.int(),
+                candidates.int(),
+                requests.int(),
+                batch_max.reshape(1).int(),
+                cache._layout_args(),
+                block_size,
+                score_width,
+                self.topk_tokens,
+            )
+            stage_cache[key] = gathered
+        return gathered
 
 
 def register_indexer_ops() -> None:

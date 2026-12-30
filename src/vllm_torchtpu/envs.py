@@ -843,8 +843,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_VERIFY_INCREMENTAL_BLOCK_TABLE": env_bool(
         "TPU_VERIFY_INCREMENTAL_BLOCK_TABLE", default=False
     ),
-    # Pad each block-table delta upload to 64, 512 or 8192 entries, whichever
-    # first holds it, instead of always 8192 (layers/core/block_table_delta.py).
+    # Pad each block-table delta upload to the first of DELTA_BUCKETS that holds
+    # it, instead of always 8192 entries (layers/core/block_table_delta.py).
     # Same table contents; the device scatter's cost follows the padded length.
     "TPU_BLOCK_TABLE_DELTA_BUCKETS": env_bool(
         "TPU_BLOCK_TABLE_DELTA_BUCKETS", default=True

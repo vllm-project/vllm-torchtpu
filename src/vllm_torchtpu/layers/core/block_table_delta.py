@@ -52,9 +52,10 @@ from vllm_torchtpu.compilation.direct_call import DirectCompiled
 # 6528 entries.
 DELTA_CAPACITY = 8192
 # With TPU_BLOCK_TABLE_DELTA_BUCKETS, an upload is padded only to the first of
-# these that holds it: a steady decode step changes tens of entries, and the
-# scatter's cost follows its padded length.
-DELTA_BUCKETS = (64, 512, DELTA_CAPACITY)
+# these that holds it: a steady decode step changes tens of entries, admitting a
+# long prompt more than 512, and the scatter's cost follows its padded length
+# (v7x: 28 us at 512, 230 us at 8192).
+DELTA_BUCKETS = (64, 512, 2048, 4096, DELTA_CAPACITY)
 
 
 def _delta_capacity(count: int) -> int:

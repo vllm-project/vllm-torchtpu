@@ -1687,6 +1687,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         # FP8/NVFP4 cache numerics must not be imposed on BF16 cache rows.
         if not self._fused_preprocess:
             kv = self._rotate(kv, positions)
+        self._gather_candidate_keys_early(metadata, positions, requests, stage_cache)
         if self._csa2:
             assert csa2_write_records is not None
             num_records = csa2_write_records.shape[0]
@@ -1965,6 +1966,42 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )[:, 0]
         output.copy_(result.masked_fill(swa_invalid_3d, 0))
         return None
+
+    def _gather_candidate_keys_early(
+        self, metadata, positions, requests, stage_cache
+    ) -> None:
+        """Gather this layer's candidate index keys before its own KV writes.
+
+        XLA finishes a pool read before the next in-place write to the pool, so
+        a gather issued after the sliding-window publish waits right in front
+        of the scoring; issued before it, it runs under earlier work. Only for
+        a layer that writes no index keys itself.
+        """
+        indexer = self.indexer
+        if (
+            indexer is None
+            or stage_cache is None
+            or self._all_indices_fit
+            or (self.compressor is not None and not self._ced_global_from_encoder)
+        ):
+            return
+        # The source layer, earlier in this stage, left the batch's longest
+        # length; ranks that split the queries gather their own rows later.
+        ranks = get_tensor_model_parallel_world_size()
+        split = stage_cache.get(
+            ("indexer_query_split", getattr(self, "compress_ratio", None), ranks)
+        )
+        if split is None or ranks > 1:
+            return
+        indexer.indexer_op.gather_candidates(
+            indexer.k_cache.kv_cache,
+            _block_table(metadata[indexer.k_cache.prefix]),
+            requests,
+            candidates=self.candidate_block_buffer[: positions.shape[0]],
+            batch_max=split[1],
+            score_width=max(1, self._max_model_len // self.compress_ratio),
+            stage_cache=stage_cache,
+        )
 
     @property
     def _source_attends(self):
