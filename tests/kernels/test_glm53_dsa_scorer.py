@@ -258,8 +258,9 @@ def test_end_to_end_short_sequence_selects_every_token():
     )
 
 
+@pytest.mark.parametrize("query_size", [4, 8])
 @pytest.mark.parametrize("bank_dtype", [jnp.int32, jnp.uint32])
-def test_dense_logits_fp32_head_reduce_interpret(monkeypatch, bank_dtype):
+def test_dense_logits_fp32_head_reduce_interpret(monkeypatch, bank_dtype, query_size):
     """The packed FP8 MQA kernel's FP32 path in Pallas interpret mode on CPU.
 
     The BF16 path packs head pairs with a TPU-only primitive and is covered by
@@ -279,7 +280,7 @@ def test_dense_logits_fp32_head_reduce_interpret(monkeypatch, bank_dtype):
         query_start_loc=case["query_start_loc"],
         max_model_len=case["width"],
         q_scale=case["ones"],
-        query_size=4,
+        query_size=query_size,
         cache_layout=case["layout"],
         fp32_head_reduce=True,
         interpret=True,

@@ -413,7 +413,9 @@ def glm53_dsa_indexer_select(
             (capped_offsets, jnp.asarray([tokens], dtype=jnp.int32))
         )
         scorer_table = jnp.pad(table, ((0, 1), (0, 0)), constant_values=-1)
-        scorer_query_size = max(spec.query_size, 4) if tokens > 64 else spec.query_size
+        # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
+        # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
+        scorer_query_size = max(spec.query_size, 8) if tokens > 64 else spec.query_size
         use_sc = not scorer_interpret
         # Scores past a row's visible pools are never read by the top-k then.
         fill_dead_tiles = not selection.reads_only_visible(
