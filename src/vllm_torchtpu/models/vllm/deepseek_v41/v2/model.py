@@ -705,11 +705,17 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # hash still has to reach them.
                 engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
             if engram_hashes is not None and not skip_lookup:
-                if self._defers_hash_download(engram_hashes, stage):
-                    # Enqueue the device hash, then let the encoder head
-                    # dispatch before the blocking download; the split
-                    # encoder downloads it after the head.
+                if (
+                    engram_hashes.device.type != "cpu"
+                    and not torch.compiler.is_compiling()
+                ):
+                    # Enqueue the deferred hash program now. Its first consumer
+                    # (the encoder head stage's in-graph HBM lookup, or the host
+                    # download) would otherwise enqueue it at its own call, so the
+                    # host staging in between would run before the hash does.
                     synchronize_tensors((engram_hashes,), wait=False)
+                if self._defers_hash_download(engram_hashes, stage):
+                    # The split encoder downloads the hash after the head.
                     self._pending_engram_hashes = engram_hashes
                     logger.info_once(
                         "[DSV41] Engram hash download follows the encoder head"

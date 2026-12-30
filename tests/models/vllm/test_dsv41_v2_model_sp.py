@@ -1333,6 +1333,69 @@ def test_prepare_engram_enqueues_deferred_device_hashes(monkeypatch):
     assert synced[0][0][0] is device_hashes and synced[0][1] is False
 
 
+@pytest.mark.parametrize("on_device", [True, False])
+def test_prepare_engram_enqueues_hbm_hashes_before_staging(monkeypatch, on_device):
+    # Layer 1 on HBM: the head stage reads the device hashes in-graph, so their
+    # deferred program is enqueued before the host stages the step.
+    hashes = torch.ones(4, 3, 1, dtype=torch.int32)
+    if on_device:
+        hashes = hashes.as_subclass(_TpuTensor)
+
+    class Hash:
+        use_slot_cache = False
+        swa_cache_module = SimpleNamespace(kv_cache=None)
+
+        def ensure_cache(self):
+            return True
+
+        def fuses_dead_masks(self, input_ids: torch.Tensor) -> bool:
+            return False
+
+        def __call__(self, *args):
+            return hashes
+
+    meta = SimpleNamespace(
+        seq_lens=torch.tensor([4]), query_start_loc=torch.tensor([0, 4])
+    )
+    ctx = SimpleNamespace(attn_metadata={"swa": meta})
+    monkeypatch.setattr(v2_model.upstream, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(v2_model.upstream, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(
+        v2_model.upstream,
+        "image_sentinel_mask",
+        lambda t: torch.zeros(t.shape, dtype=torch.bool),
+    )
+    monkeypatch.setattr(v2_model, "_cache_slots", lambda *a: None)
+    monkeypatch.setattr(v2_model, "_block_table", lambda *a: None)
+    order = []
+    monkeypatch.setattr(
+        v2_model,
+        "synchronize_tensors",
+        lambda tensors, wait: order.append(("enqueue", tensors[0], wait)),
+    )
+    model = _model_stub(
+        engram_hash=Hash(),
+        engram_swa_prefix="swa",
+        engram_dp_shared_memory=True,
+        start_layer=0,
+        end_layer=20,
+        _ced_boundary=20,
+        _engram_first_split_layer=None,
+        _engram_split_layer=14,
+        _has_cpu_offloaded_engram=lambda: True,
+        _uses_hbm_engram=lambda: True,
+        _host_hash_inputs=lambda *args: None,
+        _stage_engram_layers=lambda start, end, step: order.append((start, end)),
+    )
+    ids = torch.arange(4, dtype=torch.int32)
+    out, _ = v2_model.DeepseekV41Model._prepare_engram(
+        model, ids, ids, torch.zeros((1, 4), dtype=torch.int32), stage="encoder"
+    )
+    assert out is hashes
+    staged = [(0, 14)]
+    assert order == ([("enqueue", hashes, False)] if on_device else []) + staged
+
+
 @pytest.mark.parametrize("rows", [1, 5, 288, 2048])
 def test_early_split_preserves_delayed_carry(monkeypatch, rows):
     monkeypatch.setattr(
