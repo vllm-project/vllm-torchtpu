@@ -29,3 +29,8 @@ def register() -> None:
         "BeamForCausalLM", "vllm_torchtpu.models.beam.model:BeamForCausalLM"
     )
     MODELS_CONFIG_MAP["BeamForCausalLM"] = TPUBeamConfig
+    # Over upstream's CUDA-only entry for the Beam DFlash2 drafter.
+    ModelRegistry.register_model(
+        "DFlash2BeamDraftModel",
+        "vllm_torchtpu.models.beam.dflash2:DFlash2BeamForCausalLM",
+    )

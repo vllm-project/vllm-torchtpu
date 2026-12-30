@@ -15,9 +15,10 @@ and its FP8 checkpoint
 
 - `model.py`: the TPU model, following the layer structure and parameter names
   of upstream `vllm/models/beam/nvidia/model.py`.
+- `dflash2.py`: the DFlash2 drafter (`DFlash2BeamDraftModel` / `DFlash2BeamForCausalLM`).
 - `ops.py`: PyTorch versions of upstream's fused Beam kernels.
 - `config.py`: `TPUBeamConfig`, which rejects unsupported configurations
-  before the weights load.
+  and admits only the DFlash2 drafter before the weights load.
 
 ## Coordination
 
