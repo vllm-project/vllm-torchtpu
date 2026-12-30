@@ -40,6 +40,9 @@ GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 # Rows per indirect DMA of the NoPE-only DMA-ring gather, when they divide the
 # chunk's rows (else GATHER_ATOM_ROWS).
 NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
+# NoPE-only attention fetches a batch's gathered rows as this many DMAs, each
+# waited just before its first token, so compute starts after the first piece.
+NOPE_BKV_DMA_PIECES = 4
 
 
 def cdiv(a, b):
@@ -406,6 +409,7 @@ def _attention_kernel(
     capped_windows: int | None = None,
     split_q: bool = False,
     lse_lane_dense: bool = False,
+    bkv_pieces: int = 1,
 ):
     # Split-q mode (`split_q`): `q_hbm_ref` holds q_nope only and the rope
     # part arrives as a separate input `q_pe_hbm_ref` (first of `refs`), with
@@ -429,7 +433,11 @@ def _attention_kernel(
     # double-buffered window DMAs (two-slot scratch trails the usual scratch).
     # NoPE-only (`cache_kv_rope_hbm_ref is None`, qk_rope_head_dim=0): no RoPE
     # input, VMEM buffers or DMAs; the key is the 512-wide latent alone.
+    # `bkv_pieces` > 1 (NoPE-only) splits each batch's key fetch into that many
+    # DMAs on semaphore rows past the four (five with lse) above, each waited
+    # right before its first token.
     nope_only = cache_kv_rope_hbm_ref is None
+    assert bkv_pieces == 1 or nope_only
     q_pe_hbm_ref = None
     bq_pe_x2_ref = None
     if split_q:
@@ -466,6 +474,9 @@ def _attention_kernel(
         blse_x2_ref = None
 
     assert q_hbm_ref.shape == o_hbm_ref.shape
+    assert batch_size % bkv_pieces == 0
+    piece_rows = batch_size // bkv_pieces
+    piece_sem_row = 5 if return_lse else 4
 
     num_tokens, num_q_heads, head_dim = q_hbm_ref.shape
     # Width of the stored output (q_nope's in split-q mode, else head_dim).
@@ -559,7 +570,23 @@ def _attention_kernel(
         else:
             cp.start()
 
+    def _bkv_piece_copy(seq_idx_start, bkv_sem_idx, piece):
+        first = seq_idx_start - start_seq_idx + piece * piece_rows
+        return pltpu.make_async_copy(
+            cache_kv_nope_hbm_ref.at[pl.ds(first, piece_rows)],
+            bkv_nope_x2_ref.at[bkv_sem_idx, pl.ds(piece * piece_rows, piece_rows)],
+            sems.at[piece_sem_row + piece, bkv_sem_idx],
+        )
+
     def _fetch_bkv_batch(seq_idx_start, bkv_sem_idx, *, wait=False):
+        if bkv_pieces > 1:
+            for piece in range(bkv_pieces):
+                cp = _bkv_piece_copy(seq_idx_start, bkv_sem_idx, piece)
+                if wait:
+                    cp.wait()
+                else:
+                    cp.start()
+            return
         sem_nope = sems.at[0, bkv_sem_idx]
         sem_rope = sems.at[3, bkv_sem_idx]
 
@@ -918,9 +945,10 @@ def _attention_kernel(
                 return
             store_blse(bo_sem_idx, batch_idx, m + jnp.log(l_sum))
 
-        # Wait for cur blocks if not ready yet
+        # Wait for cur blocks if not ready yet (key pieces: in the loop below)
         wait_fetch_bq_batch(batch_start_seq_idx, bi_sem_idx)
-        wait_fetch_bkv_batch(batch_start_seq_idx, bi_sem_idx)
+        if bkv_pieces == 1:
+            wait_fetch_bkv_batch(batch_start_seq_idx, bi_sem_idx)
 
         @pl.when(pl.program_id(0) >= 2)
         def _wait_send():
@@ -936,6 +964,9 @@ def _attention_kernel(
 
         for batch_idx in range(batch_size):
             kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
+            if bkv_pieces > 1 and batch_idx % piece_rows == 0:
+                piece = batch_idx // piece_rows
+                _bkv_piece_copy(batch_start_seq_idx, bi_sem_idx, piece).wait()
             bkv = load_bkv(bi_sem_idx, batch_idx)
             bq = load_bq(bi_sem_idx, batch_idx)
 
@@ -1816,8 +1847,15 @@ def sparse_attention_chunk(
                 )
             )
         # Semaphores for double buffering of bkv_nope, bq, bo, bkv_rope
-        # (+ blse when the log-sum-exp is exported).
-        scratch_shapes.append(pltpu.SemaphoreType.DMA((5 if return_lse else 4, 2)))
+        # (+ blse when the log-sum-exp is exported), then the key pieces.
+        bkv_pieces = NOPE_BKV_DMA_PIECES if nope_only else 1
+        if batch_size % bkv_pieces:
+            bkv_pieces = 1
+        scratch_shapes.append(
+            pltpu.SemaphoreType.DMA(
+                ((5 if return_lse else 4) + (bkv_pieces if bkv_pieces > 1 else 0), 2)
+            )
+        )
         if capped_windows is not None:
             # Overflow fix-up: two window slots per cache, running max / sum /
             # accumulator, and a semaphore per (cache, slot).
@@ -1859,6 +1897,7 @@ def sparse_attention_chunk(
             capped_windows=capped_windows,
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
+            bkv_pieces=bkv_pieces,
         )
         if nope_only:
             kernel_body = _nope_only_kernel_body(
