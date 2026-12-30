@@ -920,6 +920,81 @@ def _attend_step(
                 slots.append(pltpu.bitcast(b.astype(jnp.uint8), geo.cache_dtype))
         return slots
 
+    # pagemask: the rows holding the window's uncached keys, a suffix
+    # (`cached_rows`), are masked in registers when they are within the
+    # last `tail` (with a window of context: at most 2 pages and 1 row
+    # at the served geometry), else first in the page buffer
+    # (`mask_values`). The rows before it are a multiple of 32: 8-bit
+    # tiles.
+    tail = keys - max(keys - 2 * page_rows - 1, 0) // 32 * 32
+    # A request whose last page holds no cached key and whose rows
+    # [page_rows, bare_end) are visible to all of its q_block tokens
+    # (`trim_ok`; every live request at the served geometry) attends the
+    # first num_cols - 1 pages and selects only the scores outside those
+    # rows: the dropped keys' probabilities are exactly 0, so the sums
+    # and the PV accumulate the same terms in the same order.
+    kept = keys - page_rows
+    bare_end = (keys - tail) // 128 * 128
+    trim = (
+        "pagemask" in opt
+        and num_cols > 2
+        and page_rows % 128 == 0
+        and page_rows < bare_end <= kept
+        and q_block <= sliding_window - 1
+        and "x_nobias" not in opt
+    )
+
+    def cached_rows(r):
+        """Per half, the window's first rows holding cached keys."""
+        return [
+            _valid_rows(
+                blocks_ref[r * num_cols],
+                cache_ref[r],
+                half,
+                page_size=page_size,
+                num_blocks=num_cols * words * halves,
+                halves=halves,
+                head_ranks=head_ranks,
+            )
+            for half in range(halves)
+        ]
+
+    def lane_span(lo, hi):
+        # Over both halves, the least and greatest of `lane_pos` (a row's
+        # position past its page's first block start) of rows [lo, hi) of
+        # a page, or of the window past its first block (`_valid_rows`);
+        # static.
+        row = np.arange(lo, hi)[:, None] * halves + np.arange(halves)[None, :]
+        off = row // page_size * head_ranks * page_size + row % page_size
+        return int(off.min()), int(off.max())
+
+    def row_cached(r, row, half_bound):
+        """Whether window row ``row`` holds a cached key in every half
+        (``half_bound`` 1) or in none (0): `cached_rows` are a prefix, so
+        this is its last (first) half's position against the cached
+        length; a few scalar ops instead of `_valid_rows`."""
+        pos = blocks_ref[r * num_cols] * page_size + lane_span(row, row + 1)[half_bound]
+        return pos < cache_ref[r] if half_bound else pos >= cache_ref[r]
+
+    def tail_only(r):
+        """Every row before the last `tail` holds cached keys."""
+        return row_cached(r, keys - tail - 1, 1) if keys > tail else True
+
+    def trim_ok(r):
+        """With `tail_only(r)` (rows before keys - tail >= bare_end cached):
+        the last page holds no cached key and the first row past the first
+        page is seen by every token of a full query block."""
+        cache_len = cache_ref[r]
+        first_seen = cache_len - (sliding_window - 1)
+        second = blocks_ref[r * num_cols + 1] * page_size + lane_span(0, 1)[0]
+        ok = qlen_ref[r] == q_block
+        ok &= row_cached(r, kept, 0)
+        return ok & (second >= first_seen + q_block - 1)
+
+    def trimmed(r):
+        """Request ``r`` attends its first num_cols - 1 pages only."""
+        return trim_ok(r) & tail_only(r) if trim else False
+
     # Step g attends requests g * group + j. Output rows double-buffer per
     # step (`oslot`); pages and query rows prefetch nbuf - 1 steps ahead
     # (`islot`).
@@ -944,7 +1019,8 @@ def _attend_step(
         req = jnp.minimum(req, num_reqs - 1)
         pages = [
             (
-                None,
+                # A trimmed request's last page is never read.
+                jnp.logical_not(trimmed(req)) if c == num_cols - 1 and trim else None,
                 pltpu.make_async_copy(
                     kv_hbm.at[pages_ref[req * num_cols + c]],
                     buf.at[dst, c],
@@ -1021,11 +1097,12 @@ def _attend_step(
         run(copies(req, islot(req)), "wait")
 
     def wait_full(req):
-        # A live request with a full query block (`copies`): one wait per
-        # semaphore, for the bytes of all its copies.
+        # A live, trimmed request (`copies`): one wait per semaphore, for
+        # the bytes of all its copies.
         slot = islot(req)
+        fetched = pl.ds(0, num_cols - 1)
         pltpu.make_async_copy(
-            kv_hbm.at[pl.ds(0, num_cols)], buf.at[slot], sem.at[slot]
+            kv_hbm.at[fetched], buf.at[slot, fetched], sem.at[slot]
         ).wait()
         if not in_vmem:
             pltpu.make_async_copy(
@@ -1072,77 +1149,6 @@ def _attend_step(
     # Per half, a page row's position past its page's first block start
     # (`page_key_positions`): the same for every page.
     page_lane = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
-    # pagemask: the rows holding the window's uncached keys, a suffix
-    # (`cached_rows`), are masked in registers when they are within the
-    # last `tail` (with a window of context: at most 2 pages and 1 row
-    # at the served geometry), else first in the page buffer
-    # (`mask_values`). The rows before it are a multiple of 32: 8-bit
-    # tiles.
-    tail = keys - max(keys - 2 * page_rows - 1, 0) // 32 * 32
-    # A request whose last page holds no cached key and whose rows
-    # [page_rows, bare_end) are visible to all of its q_block tokens
-    # (`trim_ok`; every live request at the served geometry) attends the
-    # first num_cols - 1 pages and selects only the scores outside those
-    # rows: the dropped keys' probabilities are exactly 0, so the sums
-    # and the PV accumulate the same terms in the same order.
-    kept = keys - page_rows
-    bare_end = (keys - tail) // 128 * 128
-    trim = (
-        "pagemask" in opt
-        and num_cols > 2
-        and page_rows % 128 == 0
-        and page_rows < bare_end <= kept
-        and q_block <= sliding_window - 1
-        and "x_nobias" not in opt
-    )
-
-    def cached_rows(r):
-        """Per half, the window's first rows holding cached keys."""
-        return [
-            _valid_rows(
-                blocks_ref[r * num_cols],
-                cache_ref[r],
-                half,
-                page_size=page_size,
-                num_blocks=num_cols * words * halves,
-                halves=halves,
-                head_ranks=head_ranks,
-            )
-            for half in range(halves)
-        ]
-
-    def lane_span(lo, hi):
-        # Over both halves, the least and greatest of `lane_pos` (a row's
-        # position past its page's first block start) of rows [lo, hi) of
-        # a page, or of the window past its first block (`_valid_rows`);
-        # static.
-        row = np.arange(lo, hi)[:, None] * halves + np.arange(halves)[None, :]
-        off = row // page_size * head_ranks * page_size + row % page_size
-        return int(off.min()), int(off.max())
-
-    def row_cached(r, row, half_bound):
-        """Whether window row ``row`` holds a cached key in every half
-        (``half_bound`` 1) or in none (0): `cached_rows` are a prefix, so
-        this is its last (first) half's position against the cached
-        length; a few scalar ops instead of `_valid_rows`."""
-        pos = blocks_ref[r * num_cols] * page_size + lane_span(row, row + 1)[half_bound]
-        return pos < cache_ref[r] if half_bound else pos >= cache_ref[r]
-
-    def tail_only(r):
-        """Every row before the last `tail` holds cached keys."""
-        return row_cached(r, keys - tail - 1, 1) if keys > tail else True
-
-    def trim_ok(r):
-        """With `tail_only(r)` (rows before keys - tail >= bare_end cached):
-        the last page holds no cached key and the first row past the first
-        page is seen by every token of a full query block."""
-        cache_len = cache_ref[r]
-        first_seen = cache_len - (sliding_window - 1)
-        second = blocks_ref[r * num_cols + 1] * page_size + lane_span(0, 1)[0]
-        ok = qlen_ref[r] == q_block
-        ok &= row_cached(r, kept, 0)
-        return ok & (second >= first_seen + q_block - 1)
-
     def mask_values(j):
         """Zeroes the value entries of the uncached keys of request ``j``
         in its page buffer, unless they are all in the last rows."""
@@ -1348,7 +1354,7 @@ def _attend_step(
         if "pagemask" in opt:
             mask_values(j)
         if work is attend and trim:
-            ok = trim_ok(step_reqs[j]) & tail_only(step_reqs[j])
+            ok = trimmed(step_reqs[j])
             pl.when(ok)(functools.partial(attend, j, trimmed=True))
             pl.when(jnp.logical_not(ok))(functools.partial(attend, j))
         else:
