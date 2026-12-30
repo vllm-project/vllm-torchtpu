@@ -75,6 +75,7 @@ from vllm_torchtpu.runner.tpu_runner import (  # noqa: E402
     FusedPostHead,
     TPUModelRunner,
     _fused_post_over_cap,
+    _verify_target_rows,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import (  # noqa: E402
     INVALID_TOKEN_ID,
@@ -1158,3 +1159,18 @@ def test_defer_prev_results_and_patch_registry_hooks():
         mod = __import__(mod_name, fromlist=[attr_name])
         assert callable(getattr(mod, attr_name))
     assert not any("skip_guard_eval_unsafe" in t for t in targets)
+
+
+def test_verify_target_rows_trims_only_bucket_padding(monkeypatch):
+    """The split verify keeps the rows requests can fill (k per padded request,
+    k of every k + 1 bucket tokens, whole TP blocks) and drops only the token
+    bucket's padding rows."""
+    monkeypatch.setattr(envs, "TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", 16, raising=False)
+    assert _verify_target_rows(448, 56, 7, 8) == 392  # 56 requests x 7 drafts
+    assert _verify_target_rows(416, 56, 7, 8) == 368  # 52 requests fill 416 tokens
+    assert _verify_target_rows(384, 56, 7, 8) == 336
+    assert _verify_target_rows(192, 32, 7, 8) == 168
+    assert _verify_target_rows(448, 40, 7, 8) == 280  # 40 padded requests
+    assert _verify_target_rows(64, 10, 5, 8) == 56  # rounded up to TP blocks
+    # 8 live rows: below the row split's minimum, the bucket stays whole.
+    assert _verify_target_rows(64, 1, 7, 8) == 64

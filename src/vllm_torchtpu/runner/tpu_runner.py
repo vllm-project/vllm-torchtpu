@@ -931,6 +931,25 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 _PAD_TOP_P = 2.0
 
 
+def _verify_target_rows(rows: int, num_reqs: int, k: int, tp: int) -> int:
+    """The leading rows of a split verify's ``rows`` target rows (the token
+    bucket's length) that requests can fill, rounded up to whole row-split
+    blocks of ``tp``: at most ``k`` per padded request, and at most ``k`` of
+    every ``k + 1`` tokens of the bucket (each request's bonus token takes
+    one). The rest only pad the target rows (index 0, the padding segment);
+    dropping them takes every rank's block down alike, the all-to-all of the
+    split head with it. Real rows keep their indices, so their keyed draws
+    and the verify's output are the same. ``rows`` when that is no fewer or
+    the row split would not take them. Relies on
+    `get_spec_decode_metadata`'s layout: real target rows first, at most
+    ``k`` a request, padding only at the tail."""
+    need = min(k * num_reqs, rows * k // (k + 1))
+    live = -(-need // tp) * tp
+    if live >= rows or live < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS:
+        return rows
+    return live
+
+
 def _fused_post_over_cap(num_reqs: int, k: int) -> bool:
     """Whether a decode step of `num_reqs` requests at `k` drafts is past
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS (0: no cap)."""
@@ -7288,6 +7307,16 @@ class TPUModelRunner(GPUModelRunner):
         if split_head != bool(row_split):
             raise ValueError("the split verify head needs the keyed row split")
         if split_head:
+            live = _verify_target_rows(
+                target_logits_indices.shape[0],
+                bonus_logits_indices.shape[0],
+                max_draft_tokens,
+                int(row_split[1]),
+            )
+            target_logits_indices = target_logits_indices[:live]
+            draft_token_ids = draft_token_ids[:live]
+            segment_ids = segment_ids[:live]
+            group_indices = group_indices[:live]
             bonus_logits, target_logits = self._fused_post_split_head(
                 self,
                 hidden_states,
