@@ -497,11 +497,8 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
 
 def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp_path):
     """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
+    import json
 
-    import torch
-    from vllm.config import ModelConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,
@@ -509,63 +506,30 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
 
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v3",
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "hidden_size": 2048,
+                "intermediate_size": 4096,
+                "num_hidden_layers": 8,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 16,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "index_topk": 2048,
+                "vocab_size": 32000,
+                "max_position_embeddings": 8192,
+                "torch_dtype": "bfloat16",
+            }
+        )
+    )
     model_dir = str(tmp_path)
 
-    def _fake_model_config(self):
-        mc = MagicMock(spec=ModelConfig)
-        mc.use_mla = True
-        mc.is_hybrid = False
-        mc.is_deepseek_mla = True
-        mc.is_encoder_decoder = False
-        mc.is_multimodal_model = False
-        mc.is_attention_free = False
-        mc.is_pooling_model = False
-        mc.is_cross_encoder = False
-        mc.is_mm_prefix_lm = False
-        mc.uses_mrope = False
-        mc.runner_type = "generate"
-        mc.convert_type = "none"
-        mc.pooler_config = None
-        mc.multimodal_config = None
-        mc.encoder_config = None
-        mc.enable_sleep_mode = False
-        mc.disable_sliding_window = False
-        mc.disable_cascade_attn = False
-        mc.enforce_eager = False
-        mc.max_model_len = 8192
-        mc.max_logprobs = 20
-        mc.seed = 0
-        mc.dtype = torch.bfloat16
-        mc.quantization = None
-        mc.model = model_dir
-        mc.served_model_name = model_dir
-        mc.architectures = ["DeepseekV3ForCausalLM"]
-        mc.hf_text_config = SimpleNamespace(
-            index_topk=2048,
-            kv_lora_rank=512,
-            num_hidden_layers=8,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-        )
-        mc.hf_config = mc.hf_text_config
-        mc.get_num_layers = lambda _pc=None: 8
-        mc.get_head_size = lambda: 576
-        mc.get_total_num_kv_heads = lambda: 1
-        mc.get_num_kv_heads = lambda _pc=None: 1
-        mc.get_sliding_window = lambda: None
-        mc.get_vocab_size = lambda: 32000
-        mc.model_arch_config = SimpleNamespace(
-            total_num_hidden_layers=8,
-            num_hidden_layers=8,
-        )
-        return mc
-
-    monkeypatch.setattr(EngineArgs, "create_model_config", _fake_model_config)
-    monkeypatch.setattr(
-        "vllm.platforms.current_platform",
-        TpuPlatform(),
-    )
+    monkeypatch.setattr("vllm.platforms.current_platform", TpuPlatform())
     monkeypatch.setattr(
         TpuPlatform,
         "get_device_name",
@@ -583,19 +547,25 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     )
     monkeypatch.setattr("vllm_torchtpu.patch_registry.apply", lambda *a, **kw: None)
 
-    # Sanity-check that upstream returns bare string indices ("0", "1", ...).
-    boundary = TurboQuantConfig.get_boundary_skip_layers(_fake_model_config(None))
-    assert boundary and all(idx.isdigit() for idx in boundary)
-
     args = EngineArgs(
         model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
         kv_cache_dtype="turboquant_4bit_nc",
     )
+    # Sanity-check that upstream returns bare string indices ("0", "1", ...).
+    boundary = TurboQuantConfig.get_boundary_skip_layers(args.create_model_config())
+    assert boundary and all(idx.isdigit() for idx in boundary)
+
     vllm_cfg = args.create_engine_config()
     assert vllm_cfg.cache_config.kv_cache_dtype_skip_layers == []
 
     bad_args = EngineArgs(
         model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
         kv_cache_dtype="turboquant_4bit_nc",
         kv_cache_dtype_skip_layers=["3"],
     )
