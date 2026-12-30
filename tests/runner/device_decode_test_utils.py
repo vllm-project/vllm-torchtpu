@@ -201,6 +201,7 @@ def make_runner(
     r._registered_h2d_sources = set()
     r._h2d_reuse = {}
     r._dp_target_bucket = None
+    r._dp_token_counts = {}
     r._attention_capacity = {}
     r._attention_runs_batched_kernel = False
     r.mamba_slot_read_offsets = None
