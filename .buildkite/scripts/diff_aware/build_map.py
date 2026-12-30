@@ -253,6 +253,9 @@ def build_step(
     pods_by_job: dict[int, list[str]] = {}
     processes = clean_exits = recorder_errors = recorder_failures = 0
     missing_recordings = 0
+    # Function lines that map to no file in this repo: fnrec writes only
+    # package and tests/ functions, so these mean lost or misread data.
+    unmapped = 0
     incomplete_uploads: list[str] = []
     retries: set[int] = set()
     pod_folders: set[str] = set()
@@ -295,6 +298,8 @@ def build_step(
                     if repo_path is not None:
                         functions[repo_path].add(qualname)
                         pod_recorded = True
+                    else:
+                        unmapped += 1
             missing_recordings += len(tested_pids - recorded_pids)
             if not upload_complete(files, folder_retries):
                 incomplete_uploads.append(f"{job}/{pod}" if pod else job)
@@ -318,6 +323,7 @@ def build_step(
         "recorder_errors": recorder_errors,
         "recorder_failures": recorder_failures,
         "missing_recordings": missing_recordings,
+        "unmapped_functions": unmapped,
         "incomplete_uploads": sorted(incomplete_uploads),
         "retries": sorted(retries),
         "tests": dict(tests),
@@ -369,6 +375,11 @@ def thin_reasons(
         )
     if health["recorder_errors"]:
         reasons.append(f"the recorder lost {health['recorder_errors']} record(s)")
+    if health["unmapped_functions"]:
+        reasons.append(
+            f"{health['unmapped_functions']} recorded function(s) map to no file "
+            "in this repo"
+        )
     if health["incomplete_uploads"]:
         reasons.append(f"incomplete uploads in {health['incomplete_uploads']}")
     if health["missing_recordings"]:
@@ -419,45 +430,24 @@ def pr_name(key: str, keys: set[str]) -> str:
 
 def merge_rows(recorded: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     """The row for the recorded steps (key, build_step row) standing for one PR
-    step: the step's own row, or, for several, an always-thin union with each
-    step's health under `by_step`."""
+    step: the step's own row, or, for several, an always-thin union of their
+    functions with each step's health under `by_step`."""
     keys = [key for key, _ in recorded]
     if len(recorded) == 1:
         return {**recorded[0][1], "recorded_as": keys}
     functions: dict[str, set[str]] = defaultdict(set)
-    tests: dict[str, int] = defaultdict(int)
     for _, row in recorded:
         for path, names in row["functions"].items():
             functions[path].update(names)
-        for name, count in row["health"]["tests"].items():
-            tests[name] += count
-    healths = [row["health"] for _, row in recorded]
-    outcomes = {h["outcome"] for h in healths}
-    health: dict[str, Any] = {
-        "outcome": outcomes.pop() if len(outcomes) == 1 else "mixed",
-        "jobs_expected": max(h["jobs_expected"] for h in healths),
-        "jobs_seen": sorted({j for h in healths for j in h["jobs_seen"]}),
-        "tests": dict(tests),
-        "files": len(functions),
-        "functions": sum(len(v) for v in functions.values()),
-        "by_step": {key: row["health"] for key, row in recorded},
-    }
-    for name in ("pods", "silent_pods", "incomplete_uploads", "retries"):
-        health[name] = sorted({v for h in healths for v in h[name]})
-    for name in (
-        "processes",
-        "clean_exits",
-        "recorder_errors",
-        "recorder_failures",
-        "missing_recordings",
-    ):
-        health[name] = sum(h[name] for h in healths)
-    health["thin"] = [
+    thin = [
         f"{key}: {reason}" for key, row in recorded for reason in row["health"]["thin"]
-    ] + [f"recorded as several steps: {keys}"]
+    ]
     return {
         "functions": {p: sorted(names) for p, names in sorted(functions.items())},
-        "health": health,
+        "health": {
+            "by_step": {key: row["health"] for key, row in recorded},
+            "thin": [*thin, f"recorded as several steps: {keys}"],
+        },
         "healthy": False,
         "recorded_as": keys,
     }
@@ -534,8 +524,13 @@ def summary(step_map: Mapping[str, Any]) -> list[str]:
         for name, row in steps.items():
             h = row["health"]
             status = "healthy" if row["healthy"] else "THIN: " + "; ".join(h["thin"])
+            head = f"{gen or '-'} {name} (recorded as {', '.join(row['recorded_as'])})"
+            if "by_step" in h:
+                # Several steps share this row; their counts are under by_step.
+                lines.append(f"{head}: {status}")
+                continue
             lines.append(
-                f"{gen or '-'} {name} (recorded as {', '.join(row['recorded_as'])}): "
+                f"{head}: "
                 f"{h['functions']} functions in {h['files']} files, jobs "
                 f"{len(h['jobs_seen'])}/{h['jobs_expected']}, pods {h['pods'] or '-'}, "
                 f"{h['processes']} processes ({h['clean_exits']} clean exits), {status}"

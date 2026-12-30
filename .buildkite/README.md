@@ -588,7 +588,9 @@ parallel job (counted from the recordings' `BUILDKITE_PARALLEL_JOB_COUNT`) or
 a pod is missing, a pod that uploaded files recorded no function of this
 repo, it recorded no functions, none of its processes exited cleanly, the
 recorder did not start in a process (an `#error` file, or one with no
-`#start` header) or lost records (`errors=` above 0), a job or pod folder's
+`#start` header) or lost records (`errors=` above 0), a recorded function
+maps to no file in this repo (fnrec writes only package and `tests/`
+functions, so such a line means lost or misread data), a job or pod folder's
 upload is incomplete (it has no manifest, a file a manifest lists never
 arrived, or a retry whose recordings are there left no manifest; files no
 manifest lists are fine, since processes may still write during an upload),
@@ -605,7 +607,8 @@ across a Nightly about a quarter of recording files lack it, and in some
 healthy steps most do, because those processes are killed rather than
 exiting. No build records a `*_nightly` step and its `*_pr` twin
 together (their `if`s are opposites); if one ever did, they would share one
-thin row, with each step's own health under `by_step`.
+thin row: the union of their functions, with a `health` holding only each
+step's own health under `by_step` and the `thin` reasons.
 
 The map is one JSON object: `version` (`MAP_VERSION`, raised when the format
 changes), `commit`, `build` (the Buildkite pipeline slug, build number and

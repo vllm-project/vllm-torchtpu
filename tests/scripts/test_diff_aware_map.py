@@ -174,7 +174,6 @@ class BuildMapTest(unittest.TestCase):
                 functions=[
                     (_POD_ROOT + "layers/attention.py", "Attn.forward"),
                     (_POD_TESTS + "layers/test_attention.py", "test_attn"),
-                    ("/usr/lib/python3.12/json/__init__.py", "dumps"),
                 ],
             ),
         )
@@ -315,7 +314,32 @@ class BuildMapTest(unittest.TestCase):
         self._write(step, 0, text)
         row = self._row({step: "passed"}, "integration_a")
         self.assertEqual(row["functions"], {})
+        self.assertEqual(row["health"]["unmapped_functions"], 1)
         self.assertIn("recorded no functions", row["health"]["thin"])
+        self.assertIn(
+            "1 recorded function(s) map to no file in this repo", row["health"]["thin"]
+        )
+
+    def test_a_function_line_outside_the_repo_makes_a_healthy_step_thin(
+        self,
+    ) -> None:
+        # fnrec writes only package and tests/ functions, so a line that maps
+        # to no repo file (here: no #tests header to map tests/ by) is lost
+        # data, even when the step's other functions map.
+        step = "v7x_integration_a"
+        text = _process(
+            functions=[
+                (_POD_ROOT + "a.py", "f"),
+                (_POD_TESTS + "test_a.py", "test_f"),
+            ]
+        ).replace(f"#tests\t{_POD_TESTS}\n", "")
+        self._write(step, 0, text)
+        row = self._row({step: "passed"}, "integration_a")
+        self.assertEqual(list(row["functions"]), ["src/vllm_torchtpu/a.py"])
+        self.assertEqual(
+            row["health"]["thin"],
+            ["1 recorded function(s) map to no file in this repo"],
+        )
 
     def test_nightly_step_with_no_pr_twin_keeps_its_nightly_key(self) -> None:
         step = "v7x_unit_tests_only_nightly"
@@ -781,18 +805,25 @@ class BuildMapTest(unittest.TestCase):
         self.assertNotIn("never_called", names)
         self.assertEqual(row["health"]["jobs_expected"], 2)
         self.assertEqual(row["health"]["recorder_errors"], 0)
+        # Every function line real fnrec writes maps to a repo file.
+        self.assertEqual(row["health"]["unmapped_functions"], 0)
         self.assertEqual(row["health"]["thin"], ["parallel jobs missing: [1]"])
 
-    def test_merged_rows_count_both_steps(self) -> None:
+    def test_merged_rows_keep_only_the_union_and_each_steps_health(self) -> None:
         nightly, pr = "v7x_unit_tests_general_nightly", "v7x_unit_tests_general_pr"
         self._write(nightly, 0, _process(functions=[(_POD_ROOT + "a.py", "f")]))
         self._write(pr, 0, _process(functions=[(_POD_ROOT + "b.py", "g")]))
-        health = self._row({nightly: "passed", pr: "passed"}, "unit_tests_general_pr")[
-            "health"
-        ]
+        step_map = self._map({nightly: "passed", pr: "passed"})
+        row = step_map["generations"]["v7x"]["unit_tests_general_pr"]
         self.assertEqual(
-            (health["processes"], health["files"], health["functions"]), (2, 2, 2)
+            sorted(row["functions"]),
+            ["src/vllm_torchtpu/a.py", "src/vllm_torchtpu/b.py"],
         )
+        self.assertEqual(sorted(row["health"]), ["by_step", "thin"])
+        self.assertEqual(row["health"]["by_step"][pr]["processes"], 1)
+        # The summary prints a shared row without the per-step counts.
+        (line,) = self.bm.summary(step_map)
+        self.assertIn("THIN: recorded as several steps", line)
 
     def test_merged_rows_keep_each_steps_health(self) -> None:
         nightly, pr = "v7x_unit_tests_general_nightly", "v7x_unit_tests_general_pr"
@@ -812,9 +843,8 @@ class BuildMapTest(unittest.TestCase):
         )
         row = self._row({nightly: "passed", pr: "failed"}, "unit_tests_general_pr")
         health = row["health"]
-        self.assertEqual(health["outcome"], "mixed")
-        self.assertEqual(health["tests"]["passed"], 3)
         self.assertEqual(sorted(health["by_step"]), [nightly, pr])
+        self.assertEqual(health["by_step"][nightly]["tests"]["passed"], 2)
         self.assertEqual(health["by_step"][pr]["outcome"], "failed")
         self.assertEqual(
             health["thin"],
