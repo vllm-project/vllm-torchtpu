@@ -258,6 +258,7 @@ def test_capture_model_eager_still_brackets():
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=True,
         _megakernel=None,
+        _device_decode=None,
     )
     TPUModelRunner.capture_model(runner)
     assert hooks.calls == ["buckets", "before_capture", "after_warmup"]
@@ -287,6 +288,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=False,
         _megakernel=None,
+        _device_decode=None,
         lora_config=None,
         maybe_setup_dummy_loras=lambda cfg: contextlib.nullcontext(),
         _update_num_xla_graphs=lambda name: None,
