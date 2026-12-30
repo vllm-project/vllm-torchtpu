@@ -78,6 +78,9 @@ def _build_layer(layer_idx: int, quant_config):
         scale = torch.rand((out_dim, 1), generator=gen, dtype=torch.float32) * 0.4 + 0.3
         return w, scale
 
+    def rand_bf16(out_dim: int, in_dim: int) -> torch.Tensor:
+        return (torch.randn(out_dim, in_dim, generator=gen) * 0.5).to(torch.bfloat16)
+
     qkv_proj = QKVParallelLinear(
         hidden_size=HIDDEN,
         head_size=HEAD_DIM,
@@ -113,21 +116,33 @@ def _build_layer(layer_idx: int, quant_config):
         params_dtype=torch.bfloat16,
     )
 
-    for proj_id in ("q", "k", "v"):
-        w_full, s_full = rand_fp8(HEADS * HEAD_DIM, HIDDEN)
-        qkv_proj.weight_loader(qkv_proj.weight, w_full, proj_id)
-        qkv_proj.weight_loader(qkv_proj.weight_scale, s_full, proj_id)
-    o_w, o_s = rand_fp8(HIDDEN, HEADS * HEAD_DIM)
-    o_proj.weight_loader(o_proj.weight, o_w)
-    o_proj.weight_loader(o_proj.weight_scale, o_s)
+    if quant_config is not None:
+        for proj_id in ("q", "k", "v"):
+            w_full, s_full = rand_fp8(HEADS * HEAD_DIM, HIDDEN)
+            qkv_proj.weight_loader(qkv_proj.weight, w_full, proj_id)
+            qkv_proj.weight_loader(qkv_proj.weight_scale, s_full, proj_id)
+        o_w, o_s = rand_fp8(HIDDEN, HEADS * HEAD_DIM)
+        o_proj.weight_loader(o_proj.weight, o_w)
+        o_proj.weight_loader(o_proj.weight_scale, o_s)
 
-    for shard_id in (0, 1):
-        w_full, s_full = rand_fp8(INTERMEDIATE, HIDDEN)
-        gate_up_proj.weight_loader(gate_up_proj.weight, w_full, shard_id)
-        gate_up_proj.weight_loader(gate_up_proj.weight_scale, s_full, shard_id)
-    d_w, d_s = rand_fp8(HIDDEN, INTERMEDIATE)
-    down_proj.weight_loader(down_proj.weight, d_w)
-    down_proj.weight_loader(down_proj.weight_scale, d_s)
+        for shard_id in (0, 1):
+            w_full, s_full = rand_fp8(INTERMEDIATE, HIDDEN)
+            gate_up_proj.weight_loader(gate_up_proj.weight, w_full, shard_id)
+            gate_up_proj.weight_loader(gate_up_proj.weight_scale, s_full, shard_id)
+        d_w, d_s = rand_fp8(HIDDEN, INTERMEDIATE)
+        down_proj.weight_loader(down_proj.weight, d_w)
+        down_proj.weight_loader(down_proj.weight_scale, d_s)
+    else:
+        for proj_id in ("q", "k", "v"):
+            qkv_proj.weight_loader(
+                qkv_proj.weight, rand_bf16(HEADS * HEAD_DIM, HIDDEN), proj_id
+            )
+        o_proj.weight_loader(o_proj.weight, rand_bf16(HIDDEN, HEADS * HEAD_DIM))
+        for shard_id in (0, 1):
+            gate_up_proj.weight_loader(
+                gate_up_proj.weight, rand_bf16(INTERMEDIATE, HIDDEN), shard_id
+            )
+        down_proj.weight_loader(down_proj.weight, rand_bf16(HIDDEN, INTERMEDIATE))
 
     for proj in (qkv_proj, o_proj, gate_up_proj, down_proj):
         proj.to("tpu")
@@ -422,6 +437,114 @@ def _check(rank: int) -> dict:
                         except Exception as exc:  # noqa: BLE001 - reported to the parent
                             traceback.print_exc()
                             out[f"{key}/error"] = repr(exc)
+
+        # 5. Unquantized bf16 layers: streaming hier RS (`bf16` and `fp8` wire)
+        #    on real TP ranks, eager and compiled, with oneshot disarmed.
+        bf16_layers = nn.ModuleList(
+            _build_layer(idx, None) for idx in range(NUM_LAYERS)
+        )
+
+        def run_bf16_patched(
+            positions: torch.Tensor, hidden: torch.Tensor
+        ) -> torch.Tensor:
+            residual = None
+            for layer in bf16_layers:
+                hidden, residual = gemma4_patch._dense_sequence_parallel_forward(
+                    layer, positions, hidden, residual
+                )
+            return hidden
+
+        def run_bf16_upstream(
+            positions: torch.Tensor, hidden: torch.Tensor
+        ) -> torch.Tensor:
+            residual = None
+            for layer in bf16_layers:
+                hidden, residual = gemma4_patch._orig_layer_forward(
+                    layer, positions, hidden, residual
+                )
+            return hidden
+
+        for wire_mode in ("bf16", "fp8"):
+            with set_current_vllm_config(
+                VllmConfig(
+                    additional_config={
+                        "tpu_dense_sequence_parallel": True,
+                        "tpu_dense_sp_hier_rs": wire_mode,
+                    }
+                )
+            ):
+                for layer in bf16_layers:
+                    gemma4_patch._configure_layer(layer, num_hidden_layers=NUM_LAYERS)
+                out[f"bf16_hier_{wire_mode}/has_collectives"] = all(
+                    gemma4_patch._layer_state(layer).streaming_collectives is not None
+                    for layer in bf16_layers
+                )
+                out[f"bf16_hier_{wire_mode}/has_oneshot"] = any(
+                    gemma4_patch._layer_state(layer).oneshot_collectives is not None
+                    for layer in bf16_layers
+                )
+                for how in ("eager", "compiled"):
+                    key = f"bf16_hier_{wire_mode}/{how}"
+                    try:
+                        if how == "eager":
+                            with shape_variants.warmup():
+                                got = run_bf16_patched(pos_sp, x_sp).cpu().float()
+                            want = run_bf16_upstream(pos_sp, x_sp).cpu().float()
+                            fused_ops = []
+                        else:
+                            fused_ops = []
+                            tpu_backend = torch._dynamo.lookup_backend("tpu")
+
+                            def _capture_bf16_tpu(
+                                gm,
+                                example_inputs,
+                                _seen=fused_ops,
+                                _backend=tpu_backend,
+                            ):
+                                _seen.extend(
+                                    str(n.target)
+                                    for n in gm.graph.nodes
+                                    if "dense_sp_rs_" in str(n.target)
+                                    or "dense_sp_oneshot_" in str(n.target)
+                                )
+                                return _backend(gm, example_inputs)
+
+                            torch._dynamo.reset()
+                            with torch.no_grad(), shape_variants.warmup():
+                                fn_patched = torch.compile(
+                                    run_bf16_patched,
+                                    backend=_capture_bf16_tpu,
+                                    fullgraph=True,
+                                    dynamic=False,
+                                )
+                                got = fn_patched(pos_sp, x_sp).cpu().float()
+                            torch._dynamo.reset()
+                            with torch.no_grad():
+                                fn_upstream = torch.compile(
+                                    run_bf16_upstream,
+                                    backend="tpu",
+                                    fullgraph=True,
+                                    dynamic=False,
+                                )
+                                want = fn_upstream(pos_sp, x_sp).cpu().float()
+                        diff = (got - want).abs()
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                got.reshape(1, -1), want.reshape(1, -1)
+                            ).item()
+                        )
+                        out[key] = {
+                            "shape": list(got.shape),
+                            "max_abs_err": float(diff.max()),
+                            "mean_abs_err": float(diff.mean()),
+                            "ref_max_abs": float(want.abs().max()),
+                            "cosine_sim": cos,
+                            "checksum": float(got.sum()),
+                            "fused_ops": fused_ops,
+                        }
+                    except Exception as exc:  # noqa: BLE001 - reported to the parent
+                        traceback.print_exc()
+                        out[f"{key}/error"] = repr(exc)
         return out
 
 
@@ -554,6 +677,48 @@ def test_gemma4_dense_sequence_parallel_on_real_collectives(tmp_path) -> None:
                 assert max(checksums) - min(checksums) <= 1e-2 * max(
                     abs(checksums[0]), 1.0
                 ), (wire_mode, bucket, how, checksums)
+
+    for wire_mode in ("bf16", "fp8"):
+        for r in results:
+            assert r["check"][f"bf16_hier_{wire_mode}/has_collectives"], (
+                r["rank"],
+                wire_mode,
+            )
+            assert not r["check"][f"bf16_hier_{wire_mode}/has_oneshot"], (
+                r["rank"],
+                wire_mode,
+            )
+        for how in ("eager", "compiled"):
+            key = f"bf16_hier_{wire_mode}/{how}"
+            checksums = []
+            for r in results:
+                err_key = f"{key}/error"
+                assert err_key not in r["check"], (
+                    f"rank={r['rank']} bf16 wire={wire_mode} how={how}: "
+                    f"{r['check'][err_key]}"
+                )
+                case = r["check"][key]
+                assert case["shape"] == [SP_TOKENS, HIDDEN], (
+                    r["rank"],
+                    wire_mode,
+                    case,
+                )
+                if how == "compiled":
+                    assert len(case["fused_ops"]) == 4, (r["rank"], wire_mode, case)
+                    assert all(
+                        f"dense_sp_rs_{wire_mode}_bf16act_" in op
+                        for op in case["fused_ops"]
+                    ), (r["rank"], wire_mode, case["fused_ops"])
+                min_cos = 0.995 if wire_mode == "bf16" else 0.99
+                max_mae = 0.02 if wire_mode == "bf16" else 0.04
+                assert case["cosine_sim"] >= min_cos, (r["rank"], wire_mode, how, case)
+                assert case["mean_abs_err"] <= max_mae * max(
+                    case["ref_max_abs"], 1.0
+                ), (r["rank"], wire_mode, how, case)
+                checksums.append(case["checksum"])
+            assert max(checksums) - min(checksums) <= 1e-2 * max(
+                abs(checksums[0]), 1.0
+            ), ("bf16", wire_mode, how, checksums)
 
 
 if __name__ == "__main__":
