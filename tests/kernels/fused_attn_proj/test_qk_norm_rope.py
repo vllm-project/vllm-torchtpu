@@ -105,36 +105,94 @@ def _assert_bf16_close_ulp(
     got: jax.Array,
     want: jax.Array,
     *,
+    head_dim: int,
+    rotary_dim: int = 0,
+    allow_rot_pair_ulp: bool = False,
     allow_f32_cancel: bool = False,
     err_msg: str = "",
 ) -> None:
-    """Assert bf16 outputs match bit-for-bit except at most a tiny measured
-    fraction of elements differing by <= 2 ULP (or <= 2^-24 on f32 cos/sin
-    near-zero cancellation)."""
+    """Assert bf16 outputs match within tight per-element ULP bounds.
+
+    Unrotated dims (``[rotary_dim:]``) must be within <= 1 ULP. Rotated dims
+    allow <= 2 ULP; with ``allow_rot_pair_ulp=True`` (CPU ``interpret=True``
+    only), they also allow ``<= 2^-6 * hypot(o1, o2)``. On XLA:CPU, AVX-512
+    lowers 16-wide ``rsqrt`` via 14-bit ``vrsqrt14ps`` vs 12-bit ``vrsqrtps``
+    at narrower widths (and AVX2 uses 12-bit ``vrsqrtps`` everywhere), and
+    YNNPACK fuses ``reduce``+``rsqrt`` above 4096 elements. A 1-f32-ULP
+    ``inv_rms`` shift can flip a bf16 midpoint before RoPE by 1 bf16 ULP, which
+    under near-zero cancellation appears as many output ULPs while staying
+    bounded by the rotation-invariant pair norm ``hypot(o1, o2)``.
+    """
     got_f32 = np.asarray(got.astype(jnp.float32))
     want_f32 = np.asarray(want.astype(jnp.float32))
     assert np.all(np.isfinite(got_f32)) and np.all(np.isfinite(want_f32)), err_msg
     ulp = _bf16_ulp_diff(got, want)
     diff_frac = float(np.mean(ulp > 0))
     assert diff_frac <= 1e-3, f"{err_msg}: diff_frac={diff_frac:.6f} > 1e-3"
-    ok = ulp <= 2
-    if allow_f32_cancel:
-        ok = ok | (np.abs(got_f32 - want_f32) <= 2.0**-24)
+    got_2d = got_f32.reshape(-1, head_dim)
+    want_2d = want_f32.reshape(-1, head_dim)
+    ulp_2d = ulp.reshape(-1, head_dim)
+    abs_2d = np.abs(got_2d - want_2d)
+    ok = ulp_2d <= 1
+    if rotary_dim > 0:
+        n = rotary_dim // 2
+        ok_rot = ulp_2d[:, :rotary_dim] <= 2
+        if allow_rot_pair_ulp:
+            pair_norm = np.hypot(want_2d[:, :n], want_2d[:, n:rotary_dim])
+            pair_norm_full = np.concatenate([pair_norm, pair_norm], axis=-1)
+            ok_rot = ok_rot | (abs_2d[:, :rotary_dim] <= (2.0**-6) * pair_norm_full)
+        if allow_f32_cancel:
+            ok_rot = ok_rot | (abs_2d[:, :rotary_dim] <= 2.0**-24)
+        ok[:, :rotary_dim] = ok_rot
     assert np.all(ok), (
         f"{err_msg}: max_ulp={int(ulp.max())}, "
-        f"max_abs={float(np.abs(got_f32 - want_f32).max()):.3e}"
+        f"max_abs={float(abs_2d.max()):.3e}, diff_frac={diff_frac:.6f}"
     )
 
 
-def _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d):
-    # XLA:CPU sums a long array's rows in another order (2048 rows: 1202 of
-    # 4096 row norms differ by an ulp), so the reference runs per 256 rows.
-    ref = jax.jit(_reference, static_argnums=(4, 5, 6))
-    chunks = [
-        ref(qkv[i : i + 256], q_w, k_w, cos_sin[i : i + 256], hq, hkv, d)
-        for i in range(0, qkv.shape[0], 256)
-    ]
-    return [jnp.concatenate(parts) for parts in zip(*chunks, strict=True)]
+def _rms_rope_2d(x, w, cos_sin):
+    n = cos_sin.shape[-1] // 2
+    x32 = x.astype(jnp.float32)
+    inv = jax.lax.rsqrt(jnp.mean(x32 * x32, -1, keepdims=True) + EPS)
+    normed = (x32 * inv * (w.astype(jnp.float32) + 1.0)).astype(jnp.bfloat16)
+    c = cos_sin[:, :n].astype(jnp.float32)
+    s = cos_sin[:, n:].astype(jnp.float32)
+    x1 = normed[:, :n].astype(jnp.float32)
+    x2 = normed[:, n : 2 * n].astype(jnp.float32)
+    o1 = (x1 * c - x2 * s).astype(normed.dtype)
+    o2 = (x2 * c + x1 * s).astype(normed.dtype)
+    return jnp.concatenate([o1, o2, normed[:, 2 * n :]], -1)
+
+
+def _reference_cpu(qkv, q_w, k_w, cos_sin, hq, hkv, d):
+    """Per-head 2D chunked reference for CPU ``interpret=True`` tests only.
+
+    On XLA:CPU, AVX-512 lowers 16-wide ``rsqrt`` (``vrsqrt14ps``, 14-bit LUT)
+    differently from narrower ``<=8``-wide ``rsqrt`` (``vrsqrtps``, 12-bit LUT,
+    used everywhere on AVX2), and YNNPACK fuses ``reduce``+``rsqrt`` past 4096
+    elements. Running 2D ``(chunk, d)`` slices (<= 256 rows) aligns the CPU
+    reference's ``rms_norm`` shape with the kernel's per-head tiles.
+    """
+    num_tokens = qkv.shape[0]
+    fn = jax.jit(_rms_rope_2d)
+    q_parts, k_parts, gate_parts = [], [], []
+    for i in range(0, num_tokens, 256):
+        qkv_c = qkv[i : i + 256]
+        cs_c = cos_sin[i : i + 256]
+        t_c = qkv_c.shape[0]
+        q_gate = qkv_c[:, : 2 * hq * d].reshape(t_c, hq, 2 * d)
+        q_c, gate_c = q_gate[..., :d], q_gate[..., d:]
+        k_c = qkv_c[:, 2 * hq * d : (2 * hq + hkv) * d].reshape(t_c, hkv, d)
+        q_parts.append(jnp.stack([fn(q_c[:, h, :], q_w, cs_c) for h in range(hq)], 1))
+        k_parts.append(
+            jnp.concatenate([fn(k_c[:, h, :], k_w, cs_c) for h in range(hkv)], -1)
+        )
+        gate_parts.append(gate_c.reshape(t_c, hq * d))
+    return (
+        jnp.concatenate(q_parts),
+        jnp.concatenate(k_parts),
+        jnp.concatenate(gate_parts),
+    )
 
 
 def _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, *, interpret: bool):
@@ -152,12 +210,16 @@ def _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, *, interpret: bool):
         eps=EPS,
         interpret=interpret,
     )
-    want = _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d)
-    # Gate is a plain copy and must be bit-exact. For q/k: with bf16 cos/sin,
-    # products are exact in f32 so any tiny ULP diff comes only from XLA:CPU
-    # rms_norm row-sum reduction order across (tile, hq, d) vs (tile, d); with
-    # f32 cos/sin, FMA contraction can also shift rounding or near-zero
-    # cancellations (e.g. ~1.5e-8 at 7.6e-7).
+    if interpret:
+        want = _reference_cpu(qkv, q_w, k_w, cos_sin, hq, hkv, d)
+    else:
+        want = jax.jit(_reference, static_argnums=(4, 5, 6))(
+            qkv, q_w, k_w, cos_sin, hq, hkv, d
+        )
+    # Gate is a plain copy and must be bit-exact. On TPU with bf16 cos/sin the
+    # 3D unfused reference matches bit-for-bit. On CPU interpret=True, XLA:CPU
+    # AVX-512 vs AVX2 rsqrt/YNN differences can shift inv_rms by 1 f32 ULP;
+    # with f32 cos/sin, FMA contraction can also shift near-zero cancellations.
     allow_f32_cancel = cos_sin_dtype == jnp.float32
     for name, g, w in zip(("q", "k", "gate"), got, want, strict=True):
         assert g.shape == w.shape and g.dtype == w.dtype, name
@@ -165,7 +227,13 @@ def _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, *, interpret: bool):
             np.testing.assert_array_equal(_bf16_bits(g), _bf16_bits(w), err_msg=name)
         else:
             _assert_bf16_close_ulp(
-                g, w, allow_f32_cancel=allow_f32_cancel, err_msg=name
+                g,
+                w,
+                head_dim=d,
+                rotary_dim=rot,
+                allow_rot_pair_ulp=interpret,
+                allow_f32_cancel=allow_f32_cancel,
+                err_msg=name,
             )
 
 
@@ -237,9 +305,41 @@ def test_rejects_columns_of_another_layout():
         )
 
 
+def test_assert_bf16_close_ulp_bounds():
+    base = jnp.zeros((8, 1, 256), dtype=jnp.bfloat16)
+    want = base.at[0, 0, 16].set(jnp.bfloat16(-0.0213623046875))
+    want = want.at[0, 0, 48].set(jnp.bfloat16(-0.345703125))
+    # 7 output ULPs on near-zero cancellation, well within 2^-6 * pair_norm.
+    got_cancel = want.at[0, 0, 16].set(jnp.bfloat16(-0.0205078125))
+    _assert_bf16_close_ulp(
+        got_cancel, want, head_dim=256, rotary_dim=64, allow_rot_pair_ulp=True
+    )
+    with pytest.raises(AssertionError, match="max_ulp=7"):
+        _assert_bf16_close_ulp(
+            got_cancel, want, head_dim=256, rotary_dim=64, allow_rot_pair_ulp=False
+        )
+    # Real rotated-dim error above 2^-6 * pair_norm still fails.
+    got_bad_rot = want.at[0, 0, 16].set(jnp.bfloat16(-0.05))
+    with pytest.raises(AssertionError):
+        _assert_bf16_close_ulp(
+            got_bad_rot, want, head_dim=256, rotary_dim=64, allow_rot_pair_ulp=True
+        )
+    # Unrotated dims stay capped at <= 1 ULP even with allow_rot_pair_ulp=True.
+    want_unrot = base.at[0, 0, 128].set(jnp.bfloat16(1.0))
+    got_unrot_2ulp = base.at[0, 0, 128].set(jnp.bfloat16(1.015625))
+    with pytest.raises(AssertionError, match="max_ulp=2"):
+        _assert_bf16_close_ulp(
+            got_unrot_2ulp,
+            want_unrot,
+            head_dim=256,
+            rotary_dim=64,
+            allow_rot_pair_ulp=True,
+        )
+
+
 def _check_quantized_kv_matches(hq, num_tokens, scales, *, interpret: bool):
-    hkv, d = 1, 256
-    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, 64)
+    hkv, d, rot = 1, 256, 64
+    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, rot)
     # Spread k and v past the fp8 range so the clamp is exercised.
     qkv = qkv * jnp.asarray(64.0, jnp.bfloat16)
     mult = [(w.astype(jnp.float32) + 1.0).reshape(1, d) for w in (q_w, k_w)]
@@ -256,7 +356,12 @@ def _check_quantized_kv_matches(hq, num_tokens, scales, *, interpret: bool):
         kv_dtype="float8_e4m3fn",
         interpret=interpret,
     )
-    q_ref, k_ref, gate_ref = _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d)
+    if interpret:
+        q_ref, k_ref, gate_ref = _reference_cpu(qkv, q_w, k_w, cos_sin, hq, hkv, d)
+    else:
+        q_ref, k_ref, gate_ref = jax.jit(_reference, static_argnums=(4, 5, 6))(
+            qkv, q_w, k_w, cos_sin, hq, hkv, d
+        )
     v = qkv[:, (2 * hq + hkv) * d :]
 
     def quantize(x, scale):
@@ -271,9 +376,14 @@ def _check_quantized_kv_matches(hq, num_tokens, scales, *, interpret: bool):
     ):
         assert got.shape == want.shape and got.dtype == want.dtype, name
         if name == "q" and interpret:
-            # With bf16 cos/sin, any tiny ULP diff comes from XLA:CPU rms_norm
-            # row-sum reduction order across (tile, hq, d) vs (tile, d).
-            _assert_bf16_close_ulp(got, want, err_msg=name)
+            _assert_bf16_close_ulp(
+                got,
+                want,
+                head_dim=d,
+                rotary_dim=rot,
+                allow_rot_pair_ulp=True,
+                err_msg=name,
+            )
         elif got.dtype == jnp.bfloat16:
             np.testing.assert_array_equal(
                 _bf16_bits(got), _bf16_bits(want), err_msg=name
