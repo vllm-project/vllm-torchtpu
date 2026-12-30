@@ -4895,7 +4895,9 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             logits_list,
             num_reqs_list,
             scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
-            model_config=SimpleNamespace(max_logprobs=max_logprobs),
+            model_config=SimpleNamespace(
+                max_logprobs=5 if max_logprobs == 0 else max_logprobs
+            ),
             # Temperature 0: every row samples its argmax, whatever the noise.
             _build_padded_sampling_params=lambda start, end, logits: (
                 torch.zeros((logits.shape[0], 1)),
@@ -4913,13 +4915,17 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
         runner.sample_from_logits_func = (
             TPUModelRunner.sample_from_logits.__wrapped__.__get__(runner)
         )
-        gather_logprobs = TPUModelRunner.gather_logprobs.__wrapped__.__get__(runner)
 
-        def recording_gather_logprobs(*args, **kwargs):
-            gathered.append(gather_logprobs(*args, **kwargs))
-            return gathered[-1]
+        def recording(gather):
+            def record(*args, **kwargs):
+                gathered.append(gather(*args, **kwargs))
+                return gathered[-1]
 
-        runner.gather_logprobs = recording_gather_logprobs
+            return record
+
+        for name in ("gather_logprobs", "gather_sampled_token_logprobs"):
+            gather = getattr(TPUModelRunner, name).__wrapped__.__get__(runner)
+            setattr(runner, name, recording(gather))
         return TPUModelRunner.sample_tokens(runner, None)
 
     deferred = run(async_scheduling)
