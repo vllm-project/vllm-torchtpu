@@ -108,6 +108,50 @@ class SharedFeatures:
     # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
     gdn_two_slot_ckpts: bool = False
 
+    # The batched RPA kernel package whose kernel the batched RPA attention
+    # layers run (`layers/adapter/attention.batched_rpa_kernel_module`; the
+    # default, kernels/experimental/batched_rpa, is called directly). A model
+    # directory with its own copy of the kernel names the copy, which builds
+    # each layer's kernel call and its options, for the configurations it was
+    # validated on (`models/qwen3_5`, Qwen3.8-2.4T decode profile).
+    # Off by default: a copy is validated only on its own model's
+    # configurations. TODO(yinlin09): removed once that copy's changes
+    # (one-pass verify windows, one-query draft passes, interior decode blocks,
+    # page runs) are folded back into kernels/experimental/batched_rpa and the
+    # copy is deleted, after a same-rig decode A/B of Qwen3.5 with MTP on the
+    # batched RPA backend shows no slower step.
+    batched_rpa_kernel_module: str = "vllm_torchtpu.kernels.experimental.batched_rpa"
+
+    # KV cache setup (batched RPA, HND pages, unified KV layout): hand every
+    # attention layer its kernel pages per manager block
+    # (`runner/kv_page_runs.bind_kv_page_runs`), which decode steps copy with
+    # one DMA. Needs a `batched_rpa_kernel_module` whose kernel copies them.
+    # Off by default: timed only on Qwen3.8-2.4T decode. TODO(yinlin09): make
+    # it the default and delete this field once a same-rig decode A/B of a
+    # second model with HND pages shows no slower step and the page-run kernel
+    # is folded back into kernels/experimental/batched_rpa.
+    batched_rpa_kv_page_runs: bool = False
+
+    # The module of a model directory's ragged all-to-all MoE exchange ("":
+    # none; every MoE layer keeps its main path). The NVFP4 and unquantized
+    # MoE methods offer their layers to it at weight load and run the admitted
+    # ones with it, and the MoE runner hands it each layer whose owner combine
+    # it armed (its functions: "MoE exchange module" in
+    # docs/developers_guide/model_directories.md).
+    # Off by default: the exchange is validated only on Qwen3.8-2.4T decode
+    # under DP + EP. TODO(yinlin09): removed once a same-rig decode A/B of a
+    # second DP + EP MoE model (NVFP4 Qwen3.5-397B or GLM-5) shows no slower
+    # step with it; the exchange then moves into layers/ as a shared EP path
+    # and the folder's copy is deleted.
+    moe_exchange_module: str = ""
+
+    # The router top-k module that `moe_routing.select_experts` tries first ("": none).
+    # Off by default: the softmax top-k kernel was timed only on Qwen3.8-2.4T
+    # decode. TODO(yinlin09): removed once the kernel moves to
+    # kernels/router_topk.py after a same-rig decode A/B of a second
+    # softmax-scored MoE model shows no slower step with it.
+    moe_router_topk_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
