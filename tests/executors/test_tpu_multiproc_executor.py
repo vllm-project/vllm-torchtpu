@@ -248,15 +248,18 @@ def _new_request(prompt_token_ids, req_id="r0"):
 
 @patch.object(MultiprocExecutor, "execute_model", return_value="out")
 def test_execute_model_sends_new_prompts_as_int_arrays(mock_super):
-    """New requests' prompts go to the workers as array('i') with the same
-    tokens; the worker copies and reads them as before."""
+    """New requests' prompts and block ids go to the workers as array('i')
+    with the same entries; the worker copies and reads them as before."""
     import pickle
     from array import array
 
     import numpy as np
     import torch
 
+    # A window's null placeholders, a table with nulls inside, a plain one.
+    block_ids = ([0, 0, 0, 7, 300], [0, 5, 0, 6], [1, 2], [])
     new_req = _new_request(list(_PROMPT))
+    new_req.block_ids = block_ids
     no_ids = _new_request(None)
     scheduler_output = MagicMock(scheduled_new_reqs=[new_req, no_ids])
     executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
@@ -271,6 +274,8 @@ def test_execute_model_sends_new_prompts_as_int_arrays(mock_super):
     received = pickle.loads(pickle.dumps(new_req, protocol=pickle.HIGHEST_PROTOCOL))
     prompt = received.prompt_token_ids
     assert received.prompt_len == len(_PROMPT)
+    assert all(isinstance(ids, array) for ids in received.block_ids)
+    assert tuple(map(list, received.block_ids)) == block_ids
     assert type(prompt[1]) is int and list(prompt) == _PROMPT
     token_ids_cpu = np.zeros((1, len(_PROMPT) + 8), dtype=np.int32)
     token_ids_cpu[0, : len(_PROMPT)] = prompt

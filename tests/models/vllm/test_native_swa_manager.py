@@ -8,11 +8,12 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -21,6 +22,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
+
+import vllm_torchtpu
 
 pytestmark = pytest.mark.cpu_test
 
@@ -159,6 +162,44 @@ def test_deferred_free_returns_blocks_to_shared_pool():
     assert cache.block_pool.get_num_free_blocks() == before - 12
     cache.block_pool.free_blocks(reversed(blocks))
     assert cache.block_pool.get_num_free_blocks() == before
+
+
+@pytest.mark.parametrize("caching", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_passing_over_null_placeholders_ends_as_vllms_walk(
+    monkeypatch, caching, deferred
+):
+    """The patched free and block-id listing do not visit the placeholders a
+    window leaves behind; the ids and the pool are those of vLLM's walk."""
+
+    def run():
+        cache = manager(caching=caching, groups=2)
+        req = request()
+        assert cache.allocate_slots(req, 512) is not None
+        req.num_computed_tokens = 512
+        assert cache.allocate_slots(req, 6) is not None
+        tables = cache.get_block_ids(req.request_id)
+        pool = cache.block_pool
+        if deferred:
+            pool.free_blocks(reversed(cache.pop_blocks_for_free(req)))
+        else:
+            cache.free(req)
+        return (
+            tables,
+            [b.block_id for b in pool.free_block_queue.get_all_free_blocks()],
+            [b.ref_cnt for b in pool.blocks],
+        )
+
+    walked = run()
+    assert [ids.count(0) for ids in walked[0]] == [0, 12, 12]
+    for cls, name in (
+        (SingleTypeKVCacheManager, "pop_blocks_for_free"),
+        (KVCacheBlocks, "get_block_ids"),
+    ):
+        monkeypatch.setattr(cls, name, getattr(cls, name))
+    vllm_torchtpu._patch_vllm_free_skips_null_blocks()
+    vllm_torchtpu._patch_vllm_block_ids_skip_null_blocks()
+    assert run() == walked
 
 
 @pytest.mark.parametrize("caching", [False, True])

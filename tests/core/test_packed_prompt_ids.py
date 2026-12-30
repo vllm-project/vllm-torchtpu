@@ -15,6 +15,7 @@
 the same list; the engine's block hashes and the router's prefix hashes from
 the packed array match those from the list."""
 
+import pickle
 import random
 import types
 from array import array
@@ -458,6 +459,17 @@ def test_structured_output_pops_a_copy_like_the_list(array_prompt, committed):
         tokens[kind] = list(request.all_token_ids)
     assert seen["array"] == seen["list"] and len(seen["list"]) == 2
     assert tokens["array"] == tokens["list"]
+
+
+def test_the_executor_broadcast_hands_the_worker_its_own_prompt(array_prompt):
+    prompt = received_request(random_ids(3 * BLOCK + 1)).prompt_token_ids
+    data = pickle.dumps(prompt, protocol=5, buffer_callback=(sent := []).append)
+    slot = bytearray(sent[0].raw())
+    received = pickle.loads(data, buffers=[slot])
+    slot[:] = bytes(len(slot))  # vLLM's queue writes the next message there
+    in_band = [pickle.loads(pickle.dumps(prompt, protocol=p)) for p in (4, 5)]
+    for ids in (received, *in_band):
+        assert type(ids) is type(prompt) and ids == prompt
 
 
 def test_scheduler_and_runner_copies_share_the_prompt(array_prompt):
