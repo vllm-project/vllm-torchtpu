@@ -25,7 +25,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
-from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.kernels.mla.sparse import causal_dense, dsa_gather, native_sc_gather
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -1111,6 +1111,7 @@ def prepare_outputs(
         "topk_cap",
         "lse_lane_dense",
         "skip_dead_gather_atoms",
+        "causal_dense_rows",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1148,6 +1149,7 @@ def sparse_ragged_paged_attention(
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     skip_dead_gather_atoms: bool = False,
+    causal_dense_rows: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1227,6 +1229,10 @@ def sparse_ragged_paged_attention(
         gathering their "-1" padding, which the attention zeroes and masks.
         Same output; pays off when rows hold far fewer than `topk` live
         entries (early prefill positions).
+      causal_dense_rows: NoPE only, without `return_lse` (ignored otherwise):
+        chunks whose rows each selected every causal key skip the gather and
+        attend their sequence's pages densely (`causal_dense`). Same keys and
+        softmax, accumulated online across pages.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1420,6 +1426,23 @@ def sparse_ragged_paged_attention(
             dead_atom_rows=dead_atom_rows,
         )
 
+    token_end = cu_q_lens[distribution[2]]
+    dense_plan = None
+    if (
+        causal_dense_rows
+        and nope_only
+        and physical_indices is not None
+        and page_indices is not None
+        and not return_lse
+    ):
+        dense_plan = causal_dense.plan_causal_dense_rows(
+            topk_indices,
+            kv_lens,
+            cu_q_lens,
+            token_end,
+            chunk_size=gather_and_attention_chunk_size,
+        )
+
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
     # instead of tripping on uninitialised memory.
@@ -1447,7 +1470,12 @@ def sparse_ragged_paged_attention(
             lse,
             start_pos=start_pos,
             end_pos=end_pos,
-            token_end=cu_q_lens[distribution[2]],
+            # A dense chunk is left to `causal_dense` below: no sparse rows.
+            token_end=(
+                token_end
+                if dense_plan is None
+                else jnp.where(dense_plan[0][i], start_pos, token_end)
+            ),
             sm_scale=sm_scale,
             k_scale=k_scale,
             attention_kernel_batch_size=attention_kernel_batch_size,
@@ -1479,6 +1507,20 @@ def sparse_ragged_paged_attention(
             q, lse = result
         else:
             q = result
+
+    if dense_plan is not None:
+        # Dense chunks' rows still hold their queries.
+        _, first_row, num_rows, first_kv_len = dense_plan
+        q = causal_dense.causal_dense_nope_attention(
+            q,
+            cache_kv_nope,
+            first_row,
+            num_rows,
+            first_kv_len,
+            page_indices,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
 
     # [max_num_tokens, actual_num_q_heads, actual_head_dim]
     out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)

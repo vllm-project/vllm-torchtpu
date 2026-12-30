@@ -114,11 +114,12 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None
     small chunk otherwise walks one token per grid step). Steps of at least
     `SPARSE_MLA_NOPE_LARGE_STEP_TOKENS` use `SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS`.
     `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both. Those large steps also skip
-    gathering the "-1" padding of short top-k rows (prefill positions below
-    the top-k width), which decode-sized steps rarely hold.
+    gathering the "-1" padding of short top-k rows and attend chunks whose
+    rows all selected every causal key densely (prefill positions below the
+    top-k width), which decode-sized steps rarely hold.
     """
     large = num_tokens >= SPARSE_MLA_NOPE_LARGE_STEP_TOKENS
-    skip = {"skip_dead_gather_atoms": True} if large else {}
+    skip = {"skip_dead_gather_atoms": True, "causal_dense_rows": True} if large else {}
     if envs.TPU_SPARSE_MLA_CHUNK_TOKENS is not None:
         return skip
     batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE

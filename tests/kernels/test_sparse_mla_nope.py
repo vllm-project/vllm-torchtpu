@@ -171,6 +171,29 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(
     assert "MLA-sparsecore-p_nope" in mlir
 
 
+@pytest.mark.parametrize("chunk", (256, 2048))
+def test_nope_only_sparse_attention_causal_dense_lowers(chunk):
+    def attend(q, nope, topk, pages, cu_q_lens, distribution):
+        return sparse_kernel.sparse_ragged_paged_attention(
+            q,
+            nope,
+            None,
+            topk,
+            pages,
+            cu_q_lens,
+            distribution,
+            sm_scale=0.0625,
+            cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=256,
+            skip_dead_gather_atoms=True,
+            causal_dense_rows=True,
+        )
+
+    mlir = _export(attend, *_seq_inputs(chunk))
+    assert "MLA-causal-dense-nope" in mlir
+    assert "sc_native_sc_gather_nope_t128_ring4_live_skip" in mlir
+
+
 @pytest.mark.parametrize("out_size,atom_rows", [(16 * GLM_TOPK, 128), (192, 64)])
 @pytest.mark.parametrize("skip", [False, True])
 def test_nope_ring_gather_lowers(out_size, atom_rows, skip):
