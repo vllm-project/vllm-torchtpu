@@ -573,6 +573,10 @@ class DeviceDecodeController:
         thinking_budget = r._thinking_budget
         if thinking_budget and not thinking_budget.requests.keys().isdisjoint(req_ids):
             return UNSUPPORTED_SAMPLING
+        # The stock sampler forces trace_decode_token_ids; the head does not.
+        trace_replay = r._trace_replay
+        if trace_replay is not None and trace_replay.active_in(req_ids):
+            return UNSUPPORTED_SAMPLING
         if scheduler_output.scheduled_encoder_inputs:
             return ENCODER_OR_KV
         if scheduler_output.kv_connector_metadata is not None:
@@ -695,11 +699,13 @@ class DeviceDecodeController:
                 f"{num_tokens_padded} toks",
                 num_reqs=shape.num_reqs,
             ),
+            # The DP token counts the stock forward passes: with
+            # sequence-parallel MoE at DP 1, the runner's persistent counts.
             set_forward_context(
                 attn_metadata,
                 r.vllm_config,
                 num_tokens=num_tokens_padded,
-                num_tokens_across_dp=None,
+                num_tokens_across_dp=r._dp_num_tokens_across_dp(num_tokens_padded),
             ),
             set_vllm_model_wrapper_context(
                 mesh=r.mesh,

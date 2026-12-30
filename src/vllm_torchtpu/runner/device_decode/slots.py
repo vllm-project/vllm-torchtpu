@@ -32,6 +32,7 @@ from typing import Any, Final
 import numpy as np
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
     zeros_h2d_source,
@@ -266,11 +267,10 @@ def _write_back_impl(
 
 # Padded rows of every write target the null slot with its own values, so the
 # duplicate indices of a scatter all write the same value.
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_write_scalar_rows_compiled = _tpu_compile(_write_scalar_rows_impl)
-_write_block_rows_compiled = _tpu_compile(_write_block_rows_impl)
-_append_block_entries_compiled = _tpu_compile(_append_block_entries_impl)
-_write_back_compiled = _tpu_compile(_write_back_impl)
+_write_scalar_rows_compiled = tpu_compile(_write_scalar_rows_impl)
+_write_block_rows_compiled = tpu_compile(_write_block_rows_impl)
+_append_block_entries_compiled = tpu_compile(_append_block_entries_impl)
+_write_back_compiled = tpu_compile(_write_back_impl)
 
 
 class DecodeSlots:
