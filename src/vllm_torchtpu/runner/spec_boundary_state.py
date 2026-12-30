@@ -66,6 +66,7 @@ def _spec_boundary_pairs_impl(
     width: int,
     split: int,
     group_sets: tuple[int, ...],
+    bucket_lens: tuple[int, ...],
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
     """Pool-block source and destination ids of the boundary copies, one
     `(src, dst)` per pool-buffer set; the null block where a candidate's
@@ -76,7 +77,9 @@ def _spec_boundary_pairs_impl(
     `seq_lens` and `read_offsets` hold, per batch row, the sequence length
     this step and the accepted drafts. Each manager block fans out to `split`
     consecutive pool blocks; `group_sets[g]` is the buffer set of mamba group
-    g, and a set's pairs are its groups' in group order.
+    g, a set's pairs are its groups' in group order, and each set's `(src,
+    dst)` is zero-padded to `bucket_lens[key]` on the `8 * 4^k` copy ladder so
+    `_copy_mamba_state_blocks` hits the precompiled quiescent-pool programs.
     """
     rows = entries[:, 0].long()
     seq_lens = seq_lens.index_select(0, rows)
@@ -104,15 +107,22 @@ def _spec_boundary_pairs_impl(
         j = torch.arange(split, dtype=src.dtype, device=src.device)
         src = (src.unsqueeze(2) * split + j).flatten(1)
         dst = (dst.unsqueeze(2) * split + j).flatten(1)
+    group_lists = tuple(
+        [g for g, k in enumerate(group_sets) if k == key]
+        for key in range(max(group_sets) + 1)
+    )
+
+    def _pad_set(cat: torch.Tensor, target_len: int) -> torch.Tensor:
+        if cat.shape[0] < target_len:
+            return torch.nn.functional.pad(cat, (0, target_len - cat.shape[0]))
+        return cat
+
     return tuple(
         (
-            torch.cat([src[g] for g in groups]),
-            torch.cat([dst[g] for g in groups]),
+            _pad_set(torch.cat([src[g] for g in groups]), target_len),
+            _pad_set(torch.cat([dst[g] for g in groups]), target_len),
         )
-        for groups in (
-            [g for g, k in enumerate(group_sets) if k == key]
-            for key in range(max(group_sets) + 1)
-        )
+        for groups, target_len in zip(group_lists, bucket_lens)
     )
 
 
@@ -127,13 +137,23 @@ def _spec_boundary_pairs(
     width: int,
     split: int,
     group_sets: tuple[int, ...],
+    bucket_lens: tuple[int, ...],
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
     fn = (
         _spec_boundary_pairs_compiled
         if entries.device.type == "tpu"
         else _spec_boundary_pairs_impl
     )
-    return fn(entries, seq_lens, read_offsets, block_size, width, split, group_sets)
+    return fn(
+        entries,
+        seq_lens,
+        read_offsets,
+        block_size,
+        width,
+        split,
+        group_sets,
+        bucket_lens,
+    )
 
 
 def enabled(runner: TPUModelRunner) -> bool:
@@ -294,6 +314,19 @@ def _update_read_offsets_from_groups_impl(
     return _update_read_offsets_impl(read_offsets, stacked, next_tokens, num_reqs)
 
 
+def _boundary_bucket_lens(
+    runner: TPUModelRunner,
+    rows: int,
+    group_sets: list[int] | tuple[int, ...],
+) -> tuple[int, ...]:
+    num_sets = max(group_sets) + 1
+    group_counts = [0] * num_sets
+    for key in group_sets:
+        group_counts[key] += 1
+    split = runner._pool_block_split
+    return tuple(runner._bucket_len(rows * count * split) for count in group_counts)
+
+
 def _update_and_copy_boundary_impl(
     read_offsets: torch.Tensor,
     group_indices: list[torch.Tensor],
@@ -305,6 +338,7 @@ def _update_and_copy_boundary_impl(
     width: int,
     split: int,
     group_sets: tuple[int, ...],
+    bucket_lens: tuple[int, ...],
     flat_pools: list[torch.Tensor],
     buffer_set_sizes: tuple[int, ...],
 ) -> torch.Tensor:
@@ -312,7 +346,7 @@ def _update_and_copy_boundary_impl(
         read_offsets, group_indices, next_tokens, num_reqs
     )
     pairs = _spec_boundary_pairs_impl(
-        entries, seq_lens, offsets, block_size, width, split, group_sets
+        entries, seq_lens, offsets, block_size, width, split, group_sets, bucket_lens
     )
     pos = 0
     for size, (src, dst) in zip(buffer_set_sizes, pairs):
@@ -384,6 +418,7 @@ def update_offsets_and_copy_states(
     fused_fn = (
         _update_and_copy_boundary_compiled if is_tpu else _update_and_copy_boundary_impl
     )
+    bucket_lens = _boundary_bucket_lens(runner, int(plan.entries.shape[0]), group_sets)
     fused_fn(
         runner.mamba_slot_read_offsets,
         mamba_indices,
@@ -395,6 +430,7 @@ def update_offsets_and_copy_states(
         _blocks_per_group(runner),
         runner._pool_block_split,
         tuple(group_sets),
+        bucket_lens,
         flat_pools,
         buffer_set_sizes,
     )
@@ -419,14 +455,17 @@ def copy_states(
         return
     assert read_offsets is not None
     buffer_sets, group_sets = _group_buffer_sets(runner)
+    split = runner._pool_block_split
+    bucket_lens = _boundary_bucket_lens(runner, int(plan.entries.shape[0]), group_sets)
     pairs = _spec_boundary_pairs(
         plan.entries,
         plan.seq_lens,
         read_offsets,
         plan.block_size,
         _blocks_per_group(runner),
-        runner._pool_block_split,
+        split,
         tuple(group_sets),
+        bucket_lens,
     )
     for raws, (src, dst) in zip(buffer_sets, pairs):
         runner._copy_mamba_state_blocks(raws, src, dst)

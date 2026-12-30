@@ -86,6 +86,8 @@ def test_update_offsets_and_copy_states_matches_unfused(
             entries=entries, seq_lens=seq_lens, block_size=block_size
         )
 
+    from vllm_torchtpu.runner import tpu_runner as tr
+
     runner_got = SimpleNamespace(
         device="cpu",
         mamba_slot_read_offsets=ro_got,
@@ -94,6 +96,7 @@ def test_update_offsets_and_copy_states_matches_unfused(
         _mamba_copy_plan=[(1, [pool0_got]), (2, [pool1_got])],
         _mamba_ckpt_window=window,
         _pool_block_split=split,
+        _bucket_len=tr.TPUModelRunner._bucket_len,
     )
     ok = sbs.update_offsets_and_copy_states(
         runner_got, [g0, g1], next_tokens, num_reqs, plan
@@ -101,8 +104,6 @@ def test_update_offsets_and_copy_states_matches_unfused(
     assert ok is True
 
     # Unfused reference: production _update_mamba_slot_read_offsets.
-    from vllm_torchtpu.runner import tpu_runner as tr
-
     offsets_ref = tr.TPUModelRunner._update_mamba_slot_read_offsets(
         SimpleNamespace(mamba_slot_read_offsets=ro_ref),
         [g0, g1],
@@ -111,6 +112,7 @@ def test_update_offsets_and_copy_states_matches_unfused(
     )
     assert offsets_ref is not None
     if plan is not None:
+        blen = tr.TPUModelRunner._bucket_len(int(plan.entries.shape[0]) * split)
         pairs = sbs._spec_boundary_pairs_impl(
             plan.entries,
             plan.seq_lens,
@@ -119,6 +121,7 @@ def test_update_offsets_and_copy_states_matches_unfused(
             window + 1,
             split,
             (0, 1),
+            (blen, blen),
         )
         for pools, (src, dst) in zip(([pool0_ref], [pool1_ref]), pairs):
             _fake_apply_pool_copies(pools, src, dst)

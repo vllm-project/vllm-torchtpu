@@ -2472,7 +2472,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             if chunk.draft_lengths is not None:
                 num_draft = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
+                num_draft_np = np.zeros(width, dtype=np.int32)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
