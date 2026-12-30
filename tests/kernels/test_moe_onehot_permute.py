@@ -89,7 +89,7 @@ def test_support_checks(num_tokens, hidden, routes, dtype, supported):
 
 def test_support_check_is_false_on_a_host_with_no_tpu():
     """A shape the kernel takes on a v6e (`test_support_checks`): with no TPU
-    the check answers False, so `fused_moe_gmm` runs its plain gather, where
+    the check answers False, so a caller runs a plain gather instead, where
     reading the chip's sizes would raise."""
     if pltpu.is_tpu_device():
         pytest.skip("needs a host with no TPU")

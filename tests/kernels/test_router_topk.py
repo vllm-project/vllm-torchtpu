@@ -18,6 +18,7 @@ clamp and the tie rule are gated without a TPU. It does not gate Mosaic
 lowering.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -29,6 +30,11 @@ from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
 TOPK = 10
+
+
+def _interpret() -> bool:
+    """The Pallas interpreter off a TPU (called in tests, not at import)."""
+    return jax.default_backend() != "tpu"
 
 
 def _both(scores_np):
@@ -156,8 +162,11 @@ def test_values_are_read_at_the_selected_experts(rows):
     values = rng.random((rows, EXPERTS), dtype=np.float32)
     values[0, :5] = -0.0  # bit-exact, not a sum
     bias = rng.standard_normal(EXPERTS).astype(np.float32) / 4
+    bias[:5] = 10.0  # row 0 selects its -0.0 values
     scores = values + bias
-    kw, ki = select(jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=True)
+    kw, ki = select(
+        jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=_interpret()
+    )
     rw, ri = rowmax_topk(
         torch.from_numpy(scores), TOPK, values=torch.from_numpy(values)
     )
@@ -168,7 +177,15 @@ def test_values_are_read_at_the_selected_experts(rows):
     want = np.take_along_axis(values, ki, axis=1)
     np.testing.assert_array_equal(np.asarray(kw), want)
     np.testing.assert_array_equal(rw.numpy(), want)
+    assert np.signbit(want[0]).sum() == 5
     assert np.signbit(np.asarray(kw)).tolist() == np.signbit(want).tolist()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("rows", [8, 1040])
+def test_values_are_read_at_the_selected_experts_on_tpu(rows):
+    """The two-input kernel, compiled."""
+    test_values_are_read_at_the_selected_experts(rows)
 
 
 def test_values_keep_the_poisoned_rows_nan():

@@ -20,8 +20,8 @@ expert groups:
     ids     = top-k of scores + bias                 (ties to the lowest id)
     weights = scores[ids] / max(sum(scores[ids]), 1e-20) * scale
 
-The selection is `router_topk.py`'s k max-and-mask passes, in the same
-kernel as the scoring and the renormalization; a row whose biased scores are
+The selection is `router_topk.select_rows`'s k max-and-mask passes, in the
+same kernel as the scoring and the renormalization; a row whose biased scores are
 all at or below `router_topk.NEG` (NaN, -inf) keeps NaN weights. The bias
 comes as a stack of every layer's biases, with the layer's index
 (`kernels/layer_stacks.py`).
@@ -33,33 +33,19 @@ import functools
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, NEG
+from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, NEG, select_rows
 
 
 def _kernel(idx_ref, logits_ref, bias_ref, w_ref, i_ref, *, topk, renormalize, scale):
     scores = jax.nn.sigmoid(logits_ref[...])
-    x = scores + pick_row(bias_ref[...], idx_ref[0])
-    x = jnp.where(x > NEG, x, NEG)
-    masked = jnp.finfo(x.dtype).min
-    n = x.shape[1]
-    iota = lax.broadcasted_iota(jnp.int32, x.shape, 1)
-    top = None
-    for j in range(topk):
-        m = jnp.max(x, axis=1, keepdims=True)
-        top = m if top is None else top
-        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
-        hit = iota == idx[:, None]
-        # The selected score, bit for bit.
-        w_ref[:, j] = jnp.max(jnp.where(hit, scores, -jnp.inf), axis=1)
-        i_ref[:, j] = idx
-        x = jnp.where(hit, masked, x)
-    assert top is not None  # topk >= 1
+    biased = scores + pick_row(bias_ref[...], idx_ref[0])
+    # The biased scores choose; the selected scores, bit for bit, weight.
+    top = select_rows(biased, scores, w_ref, i_ref, topk)
     weights = jnp.where(top <= NEG, jnp.nan, w_ref[...])
     if renormalize:
         weights = weights / jnp.maximum(jnp.sum(weights, axis=1, keepdims=True), 1e-20)
