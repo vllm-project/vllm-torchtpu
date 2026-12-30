@@ -1225,6 +1225,24 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     )
     assert empty_cfg["verdict"] == "ERROR"
     assert "limit" in empty_cfg["message"]
+    assert "num_concurrent expected 128, got None" in empty_cfg["message"]
+    assert "missing seed fields" in empty_cfg["message"]
+
+    # Matching limit but missing model_args and seed keys still fails closed.
+    (results_dir / "results_mmlu_pro.json").write_text(
+        json.dumps(
+            {
+                "config": {"limit": 100.0},
+                "results": {"mmlu_pro": {"exact_match,custom-extract": 0.765}},
+            }
+        )
+    )
+    partial_cfg = check_regression.evaluate_eval_manifest(
+        "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+    )
+    assert partial_cfg["verdict"] == "ERROR"
+    assert "num_concurrent expected 128, got None" in partial_cfg["message"]
+    assert "missing seed fields" in partial_cfg["message"]
 
     # Mismatch lm_eval result config limit.
     (results_dir / "results_mmlu_pro.json").write_text(
@@ -1340,6 +1358,28 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
     )
     assert bad_single_seed["verdict"] == "ERROR"
     assert "seed" in bad_single_seed["message"]
+
+    # Malformed seed spec in load YAML fails closed instead of skipping.
+    for malformed_seed in ("0,1234", "abc"):
+        (bench / "loads" / "mmlu_pro.yaml").write_text(
+            "schema_version: 1\n"
+            "id: mmlu_pro\n"
+            "kind: accuracy\n"
+            "runner: lm_eval\n"
+            "suite: mmlu_pro\n"
+            "params:\n"
+            "  task: mmlu_pro\n"
+            "  limit: 100\n"
+            "  num_concurrent: 128\n"
+            f'  seed: "{malformed_seed}"\n'
+        )
+        eval_golden_data["_meta"]["params"]["seed"] = malformed_seed
+        eval_golden.write_text(json.dumps(eval_golden_data))
+        bad_spec = check_regression.evaluate_eval_manifest(
+            "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+        )
+        assert bad_spec["verdict"] == "ERROR"
+        assert "invalid seed spec" in bad_spec["message"]
 
 
 def test_json_schema_tolerance_defaults_to_zero_and_rejects_nonzero(tmp_path):

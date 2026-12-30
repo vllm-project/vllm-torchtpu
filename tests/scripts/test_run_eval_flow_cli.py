@@ -3187,6 +3187,36 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     assert explicit_payload["verdict"] == "ERROR"
     assert "--base-url cannot be empty" in explicit_payload["message"]
 
+    # 1b. Invalid --base-url scheme under --eval writes ERROR gate and exits 2.
+    stale_explicit.write_text(json.dumps({"verdict": "PASS"}))
+    proc_bad_url = _run_eval_manifest(
+        flow,
+        eval_id,
+        "--base-url",
+        "ftp://gw.example.com",
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+    )
+    assert proc_bad_url.returncode == 2
+    assert stale_explicit.exists()
+    bad_url_payload = json.loads(stale_explicit.read_text())
+    assert bad_url_payload["verdict"] == "ERROR"
+    assert "invalid --base-url" in bad_url_payload["message"]
+
+    # 1c. Missing --eval value and unknown flag under --eval both exit 2.
+    proc_bare_eval = subprocess.run(
+        ["bash", str(flow._bench_dir / "run_eval_flow.sh"), "--eval"],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bare_eval.returncode == 2
+
+    proc_unknown_flag = _run_eval_manifest(
+        flow, eval_id, "--bogus", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc_unknown_flag.returncode == 2
+
     # 2. Default results dir via ARTIFACTS_DIR (no --results-dir flag) + resolve fail.
     artifacts_dir = flow._tmp_path / "artifacts"
     default_dir = artifacts_dir / eval_id
