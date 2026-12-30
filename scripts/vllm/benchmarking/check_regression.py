@@ -1366,6 +1366,7 @@ def evaluate_eval_manifest(
         )
 
     required_checks = [c for c in check_entries if c["gate"] == "required"]
+    # Deliberate fail-closed guard if a programmatic caller bypasses schema validation.
     if not required_checks:
         return _build_error_gate_result(
             eval_id=manifest.eval_id,
@@ -1379,6 +1380,7 @@ def evaluate_eval_manifest(
         for c in required_checks
     ):
         verdict = "FAIL"
+    # Deliberate fail-closed guard if a check returns PASS with no gated metrics.
     elif any(
         c["status"] != "PASS"
         or not any(m.get("status") in ("PASS", "FAIL") for m in c.get("metrics", []))
