@@ -329,7 +329,7 @@ class TreeStep:
         of at least `2 q`, under async scheduling, whose window stays in one
         KV page; else None."""
         batch = runner.input_batch
-        spec = getattr(runner, "_step_spec_decode_metadata", None)
+        spec = runner.chunk_spec_decode_metadata
         q = self.q
         if (
             spec is None
@@ -367,7 +367,7 @@ class TreeStep:
         assert isinstance(saved, dict), "per-layer attention metadata"
         md = next(iter(saved.values()))
         assert md.block_tables.numel() == md.seq_lens.numel() * self.width
-        spec = runner._step_spec_decode_metadata
+        spec = runner.chunk_spec_decode_metadata
         if not self._checked:
             self._checked = True
             hidden = torch.empty(
