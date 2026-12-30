@@ -144,6 +144,32 @@ def test_promotes_waiting_while_kv_holding_waiting_is_not_empty():
     assert [r.request_id for r in s.waiting] == ["warm", "cold"]
 
 
+@pytest.mark.parametrize("running_full", [False, True], ids=["slot-free", "full"])
+def test_a_decode_leg_promotes_the_async_kv_waiting_queue(running_full):
+    """With --max-num-inflight-kv-loads, vLLM queues a request it may load
+    asynchronously in ``async_kv_waiting``, and while no running slot is free
+    (``loads_only``) it starts loads from that queue alone. The warmest
+    request moves to its head as in the other two queues, also at a full
+    running set."""
+    now = time.time()
+    queued = [
+        _make_request("cold", arrival_time=now - 10),
+        _make_request("warm", arrival_time=now - 5),
+    ]
+    s = _make_scheduler(queued, {"warm": 800})
+    for r in queued:
+        s.waiting.remove(r)
+        s.async_kv_waiting.add_request(r)
+    s._is_kv_consumer = True
+    s.max_num_active_reqs = 1
+    s.num_waiting_for_streaming_input = 0
+    if running_full:
+        s.running = [_running_request("d1", prompt=500, computed=501)]
+
+    assert s._select_waiting_queue_for_scheduling() is s.waiting
+    assert [r.request_id for r in s.async_kv_waiting] == ["warm", "cold"]
+
+
 def test_a_decode_leg_step_promotes_both_queues_before_vllm_schedules():
     """On a KV consumer, schedule() promotes the warmest request of both
     waiting queues before vLLM's schedule() scans them."""

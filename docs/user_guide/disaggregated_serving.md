@@ -238,7 +238,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 `--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler` admits, among the first 64 waiting requests, the one with the fewest uncached prompt tokens first (preempted requests before all others). On a decode instance (`kv_role="kv_consumer"`) it also:
 
 * **Runs decoding requests before partial prefills.** Each step moves the decoding requests (those vLLM does not mark `is_prefill_chunk`) ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
-* **Promotes in both waiting queues.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting` and of `waiting` moves to the head of its queue. `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) is not reordered.
+* **Promotes in each waiting queue.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting`, of `waiting` and of `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) moves to the head of its queue. vLLM still picks between the heads of `waiting` and `async_kv_waiting` by arrival time, and starts loads from `async_kv_waiting` alone while no running slot is free.
 
 Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
 

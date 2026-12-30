@@ -15,7 +15,7 @@
 
 Promotes the waiting request with the fewest uncached prompt tokens within a
 lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
-decoders ahead of partial prefills and promotes in both waiting queues; see
+decoders ahead of partial prefills and promotes in each waiting queue; see
 docs/user_guide/disaggregated_serving.md. Enable with
 ``--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``;
 not on a pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing
@@ -200,13 +200,15 @@ class PrefixAwareScheduler(AsyncScheduler):
         return (tier, cold_tokens, request.arrival_time), warmth
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        """Promotes the warmest request of ``kv_holding_waiting`` and of
-        ``waiting``; returns the queue vLLM's scan reads first.
+        """Promotes the warmest request of ``kv_holding_waiting``, of
+        ``waiting`` and of ``async_kv_waiting`` (vLLM's
+        ``--max-num-inflight-kv-loads``, which vLLM also reads while no
+        running slot is free); returns ``kv_holding_waiting`` if it holds a
+        request, else ``waiting``.
         """
-        if self.kv_holding_waiting:
-            self._promote_warmest(self.kv_holding_waiting)
-        if self.waiting:
-            self._promote_warmest(self.waiting)
+        for queue in (self.kv_holding_waiting, self.waiting, self.async_kv_waiting):
+            if queue:
+                self._promote_warmest(queue)
         return self.kv_holding_waiting or self.waiting
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
