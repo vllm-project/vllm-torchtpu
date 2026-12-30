@@ -392,6 +392,25 @@ def _substitute_placeholder_token(
     return input_ids
 
 
+@direct_compile(backend="tpu")
+def _gather_bonus_and_target_logits(
+    logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Non-greedy verify prelude: gather the bonus-token logits and the
+    # target_logits rows in ONE compiled region keyed on [num_reqs,
+    # num_tokens] shapes. Unlike the greedy spec_bonus_and_target_token_ids,
+    # the bonus row is kept as FULL logits (not argmax'd) because the
+    # non-greedy path samples the bonus token from them. Run raw, the
+    # logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE fuses
+    # with the live per-step dispatch into per-context programs (cold
+    # recompiles).index_select is value-identical to logits[indices].
+    bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
+    target_logits = torch.index_select(logits, 0, target_logits_indices)
+    return bonus_logits, target_logits
+
+
 logger = init_logger(__name__)
 
 
@@ -7922,24 +7941,15 @@ class TPUModelRunner(GPUModelRunner):
             torch.index_select(token_ids, 0, target_logits_indices),
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def spec_gather_bonus_and_target_logits(
         self,
         logits: torch.Tensor,
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Non-greedy verify prelude: gather the bonus-token logits and the
-        # target_logits rows in ONE compiled region keyed on [num_reqs,
-        # num_tokens] shapes. Unlike the greedy spec_bonus_and_target_token_ids,
-        # the bonus row is kept as FULL logits (not argmax'd) because the
-        # non-greedy path samples the bonus token from them. Run raw, the
-        # logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE fuses
-        # with the live per-step dispatch into per-context programs (cold
-        # recompiles).index_select is value-identical to logits[indices].
-        bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
-        return bonus_logits, target_logits
+        return _gather_bonus_and_target_logits(
+            logits, bonus_logits_indices, target_logits_indices
+        )
 
     def _apply_temperature(
         self, logits: torch.Tensor, temperatures: torch.Tensor
@@ -7947,10 +7957,31 @@ class TPUModelRunner(GPUModelRunner):
         safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
         return logits / safe_temperatures
 
-    # TODO: Under SPMD mode, sample_from_logits has correctness issue.
-    #       Re-enable the torch.compile once the issue is fixed in torchxla.
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def sample_from_logits(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        u: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        all_greedy: bool = False,
+    ) -> torch.Tensor:
+        """``_sample_from_logits`` as one compiled program called directly
+        (``DirectCompiled``): a sampled step runs it every step, where Dynamo's
+        per-call wrapper costs host time. The program reads no runner state.
+        """
+        program = self.__dict__.get("_direct_sample_from_logits")
+        if program is None:
+            runner = self
+
+            def sample(*args):
+                return runner._sample_from_logits(*args)
+
+            program = DirectCompiled(sample, backend="tpu")
+            self._direct_sample_from_logits = program
+        return program(logits, temperatures, u, top_k, top_p, all_greedy)
+
+    def _sample_from_logits(
         self,
         logits: torch.Tensor,
         temperatures: torch.Tensor,
