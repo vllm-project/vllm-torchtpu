@@ -43,9 +43,7 @@ from vllm_torchtpu.models.deepseek_v41.ops.o_proj_op import get_o_proj_op
 from vllm_torchtpu.utils import fresh_buffer
 
 from .cache import (
-    ROPE_COMPANION_DIVISOR,
     ROW_BYTES,
-    ROW_WORDS,
     DsV41CacheMixin,
     PagedCacheRows,
     write_cache,
@@ -66,8 +64,6 @@ from .metadata import (
 )
 
 KV_PAGE_ALIGNMENT: int = ROW_BYTES
-_EMPTY_SPARSE_TOPK: int = 128
-_EMPTY_SPARSE_ROPE_ROWS: int = _EMPTY_SPARSE_TOPK // ROPE_COMPANION_DIVISOR
 # Keep attention_sinks strictly above the sparse MLA kernel's SCORE_MIN (-1e30):
 # make_attention_sink initializes unloaded/no-sink layers to -inf, which would
 # rescale sum_prev to 0 and yield 0/0 = NaN on 0-valid-key padding rows.
@@ -935,33 +931,39 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
                 and comp_block_tables is not None
                 and comp_block_tables.numel() > 0
             )
-        if use_sparse:
-            assert isinstance(comp_cache, PagedCacheRows)
-            assert comp_meta is not None
-            assert comp_block_tables is not None
-            assert self.topk_indices_buffer is not None
-            # Global MLA layers (e.g., L2..L39): gather top-K compressed NoPE
-            # and RoPE keys from the shared source pool via SparseCore.
-            topk_indices = self.topk_indices_buffer[:num_tokens]
-            gathered_nope, gathered_rope = _gather_compressed_kv(
-                comp_cache,
-                topk_indices,
-                comp_block_tables,
-                cast(Tensor, comp_meta.query_start_loc).int(),
-            )
-            kv_ratio = self.compress_ratio
-        else:
+        if not use_sparse:
             # Pure SWA layers (e.g., L0..L1, DSpark L40..L42) or dummy/profile
-            # forwards with an uninitialized empty compressed cache: pass -1
-            # top-K placeholders so the fused kernel skips sparse MLA.
-            topk_indices = seq_lens.new_full((num_tokens, _EMPTY_SPARSE_TOPK), -1)
-            gathered_nope = topk_indices.new_zeros(
-                (num_tokens, _EMPTY_SPARSE_TOPK, ROW_WORDS)
+            # forwards with an uninitialized empty compressed cache: avoid
+            # allocating dummy sparse-KV placeholders and run standalone SWA.
+            if swa_kv is None or eff_window <= 0:
+                output.zero_()
+                return
+            attn_res = ops.attention_op.dsv41_swa_attention(
+                q.bfloat16(),
+                swa_kv,
+                self.attn_sink.float().clamp_min(_MIN_ATTN_SINK),
+                seq_lens,
+                cu_q_lens,
+                self.scale,
+                eff_window,
+                swa_min_pos,
             )
-            gathered_rope = topk_indices.new_zeros(
-                (num_tokens, _EMPTY_SPARSE_ROPE_ROWS, ROW_WORDS)
-            )
-            kv_ratio = max(1, self.compress_ratio)
+            output.copy_(attn_res.to(output.dtype))
+            return
+
+        assert isinstance(comp_cache, PagedCacheRows)
+        assert comp_meta is not None
+        assert comp_block_tables is not None
+        assert self.topk_indices_buffer is not None
+        # Global MLA layers (e.g., L2..L39): gather top-K compressed NoPE
+        # and RoPE keys from the shared source pool via SparseCore.
+        topk_indices = self.topk_indices_buffer[:num_tokens]
+        gathered_nope, gathered_rope = _gather_compressed_kv(
+            comp_cache,
+            topk_indices,
+            comp_block_tables,
+            cast(Tensor, comp_meta.query_start_loc).int(),
+        )
 
         if swa_kv is None:
             eff_window = 0
@@ -978,7 +980,7 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             self.scale,
             eff_window,
             swa_kv,
-            kv_ratio,
+            self.compress_ratio,
             swa_min_pos,
         )
         output.copy_(attn_res.to(output.dtype))

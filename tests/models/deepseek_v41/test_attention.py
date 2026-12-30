@@ -458,6 +458,7 @@ def stub_dsv41_ops(
         "gather_swa_windows": [],
         "gather_sparse_fp8_kv": [],
         "sparse_mla_swa_attention": [],
+        "swa_attention": [],
     }
 
     def _write(
@@ -589,6 +590,49 @@ def stub_dsv41_ops(
             swa_min_pos,
         )
 
+    def _swa_only(
+        q: torch.Tensor,
+        swa_kv: torch.Tensor,
+        attention_sinks: torch.Tensor,
+        seq_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        sm_scale: float,
+        swa_window: int,
+        swa_min_pos: torch.Tensor | None = None,
+        is_causal: bool = True,
+    ) -> torch.Tensor:
+        del is_causal
+        if swa_kv is None:
+            raise ValueError("Expected swa_kv bfloat16 tensor, got None.")
+        if swa_window < 1:
+            raise ValueError(f"Expected swa_window >= 1, got {swa_window}.")
+        trace["swa_attention"].append(
+            {
+                "q": q.clone(),
+                "attention_sinks": attention_sinks.clone(),
+                "seq_lens": seq_lens.clone(),
+                "cu_q_lens": cu_q_lens.clone(),
+                "swa_window": swa_window,
+                "swa_kv": swa_kv.clone(),
+                "swa_min_pos": None if swa_min_pos is None else swa_min_pos.clone(),
+            }
+        )
+        empty_topk = seq_lens.new_full((q.shape[0], 4), -1)
+        return _ref_sparse_mla_swa_attention(
+            q,
+            empty_topk.new_zeros((q.shape[0], 4, ROW_WORDS)),
+            empty_topk.new_zeros((q.shape[0], 1, ROW_WORDS)),
+            empty_topk,
+            attention_sinks,
+            seq_lens,
+            cu_q_lens,
+            sm_scale,
+            swa_window,
+            swa_kv,
+            1,
+            swa_min_pos,
+        )
+
     for cls in (DeepseekCompressor, DeepseekV41Indexer, DeepseekV41Attention):
         monkeypatch.setattr(cls, "kv_rope_op", property(lambda _s: _cpu_rope))
     monkeypatch.setattr(
@@ -616,6 +660,7 @@ def stub_dsv41_ops(
     monkeypatch.setattr(
         dsv41_ops.attention_op, "dsv41_sparse_mla_swa_attention", _mla_swa
     )
+    monkeypatch.setattr(dsv41_ops.attention_op, "dsv41_swa_attention", _swa_only)
     yield trace
 
 
@@ -794,6 +839,15 @@ def test_should_delegate_o_proj_op_and_enforce_weight_guards(
         _ = layer.o_proj_op
     layer.wo_a.weight_scale = saved_scale
 
+    # Untransposed fp8 wo_a (before process_weights_after_loading) fails the
+    # scale-length check (`scale.shape[0] != weight.shape[-1]`).
+    vcfg_untrans = _make_dsv41_vllm_config(block_size=16, max_model_len=64)
+    with set_current_vllm_config(vcfg_untrans):
+        untransposed = DeepseekV41Attention(vcfg_untrans, "model.layers.0.attn")
+    _init_attention_weights(untransposed, seed=13, fp8_wo_a=True)
+    with pytest.raises(ValueError, match="weight_scale"):
+        _ = untransposed.o_proj_op
+
     layer.n_local_heads = 4
     with pytest.raises(ValueError, match="8 heads per group"):
         _ = layer.o_proj_op
@@ -806,9 +860,12 @@ def test_should_delegate_o_proj_op_and_enforce_weight_guards(
     layer.head_dim = MAIN_HEAD_DIM
 
     saved_cs = layer.rotary_emb.cos_sin_cache
-    layer.rotary_emb.cos_sin_cache = torch.zeros((16, 130), dtype=torch.float32)
-    with pytest.raises(ValueError, match="rotary_dim"):
-        _ = layer.o_proj_op
+    for bad_rotary_dim in (130, 127):
+        layer.rotary_emb.cos_sin_cache = torch.zeros(
+            (16, bad_rotary_dim), dtype=torch.float32
+        )
+        with pytest.raises(ValueError, match="rotary_dim"):
+            _ = layer.o_proj_op
     layer.rotary_emb.cos_sin_cache = saved_cs
 
     # Verify layer-level kv_rope_op / o_proj_op properties delegate to the
@@ -1318,8 +1375,9 @@ def test_should_dispatch_paged_swa_windows_and_mask_nans_across_swa_layouts(
     assert getitem_calls == 0
     assert len(stub_dsv41_ops["gather_swa_windows"]) == 1
     assert stub_dsv41_ops["gather_swa_windows"][0]["pool"] is raw_3d
-    swa_kv_paged = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
-    min_pos_enc = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_min_pos"]
+    assert not stub_dsv41_ops["sparse_mla_swa_attention"]
+    swa_kv_paged = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
+    min_pos_enc = stub_dsv41_ops["swa_attention"][-1]["swa_min_pos"]
     assert min_pos_enc.tolist() == [3, 0]
     assert torch.isfinite(swa_kv_paged).all()
     assert torch.isfinite(out_paged).all()
@@ -1366,8 +1424,8 @@ def test_should_dispatch_paged_swa_windows_and_mask_nans_across_swa_layouts(
         _forward_ctx({layer.swa_cache_layer.prefix: swa_meta}, ctx_kwargs)
     ):
         layer.forward_mqa(q, kv, pos, out_dec)
-    min_pos_dec = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_min_pos"]
-    swa_kv_dec = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
+    min_pos_dec = stub_dsv41_ops["swa_attention"][-1]["swa_min_pos"]
+    swa_kv_dec = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
     assert min_pos_dec.tolist() == [5, 4]
     assert int(swa_kv_dec[:5].abs().max().item()) == 0
     layer.ced_decoder = False
@@ -1381,37 +1439,38 @@ def test_should_dispatch_paged_swa_windows_and_mask_nans_across_swa_layouts(
         _forward_ctx({layer.swa_cache_layer.prefix: swa_meta}, ctx_kwargs)
     ):
         layer.forward_mqa(q, kv, pos, out_unbound)
-    swa_kv_unbound = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
+    swa_kv_unbound = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
     assert torch.equal(
         swa_kv_paged.view(torch.uint16), swa_kv_unbound.view(torch.uint16)
     )
     assert torch.equal(out_paged.view(torch.uint16), out_unbound.view(torch.uint16))
 
-    # Zero-column block table and window_size=0 yield swa_kv=None with
-    # swa_window=0 and swa_min_pos=None (matching sparse_mla kernel admission).
+    # Zero-column block table and window_size=0 on a pure-SWA layer zero output
+    # and return without invoking either attention op.
+    swa_calls_before = len(stub_dsv41_ops["swa_attention"])
     zero_col_meta = _make_attn_meta(
         block_tables=torch.empty((2, 0), dtype=torch.int32),
         seq_lens=torch.tensor([2, 2], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
     )
+    out_zero_col = torch.ones_like(q)
     with override_forward_context(
         _forward_ctx({layer.swa_cache_layer.prefix: zero_col_meta}, ctx_kwargs)
     ):
-        layer.forward_mqa(q, kv, pos, torch.empty_like(q))
-    zero_col_call = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
-    assert zero_col_call["swa_kv"] is None
-    assert zero_col_call["swa_window"] == 0
-    assert zero_col_call["swa_min_pos"] is None
+        layer.forward_mqa(q, kv, pos, out_zero_col)
+    assert torch.count_nonzero(out_zero_col) == 0
+    assert len(stub_dsv41_ops["swa_attention"]) == swa_calls_before
+    assert not stub_dsv41_ops["sparse_mla_swa_attention"]
 
     layer.window_size = 0
+    out_zero_win = torch.ones_like(q)
     with override_forward_context(
         _forward_ctx({layer.swa_cache_layer.prefix: swa_meta}, ctx_kwargs)
     ):
-        layer.forward_mqa(q, kv, pos, torch.empty_like(q))
-    zero_win_call = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
-    assert zero_win_call["swa_kv"] is None
-    assert zero_win_call["swa_window"] == 0
-    assert zero_win_call["swa_min_pos"] is None
+        layer.forward_mqa(q, kv, pos, out_zero_win)
+    assert torch.count_nonzero(out_zero_win) == 0
+    assert len(stub_dsv41_ops["swa_attention"]) == swa_calls_before
+    assert not stub_dsv41_ops["sparse_mla_swa_attention"]
 
 
 def test_should_skip_evicted_swa_blocks_and_pad_leading_causal_row(
@@ -1497,7 +1556,8 @@ def test_should_skip_evicted_swa_blocks_and_pad_leading_causal_row(
     ):
         layer.forward_mqa(q, kv, pos, out_poisoned)
 
-    swa_kv = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
+    assert not stub_dsv41_ops["sparse_mla_swa_attention"]
+    swa_kv = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
     assert swa_kv.shape == (window + 6, MAIN_HEAD_DIM)
     assert torch.isfinite(swa_kv).all()
     assert int(swa_kv[0].abs().max().item()) == 0
@@ -1526,7 +1586,7 @@ def test_should_skip_evicted_swa_blocks_and_pad_leading_causal_row(
     ):
         layer.forward_mqa(q, kv, pos, out_w1)
     assert len(stub_dsv41_ops["gather_swa_windows"]) == prev_gathers
-    swa_kv_w1 = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
+    swa_kv_w1 = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
     assert swa_kv_w1.shape == (1 + 6, MAIN_HEAD_DIM)
     assert int(swa_kv_w1[0].abs().max().item()) == 0
     assert torch.equal(swa_kv_w1[1:], kv)
@@ -1659,6 +1719,23 @@ def test_should_pass_3d_pools_and_preserve_unaligned_sparse_gather_parity(
         attn_unit["gathered_nope"],
         attn_unit["gathered_rope"],
     )
+
+    # Sparse layer with window_size=0 clears swa_window and swa_min_pos for
+    # sparse_mla_swa_attention kernel admission (swa_kv=None).
+    saved_win20 = layer20.window_size
+    layer20.window_size = 0
+    with override_forward_context(
+        _forward_ctx(
+            {layer20.swa_cache_layer.prefix: swa_meta, layer20.prefix: meta_unit},
+            {"deepseek_v41_window_starts": torch.tensor([1, 1], dtype=torch.int32)},
+        )
+    ):
+        layer20.forward_mqa(q, kv, pos, torch.empty_like(q))
+    layer20.window_size = saved_win20
+    sparse_no_swa = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
+    assert sparse_no_swa["swa_kv"] is None
+    assert sparse_no_swa["swa_window"] == 0
+    assert sparse_no_swa["swa_min_pos"] is None
 
     # Case 2: Paired homogeneous pool (L2, page_scale=2) -> pass root pools
     # directly with page_size=8 so folding happens inside the JAX bridge.
@@ -1912,11 +1989,18 @@ def test_should_match_fp32_reference_across_prefill_decode_and_regimes(
     prefill_outs: dict[DeepseekV41Attention, tuple[torch.Tensor, dict[str, Any]]] = {}
     with override_forward_context(_forward_ctx(meta_prefill)):
         for lyr in all_layers:
+            swa_n = len(stub_dsv41_ops["swa_attention"])
+            mla_n = len(stub_dsv41_ops["sparse_mla_swa_attention"])
             out_p = lyr(pos_prefill, h_prefill)
-            prefill_outs[lyr] = (
-                out_p,
-                stub_dsv41_ops["sparse_mla_swa_attention"][-1],
-            )
+            if lyr.compress_ratio == 0:
+                assert len(stub_dsv41_ops["swa_attention"]) == swa_n + 1
+                assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_n
+                attn_rec_p = stub_dsv41_ops["swa_attention"][-1]
+            else:
+                assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_n + 1
+                assert len(stub_dsv41_ops["swa_attention"]) == swa_n
+                attn_rec_p = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
+            prefill_outs[lyr] = (out_p, attn_rec_p)
             if lyr is l19:
                 assert int(cand_buf[5, 0].item()) >= 0
 
@@ -1962,15 +2046,22 @@ def test_should_match_fp32_reference_across_prefill_decode_and_regimes(
         assert not torch.equal(l20_k_rows.raw, idx_k_before)
         for lyr in all_layers:
             writes_before_lyr = len(stub_dsv41_ops["write_sub_rows"])
+            swa_n = len(stub_dsv41_ops["swa_attention"])
+            mla_n = len(stub_dsv41_ops["sparse_mla_swa_attention"])
             out_d = lyr(pos_decode, h_decode)
             if lyr is l20:
                 # Only the SWA cache write should execute; global KV and indexer
                 # K were already populated by write_encoder_global_kv.
                 assert len(stub_dsv41_ops["write_sub_rows"]) == writes_before_lyr + 1
-            decode_outs[lyr] = (
-                out_d,
-                stub_dsv41_ops["sparse_mla_swa_attention"][-1],
-            )
+            if lyr.compress_ratio == 0:
+                assert len(stub_dsv41_ops["swa_attention"]) == swa_n + 1
+                assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_n
+                attn_rec_d = stub_dsv41_ops["swa_attention"][-1]
+            else:
+                assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_n + 1
+                assert len(stub_dsv41_ops["swa_attention"]) == swa_n
+                attn_rec_d = stub_dsv41_ops["sparse_mla_swa_attention"][-1]
+            decode_outs[lyr] = (out_d, attn_rec_d)
 
     for lyr in all_layers:
         out_d, attn_d = decode_outs[lyr]
@@ -2148,17 +2239,22 @@ def test_should_handle_dspark_non_causal_splicing_and_multi_rank_tp_sp_sharding(
         )
         assert torch.allclose(out_d1.float(), ref_d1.float(), atol=5e-2, rtol=5e-2)
         if not read_non_causal:
-            swa_kv_cap = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"]
+            swa_kv_cap = stub_dsv41_ops["swa_attention"][-1]["swa_kv"]
             assert int(swa_kv_cap[0].abs().max().item()) == 0
             assert torch.equal(swa_kv_cap[1:4], kv_p8[5:8])
 
     draft.window_size = 0
     draft.dspark_block_size = 0
+    swa_before_empty = len(stub_dsv41_ops["swa_attention"])
+    mla_before_empty = len(stub_dsv41_ops["sparse_mla_swa_attention"])
+    out_draft_empty = torch.ones_like(q_rot)
     with override_forward_context(
         _forward_ctx({draft.swa_cache_layer.prefix: meta_draft})
     ):
-        draft.forward_mqa(q_rot, live_kv, pos_draft, torch.empty_like(q_rot))
-    assert stub_dsv41_ops["sparse_mla_swa_attention"][-1]["swa_kv"] is None
+        draft.forward_mqa(q_rot, live_kv, pos_draft, out_draft_empty)
+    assert torch.count_nonzero(out_draft_empty) == 0
+    assert len(stub_dsv41_ops["swa_attention"]) == swa_before_empty
+    assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_before_empty
 
     # write_encoder_global_kv: no compressor, sp_sharded=True, compressor-only layer.
     draft.write_encoder_global_kv(h_draft, pos_draft)
@@ -2263,12 +2359,14 @@ def test_should_handle_dspark_non_causal_splicing_and_multi_rank_tp_sp_sharding(
     kv_pad = torch.randn((4, MAIN_HEAD_DIM), dtype=torch.bfloat16)
     pos_pad = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
     out_pad = torch.empty_like(q_pad)
+    stub_dsv41_ops["swa_attention"].clear()
     stub_dsv41_ops["sparse_mla_swa_attention"].clear()
     with override_forward_context(
         _forward_ctx({sink_layer.swa_cache_layer.prefix: meta_pad})
     ):
         sink_layer.forward_mqa(q_pad, kv_pad, pos_pad, out_pad)
-    seen_sinks = stub_dsv41_ops["sparse_mla_swa_attention"][-1]["attention_sinks"]
+    assert not stub_dsv41_ops["sparse_mla_swa_attention"]
+    seen_sinks = stub_dsv41_ops["swa_attention"][-1]["attention_sinks"]
     assert torch.isfinite(seen_sinks).all()
     assert bool((seen_sinks > -1e30).all())
     assert torch.equal(seen_sinks, torch.full((NUM_HEADS,), -1e20, dtype=torch.float32))
@@ -2282,7 +2380,7 @@ def test_should_handle_dspark_non_causal_splicing_and_multi_rank_tp_sp_sharding(
     ):
         sink_layer.forward_mqa(q_pad, kv_pad, pos_pad, out_pad)
     assert torch.equal(
-        stub_dsv41_ops["sparse_mla_swa_attention"][-1]["attention_sinks"], finite_sink
+        stub_dsv41_ops["swa_attention"][-1]["attention_sinks"], finite_sink
     )
 
 
@@ -2450,9 +2548,18 @@ def test_should_compile_with_zero_recompiles_and_zero_symint_mutations(
             (page_ids.shape[0], window_rows, ROW_WORDS), dtype=torch.int32
         ),
     )
+
+    def _forbid_sparse_mla(*_args: Any, **_kwargs: Any) -> torch.Tensor:
+        raise AssertionError("Pure-SWA layer must dispatch to dsv41_swa_attention")
+
     monkeypatch.setattr(
         dsv41_ops.attention_op,
         "dsv41_sparse_mla_swa_attention",
+        _forbid_sparse_mla,
+    )
+    monkeypatch.setattr(
+        dsv41_ops.attention_op,
+        "dsv41_swa_attention",
         lambda q, *_args: torch.zeros_like(q),
     )
 
