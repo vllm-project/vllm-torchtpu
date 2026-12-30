@@ -106,6 +106,11 @@ SPARSE_MLA_NOPE_LARGE_STEP_TOKENS = 8 * SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS
 # are attended densely: one page read per row tile beats a top-k gather per
 # row there (GLM-5.3 on tpu7x).
 SPARSE_MLA_NOPE_DENSE_MAX_KEYS = 8192
+# Attention batch of those steps' sparse rows, dense or not. When their rows are
+# mostly dense, most chunks run an empty grid, whose call time tracks the
+# kernel's code size (an unrolled batch): 6.4 us at 16 rows, 1.5 us at 8
+# (GLM-5.3 on tpu7x).
+SPARSE_MLA_NOPE_LARGE_STEP_BATCH = 8
 
 
 def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None]:
@@ -118,9 +123,10 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None
     small chunk otherwise walks one token per grid step). Steps of at least
     `SPARSE_MLA_NOPE_LARGE_STEP_TOKENS` use `SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS`.
     `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both. Those large steps also skip
-    gathering the "-1" padding of short top-k rows and attend prefill chunks
+    gathering the "-1" padding of short top-k rows, attend prefill chunks
     whose rows select only keys below `SPARSE_MLA_NOPE_DENSE_MAX_KEYS`
-    densely, which decode-sized steps rarely hold.
+    densely, which decode-sized steps rarely hold, and attend the rest in
+    `SPARSE_MLA_NOPE_LARGE_STEP_BATCH`-row batches.
     """
     large = num_tokens >= SPARSE_MLA_NOPE_LARGE_STEP_TOKENS
     skip = (
@@ -128,6 +134,7 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None
             "skip_dead_gather_atoms": True,
             "causal_dense_rows": True,
             "masked_dense_max_keys": SPARSE_MLA_NOPE_DENSE_MAX_KEYS,
+            "attention_kernel_batch_size": SPARSE_MLA_NOPE_LARGE_STEP_BATCH,
         }
         if large
         else {}

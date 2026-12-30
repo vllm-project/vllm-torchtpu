@@ -75,6 +75,7 @@ def test_large_steps_use_large_chunks(monkeypatch, tokens):
         "skip_dead_gather_atoms": True,
         "causal_dense_rows": True,
         "masked_dense_max_keys": 8192,
+        "attention_kernel_batch_size": 8,
     }
 
 
@@ -95,6 +96,7 @@ def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
                 "skip_dead_gather_atoms": True,
                 "causal_dense_rows": True,
                 "masked_dense_max_keys": 8192,
+                "attention_kernel_batch_size": 8,
             },
         ),
     ],
