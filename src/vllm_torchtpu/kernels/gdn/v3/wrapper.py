@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     decode,
     memory_ref,
     metadata,
+    output_norm,
     tiling,
     vmem_ldst,
 )
@@ -331,6 +332,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "transposed_recurrent_state",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "norm_eps",
 )
 
 
@@ -355,6 +357,8 @@ def fused_conv1d_gdn(
     ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
+    output_gate: jax.Array | None = None,  # [batch_size, n_v * d_v]
+    norm_weight: jax.Array | None = None,  # [d_v]
     *,
     n_kq: int,
     n_v: int,
@@ -377,6 +381,7 @@ def fused_conv1d_gdn(
     # TODO(kyuyeunk): Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
+    norm_eps: float = 0.0,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -430,6 +435,14 @@ def fused_conv1d_gdn(
             Must be passed together with prefill_ckpt_indices.
         prefill_ckpt_indices: Optional [num_seqs] int32. Destination state
             block of each sequence's prefill checkpoint (-1 for none).
+        output_gate: KDA only, with `norm_weight` and `norm_eps`: the raw
+            output gate, [batch_size, n_v * d_v]. The output then comes out
+            per-head RMS-normed, scaled by `norm_weight` and gated by
+            `sigmoid(output_gate)`, with rows past the step's tokens zero.
+            The single-token ring kernel applies it in decode-shaped programs;
+            other programs run `output_norm.gated_output_norm` after the
+            kernels.
+        norm_weight: The output norm's weight, [d_v].
         n_kq: Number of key/query heads.
         n_v: Number of value heads.
         d_k: Key/query dimension.
@@ -464,6 +477,7 @@ def fused_conv1d_gdn(
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
+        norm_eps: The output norm's epsilon.
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -540,6 +554,10 @@ def fused_conv1d_gdn(
         raise ValueError(f"beta_scale must be positive; got {beta_scale}.")
     if transposed_recurrent_state and not is_kda:
         raise NotImplementedError("transposed_recurrent_state is KDA only.")
+    if (output_gate is None) != (norm_weight is None):
+        raise ValueError("output_gate and norm_weight go together")
+    if output_gate is not None and not is_kda:
+        raise NotImplementedError("The fused output norm is KDA only.")
 
     num_seqs = state_indices.size
     batch_size, dim = qkv.shape
@@ -697,6 +715,8 @@ def fused_conv1d_gdn(
     qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
     b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
     a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
+    # The ring kernel reads rows; the pipelined kernels, [rows, 1, cols].
+    ring_acts = (qkv, b, a)
 
     qkv = qkv.reshape(padded_batch_size, 1, -1)
     b = b.reshape(padded_batch_size, 1, -1)
@@ -865,19 +885,24 @@ def fused_conv1d_gdn(
     out_act, out_states = None, states
     batched_cfg = make_cfg(config.GDNMode.BATCHED)
     run_per_seq = not batched_only
+    total_tokens = jnp.minimum(query_start_loc[-1], batch_size)
+    norm_pending = output_gate is not None
     if (
         not prefill_only
         and is_kda
         and batched_cfg.window_size == 1
         and zero_initialize_out
         and decode.fits_in_vmem(batched_cfg)
+        # The ring kernel lays qkv out in whole lane columns.
+        and dim % num_lanes == 0
     ):
         # One-token decode streams its states through the ring kernel. In a
-        # decode-shaped program (no more tokens than request slots) the same
-        # kernel also runs the PER_SEQ pipeline, so a decode-only step
-        # launches one kernel; larger buckets keep the separate PER_SEQ call.
+        # decode-shaped program (no more tokens than request slots) with the
+        # output norm, the same kernel also runs the PER_SEQ pipeline and the
+        # norm, so a decode-only step launches one kernel; larger buckets keep
+        # the separate PER_SEQ call.
         per_seq = None
-        if run_per_seq and padded_batch_size <= num_seqs:
+        if norm_pending and run_per_seq and padded_batch_size <= num_seqs:
             # One diagonal sub-block per chunk keeps the fused kernel's code
             # small; 16-token programs already run PER_SEQ at this chunk.
             per_seq_cfg = make_cfg(config.GDNMode.PER_SEQ)
@@ -891,6 +916,14 @@ def fused_conv1d_gdn(
                 scratch=per_seq_cfg.get_scratch_shape_dict(),
             )
             run_per_seq = False
+        norm = None
+        if per_seq is not None:
+            norm = decode.OutputNorm(
+                gate=jnp.pad(output_gate, ((0, batch_padding_size), (0, 0))),
+                weight=norm_weight,
+                eps=norm_eps,
+            )
+            norm_pending = False
         meta = decode.pack_metadata(
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
@@ -899,7 +932,13 @@ def fused_conv1d_gdn(
             end_seq=distribution[0],
         )
         out_act, out_states = decode.batched_decode(
-            meta, qkv, b, a, states, weights, cfg=batched_cfg, per_seq=per_seq
+            meta,
+            *ring_acts,
+            states,
+            weights,
+            cfg=batched_cfg,
+            per_seq=per_seq,
+            norm=norm,
         )
     elif not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
@@ -907,6 +946,14 @@ def fused_conv1d_gdn(
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
+    if norm_pending:
+        out_act = output_norm.gated_output_norm(
+            out_act.reshape(batch_size, n_v, d_v),
+            output_gate,
+            norm_weight,
+            norm_eps,
+            total_tokens,
+        ).reshape(batch_size, -1)
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
         out_states = (out_states[0].reshape(conv_state_shape), out_states[1])

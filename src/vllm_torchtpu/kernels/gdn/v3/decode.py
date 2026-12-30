@@ -21,7 +21,15 @@ stay in flight while one tile computes. Decode is bound by this state stream.
 
 When the step also carries prefill sequences, the same kernel runs the PER_SEQ
 pipeline after its decode rows (`PerSeqPhase`), so a decode-only step launches
-one kernel per layer and no empty PER_SEQ call.
+one kernel per layer and no empty PER_SEQ call. That kernel also applies the
+gated output norm (`OutputNorm`) to its output block, so the layer's
+`o_proj` reads the kernel's output as it is.
+
+qkv, b, a and the output gate come in, and the normed output goes out, as
+the [N, cols] rows the projections use: [N, 1, cols] or [N, n_v, d_v]
+operands would cost an XLA relayout copy of each per layer. The kernel lays
+qkv, b and a out one row per vreg row (`_rows_to_compact`) while the first
+states stream in.
 """
 
 import dataclasses
@@ -71,6 +79,19 @@ def pack_metadata(
 
 
 @dataclasses.dataclass(frozen=True)
+class OutputNorm:
+    """KDA's gated output norm, `rms_norm(o) * weight * sigmoid(gate)` per head.
+
+    `gate` is [N, n_v * d_v] in the output dtype and `weight` is [d_v]. The
+    arithmetic follows `kda_attention_op._gated_output_norm` op for op.
+    """
+
+    gate: jax.Array
+    weight: jax.Array
+    eps: float
+
+
+@dataclasses.dataclass(frozen=True)
 class PerSeqPhase:
     """The PER_SEQ pipeline the ring kernel runs after its decode rows.
 
@@ -91,8 +112,9 @@ def fits_in_vmem(cfg: config.GDNConfig) -> bool:
     (`batched_decode`; at least 2 tiles, which only a state far larger than
     GLM-5.3-Flash's 548 KiB per sequence could push past it), qkv/b/a and the
     output block up to an eighth (here), which leaves 3/8 for the conv/KDA
-    weights, one tile's compute intermediates and, in a decode-shaped
-    program, the PER_SEQ phase's double-buffered windows. Larger buckets
+    weights, one tile's compute intermediates, the one-row-per-vreg-row copy
+    of qkv/b/a and, in a decode-shaped program, the output gate, the f32
+    output rows and the PER_SEQ phase's double-buffered windows. Larger buckets
     (mixed prefill steps) keep the pipelined kernel, which streams rows from
     HBM.
     """
@@ -102,6 +124,57 @@ def fits_in_vmem(cfg: config.GDNConfig) -> bool:
         + jnp.dtype(cfg.dtypes.act_out).itemsize * cfg.v_dim_size
     )
     return cfg.batch_size * row_bytes <= config.GDNConfig.get_vmem_limit_bytes() // 8
+
+
+def _rows_to_compact(src_ref, dst_ref):
+    """[N, cols] rows into the [N, 1, cols] one-row-per-vreg-row layout.
+
+    Each 8-row block of a 128-lane column lands with one sublane-strided
+    store, so the relayout costs no lane or sublane shuffles.
+    """
+    num_rows, cols = src_ref.shape
+    lanes = pltpu.get_tpu_info().num_lanes
+    vregs_per_row = cols // lanes
+    flat = dst_ref.reshape(num_rows * vregs_per_row, lanes)
+
+    def block(row0, num):
+        for j in range(vregs_per_row):
+            flat[pl.ds(row0 * vregs_per_row + j, num, stride=vregs_per_row)] = src_ref[
+                pl.ds(row0, num), pl.ds(j * lanes, lanes)
+            ]
+
+    sublanes = 8
+    full = num_rows // sublanes
+
+    def step(i, carry):
+        block(pl.multiple_of(i * sublanes, sublanes), sublanes)
+        return carry
+
+    jax.lax.fori_loop(0, full, step, 0)
+    if num_rows % sublanes:
+        block(full * sublanes, num_rows % sublanes)
+
+
+def _apply_output_norm(rows_ref, gate_ref, weight_ref, out_ref, eps):
+    """`OutputNorm` of `rows_ref` [N, n_v, d_v] f32 into `out_ref` [N, n_v * d_v].
+
+    Rows no sequence wrote stay zero (the ring zero-fills `rows_ref`), and so
+    does every exactly-zero normed value, whatever the gate holds there: a
+    padded row's gate may be any bytes.
+    """
+    act = out_ref.dtype
+    num_rows, num_heads, head_dim = rows_ref.shape
+    flat = rows_ref.reshape(num_rows * num_heads, head_dim)
+    weight = weight_ref[...].astype(jnp.float32).reshape(1, head_dim)
+    for h in range(num_heads):
+        # Head h of every row: a sublane-strided load, no relayout.
+        x = flat[h::num_heads].astype(act).astype(jnp.float32)
+        x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
+        normed = (x * weight).astype(act).astype(jnp.float32)
+        lanes = slice(h * head_dim, (h + 1) * head_dim)
+        sigmoid = jax.nn.sigmoid(gate_ref[:, lanes].astype(jnp.float32))
+        gated = normed * sigmoid.astype(act).astype(jnp.float32)
+        out_ref[:, lanes] = jnp.where(normed == 0.0, 0.0, gated).astype(act)
 
 
 def _kernel(
@@ -119,7 +192,11 @@ def _kernel(
     *,
     cfg: config.GDNConfig,
     num_groups: int,
+    prologue: Callable[[], None] | None = None,
+    before_drain: Callable[[], None] | None = None,
 ):
+    """The ring; `prologue` runs while the first tiles' states stream in and
+    `before_drain` while the last tiles' writes are in flight."""
     del states_out_ref  # Aliased to states_ref.
     if cfg.is_shared:
         conv_hbm = rec_hbm = states_ref
@@ -192,6 +269,8 @@ def _kernel(
         jax.lax.fori_loop(lo, hi, step, 0)
 
     loop(0, jnp.minimum(num_groups, num_tiles), lambda t: reads(t, lambda c: c.start()))
+    if prologue is not None:
+        prologue()
 
     out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
     conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
@@ -287,12 +366,60 @@ def _kernel(
             reads(nxt, lambda c: c.start())
 
     loop(0, num_tiles, body)
+    if before_drain is not None:
+        before_drain()
 
     # Writes of the last `num_groups` tiles were never waited in the loop.
     loop(
         jnp.maximum(num_tiles - num_groups, 0),
         num_tiles,
         lambda t: writes(t, lambda c: c.wait()),
+    )
+
+
+def _kernel_from_rows(
+    meta_ref,
+    qkv_ref,  # [N, dim] f32
+    b_ref,  # [N, aligned_n_v] f32
+    a_ref,  # [N, aligned_gate_dim] f32
+    states_ref,
+    weights_ref: memory_ref.WeightRefs,
+    out_ref,  # [N, n_v, d_v]
+    states_out_ref,
+    rec_slots,
+    conv_slots,
+    sems,
+    qkv_rows_ref,  # [N, 1, dim]
+    b_rows_ref,  # [N, 1, aligned_n_v]
+    a_rows_ref,  # [N, 1, aligned_gate_dim]
+    *,
+    cfg: config.GDNConfig,
+    num_groups: int,
+    before_drain: Callable[[], None] | None = None,
+):
+    """`_kernel` on [N, cols] activation rows."""
+
+    def to_compact():
+        _rows_to_compact(qkv_ref, qkv_rows_ref)
+        _rows_to_compact(b_ref, b_rows_ref)
+        _rows_to_compact(a_ref, a_rows_ref)
+
+    _kernel(
+        meta_ref,
+        qkv_rows_ref,
+        b_rows_ref,
+        a_rows_ref,
+        states_ref,
+        weights_ref,
+        out_ref,
+        states_out_ref,
+        rec_slots,
+        conv_slots,
+        sems,
+        cfg=cfg,
+        num_groups=num_groups,
+        prologue=to_compact,
+        before_drain=before_drain,
     )
 
 
@@ -304,68 +431,97 @@ def _kernel_with_per_seq(
     states_ref,
     weights_ref: memory_ref.WeightRefs,
     per_seq_meta: memory_ref.MetadataRef,
-    out_hbm,  # [N, n_v, d_v]
+    gate_ref,  # [N, n_v * d_v]
+    norm_weight_ref,  # [d_v]
+    out_ref,  # [N, n_v * d_v]
     states_out_ref,
     rec_slots,
     conv_slots,
     sems,
-    out_vmem,  # [N, n_v, d_v]
+    qkv_rows_ref,
+    b_rows_ref,
+    a_rows_ref,
+    out_rows_ref,  # [N, n_v, d_v] f32
     carry_conv_scratch_ref,
     carry_recurrent_scratch_ref,
     *,
     cfg: config.GDNConfig,
     num_groups: int,
     per_seq_kernel: Callable[..., None],
+    norm_eps: float,
 ):
-    _kernel(
+    has_per_seq = per_seq_meta.num_tiles[...] > 0
+
+    def norm():
+        _apply_output_norm(
+            out_rows_ref,
+            gate_ref,
+            norm_weight_ref,
+            out_ref,
+            norm_eps,
+        )
+
+    _kernel_from_rows(
         meta_ref,
         qkv_ref,
         b_ref,
         a_ref,
         states_ref,
         weights_ref,
-        out_vmem,
+        out_rows_ref,
         states_out_ref,
         rec_slots,
         conv_slots,
         sems,
+        qkv_rows_ref,
+        b_rows_ref,
+        a_rows_ref,
         cfg=cfg,
         num_groups=num_groups,
+        # A decode-only step's output is final once the ring's compute is.
+        before_drain=lambda: pl.when(jnp.logical_not(has_per_seq))(norm),
     )
-    # The decode rows (zeros elsewhere) land first; PER_SEQ then writes the
-    # prefill rows over them.
-    pltpu.sync_copy(out_vmem, out_hbm)
 
-    @pl.when(per_seq_meta.num_tiles[...] > 0)
+    @pl.when(has_per_seq)
     def _():
+        # The decode rows (zeros elsewhere) are in place; PER_SEQ writes the
+        # prefill rows over them.
         per_seq_kernel(
             per_seq_meta,
-            qkv_ref,
-            b_ref,
-            a_ref,
+            qkv_rows_ref,
+            b_rows_ref,
+            a_rows_ref,
             states_ref,
             None,
             weights_ref,
-            out_hbm,
+            out_rows_ref,
             states_out_ref,
             carry_conv_scratch_ref,
             carry_recurrent_scratch_ref,
         )
+        norm()
 
 
 def batched_decode(
     meta: jax.Array,
-    qkv: jax.Array,
-    b: jax.Array,
-    a: jax.Array,
+    qkv: jax.Array,  # [N, dim] f32
+    b: jax.Array,  # [N, aligned_n_v] f32
+    a: jax.Array,  # [N, aligned_gate_dim] f32
     states,
     weights: memory_ref.WeightRefs,
     *,
     cfg: config.GDNConfig,
     per_seq: PerSeqPhase | None = None,
+    norm: OutputNorm | None = None,
 ):
-    """Runs one decode token per sequence, then `per_seq`; returns (out, states)."""
+    """Runs one decode token per sequence, then `per_seq` and `norm`.
+
+    Returns (out, states): out is [N, n_v, d_v], or the normed [N, n_v * d_v]
+    with `per_seq` and `norm`, which go together.
+    """
     assert cfg.window_size == 1 and cfg.is_kda
+    if (per_seq is None) != (norm is None):
+        raise ValueError("The kernel that fuses PER_SEQ also applies the norm")
     # The step unrolls one state update per (sequence, head) of a tile.
     tile = max(1, min(cfg.seq_tile_size, cfg.DECODE_RING_UNROLL // cfg.num_v_heads))
     cfg = dataclasses.replace(cfg, tile_size=tile)
@@ -399,30 +555,33 @@ def batched_decode(
         pltpu.VMEM((num_slots, *rec_slot), jnp.uint32),
         pltpu.VMEM((num_slots, *conv_slot), cfg.dtypes.conv_state),
         pltpu.SemaphoreType.DMA((2, num_groups)),
-    ]
+    ] + [pltpu.VMEM((x.shape[0], 1, x.shape[1]), x.dtype) for x in (qkv, b, a)]
+    out_shape = cfg.get_out_shape()
     if per_seq is None:
-        kernel = functools.partial(_kernel, cfg=cfg, num_groups=num_groups)
-        out_spec = vmem
+        kernel = functools.partial(_kernel_from_rows, cfg=cfg, num_groups=num_groups)
     else:
         kernel = functools.partial(
             _kernel_with_per_seq,
             cfg=cfg,
             num_groups=num_groups,
             per_seq_kernel=per_seq.kernel,
+            norm_eps=norm.eps,
         )
-        in_specs.append(jax.tree.map(lambda _: smem, per_seq.metadata))
-        args.append(per_seq.metadata)
-        out_spec = hbm
+        in_specs += [jax.tree.map(lambda _: smem, per_seq.metadata), vmem, vmem]
+        args += [per_seq.metadata, norm.gate, norm.weight]
         scratch_shapes += [
-            pltpu.VMEM(cfg.get_out_shape().shape, cfg.dtypes.act_out),
+            pltpu.VMEM(out_shape.shape, jnp.float32),
             per_seq.scratch["carry_conv_scratch_ref"],
             per_seq.scratch["carry_recurrent_scratch_ref"],
         ]
+        out_shape = jax.ShapeDtypeStruct(
+            (cfg.batch_size, cfg.v_dim_size), out_shape.dtype
+        )
     return pl.pallas_call(
         kernel,
-        out_shape=(cfg.get_out_shape(), states),
+        out_shape=(out_shape, states),
         in_specs=tuple(in_specs),
-        out_specs=(out_spec, state_spec),
+        out_specs=(vmem, state_spec),
         scratch_shapes=tuple(scratch_shapes),
         input_output_aliases={4 + i: 1 + i for i in range(num_states)},
         compiler_params=pltpu.CompilerParams(

@@ -41,18 +41,32 @@ def _bf16(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0):
 @pytest.mark.parametrize("num_spec_tokens", [0, 3], ids=["plain", "spec3"])
 def test_fused_core_zeros_uninitialized_padded_tail_rows(monkeypatch, num_spec_tokens):
     """Padded bucket rows `[query_start_loc[-1], num_tokens)` left uninitialized
-    by `fused_conv1d_gdn` (e.g. NaN / Inf recycled HBM bytes) must come out of
-    the output norm as zeros. With more tokens than requests the op runs the
-    Pallas norm (`gdn_output_norm.gated_output_norm`), in interpret mode here."""
+    by the fused kernel (e.g. NaN / Inf recycled HBM bytes) must come out of
+    the output norm as zeros. With more tokens than requests the norm is the
+    Pallas pass (`gdn_output_norm.gated_output_norm`), in interpret mode here:
+    the op's own for verify windows, the wrapper's otherwise (the stand-in
+    applies it when handed the gate, as `fused_conv1d_gdn` does)."""
     h, d = NUM_HEADS, HEAD_DIM
     rng = np.random.default_rng(17)
     real_tokens, padded_tokens = 5, 8
 
-    def _fake_fused_conv1d_gdn(*, qkv, states, **kwargs):
-        del qkv, kwargs
+    def _fake_fused_conv1d_gdn(
+        *, qkv, states, output_gate=None, norm_weight=None, norm_eps=0.0, **kwargs
+    ):
+        del qkv
         valid = jnp.ones((real_tokens, h * d), dtype=jnp.bfloat16) * 2.0
         poison = jnp.full((padded_tokens - real_tokens, h * d), jnp.nan, jnp.bfloat16)
-        return states, jnp.concatenate([valid, poison], axis=0)
+        out = jnp.concatenate([valid, poison], axis=0)
+        if output_gate is not None:
+            total = jnp.minimum(kwargs["query_start_loc"][-1], padded_tokens)
+            out = kda_attention_op.gdn_output_norm.gated_output_norm(
+                out.reshape(padded_tokens, h, d),
+                output_gate,
+                norm_weight,
+                norm_eps,
+                total,
+            ).reshape(padded_tokens, h * d)
+        return states, out
 
     monkeypatch.setattr(
         kda_attention_op.gdn_wrapper, "fused_conv1d_gdn", _fake_fused_conv1d_gdn

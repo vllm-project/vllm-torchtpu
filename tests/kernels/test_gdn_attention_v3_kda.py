@@ -1225,9 +1225,10 @@ class KdaAttentionV3Test(parameterized.TestCase):
         self, prefill_len, resume, ckpt
     ):
         """A decode-shaped step (tokens <= request slots) that carries a
-        prefill sequence runs it in the ring kernel's PER_SEQ phase. It matches
-        the separate pipelined kernels: the decode rows bit for bit, the
-        prefill rows to tolerance (the phase uses a 16-row chunk)."""
+        prefill sequence runs it in the ring kernel's PER_SEQ phase, and the
+        gated output norm after it. It matches the separate pipelined kernels
+        and the Pallas norm to tolerance (the phase uses a 16-row chunk; the
+        two norms round the gate differently)."""
         n, d_k, d_v, kernel_size = 8, 128, 128, 4
         num_slots, num_tokens = 32, 32
         num_decode = num_tokens - prefill_len
@@ -1280,6 +1281,11 @@ class KdaAttentionV3Test(parameterized.TestCase):
             kernel_size=kernel_size,
             attention_mode=config.AttentionMode.KDA,
             gate_lower_bound=-5.0,
+            output_gate=jax.random.normal(
+                next(rngs), (num_tokens, n * d_v), dtype=jnp.bfloat16
+            ),
+            norm_weight=1.0 + 0.1 * jax.random.normal(next(rngs), (d_v,)),
+            norm_eps=1e-5,
             **ckpt_kwargs,
         )
 
@@ -1289,13 +1295,11 @@ class KdaAttentionV3Test(parameterized.TestCase):
         (ring_conv, ring_rec), ring_out = run()
         with mock.patch.object(decode, "fits_in_vmem", return_value=False):
             (pipe_conv, pipe_rec), pipe_out = run()
-        ring_out, pipe_out = np.asarray(ring_out), np.asarray(pipe_out)
-        np.testing.assert_array_equal(ring_out[:num_decode], pipe_out[:num_decode])
         np.testing.assert_allclose(
-            ring_out[num_decode:].astype(np.float32),
-            pipe_out[num_decode:].astype(np.float32),
+            np.asarray(ring_out, np.float32),
+            np.asarray(pipe_out, np.float32),
             rtol=2e-2,
-            atol=5e-3,
+            atol=1e-2,
         )
 
         def f32(x):
@@ -1303,6 +1307,62 @@ class KdaAttentionV3Test(parameterized.TestCase):
 
         np.testing.assert_allclose(f32(ring_conv), f32(pipe_conv), rtol=1e-6)
         np.testing.assert_allclose(f32(ring_rec), f32(pipe_rec), rtol=2e-2, atol=1e-2)
+
+    def test_ring_output_norm_matches_the_xla_norm(self):
+        """The ring kernel's gated output norm follows the op's XLA form
+        (`kda_attention_op._gated_output_norm`) op for op; rows past the
+        step's tokens come out zero whatever the gate holds there."""
+        n, d_k, d_v, kernel_size = 8, 128, 128, 4
+        num_slots, num_live = 16, 13
+        num_blocks = num_slots + 1
+        dim = 3 * n * d_k
+        rngs = iter(jax.random.split(jax.random.key(4), 10))
+        q_loc = jnp.asarray(
+            list(range(num_live + 1)) + [num_live] * (num_slots - num_live),
+            dtype=jnp.int32,
+        )
+        conv = jax.random.normal(next(rngs), (num_blocks, kernel_size - 1, dim))
+        rec = 0.1 * jax.random.normal(next(rngs), (num_blocks, n, d_k, d_v))
+        gate = jax.random.normal(next(rngs), (num_slots, n * d_v), dtype=jnp.bfloat16)
+        gate = gate.at[num_live:].set(jnp.nan)
+        norm_weight = (1.0 + 0.1 * jax.random.normal(next(rngs), (d_v,))).astype(
+            jnp.bfloat16
+        )
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_slots, dim), dtype=jnp.bfloat16),
+            b=jax.random.normal(next(rngs), (num_slots, n), dtype=jnp.bfloat16),
+            a=jax.random.normal(next(rngs), (num_slots, n * d_k), dtype=jnp.bfloat16),
+            states=(conv, rec),
+            conv_weight=jax.random.normal(next(rngs), (dim, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n,)),
+            dt_bias=jax.random.normal(next(rngs), (n, d_k)),
+            query_start_loc=q_loc,
+            state_indices=jnp.arange(1, num_slots + 1, dtype=jnp.int32),
+            distribution=jnp.asarray([num_live] * 3, dtype=jnp.int32),
+            seq_lens=jnp.asarray([9] * num_live + [0] * (num_slots - num_live)),
+            n_kq=n,
+            n_v=n,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+            gate_lower_bound=-5.0,
+        )
+        _, normed = _fresh_jit_fused_conv1d_gdn()(
+            **kwargs, output_gate=gate, norm_weight=norm_weight, norm_eps=1e-5
+        )
+        _, raw = _fresh_jit_fused_conv1d_gdn()(**kwargs)
+
+        o = np.asarray(raw, np.float32).reshape(num_slots, n, d_v)[:num_live]
+        o = o / np.sqrt((o * o).mean(-1, keepdims=True) + 1e-5)
+        o = (o * np.asarray(norm_weight, np.float32)).astype(jnp.bfloat16)
+        g = np.asarray(gate[:num_live], np.float32).reshape(num_live, n, d_v)
+        sig = (1.0 / (1.0 + np.exp(-g))).astype(jnp.bfloat16).astype(np.float32)
+        want = (o.astype(np.float32) * sig).reshape(num_live, n * d_v)
+        normed = np.asarray(normed, np.float32)
+        np.testing.assert_allclose(normed[:num_live], want, rtol=1e-2, atol=1e-2)
+        np.testing.assert_array_equal(normed[num_live:], 0.0)
 
 
 class KdaTilingAndValidationTest(parameterized.TestCase):

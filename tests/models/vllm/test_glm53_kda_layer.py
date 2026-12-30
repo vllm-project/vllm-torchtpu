@@ -897,6 +897,15 @@ def _fake_fused_conv1d_gdn(**kw):
             )
             out[t] = o.reshape(-1)
         conv[slot], rec[slot] = window, state
+    if kw.get("output_gate") is not None:
+        # The wrapper's gated output norm; rows past the step's tokens are zero.
+        o = out.reshape(num_tokens, H, D)
+        o = o / np.sqrt((o * o).mean(-1, keepdims=True) + kw["norm_eps"])
+        o = o * np.array(kw["norm_weight"], np.float32)
+        gate = np.array(kw["output_gate"], np.float32).reshape(num_tokens, H, D)
+        o = o / (1.0 + np.exp(-gate))
+        o[min(int(qsl[-1]), num_tokens) :] = 0.0
+        out = o.reshape(num_tokens, H * D)
     new_conv = jnp.asarray(conv.reshape(conv_shape), conv_state.dtype)
     new_rec = jnp.asarray(rec, rec_state.dtype)
     return (new_conv, new_rec), jnp.asarray(out, kw["qkv"].dtype)

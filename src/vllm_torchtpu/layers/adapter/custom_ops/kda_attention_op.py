@@ -170,9 +170,10 @@ def _build_fused_core(
     invokes its batched and per-sequence programs separately so empty verify
     windows and empty prefill segments do not touch state.
 
-    Only the gated output norm stays outside, since the fused kernel has no
-    notion of the output gate: `_gated_output_norm` in one-token-per-request
-    programs, `gdn_output_norm.gated_output_norm` in larger ones.
+    Without speculative decoding the kernel wrapper also applies the gated
+    output norm. Verify windows run it here: `_gated_output_norm` in
+    one-token-per-request programs, `gdn_output_norm.gated_output_norm` in
+    larger ones.
 
     With `paged_state_shape` (the recurrent state's `(H, D, V)`) and
     `paged_state_dtypes` (conv, recurrent), the two state operands are uint32
@@ -242,7 +243,9 @@ def _build_fused_core(
                 raise ValueError("slot_read_offsets are required for KDA verify")
             read_offsets = slot_read_offsets[state_indices]
 
-        def run_kernel(conv_in, rec_in, *, batched_only=False, prefill_only=False):
+        def run_kernel(
+            conv_in, rec_in, *, batched_only=False, prefill_only=False, norm=False
+        ):
             return gdn_wrapper.fused_conv1d_gdn(
                 qkv=mixed_qkv,
                 # Raw: the kernel applies sigmoid to `b` and the gate activation
@@ -277,6 +280,9 @@ def _build_fused_core(
                 num_spec_tokens=num_spec_tokens,
                 batched_only=batched_only,
                 prefill_only=prefill_only,
+                output_gate=output_gate if norm else None,
+                norm_weight=norm_weight if norm else None,
+                norm_eps=eps,
             )
 
         total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
@@ -300,7 +306,11 @@ def _build_fused_core(
                 prefill_out,
             )
         else:
-            (new_conv_state, new_pool), out = run_kernel(conv_state, recurrent_state)
+            (new_conv_state, new_pool), out = run_kernel(
+                conv_state, recurrent_state, norm=True
+            )
+            output = out.reshape(num_tokens, num_heads, head_v_dim)
+            return output, new_conv_state, new_pool
 
         # `fused_conv1d_gdn` allocates an uninitialized HBM output buffer and
         # only writes `[0, total_tokens)`. Both norms clear padded tail rows
