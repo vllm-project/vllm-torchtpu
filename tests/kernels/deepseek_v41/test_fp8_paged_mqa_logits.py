@@ -225,8 +225,9 @@ def test_unfilled_tiles_keep_scored_scores(reuse_keys):
         )
 
 
+@pytest.mark.parametrize("reuse_keys", [False, True])
 @pytest.mark.parametrize("weight_sign", [1, -1])
-def test_block_maxima_match_scores(weight_sign):
+def test_block_maxima_match_scores(weight_sign, reuse_keys):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     rng = np.random.default_rng(7)
@@ -263,6 +264,7 @@ def test_block_maxima_match_scores(weight_sign):
             query_size=6,
             cache_layout=layout,
             fill_unscored=False,
+            reuse_keys=reuse_keys,
             block_maxima=block_maxima,
         )
 

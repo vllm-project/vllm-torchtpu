@@ -94,7 +94,7 @@ def _block_maxima(scores):
 def test_given_maxima_match_reduced(rows, width, distribution, publish):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore top-k requires TPU")
-    if not is_supported(rows, width, K, BLOCK):
+    if not is_supported(rows, width, K, BLOCK, given_maxima=True):
         pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
     rng = np.random.default_rng(29)
     scores = _scores(distribution, rows, width, rng)

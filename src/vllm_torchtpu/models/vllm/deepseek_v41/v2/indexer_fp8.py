@@ -588,7 +588,9 @@ def _select_fp8_indexer_jax(
         stream_select
         and prefill_chunk_rows is None
         and chunk_rows is not None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+        and block_topk.is_supported(
+            chunk_rows, capacity, topk, select_block, given_maxima=True
+        )
     )
     # Publishing layers that select with the streaming top-k publish from the
     # scorer's block maxima instead of reducing the scores again.

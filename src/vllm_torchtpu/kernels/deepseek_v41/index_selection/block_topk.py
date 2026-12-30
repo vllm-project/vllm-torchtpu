@@ -76,20 +76,27 @@ def _plan(rows, width, block_width, k, blocks, block_size, allow_resident=True):
     return None
 
 
-def is_supported(rows: int, width: int, k: int, block_size: int) -> bool:
-    """Lane-aligned shapes whose block maxima fit SparseCore VMEM."""
+def is_supported(
+    rows: int, width: int, k: int, block_size: int, given_maxima: bool = False
+) -> bool:
+    """Lane-aligned shapes whose block maxima fit SparseCore VMEM.
+
+    `given_maxima`: the caller supplies the maxima, which streams the rows.
+    """
     if jax.default_backend() != "tpu":
         return False
     info = pltpu.get_tpu_info()
     sc = info.sparse_core
     if sc is None or rows < 1 or block_size < 1 or sc.num_lanes % block_size:
         return False
+    if given_maxima and block_size < 2:
+        return False
     alignment = info.num_lanes
     if width % alignment or k % alignment or not 0 < k < width:
         return False
     blocks = default_blocks(k, sc.num_lanes)
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
-    plan = _plan(rows, width, block_width, k, blocks, block_size)
+    plan = _plan(rows, width, block_width, k, blocks, block_size, not given_maxima)
     # Streamed rows fetch whole vectors of blocks in tile-aligned spans.
     span = sc.num_lanes * block_size
     streamable = _chunk(width) % span == 0 and span % alignment == 0
@@ -127,11 +134,11 @@ def block_topk(
             the newest visible block forced first; ascending, -1 padded, and
             ties keep the lowest IDs.
         maxima: Optional FP32 [rows, cdiv(width, block_size) or more] maxima
-            of each row's `block_size`-key blocks, as `scores` holds them
-            (so -inf from a row's length to the end of its last block); later
-            blocks are never read. Given, the kernel
-            reads them instead of reducing the scores, and fetches only the
-            chosen blocks' keys.
+            of each row's `block_size`-key blocks, as `scores` holds them (so
+            -inf from a row's length to the end of its last block); past it
+            they may hold anything, and are masked. Given, the kernel reads
+            them instead of reducing the scores, and fetches only the chosen
+            blocks' keys.
         scheduling_group_id: Optional XLA scheduling-group ID.
     """
     rows, width = scores.shape
@@ -140,7 +147,7 @@ def block_topk(
     if (
         scores.dtype != jnp.float32
         or lengths.shape != (rows,)
-        or not is_supported(rows, width, k, block_size)
+        or not is_supported(rows, width, k, block_size, maxima is not None)
         or publish % lanes
     ):
         raise ValueError("Unsupported block top-k shapes or dtypes")
