@@ -127,6 +127,7 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
+    from vllm_torchtpu.layers.adapter.paired_moe import PairedMoeOps
     from vllm_torchtpu.layers.adapter.quantization.configs import (
         TpuLinear,
         TpuRoutedExperts,
@@ -863,7 +864,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
     ):
         FusedMoEMethodBase.__init__(self, moe_config)
-        self._paired_moe_op: torch.library.CustomOpDef | None = None
+        self._paired_moe_ops: PairedMoeOps | None = None
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
@@ -918,7 +919,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
             or routing_moe_supported(self)
-            or getattr(self, "_paired_moe_op", None) is not None
+            or getattr(self, "_paired_moe_ops", None) is not None
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
@@ -1234,7 +1235,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if not self._tpu_topk_weights_float32 and not moe_owns_collectives():
             from vllm_torchtpu.layers.adapter.paired_moe import prebuild_paired_moe
 
-            self._paired_moe_op = prebuild_paired_moe(layer, activation_str)
+            self._paired_moe_ops = prebuild_paired_moe(layer, activation_str)
 
     def apply_monolithic(
         self,
@@ -1322,13 +1323,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
-        paired_op = getattr(self, "_paired_moe_op", None)
-        if paired_op is not None:
-            from vllm.distributed.parallel_state import get_dp_group
-
-            # Keep the original global logit shape and routing arithmetic.
-            # Only hidden states are still local at this point.
-            router_logits = get_dp_group().all_gather(router_logits, dim=0)
+        paired_ops = getattr(self, "_paired_moe_ops", None)
+        if paired_ops is not None:
+            # Gather logits on the same canonical stage mesh as paired_ep_moe
+            # so routed rows stay aligned with the hidden-state gather.
+            router_logits = paired_ops.logits_all_gather(router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
@@ -1340,9 +1339,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
 
-        if paired_op is not None:
+        if paired_ops is not None:
             assert layer._experts_start is not None
-            return paired_op(
+            return paired_ops.moe(
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
