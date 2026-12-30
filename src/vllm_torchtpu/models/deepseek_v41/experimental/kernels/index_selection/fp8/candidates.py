@@ -13,6 +13,7 @@
 # limitations under the License.
 """Prepare and gather packed FP8 candidate caches for cross-layer reuse."""
 
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
@@ -23,10 +24,203 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
+from .sparse_logits import gathered_mqa_vmem_bytes
 from .tuned import (
     PAGED_MQA_FRAGMENT_GATHER_CONFIG,
     PAGED_MQA_GATHER_CONFIG,
 )
+
+_CANDIDATE_GATHER_BLOCKS = (8, 16, 32, 64, 128)
+
+
+def _metadata_scratch_words(
+    per_query: int,
+    width: int,
+    block: int,
+    table_columns: int,
+    tokens: int,
+    *,
+    lanes: int,
+    alignment: int,
+    offset_size: int | None = None,
+) -> dict[str, int]:
+    """Words per SparseCore scratch buffer for ``canonical_candidate_blocks``."""
+
+    def aligned(size: int) -> int:
+        return pl.cdiv(size, alignment) * alignment
+
+    blocks = pl.cdiv(width, block)
+    bitmap_words = aligned(pl.cdiv(blocks, 32))
+    padded_table_columns = aligned(table_columns)
+    offset_words = aligned(tokens + 1 if offset_size is None else offset_size)
+    # Two-slot buffers hold two pairs in flight.
+    return dict(
+        bits_a=bitmap_words,
+        bits_b=bitmap_words,
+        # Per slot: [pad][A][pad][B]; each pad ends a row's previous-ID compare.
+        ids=2 * (2 * lanes + 2 * per_query),
+        page_ids=2 * padded_table_columns,
+        # Compressed stores address `lanes` words past each live prefix. B's
+        # window holds a pair, so rows that break the ascending contract
+        # cannot write past it.
+        window_a=2 * (per_query + lanes),
+        window_b=2 * (2 * per_query + lanes),
+        union=2 * (2 * per_query + lanes),
+        shared_union=per_query + lanes,
+        counts=2 * alignment,
+        control=alignment + offset_words + aligned(tokens),
+    )
+
+
+def _gather_config(
+    block: int,
+    page_size: int,
+    num_banks: int,
+    *,
+    lanes: int,
+    vmem_capacity_bytes: int,
+) -> tuple[int, int]:
+    """Return ``(group, buffers)`` for ``gather_candidate_keys``."""
+    config = PAGED_MQA_FRAGMENT_GATHER_CONFIG.get((block, page_size, num_banks))
+    if config is None:
+        group = max(lanes, min(128, 1024 // block))
+        buffers = min(
+            2,
+            vmem_capacity_bytes // (group * PAGE_ROWS * (block + num_banks) * 4 + 4096),
+        )
+        config = PAGED_MQA_GATHER_CONFIG.get((block, num_banks), (group, buffers))
+    return config
+
+
+def _gather_max_metadata_rows(
+    block: int,
+    num_banks: int,
+    *,
+    group: int,
+    buffers: int,
+    lanes: int,
+    vmem_capacity_bytes: int,
+) -> int:
+    """Return the maximum metadata rows that fit alongside gather scratch."""
+    span = group * PAGE_ROWS
+    scratch_words = buffers * (span * (block + num_banks) + lanes) + lanes
+    return (
+        (vmem_capacity_bytes // 4 - scratch_words - 4096)
+        // (group * lanes)
+        * group
+        * lanes
+    )
+
+
+def can_gather_candidate_keys(
+    block_size: int,
+    count: int,
+    width: int,
+    page_size: int,
+    bank_rows: Sequence[int],
+    *,
+    tokens: int | None = None,
+    table_columns: int | None = None,
+    heads: int = 32,
+    dim: int = PAGE_RECORDS,
+    q_itemsize: int = 1,
+    tpu_info: pltpu.TpuInfo | None = None,
+) -> bool:
+    """Kernel-owned admission check for candidate metadata, gather, and scoring.
+
+    Validates SparseCore availability, block/page/count alignment, bank-row
+    int32 index bounds, SparseCore metadata/gather VMEM, and TensorCore VMEM
+    for ``fp8_gathered_mqa_logits`` before tracing so adapters can select the
+    dense fallback cleanly.
+    """
+    if tpu_info is None:
+        if jax.default_backend() != "tpu":
+            return False
+        tpu_info = pltpu.get_tpu_info()
+    sc = tpu_info.sparse_core
+    if sc is None:
+        return False
+    alignment = tpu_info.num_lanes
+    lanes = sc.num_lanes
+    if (
+        block_size not in _CANDIDATE_GATHER_BLOCKS
+        or count <= 0
+        or count % alignment != 0
+        or width <= 0
+        or count * block_size >= width
+        or page_size < block_size
+        or page_size % block_size != 0
+    ):
+        return False
+    source_per_page = page_size // block_size
+    if source_per_page & (source_per_page - 1):
+        return False
+    if (
+        dim != PAGE_RECORDS
+        or heads <= 0
+        or heads % tpu_info.num_sublanes != 0
+        or q_itemsize != 1
+    ):
+        return False
+    if (tokens is not None and tokens <= 0) or (
+        table_columns is not None and table_columns <= 0
+    ):
+        return False
+    page_rows = pl.cdiv(PAGE_ROWS * page_size, PAGE_RECORDS)
+    if len(bank_rows) not in (1, 2) or any(rows < page_rows for rows in bank_rows):
+        return False
+    per_page = PAGE_RECORDS // block_size
+    if max(bank_rows) * per_page >= 1 << 31:
+        return False
+
+    cols = pl.cdiv(width, page_size) if table_columns is None else table_columns
+    meta_words = _metadata_scratch_words(
+        count,
+        width,
+        block_size,
+        cols,
+        0 if tokens is None else tokens,
+        lanes=lanes,
+        alignment=alignment,
+    )
+    if 4 * sum(meta_words.values()) > sc.vmem_capacity_bytes // 2:
+        return False
+
+    group, buffers = _gather_config(
+        block_size,
+        page_size,
+        len(bank_rows),
+        lanes=lanes,
+        vmem_capacity_bytes=sc.vmem_capacity_bytes,
+    )
+    if buffers < 1:
+        return False
+    if (
+        _gather_max_metadata_rows(
+            block_size,
+            len(bank_rows),
+            group=group,
+            buffers=buffers,
+            lanes=lanes,
+            vmem_capacity_bytes=sc.vmem_capacity_bytes,
+        )
+        < group
+    ):
+        return False
+
+    padded_blocks = pl.cdiv(2 * count, per_page) * per_page
+    union_capacity = padded_blocks * block_size
+    output_width = count * block_size
+    vmem_bytes = gathered_mqa_vmem_bytes(
+        union_capacity,
+        output_width,
+        heads=heads,
+        dim=dim,
+        q_itemsize=q_itemsize,
+        tokens=tokens,
+        mxu_column_size=tpu_info.mxu_column_size,
+    )
+    return vmem_bytes <= tpu_info.vmem_capacity_bytes
 
 
 class PreparedCandidates(NamedTuple):
@@ -263,24 +457,17 @@ def canonical_candidate_blocks(
         return pl.cdiv(size, alignment) * alignment
 
     offset_words = aligned(offsets.size)
-    # Words per scratch buffer; two-slot buffers hold two pairs in flight.
-    bitmap_words = aligned(pl.cdiv(blocks, 32))
-    words = dict(
-        bits_a=bitmap_words,
-        bits_b=bitmap_words,
-        # Per slot: [pad][A][pad][B]; each pad ends a row's previous-ID compare.
-        ids=2 * (2 * lanes + 2 * per_query),
-        page_ids=2 * table_columns,
-        # Compressed stores address `lanes` words past each live prefix. B's
-        # window holds a pair, so rows that break the ascending contract
-        # cannot write past it.
-        window_a=2 * (per_query + lanes),
-        window_b=2 * (2 * per_query + lanes),
-        union=2 * (2 * per_query + lanes),
-        shared_union=per_query + lanes,
-        counts=2 * alignment,
-        control=alignment + offset_words + aligned(tokens),
+    words = _metadata_scratch_words(
+        per_query,
+        width,
+        block,
+        table_columns,
+        tokens,
+        lanes=lanes,
+        alignment=alignment,
+        offset_size=offsets.size,
     )
+    bitmap_words = words["bits_a"]
     # Keep half of subcore VMEM free for compiler temporaries and alignment.
     if 4 * sum(words.values()) > sc.vmem_capacity_bytes // 2:
         raise ValueError(
@@ -636,16 +823,13 @@ def gather_candidate_keys(
         )
     info = plsc.get_sparse_core_info()
     lanes, units = info.num_lanes, info.num_cores * info.num_subcores
-    config = PAGED_MQA_FRAGMENT_GATHER_CONFIG.get((block, layout.page_size, len(banks)))
-    if config is None:
-        group = max(lanes, min(128, 1024 // block))
-        buffers = min(
-            2,
-            info.vmem_capacity_bytes
-            // (group * PAGE_ROWS * (block + len(banks)) * 4 + 4096),
-        )
-        config = PAGED_MQA_GATHER_CONFIG.get((block, len(banks)), (group, buffers))
-    group, buffers = config
+    group, buffers = _gather_config(
+        block,
+        layout.page_size,
+        len(banks),
+        lanes=lanes,
+        vmem_capacity_bytes=info.vmem_capacity_bytes,
+    )
     if buffers < 1:
         raise ValueError(
             f"Candidate gather buffer does not fit SparseCore VMEM "
@@ -657,13 +841,16 @@ def gather_candidate_keys(
     span = group * PAGE_ROWS
     per_unit = pl.cdiv(count, units * group) * group
     steps = per_unit // group
-    scratch_words = buffers * (span * (block + len(banks)) + lanes) + lanes
     metadata_rows = min(
         pl.cdiv(per_unit, group * lanes) * group * lanes,
-        (info.vmem_capacity_bytes // 4 - scratch_words - 4096)
-        // (group * lanes)
-        * group
-        * lanes,
+        _gather_max_metadata_rows(
+            block,
+            len(banks),
+            group=group,
+            buffers=buffers,
+            lanes=lanes,
+            vmem_capacity_bytes=info.vmem_capacity_bytes,
+        ),
     )
     meta_steps = metadata_rows // group
     if meta_steps < 1:

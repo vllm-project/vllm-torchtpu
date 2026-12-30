@@ -19,15 +19,23 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import index_selection
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
+    fp8 as index_selection_fp8,
+)
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
     publication,
 )
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 import (
     candidates,
+    sparse_logits,
 )
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
+    PAGE_RECORDS,
+    PAGE_ROWS,
     PackedFP8Layout,
 )
 
@@ -242,6 +250,135 @@ def test_gather_rejects_insufficient_sparsecore_vmem(monkeypatch, vmem_bytes, ma
             jnp.array([0, 1], jnp.int32),
             block=128,
             layout=PackedFP8Layout(1, page_size=256),
+        )
+
+
+def test_can_gather_candidate_keys_admission(monkeypatch):
+    """Kernel-owned admission rejects VMEM/int32 overflows and admits valid shapes."""
+    assert index_selection.can_gather_candidate_keys is (
+        candidates.can_gather_candidate_keys
+    )
+    assert index_selection_fp8.can_gather_candidate_keys is (
+        candidates.can_gather_candidate_keys
+    )
+    assert index_selection.gathered_mqa_vmem_bytes is (
+        sparse_logits.gathered_mqa_vmem_bytes
+    )
+
+    # On CPU without explicit tpu_info, always False.
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66)
+    )
+
+    # On TPU without SparseCore (e.g. v6e), always False.
+    v6e = SimpleNamespace(
+        num_lanes=128,
+        num_sublanes=8,
+        mxu_column_size=256,
+        vmem_capacity_bytes=32 << 20,
+        sparse_core=None,
+    )
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v6e)
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66)
+    )
+
+    # On TPU v7x (64 MiB VMEM/core, SparseCore 512 KiB/subcore):
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+
+    # Valid production candidate shapes across 96K/512K/1M contexts.
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66), tokens=288
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), tokens=288
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 1048576, 256, (4096 * 66, 4096 * 66), tokens=288
+    )
+    assert candidates.can_gather_candidate_keys(16, 1024, 32768, 128, (256 * 33,))
+
+    # 2048 candidates, block 32, page 128, width 131072: 6 K buffers alone need
+    # 6 * (131072 // 128 * 33) * 128 * 4 = 99 MiB on a 64 MiB v7x core.
+    k_only_bytes = 6 * (131072 // PAGE_RECORDS * PAGE_ROWS) * PAGE_RECORDS * 4
+    assert k_only_bytes == 99 << 20
+    assert (
+        sparse_logits.gathered_mqa_vmem_bytes(131072, 65536) > v7x.vmem_capacity_bytes
+    )
+    assert not candidates.can_gather_candidate_keys(32, 2048, 131072, 128, (1024 * 33,))
+    assert not candidates.can_gather_candidate_keys(
+        32, 2048, 131072, 128, (1024 * 33,), tokens=288
+    )
+
+    # Bank-row int32 index limit: max_bank_rows * (128 // block) < 2**31.
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 128, (33, 1 << 27))
+    assert candidates.can_gather_candidate_keys(8, 128, 32768, 128, (33, (1 << 27) - 1))
+    assert not candidates.can_gather_candidate_keys(16, 128, 32768, 256, (66, 1 << 28))
+    assert candidates.can_gather_candidate_keys(
+        16, 128, 32768, 256, (66, (1 << 28) - 1)
+    )
+
+    # Geometry, alignment, empty count, and bank count/size guards.
+    assert not candidates.can_gather_candidate_keys(8, 0, 32768, 128, (33,))
+    assert not candidates.can_gather_candidate_keys(8, 130, 32768, 128, (33,))
+    assert not candidates.can_gather_candidate_keys(8, 2048, 16384, 128, (33,))
+    assert not candidates.can_gather_candidate_keys(4, 128, 32768, 128, (33,))
+    assert not candidates.can_gather_candidate_keys(128, 128, 32768, 64, (33,))
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 24, (33,))
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 20, (33,))
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 128, ())
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 128, (33, 33, 33))
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 256, (33,))
+
+    # Metadata SparseCore VMEM overflow on large token batch at 1M width.
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 1048576, 128, (4096 * 33,), tokens=8192
+    )
+
+    # Gather SparseCore VMEM overflow (mirrors gather_candidate_keys tests).
+    for sc_vmem in (200_000, 290_000):
+        tight_v7x = SimpleNamespace(
+            num_lanes=v7x.num_lanes,
+            num_sublanes=v7x.num_sublanes,
+            mxu_column_size=v7x.mxu_column_size,
+            vmem_capacity_bytes=v7x.vmem_capacity_bytes,
+            sparse_core=SimpleNamespace(
+                num_cores=v7x.sparse_core.num_cores,
+                num_subcores=v7x.sparse_core.num_subcores,
+                num_lanes=v7x.sparse_core.num_lanes,
+                vmem_capacity_bytes=sc_vmem,
+            ),
+        )
+        assert not candidates.can_gather_candidate_keys(
+            128, 128, 32768, 256, (66, 66), tpu_info=tight_v7x
+        )
+
+
+def test_gathered_mqa_logits_rejects_vmem_overflow(monkeypatch):
+    """Direct fp8_gathered_mqa_logits calls fail fast on VMEM overflow."""
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+    # 2048 candidates, block 32 -> union capacity 131072, output_width 65536 (99+ MiB).
+    q = jax.ShapeDtypeStruct((2, 32, 128), jnp.float8_e4m3fn)
+    keys = jax.ShapeDtypeStruct(
+        (2 * (131072 // PAGE_RECORDS * PAGE_ROWS), PAGE_RECORDS), jnp.int32
+    )
+    weights = jax.ShapeDtypeStruct((2, 32), jnp.float32)
+    windows = jax.ShapeDtypeStruct((2, 4), jnp.int32)
+    offsets = jax.ShapeDtypeStruct((3,), jnp.int32)
+    with pytest.raises(ValueError, match="exceeding core capacity"):
+        jax.eval_shape(
+            lambda q_, k_, w_, win_, off_: sparse_logits.fp8_gathered_mqa_logits(
+                q_, k_, w_, win_, query_start_loc=off_, output_width=65536
+            ),
+            q,
+            keys,
+            weights,
+            windows,
+            offsets,
         )
 
 

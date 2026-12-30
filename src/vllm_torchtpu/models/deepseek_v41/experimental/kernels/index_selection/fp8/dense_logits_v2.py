@@ -779,7 +779,8 @@ def fp8_paged_mqa_logits(
     be finite. query_start_loc delimits requests in block_table.
     query_start/query_count select the output rows. Single-tile multi-group
     requests automatically retain resident keys across query groups. With
-    visible_only, read only the first context_lens scores per row.
+    visible_only, tail writes beyond context_lens are skipped (not guaranteed
+    -inf), so callers must ignore columns at or beyond context_lens[i].
     """
     total, heads, dim = q.shape
     tokens = total if query_count is None else query_count

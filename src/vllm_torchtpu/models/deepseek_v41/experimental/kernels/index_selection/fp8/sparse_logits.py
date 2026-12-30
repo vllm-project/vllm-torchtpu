@@ -44,6 +44,35 @@ from .tuned import (
 _RESIDENT_QUERY_BYTES = 4 << 20
 
 
+def gathered_mqa_vmem_bytes(
+    capacity: int,
+    output_width: int,
+    *,
+    heads: int = 32,
+    dim: int = PAGE_RECORDS,
+    q_itemsize: int = 1,
+    tokens: int | None = None,
+    mxu_column_size: int = 256,
+) -> int:
+    """Return VMEM bytes required by ``fp8_gathered_mqa_logits``."""
+    config = PACKED_FP8_PREPARED_MQA_CONFIG
+    tile = pl.cdiv(capacity, mxu_column_size) * mxu_column_size
+    padded_rows = tile // PAGE_RECORDS * PAGE_ROWS
+    width = pl.cdiv(output_width, PAGE_RECORDS) * PAGE_RECORDS
+    slots = 2 * PACKED_FP8_PREPARED_PAIRS
+    q_tile = config.query_tile
+    queries_bytes = slots * q_tile * heads * dim * q_itemsize
+    keys_bytes = config.key_buffers * padded_rows * dim * 4
+    scores_bytes = slots * q_tile * (tile + width + PAGE_RECORDS) * 4
+    if tokens is None:
+        input_bytes = _RESIDENT_QUERY_BYTES
+    else:
+        q_bytes = tokens * heads * dim * q_itemsize
+        resident_q = q_bytes if q_bytes <= _RESIDENT_QUERY_BYTES else 0
+        input_bytes = resident_q + tokens * heads * 4
+    return queries_bytes + keys_bytes + scores_bytes + input_bytes
+
+
 def candidate_windows(
     candidate_block_ids: jax.Array,
     block_spans: jax.Array,
@@ -396,6 +425,21 @@ def fp8_gathered_mqa_logits(
     slots = 2 * PACKED_FP8_PREPARED_PAIRS
     if config.key_buffers < slots:
         raise ValueError("Pair groups need two K buffers per pair")
+    vmem_bytes = gathered_mqa_vmem_bytes(
+        capacity,
+        output_width,
+        heads=heads,
+        dim=dim,
+        q_itemsize=q.dtype.itemsize,
+        tokens=q.shape[0],
+        mxu_column_size=info.mxu_column_size,
+    )
+    if vmem_bytes > info.vmem_capacity_bytes:
+        raise ValueError(
+            f"Gathered MQA logits require {vmem_bytes} bytes of VMEM, "
+            f"exceeding core capacity {info.vmem_capacity_bytes} "
+            f"(capacity={capacity}, output_width={output_width}, tokens={q.shape[0]})"
+        )
     resident = q.size * q.dtype.itemsize <= _RESIDENT_QUERY_BYTES
     scratch = (
         pltpu.VMEM((slots * q_tile, heads, dim), q.dtype),

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Paged FP8 MQA logits across page sizes, padded widths and ragged lengths."""
 
+import inspect
 from types import SimpleNamespace
 
 import jax
@@ -25,6 +26,7 @@ from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 
     cache,
     candidates,
     dense_logits_v2,
+    prepare,
     sparse_logits,
 )
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
@@ -97,6 +99,58 @@ def test_supports_sorted_fp8_rejects_non_v7_tpu(monkeypatch):
     assert "v7" in warnings[0]
     monkeypatch.setattr(decode_preparation, "get_tpu_version", lambda: 7)
     assert cache.supports_sorted_fp8(banks, records, keys, 256)
+
+
+def test_prepare_sorted_fp8_gathers_only_packed_fields(monkeypatch):
+    """prepare_sorted_fp8 takes (keys, order, scales) and returns only 33 fields."""
+    assert list(inspect.signature(prepare.prepare_sorted_fp8).parameters) == [
+        "keys",
+        "order",
+        "scales",
+    ]
+    # _tiled_gather permutes all 33 packed fields across multiple 128-lane tiles.
+    rng = np.random.default_rng(41)
+    packed = jnp.asarray(rng.integers(-1000, 1000, (PAGE_ROWS, 256)), jnp.int32)
+    order = jnp.asarray(rng.permutation(256), jnp.int32)
+    np.testing.assert_array_equal(
+        prepare._tiled_gather(packed, order), packed[:, order]
+    )
+
+    # write_fp8_records passes (keys, order, scales) to prepare_sorted_fp8 and
+    # forwards _plan_page_runs's sorted_columns to _write_sorted_packed_pages.
+    layout = PackedFP8Layout(4, page_size=128)
+    banks = (
+        jnp.zeros((2 * PAGE_ROWS, 128), jnp.int32),
+        jnp.zeros((2 * PAGE_ROWS, 128), jnp.int32),
+    )
+    records = jnp.asarray(rng.choice(4 * 128, 128, replace=False), jnp.int32)
+    keys = jnp.asarray(rng.standard_normal((128, 128)), jnp.bfloat16)
+
+    seen_prepare: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+    seen_writer: list[tuple[np.ndarray, tuple[int, ...]]] = []
+
+    def fake_prepare(k, ord_, sc):
+        seen_prepare.append((k.shape, ord_.shape, sc.shape))
+        return jnp.zeros((PAGE_ROWS, 128), jnp.int32)
+
+    def fake_writer(b, base_ids, page_runs, run_starts, cols, vals, **kw):
+        seen_writer.append((np.asarray(cols), vals.shape))
+        return b
+
+    monkeypatch.setattr(cache, "supports_sorted_fp8", lambda *a, **kw: True)
+    monkeypatch.setattr(cache, "prepare_sorted_fp8", fake_prepare)
+    monkeypatch.setattr(cache, "_write_sorted_packed_pages", fake_writer)
+
+    out = cache.write_fp8_records(banks, records, keys, layout)
+    assert out is banks
+    assert seen_prepare == [((128, 128), (128,), (128,))]
+    bases, columns, valid = cache._record_addresses(records, layout)
+    _, _, _, _, expected_cols = cache._plan_page_runs(
+        banks, jnp.where(valid, bases, -1), columns, layout.page_rows
+    )
+    assert len(seen_writer) == 1
+    np.testing.assert_array_equal(seen_writer[0][0], np.asarray(expected_cols))
+    assert seen_writer[0][1] == (PAGE_ROWS, 128)
 
 
 @pytest.mark.parametrize("page_size", [128, 256])

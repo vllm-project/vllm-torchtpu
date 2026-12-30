@@ -11,3 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+from .fp8 import can_gather_candidate_keys, gathered_mqa_vmem_bytes
+
+__all__ = ["can_gather_candidate_keys", "gathered_mqa_vmem_bytes"]

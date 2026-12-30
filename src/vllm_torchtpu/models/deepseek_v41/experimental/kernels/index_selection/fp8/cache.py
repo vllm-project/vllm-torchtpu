@@ -173,7 +173,7 @@ def write_fp8_records(
         banks, jnp.where(valid, bases, -1), columns, layout.page_rows
     )
     _, scales, _ = quantize_index_rows(keys)
-    _, values = prepare_sorted_fp8(keys, columns, order, scales)
+    values = prepare_sorted_fp8(keys, order, scales)
     return _write_sorted_packed_pages(
         banks,
         base_ids,

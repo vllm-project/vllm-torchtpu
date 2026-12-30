@@ -60,13 +60,13 @@ def supports_sorted_fp8(
 
 
 def prepare_sorted_fp8(
-    keys: jax.Array, columns: jax.Array, order: jax.Array, scales: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Quantize and reorder, yielding the original writer's exact layout."""
+    keys: jax.Array, order: jax.Array, scales: jax.Array
+) -> jax.Array:
+    """Quantize and reorder 33 packed fields, yielding the original writer's layout."""
     count = keys.shape[0]
     padded = pl.cdiv(count, 128) * 128
 
-    def kernel(key_ref, column_ref, order_ref, scale_ref, column_out, value_out):
+    def kernel(key_ref, order_ref, scale_ref, value_out):
         order = order_ref[:]
         # Mosaic dynamic_gather requires 32-bit data for int32 indices.
         # Encode first: reorder 33 packed fields instead of 128 widened keys.
@@ -86,30 +86,21 @@ def prepare_sorted_fp8(
             axis=0,
         )
         active = jnp.arange(padded) < count
-        # Include columns in the same gather; both use the identical permutation.
-        sorted_values = _tiled_gather(
-            jnp.concatenate((packed, column_ref[:][None, :]), axis=0), order
-        )
-        value_out[:, :] = jnp.where(active[None, :], sorted_values[:33], 0)
-        column_out[:] = jnp.where(active, sorted_values[33], 0)
+        sorted_values = _tiled_gather(packed, order)
+        value_out[:, :] = jnp.where(active[None, :], sorted_values, 0)
 
     return pl.pallas_call(
         kernel,
-        out_shape=(
-            jax.ShapeDtypeStruct((padded,), jnp.int32),
-            jax.ShapeDtypeStruct((33, padded), jnp.int32),
-        ),
+        out_shape=jax.ShapeDtypeStruct((33, padded), jnp.int32),
         in_specs=(
             pl.BlockSpec((padded, 128), lambda: (0, 0)),
             pl.BlockSpec((padded,), lambda: (0,)),
             pl.BlockSpec((padded,), lambda: (0,)),
-            pl.BlockSpec((padded,), lambda: (0,)),
         ),
-        out_specs=(pl.BlockSpec(), pl.BlockSpec()),
+        out_specs=pl.BlockSpec(),
         name="indexer_sorted_fp8_prepare",
     )(
         jnp.pad(keys, ((0, padded - count), (0, 0))),
-        jnp.pad(columns, (0, padded - count)),
         jnp.pad(order, (0, padded - count)),
         jnp.pad(scales, (0, padded - count), constant_values=1),
     )
