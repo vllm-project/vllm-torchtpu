@@ -31,7 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
     _sub_jaxprs,
     rpa_kernels_of_a_16_token_bucket,
 )

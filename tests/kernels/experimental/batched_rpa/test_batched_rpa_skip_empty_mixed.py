@@ -22,7 +22,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import _sub_jaxprs, on_chip
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    _sub_jaxprs,
+    on_chip,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 # Qwen2.5-1.5B-shaped layer: 12 q heads, 2 KV heads, head_dim 128; 8
