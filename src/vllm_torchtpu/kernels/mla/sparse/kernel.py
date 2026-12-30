@@ -1112,6 +1112,7 @@ def prepare_outputs(
         "lse_lane_dense",
         "skip_dead_gather_atoms",
         "causal_dense_rows",
+        "masked_dense_max_keys",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1150,6 +1151,7 @@ def sparse_ragged_paged_attention(
     lse_lane_dense: bool = False,
     skip_dead_gather_atoms: bool = False,
     causal_dense_rows: bool = False,
+    masked_dense_max_keys: int = 0,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1233,6 +1235,9 @@ def sparse_ragged_paged_attention(
         chunks whose rows each selected every causal key skip the gather and
         attend their sequence's pages densely (`causal_dense`). Same keys and
         softmax, accumulated online across pages.
+      masked_dense_max_keys: With `causal_dense_rows`, also attend densely the
+        chunks whose rows selected only keys below this many, masked by a
+        SparseCore-built selection bitmap. 0 disables it.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1435,12 +1440,22 @@ def sparse_ragged_paged_attention(
         and page_indices is not None
         and not return_lse
     ):
-        dense_plan = causal_dense.plan_causal_dense_rows(
+        dense_plan = causal_dense.plan_dense_rows(
             topk_indices,
             kv_lens,
             cu_q_lens,
             token_end,
             chunk_size=gather_and_attention_chunk_size,
+            max_keys=masked_dense_max_keys,
+        )
+        dense_bitmap = (
+            causal_dense.selection_bitmap(
+                topk_indices,
+                masked_dense_max_keys,
+                q.shape[0] + causal_dense.DEFAULT_QUERY_TILE,
+            )
+            if masked_dense_max_keys
+            else None
         )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -1510,14 +1525,15 @@ def sparse_ragged_paged_attention(
 
     if dense_plan is not None:
         # Dense chunks' rows still hold their queries.
-        _, first_row, num_rows, first_kv_len = dense_plan
+        _, first_row, num_rows, first_bound = dense_plan
         q = causal_dense.causal_dense_nope_attention(
             q,
             cache_kv_nope,
             first_row,
             num_rows,
-            first_kv_len,
+            first_bound,
             page_indices,
+            dense_bitmap,
             sm_scale=sm_scale,
             k_scale=k_scale,
         )

@@ -74,6 +74,7 @@ def test_large_steps_use_large_chunks(monkeypatch, tokens):
         "gather_and_attention_chunk_size": 256,
         "skip_dead_gather_atoms": True,
         "causal_dense_rows": True,
+        "masked_dense_max_keys": 8192,
     }
 
 
@@ -86,7 +87,17 @@ def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
 
 @pytest.mark.parametrize(
     "tokens, kwargs",
-    [(32, {}), (8192, {"skip_dead_gather_atoms": True, "causal_dense_rows": True})],
+    [
+        (32, {}),
+        (
+            8192,
+            {
+                "skip_dead_gather_atoms": True,
+                "causal_dense_rows": True,
+                "masked_dense_max_keys": 8192,
+            },
+        ),
+    ],
 )
 def test_chunk_env_wins(monkeypatch, tokens, kwargs):
     # The env sets the chunk; large steps keep their gather and dense routing.

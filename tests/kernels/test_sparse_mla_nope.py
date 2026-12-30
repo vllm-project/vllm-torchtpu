@@ -172,7 +172,10 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(
 
 
 @pytest.mark.parametrize("chunk", (256, 2048))
-def test_nope_only_sparse_attention_causal_dense_lowers(chunk):
+@pytest.mark.parametrize(
+    "max_keys,dense", [(0, 'MLA-dense-nope"'), (8192, "MLA-dense-nope-masked")]
+)
+def test_nope_only_sparse_attention_dense_rows_lower(chunk, max_keys, dense):
     def attend(q, nope, topk, pages, cu_q_lens, distribution):
         return sparse_kernel.sparse_ragged_paged_attention(
             q,
@@ -187,10 +190,12 @@ def test_nope_only_sparse_attention_causal_dense_lowers(chunk):
             gather_and_attention_chunk_size=256,
             skip_dead_gather_atoms=True,
             causal_dense_rows=True,
+            masked_dense_max_keys=max_keys,
         )
 
     mlir = _export(attend, *_seq_inputs(chunk))
-    assert "MLA-causal-dense-nope" in mlir
+    assert dense in mlir
+    assert ("sc_selection_bitmap" in mlir) == bool(max_keys)
     assert "sc_native_sc_gather_nope_t128_ring4_live_skip" in mlir
 
 

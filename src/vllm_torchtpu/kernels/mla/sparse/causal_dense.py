@@ -11,14 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dense causal attention for NoPE sparse-MLA rows that selected every key.
+"""Dense attention for NoPE sparse-MLA prefill rows.
 
-A top-k row at a position below the indexer's width selects every causal key:
-its `kv_len` valid entries are exactly positions `[0, kv_len)`. Gathering
-those keys row by row (the sparse kernel) moves `topk` cache rows per query;
-here a tile of consecutive query rows streams the sequence's cache pages once
-and masks causally, as dense paged attention does. Same keys and softmax; the
-softmax is accumulated online across pages.
+The sparse kernel gathers each query row's `topk` selected cache rows and
+attends them. A tile of consecutive prefill rows of one sequence selects keys
+from the same few cache pages, so streaming those pages once per tile and
+masking the scores reads far less than one gather per row while the context
+is short. Same keys and softmax; the softmax is accumulated online across
+pages.
+
+Two masks: rows that selected every causal key (`kv_len` entries ending at
+`kv_len - 1`) need only a causal bound; any other row reads its selection
+from a bitmap the SparseCore builds from `topk_indices`
+(`selection_bitmap`).
 
 Reads the SparseCore NoPE cache layout (`u32[pages, page_size, 128]`, one
 512-byte fp8 latent per token) and writes rows in place of the query buffer.
@@ -31,10 +36,17 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
 DEFAULT_QUERY_TILE = 128
+# Bit `k % 8` of word `k // 8` of a bitmap row marks key `k` selected: a
+# 1024-key page is then one 128-lane row of words.
+BITMAP_WORD_BITS = 8
+# Tile row offsets into the bitmap (HBM rows tile by 8) stay aligned.
+_ROW_ALIGN = 8
 _MASK_VALUE = jnp.finfo(jnp.float32).min
 
 
@@ -42,28 +54,27 @@ def _causal_dense_kernel(
     # Scalar prefetch.
     first_row_ref,  # i32[max_num_seqs]: first dense row of each sequence
     num_rows_ref,  # i32[max_num_seqs]: dense rows of each sequence (0: none)
-    first_kv_len_ref,  # i32[max_num_seqs]: kv_len of the first dense row
+    first_bound_ref,  # i32[max_num_seqs]: key bound of the first dense row
     page_indices_ref,  # i32[max_num_seqs * pages_per_seq]
     # Inputs.
     q_hbm_ref,  # [num_tokens, num_heads, head_dim], aliased with the output
     cache_hbm_ref,  # u32[total_pages * page_size, 128]
-    # Output.
-    o_hbm_ref,  # [num_tokens, num_heads, head_dim]
-    # Scratch.
-    q_vmem,  # [tq, num_heads, head_dim]
-    o_vmem,  # [tq, num_heads, head_dim]
-    kv_vmem,  # u32[2, page_size, 128]
-    sems,  # DMA[3, 2]: q, kv (double buffered), o
-    m_ref,  # f32[tq * num_heads, 128]
-    l_ref,  # f32[tq * num_heads, 128]
-    acc_ref,  # f32[tq * num_heads, head_dim]
-    *,
+    *refs,  # (bitmap i32[>= num_tokens + tq, words],)? output, then scratch
     sm_scale: float,
     k_scale: float,
     tq: int,
     page_size: int,
     pages_per_seq: int,
+    masked: bool,
 ):
+    if masked:
+        bitmap_hbm_ref, o_hbm_ref, *scratch = refs
+        q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref, bits_vmem = scratch
+    else:
+        o_hbm_ref, q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref = refs
+    # q_vmem, o_vmem: [tq, num_heads, head_dim]; kv_vmem: u32[2, page_size, 128];
+    # sems: DMA[4, 2] (q, kv, o, bitmap); m_ref, l_ref: f32[tq * num_heads, 128];
+    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[2, tq, page_words].
     del q_hbm_ref  # aliased: read through o_hbm_ref, which holds the queries
     _, num_heads, head_dim = o_hbm_ref.shape
     nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
@@ -71,8 +82,13 @@ def _causal_dense_kernel(
     seq = pl.program_id(0)
     first = first_row_ref[seq]
     num_rows = num_rows_ref[seq]
-    base_kv_len = first_kv_len_ref[seq]
+    base_bound = first_bound_ref[seq]
     rows_per_tile = tq * num_heads
+    page_words = page_size // BITMAP_WORD_BITS
+    assert page_words == 128, "one page of bitmap words is one lane row"
+    # Tiles start 8-aligned at or before the sequence's first dense row; rows
+    # of a tile outside [first, first + num_rows) are computed and dropped.
+    aligned_first = first // _ROW_ALIGN * _ROW_ALIGN
     packing = 4 // jnp.dtype(o_hbm_ref.dtype).itemsize
     assert num_heads % packing == 0
 
@@ -84,17 +100,50 @@ def _causal_dense_kernel(
             sems.at[1, slot],
         )
 
+    def bits_copy(row0, page, slot):
+        return pltpu.make_async_copy(
+            bitmap_hbm_ref.at[
+                pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq),
+                pl.ds(pl.multiple_of(page * page_words, 128), page_words),
+            ],
+            bits_vmem.at[slot],
+            sems.at[3, slot],
+        )
+
+    def page_fetch(row0, page, slot):
+        copies = [kv_copy(page, slot)]
+        if masked:
+            copies.append(bits_copy(row0, page, slot))
+        return copies
+
+    def selected(slot):
+        """[tq, page_size] bool: bitmap bits of the tile's rows over a page."""
+        words = bits_vmem[slot]  # i32[tq, page_words]
+        lane = lax.broadcasted_iota(jnp.int32, words.shape, 1)
+        word_of_lane = lane // BITMAP_WORD_BITS
+        pieces = []
+        for v in range(page_size // 128):
+            w = jnp.take_along_axis(
+                words, v * (128 // BITMAP_WORD_BITS) + word_of_lane, axis=1
+            )
+            pieces.append(lax.shift_right_logical(w, lane % BITMAP_WORD_BITS) & 1)
+        return jnp.concatenate(pieces, axis=1) != 0
+
     def tile(t, carry):
-        row0 = first + t * tq
-        rows = jnp.minimum(tq, num_rows - t * tq)
-        # kv_len of this tile's last row bounds the pages it reads.
-        last_kv_len = base_kv_len + t * tq + rows - 1
-        num_pages = (last_kv_len + page_size - 1) // page_size
+        row0 = aligned_first + t * tq
+        lo = jnp.maximum(row0, first)
+        hi = jnp.minimum(row0 + tq, first + num_rows)
+        # The key bound of this tile's last row bounds the pages it reads.
+        last_bound = base_bound + hi - 1 - first
+        num_pages = (last_bound + page_size - 1) // page_size
         q_copy = pltpu.make_async_copy(
-            o_hbm_ref.at[pl.ds(row0, rows)], q_vmem.at[pl.ds(0, rows)], sems.at[0, 0]
+            o_hbm_ref.at[pl.ds(lo, hi - lo)],
+            q_vmem.at[pl.ds(lo - row0, hi - lo)],
+            sems.at[0, 0],
         )
         q_copy.start()
-        kv_copy(0, 0).start()
+        for copy in page_fetch(row0, 0, 0):
+            copy.start()
         m_ref[...] = jnp.full_like(m_ref, _MASK_VALUE)
         l_ref[...] = jnp.zeros_like(l_ref)
         acc_ref[...] = jnp.zeros_like(acc_ref)
@@ -104,34 +153,44 @@ def _causal_dense_kernel(
             q_vmem.bitcast(jnp.uint32).reshape(rows_per_tile // packing, head_dim)[...],
             q_vmem.dtype,
         )
-        # kv_len of each (row, head) score row: rows advance one position each.
-        row_kv_len = (
-            base_kv_len
-            + t * tq
-            + lax.broadcasted_iota(jnp.int32, (tq, num_heads, page_size), 0)
-        ).reshape(rows_per_tile, page_size)
+        # Key bound of each row: rows advance one position each.
+        row_bound = (
+            base_bound
+            + row0
+            - first
+            + lax.broadcasted_iota(jnp.int32, (tq, 1, page_size), 0)
+        )
 
         def page_step(p, carry):
             slot = p % 2
 
             @pl.when(p + 1 < num_pages)
             def _():
-                kv_copy(p + 1, 1 - slot).start()
+                for copy in page_fetch(row0, p + 1, 1 - slot):
+                    copy.start()
 
-            kv_copy(p, slot).wait()
+            for copy in page_fetch(row0, p, slot):
+                copy.wait()
             # Same unpack as the sparse kernel's SparseCore layout.
             kv = pltpu.bitcast(kv_vmem[slot], jnp.uint8).reshape(page_size, nope_dim)
             kv = pltpu.bitcast(kv, jnp.float8_e4m3fn)
             key = p * page_size + lax.broadcasted_iota(jnp.int32, kv.shape, 0)
             # Bytes past the sequence may decode to NaN, and 0 * NaN poisons PV.
-            kv = jnp.where(key < last_kv_len, kv, 0)
+            kv = jnp.where(key < last_bound, kv, 0)
 
             s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
             s *= sm_scale
             if k_scale != 1.0:
                 s *= k_scale
-            key_pos = p * page_size + lax.broadcasted_iota(jnp.int32, s.shape, 1)
-            s = jnp.where(key_pos < row_kv_len, s, _MASK_VALUE)
+            key_pos = p * page_size + lax.broadcasted_iota(
+                jnp.int32, (tq, 1, page_size), 2
+            )
+            keep = key_pos < row_bound
+            if masked:
+                keep &= selected(slot)[:, None, :]
+            s = jnp.where(
+                keep, s.reshape(tq, num_heads, page_size), _MASK_VALUE
+            ).reshape(s.shape)
 
             m_prev = m_ref[...]
             m_curr = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
@@ -151,13 +210,17 @@ def _causal_dense_kernel(
             pltpu.bitcast(out.astype(o_vmem.dtype), jnp.uint32)
         )
         o_copy = pltpu.make_async_copy(
-            o_vmem.at[pl.ds(0, rows)], o_hbm_ref.at[pl.ds(row0, rows)], sems.at[2, 0]
+            o_vmem.at[pl.ds(lo - row0, hi - lo)],
+            o_hbm_ref.at[pl.ds(lo, hi - lo)],
+            sems.at[2, 0],
         )
         o_copy.start()
         o_copy.wait()
         return carry
 
-    lax.fori_loop(0, (num_rows + tq - 1) // tq, tile, 0)
+    span = first + num_rows - aligned_first
+    num_tiles = jnp.where(num_rows > 0, (span + tq - 1) // tq, 0)
+    lax.fori_loop(0, num_tiles, tile, 0)
 
 
 @functools.partial(
@@ -168,8 +231,9 @@ def causal_dense_nope_attention(
     cache_kv_nope: jax.Array,  # u32[total_pages, page_size, 128]
     first_row: jax.Array,  # i32[max_num_seqs]
     num_rows: jax.Array,  # i32[max_num_seqs]
-    first_kv_len: jax.Array,  # i32[max_num_seqs]
+    first_bound: jax.Array,  # i32[max_num_seqs]
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    bitmap: jax.Array | None = None,  # i32[num_tokens, words] (`selection_bitmap`)
     *,
     sm_scale: float,
     k_scale: float = 1.0,
@@ -177,20 +241,32 @@ def causal_dense_nope_attention(
     vmem_limit_bytes: int = 100 * 1024 * 1024,
 ) -> jax.Array:
     """Attends rows `[first_row[s], first_row[s] + num_rows[s])` of each
-    sequence `s` to keys `[0, kv_len)` of its pages, in place.
+    sequence `s` to keys `[0, bound)` of its pages, in place.
 
-    Row `first_row[s] + i` has `kv_len = first_kv_len[s] + i`. Rows outside
-    those ranges keep their values in `out`, so the caller may fill them by
-    other means before or after.
+    Row `first_row[s] + i` has `bound = first_bound[s] + i` and attends every
+    key below it, or, with `bitmap`, those of its bitmap row (which must lie
+    below the bound). Rows outside those ranges keep their values in `out`,
+    so the caller may fill them by other means before or after.
     """
     num_tokens, num_heads, head_dim = out.shape
     total_pages, page_size, lanes = cache_kv_nope.shape
     if cache_kv_nope.dtype != jnp.uint32 or lanes != 128:
         raise ValueError("the NoPE cache must be u32[pages, page_size, 128]")
+    if page_size % 128:
+        raise ValueError(f"page_size ({page_size}) must be a multiple of 128")
     max_num_seqs = first_row.shape[0]
     if page_indices.shape[0] % max_num_seqs:
         raise ValueError("page_indices must hold whole per-sequence rows")
     pages_per_seq = page_indices.shape[0] // max_num_seqs
+    masked = bitmap is not None
+    width = 0 if bitmap is None else bitmap.shape[1] * BITMAP_WORD_BITS
+    if masked and (bitmap.shape[0] < num_tokens + tq or width % page_size):
+        raise ValueError(
+            f"bitmap {bitmap.shape} must have >= {num_tokens + tq} rows (a tile "
+            f"past the last token) of whole {page_size}-key pages"
+        )
+    if tq % _ROW_ALIGN:
+        raise ValueError(f"tq ({tq}) must be a multiple of {_ROW_ALIGN}")
     kernel = functools.partial(
         _causal_dense_kernel,
         sm_scale=sm_scale,
@@ -198,27 +274,31 @@ def causal_dense_nope_attention(
         tq=tq,
         page_size=page_size,
         pages_per_seq=pages_per_seq,
+        masked=masked,
     )
     scores_rows = tq * num_heads
+    scratch = [
+        pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
+        pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
+        pltpu.VMEM((2, page_size, 128), jnp.uint32),
+        pltpu.SemaphoreType.DMA((4, 2)),
+        pltpu.VMEM((scores_rows, 128), jnp.float32),
+        pltpu.VMEM((scores_rows, 128), jnp.float32),
+        pltpu.VMEM((scores_rows, head_dim), jnp.float32),
+    ]
+    if masked:
+        scratch.append(pltpu.VMEM((2, tq, page_size // BITMAP_WORD_BITS), jnp.int32))
+    operands = [out, cache_kv_nope.reshape(total_pages * page_size, 128)]
+    if masked:
+        operands.append(bitmap)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec(memory_space=pltpu.HBM),
-            ],
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * len(operands),
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             grid=(max_num_seqs,),
-            scratch_shapes=[
-                pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
-                pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
-                pltpu.VMEM((2, page_size, 128), jnp.uint32),
-                pltpu.SemaphoreType.DMA((3, 2)),
-                pltpu.VMEM((scores_rows, 128), jnp.float32),
-                pltpu.VMEM((scores_rows, 128), jnp.float32),
-                pltpu.VMEM((scores_rows, head_dim), jnp.float32),
-            ],
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
         input_output_aliases={4: 0},
@@ -226,54 +306,148 @@ def causal_dense_nope_attention(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
         ),
-        name="MLA-causal-dense-nope",
-    )(
-        first_row,
-        num_rows,
-        first_kv_len,
-        page_indices,
-        out,
-        cache_kv_nope.reshape(total_pages * page_size, 128),
+        name="MLA-dense-nope" + ("-masked" if masked else ""),
+    )(first_row, num_rows, first_bound, page_indices, *operands)
+
+
+def _selection_bitmap_kernel(
+    topk_hbm_ref,  # i32[padded_tokens, topk]
+    out_hbm_ref,  # i32[padded_tokens, words]
+    *,
+    core_axis_name: str,
+    subcore_axis_name: str,
+    lanes: int,
+):
+    """One bitmap row per pipeline step, rows striped across subcores."""
+    owner = lax.axis_index((core_axis_name, subcore_axis_name))
+    num_owners = lax.psum(1, (core_axis_name, subcore_axis_name))
+    num_rows, topk = topk_hbm_ref.shape
+    words = out_hbm_ref.shape[1]
+
+    def body(idx_ref, out_ref):
+        for c in range(words // lanes):
+            out_ref[0, pl.ds(c * lanes, lanes)] = jnp.zeros((lanes,), jnp.int32)
+
+        def step(k, carry):
+            idx = idx_ref[0, pl.ds(k * lanes, lanes)]
+            valid = (idx >= 0) & (idx < words * BITMAP_WORD_BITS)
+            word = jnp.where(valid, idx // BITMAP_WORD_BITS, 0)
+            bit = jnp.left_shift(jnp.int32(1), idx % BITMAP_WORD_BITS)
+            # Distinct keys set distinct bits, so the sums are ORs.
+            plsc.addupdate_scatter(
+                out_ref, [jnp.zeros_like(word), word], bit, mask=valid
+            )
+            return carry
+
+        lax.fori_loop(0, topk // lanes, step, 0, unroll=8)
+
+    pltpu.emit_pipeline(
+        body,
+        grid=(num_rows // num_owners,),
+        in_specs=pl.BlockSpec((1, topk), lambda r: (r * num_owners + owner, 0)),
+        out_specs=pl.BlockSpec((1, words), lambda r: (r * num_owners + owner, 0)),
+    )(topk_hbm_ref, out_hbm_ref)
+
+
+@functools.partial(jax.jit, static_argnames=("width", "num_rows"))
+def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.Array:
+    """`i32[>= num_rows, width // 8]`: bit `k % 8` of word `k // 8` of row `t`
+    is set iff row `t` of `topk_indices` holds key `k` (rows past its end: 0).
+
+    Built on the SparseCore. Entries outside `[0, width)` (the `-1` padding)
+    are dropped; the entries of a row must be distinct.
+    """
+    num_tokens, topk = topk_indices.shape
+    sc_info = pltpu.get_tpu_info().sparse_core
+    if sc_info is None:
+        raise ValueError("selection_bitmap requires a TPU with a SparseCore")
+    lanes = sc_info.num_lanes
+    words = width // BITMAP_WORD_BITS
+    if width % BITMAP_WORD_BITS or words % lanes or topk % lanes:
+        raise ValueError(
+            f"width ({width}) / {BITMAP_WORD_BITS} and topk ({topk}) must be "
+            f"multiples of {lanes}"
+        )
+    num_owners = sc_info.num_cores * sc_info.num_subcores
+    padded = -(-max(num_rows, num_tokens) // num_owners) * num_owners
+    topk_indices = jnp.pad(
+        topk_indices, ((0, padded - num_tokens), (0, 0)), constant_values=-1
     )
+    mesh = plsc.VectorSubcoreMesh(
+        num_cores=sc_info.num_cores,
+        num_subcores=sc_info.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    out = core_map_helper.kernel(
+        functools.partial(
+            _selection_bitmap_kernel,
+            core_axis_name=mesh.core_axis_name,
+            subcore_axis_name=mesh.subcore_axis_name,
+            lanes=lanes,
+        ),
+        out_type=jax.ShapeDtypeStruct((padded, words), jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True, disable_bounds_checks=True
+        ),
+        mesh=mesh,
+        name="sc_selection_bitmap",
+    )(topk_indices)
+    return out
 
 
-def plan_causal_dense_rows(
+# Rows of a sequence below this attend sparsely: a dense tile pays per page.
+DENSE_MIN_SEQ_ROWS = DEFAULT_QUERY_TILE
+
+
+def plan_dense_rows(
     topk_indices: jax.Array,  # i32[num_tokens, topk], -1 padded
     kv_lens: jax.Array,  # i32[num_tokens]: valid entries per row
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     token_end: jax.Array,  # i32[]: rows at or past it are padding
     *,
     chunk_size: int,
+    max_keys: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Which `chunk_size`-row chunks to attend densely instead of sparsely.
 
-    A row selected every causal key when its `kv_len` valid entries end at
-    position `kv_len - 1` (a top-k holds distinct positions). A chunk whose
-    real rows all did is dense. Returns `(chunk_dense, first_row, num_rows,
-    first_kv_len)`: the per-chunk flags and, per sequence, the contiguous run
-    of its rows in dense chunks with the `kv_len` of the first, as
-    `causal_dense_nope_attention` takes them. When a sequence's dense rows are
-    not one run of consecutive positions, nothing is dense.
+    A row of a sequence with at least `DENSE_MIN_SEQ_ROWS` rows qualifies
+    when it selected every causal key (its `kv_len` valid entries end at key
+    `kv_len - 1`; a top-k holds distinct keys) or, with `max_keys`, when every
+    key it selected is below `max_keys` (its selection then comes from
+    `selection_bitmap(topk_indices, max_keys)`). A chunk whose real rows all
+    qualify is dense. Returns `(chunk_dense, first_row, num_rows,
+    first_bound)`: the per-chunk flags and, per sequence, the run of its rows
+    in dense chunks with the key bound of the first, as
+    `causal_dense_nope_attention` takes them. Without `max_keys`, a sequence
+    whose dense rows are not one run of consecutive positions makes nothing
+    dense.
     """
     num_tokens = topk_indices.shape[0]
     max_num_seqs = cu_q_lens.shape[0] - 1
     num_chunks = (num_tokens + chunk_size - 1) // chunk_size
     rows = jnp.arange(num_tokens, dtype=jnp.int32)
     real = rows < token_end
-    all_keys = (kv_lens > 0) & (jnp.max(topk_indices, axis=1) == kv_lens - 1)
+    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+    seq_of_row = jnp.repeat(
+        jnp.arange(max_num_seqs, dtype=jnp.int32),
+        q_lens,
+        total_repeat_length=num_tokens,
+    )
+    row_max = jnp.max(topk_indices, axis=1)
+    if max_keys:
+        qualifies = (row_max >= 0) & (row_max < max_keys)
+    else:
+        qualifies = (kv_lens > 0) & (row_max == kv_lens - 1)
+    qualifies &= q_lens[seq_of_row] >= DENSE_MIN_SEQ_ROWS
     chunk_of_row = rows // chunk_size
     chunk_dense = (
         jax.ops.segment_min(
-            (all_keys | ~real).astype(jnp.int32), chunk_of_row, num_chunks
+            (qualifies | ~real).astype(jnp.int32), chunk_of_row, num_chunks
         )
         > 0
     )
     dense = chunk_dense[chunk_of_row] & real
-    seq_of_row = jnp.repeat(
-        jnp.arange(max_num_seqs, dtype=jnp.int32),
-        cu_q_lens[1:] - cu_q_lens[:-1],
-        total_repeat_length=num_tokens,
-    )
 
     def per_seq(op, values, fill):
         return op(jnp.where(dense, values, fill), seq_of_row, max_num_seqs)
@@ -282,20 +456,23 @@ def plan_causal_dense_rows(
     num_rows = jax.ops.segment_sum(dense.astype(jnp.int32), seq_of_row, max_num_seqs)
     first_row = per_seq(jax.ops.segment_min, rows, big)
     last_row = per_seq(jax.ops.segment_max, rows, -1)
-    # Consecutive rows of a sequence advance one position each.
-    offset = kv_lens - rows
-    consistent = jnp.all(
-        (num_rows == 0)
-        | (
-            (last_row - first_row + 1 == num_rows)
-            & (
-                per_seq(jax.ops.segment_min, offset, big)
-                == per_seq(jax.ops.segment_max, offset, -big)
+    if max_keys:
+        # A bound at least one past every selected key, advancing one key per
+        # row as consecutive rows advance one position; the bitmap masks.
+        first_bound = per_seq(jax.ops.segment_max, row_max - rows, -big) + 1
+        consistent = jnp.all((num_rows == 0) | (last_row - first_row + 1 == num_rows))
+    else:
+        offset = kv_lens - rows
+        first_bound = per_seq(jax.ops.segment_min, offset, big)
+        consistent = jnp.all(
+            (num_rows == 0)
+            | (
+                (last_row - first_row + 1 == num_rows)
+                & (first_bound == per_seq(jax.ops.segment_max, offset, -big))
             )
         )
-    )
     chunk_dense &= consistent
     num_rows = jnp.where(consistent, num_rows, 0)
     first_row = jnp.where(num_rows > 0, first_row, 0)
-    first_kv_len = kv_lens[first_row]
-    return chunk_dense, first_row, num_rows, first_kv_len
+    first_bound = jnp.where(num_rows > 0, first_bound + first_row, 0)
+    return chunk_dense, first_row, num_rows, first_bound
