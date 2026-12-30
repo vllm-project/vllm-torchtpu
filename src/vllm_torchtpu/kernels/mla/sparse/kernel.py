@@ -722,6 +722,18 @@ def _attention_kernel(
 
     def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len):
         bkv_nope = bkv_nope_ref[...]
+        if sparsecore_layout and bkv_rope_ref is None:
+            # NoPE-only: zero the "-1" tail (see below) on the packed rows, then
+            # take latent plane b (byte b of each word) by a shift and a
+            # truncating u8 convert: the same keys as the byte relayout below,
+            # for far fewer vector ops.
+            rows = lax.broadcasted_iota(jnp.int32, bkv_nope.shape, 0)
+            words = jnp.where(rows < get_kv_len(), bkv_nope, jnp.uint32(0))
+            planes = [
+                (words >> (8 * b)).astype(jnp.uint8)
+                for b in range(kv_cache_utils.WORD_BYTES)
+            ]
+            return pltpu.bitcast(jnp.concatenate(planes, axis=1), jnp.float8_e4m3fn)
         if sparsecore_layout:
             # Native SC returns one uint32[128] row per token. Bitcasting
             # expands the packed byte lanes before folding them into the
