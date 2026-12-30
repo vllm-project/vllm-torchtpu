@@ -67,11 +67,25 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import 
     _effective_row_lengths,
 )
 from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
+from vllm_torchtpu.logger import init_logger
 
 from . import block_topk, fused_score_topk, gvr_sparsecore_topk
 from .fp8.cache import PAGE_ROWS, PackedFP8Layout
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits as dense_logits_v2
 from .fp8.tuned import topk_reconstruction_threshold
+
+logger = init_logger(__name__)
+
+_VALID_SELECTORS = frozenset(
+    {
+        "auto",
+        "block_topk",
+        "streaming_topk",
+        "gvr_sparsecore_topk",
+        "fused",
+        "sparsecore_topk",
+    }
+)
 
 # Cap live FP32 score buffer per chunk to 1 GiB (256M f32 elements).
 _MAX_SCORE_BUFFER_ELEMENTS = 1 << 28
@@ -83,8 +97,10 @@ _PREFILL_QUERY_SIZE = 8
 _DEFAULT_BLOCK_SIZE = 8
 # v7x dense_logits_v2 requires key_tile % (4 * mxu_column_size) == 0 -> 1024.
 _MIN_PAGE_SIZE = 1024
-# Decode buckets (<= 128 tokens, including MTP5 T<=64) stay on the default path;
-# only prefill buckets strictly above this threshold are eligible for TC+SC fusion.
+# Default prefill fusion (`use_fused=True`, `selector="auto"`) applies only to
+# DCP=1 prefill buckets strictly above this threshold; decode buckets (<= 128
+# tokens, including MTP5 T<=64) stay on `block_topk` by default unless DCP
+# decode explicitly requests `selector="fused"`.
 FUSED_PREFILL_MIN_TOKENS = 128
 
 
@@ -244,6 +260,46 @@ def _supports_glm52_dense_indexer_shapes(
     return True, score_width
 
 
+def _validate_selector(selector: str) -> None:
+    if selector not in _VALID_SELECTORS:
+        raise ValueError(
+            f"Unknown selector {selector!r}; expected one of "
+            f"{sorted(_VALID_SELECTORS)}."
+        )
+
+
+def is_glm52_dense_indexer_target() -> bool:
+    """Return True on TPU v7 targets with SparseCore."""
+    if jax.default_backend() != "tpu":
+        return False
+    info = pltpu.get_tpu_info()
+    return info.generation == 7 and info.sparse_core is not None
+
+
+def _is_fused_supported(
+    cache_kv: jax.Array,
+    tokens: int,
+    score_width: int,
+    k: int,
+    block_size: int,
+    *,
+    return_scores: bool,
+) -> bool:
+    num_pages, _, _, page_size = cache_kv.shape
+    layout = PackedFP8Layout(int(num_pages), page_size=int(page_size))
+    q_size = _resolve_query_size(tokens, None)
+    return fused_score_topk.is_supported(
+        tokens,
+        score_width,
+        k,
+        block_size,
+        0,
+        q_size,
+        layout,
+        return_scores=return_scores,
+    )
+
+
 def supports_glm52_dense_indexer(
     q: jax.Array,
     cache_kv: jax.Array,
@@ -262,16 +318,14 @@ def supports_glm52_dense_indexer(
 
     When ``use_fused=True``, checks strictly whether the prefill-only fused
     TC+SC kernel supports the shape (returns False on decode buckets, DCP > 1,
-    or when ``chunk_rows`` is set). When ``selector`` is explicitly set to
-    ``"fused"`` or ``"gvr_sparsecore_topk"``, validates support for that
-    selector on both DCP1 and DCP > 1 shapes. When ``use_fused=False`` and
-    ``selector="auto"`` (default), checks the default ``dense_logits_v2`` +
+    or when ``chunk_rows`` is set). When ``selector`` is explicitly set,
+    validates support for that selector on both DCP1 and DCP > 1 shapes (and
+    raises ``ValueError`` on unknown selector names). When ``use_fused=False``
+    and ``selector="auto"`` (default), checks the default ``dense_logits_v2`` +
     SparseCore selector path.
     """
-    if jax.default_backend() != "tpu":
-        return False
-    info = pltpu.get_tpu_info()
-    if info.generation != 7 or info.sparse_core is None:
+    _validate_selector(selector)
+    if not is_glm52_dense_indexer_target():
         return False
     ok, score_width = _supports_glm52_dense_indexer_shapes(
         q,
@@ -291,39 +345,48 @@ def supports_glm52_dense_indexer(
             not return_scores and tokens <= FUSED_PREFILL_MIN_TOKENS
         ):
             return False
-        num_pages, _, _, page_size = cache_kv.shape
-        layout = PackedFP8Layout(int(num_pages), page_size=int(page_size))
-        q_size = _resolve_query_size(tokens, None)
-        return fused_score_topk.is_supported(
+        return _is_fused_supported(
+            cache_kv,
             tokens,
             score_width,
             k,
             block_size,
-            0,
-            q_size,
-            layout,
             return_scores=return_scores,
         )
     if selector == "gvr_sparsecore_topk":
         return gvr_sparsecore_topk.is_supported(
             score_width, k, return_values=return_scores
         )
+    if selector == "streaming_topk":
+        return not return_scores and streaming_topk.is_supported(
+            score_width,
+            k,
+            reconstruct_threshold=topk_reconstruction_threshold(k),
+        )
+    if selector == "block_topk":
+        tile_rows = _resolve_chunk_rows(tokens, score_width, chunk_rows)
+        return block_topk.is_supported(
+            tile_rows,
+            score_width,
+            k,
+            block_size,
+            given_maxima=True,
+            maxima_block=block_size,
+            return_scores=return_scores,
+        )
+    if selector == "sparsecore_topk":
+        return True
     if use_fused:
         if not _is_fused_prefill_eligible(
             tokens, return_scores=return_scores, chunk_rows=chunk_rows
         ):
             return False
-        num_pages, _, _, page_size = cache_kv.shape
-        layout = PackedFP8Layout(int(num_pages), page_size=int(page_size))
-        q_size = _resolve_query_size(tokens, None)
-        return fused_score_topk.is_supported(
+        return _is_fused_supported(
+            cache_kv,
             tokens,
             score_width,
             k,
             block_size,
-            0,
-            q_size,
-            layout,
             return_scores=False,
         )
     tile_rows = _resolve_chunk_rows(tokens, score_width, chunk_rows)
@@ -401,6 +464,7 @@ def glm52_dense_indexer_local(
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Rank-local dense scoring and top-k over GLM's SAL FP8 index cache."""
+    _validate_selector(selector)
     tokens = q.shape[0]
     if q.shape[1:] != (32, 128):
         raise ValueError(f"GLM-5.2 dense indexer requires [T, 32, 128], got {q.shape}")
@@ -456,7 +520,7 @@ def glm52_dense_indexer_local(
     fused_requested = selector == "fused" or (selector == "auto" and use_fused)
     resolved_q_size = _resolve_query_size(tokens, query_size)
     fused_eligible = (
-        (chunk_rows is None and return_scores) if selector == "fused" else False
+        selector == "fused" and chunk_rows is None and return_scores
     ) or _is_fused_prefill_eligible(
         tokens, return_scores=return_scores, chunk_rows=chunk_rows
     )
@@ -766,6 +830,14 @@ def glm52_dense_indexer_dcp(
                         return_values=False,
                     )
                 else:
+                    if a2a_merge_gvr:
+                        logger.warning_once(
+                            "TPU_DCP_INDEXER_A2A_MERGE_GVR=1 unsupported for "
+                            "merged width=%d, k=%d; falling back to "
+                            "sparsecore_topk.",
+                            scores.shape[1],
+                            k,
+                        )
                     slots = sparsecore_topk(
                         scores,
                         k,

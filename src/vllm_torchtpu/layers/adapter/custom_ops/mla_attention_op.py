@@ -67,6 +67,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.glm52_dense import (
     FUSED_PREFILL_MIN_TOKENS,
     glm52_dense_indexer,
     glm52_dense_indexer_dcp,
+    is_glm52_dense_indexer_target,
     supports_glm52_dense_indexer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -545,6 +546,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     ):
         pcp_enabled = self.pcp_size > 1
         topk = self.topk_tokens
+        fused_explicit = envs.is_glm_dense_indexer_fused_explicit()
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
         chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
@@ -597,10 +599,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 glm_dense_fused
                 and not pcp_enabled
                 and q.shape[0] > FUSED_PREFILL_MIN_TOKENS
+                and (is_glm52_dense_indexer_target() or fused_explicit)
             ):
                 if chunk_tokens is not None:
                     logger.warning_once(
-                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped because "
+                        "GLM fused dense prefill skipped because "
                         "TPU_STREAMIDX_CHUNK_TOKENS=%s is set "
                         "(tokens=%d, k=%d).",
                         chunk_tokens,
@@ -634,7 +637,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     return cache_kv, topk_indices
                 else:
                     logger.warning_once(
-                        "TPU_GLM_DENSE_INDEXER_FUSED=1 skipped: unsupported "
+                        "GLM fused dense prefill skipped: unsupported "
                         "prefill shape (tokens=%d, k=%d, kv_layout=%s).",
                         q.shape[0],
                         topk,

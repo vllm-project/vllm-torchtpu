@@ -1,5 +1,8 @@
 # Copyright contributors to the vLLM project
-# Adapted from sgl-project/sglang-torchtpu (Apache-2.0).
+# Adapted from sgl-project/sglang-torchtpu
+# test/registered/tpu/unit/test_sparsecore_topk.py at da35600352 (PR #3186,
+# Apache-2.0). Adaptations: vllm_torchtpu imports/tpu_test markers,
+# is_supported() skip guards, and CPU validation/early-return/is_supported tests.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -22,7 +25,9 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import gvr_sparsecore_topk
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.gvr_sparsecore_topk import (
+    _WIDE_CAPACITY,
     _ordered_bits,
     _ordered_u32_to_f32,
     _vmem_usage_bytes,
@@ -32,6 +37,18 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.gvr_sparsecore_topk impo
 from vllm_torchtpu.kernels.scheduling_groups import reserve_scheduling_group_ids
 
 _CANONICAL_QNAN_U32 = np.uint32(0x7FC00000)
+
+
+def _skip_unless_supported(width: int, k: int, *, return_values: bool = False) -> None:
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    if pltpu.get_tpu_info().sparse_core is None:
+        pytest.skip("SparseCore selection requires TPU with SparseCore")
+    if not is_supported(width, k, return_values=return_values):
+        pytest.skip(
+            f"SparseCore Top-K unsupported on this target for width={width}, "
+            f"k={k}, return_values={return_values}"
+        )
 
 
 def _cpu_ordered_u32(values_f32: np.ndarray) -> np.ndarray:
@@ -202,7 +219,8 @@ def _make_distribution(
             10.0, 12.0, size=(rows, burst)
         ).astype(np.float32)
     elif distribution == "midpoint_only_winners":
-        # Winners stay < k and inside 4-strata midpoints to stress overestimation.
+        # Place < k high scores in 4 coarse intervals outside the 8+ pilot
+        # windows to stress pilot under-sampling and retry/fallback handling.
         scores = rng.uniform(-5.0, -1.0, size=(rows, width)).astype(np.float32)
         stratum = max(1, width // 4)
         eff_slice = min(2048, stratum)
@@ -338,6 +356,81 @@ def test_vmem_budget_within_headroom(width, k, return_values, expected_max_bytes
     assert used <= expected_max_bytes
 
 
+def test_is_supported_rejections(monkeypatch):
+    from types import SimpleNamespace
+
+    sc_v7 = SimpleNamespace(
+        num_cores=2, num_subcores=16, num_lanes=16, vmem_capacity_bytes=512 * 1024
+    )
+    monkeypatch.setattr(gvr_sparsecore_topk, "_get_sc_info", lambda: sc_v7)
+
+    assert is_supported(65536, 2048, return_values=False)
+    assert not is_supported(0, 1)
+    assert not is_supported(65536, 0)
+    assert not is_supported(1024, 2048)
+    assert not is_supported(65536, _WIDE_CAPACITY + 1)
+
+    # Non-TPU backend or missing SparseCore returns False.
+    monkeypatch.setattr(gvr_sparsecore_topk, "_get_sc_info", lambda: None)
+    assert not is_supported(65536, 2048)
+
+    # Non-16-lane SparseCore returns False.
+    sc_8lane = SimpleNamespace(
+        num_cores=2, num_subcores=16, num_lanes=8, vmem_capacity_bytes=512 * 1024
+    )
+    monkeypatch.setattr(gvr_sparsecore_topk, "_get_sc_info", lambda: sc_8lane)
+    assert not is_supported(65536, 2048)
+
+    # Insufficient VMEM budget returns False.
+    sc_small = SimpleNamespace(
+        num_cores=2, num_subcores=16, num_lanes=16, vmem_capacity_bytes=16 * 1024
+    )
+    monkeypatch.setattr(gvr_sparsecore_topk, "_get_sc_info", lambda: sc_small)
+    assert not is_supported(65536, 2048, return_values=True)
+
+
+def test_sparsecore_topk_validation_errors(monkeypatch):
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
+
+    with pytest.raises(ValueError, match="rank-2 floating-point"):
+        sparsecore_topk(jnp.zeros((16,), dtype=jnp.float32), k=4)
+    with pytest.raises(ValueError, match="rank-2 floating-point"):
+        sparsecore_topk(jnp.zeros((2, 16), dtype=jnp.int32), k=4)
+    with pytest.raises(ValueError, match=r"k must be in \[1, 16\]"):
+        sparsecore_topk(jnp.zeros((2, 16), dtype=jnp.float32), k=0)
+    with pytest.raises(ValueError, match=r"k must be in \[1, 16\]"):
+        sparsecore_topk(jnp.zeros((2, 16), dtype=jnp.float32), k=17)
+    with pytest.raises(ValueError, match="valid_lengths must be int32"):
+        sparsecore_topk(
+            jnp.zeros((2, 16), dtype=jnp.float32),
+            k=4,
+            valid_lengths=jnp.array([8.0, 8.0], dtype=jnp.float32),
+        )
+    with pytest.raises(ValueError, match="valid_lengths must be int32"):
+        sparsecore_topk(
+            jnp.zeros((2, 16), dtype=jnp.float32),
+            k=4,
+            valid_lengths=jnp.array([8], dtype=jnp.int32),
+        )
+
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: False)
+    with pytest.raises(ValueError, match="Unsupported shape for SparseCore Top-K"):
+        sparsecore_topk(jnp.zeros((2, 16), dtype=jnp.float32), k=4)
+
+
+@pytest.mark.parametrize("return_values", [False, True])
+def test_sparsecore_topk_rows_zero_early_return(monkeypatch, return_values):
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
+    scores = jnp.empty((0, 64), dtype=jnp.float32)
+    out = sparsecore_topk(scores, k=8, return_values=return_values)
+    if return_values:
+        vals, ids = out
+        assert vals.shape == (0, 8) and vals.dtype == jnp.float32
+        assert ids.shape == (0, 8) and ids.dtype == jnp.int32
+    else:
+        assert out.shape == (0, 8) and out.dtype == jnp.int32
+
+
 @pytest.mark.parametrize(
     "width,k", [(1000, 1), (1000, 17), (2048, 100), (16384, 512), (16384, 2048)]
 )
@@ -345,12 +438,7 @@ def test_vmem_budget_within_headroom(width, k, return_values, expected_max_bytes
 @pytest.mark.parametrize("return_values", [False, True])
 @pytest.mark.tpu_test
 def test_short_resident_exact(width, k, exclude_neg_inf, return_values):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
-    assert is_supported(width, k, return_values=return_values)
+    _skip_unless_supported(width, k, return_values=return_values)
     rows = 35
     scores_np = _make_distribution("with_nans", rows, width, seed=21)
     lengths_np = np.resize(
@@ -397,11 +485,7 @@ def test_short_resident_exact(width, k, exclude_neg_inf, return_values):
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.tpu_test
 def test_mid_width_exact(width, k, distribution, exclude_neg_inf):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
+    _skip_unless_supported(width, k, return_values=True)
     rows = 35
     scores_np = _make_distribution(distribution, rows, width, seed=29)
     lengths_np = np.resize(
@@ -470,12 +554,8 @@ def test_mid_width_exact(width, k, distribution, exclude_neg_inf):
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.tpu_test
 def test_wide_64k_distributions(k, distribution, exclude_neg_inf):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width = 32, 65536
+    _skip_unless_supported(width, k, return_values=True)
     scores_np = _make_distribution(distribution, rows, width, seed=17, k=k)
     out_vals, out_ids = sparsecore_topk(
         jnp.asarray(scores_np),
@@ -501,12 +581,8 @@ def test_wide_64k_distributions(k, distribution, exclude_neg_inf):
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.tpu_test
 def test_wide_unaligned_distributions(k, distribution, exclude_neg_inf):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width = 32, 65408
+    _skip_unless_supported(width, k, return_values=False)
     scores_np = _make_distribution(distribution, rows, width, seed=17)
     out = sparsecore_topk(
         jnp.asarray(scores_np),
@@ -543,14 +619,10 @@ def test_wide_unaligned_distributions(k, distribution, exclude_neg_inf):
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.tpu_test
 def test_1m_distributions(k, distribution, exclude_neg_inf):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width = 32, 1048576
-    scores_np = _make_distribution(distribution, rows, width, seed=17)
     return_values = distribution in ("with_nans", "normal")
+    _skip_unless_supported(width, k, return_values=return_values)
+    scores_np = _make_distribution(distribution, rows, width, seed=17)
     out = sparsecore_topk(
         jnp.asarray(scores_np),
         k=k,
@@ -578,12 +650,8 @@ def test_1m_distributions(k, distribution, exclude_neg_inf):
 @pytest.mark.parametrize("return_values", [False, True])
 @pytest.mark.tpu_test
 def test_1m_dynamic_valid_lengths(k, exclude_neg_inf, return_values):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width = 37, 1048576
+    _skip_unless_supported(width, k, return_values=return_values)
     scores_np = _make_distribution("with_nans", rows, width, seed=43)
     sample_lens = [
         0,
@@ -633,11 +701,7 @@ def test_1m_dynamic_valid_lengths(k, exclude_neg_inf, return_values):
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.tpu_test
 def test_small_batch_long_context(rows, width, k, with_lengths, exclude_neg_inf):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
+    _skip_unless_supported(width, k, return_values=True)
     scores_np = _make_distribution("with_nans", rows, width, seed=91)
     lengths_np = (
         np.resize(
@@ -666,12 +730,8 @@ def test_small_batch_long_context(rows, width, k, with_lengths, exclude_neg_inf)
 
 @pytest.mark.tpu_test
 def test_bf16_input_and_scheduling_group():
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width, k = 16, 65536, 512
+    _skip_unless_supported(width, k, return_values=False)
     rng = np.random.default_rng(7)
     scores_bf16 = jnp.asarray(
         rng.normal(size=(rows, width)).astype(np.float32), dtype=jnp.bfloat16
@@ -696,12 +756,8 @@ def test_bf16_input_and_scheduling_group():
 @pytest.mark.parametrize("with_lengths", [True, False])
 @pytest.mark.tpu_test
 def test_inside_fori_loop(with_lengths):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     tiles, tile_rows, width, k = 2, 16, 65536, 512
+    _skip_unless_supported(width, k, return_values=False)
     rows = tiles * tile_rows
     rng = np.random.default_rng(29)
     scores = jnp.asarray(rng.normal(size=(rows, width)).astype(np.float32))
@@ -732,6 +788,14 @@ def test_inside_fori_loop(with_lengths):
     looped = np.asarray(run_looped(scores, lengths))
     direct = np.asarray(run_tile(scores, lengths))
     np.testing.assert_array_equal(looped, direct)
+    _assert_topk_exact(
+        direct,
+        None,
+        np.asarray(scores),
+        np.asarray(lengths) if with_lengths else None,
+        k,
+        exclude_neg_inf=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -752,12 +816,8 @@ def test_inside_fori_loop(with_lengths):
 @pytest.mark.parametrize("width", [131072, 1048576])
 @pytest.mark.tpu_test
 def test_adversarial_sampling_wide(distribution, width):
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, k = 32, 2048
+    _skip_unless_supported(width, k, return_values=True)
     scores_np = _make_distribution(distribution, rows, width, seed=17, k=k)
     out_vals, out_ids = sparsecore_topk(
         jnp.asarray(scores_np),
@@ -777,19 +837,16 @@ def test_adversarial_sampling_wide(distribution, width):
 
 @pytest.mark.tpu_test
 def test_deterministic_pilot_retry():
-    """Force >10x oversampling of the first pilot window to hit the 2x retry path."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
+    """Force >10x oversampling of window 0 to hit 2x retry and streaming fallback."""
     rows, width, k = 8, 131072, 2048
+    _skip_unless_supported(width, k, return_values=True)
     rng = np.random.default_rng(7)
     scores_np = rng.uniform(-1.0, 0.0, size=(rows, width)).astype(np.float32)
     stratum = width // 8
     win_start = (((stratum - 128) // 2) // 128) * 128
-    # Pack 128 distinct high scores into window 0 (exceeds pilot_rank=44 -> cnt < k),
-    # and hide the remaining winners outside all pilot windows.
+    # Pack 128 distinct high scores into window 0 (exceeds pilot_rank=45 -> cnt < k;
+    # the 2x retry collects 90 < k candidates and falls through to streaming fallback),
+    # while hiding the remaining winners outside all pilot windows.
     scores_np[:, win_start : win_start + 128] = np.linspace(
         10.0, 20.0, 128, dtype=np.float32
     )
@@ -815,12 +872,8 @@ def test_deterministic_pilot_retry():
 @pytest.mark.tpu_test
 def test_nonpow2_width_and_poisoned_lengths():
     """Exercise non-power-of-two strata (cdiv(163775, 16384)=10) with poisoned tails."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width, k = 32, 163775, 2048
+    _skip_unless_supported(width, k, return_values=True)
     scores_np = _make_distribution("prefix_sink_512", rows, width, seed=13, k=k)
     sample_lens = [0, 1, 16384, 16385, 20000, width - 1, width]
     lengths_np = np.resize(np.array(sample_lens, dtype=np.int32), rows)
@@ -849,12 +902,8 @@ def test_nonpow2_width_and_poisoned_lengths():
 @pytest.mark.tpu_test
 def test_unaligned_k_tail_clear(k, distribution):
     """Cover tail-only clear_output (total >= k) and full clear (total < k)."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("SparseCore selection requires TPU")
-    info = pltpu.get_tpu_info()
-    if info.sparse_core is None:
-        pytest.skip("SparseCore selection requires TPU with SparseCore")
     rows, width = 16, 65536
+    _skip_unless_supported(width, k, return_values=True)
     scores_np = _make_distribution(distribution, rows, width, seed=31, k=k)
     out_vals, out_ids = sparsecore_topk(
         jnp.asarray(scores_np),

@@ -95,11 +95,67 @@ def _decode_sal_pages(cache_np: np.ndarray, page_ids: np.ndarray):
 # ---------------------------------------------------------------------------
 
 
-def test_default_env_flag_enabled():
+def test_default_env_flag_enabled(monkeypatch):
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
     assert envs.TPU_GLM_DENSE_INDEXER_FUSED is True
     assert envs.TPU_GLM_DENSE_INDEXER_SELECTOR == "auto"
     assert envs.TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR == "auto"
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "gvr")
+        with pytest.raises(ValueError, match="TPU_GLM_DENSE_INDEXER_SELECTOR"):
+            _ = envs.TPU_GLM_DENSE_INDEXER_SELECTOR
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "streaming_topk")
+        with pytest.raises(ValueError, match="TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR"):
+            _ = envs.TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR
+
+
+def test_unknown_selector_raises_value_error(monkeypatch):
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    cache_kv = jnp.zeros((16, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
+    page_indices = jnp.zeros((8 * 64,), dtype=jnp.int32)
+    seq_lens = jnp.full((8,), 8192, dtype=jnp.int32)
+    q = jnp.zeros((48, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    w = jnp.ones((48, HEADS), dtype=jnp.float32)
+    cq = jnp.array([0, 6, 12, 18, 24, 30, 36, 42, 48], dtype=jnp.int32)
+    dist = jnp.array([0, 0, 8], dtype=jnp.int32)
+
+    with pytest.raises(ValueError, match="Unknown selector"):
+        glm52_dense.supports_glm52_dense_indexer(
+            q,
+            cache_kv,
+            page_indices,
+            seq_lens,
+            k=TOPK,
+            kv_layout=KVLayout.SEQ_ALONG_LANE,
+            selector="gvr",
+        )
+    with pytest.raises(ValueError, match="Unknown selector"):
+        glm52_dense.glm52_dense_indexer_local(
+            q,
+            w,
+            cache_kv,
+            seq_lens,
+            page_indices.reshape(8, 64),
+            cq,
+            dist,
+            k=TOPK,
+            selector="gvr",
+        )
+    # streaming_topk does not support DCP (return_scores=True).
+    assert not glm52_dense.supports_glm52_dense_indexer(
+        q,
+        cache_kv,
+        page_indices,
+        seq_lens,
+        k=TOPK,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+        selector="streaming_topk",
+    )
 
 
 def test_choose_selector_prefers_streaming_for_pipelined_prefill(monkeypatch):
@@ -786,6 +842,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     monkeypatch.setattr(
         mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
     )
+    monkeypatch.setattr(mla_attention_op, "is_glm52_dense_indexer_target", lambda: True)
     v2, fused, sel = mla_attention_op._resolve_glm_dense_prefill_flags(True)
     mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
         dummy,
@@ -897,15 +954,34 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
         )
     assert fused_selectors == ["auto"]
 
+    # Non-v7 target skips default fused prefill quietly without warning.
+    fused_selectors.clear()
+    warnings_logged: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(mla_attention_op, "is_glm52_dense_indexer_target", lambda: False)
+        mp.setattr(
+            mla_attention_op,
+            "logger",
+            SimpleNamespace(
+                warning_once=lambda msg, *a: warnings_logged.append(
+                    msg % a if a else msg
+                )
+            ),
+        )
+        fn_fused(*prefill_args)
+    assert fused_selectors == ["auto"]
+    assert warnings_logged == []
+
     # 6. DCP > 1 decode defaults to selector="auto" (block_topk) even with
-    #    default TPU_GLM_DENSE_INDEXER_FUSED=True, and honors opt-in decode
-    #    selectors (fused / gvr_sparsecore_topk).
-    dcp_selectors: list[str] = []
+    #    default TPU_GLM_DENSE_INDEXER_FUSED=True, honors opt-in decode
+    #    selectors (fused / gvr_sparsecore_topk), warns and falls back to
+    #    "auto" when unsupported, and forwards a2a_merge_gvr.
+    dcp_calls: list[tuple[str, bool]] = []
     monkeypatch.setattr(
         mla_attention_op,
         "glm52_dense_indexer_dcp",
-        lambda *_a, selector="auto", **_kw: (
-            dcp_selectors.append(selector),
+        lambda *_a, selector="auto", a2a_merge_gvr=False, **_kw: (
+            dcp_calls.append((selector, a2a_merge_gvr)),
             jnp.zeros((_a[0].shape[0], 8), jnp.int32),
         )[1],
     )
@@ -915,18 +991,44 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
         *decode_args
     )
-    assert dcp_selectors == ["auto"]
+    assert dcp_calls == [("auto", False)]
     for opt_sel in ("fused", "gvr_sparsecore_topk"):
-        dcp_selectors.clear()
+        dcp_calls.clear()
         with monkeypatch.context() as mp:
             mp.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", opt_sel)
+            mp.setenv("TPU_DCP_INDEXER_A2A_MERGE_GVR", "1")
             mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
                 dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
             )
             captured[
                 "pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"
             ](*decode_args)
-        assert dcp_selectors == [opt_sel]
+        assert dcp_calls == [(opt_sel, True)]
+    # Unsupported decode selector warns once and falls back to "auto".
+    dcp_calls.clear()
+    dcp_warnings: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "fused")
+        mp.setattr(
+            mla_attention_op,
+            "supports_glm52_dense_indexer",
+            lambda *_a, selector="auto", **_kw: selector == "auto",
+        )
+        mp.setattr(
+            mla_attention_op,
+            "logger",
+            SimpleNamespace(
+                warning_once=lambda msg, *a: dcp_warnings.append(msg % a if a else msg)
+            ),
+        )
+        mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
+            dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
+        )
+        captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
+            *decode_args
+        )
+    assert dcp_calls == [("auto", False)]
+    assert any("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR=fused" in w for w in dcp_warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -1865,8 +1967,8 @@ def test_fused_prefill_invalid_page_holes_and_nan_keys():
 
 @pytest.mark.tpu_test
 def test_prefill_and_decode_zero_lax_cond_hlo():
-    """Verify stablehlo.case == 0 on 1M prefill (Track A & Track B) and decode,
-    plus matching _scheduling_group_id annotations on Track A TC and SC ops."""
+    """Verify stablehlo.case == 0 on 1M prefill (FUSED=0/1 & GVR-V2) and decode,
+    plus _scheduling_group_id annotations on prefill TC/SC ops."""
     _require_v7_sparsecore()
     num_pages = 16
     cache = jnp.zeros((num_pages, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
@@ -2188,6 +2290,119 @@ def test_glm52_dcp2_decode_selector_dispatch_cpu(monkeypatch):
     assert calls["fused"][-1]["query_size"] == 6
 
 
+def test_glm52_dcp_a2a_merge_gvr_dispatch_and_fallback_cpu(monkeypatch):
+    """Verify a2a_merge_gvr uses gvr_sparsecore_topk when supported and warns+falls
+    back to sparsecore_topk when unsupported."""
+    merge_calls: list[str] = []
+    warnings_logged: list[str] = []
+
+    def fake_shard_map(fn, **_kw):
+        return fn
+
+    monkeypatch.setattr(glm52_dense.jax, "shard_map", fake_shard_map)
+    monkeypatch.setattr(
+        glm52_dense.streamidx_metadata,
+        "cp_rank_as_data",
+        lambda *_a, **_kw: jnp.int32(0),
+    )
+    monkeypatch.setattr(
+        glm52_dense,
+        "glm52_dense_indexer_local",
+        lambda q, *_a, k=TOPK, **_kw: (
+            jnp.zeros((q.shape[0], k), jnp.int32),
+            jnp.zeros((q.shape[0], k), jnp.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        glm52_dense.lax,
+        "all_to_all",
+        lambda x, *_a, **_kw: jnp.zeros((x.shape[0] // 2, x.shape[1] * 2), x.dtype),
+    )
+    monkeypatch.setattr(
+        glm52_dense.lax,
+        "all_gather",
+        lambda x, *_a, **_kw: jnp.zeros((x.shape[0] * 2, x.shape[1]), x.dtype),
+    )
+    monkeypatch.setattr(
+        glm52_dense.dcp_sc_compact,
+        "pack_owned_winners",
+        lambda slots, *_a, **_kw: slots,
+    )
+    monkeypatch.setattr(
+        gvr_sparsecore_topk,
+        "sparsecore_topk",
+        lambda scores, *, k, **_kw: (
+            merge_calls.append("gvr"),
+            jnp.zeros((scores.shape[0], k), jnp.int32),
+        )[1],
+    )
+    monkeypatch.setattr(
+        glm52_dense,
+        "sparsecore_topk",
+        lambda scores, k, **_kw: (
+            merge_calls.append("legacy"),
+            jnp.zeros((scores.shape[0], k), jnp.int32),
+        )[1],
+    )
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        glm52_dense,
+        "logger",
+        SimpleNamespace(
+            warning_once=lambda msg, *a: warnings_logged.append(msg % a if a else msg)
+        ),
+    )
+
+    mesh = SimpleNamespace(axis_names=(DCP_AXIS_NAME,))
+    q = jnp.zeros((48, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    w = jnp.ones((48, HEADS), dtype=jnp.float32)
+    cache_kv = jnp.zeros((16, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
+    sl = jnp.full((8,), 8192, dtype=jnp.int32)
+    pi = jnp.zeros((8 * 64,), dtype=jnp.int32)
+    cq = jnp.array([0, 6, 12, 18, 24, 30, 36, 42, 48], dtype=jnp.int32)
+    dist = jnp.array([0, 0, 8], dtype=jnp.int32)
+
+    # Supported -> calls gvr_sparsecore_topk with no warning.
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: True)
+    glm52_dense.glm52_dense_indexer_dcp(
+        q,
+        w,
+        cache_kv,
+        sl,
+        pi,
+        cq,
+        dist,
+        mesh=mesh,  # type: ignore[arg-type]
+        k=TOPK,
+        dcp_size=2,
+        a2a_merge=True,
+        a2a_merge_gvr=True,
+    )
+    assert merge_calls == ["gvr"]
+    assert warnings_logged == []
+
+    # Unsupported -> logs warning_once and falls back to sparsecore_topk.
+    merge_calls.clear()
+    monkeypatch.setattr(gvr_sparsecore_topk, "is_supported", lambda *_a, **_kw: False)
+    glm52_dense.glm52_dense_indexer_dcp(
+        q,
+        w,
+        cache_kv,
+        sl,
+        pi,
+        cq,
+        dist,
+        mesh=mesh,  # type: ignore[arg-type]
+        k=TOPK,
+        dcp_size=2,
+        a2a_merge=True,
+        a2a_merge_gvr=True,
+    )
+    assert merge_calls == ["legacy"]
+    assert any("TPU_DCP_INDEXER_A2A_MERGE_GVR=1" in w for w in warnings_logged)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [48, 160])
 @pytest.mark.parametrize(
@@ -2240,7 +2455,6 @@ def test_glm52_dcp2_decode_zero_lax_cond_hlo(
                 k=TOPK,
                 dcp_size=2,
                 interleave_size=4,
-                query_size=6,
                 selector=selector,
                 a2a_merge=a2a_merge,
                 a2a_merge_gvr=a2a_merge_gvr,
@@ -2251,6 +2465,11 @@ def test_glm52_dcp2_decode_zero_lax_cond_hlo(
         .as_text("stablehlo")
     )
     assert "stablehlo.case" not in hlo
+    if a2a_merge and a2a_merge_gvr:
+        assert "sc_topk_direct_" not in hlo
+        assert "sparsecore_topk" in hlo
+    elif a2a_merge:
+        assert "sc_topk_direct_" in hlo
 
 
 @pytest.mark.tpu_test
@@ -2319,7 +2538,6 @@ def test_glm52_dcp2_decode_exact_parity_all_arms(tokens, score_width, seq_lens_l
                 k=TOPK,
                 dcp_size=2,
                 interleave_size=4,
-                query_size=6,
                 selector=selector,
                 a2a_merge=a2a_merge,
                 a2a_merge_gvr=a2a_merge_gvr,
@@ -2350,7 +2568,8 @@ def test_glm52_dcp2_decode_exact_parity_all_arms(tokens, score_width, seq_lens_l
             # No duplicates on either rank.
             assert len(np.unique(got_valid0)) == len(got_valid0)
             assert len(np.unique(got_valid1)) == len(got_valid1)
-            # Exact index-set parity per rank (continuous FP32 scores -> no ties).
+            # Exact index-set parity per rank (all arms share deterministic
+            # lowest-ID tie-breaking over identical dense_logits_v2 scores).
             np.testing.assert_array_equal(
                 got_valid0, ref_valid0, err_msg=f"{label} rank0 row {r}"
             )

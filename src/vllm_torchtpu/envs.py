@@ -1105,21 +1105,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GLM_DENSE_INDEXER_FUSED": env_bool(
         "TPU_GLM_DENSE_INDEXER_FUSED", default=True
     ),
-    # Override the SparseCore top-k selector for GLM dense indexer V2 prefill
+    # Override the SparseCore top-k selector for DCP=1 GLM dense indexer V2 prefill
     # ("auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused").
     # When TPU_GLM_DENSE_INDEXER_FUSED=0, "auto" selects streaming_topk for
-    # pipelined unsharded prefill.
+    # pipelined unsharded prefill. Ignored when DCP > 1.
     "TPU_GLM_DENSE_INDEXER_SELECTOR": lambda: (
-        os.environ.get("TPU_GLM_DENSE_INDEXER_SELECTOR", "auto").strip().lower()
+        env_with_choices(
+            "TPU_GLM_DENSE_INDEXER_SELECTOR",
+            "auto",
+            ["auto", "gvr_sparsecore_topk", "streaming_topk", "block_topk", "fused"],
+            case_sensitive=False,
+        )()
         or "auto"
-    ),
-    # Override the SparseCore top-k selector for GLM dense indexer V2 DCP decode
-    # ("auto", "block_topk", "gvr_sparsecore_topk", "fused"). "auto" keeps the
-    # default block_topk path on DCP decode.
+    ).lower(),
+    # Override the SparseCore top-k selector for DCP > 1 GLM dense indexer V2
+    # buckets ("auto", "block_topk", "gvr_sparsecore_topk", "fused"). "auto" keeps
+    # the default block_topk path on DCP.
     "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR": lambda: (
-        os.environ.get("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "auto").strip().lower()
+        env_with_choices(
+            "TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR",
+            "auto",
+            ["auto", "block_topk", "gvr_sparsecore_topk", "fused"],
+            case_sensitive=False,
+        )()
         or "auto"
-    ),
+    ).lower(),
     # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
         "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=0
@@ -1532,3 +1542,11 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def is_glm_dense_indexer_fused_explicit() -> bool:
+    """True when fused prefill was explicitly requested via env vars."""
+    return (
+        "TPU_GLM_DENSE_INDEXER_FUSED" in os.environ
+        or os.getenv("TPU_GLM_DENSE_INDEXER_SELECTOR", "").strip().lower() == "fused"
+    )

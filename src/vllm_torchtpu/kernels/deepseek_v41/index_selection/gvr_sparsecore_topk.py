@@ -1,5 +1,9 @@
 # Copyright contributors to the vLLM project
-# Adapted from sgl-project/sglang-torchtpu (Apache-2.0).
+# Adapted from sgl-project/sglang-torchtpu
+# sglang_tpu/kernels/index_selection/sparsecore_topk.py at da35600352 (PR #3186,
+# Apache-2.0). Adaptations: vllm_torchtpu module layout, _get_sc_info() target
+# guard, and scheduling_group_id XLA metadata tagging; per-row valid_lengths DMA
+# and pilot-stratum bounding is shared with upstream.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -103,11 +107,9 @@ def _pilot_target_pool(k: int, capacity: int) -> int:
 
 def _get_sc_info():
     """Return SparseCore hardware info for the current TPU target, or ``None``."""
-    try:
-        info = pltpu.get_tpu_info()
-    except ValueError:
+    if jax.default_backend() != "tpu":
         return None
-    return getattr(info, "sparse_core", None)
+    return pltpu.get_tpu_info().sparse_core
 
 
 def _ordered_bits(values: jax.Array) -> jax.Array:
@@ -1228,8 +1230,8 @@ def _run_wide_sampled(ctx: _RowCtx):
         ctx, num_tiles, sample_ref
     )
 
-    # Single 2-step while_loop emits _scan_candidates/_refine_candidates once so
-    # SparseCore stays well below the 8,144-bundle limit.
+    # Single 2-step while_loop emits _scan_candidates/_refine_candidates once to
+    # keep compiled SparseCore code size bounded.
     def _attempt(st):
         attempt, u32, f32, ties, _ = st
         cnt = _scan_candidates(ctx, u32, f32, ties, seed_ready=attempt == 0)
@@ -1565,7 +1567,7 @@ def sparsecore_topk(
         kernel,
         mesh=mesh,
         out_type=out_type,
-        # Retain TensorCore HBM tiling to avoid ~100 us detile copies on 1M inputs.
+        # Retain TensorCore HBM tiling to avoid detile layout copies.
         compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
         name="sparsecore_topk",
     )(scores, lengths_arg)
