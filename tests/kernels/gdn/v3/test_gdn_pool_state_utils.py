@@ -16,14 +16,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernels.gdn.v3.gdn_pool_state_utils import (
+
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     on_cpu,
     read_states,
     recurrent_granules,
     state_words,
     write_states,
 )
-
 from vllm_torchtpu.kernels.gdn.v3 import config
 
 

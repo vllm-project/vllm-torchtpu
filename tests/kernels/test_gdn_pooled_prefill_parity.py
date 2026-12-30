@@ -29,8 +29,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernels.gdn.v3.kernel_package import V3
 
+from tests.kernels.gdn.v3.kernel_package import V3
 from vllm_torchtpu.layers.core import gdn_attention
 
 pytestmark = pytest.mark.tpu_test
