@@ -19,7 +19,9 @@ decoders ahead of partial prefills and promotes in each waiting queue; see
 docs/user_guide/disaggregated_serving.md. Enable with
 ``--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``;
 not on a pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing
-off.
+off. The promotion takes the place of vLLM's cache-aware reorder, so
+``--cache-aware-admission-window`` and ``--cache-aware-admission-threshold``
+have no effect with this scheduler.
 
 Cached means resident in HBM or, with ``--additional-config
 '{"paw_connector_warmth": true}'`` and a KV connector that implements
@@ -106,6 +108,9 @@ class PrefixAwareScheduler(AsyncScheduler):
             else None
         )
         self._paw_external_cache = {}
+        # vLLM calls _reorder_waiting_by_cached_prefix, which runs the
+        # promotion here, only while cache_aware_window is set.
+        self.cache_aware_window = self.WINDOW
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
@@ -116,21 +121,35 @@ class PrefixAwareScheduler(AsyncScheduler):
         )
 
     def schedule(self, throttle_prefills: bool = False):
+        if self._is_kv_consumer:
+            # Decoders first (stable): a prefill ahead of a decoder can take
+            # the step's token budget, and FCFS preemption then takes a
+            # prefill first. A decoder is what vLLM counts as one: not in a
+            # prefill chunk.
+            decoding = [r for r in self.running if not r.is_prefill_chunk]
+            prefilling = [r for r in self.running if r.is_prefill_chunk]
+            if prefilling and decoding:
+                self.running[:] = decoding + prefilling
+        # The promotion runs inside vLLM's schedule(), from
+        # _reorder_waiting_by_cached_prefix.
+        return super().schedule(throttle_prefills)
+
+    def _reorder_waiting_by_cached_prefix(self) -> None:
+        """Runs the warmest-first promotion in place of vLLM's cache-aware
+        reorder. vLLM's schedule() calls this once per step, after
+        ``kv_cache_manager.new_step_starts()`` and the running requests and
+        before its waiting scan, so the promotion reads the prefix cache as
+        the scan's own lookups do: blocks hashed in the previous step count
+        as cached. vLLM does not call it on a step that preempted a request
+        or while all requests are paused (no waiting request is admitted on
+        either), nor on a step that defers prefills (DP prefill balancing or
+        ``prefill_schedule_interval`` > 1).
+        """
         if not self._is_kv_consumer:
             # Off a decode leg: the warmest-first admission alone.
             self._promote_warmest(self.kv_holding_waiting or self.waiting)
-            return super().schedule(throttle_prefills)
-        # Decoders first (stable): a prefill ahead of a decoder can take the
-        # step's token budget, and FCFS preemption then takes a prefill first.
-        # A decoder is what vLLM counts as one: not in a prefill chunk.
-        decoding = [r for r in self.running if not r.is_prefill_chunk]
-        prefilling = [r for r in self.running if r.is_prefill_chunk]
-        if prefilling and decoding:
-            self.running[:] = decoding + prefilling
-        # Warmest-first promotion, once per step, before vLLM's waiting scan
-        # (vLLM's own reorder runs only with cache_aware_window set).
+            return
         self._select_waiting_queue_for_scheduling()
-        return super().schedule(throttle_prefills)
 
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
