@@ -40,6 +40,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import torch
 
 from vllm_torchtpu.env_override import libtpu_flag_value
 
@@ -49,7 +50,7 @@ SC_ALL_REDUCE_OFFLOAD_FLAG = (
 
 # More chunks hide more of the reduction but pay a fixed cost per chunk in
 # both the all-reduce and its consumer.
-MAX_ROW_CHUNKS = 4
+MAX_ROW_CHUNKS = 8
 
 # Rows per chunk stay a multiple of the bf16 sublane tile.
 _ROW_ALIGN = 16
@@ -80,6 +81,17 @@ def row_chunks(rows: Any, row_bytes: int) -> int:
             return n
         n //= 2
     return 1
+
+
+def project_in_row_chunks(
+    project: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """`project(x)` for a row-wise `project`, computed per row chunk when
+    `chunks` > 1: a row-chunked all-reduce of the result then reduces each
+    chunk as it is produced, with no copy to split it off."""
+    if chunks == 1:
+        return project(x)
+    return torch.cat([project(c) for c in x.chunk(chunks)], dim=0)
 
 
 def all_reduce_rows_then(

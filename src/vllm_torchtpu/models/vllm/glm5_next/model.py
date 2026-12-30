@@ -90,7 +90,10 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import ep_group_is_tp_group
-from vllm_torchtpu.distributed.row_chunked_all_reduce import row_chunks
+from vllm_torchtpu.distributed.row_chunked_all_reduce import (
+    project_in_row_chunks,
+    row_chunks,
+)
 from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_layout_for_config
 from vllm_torchtpu.kernels.deepseek_v4.mhc import utils as mhc_utils
 from vllm_torchtpu.layers.adapter import fused_moe_decode
@@ -364,11 +367,14 @@ class Glm5NextMLP(nn.Module):
         # Built now so the compiled backbone finds it cached.
         get_clamped_swiglu_op(self.swiglu_limit)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, out_row_chunks: int = 1) -> torch.Tensor:
+        """`out_row_chunks`: ``down_proj`` per row chunk, for a row-chunked
+        all-reduce of the output (`project_in_row_chunks`)."""
         gate_up, _ = self.gate_up_proj(x)
         activated = _clamped_swiglu(gate_up, self.swiglu_limit)
-        out, _ = self.down_proj(activated)
-        return out
+        return project_in_row_chunks(
+            lambda rows: self.down_proj(rows)[0], activated, out_row_chunks
+        )
 
 
 class Glm5NextMoE(nn.Module):
@@ -631,9 +637,11 @@ class Glm5NextMLAAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
+        out_row_chunks: int = 1,
     ) -> torch.Tensor:
         """Attention output `[T, hidden]` (TP-partial with
-        reduce_results=False)."""
+        reduce_results=False), ``o_proj`` per row chunk for a row-chunked
+        all-reduce of it (`project_in_row_chunks`)."""
         q_lora, _ = self.q_a_proj(hidden_states)
         q_lora = self.q_a_layernorm(q_lora)
         kv_a, _ = self.kv_a_proj_with_mqa(hidden_states)
@@ -655,8 +663,9 @@ class Glm5NextMLAAttention(nn.Module):
         attn_out = self.mla_attn(
             (q_nope, q_pe), kv_latent, k_pe, topk_indices=topk_rows
         )
-        proj_out, _ = self.o_proj(attn_out)
-        return proj_out
+        return project_in_row_chunks(
+            lambda rows: self.o_proj(rows)[0], attn_out, out_row_chunks
+        )
 
 
 class MhcDeferredPost(NamedTuple):
@@ -825,16 +834,26 @@ class Glm5NextHyperConnection(nn.Module):
         x, residual, post, comb = deferred[:4]
         if not deferred.partial:
             return self.post_pre(x, residual, post, comb)
-        reduce_fused = self.mhc_ops.reduce_fused
         # The op splits by the same rule on the same rows; with 1 chunk it
         # would reduce, then run the seam, as below.
-        if (
-            reduce_fused is not None
-            and shape_variants.can_branch_on_token_count()
-            and row_chunks(x.shape[0], x.shape[1] * x.element_size()) > 1
-        ):
-            return reduce_fused(x, residual, post, comb, *self._prepared_weights())
+        if self.reduce_row_chunks(x) > 1:
+            return self.mhc_ops.reduce_fused(
+                x, residual, post, comb, *self._prepared_weights()
+            )
         return self.post_pre(tensor_model_parallel_all_reduce(x), residual, post, comb)
+
+    def reduce_row_chunks(self, sublayer_out: torch.Tensor) -> int:
+        """How many row chunks `settle` all-reduces a TP-partial [T, hidden]
+        sublayer output in, inside the seam op; 1 when it all-reduces it
+        whole, before the seam."""
+        if (
+            self.mhc_ops.reduce_fused is None
+            or not shape_variants.can_branch_on_token_count()
+        ):
+            return 1
+        return row_chunks(
+            sublayer_out.shape[0], sublayer_out.shape[1] * sublayer_out.element_size()
+        )
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -928,22 +947,29 @@ class Glm5NextDecoderLayer(nn.Module):
             post, comb, norm_attn_in = attn_hc.pre(residual)
         else:
             residual, post, comb, norm_attn_in = attn_hc.settle(deferred)
-        attn_out = self._run_attention(norm_attn_in, positions)
+        # The output projections run in the row chunks the seam after them
+        # reduces in (the next layer's attn_hc splits the same rows the same
+        # way).
+        out_row_chunks = ffn_hc.reduce_row_chunks(norm_attn_in)
+        attn_out = self._run_attention(norm_attn_in, positions, out_row_chunks)
         residual, post, comb, norm_ffn_in = ffn_hc.settle(
             MhcDeferredPost(attn_out, residual, post, comb, partial=True)
         )
-        ffn_out = self.mlp(norm_ffn_in)
+        if isinstance(self.mlp, Glm5NextMoE):
+            ffn_out = self.mlp(norm_ffn_in)
+        else:
+            ffn_out = self.mlp(norm_ffn_in, out_row_chunks)
         partial = not isinstance(self.mlp, Glm5NextMoE) or self.mlp.output_is_partial(
             norm_ffn_in
         )
         return residual, MhcDeferredPost(ffn_out, residual, post, comb, partial)
 
     def _run_attention(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, out_row_chunks: int
     ) -> torch.Tensor:
         if isinstance(self.self_attn, Glm5NextMLAAttention):
-            return self.self_attn(hidden_states, positions)
-        out = self.self_attn.forward_direct(hidden_states, positions)
+            return self.self_attn(hidden_states, positions, out_row_chunks)
+        out = self.self_attn.forward_direct(hidden_states, positions, out_row_chunks)
         if out is not None:
             return out
         # The KDA layer's direct path declines eager steps without a state

@@ -42,7 +42,8 @@ def _set_threshold(monkeypatch, threshold):
         # ... and 16 MiB splits it in 4, each chunk still offloaded.
         (16 << 20, 8192, 4),
         (32 << 20, 8192, 2),
-        (8 << 20, 8192, 4),  # at most MAX_ROW_CHUNKS
+        (8 << 20, 8192, 8),
+        (4 << 20, 8192, 8),  # at most MAX_ROW_CHUNKS
         (16 << 20, 4096, 2),
         (16 << 20, 2048, 1),
         (16 << 20, 32, 1),  # decode
@@ -117,3 +118,18 @@ def test_all_reduce_rows_then_keeps_row_order(monkeypatch):
         True, x, jnp.broadcast_to(rows, (ROWS, HIDDEN)), jnp.ones((ROWS, HIDDEN))
     )
     np.testing.assert_array_equal(np.asarray(out)[:, 0], np.arange(ROWS) + 1.0)
+
+
+@pytest.mark.parametrize("chunks", [1, 2, 4])
+def test_project_in_row_chunks_matches_whole(chunks):
+    import torch
+
+    x = torch.randn(64, 32, generator=torch.Generator().manual_seed(0))
+    weight = torch.randn(32, 16, generator=torch.Generator().manual_seed(1))
+
+    def project(rows):
+        return rows @ weight
+
+    torch.testing.assert_close(
+        rc.project_in_row_chunks(project, x, chunks), project(x), rtol=0, atol=0
+    )

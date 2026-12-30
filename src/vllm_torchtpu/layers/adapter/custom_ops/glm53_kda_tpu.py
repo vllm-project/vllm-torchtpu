@@ -57,6 +57,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
+from vllm_torchtpu.distributed.row_chunked_all_reduce import project_in_row_chunks
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
     DEFAULT_POOLED_GDN_SSM_STATE_DTYPE,
@@ -543,9 +544,11 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor | None = None,
+        out_row_chunks: int = 1,
     ) -> torch.Tensor:
         """Projections, KDA and ``o_proj``; returns the layer output
-        (TP-partial with reduce_results=False).
+        (TP-partial with reduce_results=False), ``o_proj`` per row chunk for
+        a row-chunked all-reduce of it (`project_in_row_chunks`).
 
         Before the state cache exists (profiling runs, including the compiled
         memory profile) the KDA output is zeros, so the projections and
@@ -584,7 +587,9 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             core = self._kda_core(
                 metadata, mixed_qkv, raw_gate, beta, output_gate
             ).view(-1, self.local_projection_size)
-        return self.o_proj(core)[0]
+        return project_in_row_chunks(
+            lambda rows: self.o_proj(rows)[0], core, out_row_chunks
+        )
 
     def forward(
         self,
