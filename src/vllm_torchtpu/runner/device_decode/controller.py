@@ -33,6 +33,7 @@ import torch
 from vllm.forward_context import set_forward_context
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -76,9 +77,7 @@ def stock_uniform_impl(
 
 # The plan enters whole and is sliced inside the program, as the write-back
 # slices it: its columns passed in would be strided views.
-_stock_uniform_compiled = torch.compile(
-    stock_uniform_impl, backend="tpu", fullgraph=True, dynamic=False
-)
+_stock_uniform_compiled = tpu_compile(stock_uniform_impl)
 
 
 def stock_uniform(
