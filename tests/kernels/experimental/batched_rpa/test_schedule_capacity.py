@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.core.pp_chunks import schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -53,6 +54,7 @@ def _stand_in(
         page_size=128,
         max_schedule_size_multiplier=16,
         attention_scope=scope,
+        decode_query_size=1,
     )
     return SimpleNamespace(
         serve=serve,
@@ -171,6 +173,135 @@ def test_a_window_bound_q_block_gets_a_schedule_for_all_its_steps(monkeypatch):
     )
     assert int(jax.device_get(out.actual_steps)[0]) == steps
     assert configs.worst_case_schedule_chunks(cfgs) == 2
+
+
+def test_drafted_rows_past_the_block_table_get_a_schedule_for_all_steps(
+    monkeypatch,
+):
+    """A drafter's rows run past the block table by up to decode_query_size
+    tokens (the runner's _draft_attention_calls). Runs the schedule kernel
+    in Pallas TPU interpret mode on TPU7x's chip info: 127 DECODE sequences
+    (of 128 slots) of 4 queries, each after a cache that fills its block
+    table of 128 tokens, so each q block visits that table's KV block and
+    the one past it: 254 steps on one lane. The worst case counts the 4
+    tokens past the table, so 2 chunks of 128 steps hold them all; counting
+    only the table gives 1, and the steps past it are dropped."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    num_seqs, live, q_len, blk, page, pages_per_seq = 128, 127, 4, 128, 16, 8
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * q_len,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        decode_query_size=q_len,
+        # Size the schedule by the worst case alone, in chunks of the fewest
+        # steps (one lane group).
+        max_schedule_size_multiplier=1,
+        smem_fraction_limit_for_schedule_generation=1e-3,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=q_len, bq_c_sz=q_len, bkv_sz=blk, batch_size=1),
+        model=configs.ModelConfigs(
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=1.0,
+            soft_cap=None,
+            sliding_window=None,
+        ),
+        serve=serve,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=64 << 20,
+    )
+    table = pages_per_seq * page
+    steps = 2 * live
+    assert table == blk and cfgs.max_steps_ub == 128 and steps > 128
+    cache = np.full(live, table)
+    i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
+    out = schedule.generate_rpa_metadata(
+        i32(np.concatenate([np.arange(live + 1) * q_len, [live * q_len]])),
+        i32(np.concatenate([cache, [0]])),  # q_offsets: the new tokens follow
+        i32(np.concatenate([cache, [0]])),  # kv_cache_lens
+        i32(np.concatenate([np.full(live, q_len), [0]])),  # kv_new_lens
+        i32([live, live, live]),  # distribution: all DECODE
+        jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),  # page_indices
+        cfgs,
+        interpret=pltpu.InterpretParams(),
+    )
+    assert int(jax.device_get(out.actual_steps)[0]) == steps
+    got = [
+        np.asarray(jax.device_get(idx.data)).reshape(-1)[:steps].tolist()
+        for idx in (out.s_idx, out.k_idx)
+    ]
+    assert list(zip(*got)) == [(s, k) for s in range(live) for k in (0, 1)]
+    assert configs.worst_case_schedule_chunks(cfgs) == 2
+
+
+def test_the_schedule_holds_a_drafted_kv_block_past_the_block_table(monkeypatch):
+    """On TPU7x's chip info, DECODE at 64 sequences of 4-token verify windows
+    (Eagle3 or DFlash with 3 draft tokens) over 2,048 pages of 128 tokens,
+    32 q / 2 KV heads of 256, bf16 queries and cache, NHD: the block table
+    alone fills 16 chunks, 32,768 pairs. A drafter's row that runs one KV
+    tile past the table needs 32,832, which schedule_capacity's 128 chunks
+    hold, so the runner does not count it; the schedule the kernel
+    allocates must hold it too."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    num_seqs, dqs, pages_per_seq, page = 64, 4, 2048, 128
+    shape = dict(num_q_heads=32, num_kv_heads=2, head_dim=256)
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * dqs,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        decode_query_size=dqs,
+    )
+    model = configs.ModelConfigs(**shape, mask_value=0.0)
+    vmem = info.vmem_capacity_bytes
+    decode, _ = wrapper.calculate_block_sizes(model, serve, vmem, decode_query_size=dqs)
+    cfgs = configs.RpaConfigs(
+        block=decode,
+        model=model,
+        serve=serve,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=vmem,
+    )
+    table = pages_per_seq * page
+    chunk = cfgs.max_steps_ub * cfgs.batch_size
+    assert num_seqs * (table // cfgs.bkv_sz) == 16 * chunk == 32768
+    # Eagle3's later draft steps (1 query, up to K - 1 = 2 tokens past the
+    # table) and a DFlash block (K + 1 = 4 queries and tokens past it).
+    for q, past in ((1, 2), (dqs, dqs)):
+        need = schedule_pairs(
+            np.full(num_seqs, q),
+            np.full(num_seqs, table + past),
+            cfgs.bq_sz,
+            cfgs.bkv_sz,
+        )
+        assert need == 32832
+        pairs, _, _ = wrapper.schedule_capacity(
+            mode=configs.RpaCase.DECODE,
+            **shape,
+            num_seqs=num_seqs,
+            pages_per_seq=pages_per_seq,
+            page_size=page,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.bfloat16,
+            vmem_limit_bytes=vmem,
+            decode_query_size=dqs,
+        )
+        assert need <= pairs
+        assert need <= cfgs.max_schedule_size_multiplier * chunk
 
 
 def test_a_non_causal_window_q_block_visits_every_kv_block_after_its_start(

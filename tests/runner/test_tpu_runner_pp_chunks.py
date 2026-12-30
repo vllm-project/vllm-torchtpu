@@ -602,7 +602,7 @@ def _batched_layer(
         impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
         impl._pcp_streaming, impl.dcp_world_size = False, 1
         impl.kv_replicated_over_dcp = False
-        impl.rpa_kernel_bundled = None
+        impl.sharded_draft_dcp = None
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
         impl.decode_query_size = decode_query_size
         impl.sliding_window = window
