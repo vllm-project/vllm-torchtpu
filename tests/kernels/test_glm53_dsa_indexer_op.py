@@ -274,6 +274,52 @@ def test_sparse_selection_past_2051_tokens():
         assert len(chosen & expected) >= 510
 
 
+@pytest.mark.parametrize("seed", [0, 1])
+def test_ring_stash_scatters_only_writing_rows(seed):
+    """A step past `max_ring_writes` rows scatters only the rows that write, and
+    leaves `aux` bit-identical to scattering every row: prefills that cross
+    blocks, start mid-pool or are shorter than the ring, decode rows, padding."""
+    from unittest import mock
+
+    from vllm_torchtpu.layers.adapter.custom_ops import glm53_dsa_indexer_op as op
+
+    layout = _small_layout(block_size=64, num_spec=0)
+    spec = Glm53DsaIndexerSpec(layout, H, D, 512, 1024, 1)
+    rng = np.random.default_rng(seed)
+    tokens, seqs, pages, num_blocks = 512, 8, 16, 140
+    assert op.max_ring_writes(tokens, seqs, layout) < tokens
+    chunks = [(61, 200), (0, 3), (127, 1), (5, 130), (900, 1), (2, 100)]
+    pos, qsl, seq_lens = [], [0], np.zeros(seqs, np.int32)
+    for i, (start, count) in enumerate(chunks):
+        pos += list(range(start, start + count))
+        qsl.append(qsl[-1] + count)
+        seq_lens[i] = start + count
+    pad = tokens - len(pos)
+    pos = np.asarray(pos + [0] * pad, np.int32)
+    qsl += [qsl[-1]] * (seqs + 1 - len(qsl))
+    tables = rng.permutation(np.arange(1, num_blocks))[: seqs * pages]
+    args = (
+        jnp.asarray(
+            rng.integers(0, 2**32, (num_blocks, layout.aux_rows, 128)), jnp.uint32
+        ),
+        jnp.asarray(rng.standard_normal((tokens, D), np.float32), jnp.bfloat16),
+        jnp.asarray(rng.standard_normal((tokens, D), np.float32), jnp.bfloat16),
+        jnp.asarray(rng.standard_normal((K, D), np.float32)),
+        jnp.asarray(pos),
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1).astype(np.int32)),
+        jnp.asarray(qsl, jnp.int32),
+        jnp.asarray([0, 0, len(chunks)], jnp.int32),
+    )
+    compacted = jax.jit(functools.partial(op.glm53_dsa_indexer_write, spec=spec))(*args)
+    with mock.patch.object(op, "max_ring_writes", lambda tokens, *_: tokens):
+        # A fresh callable: jit would reuse the trace of the first one.
+        every_row = jax.jit(functools.partial(op.glm53_dsa_indexer_write, spec=spec))(
+            *args
+        )
+    np.testing.assert_array_equal(np.asarray(compacted), np.asarray(every_row))
+
+
 def test_indexer_core_donates_aux():
     layout = _small_layout()
     spec = Glm53DsaIndexerSpec(layout, H, D, 512, 1024, 4)
@@ -382,7 +428,7 @@ def test_row_sharded_select_matches_unsharded(shards):
     with the unsharded rows. 3 shards do not divide the bucket: every shard
     selects every row."""
     layout = _small_layout(block_size=64, num_spec=0)
-    # `topk_pools=4` sets `dense_len = 19`, so most rows take the sparse path.
+    # `topk_pools=4`: most rows see more pools than they select.
     spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 1)
     rng = np.random.default_rng(3)
     tokens, seqs, pages = 64, 4, 4
@@ -508,8 +554,8 @@ def test_row_shard_pallas_scorer_matches_unsharded(shards):
 
 
 def test_padded_mixed_batch_pallas_scorer_matches_reference():
-    """When `query_start_loc[num_seqs:] == valid_end < tokens` (padded step past
-    `dense_len`, e.g. `[1, 1, 1, 22]` padded to bucket `32`), the Pallas scorer
+    """When `query_start_loc[num_seqs:] == valid_end < tokens` (a padded step,
+    e.g. `[1, 1, 1, 22]` padded to bucket `32`), the Pallas scorer
     `while_loop` must advance past `valid_end` to `tokens` instead of spinning.
     """
     from unittest import mock
@@ -519,7 +565,7 @@ def test_padded_mixed_batch_pallas_scorer_matches_reference():
 
     info = src_tpu_info.get_tpu_info_for_chip(src_tpu_info.ChipVersion.TPU_7X, 1)
     layout = _small_layout(block_size=64, num_spec=0)
-    # `topk_pools=4` sets `dense_len = 19` so `seq_lens >= 72` enters `sparse_rows`.
+    # `topk_pools=4`: rows with `seq_lens >= 72` see more pools than they select.
     spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 1)
     rng = np.random.default_rng(42)
     tokens, seqs, pages = 32, 8, 4

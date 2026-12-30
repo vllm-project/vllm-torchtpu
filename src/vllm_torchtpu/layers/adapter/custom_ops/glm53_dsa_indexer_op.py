@@ -82,11 +82,6 @@ class Glm53DsaIndexerSpec:
     def topk_width(self) -> int:
         return kpool.topk_buffer_width(self.topk_pools * self.kpool, self.kpool)
 
-    @property
-    def dense_len(self) -> int:
-        """Sequences up to this length select every token."""
-        return self.topk_pools * self.kpool + self.kpool - 1
-
     def score_width(self, pages_per_seq: int) -> int:
         """Pool columns scored per row, covered by the block table."""
         pools = -(-self.max_model_len // self.kpool)
@@ -164,8 +159,9 @@ def _step_rows(
 def max_ring_writes(tokens: int, num_seqs: int, layout: Glm53DsaPoolLayout) -> int:
     """Most rows :func:`kpool.ring_write_mask` can keep in one step.
 
-    A request's rows hold consecutive positions, so ``n`` of them touch at most
-    ``n // block_size + 2`` blocks, and a block keeps at most ``ring_size`` rows.
+    Requires what vLLM's batch layout gives: a request's rows hold consecutive
+    positions. ``n`` of them then touch at most ``n // block_size + 2`` blocks,
+    and a block keeps at most ``ring_size`` rows.
     """
     return layout.ring_size * (tokens // layout.block_size + 2 * num_seqs)
 
@@ -341,6 +337,7 @@ def glm53_dsa_indexer_select(
         q_rows = rows_slice(q, row_start, local)
         w_rows = rows_slice(weights, row_start, local)
         if use_kernels:
+            # Equal to the XLA path as XLA:TPU compiles it (excess precision on).
             q8, w = quantize_query_weights(q_rows, w_rows, interpret=scorer_interpret)
         else:
             q8, q_scale = kpool.quantize_query(q_rows)
