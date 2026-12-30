@@ -176,10 +176,10 @@ def armed(monkeypatch):
     return built
 
 
-def _prebuild(layer, renormalize=True):
+def _prebuild(layer, renormalize=True, activation="silu"):
     with patch.object(v3, "ep_mesh_index", return_value=0):
         v3.prebuild_fused_moe_ep(
-            layer, topk=2, renormalize=renormalize, activation="silu"
+            layer, topk=2, renormalize=renormalize, activation=activation
         )
     return getattr(layer, "_tpu_fused_ep_eligible", False)
 
@@ -554,6 +554,55 @@ def test_prefill_context_parallelism_is_refused(armed):
     layer = _layer(slots=4)
     layer.moe_config.moe_parallel_config.pcp_size = 2
     assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+@pytest.mark.parametrize(
+    ("bias", "shape"), [("w13_bias", (4, 512)), ("w2_bias", (4, 128))]
+)
+def test_expert_biases_are_refused(armed, bias, shape):
+    """The bridge passes no expert biases, so a layer with either one is
+    refused rather than armed without it. Without a bias the same layer arms
+    (`test_an_unplaced_layer_is_unchanged`)."""
+    layer = _layer(slots=4)
+    setattr(layer, bias, torch.zeros(shape))
+    assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+@pytest.mark.parametrize(
+    ("attr", "shape", "dtype", "activation"),
+    [
+        ("w2_weight", (5, 256, 128), torch.float8_e4m3fn, "silu"),
+        ("w13_weight", (4, 128, 512), torch.bfloat16, "silu"),
+        ("w2_weight", (4, 256, 128), torch.bfloat16, "silu"),
+        ("w2_weight", (4, 128, 256), torch.float8_e4m3fn, "silu"),
+        (None, None, None, "gelu"),
+        ("w13_weight_scale_inv", (4, 2, 1, 512), torch.float32, "silu"),
+        ("w2_weight_scale_inv", (4, 2, 1, 128), torch.float32, "silu"),
+    ],
+    ids=[
+        "expert_counts",
+        "bf16_w13",
+        "bf16_w2",
+        "w2_shape",
+        "gelu",
+        "block_w1_scale",
+        "block_w2_scale",
+    ],
+)
+def test_weights_the_kernel_cannot_take_are_refused(
+    armed, attr, shape, dtype, activation
+):
+    """Each weight check of `_unsupported_reason` on its own, on a layer
+    that arms unchanged (hidden 128, inter 256, 4 experts per shard): w13
+    and w2 with different expert counts, bf16 in place of float8_e4m3fn
+    weights, a w2 that is not [E, inter, hidden], an activation other than
+    silu, and block-scaled (two-block) w1 and w2 scales."""
+    layer = _layer(slots=4)
+    if attr is not None:
+        setattr(layer, attr, torch.ones(shape).to(dtype))
+    assert not _prebuild(layer, activation=activation)
     assert "local_experts" not in armed
 
 
