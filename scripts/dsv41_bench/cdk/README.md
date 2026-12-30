@@ -38,13 +38,26 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s, 0d80ae8260): 1,484 at x 177.5
-and 1,481 at x 177.0, errors 0.27% and 0.30%; 1,482 for the 28 chips together (1,405 at x 182 with
-1aba2b9301). On one D slice and 12 P ranks (14 chips, 1500 s) expect 1,357 at x 179.2: a short run
-includes more of the cache fill. An exact repeat of a short run moved M tok/$ by 0.1% and x by 1%.
-The errors are empty responses; prefill/decode runs have them and colocated runs do not.
-Before D held both Engram tables in HBM: 1,392 at x 165 on 28 chips. The users fill the prefill hosts'
-420 GiB caches: at 360 GiB the same load gives 1,200.
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; two runs on two trees agree within 0.6%):
+
+| Tree | M tok/$, 28 chips | x | `d0` | `d1` | errors |
+|---|---|---|---|---|---|
+| 8b2e0d4306 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
+| 0d80ae8260 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
+
+The older tree's errors are empty responses: a request read another request's pages, fixed in 8b2e0d4306.
+249d39c7d8 computes the shortest prompt first on P. Its hour run is not measured yet; the A/B is below.
+
+For an A/B use one D slice and 12 P ranks (14 scored chips, 1500 s, ~1 h 45 min):
+
+```bash
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 P_RANKS="0 12" SYS_CHIPS=14 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' \
+  SYS_USERS=1280 SYS_SLOTS=21 AGENTX_SECONDS=1500 bash scripts/dsv41_bench/cdk/pd_run.sh ab
+```
+
+Expect 1,433 at x 173.0 on 249d39c7d8, and 1,363 at x 179.4 without its scheduler. A short run scores
+lower than an hour run because it includes more of the cache fill. Repeats of a short run differ by 0.1% to
+1.2% in M tok/$ and 1% in x. The users fill the prefill hosts' 420 GiB caches: at 360 GiB the same load gives 1,200.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
