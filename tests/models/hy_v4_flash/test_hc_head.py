@@ -20,10 +20,21 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 import torch
+
+from tests.utils.interpret import v6e_off_tpu
 
 HC, DIM, TOKENS = 4, 384, 40
 EPS, HC_EPS = 1e-6, 1e-6
+
+
+@pytest.fixture(autouse=True)
+def _v6e_off_tpu():
+    """Off a TPU, the kernel's `row_spec` asks `pltpu.get_tpu_info()` for a
+    v6e's tiling."""
+    with v6e_off_tpu():
+        yield
 
 
 def _loaded_head(gen):
