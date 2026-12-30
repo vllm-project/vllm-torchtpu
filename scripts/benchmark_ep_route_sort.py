@@ -21,11 +21,14 @@ weights in that order. Two ways give the same array:
 * `sort`    -- `lax.sort((perm, weights), num_keys=1)`, what the layer runs.
 
 A route count is tokens times experts per token (Hy4-Flash: 16), so 16,384
-routes are a step of 1,024 tokens. Each arm runs in a loop inside one
-program; the time per call is the difference of two loop lengths, so the
-launch cost cancels. The script checks that both arms agree.
+routes are a step of 1,024 tokens and 64 a decode step of 4. The layer sorts
+bf16 weights by default and f32 ones under `tpu_moe_topk_weights_float32`.
+Each arm runs in a loop inside one program; the time per call is the
+difference of two loop lengths, so the launch cost cancels. The script
+checks that both arms agree.
 
-Run:  python scripts/benchmark_ep_route_sort.py [--routes 16384 ...]
+Run:  python scripts/benchmark_ep_route_sort.py [--routes 64 16384 ...]
+      [--dtypes bfloat16 float32]
 """
 
 from __future__ import annotations
@@ -77,34 +80,43 @@ def per_call_us(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--routes", nargs="+", type=int, default=[2048, 4096, 16384, 32768]
+        "--routes",
+        nargs="+",
+        type=int,
+        default=[64, 256, 1024, 2048, 4096, 16384, 32768],
+    )
+    parser.add_argument(
+        "--dtypes", nargs="+", default=["bfloat16", "float32"], help="weight dtypes"
     )
     parser.add_argument("--lengths", nargs=2, type=int, default=[100, 300])
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--out", default=None, help="write the results as JSON")
     args = parser.parse_args()
-    print(f"device: {jax.devices()[0].device_kind}")
+    device = jax.devices()[0].device_kind
+    print(f"device: {device}")
     rows = []
-    for routes in args.routes:
-        rng = np.random.default_rng(routes)
-        perm = jnp.asarray(rng.permutation(routes), jnp.int32)
-        weights = jnp.asarray(rng.random(routes), jnp.float32)
-        np.testing.assert_array_equal(
-            np.asarray(sort(perm, weights)), np.asarray(scatter(perm, weights))
-        )
-        row = {"routes": routes}
-        for name, fn in (("scatter", scatter), ("sort", sort)):
-            row[f"{name}_us"] = round(
-                per_call_us(fn, perm, weights, tuple(args.lengths), args.reps), 2
+    for dtype in args.dtypes:
+        for routes in args.routes:
+            rng = np.random.default_rng(routes)
+            perm = jnp.asarray(rng.permutation(routes), jnp.int32)
+            weights = jnp.asarray(rng.random(routes), dtype)
+            np.testing.assert_array_equal(
+                np.asarray(sort(perm, weights)), np.asarray(scatter(perm, weights))
             )
-        rows.append(row)
-        print(
-            f"routes {routes:6d}: scatter {row['scatter_us']:8.2f} us, "
-            f"sort {row['sort_us']:8.2f} us"
-        )
+            row = {"routes": routes, "dtype": dtype}
+            for name, fn in (("scatter", scatter), ("sort", sort)):
+                row[f"{name}_us"] = round(
+                    per_call_us(fn, perm, weights, tuple(args.lengths), args.reps), 2
+                )
+            rows.append(row)
+            print(
+                f"{dtype:8s} routes {routes:6d}: scatter {row['scatter_us']:8.2f} us, "
+                f"sort {row['sort_us']:8.2f} us"
+            )
     if args.out:
+        settings = {"device_kind": device, "lengths": args.lengths, "reps": args.reps}
         with open(args.out, "w") as f:
-            json.dump(rows, f, indent=1)
+            json.dump({"settings": settings, "results": rows}, f, indent=1)
 
 
 if __name__ == "__main__":

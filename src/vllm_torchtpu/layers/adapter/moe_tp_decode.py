@@ -613,6 +613,9 @@ def moe_tp_decode_forward(
         raise NotImplementedError(
             "moe_tp_decode does not support padding_of_rows row selections."
         )
+    if token_padding._extra_padding is not None:
+        # The same: extra padding rows sit anywhere in the step.
+        raise NotImplementedError("moe_tp_decode does not support extra_padding.")
     sw13, ss13, sw2, ss2, bias, rank = (getattr(layer, n) for n in _BUFFERS)
     # The usual path's scoring function; everything after it is the op.
     scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)

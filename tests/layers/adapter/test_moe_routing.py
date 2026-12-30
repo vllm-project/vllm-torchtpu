@@ -327,8 +327,12 @@ def test_select_experts_takes_the_router_topk_module_where_it_selects(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("impl", ["sort", "rowmax"])
-def test_routing_path_compiles_fullgraph(monkeypatch, impl):
-    """No graph break, no Dynamo error, on the path vLLM compiles.
+@pytest.mark.parametrize("bias", [False, True])
+def test_routing_path_compiles_fullgraph(monkeypatch, impl, bias):
+    """No graph break, no Dynamo error, on the path vLLM compiles. With a
+    score-correction bias, rowmax runs the values kernel
+    (`moe_router_topk_values`): the weights are the unbiased sigmoid scores
+    at the ids the biased scores choose.
 
     The tensors have to be on device: torch_tpu owns the default compile
     backend, so CPU inputs abort the compile before the router is reached.
@@ -336,9 +340,15 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
     torch = pytest.importorskip("torch")
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
-    layer = _routing_layer()
+    correction = torch.randn(512) / 4 if bias else None
+    scoring = "sigmoid" if bias else "softmax"
+    layer = _routing_layer(
+        scoring_func=scoring,
+        e_score_correction_bias=None if correction is None else correction.to("tpu"),
+    )
     hidden = torch.randn(16, 8, dtype=torch.bfloat16).to("tpu")
-    logits = torch.randn(16, 512).to("tpu")
+    logits_cpu = torch.randn(16, 512)
+    logits = logits_cpu.to("tpu")
 
     def run(h, r):
         return moe_routing.select_experts(
@@ -346,7 +356,7 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
             router_logits=r,
             topk=10,
             renormalize=True,
-            scoring_fn="softmax",
+            scoring_fn=scoring,
             layer=layer,
         )
 
@@ -359,6 +369,16 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
     got_w, got_i = compiled(hidden, logits)
     ref_w, ref_i = run(hidden, logits)
     assert torch.equal(got_w, ref_w) and torch.equal(got_i, ref_i)
+    if correction is not None:
+        scores = logits_cpu.sigmoid()
+        _, want_i = torch.topk(scores + correction, 10, dim=-1)
+        ids = got_i.cpu().long()
+        assert torch.equal(ids, want_i)
+        want_w = scores.gather(1, ids)
+        want_w = want_w / want_w.sum(-1, keepdim=True)
+        # Within one step of the weights' dtype (bf16 on a TPU).
+        eps = torch.finfo(got_w.dtype).eps
+        torch.testing.assert_close(got_w.cpu().float(), want_w, rtol=eps, atol=1e-6)
 
 
 @pytest.mark.parametrize(
