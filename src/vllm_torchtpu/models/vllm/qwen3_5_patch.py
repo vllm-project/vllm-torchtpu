@@ -502,7 +502,7 @@ def _overlap_forward(
             and w_down_raw is not None
             and w_down_scale is not None
             and w_down_raw.dtype == torch.float8_e4m3fn
-            and w_down_scale.ndim == 1
+            and w_down_scale.shape == (h.shape[1],)
             and shared_act.ndim == 2
             and (sg_tok is None or (sg_tok.ndim == 2 and sg_tok.shape[1] == 1))
         )

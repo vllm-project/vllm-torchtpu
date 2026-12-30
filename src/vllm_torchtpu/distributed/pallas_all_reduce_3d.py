@@ -41,6 +41,7 @@ from vllm_torchtpu.distributed.pallas_reduce_scatter_3d import (
     build_rs3d_dispatch_plan,
     make_rs3d_plan,
 )
+from vllm_torchtpu.math_utils import largest_divisor
 
 _COLLECTIVE_ID = 23
 _VMEM_LIMIT_BYTES = 96 * 1024 * 1024
@@ -199,8 +200,8 @@ def pallas_3d_all_reduce_jax(
     recv_mib = 3 * 2 * rd * mg * mb_rows * h * out_dtype.itemsize / (1024**2)
     if work_mib + recv_mib + x_mib > 94.0:
         return jax.lax.psum(x, axis_name=axis_name)
-    h_tile = min(h, 1024 if mb_rows >= 32 else 2048)
-    assert h % h_tile == 0, f"h={h} not divisible by h_tile={h_tile}"
+    h_cap = 1024 if mb_rows >= 32 else 2048
+    h_tile = 128 * largest_divisor(h // 128, h_cap // 128)
 
     rank_of_pos_np, _ = build_color_perm_tables(plan, active_orders)
     load_runs = tuple(build_load_runs(rank_of_pos_np[c]) for c in range(num_colors))

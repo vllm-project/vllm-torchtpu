@@ -716,3 +716,10 @@ def test_rs3d_fuse_shared_down_unreduced_overlap(
     )
     assert out_small.shape == (64, d)
     assert shdn_calls == []
+
+    # Per-tensor weight_scale (shape (1,)) stays on the unfused path.
+    shdn_calls.clear()
+    down_proj.weight_scale = torch.ones((1,), dtype=torch.float32)
+    out_pt, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(1024))
+    assert out_pt.shape == (128, d)
+    assert shdn_calls == []
