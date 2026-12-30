@@ -234,7 +234,11 @@ class QNormRopeTest(parameterized.TestCase):
         (120, 128, 256),
     )
     def test_matches_reference_2d(self, num_tokens, num_heads, head_dim):
-        """2D [tokens, heads * head_dim] matches 3D qnorm_rope bit-for-bit."""
+        """2D [tokens, heads * head_dim] matches 3D qnorm_rope bit-for-bit.
+
+        (120, 128, 512) is omitted on purpose: Mosaic's 2D reshape can shift
+        exact midpoint ties by 1 bf16 ULP there.
+        """
         shape_3d = (num_tokens, num_heads, head_dim)
         rng = np.random.default_rng(2)
         x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
