@@ -34,7 +34,7 @@ returns exact rank order with zero copy and zero transpose.
 """
 
 import itertools
-import logging
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -44,7 +44,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-logger = logging.getLogger(__name__)
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 SUPPORTED_PALLAS_AG3D_SIZES = (8, 16, 32)
 SUPPORTED_AG_MODES = ("default", "pallas_3d")
@@ -205,15 +207,14 @@ def make_ag3d_plan(
     )
 
 
-def compute_row_splits(
+def _compute_split_units(
     m_loc: int,
     weights: Sequence[int],
     *,
     row_unit: int,
-) -> tuple[tuple[int, int], ...]:
-    """Split ``m_loc`` rows into contiguous ``row_unit``-aligned slices."""
+) -> list[int]:
     if m_loc <= 0 or m_loc % row_unit != 0:
-        return ()
+        return []
     total_units = m_loc // row_unit
     w_sum = sum(weights)
     raw = [total_units * w / w_sum for w in weights]
@@ -222,6 +223,17 @@ def compute_row_splits(
     order = sorted(range(len(weights)), key=lambda i: raw[i] - units[i], reverse=True)
     for idx in order[:rem]:
         units[idx] += 1
+    return units
+
+
+def compute_row_splits(
+    m_loc: int,
+    weights: Sequence[int],
+    *,
+    row_unit: int,
+) -> tuple[tuple[int, int], ...]:
+    """Split ``m_loc`` rows into contiguous ``row_unit``-aligned slices."""
+    units = _compute_split_units(m_loc, weights, row_unit=row_unit)
     splits: list[tuple[int, int]] = []
     start = 0
     for u in units:
@@ -230,6 +242,27 @@ def compute_row_splits(
             splits.append((start, width))
             start += width
     return tuple(splits)
+
+
+def assign_row_splits(
+    m_loc: int,
+    weights: Sequence[int],
+    orders: Sequence[tuple[int, int, int]],
+    *,
+    row_unit: int,
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int, int], ...]]:
+    """Split ``m_loc`` rows and pair each non-empty slice with its original order."""
+    units = _compute_split_units(m_loc, weights, row_unit=row_unit)
+    splits: list[tuple[int, int]] = []
+    active_orders: list[tuple[int, int, int]] = []
+    start = 0
+    for u, axis_order in zip(units, orders):
+        if u > 0:
+            width = u * row_unit
+            splits.append((start, width))
+            active_orders.append(axis_order)
+            start += width
+    return tuple(splits), tuple(active_orders)
 
 
 def compute_link_loads(
@@ -404,14 +437,26 @@ def build_ag3d_slot_perm_tables(
     return rank_of_pos, pos_of_rank
 
 
+def _disable_sem_checks() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_PALLAS_3D_DISABLE_SEM_CHECKS)
+
+
 def _select_row_unit(
     m_loc: int,
     itemsize: int,
     extents: tuple[int, int, int] = (2, 2, 2),
     override: int = 0,
 ) -> int | None:
-    if override > 0 and m_loc % override == 0:
-        return override
+    if override > 0:
+        if m_loc % override == 0:
+            return override
+        logger.warning_once(
+            "TPU_PALLAS_AG3D_ROW_UNIT=%d does not divide m_loc=%d; ignoring override.",
+            override,
+            m_loc,
+        )
     # TPU i8 layout uses 64-row major tiles ((64, 128)(4, 1)); Mosaic rejects
     # DMA slices whose row offset or width is not 64-aligned when >= 64 (or
     # non-divisor of 64 such as 48/96). TPU bf16 HBM/VMEM packed tiles are
@@ -665,6 +710,13 @@ def pallas_3d_all_gather_jax(
     plan = _resolve_effective_ag3d_plan(plan, use_16ch_3c=use_16ch_3c)
     if use_wave_ack:
         if k % 128 != 0:
+            logger.warning_once(
+                "pallas_3d AG wave_ack falling back to jax.lax.all_gather: "
+                "k=%d not divisible by 128 (m_loc=%d, dtype=%s).",
+                k,
+                m_loc,
+                x.dtype,
+            )
             return jax.lax.all_gather(x, axis_name=axis_name, axis=0, tiled=True)
         res_wack = _pallas_3d_ag_wave_ack(
             x,
@@ -681,13 +733,36 @@ def pallas_3d_all_gather_jax(
             interpret=interpret,
         )
         if res_wack is None:
+            logger.warning_once(
+                "pallas_3d AG wave_ack falling back to jax.lax.all_gather "
+                "for m_loc=%d, k=%d, dtype=%s.",
+                m_loc,
+                k,
+                x.dtype,
+            )
             return jax.lax.all_gather(x, axis_name=axis_name, axis=0, tiled=True)
         return res_wack
     row_unit = _select_row_unit(m_loc, x.dtype.itemsize, plan.extents, ru_ovr)
     if row_unit is None or k % 128 != 0:
+        logger.warning_once(
+            "pallas_3d AG falling back to jax.lax.all_gather: "
+            "row_unit=%s, m_loc=%d, k=%d, dtype=%s.",
+            row_unit,
+            m_loc,
+            k,
+            x.dtype,
+        )
         return jax.lax.all_gather(x, axis_name=axis_name, axis=0, tiled=True)
-    splits = compute_row_splits(m_loc, plan.weights, row_unit=row_unit)
+    splits, active_orders = assign_row_splits(
+        m_loc, plan.weights, plan.orders, row_unit=row_unit
+    )
     if not splits:
+        logger.warning_once(
+            "pallas_3d AG falling back to jax.lax.all_gather: "
+            "no row splits for m_loc=%d, row_unit=%d.",
+            m_loc,
+            row_unit,
+        )
         return jax.lax.all_gather(x, axis_name=axis_name, axis=0, tiled=True)
     if x.dtype.itemsize == 1 and any(
         (r_start % 64 != 0)
@@ -695,11 +770,16 @@ def pallas_3d_all_gather_jax(
         or (r_width < 64 and 64 % r_width != 0)
         for r_start, r_width in splits
     ):
+        logger.warning_once(
+            "pallas_3d AG falling back to jax.lax.all_gather: "
+            "int8 splits %s not 64-aligned (m_loc=%d).",
+            splits,
+            m_loc,
+        )
         return jax.lax.all_gather(x, axis_name=axis_name, axis=0, tiled=True)
 
     n = plan.num_devices
     extents = plan.extents
-    active_orders = plan.orders[: len(splits)]
     if nmb_ovr <= 0 and use_16ch_3c and sorted(extents) == [2, 2, 4]:
         num_mb = 3
     else:
@@ -1012,6 +1092,7 @@ def pallas_3d_all_gather_jax(
             collective_id=dc_cid,
             has_side_effects=True,
             skip_device_barrier=True,
+            disable_semaphore_checks=_disable_sem_checks(),
         ),
         interpret=interpret,
         name=f"pallas_3d_ag_n{n}",
@@ -1043,8 +1124,18 @@ def _select_ag3d_wave_ack_params(
     double_buf: bool = False,
     direct_vmem: bool = False,
     allow_mb128: bool = False,
-) -> tuple[int, int, float, tuple[tuple[int, int], ...], bool] | None:
-    """Pick ``(mb_rows, max_group, total_mib, splits, eff_db)`` within ``<= 96 MiB``.
+) -> (
+    tuple[
+        int,
+        int,
+        float,
+        tuple[tuple[int, int], ...],
+        tuple[tuple[int, int, int], ...],
+        bool,
+    ]
+    | None
+):
+    """Pick wave-ack params ``(mb, max_group, mib, splits, orders, eff_db)``.
 
     When ``ring_depth == 1`` and ``not double_buf`` (WAVE_ACK v1 default),
     preserves exact mb-first selection. With v2 (``ring_depth > 1`` or
@@ -1070,7 +1161,9 @@ def _select_ag3d_wave_ack_params(
         for mb in mb_cands:
             if m_loc <= 0 or m_loc % mb != 0:
                 continue
-            splits = compute_row_splits(m_loc, plan.weights, row_unit=mb)
+            splits, active_orders = assign_row_splits(
+                m_loc, plan.weights, plan.orders, row_unit=mb
+            )
             if not splits:
                 continue
             if itemsize == 1 and any(r0 % 64 != 0 or rw % 64 != 0 for r0, rw in splits):
@@ -1079,7 +1172,6 @@ def _select_ag3d_wave_ack_params(
             if allow_mb128 and mb == 128 and nc < len(plan.orders):
                 # Never trade color count (e.g. 32ch 4c -> 2c) for larger mb.
                 continue
-            active_orders = plan.orders[:nc]
             max_span = max(
                 plan.extents[o[0]] * plan.extents[o[1]] for o in active_orders
             )
@@ -1088,7 +1180,7 @@ def _select_ag3d_wave_ack_params(
             if work_mib > _AG3D_WAVE_ACK_VMEM_SOFT_LIMIT_MIB:
                 continue
             if direct_vmem:
-                return mb, max_span, work_mib, splits, db
+                return mb, max_span, work_mib, splits, active_orders, db
             for g in (8, 4, 2, 1):
                 if g > max_span and g != 1:
                     continue
@@ -1097,7 +1189,7 @@ def _select_ag3d_wave_ack_params(
                 recv_mib = 3 * 2 * rd * g * mb * k * itemsize / (1024 * 1024)
                 total_mib = work_mib + recv_mib
                 if total_mib <= _AG3D_WAVE_ACK_VMEM_SOFT_LIMIT_MIB:
-                    return mb, g, total_mib, splits, db
+                    return mb, g, total_mib, splits, active_orders, db
         return None
 
     if direct_vmem:
@@ -1287,7 +1379,16 @@ def _pallas_3d_ag_wave_ack(
     m_loc, k = x.shape
     n = plan.num_devices
     extents = plan.extents
-    ring_depth = max(1, min(2, int(ring_depth)))
+    ring_depth = int(ring_depth)
+    if ring_depth not in (1, 2):
+        raise ValueError(
+            f"TPU_PALLAS_AG3D_WAVE_ACK_RD must be 1 or 2, got {ring_depth}."
+        )
+    if neighbor_sync and not direct_vmem:
+        logger.warning_once(
+            "TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC=1 requires "
+            "TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM=1; ignoring."
+        )
     use_neighbor_sync = bool(neighbor_sync and direct_vmem)
     sel = _select_ag3d_wave_ack_params(
         plan,
@@ -1300,10 +1401,15 @@ def _pallas_3d_ag_wave_ack(
         allow_mb128=allow_mb128,
     )
     if sel is None:
+        logger.warning_once(
+            "pallas_3d AG wave_ack could not fit VMEM for m_loc=%d, k=%d, dtype=%s.",
+            m_loc,
+            k,
+            x.dtype,
+        )
         return None
-    mb_rows, max_group, total_vmem_mib, splits, eff_db = sel
+    mb_rows, max_group, total_vmem_mib, splits, active_orders, eff_db = sel
     num_colors = len(splits)
-    active_orders = plan.orders[:num_colors]
     vmem_limit_bytes = (
         _AG3D_VMEM_EXPANDED_LIMIT_BYTES
         if total_vmem_mib > 88.0
@@ -1345,10 +1451,16 @@ def _pallas_3d_ag_wave_ack(
             allow_mb128=allow_mb128,
         )
         if sel_nodb is None:
+            logger.warning_once(
+                "pallas_3d AG wave_ack non-DB fallback could not fit VMEM for "
+                "m_loc=%d, k=%d, dtype=%s.",
+                m_loc,
+                k,
+                x.dtype,
+            )
             return None
-        mb_rows, max_group, total_vmem_mib, splits, _ = sel_nodb
+        mb_rows, max_group, total_vmem_mib, splits, active_orders, _ = sel_nodb
         num_colors = len(splits)
-        active_orders = plan.orders[:num_colors]
         vmem_limit_bytes = (
             _AG3D_VMEM_EXPANDED_LIMIT_BYTES
             if total_vmem_mib > 88.0
@@ -1888,6 +2000,15 @@ def _pallas_3d_ag_work_vmem(
         n * slot_meta[s][2] * k * x.dtype.itemsize for s in non_id_slots
     ) / (1024 * 1024)
     if work_vmem_mib > _AG3D_VMEM_SOFT_LIMIT_MIB:
+        logger.warning_once(
+            "pallas_3d AG work_vmem requires %.1f MiB > %.1f MiB limit for "
+            "m_loc=%d, k=%d, dtype=%s; falling back to direct_coalesced.",
+            work_vmem_mib,
+            _AG3D_VMEM_SOFT_LIMIT_MIB,
+            m_loc,
+            k,
+            x.dtype,
+        )
         return None
     vmem_limit_bytes = _select_ag3d_vmem_limit_bytes(work_vmem_mib)
     slot_buf_idx = {s: idx for idx, s in enumerate(non_id_slots)}
@@ -2120,6 +2241,7 @@ def _pallas_3d_ag_work_vmem(
             collective_id=wv_cid,
             has_side_effects=True,
             skip_device_barrier=True,
+            disable_semaphore_checks=_disable_sem_checks(),
             vmem_limit_bytes=vmem_limit_bytes,
         ),
         interpret=interpret,
@@ -2378,6 +2500,7 @@ def _pallas_3d_ag_work_hbm(
             collective_id=wh_cid,
             has_side_effects=True,
             skip_device_barrier=True,
+            disable_semaphore_checks=_disable_sem_checks(),
         ),
         interpret=interpret,
         name=f"pallas_3d_ag_n{n}",
@@ -2432,72 +2555,68 @@ def resolve_mesh_device_coords(
     dev_ids = [getattr(d, "id", None) for d in raw_devices]
     int_ids = [int(i) for i in dev_ids if i is not None]
     if len(int_ids) != n:
-        logger.warning(
-            "TPU_PALLAS_3D_REAL_COORDS=1 but mesh devices lack `.id`; "
-            "falling back to canonical coords."
+        raise RuntimeError(
+            f"TPU_PALLAS_3D_REAL_COORDS=1 requires mesh devices with `.id` "
+            f"(got {len(int_ids)}/{n})."
         )
-        return [None] * n, "fallback_none"
 
-    # 1) Local PJRT client attribute lookup (zero collective, deadlock-free).
-    gda_err: str | None = None
-    try:
-        from torch_tpu._internal.distributed import tpu_distributed
-
-        gda_fn = getattr(tpu_distributed, "global_device_attributes", None)
-        if callable(gda_fn):
-            attrs = gda_fn()
-            by_id = {
-                int(a.id): tuple(int(v) for v in a.coords)
-                for a in attrs
-                if getattr(a, "coords", None) and len(a.coords) == 3
-            }
-            if all(i in by_id for i in int_ids):
-                return [by_id[i] for i in int_ids], "global_device_attributes"
-            missing = [i for i in int_ids if i not in by_id]
-            gda_err = f"missing ids {missing[:8]} (got {len(by_id)} attrs)"
-        else:
-            gda_err = "global_device_attributes unavailable"
-    except Exception as exc:  # noqa: BLE001
-        gda_err = repr(exc)
-
-    # 2) Fallback: coordinates gathered collectively once inside build_ep_mesh.
-    ep_err: str | None = None
-    try:
-        from vllm_torchtpu.distributed.ep_mesh import get_gathered_device_coords
-
-        by_id = get_gathered_device_coords()
-        if by_id and all(i in by_id for i in int_ids):
-            return [by_id[i] for i in int_ids], "ep_mesh_gathered"
-        missing = [i for i in int_ids if i not in by_id]
-        ep_err = f"missing ids {missing[:8]} (cached {len(by_id)})"
-    except Exception as exc:  # noqa: BLE001
-        ep_err = repr(exc)
-
-    logger.warning(
-        "TPU_PALLAS_3D_REAL_COORDS=1 failed to resolve 3D coords for %d "
-        "devices (gda=%s; ep_mesh=%s); falling back to canonical coords.",
-        n,
-        gda_err,
-        ep_err,
+    from vllm_torchtpu.distributed.ep_mesh import (
+        get_gathered_device_coords,
+        lookup_global_device_coords,
     )
-    return [None] * n, "fallback_none"
+
+    by_id = get_gathered_device_coords()
+    if by_id and all(i in by_id for i in int_ids):
+        return [by_id[i] for i in int_ids], "ep_mesh_gathered"
+
+    resolved_by_id = lookup_global_device_coords(int_ids)
+    return [resolved_by_id[i] for i in int_ids], "global_device_attributes"
 
 
-_OP_CACHE: dict[tuple[Any, str], Any] = {}
+_OP_CACHE: dict[tuple[Any, str, AG3DPlan], Any] = {}
 
 
 def build_pallas_3d_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     """Build (and cache) a ``pallas.jax_op`` wrapping open-line 3D AG."""
+    from vllm_torchtpu.distributed.hier_reduce_scatter import agreed_refusal_reason
+
     n = None if mesh is None else mesh.shape.get(axis_name)
+    plan: AG3DPlan | None = None
+    coords: list[tuple[int, ...] | None] = []
+    coords_src = ""
+    reason = ""
+    refusal_reason: str | None = None
+
     if n not in SUPPORTED_PALLAS_AG3D_SIZES:
-        return None
-    raw = getattr(mesh, "devices", ())
-    raw_devices = list(raw.flat) if hasattr(raw, "flat") else list(raw)
-    if len(raw_devices) == n:
-        coords, coords_src = resolve_mesh_device_coords(raw_devices)
+        refusal_reason = f"pallas_3d AG unsupported size {n}"
     else:
-        coords, coords_src = [None] * n, "size_mismatch"
-    plan, reason = make_ag3d_plan(coords)
+        raw = getattr(mesh, "devices", ())
+        raw_devices = list(raw.flat) if hasattr(raw, "flat") else list(raw)
+        if len(raw_devices) == n:
+            coords, coords_src = resolve_mesh_device_coords(raw_devices)
+        else:
+            coords = [None] * n
+            coords_src = "size_mismatch"
+        plan, reason = make_ag3d_plan(coords)
+        if plan is None:
+            refusal_reason = reason
+
+    agreed = agreed_refusal_reason(refusal_reason)
+    if agreed is not None or plan is None:
+        if n in SUPPORTED_PALLAS_AG3D_SIZES:
+            logger.warning(
+                "pallas_3d AG topology/rank check failed for TP=EP=%s (%s); "
+                "returning None for stock all-gather fallback.",
+                n,
+                agreed or reason,
+            )
+        return None
+
+    key = (mesh, axis_name, plan)
+    cached = _OP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     logger.info(
         "pallas_3d AG plan | n=%d | coords_src=%s | summary=%s | coords=%s",
         n,
@@ -2505,18 +2624,6 @@ def build_pallas_3d_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
         reason,
         coords,
     )
-    if plan is None:
-        logger.warning(
-            "pallas_3d AG topology check failed for TP=EP=%d (%s); "
-            "returning None for stock all-gather fallback.",
-            n,
-            reason,
-        )
-        return None
-    key = (mesh, axis_name)
-    cached = _OP_CACHE.get(key)
-    if cached is not None:
-        return cached
     from torch.tpu import pallas
 
     spec = P(axis_name, None)
@@ -2531,8 +2638,9 @@ def build_pallas_3d_all_gather_op(mesh: Any, axis_name: str) -> Any | None:
     def fn(x: jax.Array) -> jax.Array:
         return sharded_ag(x)
 
+    plan_tag = zlib.crc32(plan.summary.encode("utf-8")) & 0xFFFF
     op = pallas.jax_op(
-        f"pallas::subgroup_all_gather_3d_tp{n}",
+        f"pallas::subgroup_all_gather_3d_tp{n}_{plan_tag:04x}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,),

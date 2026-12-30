@@ -200,3 +200,104 @@ def test_tp_all_gather_dim0_routing(monkeypatch: pytest.MonkeyPatch) -> None:
         ("stock", (32, 8192)),
         ("stock", (512, 8192)),
     ]
+
+
+def test_maybe_subgroup_all_gather_dim0_torch_compile_dynamic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under dynamic torch.compile, keep token guards symbolic and skip aux."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    called_shapes: list[tuple[int, ...]] = []
+
+    def _fake_op(x: torch.Tensor) -> torch.Tensor:
+        called_shapes.append(tuple(x.shape))
+        return x.repeat(16, 1)
+
+    group = SimpleNamespace(
+        world_size=16,
+        all_gather=lambda x, dim=0: x.repeat(16, 1),
+    )
+    sag.set_subgroup_ag_op(
+        _fake_op,
+        factor=16,
+        min_local_tokens=64,
+        min_gathered_bytes=16 * 1024 * 1024,
+    )
+    try:
+        # 1) Auxiliary compile (can_branch_on_token_count=False) must not
+        # concretize x.numel() or route to _subgroup_ag_op.
+        monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
+        compiled_aux = torch.compile(
+            lambda x: sag.tp_all_gather_dim0(x, group),
+            backend="eager",
+            dynamic=True,
+            fullgraph=True,
+        )
+        out_aux = compiled_aux(torch.zeros((512, 8192), dtype=torch.bfloat16))
+        assert out_aux.shape == (16 * 512, 8192)
+        assert called_shapes == []
+
+        # 2) Main model compile (can_branch_on_token_count=True) compiles once
+        # with symbolic token guards and handles multiple token counts.
+        monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+        compiled_main = torch.compile(
+            lambda x: sag.tp_all_gather_dim0(x, group),
+            backend="eager",
+            dynamic=True,
+            fullgraph=True,
+        )
+        out_big = compiled_main(torch.zeros((512, 8192), dtype=torch.bfloat16))
+        out_big2 = compiled_main(torch.zeros((640, 8192), dtype=torch.bfloat16))
+        out_small = compiled_main(torch.zeros((32, 8192), dtype=torch.bfloat16))
+        assert out_big.shape == (16 * 512, 8192)
+        assert out_big2.shape == (16 * 640, 8192)
+        assert out_small.shape == (16 * 32, 8192)
+        assert called_shapes == [(512, 8192), (640, 8192)]
+    finally:
+        sag.set_subgroup_ag_op(None)
+
+
+def test_build_subgroup_all_gather_op_cache_and_rank_agreement(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    devs = _require_cpu_16(request)
+    if devs is None:
+        return
+    from torch.tpu import pallas
+
+    from vllm_torchtpu.distributed import hier_reduce_scatter as hrs
+    from vllm_torchtpu.distributed import pallas_all_gather_3d as pag
+
+    monkeypatch.setattr(sag, "_OP_CACHE", {})
+    created: list[str] = []
+
+    def _fake_jax_op(name, fn, **kwargs):
+        obj = type(
+            "FakeOp", (), {"name": name, "register_fake": lambda self, f: None}
+        )()
+        created.append(name)
+        return obj
+
+    monkeypatch.setattr(pallas, "jax_op", _fake_jax_op)
+    mesh = Mesh(np.array(devs), ("ep",))
+    coords_a = [_c16(i) for i in range(16)]
+    order_b = [4, 6, 5, 7, 12, 14, 13, 15, 0, 2, 1, 3, 8, 10, 9, 11]
+    coords_b = [_c16(i) for i in order_b]
+
+    monkeypatch.setattr(
+        pag, "resolve_mesh_device_coords", lambda _d: (coords_a, "stub_a")
+    )
+    op1 = sag.build_subgroup_all_gather_op(mesh, "ep")
+    assert op1 is sag.build_subgroup_all_gather_op(mesh, "ep")
+    assert len(created) == 1
+
+    monkeypatch.setattr(
+        pag, "resolve_mesh_device_coords", lambda _d: (coords_b, "stub_b")
+    )
+    op2 = sag.build_subgroup_all_gather_op(mesh, "ep")
+    assert op2 is not op1
+    assert len(created) == 2
+
+    monkeypatch.setattr(hrs, "agreed_refusal_reason", lambda _r: "ranks disagree")
+    assert sag.build_subgroup_all_gather_op(mesh, "ep") is None

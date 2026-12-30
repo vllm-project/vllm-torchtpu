@@ -16,15 +16,19 @@
 import os
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import export
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import ep_mesh
 from vllm_torchtpu.distributed import pallas_all_gather_3d as pag
 
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
@@ -41,14 +45,14 @@ def _spawn_cpu_pytest(n: int, target: str) -> subprocess.CompletedProcess[str]:
         os.environ,
         JAX_PLATFORMS="cpu",
         XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={n}"]),
-        _VLLM_CPU_CHILD="1",
+        _VLLM_CPU_CHILD=str(n),
     )
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "--tb=short", target],
         env=env,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=300,
     )
 
 
@@ -58,8 +62,13 @@ def _require_cpu_devices(
     devs = jax.devices("cpu")
     if len(devs) == n:
         return devs
-    if os.environ.get("_VLLM_CPU_CHILD") == "1":
-        return None
+    child_target = os.environ.get("_VLLM_CPU_CHILD")
+    if child_target is not None:
+        if child_target == str(n):
+            raise RuntimeError(
+                f"Expected {n} CPU devices in child process, got {len(devs)}"
+            )
+        pytest.skip(f"Child targeted {child_target} CPU devices; test requires {n}")
     if request.config.option.keyword or len(request.session.items) <= 4:
         proc = _spawn_cpu_pytest(n, f"{__file__}::{request.node.name}")
     else:
@@ -81,9 +90,11 @@ def _simulate_event_schedule(
 ) -> tuple[np.ndarray, float]:
     """Bit-exact numpy simulator mirroring _kernel's exact event schedule."""
     n, m_loc, k = x_by_rank.shape
-    splits = pag.compute_row_splits(m_loc, plan.weights, row_unit=row_unit)
+    splits, active_orders = pag.assign_row_splits(
+        m_loc, plan.weights, plan.orders, row_unit=row_unit
+    )
     events, num_slots, wall = pag.build_ag3d_schedule(
-        plan.extents, plan.orders[: len(splits)], splits, row_unit=row_unit
+        plan.extents, active_orders, splits, row_unit=row_unit
     )
     out = np.zeros((n, n, m_loc, k), dtype=x_by_rank.dtype)
     for me in range(n):
@@ -679,3 +690,265 @@ def test_ag3d_bf16_unaligned_m_loc_falls_back_to_all_gather(
     )
     assert exp.out_avals[0].shape == (32 * 32 * m_loc, 8192)
     assert "pallas_3d_ag_wave_ack" not in exp.mlir_module()
+
+
+@pytest.mark.parametrize(
+    "n,extents,m_loc,expected_peak_units",
+    [
+        (16, (2, 2, 4), 192, 17),
+        (32, (2, 4, 4), 192, 39),
+    ],
+)
+def test_assign_row_splits_preserves_color_orders_when_weight_drops(
+    n: int,
+    extents: tuple[int, int, int],
+    m_loc: int,
+    expected_peak_units: int,
+) -> None:
+    """Dropping zero-unit color 1 must keep original orders (0, 2, 3)."""
+    plan, _ = pag.make_ag3d_plan(_coords(n, extents))
+    assert plan is not None
+    splits, active_orders = pag.assign_row_splits(
+        m_loc, plan.weights, plan.orders, row_unit=64
+    )
+    assert len(splits) == 3
+    assert active_orders == (plan.orders[0], plan.orders[2], plan.orders[3])
+    loads = pag.compute_link_loads(plan.extents, active_orders, splits)
+    assert max(loads) == expected_peak_units * 64
+
+
+@pytest.mark.parametrize(
+    "path_kwargs",
+    [
+        pytest.param({}, id="direct"),
+        pytest.param({"work_vmem_override": True}, id="work_vmem"),
+        pytest.param({"wave_ack_override": True}, id="wave_ack"),
+        pytest.param(
+            {
+                "wave_ack_override": True,
+                "wave_ack_direct_vmem_override": True,
+                "wave_ack_neighbor_sync_override": True,
+            },
+            id="wave_ack_direct_vmem",
+        ),
+    ],
+)
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.int8])
+def test_pallas_3d_all_gather_interpret_matches_lax(
+    path_kwargs: dict[str, object],
+    dtype: jnp.dtype,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Execute each VMEM/direct 3D AG kernel body via Pallas CPU interpreter.
+
+    Note: ``work_hbm`` allocates ``pltpu.HBM`` scratch buffers, which JAX's
+    CPU ``interpret_pallas_call`` does not support (``assert is_input ^
+    is_output``); ``work_hbm`` is covered by ``tpu_export`` and permutation tests.
+    """
+    devs = _require_cpu_devices(8, request)
+    if devs is None:
+        return
+    plan, _ = pag.make_ag3d_plan(_coords(8, (2, 2, 2)))
+    assert plan is not None
+    mesh = Mesh(np.array(devs), ("ep",))
+    rng = np.random.default_rng(42)
+    m_loc, k = 192, 128
+    if dtype == jnp.int8:
+        raw = rng.integers(-64, 64, size=(8 * m_loc, k), dtype=np.int8)
+    else:
+        raw = rng.normal(size=(8 * m_loc, k)).astype(np.float32)
+    x = jnp.asarray(raw, dtype=dtype)
+    ref = np.asarray(
+        jax.jit(
+            jax.shard_map(
+                lambda t: jax.lax.all_gather(t, "ep", axis=0, tiled=True),
+                mesh=mesh,
+                in_specs=(P("ep", None),),
+                out_specs=P("ep", None),
+                check_vma=False,
+            )
+        )(x)
+    )
+    got = np.asarray(
+        jax.jit(
+            jax.shard_map(
+                lambda t: pag.pallas_3d_all_gather_jax(
+                    t,
+                    "ep",
+                    plan,
+                    interpret=pltpu.InterpretParams(),
+                    **path_kwargs,
+                ),
+                mesh=mesh,
+                in_specs=(P("ep", None),),
+                out_specs=P("ep", None),
+                check_vma=False,
+            )
+        )(x)
+    )
+    assert np.array_equal(got, ref)
+
+
+@pytest.mark.parametrize(
+    "n,extents",
+    [(8, (2, 2, 2)), (16, (2, 2, 4)), (32, (2, 4, 4))],
+)
+@pytest.mark.parametrize("ring_depth,max_group", [(1, 8), (2, 4)])
+def test_build_ag3d_wave_dispatch_plan_causal_and_bounded(
+    n: int,
+    extents: tuple[int, int, int],
+    ring_depth: int,
+    max_group: int,
+) -> None:
+    plan, _ = pag.make_ag3d_plan(_coords(n, extents))
+    assert plan is not None
+    actions = pag.build_ag3d_wave_dispatch_plan(
+        extents, plan.orders, ring_depth=ring_depth, max_group=max_group
+    )
+    inflight: dict[tuple[int, int, int, int], tuple[int, int, int]] = {}
+    axis_inflight = [0, 0, 0]
+    color_phase_done = [set() for _ in plan.orders]
+    completed = []
+    for kind, op in actions:
+        assert 0 <= op.buf < ring_depth
+        assert 1 <= op.g_size <= max_group
+        key = (op.color, op.phase, op.step, op.g_off)
+        if kind == "start":
+            assert key not in inflight
+            if op.phase > 0:
+                prev_d = plan.orders[op.color][op.phase - 1]
+                assert len(color_phase_done[op.color]) >= op.phase or (
+                    extents[prev_d] == 1
+                )
+            axis_inflight[op.axis] += 1
+            assert axis_inflight[op.axis] <= ring_depth
+            inflight[key] = (op.axis, op.buf, op.g_size)
+        else:
+            assert kind == "drain"
+            assert key in inflight
+            del inflight[key]
+            axis_inflight[op.axis] -= 1
+            color_phase_done[op.color].add((op.phase, op.step, op.g_off))
+            completed.append(key)
+    assert not inflight
+    assert axis_inflight == [0, 0, 0]
+    assert len(completed) == len(set(completed)) > 0
+
+
+def test_resolve_mesh_device_coords_real_coords_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Dev:
+        def __init__(self, dev_id: int | None):
+            if dev_id is not None:
+                self.id = dev_id
+
+    monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "0")
+    coords, src = pag.resolve_mesh_device_coords([_Dev(0), _Dev(1)])
+    assert coords == [None, None]
+    assert src == "disabled_no_coords"
+
+    monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "1")
+    monkeypatch.setattr(
+        ep_mesh, "_GATHERED_DEVICE_COORDS", {0: (0, 0, 0), 1: (1, 0, 0)}
+    )
+    coords, src = pag.resolve_mesh_device_coords([_Dev(0), _Dev(1)])
+    assert coords == [(0, 0, 0), (1, 0, 0)]
+    assert src == "ep_mesh_gathered"
+
+    monkeypatch.setattr(ep_mesh, "_GATHERED_DEVICE_COORDS", {})
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_attributes",
+        lambda: [
+            type("A", (), {"id": 10, "coords": (0, 1, 0)})(),
+            type("A", (), {"id": 11, "coords": (1, 1, 0)})(),
+        ],
+    )
+    coords, src = pag.resolve_mesh_device_coords([_Dev(10), _Dev(11)])
+    assert coords == [(0, 1, 0), (1, 1, 0)]
+    assert src == "global_device_attributes"
+
+    with pytest.raises(RuntimeError, match="missing 3D coords"):
+        pag.resolve_mesh_device_coords([_Dev(10), _Dev(99)])
+
+    with pytest.raises(RuntimeError, match="require.*`.id`"):
+        pag.resolve_mesh_device_coords([_Dev(10), _Dev(None)])
+
+
+def test_ag3d_wave_ack_rd_validation_and_fallback_warnings(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    for bad in ("0", "3", "-1"):
+        monkeypatch.setenv("TPU_PALLAS_AG3D_WAVE_ACK_RD", bad)
+        with pytest.raises(ValueError, match="between 1 and 2"):
+            _ = envs.TPU_PALLAS_AG3D_WAVE_ACK_RD
+    for good in ("1", "2"):
+        monkeypatch.setenv("TPU_PALLAS_AG3D_WAVE_ACK_RD", good)
+        assert int(good) == envs.TPU_PALLAS_AG3D_WAVE_ACK_RD
+
+    warn = Mock()
+    monkeypatch.setattr(pag.logger, "warning_once", warn)
+    devs = _require_cpu_devices(8, request)
+    if devs is None:
+        return
+    plan, _ = pag.make_ag3d_plan(_coords(8, (2, 2, 2)))
+    assert plan is not None
+    mesh = Mesh(np.array(devs), ("ep",))
+    sharded = jax.shard_map(
+        lambda x: pag.pallas_3d_all_gather_jax(x, "ep", plan),
+        mesh=mesh,
+        in_specs=(P("ep", None),),
+        out_specs=P("ep", None),
+        check_vma=False,
+    )
+    export.export(jax.jit(sharded), platforms=("tpu",))(
+        jax.ShapeDtypeStruct((8 * 64, 64), jnp.bfloat16)
+    )
+    assert warn.called
+
+
+def test_build_pallas_3d_all_gather_op_cache_and_rank_agreement(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    devs = _require_cpu_devices(8, request)
+    if devs is None:
+        return
+    from torch.tpu import pallas
+
+    from vllm_torchtpu.distributed import hier_reduce_scatter as hrs
+
+    monkeypatch.setattr(pag, "_OP_CACHE", {})
+    created = []
+
+    def _fake_jax_op(name, fn, **kwargs):
+        obj = type(
+            "FakeOp", (), {"name": name, "register_fake": lambda self, f: None}
+        )()
+        created.append(name)
+        return obj
+
+    monkeypatch.setattr(pallas, "jax_op", _fake_jax_op)
+    mesh = Mesh(np.array(devs), ("ep",))
+    coords_a = _coords(8, (2, 2, 2))
+    coords_b = list(reversed(coords_a))
+
+    monkeypatch.setattr(
+        pag, "resolve_mesh_device_coords", lambda _d: (coords_a, "stub_a")
+    )
+    op1 = pag.build_pallas_3d_all_gather_op(mesh, "ep")
+    op1_cached = pag.build_pallas_3d_all_gather_op(mesh, "ep")
+    assert op1 is op1_cached
+    assert len(created) == 1
+
+    monkeypatch.setattr(
+        pag, "resolve_mesh_device_coords", lambda _d: (coords_b, "stub_b")
+    )
+    op2 = pag.build_pallas_3d_all_gather_op(mesh, "ep")
+    assert op2 is not op1
+    assert len(created) == 2
+
+    monkeypatch.setattr(hrs, "agreed_refusal_reason", lambda _r: "ranks disagree")
+    assert pag.build_pallas_3d_all_gather_op(mesh, "ep") is None
