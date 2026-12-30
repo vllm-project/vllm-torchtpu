@@ -532,8 +532,8 @@ nothing, and `tests/` code that runs before that import (such as
 routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. Just before each
-upload, `record_env.sh` lists the folder's non-empty files in a manifest of
-their own, `manifest.<retry>.<host>.<pid>.<random>.txt` (`<retry>` is
+upload, `record_env.sh` lists the folder's recordings and other non-empty
+files in `manifest.<retry>.<host>.<pid>.<random>.txt` (`<retry>` is
 `BUILDKITE_RETRY_COUNT`), so the map builder can tell a complete upload from
 one that stopped part-way. `ARTIFACTS_DIR` is left alone. A pod without
 `buildkite-agent` (the prod image), or one where the recorder cannot be

@@ -243,10 +243,14 @@ class RecordEnvTest(unittest.TestCase):
         script = (
             f". {_REPO_ROOT / _RECORD_ENV}\n"
             "diff_aware_upload_recordings\n"
+            # Only the empty marker install.py writes: one empty manifest.
+            ': > "$FNREC_OUT/pytest.installed"\n'
+            "diff_aware_upload_recordings\n"
             'echo x > "$FNREC_OUT/fn.h.a.1.txt"\n'
             'echo x > "$FNREC_OUT/pytest.1.jsonl"\n'
-            # Empty, like the marker install.py writes: never listed.
-            ': > "$FNREC_OUT/pytest.installed"\n'
+            # An empty recording (the recorder failed in that process) is
+            # still listed; the empty marker never is.
+            ': > "$FNREC_OUT/fn.h.e.9.txt"\n'
             "diff_aware_upload_recordings\n"
             'echo x > "$FNREC_OUT/fn.h.b.2.txt"\n'
             "diff_aware_upload_recordings\n"
@@ -265,19 +269,26 @@ class RecordEnvTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("WARNING", proc.stderr)
         # None for the empty folder, then one more per upload.
-        self.assertEqual(seen.read_text(encoding="utf-8").split(), ["0", "1", "2"])
+        self.assertEqual(seen.read_text(encoding="utf-8").split(), ["0", "1", "2", "3"])
         out = cwd / "diff_aware_recordings/fnrec/step/0"
         manifests = sorted(out.glob("manifest.*.txt"))
         self.assertTrue(all(p.name.startswith(prefix) for p in manifests), manifests)
         self.assertEqual(
             sorted(p.name for p in out.iterdir() if p not in manifests),
-            ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl", "pytest.installed"],
+            [
+                "fn.h.a.1.txt",
+                "fn.h.b.2.txt",
+                "fn.h.e.9.txt",
+                "pytest.1.jsonl",
+                "pytest.installed",
+            ],
         )
         self.assertEqual(
             sorted(sorted(p.read_text(encoding="utf-8").split()) for p in manifests),
             [
-                ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],
-                ["fn.h.a.1.txt", "pytest.1.jsonl"],
+                [],
+                ["fn.h.a.1.txt", "fn.h.b.2.txt", "fn.h.e.9.txt", "pytest.1.jsonl"],
+                ["fn.h.a.1.txt", "fn.h.e.9.txt", "pytest.1.jsonl"],
             ],
         )
 
