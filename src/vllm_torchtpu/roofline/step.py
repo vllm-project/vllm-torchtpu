@@ -28,6 +28,7 @@ from .collectives import (
     _has_finite_ici,
     _mask_lane_sum,
     _parent_axis_lanes,
+    _topology_submesh_bounds,
     _valid_submesh_factorizations,
     collective_axis_cut_bytes,
     collective_cut_bound_s,
@@ -378,19 +379,8 @@ def _unit_coll_bound_load(
             collective.kind, collective.payload, best_submesh, chip, opts
         )
 
-    max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
-    axes_prod = (
-        c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
-    )
-    bounds = (
-        c_axes
-        if (
-            c_axes is not None
-            and c_axes[0] <= max_intra
-            and collective.group <= axes_prod
-            and axes_prod % collective.group == 0
-        )
-        else (max_intra, *topology.chip_axes)
+    bounds = _topology_submesh_bounds(
+        collective.group, topology, ranks_per_chip, c_axes
     )
     best_s = math.inf
     best_submesh = submesh_for_group(collective.group, topology, ranks_per_chip, c_axes)
@@ -443,20 +433,7 @@ def _partition_mask_options(
         c_axes = _estimate_axes_for_collective(
             first_coll, topology, parallel, ranks_per_chip
         )
-        max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
-        axes_prod = (
-            c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
-        )
-        bounds = (
-            c_axes
-            if (
-                c_axes is not None
-                and c_axes[0] <= max_intra
-                and group <= axes_prod
-                and axes_prod % group == 0
-            )
-            else (max_intra, *topology.chip_axes)
-        )
+        bounds = _topology_submesh_bounds(group, topology, ranks_per_chip, c_axes)
         candidates = _valid_submesh_factorizations(group, bounds)
         if not candidates:
             candidates = (submesh_for_group(group, topology, ranks_per_chip, c_axes),)

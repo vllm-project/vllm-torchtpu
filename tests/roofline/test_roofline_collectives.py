@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import replace
 
@@ -511,3 +512,63 @@ def test_unit_coll_bound_load_ignores_mesh_axes_exceeding_ranks_per_chip() -> No
     )
     assert load.d2d_bytes == 0.0
     assert any(v > 0.0 for v in load.vertex_mask_bytes)
+
+
+@pytest.mark.parametrize(
+    ("group", "ranks_per_chip", "mesh_axes", "expected"),
+    [
+        # mesh_axes holds the group evenly within the per-chip rank cap.
+        (4, 2, (2, 2, 1, 1), (2, 2, 1, 1)),
+        (2, None, (2, 2, 1, 1), (2, 2, 1, 1)),
+        # mesh_axes intra-chip extent above ranks_per_chip: capped whole slice.
+        (4, 1, (2, 2, 1, 1), (1, 2, 2, 1)),
+        # mesh_axes capacity below the group, or not a multiple of it.
+        (8, 2, (2, 2, 1, 1), (2, 2, 2, 1)),
+        (3, 2, (2, 2, 1, 1), (2, 2, 2, 1)),
+        # No mesh_axes: whole slice, intra-chip axis clamped to [1, cores_per_chip].
+        (4, None, None, (2, 2, 2, 1)),
+        (4, 3, None, (2, 2, 2, 1)),
+        (4, 1, None, (1, 2, 2, 1)),
+        (4, 0, None, (1, 2, 2, 1)),
+    ],
+)
+def test_topology_submesh_bounds_selects_mesh_axes_or_capped_slice(
+    group: int,
+    ranks_per_chip: int | None,
+    mesh_axes: tuple[int, int, int, int] | None,
+    expected: tuple[int, int, int, int],
+) -> None:
+    """Verify the shared bounds rule picks fitting mesh_axes, else the capped slice."""
+    bounds = rf_collectives._topology_submesh_bounds(
+        group, TOPOLOGIES["2x2x1"], ranks_per_chip, mesh_axes
+    )
+    assert bounds == expected
+
+
+def test_placement_entry_points_pack_within_shared_topology_bounds() -> None:
+    """Verify greedy and min-cut placements stay within _topology_submesh_bounds."""
+    chip = CHIPS["tpu7x"]
+    cases = itertools.product(
+        (2, 4),  # group
+        TOPOLOGIES.values(),
+        (None, 1, 2, 3),  # ranks_per_chip: unset, below, at, above cores_per_chip
+        (None, (2, 2, 1, 1), (1, 2, 2, 1), (1, 3, 1, 1)),  # mesh_axes
+    )
+    for group, topology, ranks_per_chip, mesh_axes in cases:
+        bounds = rf_collectives._topology_submesh_bounds(
+            group, topology, ranks_per_chip, mesh_axes
+        )
+        greedy = submesh_for_group(group, topology, ranks_per_chip, mesh_axes)
+        _, min_cut = min_collective_cut_bound_s(
+            "ar",
+            1024.0,
+            group,
+            chip,
+            CutPlacementOptions(
+                topology=topology, ranks_per_chip=ranks_per_chip, mesh_axes=mesh_axes
+            ),
+        )
+        for placed in (greedy, min_cut):
+            assert all(
+                extent <= limit for extent, limit in zip(placed, bounds, strict=True)
+            )
