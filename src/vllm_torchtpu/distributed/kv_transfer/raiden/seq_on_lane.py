@@ -348,6 +348,61 @@ def _tp_head_range(heads: int, degree: int, rank: int) -> tuple[int, int]:
     return start, start + width
 
 
+def owned_kernel_pages(
+    *,
+    num_tokens: int,
+    transfer_rank: int,
+    parallelism: int,
+    interleave_tokens: int,
+    kp_tokens: int,
+    src_dcp_size: int = 1,
+    src_dcp_rank: int = 0,
+) -> tuple[int, ...]:
+    """Global kernel-page indices owned by one PCP or DCP producer rank."""
+    if num_tokens <= 0:
+        raise SeqOnLaneError("num_tokens must be positive")
+    if kp_tokens <= 0:
+        raise SeqOnLaneError(f"kp_tokens must be positive: got {kp_tokens}")
+    if parallelism <= 0 or not 0 <= transfer_rank < parallelism:
+        raise SeqOnLaneError(
+            f"transfer_rank {transfer_rank} is outside parallelism {parallelism}"
+        )
+    if parallelism > 1 and interleave_tokens != kp_tokens:
+        raise SeqOnLaneError(
+            "seq-on-lane PCP lowering requires cp_kv_cache_interleave_size "
+            f"== kernel page ({kp_tokens}) (decision D1): got "
+            f"{interleave_tokens}"
+        )
+    if src_dcp_size <= 0:
+        raise SeqOnLaneError(f"src_dcp_size must be positive: got {src_dcp_size}")
+    if not 0 <= src_dcp_rank < src_dcp_size:
+        raise SeqOnLaneError(
+            f"src_dcp_rank {src_dcp_rank} is outside src_dcp_size {src_dcp_size}"
+        )
+    if src_dcp_size > 1 and parallelism != 1:
+        raise SeqOnLaneError("source DCP lowering requires PCP=1")
+    ranges = owned_token_ranges(
+        num_tokens=num_tokens,
+        transfer_rank=transfer_rank,
+        parallelism=parallelism,
+        interleave_tokens=interleave_tokens,
+    )
+    pages: list[int] = []
+    for start, end in ranges:
+        if start % kp_tokens:
+            raise SeqOnLaneError(
+                "PCP chunk does not start on a kernel page boundary: "
+                f"start={start}, kernel_page={kp_tokens}"
+            )
+        first_kp = start // kp_tokens
+        last_kp = (end + kp_tokens - 1) // kp_tokens  # exclusive; tail whole
+        for global_kp in range(first_kp, last_kp):
+            if src_dcp_size > 1 and global_kp % src_dcp_size != src_dcp_rank:
+                continue
+            pages.append(global_kp)
+    return tuple(pages)
+
+
 def lower_fa_spans_sol(
     *,
     num_tokens: int,
@@ -482,62 +537,53 @@ def lower_fa_spans_sol(
         for shard in range(dst_shards)
     ]
     kps_per_block = page_tokens // kp_tokens
-    ranges = owned_token_ranges(
+    owned_kps = owned_kernel_pages(
         num_tokens=num_tokens,
         transfer_rank=transfer_rank,
         parallelism=parallelism,
         interleave_tokens=interleave_tokens,
+        kp_tokens=kp_tokens,
+        src_dcp_size=src_dcp_size,
+        src_dcp_rank=src_dcp_rank,
     )
     spans: list[PoolByteSpan] = []
     final_kp = (num_tokens - 1) // kp_tokens
-    local_kp = 0
-    for start, end in ranges:
-        if start % kp_tokens:
-            raise SeqOnLaneError(
-                "PCP chunk does not start on a kernel page boundary: "
-                f"start={start}, kernel_page={kp_tokens}"
-            )
-        first_kp = start // kp_tokens
-        last_kp = (end + kp_tokens - 1) // kp_tokens  # exclusive; tail whole
-        for global_kp in range(first_kp, last_kp):
-            if src_dcp_size > 1 and global_kp % src_dcp_size != src_dcp_rank:
+    for local_kp, global_kp in enumerate(owned_kps):
+        block_ordinal, in_block_kp = divmod(local_kp, kps_per_block)
+        for shard, (dst_start, dst_end) in enumerate(destinations):
+            head_start, head_end = max(src_start, dst_start), min(src_end, dst_end)
+            lane = shard % dst_dcp_size
+            owns_page = lane == global_kp % dst_dcp_size
+            pads_tail = global_kp == final_kp and lane > final_kp % dst_dcp_size
+            if (
+                not is_copy_owner[shard]
+                or head_start >= head_end
+                or not (owns_page or pads_tail)
+            ):
                 continue
-            block_ordinal, in_block_kp = divmod(local_kp, kps_per_block)
-            for shard, (dst_start, dst_end) in enumerate(destinations):
-                head_start, head_end = max(src_start, dst_start), min(src_end, dst_end)
-                lane = shard % dst_dcp_size
-                owns_page = lane == global_kp % dst_dcp_size
-                pads_tail = global_kp == final_kp and lane > final_kp % dst_dcp_size
-                if (
-                    not is_copy_owner[shard]
-                    or head_start >= head_end
-                    or not (owns_page or pads_tail)
-                ):
-                    continue
-                dst_page_bytes = (dst_end - dst_start) * geometry.pair_bytes
-                spans.append(
-                    PoolByteSpan(
-                        src_block_ordinal=block_ordinal,
-                        src_offset_bytes=(
-                            in_block_kp * geometry.kernel_page_bytes
-                            + (head_start - src_start) * geometry.pair_bytes
-                        ),
-                        dst_block_index=0,
-                        dst_offset_bytes=(
-                            (global_kp // dst_dcp_size) * dst_page_bytes
-                            + (head_start - dst_start) * geometry.pair_bytes
-                        ),
-                        size_bytes=(head_end - head_start) * geometry.pair_bytes,
-                        dst_unit_ordinal=(shard if dst_shards > 1 else None),
-                    )
+            dst_page_bytes = (dst_end - dst_start) * geometry.pair_bytes
+            spans.append(
+                PoolByteSpan(
+                    src_block_ordinal=block_ordinal,
+                    src_offset_bytes=(
+                        in_block_kp * geometry.kernel_page_bytes
+                        + (head_start - src_start) * geometry.pair_bytes
+                    ),
+                    dst_block_index=0,
+                    dst_offset_bytes=(
+                        (global_kp // dst_dcp_size) * dst_page_bytes
+                        + (head_start - dst_start) * geometry.pair_bytes
+                    ),
+                    size_bytes=(head_end - head_start) * geometry.pair_bytes,
+                    dst_unit_ordinal=(shard if dst_shards > 1 else None),
                 )
-            local_kp += 1
-    expected_blocks = (local_kp + kps_per_block - 1) // kps_per_block
+            )
+    expected_blocks = (len(owned_kps) + kps_per_block - 1) // kps_per_block
     if len(block_ids) != expected_blocks:
         raise SeqOnLaneError(
             "block_ids do not match dense kernel-page packing: "
             f"got {len(block_ids)}, expected {expected_blocks} for "
-            f"{local_kp} owned kernel pages"
+            f"{len(owned_kps)} owned kernel pages"
         )
     return PoolSpanRegistration(
         tag=TAG_FA,

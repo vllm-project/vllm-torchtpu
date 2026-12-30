@@ -3421,12 +3421,28 @@ class TPURaidenConnectorWorker:
         return f"tp{tp_size}dp{dp_size}_{role}"
 
     def _raiden_qwen35_admission_topology(self) -> str:
-        return raiden_qwen35_admission_topology(
+        seq_on_lane = _raiden_seq_on_lane_layout()
+        topology = raiden_qwen35_admission_topology(
             self.vllm_config,
             is_producer=self.is_producer,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=_raiden_seq_on_lane_layout(),
+            seq_on_lane=seq_on_lane,
         )
+        src_dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        if self.is_producer and seq_on_lane and src_dcp_size > 1:
+            from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+            src_dcp_rank = get_dcp_rank()
+            if src_dcp_rank != self.tp_rank % src_dcp_size:
+                raise ValueError(
+                    "Stage-3 DCP producer requires contiguous DCP groups "
+                    "(dcp_rank == tp_rank % src_dcp_size): "
+                    f"dcp_rank={src_dcp_rank}, tp_rank={self.tp_rank}, "
+                    f"src_dcp_size={src_dcp_size}"
+                )
+        return topology
 
     def _model_config_int(self, name: str, default: int) -> int:
         model_config = self.vllm_config.model_config
@@ -3754,52 +3770,30 @@ class TPURaidenConnectorWorker:
             if _raiden_seq_on_lane_layout():
                 from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
                     lower_fa_spans_sol,
+                    owned_kernel_pages,
                     sol_fa_geometry_from_manifest,
                 )
 
                 assert self._raiden_manifest is not None
                 fa_geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
-                if src_dcp_size > 1:
-                    from vllm_torchtpu.distributed.dcp import get_dcp_rank
-
-                    src_dcp_rank = get_dcp_rank()
-                    # Validate before computing owned_kps below (seq_on_lane
-                    # validates again after lowering inputs are prepared).
-                    if lowering_parallelism != 1:
-                        raise ValueError(
-                            "Stage-3 DCP producer requires PCP=1, got "
-                            f"lowering_parallelism={lowering_parallelism}"
-                        )
-                    if src_dcp_rank != self.tp_rank % src_dcp_size:
-                        raise ValueError(
-                            "Stage-3 DCP producer requires contiguous DCP groups "
-                            "(dcp_rank == tp_rank % src_dcp_size): "
-                            f"dcp_rank={src_dcp_rank}, tp_rank={self.tp_rank}, "
-                            f"src_dcp_size={src_dcp_size}"
-                        )
-                    kp_tokens = fa_geometry.page_tokens
-                    total_kps = (num_tokens + kp_tokens - 1) // kp_tokens
-                    owned_kps = len(range(src_dcp_rank, total_kps, src_dcp_size))
-                    owned_tokens = sum(
-                        min(num_tokens, (kp + 1) * kp_tokens) - kp * kp_tokens
-                        for kp in range(src_dcp_rank, total_kps, src_dcp_size)
-                    )
-                    kps_per_block = page_tokens // kp_tokens
-                    owned_blocks = (owned_kps + kps_per_block - 1) // kps_per_block
-                    local_ids = scheduler_ids[:owned_blocks]
-                else:
-                    src_dcp_rank = 0
-                    owned_tokens = sum(
-                        end - start
-                        for start, end in owned_token_ranges(
-                            num_tokens=num_tokens,
-                            transfer_rank=lowering_rank,
-                            parallelism=lowering_parallelism,
-                            interleave_tokens=interleave_tokens,
-                        )
-                    )
-                    owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
-                    local_ids = scheduler_ids[:owned_blocks]
+                src_dcp_rank = self.tp_rank % src_dcp_size if src_dcp_size > 1 else 0
+                kp_tokens = fa_geometry.page_tokens
+                owned_kps = owned_kernel_pages(
+                    num_tokens=num_tokens,
+                    transfer_rank=lowering_rank,
+                    parallelism=lowering_parallelism,
+                    interleave_tokens=interleave_tokens,
+                    kp_tokens=kp_tokens,
+                    src_dcp_size=src_dcp_size,
+                    src_dcp_rank=src_dcp_rank,
+                )
+                owned_tokens = sum(
+                    min(num_tokens, (kp + 1) * kp_tokens) - kp * kp_tokens
+                    for kp in owned_kps
+                )
+                kps_per_block = page_tokens // kp_tokens
+                owned_blocks = (len(owned_kps) + kps_per_block - 1) // kps_per_block
+                local_ids = scheduler_ids[:owned_blocks]
                 fa_registration = lower_fa_spans_sol(
                     num_tokens=num_tokens,
                     transfer_rank=lowering_rank,

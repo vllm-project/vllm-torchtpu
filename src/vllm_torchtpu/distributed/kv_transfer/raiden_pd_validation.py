@@ -21,6 +21,7 @@ from typing import Any
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    MULTI_CONNECTORS,
     RAIDEN_PD_CONNECTOR_NAMES,
 )
 
@@ -103,26 +104,30 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
-def _raiden_connector_extra_configs(vllm_config: Any) -> list[Mapping[str, Any]]:
+def _raiden_connector_extra_configs(
+    vllm_config: Any, *, include_outer: bool = True
+) -> list[Mapping[str, Any]]:
     """Return Raiden P/D connector extra dicts at top level or inside MultiConnector."""
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     if kv_transfer_config is None:
         return []
     extra = getattr(kv_transfer_config, "kv_connector_extra_config", None)
-    extras = [extra] if isinstance(extra, Mapping) else []
-    if isinstance(extra, Mapping):
-        for child in extra.get("connectors", []):
-            if (
-                isinstance(child, Mapping)
-                and child.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
-                and isinstance(child.get("kv_connector_extra_config"), Mapping)
-            ):
-                extras.append(child["kv_connector_extra_config"])
+    if not isinstance(extra, Mapping):
+        return []
+    is_multi = getattr(kv_transfer_config, "kv_connector", None) in MULTI_CONNECTORS
+    extras = [extra] if (include_outer or not is_multi) else []
+    for child in extra.get("connectors", []):
+        if (
+            isinstance(child, Mapping)
+            and child.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
+            and isinstance(child.get("kv_connector_extra_config"), Mapping)
+        ):
+            extras.append(child["kv_connector_extra_config"])
     return extras
 
 
 def destination_dcp_size(vllm_config: Any) -> int:
-    for extra in _raiden_connector_extra_configs(vllm_config):
+    for extra in _raiden_connector_extra_configs(vllm_config, include_outer=False):
         if "destination_decode_context_parallel_size" in extra:
             return int(extra["destination_decode_context_parallel_size"])
     return 1
