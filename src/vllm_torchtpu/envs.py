@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
     TPU_ONEHOT_TABLE_LOOKUP: bool = True
     TPU_SPEC_VERIFY_DMA_ROW_GATHER: bool = False
+    TPU_DSPARK_DRAFT_ROWS: tuple[int, ...] = ()
     TPU_INLINE_DEDUPLICATED_CALLS: bool = True
     TPU_SORT_ON_SPARSECORE: bool = True
     TPU_ASYNC_ALL_TO_ALL: bool = True
@@ -800,6 +801,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of XLA's gather. Exact for finite logits (no -inf grammar mask).
     "TPU_SPEC_VERIFY_DMA_ROW_GATHER": env_bool(
         "TPU_SPEC_VERIFY_DMA_ROW_GATHER", default=False
+    ),
+    # Comma-separated row counts the sampled DSpark draft forward runs besides
+    # whole request buckets (8/16/32/48 requests x block size): 128 holds 25
+    # requests of five drafts, which otherwise run as 32 (160 rows). Each count
+    # is one more compiled draft forward.
+    "TPU_DSPARK_DRAFT_ROWS": lambda: tuple(
+        int(n) for n in os.getenv("TPU_DSPARK_DRAFT_ROWS", "").split(",") if n.strip()
     ),
     # Compile without libtpu's deduplicated calls (--xla_tpu_enable_deduplicated_calls=
     # false). With them, a program of many identical layers calls shared functions

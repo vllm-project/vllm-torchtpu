@@ -258,7 +258,7 @@ def test_draft_precompile_keeps_context_kv_on_target_buckets():
         num_tokens=2048, num_reqs=8, num_blocks=4, sync=True
     )
     proposer._dummy_draft_forward.assert_called_once_with(
-        num_tokens=40, use_max_model_len=True, sync=True
+        num_tokens=40, rows=40, use_max_model_len=True, sync=True
     )
 
 
@@ -360,7 +360,8 @@ def test_dspark_slots_outside_budget(monkeypatch, method, enabled, slots):
     assert config.max_num_new_slots_for_drafting == slots
 
 
-def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
+@pytest.mark.parametrize("padded_reqs", [2, 4])
+def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch, padded_reqs):
     """With the fused verify on, each draft is drawn from its cached (bf16)
     q row and the drafter emits that row's log q(x) at the request's
     temperature, in a cache shaped as the verify's warmup compiles it.
@@ -399,8 +400,11 @@ def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
         inspect.unwrap(DSparkProposer._sampled_forward_compiled), proposer
     )
     proposer._cur_chunk = SimpleNamespace(start_index=0, num_reqs=num_reqs)
-    ids = torch.zeros(num_reqs * block, dtype=torch.int64)
-    tokens, _ = proposer._sampled_forward_and_sample(ids, ids, block)
+    # With padding requests the forward runs only the live requests' rows.
+    ids = torch.zeros(padded_reqs * block, dtype=torch.int64)
+    tokens, _ = proposer._run_draft(ids, ids, num_reqs * block)
+    assert model.call_args.kwargs["input_ids"].shape == (num_reqs * block,)
+    tokens = tokens[:num_reqs]
     proposer._finish_q_cache()
 
     drafts = proposer.sampled_drafts(

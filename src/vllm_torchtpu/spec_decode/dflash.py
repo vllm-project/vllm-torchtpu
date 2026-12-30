@@ -279,6 +279,23 @@ class DFlashProposer:
                 return size
         raise ValueError(f"Draft query rows {target_len} exceed the request capacity")
 
+    def _forward_row_buckets(self, padded_len: int) -> list[int]:
+        """Row counts, ascending, the draft forward runs on inputs padded to
+        `padded_len`."""
+        return [padded_len]
+
+    def _forward_rows(self, padded_len: int, num_reqs: int) -> int:
+        """Rows of the draft forward that hold `num_reqs` query blocks."""
+        live = num_reqs * self.block_size
+        return next(r for r in self._forward_row_buckets(padded_len) if r >= live)
+
+    def _run_draft(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward and sample the first `rows` rows of the padded inputs."""
+        assert rows == input_ids.shape[0]
+        return self._dflash_forward_and_sample(input_ids, positions, self.block_size)
+
     def _build_attn_metadata_for_draft(
         self,
         *,
@@ -599,9 +616,15 @@ class DFlashProposer:
             draft_attn_metadata = self._build_draft_attn_metadata(
                 chunk, padded_len, seq_lens, qsl, rd
             )
+            rows = self._forward_rows(
+                padded_len,
+                self._dp_coordinated_reqs()
+                if self._dp_lockstep_sharded()
+                else chunk.num_reqs,
+            )
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
-            token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+            token_padding.mark_padding(chunk.num_reqs * block_size, rows)
 
             with (
                 # Precomputed so set_forward_context does not run its
@@ -610,16 +633,14 @@ class DFlashProposer:
                 set_forward_context(
                     draft_attn_metadata,
                     self.vllm_config,
-                    num_tokens=padded_len,
-                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
+                    num_tokens=rows,
+                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(rows),
                 ),
                 set_vllm_model_wrapper_context(
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
             ):
-                draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
-                )
+                draft_tokens_chunk, _ = self._run_draft(input_ids, positions, rows)
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
         for _ in range(extra_chunks):
@@ -674,13 +695,20 @@ class DFlashProposer:
             # Context-KV consumes target hidden rows; query forwards consume
             # one draft block per request. Warm each on its own shape ladder.
             for num_tokens in self._draft_token_paddings():
-                self._dummy_draft_forward(
-                    num_tokens=num_tokens, use_max_model_len=True, sync=True
-                )
-                if runner.most_model_len is not None:
+                for rows in self._forward_row_buckets(num_tokens):
                     self._dummy_draft_forward(
-                        num_tokens=num_tokens, use_max_model_len=False, sync=True
+                        num_tokens=num_tokens,
+                        rows=rows,
+                        use_max_model_len=True,
+                        sync=True,
                     )
+                    if runner.most_model_len is not None:
+                        self._dummy_draft_forward(
+                            num_tokens=num_tokens,
+                            rows=rows,
+                            use_max_model_len=False,
+                            sync=True,
+                        )
 
     def _dummy_kv_update_inputs(
         self,
@@ -762,11 +790,12 @@ class DFlashProposer:
     def _dummy_draft_forward(
         self,
         num_tokens: int,
+        rows: int,
         use_max_model_len: bool,
         sync: bool,
     ) -> None:
-        """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`."""
+        """One draft forward of `rows` rows on constant dummies padded to
+        `num_tokens`; `sync` as in `_dummy_precompute_and_update_kv_cache`."""
         runner = self.runner
         block_size = self.block_size
 
@@ -787,7 +816,7 @@ class DFlashProposer:
         input_ids, positions, per_layer_attn_metadata = cached
         # Every row of a dummy draft forward is padding, as in the runner's
         # warmup steps.
-        token_padding.mark_padding(0, num_tokens)
+        token_padding.mark_padding(0, rows)
 
         with (
             # Same contract as propose(): precomputed DP metadata, no
@@ -795,16 +824,14 @@ class DFlashProposer:
             set_forward_context(
                 per_layer_attn_metadata,
                 self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+                num_tokens=rows,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(rows),
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.vllm_config
             ),
         ):
-            draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                input_ids, positions, block_size
-            )
+            draft_tokens_chunk, _ = self._run_draft(input_ids, positions, rows)
             synchronize_tensors(draft_tokens_chunk, wait=sync)
 
     def _dummy_draft_inputs(
@@ -838,10 +865,13 @@ class DFlashProposer:
         )
         return input_ids, positions, per_layer_attn_metadata
 
+    def _dp_coordinated_reqs(self) -> int:
+        """The step's DP-wide largest request count of a chunk."""
+        return max(1, self.runner._dp_step_max_reqs)
+
     def _dp_draft_bucket(self) -> int:
         """Draft-forward token bucket every lockstep rank runs this step."""
-        coordinated_reqs = max(1, self.runner._dp_step_max_reqs)
-        return self._get_padded_len(coordinated_reqs * self.block_size)
+        return self._get_padded_len(self._dp_coordinated_reqs() * self.block_size)
 
     @torch.no_grad()
     def _dp_dummy_kv_update(self) -> None:
@@ -860,8 +890,12 @@ class DFlashProposer:
     @torch.no_grad()
     def _dp_dummy_forward(self) -> None:
         """One padding draft forward at the step's coordinated draft bucket."""
+        bucket = self._dp_draft_bucket()
         self._dummy_draft_forward(
-            num_tokens=self._dp_draft_bucket(), use_max_model_len=True, sync=False
+            num_tokens=bucket,
+            rows=self._forward_rows(bucket, self._dp_coordinated_reqs()),
+            use_max_model_len=True,
+            sync=False,
         )
 
     def _dp_lockstep_sharded(self) -> bool:
