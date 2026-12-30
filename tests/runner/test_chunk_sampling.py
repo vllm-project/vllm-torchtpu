@@ -636,7 +636,10 @@ def test_spec_verify_chunk_processors_run_after_grammar_and_min_tokens(
     assert out[0].tolist() == [30, 31, 35]
 
 
-def test_padded_sampling_params_uploads_are_staged() -> None:
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_padded_sampling_params_uploads_are_staged(
+    logits_dtype: torch.dtype,
+) -> None:
     """`_build_padded_sampling_params` fills three host tensors for the chunk
     and uploads each through `stage_h2d_upload`, which keeps it alive until a
     fence recorded after the upload has been waited on. On CPU an upload
@@ -655,7 +658,7 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
     )
 
     params = TPUModelRunner._build_padded_sampling_params(
-        runner, 1, 3, torch.zeros((4, 100))
+        runner, 1, 3, torch.zeros((4, 100), dtype=logits_dtype)
     )
 
     assert [id(t) for t in params] == [
@@ -663,6 +666,9 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
     ]
     # Batch rows 1-2, padded to the chunk's 4 rows with neutral values; a
     # top-k at or above the vocabulary size means no top-k (0).
+    temps_tensor = params[0]
+    assert temps_tensor.dtype == torch.float32
+    assert torch.equal(temps_tensor[0, 0], torch.tensor(0.7, dtype=torch.float32))
     temperatures, top_k, top_p = (t[:, 0].tolist() for t in params)
     assert temperatures == pytest.approx([0.7, 0.9, 1.0, 1.0])
     assert top_k == [0, 7, 0, 0]

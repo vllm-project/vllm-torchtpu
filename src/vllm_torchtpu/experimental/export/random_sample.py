@@ -35,6 +35,7 @@ import torch
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
+    apply_temperature_fp32,
     apply_top_k_top_p,
 )
 
@@ -42,9 +43,8 @@ SAMPLING_EPS = 1e-5
 
 
 def apply_temperature(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
-    """Divides logits by the temperature; a zero temperature divides by 1."""
-    safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-    return logits / safe_temperatures
+    """Scale logits by temperatures in float32, leaving greedy rows at scale 1."""
+    return apply_temperature_fp32(logits, temperatures)
 
 
 def apply_top_k_top_p_candidates(
@@ -125,5 +125,5 @@ def sample_from_logits(
     )
     gumbel_noise = -torch.log(-torch.log(u_clamped))
     noisy_logits = masked_logits + gumbel_noise
-    final_logits = torch.where(is_greedy, logits, noisy_logits)
+    final_logits = torch.where(is_greedy, logits.to(noisy_logits.dtype), noisy_logits)
     return torch.argmax(final_logits, dim=-1, keepdim=True)
