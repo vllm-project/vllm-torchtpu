@@ -624,7 +624,9 @@ def _pallas_rpa_kernel_batched(
     kernel pages per manager block that decode steps copy with one DMA
     (`set_kv_run_pages`). Without one, both must be unset. With one, any
     other argument of the shared package's kernel, such as `tuned_tiles`,
-    is refused, because the module's call would drop it."""
+    is refused, because the module's call would drop it; a layer refuses
+    the tuned tiles and the skip when it is built
+    (`_check_batched_rpa_module_options`), so this is a backstop."""
     kernel_kwargs: dict[str, Any] = {}
     if tuned_tiles:
         kernel_kwargs["tile_options"] = batched_rpa_configs.TileOptions(
@@ -1154,6 +1156,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._batched_rpa_options = (
             rpa_module.kernel_options(vllm_config) if rpa_module is not None else ()
         )
+        self._check_batched_rpa_module_options(vllm_config)
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1225,6 +1228,51 @@ class PallasAttentionBackendImpl(AttentionImpl):
             f"the only cache the tuned tiles take, but this layer's {kernels} "
             f"kernels would get a {kv_cache_dtype!r} cache in the "
             f"{self.kv_layout.name} layout. Use that cache, or set {key} to false."
+        )
+
+    def _check_batched_rpa_module_options(self, vllm_config: VllmConfig) -> None:
+        """Refuse the tuned tiles and the skip of an empty MIXED call on a
+        layer whose batched RPA kernel a model directory's module builds
+        (`batched_rpa_kernel_module`): that module builds the kernel call from
+        the decode query size and its own flags only, so it would drop them.
+        Refused here, when the layer is built, rather than when the kernel
+        entry is first traced, after the weights load; the entry keeps the
+        same refusal as a backstop. A layer that does not run the batched
+        kernel ignores both settings: under prefill context parallelism (the
+        streaming kernel), under decode context parallelism (the DCP kernels,
+        which take them from the shared package; a layer that the runner
+        later keeps whole over DCP is refused by the entry), with head size
+        64 (the hd64 kernel), or on another kernel entry."""
+        if self._batched_rpa_module == SHARED_BATCHED_RPA_PACKAGE:
+            return
+        keys = [
+            key
+            for key, on in (
+                (additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY, self.tuned_tiles),
+                (
+                    additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY,
+                    self.skip_empty_mixed,
+                ),
+            )
+            if on
+        ]
+        parallel_config = vllm_config.parallel_config
+        if (
+            not keys
+            or parallel_config.prefill_context_parallel_size > 1
+            or parallel_config.decode_context_parallel_size > 1
+            or self._kernel_entry is not _pallas_rpa_kernel_batched
+            or self.head_size == 64
+        ):
+            return
+        settings = ", ".join(f"{key}=true" for key in keys)
+        raise NotImplementedError(
+            f"--additional-config {settings}: this layer's batched RPA kernel is "
+            f"built by {self._batched_rpa_module} (shared feature "
+            "batched_rpa_kernel_module), whose kernel call takes neither the "
+            "tuned tiles nor the skip of an empty MIXED call and would drop "
+            "them. Set them to false, or run the shared batched RPA kernel "
+            "package."
         )
 
     def set_subpage_split(self, subpage_split: int) -> None:
@@ -1458,9 +1506,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
-            if "tuned_tiles" in entry_params:
+            # A head-size-64 layer runs the hd64 kernel, which takes neither
+            # option, so neither is bound for it.
+            if "tuned_tiles" in entry_params and self.head_size != 64:
                 entry_kwargs["tuned_tiles"] = self.tuned_tiles
-            if "skip_empty_mixed" in entry_params:
+            if "skip_empty_mixed" in entry_params and self.head_size != 64:
                 entry_kwargs["skip_empty_mixed"] = self.skip_empty_mixed
             # Entries without the argument run kernels that have no
             # reduced-precision modes. Bind it whenever the entry takes it,

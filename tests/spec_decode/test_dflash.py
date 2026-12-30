@@ -322,6 +322,10 @@ def test_precompile_skips_sub_block_draft_forward():
     # 1 is skipped (sub-block); 512 stays: _get_padded_len rounds the
     # 8-req * 8-token upper bound (64) up to the next runner bucket.
     assert draft_sizes == [8, 16, 512]
+    assert all(
+        call.kwargs["warmup"] is True
+        for call in proposer._dummy_draft_forward.call_args_list
+    )
 
 
 @pytest.mark.parametrize(
@@ -1693,3 +1697,66 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
     assert impl.use_causal_mask is False
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == draft_dist
+
+
+def test_default_draft_forward_hook_calls_compiled_program():
+    proposer = object.__new__(DFlashProposer)
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    proposer._query_block_size = lambda k: k + 1
+    outputs = (torch.zeros(2, 3), torch.ones(4))
+    events: list[str] = []
+    proposer._dflash_forward_and_sample = mock.MagicMock(
+        side_effect=lambda *a: (events.append("call"), outputs)[1]
+    )
+    ids, positions = torch.arange(8), torch.arange(8)
+
+    @contextlib.contextmanager
+    def _recording_context():
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    for chunk in (None, SimpleNamespace(start_index=1, num_reqs=2)):
+        events.clear()
+        out = proposer._draft_forward(_recording_context, ids, positions, chunk)
+        assert out is outputs
+        assert events == ["enter", "call", "exit"]
+        proposer._dflash_forward_and_sample.assert_called_with(ids, positions, 4)
+
+
+def test_make_draft_sampling_inputs_uses_zeros_on_warmup():
+    gen = torch.Generator().manual_seed(11)
+    proposer = object.__new__(DFlashProposer)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        _get_sampling_generator=lambda: gen,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor(
+                [0.9, 0.0, 1e-6, 0.7], dtype=torch.float32
+            )
+        ),
+    )
+
+    state_before = gen.get_state()
+    warmup_temps, warmup_u = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=None, noise_shape=(3, 4, 5)
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    assert torch.equal(warmup_temps, torch.zeros(4, dtype=torch.float32))
+    assert torch.equal(warmup_u, torch.zeros(3, 4, 5, dtype=torch.float32))
+
+    chunk = SimpleNamespace(start_index=1, num_reqs=2)
+    live_temps, live_u = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=chunk, noise_shape=(3, 4, 5)
+    )
+    assert not torch.equal(gen.get_state(), state_before)
+    assert live_u.shape == (3, 4, 5)
+    assert torch.equal(live_temps, torch.tensor([0.0, 1e-6, 0.0, 0.0]))
+
+    chunk2 = SimpleNamespace(start_index=2, num_reqs=2)
+    live_temps2, _ = proposer._make_draft_sampling_inputs(
+        rows=4, chunk=chunk2, noise_shape=(3, 4, 5)
+    )
+    assert torch.equal(live_temps2, torch.tensor([1e-6, 0.7, 0.0, 0.0]))
