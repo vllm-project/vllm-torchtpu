@@ -43,17 +43,25 @@ def _interpret():
     return jax.default_backend() != "tpu"
 
 
-def _reference(logits, bias):
+# Each value test runs on the CPU lane (the interpreter) and, marked, on the
+# TPU lane (compiled).
+LANES = pytest.mark.parametrize(
+    "lane", ["any", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+)
+
+
+def _reference(logits, bias, renormalize=True, scale=SCALE):
     """`select_experts`: sigmoid, top-k on the biased scores, the unbiased
     scores as weights, renormalized and scaled."""
     scores = torch.from_numpy(logits).sigmoid()
     _, ids = torch.topk(scores + torch.from_numpy(bias), TOPK, dim=-1)
     weights = scores.gather(-1, ids)
-    weights = weights / torch.clamp(weights.sum(-1, keepdim=True), min=1e-20)
-    return (weights * SCALE).numpy(), ids.numpy()
+    if renormalize:
+        weights = weights / torch.clamp(weights.sum(-1, keepdim=True), min=1e-20)
+    return (weights * scale).numpy(), ids.numpy()
 
 
-def _route(logits, bias):
+def _route(logits, bias, renormalize=True, scale=SCALE):
     """Route with `bias` as row `AT` of a stack of other layers' biases."""
     stack = np.random.default_rng(1).standard_normal((LAYERS, EXPERTS))
     stack = stack.astype(np.float32)
@@ -63,28 +71,38 @@ def _route(logits, bias):
         jnp.asarray(stack),
         jnp.asarray([AT], jnp.int32),
         topk=TOPK,
-        renormalize=True,
-        scale=SCALE,
+        renormalize=renormalize,
+        scale=scale,
         interpret=_interpret(),
     )
     return np.asarray(weights), np.asarray(ids)
 
 
+def _lane(lane):
+    if lane == "tpu" and _interpret():
+        pytest.skip("needs a TPU")
+
+
 @pytest.mark.parametrize("rows", [16, 600])  # decode; a partial block
-def test_routing_matches_select_experts(rows):
+@pytest.mark.parametrize("renormalize, scale", [(True, SCALE), (False, 1.0)])
+@LANES
+def test_routing_matches_select_experts(rows, renormalize, scale, lane):
+    _lane(lane)
     rng = np.random.default_rng(rows)
     logits = rng.standard_normal((rows, EXPERTS)).astype(np.float32)
     bias = (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
 
-    weights, ids = _route(logits, bias)
+    weights, ids = _route(logits, bias, renormalize, scale)
 
-    want_weights, want_ids = _reference(logits, bias)
+    want_weights, want_ids = _reference(logits, bias, renormalize, scale)
     np.testing.assert_array_equal(ids, want_ids)
     # The sigmoid's last ulp may differ.
     np.testing.assert_allclose(weights, want_weights, rtol=1e-6, atol=0)
 
 
-def test_ties_go_to_the_lowest_id_and_dead_rows_stay_nan():
+@LANES
+def test_ties_go_to_the_lowest_id_and_dead_rows_stay_nan(lane):
+    _lane(lane)
     logits = np.zeros((8, EXPERTS), np.float32)
     logits[1] = np.nan
     weights, ids = _route(logits, np.zeros(EXPERTS, np.float32))

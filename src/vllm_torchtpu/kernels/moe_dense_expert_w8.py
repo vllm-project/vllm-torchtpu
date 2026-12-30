@@ -83,6 +83,35 @@ GATHER_TILE = 128
 MAX_TOKENS = 2048
 # Contract the first dims: the one-hot's transpose times the tokens.
 _TN = (((0,), (0,)), ((), ()))
+# The kernel's VMEM limit, and the share of the chip's VMEM its explicit
+# buffers leave for the body's temporaries (the f32 products and route
+# masks), as fractions of the chip's VMEM.
+_VMEM_LIMIT = 3 / 4
+_TEMPORARIES = 1 / 8
+
+
+def vmem_bytes(tokens: int, hidden: int, inter: int, experts: int, gather: bool) -> int:
+    """The kernel's VMEM operands and scratch buffers, in bytes: three
+    experts' FP8 weights and their scales, the route weights, counts and
+    ranks, the gathered tokens, one expert's activations, the f32 sum, and
+    the tokens, output, ids, weights and live flags (each a lane-padded
+    column)."""
+    padded = pl.cdiv(experts, _LANES) * _LANES
+    rows = tokens if gather else _SUBLANES
+    weights = _SLOTS * (3 * hidden * inter + _SUBLANES * (2 * inter + hidden) * 4)
+    routes = (tokens + _SUBLANES + rows) * padded * 4
+    work = rows * hidden * 2 + (GATHER_TILE if gather else tokens) * inter * 2
+    io = tokens * (hidden * 2 * 2 + hidden * 4 + 3 * _LANES * 4)
+    return weights + routes + work + io
+
+
+def fits_vmem(
+    tokens: int, hidden: int, inter: int, experts: int, gather: bool, vmem: int
+) -> bool:
+    """Whether the buffers (`vmem_bytes`) leave `_TEMPORARIES` of a chip's
+    `vmem` bytes free within the kernel's limit."""
+    free = vmem * (_VMEM_LIMIT - _TEMPORARIES)
+    return vmem_bytes(tokens, hidden, inter, experts, gather) <= free
 
 
 def _block_cols(*dims: int) -> int:
@@ -176,8 +205,12 @@ def _kernel(
             ranks_ref[lo : lo + size] = jnp.where(block != 0, ranks + carry, -1.0)
             carry += jnp.sum(routed[lo : lo + size], axis=0, keepdims=True)
         # The one-hot gather multiplies every row, so padding rows (which hold
-        # anything, NaN included) must be zeros.
-        xz_ref[...] = jnp.where(live, x_ref[...], 0).astype(xz_ref.dtype)
+        # anything, NaN included) and non-finite values of live rows must be
+        # zeros: 0 * NaN would reach every gathered row.
+        x = x_ref[...]
+        # Mosaic tests finiteness on f32 values only.
+        finite = jnp.isfinite(x.astype(jnp.float32))
+        xz_ref[...] = jnp.where(live & finite, x, 0).astype(xz_ref.dtype)
     copy.wait()
 
     def compact(e, count):
@@ -200,7 +233,8 @@ def _kernel(
         ]
 
     def expert(xs, w1, w2, s1, s2):
-        """The expert's bf16-rounded output for rows `xs`, in f32."""
+        """The expert's output for rows `xs`, as bf16 blocks of `cols`
+        columns."""
         for n in range(0, inter, cols):
             gate = jnp.dot(xs, w1[:, n : n + cols], preferred_element_type=jnp.float32)
             up = jnp.dot(
@@ -381,7 +415,17 @@ def dense_expert_moe_w8(
     )
     vmem_limit = None
     if not interpret:
-        vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+        capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+        gathered = tile is not None
+        if not fits_vmem(tokens, hidden, inter, experts, gathered, capacity):
+            need = vmem_bytes(tokens, hidden, inter, experts, gathered)
+            raise NotImplementedError(
+                f"dense_expert_moe_w8's buffers for {tokens} tokens of {hidden}, "
+                f"{experts} experts of {inter} take {need / 2**20:.1f} MiB, more "
+                f"than {_VMEM_LIMIT - _TEMPORARIES:.3f} of the chip's "
+                f"{capacity / 2**20:.0f} MiB"
+            )
+        vmem_limit = int(capacity * _VMEM_LIMIT)
     small = [experts_start, x, topk_ids, topk_weights.astype(jnp.float32)]
     small.append(live.reshape(tokens, 1))
     weights = [w1, w2, s1.astype(jnp.float32), s2.astype(jnp.float32)]

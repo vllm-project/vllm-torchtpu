@@ -35,12 +35,13 @@ NEG = -3.0e38
 MAX_BLOCK_ROWS = 512
 
 
-def _select_kernel(x_ref, *refs, topk: int, n: int):
-    """One block of rows: top ``topk`` by repeated max-and-mask.
-
-    ``refs`` are the outputs ``(w_ref, i_ref)``, after a ``values`` input
-    when one is given: the weights are then each row's values at the selected
-    columns instead of its scores there.
+def select_rows(
+    x: jax.Array, values: jax.Array | None, w_ref, i_ref, topk: int
+) -> jax.Array:
+    """Top ``topk`` of each row of ``x`` by repeated max-and-mask, into
+    ``w_ref`` (the scores, or ``values`` at the selected columns) and
+    ``i_ref``; returns the rows' maxima. Inside a kernel, on a block that
+    holds every expert.
 
     Scores at or below ``NEG`` are clamped up to it first, so every row has a
     maximum some column equals and every index written is a real expert. Ties
@@ -49,11 +50,12 @@ def _select_kernel(x_ref, *refs, topk: int, n: int):
     The clamp tests ``x > NEG`` rather than ``isnan(x)`` to catch all three
     spellings of the hazard -- NaN, ``-inf``, ``-FLT_MAX`` -- any of which a
     whole row can be made of. Without it such a row would stay tied with the
-    ``finfo.min`` mask and every pass would return column 0.
+    ``finfo.min`` mask and every pass would return column 0. A maximum at or
+    below ``NEG`` marks such a row.
     """
-    *v_ref, w_ref, i_ref = refs
-    x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
+    x = jnp.where(x > NEG, x, NEG)
     masked = jnp.finfo(x.dtype).min
+    n = x.shape[1]
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
     top = None
     for j in range(topk):
@@ -63,17 +65,30 @@ def _select_kernel(x_ref, *refs, topk: int, n: int):
         # so the min never selects a phantom.
         idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
         hit = iota == idx[:, None]
-        if v_ref:
+        if values is not None:
             # The one selected value, bit for bit (a sum would turn -0.0
             # into +0.0).
-            w_ref[:, j] = jnp.max(jnp.where(hit, v_ref[0][...], -jnp.inf), axis=1)
+            w_ref[:, j] = jnp.max(jnp.where(hit, values, -jnp.inf), axis=1)
         else:
             w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx.astype(jnp.int32)
         x = jnp.where(hit, masked, x)
+    assert top is not None  # topk >= 1
+    return top
+
+
+def _select_kernel(x_ref, *refs, topk: int):
+    """One block of rows: top ``topk`` (`select_rows`).
+
+    ``refs`` are the outputs ``(w_ref, i_ref)``, after a ``values`` input
+    when one is given: the weights are then each row's values at the selected
+    columns instead of its scores there.
+    """
+    *v_ref, w_ref, i_ref = refs
+    values = v_ref[0][...] if v_ref else None
+    top = select_rows(x_ref[...], values, w_ref, i_ref, topk)
     # No score above the sentinel means no real maximum: keep the row
     # poisonous rather than letting renormalization make it plausible.
-    assert top is not None  # topk >= 1
     w_ref[...] = jnp.where(top <= NEG, jnp.nan, w_ref[...])
 
 
@@ -83,14 +98,14 @@ def select(
     values: jax.Array | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Top-k over ``[rows, experts]`` f32 scores, values descending.
+    """Top-k over ``[rows, experts]`` f32 scores, by descending score.
 
-    Returns ``(weights f32, indices int32)`` of shape ``[rows, topk]``, values
-    descending. With ``values`` (f32, the shape of ``scores``) the weights are
-    instead ``values`` at the selected experts: the bias-corrected routing
-    that chooses on biased scores and weights by unbiased ones, without a
-    gather. ``interpret`` runs the kernel on the host, for tests without a
-    TPU.
+    Returns ``(weights f32, indices int32)`` of shape ``[rows, topk]``, by
+    descending score. With ``values`` (f32, the shape of ``scores``) the
+    weights are instead ``values`` at the selected experts, in the scores'
+    order: the bias-corrected routing that chooses on biased scores and
+    weights by unbiased ones, without a gather. ``interpret`` runs the
+    kernel on the host, for tests without a TPU.
 
     The last grid step reads a partial block when ``rows`` is not a multiple
     of the block; Mosaic discards the stores past ``rows``, and every
@@ -101,7 +116,7 @@ def select(
     block = min(MAX_BLOCK_ROWS, rows)
     inputs = (scores,) if values is None else (scores, values)
     return pl.pallas_call(
-        functools.partial(_select_kernel, topk=topk, n=n),
+        functools.partial(_select_kernel, topk=topk),
         grid=(pl.cdiv(rows, block),),
         in_specs=[pl.BlockSpec((block, n), lambda i: (i, 0))] * len(inputs),
         out_specs=[

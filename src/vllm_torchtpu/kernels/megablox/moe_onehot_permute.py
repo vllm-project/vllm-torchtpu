@@ -21,6 +21,11 @@ the rows exactly. Only the blocks of the valid prefix are computed and
 written: the work grows with the routes this shard keeps, not with the
 route capacity. As with SparseCore's `ragged_gather_v2`, rows past the
 prefix are left unwritten.
+
+The hidden states must be finite: the selector contracts over every token,
+so `0 * NaN` would spread a non-finite value down its column, to every
+route's row. `fused_moe_gmm` zeros non-finite hidden states before its
+one-hot permutes for that reason.
 """
 
 import functools
@@ -95,10 +100,8 @@ def _pipeline_body(
     route_start = pl.multiple_of(block_id * _ROUTE_BLOCK_SIZE, _ROUTE_BLOCK_SIZE)
     token_ids = token_indices_sorted_ref[pl.ds(route_start, _ROUTE_BLOCK_SIZE)]
     route_lanes = jnp.arange(_ROUTE_BLOCK_SIZE, dtype=jnp.int32)
-    valid = (route_start + route_lanes < valid_count) & (
-        (token_ids >= 0) & (token_ids < num_tokens)
-    )
-    token_ids = jnp.where(valid, token_ids, -1)
+    # An id outside [0, num_tokens) matches no row of the selector.
+    token_ids = jnp.where(route_start + route_lanes < valid_count, token_ids, -1)
     owner_ids = lax.broadcasted_iota(jnp.int32, (num_tokens, _ROUTE_BLOCK_SIZE), 0)
     selector = (owner_ids == token_ids[None, :]).astype(jnp.bfloat16)
 
@@ -161,7 +164,7 @@ def blockwise_onehot_permute(
     """`[route_capacity, hidden]` rows of `hidden_states` in route order.
 
     Args:
-        hidden_states: `[num_tokens, hidden]` bf16.
+        hidden_states: `[num_tokens, hidden]` bf16, finite.
         token_indices_sorted: `[route_capacity]` int32 source token of each
             route, in expert-sorted order.
         valid_count: `[1]` int32 number of valid routes (a prefix).
