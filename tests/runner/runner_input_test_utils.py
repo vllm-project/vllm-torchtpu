@@ -227,6 +227,7 @@ def _make_runner(
     runner.mamba_slot_read_offsets = None
     # Affine checkpoint addressing (no per-checkpoint blocks) in these tests.
     runner._mamba_ckpt_window = 1
+    runner._two_slot_ckpts = False
     runner._unified_kv_layout = False
     # No GDN internal prefill checkpoints in these layout tests.
     runner._prefill_ckpt_units = None
@@ -445,7 +446,9 @@ def _make_sample_runner(
     is_eagle3 = spec_k is not None and spec_method == "eagle3"
     runner = SimpleNamespace(
         device=torch.device("cpu"),
-        model_config=SimpleNamespace(max_logprobs=2, seed=7),
+        model_config=SimpleNamespace(
+            max_logprobs=2, seed=7, logprobs_mode="raw_logprobs"
+        ),
         execute_model_state=None,
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
@@ -517,6 +520,7 @@ def _make_sample_runner(
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_a: 0,
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
         # One chunk per step: the async-spec source holds max_num_reqs rows.
@@ -552,6 +556,7 @@ def _make_sample_runner(
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
         TPUModelRunner.gather_logprobs,
+        TPUModelRunner.gather_sampled_token_logprobs,
         TPUModelRunner.gather_logprobs_for_token_ids,
         TPUModelRunner.gather_logprobs_with_token_ids,
         TPUModelRunner.maybe_wait_for_kv_save,
