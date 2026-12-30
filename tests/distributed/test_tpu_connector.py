@@ -85,7 +85,6 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     _Stage3RegisteredSend,
     _Stage3SubmitOutcome,
     _Stage3TransferGroup,
-    _format_host_port,
     _reshard_advertise_host,
     _reshard_dispatch_address,
     _reshard_service_address,
@@ -9996,26 +9995,22 @@ def test_release_only_supersedes_parked_destination_wait():
     assert settled == [("dst-1", False)]
 
 
-def test_format_host_port_and_ipv6_reshard_addresses():
-    assert _format_host_port("10.0.0.1", 28000) == "10.0.0.1:28000"
-    assert _format_host_port("worker-0.local", 28000) == "worker-0.local:28000"
-    assert _format_host_port("2001:db8::1", 28000) == "[2001:db8::1]:28000"
-    assert _format_host_port("[2001:db8::1]", 28000) == "[2001:db8::1]:28000"
-
+def test_ipv6_reshard_addresses_use_join_host_port():
     with (
         patch(
             f"{_MOD}.tpu_envs.TPU_RAIDEN_ADVERTISE_HOST",
-            "2001:db8::1,2001:db8::2",
+            "10.0.0.1,worker-0.local,2001:db8::1,[2001:db8::2]",
         ),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_PORT_BASE", 27340),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE", 28400),
     ):
-        assert _reshard_advertise_host(0) == "2001:db8::1"
-        assert _reshard_advertise_host(1) == "2001:db8::2"
-        assert _reshard_service_address(0) == "[2001:db8::1]:27340"
-        assert _reshard_service_address(1) == "[2001:db8::2]:27341"
-        assert _reshard_dispatch_address(0) == "[2001:db8::1]:28400"
-        assert _reshard_dispatch_address(1) == "[2001:db8::2]:28401"
+        assert _reshard_service_address(0) == "10.0.0.1:27340"
+        assert _reshard_service_address(1) == "worker-0.local:27341"
+        assert _reshard_advertise_host(2) == "2001:db8::1"
+        assert _reshard_service_address(2) == "[2001:db8::1]:27342"
+        assert _reshard_dispatch_address(2) == "[2001:db8::1]:28402"
+        assert _reshard_service_address(3) == "[2001:db8::2]:27343"
+        assert _reshard_dispatch_address(3) == "[2001:db8::2]:28403"
 
 
 def test_wait_for_address_ready_strips_ipv6_brackets():
