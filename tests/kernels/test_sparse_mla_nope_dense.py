@@ -121,15 +121,17 @@ def test_dense_chunks_match_sparse(segments, max_keys, page, heads):
     assert np.abs(bad[row] - want[row]).max() > 2e-2 * np.abs(want).max()
 
 
-def test_selection_bitmap_matches_reference():
-    """Every selected key's bit, and no other, incl. lanes sharing a word."""
+@pytest.mark.parametrize("topk_width", [TOPK, TOPK + 16])
+def test_selection_bitmap_matches_reference(topk_width):
+    """Every selected key's bit, and no other, incl. lanes sharing a word (and
+    entries past the last whole block of 4-entry groups)."""
     if jax.devices()[0].platform != "tpu":
         pytest.skip("SparseCore kernel requires a TPU")
     rng = np.random.default_rng(5)
     rows, width = 100, 8192
-    topk = np.full((rows, TOPK), -1, np.int32)
+    topk = np.full((rows, topk_width), -1, np.int32)
     for r in range(rows):
-        n = int(rng.integers(0, TOPK + 1))
+        n = int(rng.integers(0, topk_width + 1))
         # Runs of consecutive keys put many lanes of a vector on one word.
         keys = np.sort(rng.choice(width + 512, n, replace=False))
         topk[r, :n] = keys

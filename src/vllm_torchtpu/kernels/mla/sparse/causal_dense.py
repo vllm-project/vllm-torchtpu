@@ -381,7 +381,15 @@ def _selection_bitmap_kernel(
                 )
             return carry
 
-        lax.fori_loop(0, topk // (BITMAP_GROUP * lanes), step, 0, unroll=2)
+        num_groups = topk // (BITMAP_GROUP * lanes)
+        lax.fori_loop(0, num_groups, step, 0, unroll=2)
+        # Entries past the last whole block of groups: one bit per lane.
+        for start in range(num_groups * BITMAP_GROUP * lanes, topk, lanes):
+            idx = idx_ref[0, pl.ds(start, lanes)]
+            valid = (idx >= 0) & (idx < words * BITMAP_WORD_BITS)
+            word = jnp.where(valid, idx // BITMAP_WORD_BITS, 0)
+            bit = jnp.left_shift(jnp.int32(1), idx % BITMAP_WORD_BITS)
+            plsc.addupdate_scatter(out_ref, [zero, word], bit, mask=valid)
 
     pltpu.emit_pipeline(
         body,
@@ -405,10 +413,10 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
         raise ValueError("selection_bitmap requires a TPU with a SparseCore")
     lanes = sc_info.num_lanes
     words = width // BITMAP_WORD_BITS
-    if width % BITMAP_WORD_BITS or words % lanes or topk % (BITMAP_GROUP * lanes):
+    if width % BITMAP_WORD_BITS or words % lanes or topk % lanes:
         raise ValueError(
-            f"width ({width}) / {BITMAP_WORD_BITS} must be a multiple of {lanes} "
-            f"and topk ({topk}) of {BITMAP_GROUP * lanes}"
+            f"width ({width}) / {BITMAP_WORD_BITS} and topk ({topk}) must be "
+            f"multiples of {lanes}"
         )
     num_owners = sc_info.num_cores * sc_info.num_subcores
     padded = -(-max(num_rows, num_tokens) // num_owners) * num_owners
