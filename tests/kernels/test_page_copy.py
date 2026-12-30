@@ -24,11 +24,15 @@ from vllm_torchtpu.kernels.page_copy import copy_pages
 
 
 def _pools(rng):
-    # A KV cache's fp8 pages, an indexer's f32 ring and its bf16 pool.
+    # A KV cache's fp8 pages, an indexer's f32 ring and its bf16 pool, and
+    # the TensorCore sparse-MLA layout's u8 nope and rope pages.
     shapes = [((7, 256, 128), jnp.float8_e5m2), ((7, 16, 128), jnp.float32)]
     shapes.append(((7, 64, 128), jnp.bfloat16))
+    shapes += [((7, 256, 4, 128), jnp.uint8), ((7, 64, 4, 128), jnp.uint8)]
     return [
-        rng.standard_normal(shape).astype(np.float32).astype(dtype)
+        rng.integers(0, 256, shape).astype(np.uint8)
+        if dtype == jnp.uint8
+        else rng.standard_normal(shape).astype(np.float32).astype(dtype)
         for shape, dtype in shapes
     ]
 

@@ -20,7 +20,9 @@ flight together: measured on a v6e, that moved a 28 MB page set of 108 pools
 in about 48 us (1.2 TB/s), where a direct HBM-to-HBM DMA of the same pages
 took 450 us.
 A pair whose source is its destination copies nothing, so a fixed number of
-pairs can carry fewer copies, or none.
+pairs can carry fewer copies, or none. The caller jits the call and donates
+the pools (Hy4-Flash's `ops/page_copy.py`), so each output reuses its pool's
+HBM.
 """
 
 from __future__ import annotations
@@ -69,7 +71,6 @@ def _kernel(src_ref, dst_ref, *refs, pairs: int, pools: int):
                 write.wait()
 
 
-@jax.jit
 def copy_pages(
     src: jax.Array, dst: jax.Array, *pools: jax.Array
 ) -> tuple[jax.Array, ...]:
@@ -80,15 +81,18 @@ def copy_pages(
         dst: `[pairs]` int32 destination pages; a pair with `dst == src`
             copies nothing. Destinations must be distinct from every
             source of another pair.
-        pools: arrays whose leading axis is the page.
+        pools: arrays of at least two axes whose leading axis is the page.
 
     Returns:
-        The pools, updated in place (each output aliases its input).
+        The pools, updated in place (each output aliases its input; the
+        caller donates the pools).
     """
     (pairs,) = src.shape
     assert dst.shape == (pairs,), (src.shape, dst.shape)
     assert src.dtype == dst.dtype == jnp.int32, (src.dtype, dst.dtype)
     assert pools, "no pools to copy"
+    for pool in pools:
+        assert pool.ndim >= 2 and pool.shape[0] > 0, pool.shape
     page_bytes = sum(pool.dtype.itemsize * pool.size // pool.shape[0] for pool in pools)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     pages = [pltpu.VMEM((1, *pool.shape[1:]), pool.dtype) for pool in pools]
