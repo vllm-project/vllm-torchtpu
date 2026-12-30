@@ -646,15 +646,15 @@ In manifest `--eval` mode:
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`),
   `config.json`, `gate_check.md`, and the schema-validated `gate_result.json`
   (`PASS`, `FAIL`, or `ERROR` on unexpected exit, hardware mismatch,
-  unreadable chip, zero required checks, or load parameter mismatch). Eval
+  unreadable chip, or load parameter mismatch). Eval
   manifests live co-located under
   `src/vllm_torchtpu/models/<model>/validation/evals/` (and
   `src/vllm_torchtpu/models/vllm/<model>/validation/evals/` or
   `scripts/vllm/benchmarking/upstream/<family>/validation/evals/`), require at
   least one `required` check, and cap tolerances at `0.03` (accuracy), `0.20`
   (perf), and `0.0` (`json_schema`). If the manifest itself cannot
-  be parsed, any stale `gate_result.json` is removed, the script exits
-  non-zero without writing a file, and external runners must treat a missing
-  `gate_result.json` as `ERROR`. Manifest mode skips writing legacy per-check
-  Markdown files (`eval_check_<task>.md`, `regression_check.md`, and
-  `roofline_check.md`).
+  be parsed or has no `required` checks, any stale `gate_result.json` is
+  removed, the script exits non-zero without writing a file, and external
+  runners must treat a missing `gate_result.json` as `ERROR`. Manifest mode
+  skips writing legacy per-check Markdown files (`eval_check_<task>.md`,
+  `regression_check.md`, and `roofline_check.md`).

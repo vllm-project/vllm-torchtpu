@@ -51,7 +51,10 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
-from check_baseline_updates import BASELINE_SUFFIX  # noqa: E402
+from check_baseline_updates import (  # noqa: E402
+    BASELINE_SUFFIX,
+    is_baseline_path,
+)
 
 try:
     import jsonschema  # type: ignore[import-untyped]
@@ -1128,9 +1131,10 @@ def resolve_golden_path(
             f"{manifest_label}: golden {golden!r} must live under one of: "
             f"{allowed_labels}"
         )
-    if not golden_path.name.endswith(BASELINE_SUFFIX):
+    if not is_baseline_path(golden_path.name):
         raise ValueError(
-            f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX}"
+            f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX} "
+            "with a non-empty stem"
         )
     return golden_path
 
