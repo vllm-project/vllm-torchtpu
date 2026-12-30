@@ -13,6 +13,7 @@
 # limitations under the License.
 """Qwen3.5 MTP drafts that one pipeline stage hosts whole."""
 
+import re
 from typing import Any, ClassVar, Literal, cast
 
 import torch
@@ -37,26 +38,41 @@ logger = init_logger(__name__)
 UPSTREAM_PREDICTOR_FORWARD = upstream.Qwen3_5MultiTokenPredictor.forward
 
 
-def _maybe_configure_mtp_sharded_layers(draft: Any, vllm_config: Any) -> None:
+_SPARSECORE_OFFLOAD_RE = re.compile(
+    r"--xla_tpu_enable_sparse_core_collective_offload\w*(?:=(?:true|1)|(?=\s|$))",
+    re.IGNORECASE,
+)
+
+
+def _has_sparsecore_collective_offload(libtpu_init_args: str) -> bool:
+    return _SPARSECORE_OFFLOAD_RE.search(libtpu_init_args) is not None
+
+
+def _maybe_configure_mtp_sharded_layers(draft: Any, vllm_config: Any) -> bool:
     if not envs.TPU_MTP_SHARDED_COLLECTIVES:
-        return
+        return False
+    if isinstance(draft, Qwen3_5MTP):
+        raise ValueError(
+            "TPU_MTP_SHARDED_COLLECTIVES=1 is only supported for "
+            "Qwen3_5MoeMTP, not dense Qwen3_5MTP."
+        )
     if not (envs.TPU_ATTN_MOE_OVERLAP and envs.TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER):
         raise ValueError(
             "TPU_MTP_SHARDED_COLLECTIVES requires TPU_ATTN_MOE_OVERLAP=1 "
             "and TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=1"
         )
-    embed_mod = getattr(draft.model, "embed_tokens", None)
-    tp_size = getattr(embed_mod, "tp_size", None)
-    if tp_size is None:
-        parallel_config = getattr(vllm_config, "parallel_config", None)
-        tp_size = getattr(parallel_config, "tensor_parallel_size", 1)
-    if int(tp_size) >= 32:
-        logger.warning(
-            "Skipping TPU_MTP_SHARDED_COLLECTIVES at TP=%d (>= 32) to avoid "
-            "narrow-AG trace signature mismatches on mtp.fc.",
-            int(tp_size),
+    if qwen3_5_patch.Qwen3_5DecoderLayer.forward is not qwen3_5_patch._overlap_forward:
+        raise RuntimeError(
+            "TPU_MTP_SHARDED_COLLECTIVES requires Qwen3_5DecoderLayer.forward "
+            "to be patched with qwen3_5_patch._overlap_forward."
         )
-        return
+    if _has_sparsecore_collective_offload(envs.LIBTPU_INIT_ARGS):
+        logger.warning(
+            "TPU_MTP_SHARDED_COLLECTIVES=1 with SparseCore collective offload "
+            "enabled in LIBTPU_INIT_ARGS can degrade draft acceptance on large "
+            "overlap buckets (T >= 2048); keep TPU_MTP_SHARDED_COLLECTIVES=0 "
+            "unless validated."
+        )
     layers = list(getattr(draft.model, "layers", ()))
     hidden_size = (
         draft.config.get_text_config().hidden_size
@@ -73,11 +89,15 @@ def _maybe_configure_mtp_sharded_layers(draft: Any, vllm_config: Any) -> None:
             )
 
             get_dense_vocab_embed_op()
+        draft._mtp_sharded_collectives_enabled = True
         logger.info(
             "Qwen3.5 MTP sharded collectives enabled on %d layer(s) (min_tokens=%d).",
             len(layers),
             min_tokens,
         )
+        return True
+    draft._mtp_sharded_collectives_enabled = False
+    return False
 
 
 def _predictor_forward(
@@ -109,7 +129,7 @@ def _predictor_forward(
         and bool(getattr(mtp_layer, "uses_sharded_residual", False))
         and get_pp_group().is_last_rank
         and embed_mod is not None
-        and 1 < embed_tp < 32
+        and embed_tp > 1
         and getattr(embed_mod, "parallel_group", None) is None
         and int(getattr(getattr(mtp_layer, "mlp", None), "tp_size", 1)) == embed_tp
         and fc_mod is not None
@@ -245,7 +265,7 @@ def _predictor_forward(
         hidden_states = hidden_states[: positions.shape[-1]]
     elif (
         envs.TPU_MTP_SHARDED_COLLECTIVES
-        and 1 < embed_tp < 32
+        and embed_tp > 1
         and bool(getattr(mtp_layer, "uses_sharded_residual", False))
         and qwen3_5_patch._is_sharded_residual_active(cast(Any, mtp_layer), num_tokens)
     ):
@@ -271,8 +291,12 @@ class Qwen3_5MTP(upstream.Qwen3_5MTP):
     supports_pp: ClassVar[Literal[True]] = True
 
     def __init__(self, *, vllm_config: Any, prefix: str = "") -> None:
+        if envs.TPU_MTP_SHARDED_COLLECTIVES:
+            raise ValueError(
+                "TPU_MTP_SHARDED_COLLECTIVES=1 is only supported for "
+                "Qwen3_5MoeMTP, not dense Qwen3_5MTP."
+            )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        _maybe_configure_mtp_sharded_layers(self, vllm_config)
 
 
 class Qwen3_5MoeMTP(upstream.Qwen3_5MoeMTP):

@@ -2176,12 +2176,12 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             masked_input = input_
         from vllm_torchtpu.layers.adapter.custom_ops import dense_vocab_embed_op
 
-        dense_embed_op = dense_vocab_embed_op._DENSE_VOCAB_EMBED_OP
+        dense_embed_op = dense_vocab_embed_op.get_cached_dense_vocab_embed_op()
         if (
             self.tp_size > 1
             and not self.reduce_results
             and dense_embed_op is not None
-            and type(self.quant_method).__name__ == "UnquantizedEmbeddingMethod"
+            and isinstance(self.quant_method, vpe.UnquantizedEmbeddingMethod)
             and self.weight.device.type == "tpu"
             and self.weight.ndim == 2
             and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)

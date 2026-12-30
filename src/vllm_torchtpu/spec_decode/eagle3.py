@@ -264,10 +264,6 @@ class Eagle3Proposer:
         self.draft_model = None
         self.draft_vllm_config: VllmConfig
         self._draft_sv_session: Any = None
-        if envs.TPU_MTP_SHARDED_COLLECTIVES and self.speculative_config.method == "mtp":
-            from vllm_torchtpu.compilation import shape_variants
-
-            self._draft_sv_session = shape_variants.BucketExecutables()
         # Attention-layer names belonging to the draft model. Populated in
         # load_model by diffing the global attention-layer registry before
         # vs after the draft model loads.
@@ -346,6 +342,17 @@ class Eagle3Proposer:
         self._validate_dsa_draft(all_attn_layers, draft_attn_layer_names)
 
         assert self.draft_model is not None
+        if envs.TPU_MTP_SHARDED_COLLECTIVES and self.speculative_config.method == "mtp":
+            from vllm_torchtpu.compilation import shape_variants
+            from vllm_torchtpu.models.vllm.qwen3_5_mtp import Qwen3_5MoeMTP
+
+            if getattr(self.draft_model, "_mtp_sharded_collectives_enabled", False):
+                self._draft_sv_session = shape_variants.BucketExecutables()
+            elif not isinstance(self.draft_model, Qwen3_5MoeMTP):
+                raise ValueError(
+                    "TPU_MTP_SHARDED_COLLECTIVES=1 is only supported with "
+                    f"Qwen3_5MoeMTP, got {type(self.draft_model).__name__}."
+                )
         maybe_share_embeddings(
             self.draft_model, target_model, self._draft_tp_matches_target
         )

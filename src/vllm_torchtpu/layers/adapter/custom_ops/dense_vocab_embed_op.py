@@ -18,13 +18,17 @@ from typing import Any
 _DENSE_VOCAB_EMBED_OP: Any = None
 
 
+def get_cached_dense_vocab_embed_op() -> Any:
+    """Return the cached ``pallas::dense_vocab_embed`` op if already initialized."""
+    return _DENSE_VOCAB_EMBED_OP
+
+
 def get_dense_vocab_embed_op() -> Any:
     """Return cached ``pallas::dense_vocab_embed`` op with dense compute attr.
 
-    Stamps ``_xla_compute_type="dense"`` on ``stablehlo.gather`` so sharded
-    vocabulary embeddings (for example ``TPU_MTP_SHARDED_COLLECTIVES=1`` with
-    ``reduce_results=False`` feeding a downstream reduce-scatter) stay on
-    TensorCore.
+    Stamps ``_xla_compute_type="dense"`` on ``stablehlo.gather`` to request
+    TensorCore placement (for example when ``TPU_MTP_SHARDED_COLLECTIVES=1``
+    uses ``reduce_results=False`` feeding a downstream reduce-scatter).
     """
     global _DENSE_VOCAB_EMBED_OP
     if _DENSE_VOCAB_EMBED_OP is not None:

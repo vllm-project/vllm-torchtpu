@@ -179,6 +179,7 @@ class _WireCaptureConfig:
     tp_size: int = 2
     d: int = 64
     with_residual: bool = False
+    sharded_input: bool = False
     layer_type: str = "linear_attention"
     layer_scale: bool = False
 
@@ -580,7 +581,7 @@ def _run_single_layer_with_wire_capture(
     wire_log: list[tuple[str, torch.Size, torch.dtype]] = []
     experts_dtypes: list[torch.dtype] = []
     mock = _install_logged_collectives(monkeypatch, cfg.tp_size, wire_log)
-    sharded_in = overlap and fp8_all_gather and cfg.with_residual
+    sharded_in = overlap and fp8_all_gather and (cfg.with_residual or cfg.sharded_input)
 
     def run_rank(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Run single TP rank forward and capture expert input dtype."""
@@ -632,11 +633,13 @@ def _run_single_layer_with_wire_capture(
             if residual_in is None
             else (residual_in[rank_rows].clone() if sharded_in else residual_in.clone())
         )
+        forward_kwargs = {"_tpu_sharded_input": True} if cfg.sharded_input else {}
         out, residual_out = _overlap_forward(
             rank_layer,
             x_rank,
             residual_rank,
             pos,
+            **forward_kwargs,
         )
         assert residual_out is not None
         return out, residual_out
@@ -683,6 +686,38 @@ def test_overlap_forward_fp8_flag_uses_fp8_h_gather_and_reduce_scatter(
     stream_fp8 = out_fp8 + residual_fp8
     stream_bf16 = out_bf16 + residual_bf16
     _assert_fp8_residual_parity(stream_fp8, stream_bf16, fp8_gathers=1, tp_size=2)
+
+
+def test_overlap_forward_fp8_sharded_input_without_residual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_tpu_sharded_input=True with residual=None gathers FP8 pre-attn and RSs attn."""
+    sharded_cfg = _WireCaptureConfig(
+        tp_size=2, d=64, with_residual=False, sharded_input=True
+    )
+    out_sharded, residual_sharded, wire_sharded, _ = (
+        _run_single_layer_with_wire_capture(
+            monkeypatch, overlap=True, fp8_all_gather=True, cfg=sharded_cfg
+        )
+    )
+    out_first, residual_first, _, _ = _run_single_layer_with_wire_capture(
+        monkeypatch, overlap=True, fp8_all_gather=True
+    )
+    assert wire_sharded == [
+        ("all_gather", torch.Size([8, 64]), torch.int8),
+        ("all_gather", torch.Size([8, 1]), torch.float32),
+        ("reduce_scatter", torch.Size([16, 64]), torch.bfloat16),
+        ("all_gather", torch.Size([8, 8]), torch.bfloat16),
+        ("all_gather", torch.Size([8, 64]), torch.int8),
+        ("all_gather", torch.Size([8, 1]), torch.float32),
+        ("reduce_scatter", torch.Size([16, 64]), torch.bfloat16),
+    ]
+    _assert_fp8_residual_parity(
+        out_sharded + residual_sharded,
+        out_first + residual_first,
+        fp8_gathers=2,
+        tp_size=2,
+    )
 
 
 def test_overlap_forward_fp8_mid_stack_full_attention_with_layer_scale(
