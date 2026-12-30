@@ -762,9 +762,10 @@ def test_pallas_3d_all_gather_interpret_matches_lax(
     assert plan is not None
     mesh = Mesh(np.array(devs), ("ep",))
     rng = np.random.default_rng(42)
-    # m_loc=384 gives iters=2 per color (mb_rows=64, 128 rows/color) so
-    # mi=1 exercises _neighbor_wave_sync() and the double-buffered pipeline.
-    m_loc, k = 384, 128
+    # m_loc=576 gives iters=3 per color (mb_rows=64, 192 rows/color) so
+    # mi=1 exercises _neighbor_wave_sync() and t=1 waits on slot 0's prior
+    # store before loading t=2 in the double-buffered pipeline.
+    m_loc, k = 576, 128
     if dtype == jnp.int8:
         raw = rng.integers(-64, 64, size=(8 * m_loc, k), dtype=np.int8)
     else:
@@ -876,6 +877,10 @@ def test_resolve_mesh_device_coords_real_coords_and_errors(
         def __init__(self, dev_id: int | None):
             if dev_id is not None:
                 self.id = dev_id
+
+    monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "ture")
+    with pytest.raises(ValueError, match="TPU_PALLAS_3D_REAL_COORDS"):
+        pag.resolve_mesh_device_coords([_Dev(0), _Dev(1)])
 
     monkeypatch.setenv("TPU_PALLAS_3D_REAL_COORDS", "0")
     coords, src = pag.resolve_mesh_device_coords([_Dev(0), _Dev(1)])
