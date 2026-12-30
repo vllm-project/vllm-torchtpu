@@ -132,17 +132,33 @@ def ue8m0_quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
         ``scale = 2^ceil(log2(max(absmax, 1e-4) * (1/448)))``.
     """
     x = x.astype(jnp.float32)
-    amax = jnp.maximum(jnp.max(jnp.abs(x), axis=-1), jnp.float32(AMAX_FLOOR))
-    exponent = _ceil_log2(amax * _FP8_MAX_INV)
-    scales = jax.lax.bitcast_convert_type(
-        (exponent + _FP32_EXPONENT_BIAS) << _FP32_MANTISSA_BITS, jnp.float32
-    )
+    scales, _ = ue8m0_scale(jnp.max(jnp.abs(x), axis=-1))
     values = jnp.clip(x / scales[..., None], -FP8_E4M3_MAX, FP8_E4M3_MAX)
     return values.astype(jnp.float8_e4m3fn), scales
 
 
+def ue8m0_scale(amax: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """``(scale, 1 / scale)`` for fp32 absmax values, both exact powers of two.
+
+    ``scale = 2^ceil(log2(max(amax, 1e-4) * (1/448)))``.
+    """
+    amax = jnp.maximum(amax, jnp.float32(AMAX_FLOOR))
+    exponent = _ceil_log2(amax * _FP8_MAX_INV)
+    scale = jax.lax.bitcast_convert_type(
+        (exponent + _FP32_EXPONENT_BIAS) << _FP32_MANTISSA_BITS, jnp.float32
+    )
+    inverse = jax.lax.bitcast_convert_type(
+        (_FP32_EXPONENT_BIAS - exponent) << _FP32_MANTISSA_BITS, jnp.float32
+    )
+    return scale, inverse
+
+
 def quantize_query(q: jax.Array) -> tuple[jax.Array, jax.Array]:
     """FWHT-128 then ue8m0 FP8 per head vector.
+
+    On TPU, XLA elides the bf16 round of the rotation (excess precision), so
+    the compiled op quantizes the fp32 rotation, as does the TPU kernel
+    ``query_quant.quantize_query_weights``; eagerly on CPU it rounds.
 
     Args:
         q: ``[T, H, 128]`` bf16 indexer queries (``wq_b(qr)``).

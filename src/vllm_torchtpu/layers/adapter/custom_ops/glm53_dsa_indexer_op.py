@@ -45,6 +45,7 @@ from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
 from vllm_torchtpu.kernels.glm53_dsa import kpool, selection
+from vllm_torchtpu.kernels.glm53_dsa.query_quant import quantize_query_weights
 from vllm_torchtpu.kernels.index_selection.fp8.cache import (
     PackedFP8Layout,
     write_fp8_record_words,
@@ -291,7 +292,9 @@ def glm53_dsa_indexer_select(
         row_index: ``[1]`` int32, this device's position on ``row_axis``. It
             comes in as data: ``lax.axis_index`` lowers to ``partition-id``,
             which torch_tpu's SPMD recompile of the module rejects.
-        use_kernels: Use the TPU scorer and SparseCore top-k (default: on TPU).
+        use_kernels: Use the TPU query quantizer, scorer and SparseCore top-k
+            (default: on TPU).
+        scorer_interpret: Run the Pallas kernels in interpret mode (CPU tests).
 
     Returns:
         ``[T, topk_width]`` int32 logical token positions, prefix-packed and -1
@@ -335,8 +338,13 @@ def glm53_dsa_indexer_select(
 
     def local_queries() -> tuple[jax.Array, jax.Array]:
         """Quantized queries and weights, filled in only for this device's rows."""
-        q8, q_scale = kpool.quantize_query(rows_slice(q, row_start, local))
-        w = kpool.indexer_weights(rows_slice(weights, row_start, local), q_scale)
+        q_rows = rows_slice(q, row_start, local)
+        w_rows = rows_slice(weights, row_start, local)
+        if use_kernels:
+            q8, w = quantize_query_weights(q_rows, w_rows, interpret=scorer_interpret)
+        else:
+            q8, q_scale = kpool.quantize_query(q_rows)
+            w = kpool.indexer_weights(w_rows, q_scale)
         if not sharded:
             return q8, w
         # The scorer reads queries at their step row; other rows stay unread.
