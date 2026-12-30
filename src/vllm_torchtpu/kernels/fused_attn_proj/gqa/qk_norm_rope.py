@@ -19,8 +19,9 @@ call reads the q, gate and k head blocks of the projection output and writes q
 in the (T, Hq, D) layout attention takes, k as (T, Hkv * D) and the gate as
 (T, Hq * D). With `kv_dtype` it also reads the v heads and writes k and v cast
 to the KV cache's dtype (the KV cast); without it v stays in the projection
-output for XLA to slice into its consumer. In XLA the same math is ~20 small
-fusions and relayout copies per layer.
+output for XLA to slice into its consumer. Replaces the unfused split,
+per-head RMSNorm, NeoX RoPE, and optional FP8 KV cast with one Pallas call
+(with a post-call reshape of q for Hq > 2).
 """
 
 import functools

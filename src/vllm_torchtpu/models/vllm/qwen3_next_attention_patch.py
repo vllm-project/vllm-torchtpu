@@ -16,15 +16,19 @@
 `Qwen3NextAttention._project_qkv_gate` splits the QKV projection into q, the
 output gate, k and v, applies the per-head GemmaRMSNorms and the partial NeoX
 RoPE. Upstream fuses that only on CUDA/XPU (`use_fused_qk_norm_rope_gate`); on
-TPU it lowers to ~20 small XLA fusions and relayout copies per layer. This
+TPU it defaults to unfused XLA ops when `TPU_FUSED_QK_NORM_ROPE` is off. This
 patch runs it as one Pallas call (`layers/adapter/qk_norm_rope.py`) when the
-layer's numerics are the kernel's: the `tpu` RMSNorm provider and a NeoX RoPE
-that rotates in f32 with per-token [cos | sin] rows, from the in-graph spec
-(`rope_in_graph.in_graph_cos_sin`) or the precomputed table
-(`rotary_embedding.table_cos_sin`); the kernel takes the same rows. Any other
-layer keeps the upstream method. With an fp8 KV cache on the Pallas backend
-the kernel also casts k and v to it, as the backend's quantize_kv would, and
-the backend takes k and v already in its cache dtype as they are.
+layer's numerics match the kernel's: the `tpu` RMSNorm provider and a NeoX
+RoPE that rotates in f32 with per-token [cos | sin] rows, from the in-graph
+spec (`rope_in_graph.in_graph_cos_sin`, including mRoPE) or the precomputed
+table (`rotary_embedding.table_cos_sin`); the kernel takes the same rows. Any
+other layer (including table-mode mRoPE) keeps the upstream method. With an
+fp8 KV cache on the Pallas backend the kernel also casts k and v to it, as the
+backend's quantize_kv would, and the backend takes k and v already in its cache
+dtype as they are.
+
+Off by default pending TPU prefill, decode, and mixed A/B benchmarks and xprof
+trace verification across admitted Hq (2, 4, 6, 8).
 
 A patch because the dispatch lives in the model's own method: no vLLM hook
 reaches the norm and RoPE of this layer before its attention backend.
@@ -53,8 +57,7 @@ def _rotary_dim(rope: Any) -> int | None:
     """The rotary dims of a RoPE whose rows the kernel can take, else None."""
     spec = getattr(rope, "_in_graph_spec", None)
     if spec is not None:
-        # mRoPE (per-section positions) is not checked against the kernel.
-        return spec.rotary_dim if spec.is_neox_style and not spec.is_mrope else None
+        return spec.rotary_dim if spec.is_neox_style else None
     if rotary_embedding.rotates_with_full_table(rope):
         return rope.rotary_dim
     return None

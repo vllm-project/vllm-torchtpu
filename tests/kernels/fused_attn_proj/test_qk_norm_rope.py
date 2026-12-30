@@ -89,6 +89,86 @@ def _reference(qkv, q_w, k_w, cos_sin, hq, hkv, d):
     )
 
 
+def _bf16_bits(x: jax.Array) -> np.ndarray:
+    return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
+
+
+def _bf16_ulp_diff(a: jax.Array, b: jax.Array) -> np.ndarray:
+    def _to_ordered_int(x: jax.Array) -> np.ndarray:
+        bits = _bf16_bits(x).astype(np.int32)
+        return np.where(bits < 0x8000, bits, 0x8000 - bits)
+
+    return np.abs(_to_ordered_int(a) - _to_ordered_int(b))
+
+
+def _assert_bf16_close_ulp(
+    got: jax.Array,
+    want: jax.Array,
+    *,
+    allow_f32_cancel: bool = False,
+    err_msg: str = "",
+) -> None:
+    """Assert bf16 outputs match bit-for-bit except at most a tiny measured
+    fraction of elements differing by <= 2 ULP (or <= 2^-24 on f32 cos/sin
+    near-zero cancellation)."""
+    got_f32 = np.asarray(got.astype(jnp.float32))
+    want_f32 = np.asarray(want.astype(jnp.float32))
+    assert np.all(np.isfinite(got_f32)) and np.all(np.isfinite(want_f32)), err_msg
+    ulp = _bf16_ulp_diff(got, want)
+    diff_frac = float(np.mean(ulp > 0))
+    assert diff_frac <= 1e-3, f"{err_msg}: diff_frac={diff_frac:.6f} > 1e-3"
+    ok = ulp <= 2
+    if allow_f32_cancel:
+        ok = ok | (np.abs(got_f32 - want_f32) <= 2.0**-24)
+    assert np.all(ok), (
+        f"{err_msg}: max_ulp={int(ulp.max())}, "
+        f"max_abs={float(np.abs(got_f32 - want_f32).max()):.3e}"
+    )
+
+
+def _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d):
+    # XLA:CPU sums a long array's rows in another order (2048 rows: 1202 of
+    # 4096 row norms differ by an ulp), so the reference runs per 256 rows.
+    ref = jax.jit(_reference, static_argnums=(4, 5, 6))
+    chunks = [
+        ref(qkv[i : i + 256], q_w, k_w, cos_sin[i : i + 256], hq, hkv, d)
+        for i in range(0, qkv.shape[0], 256)
+    ]
+    return [jnp.concatenate(parts) for parts in zip(*chunks, strict=True)]
+
+
+def _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, *, interpret: bool):
+    hkv, d = 1, 256
+    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, rot, cos_sin_dtype)
+    mult = [(w.astype(jnp.float32) + 1.0).reshape(1, d) for w in (q_w, k_w)]
+    got = qk_norm_rope.qk_norm_rope(
+        qkv,
+        *mult,
+        cos_sin,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=d,
+        gate=True,
+        eps=EPS,
+        interpret=interpret,
+    )
+    want = _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d)
+    # Gate is a plain copy and must be bit-exact. For q/k: with bf16 cos/sin,
+    # products are exact in f32 so any tiny ULP diff comes only from XLA:CPU
+    # rms_norm row-sum reduction order across (tile, hq, d) vs (tile, d); with
+    # f32 cos/sin, FMA contraction can also shift rounding or near-zero
+    # cancellations (e.g. ~1.5e-8 at 7.6e-7).
+    allow_f32_cancel = cos_sin_dtype == jnp.float32
+    for name, g, w in zip(("q", "k", "gate"), got, want, strict=True):
+        assert g.shape == w.shape and g.dtype == w.dtype, name
+        if name == "gate" or not interpret and cos_sin_dtype == jnp.bfloat16:
+            np.testing.assert_array_equal(_bf16_bits(g), _bf16_bits(w), err_msg=name)
+        else:
+            _assert_bf16_close_ulp(
+                g, w, allow_f32_cancel=allow_f32_cancel, err_msg=name
+            )
+
+
 @pytest.mark.parametrize(
     "num_tokens",
     [
@@ -105,40 +185,21 @@ def _reference(qkv, q_w, k_w, cos_sin, hq, hkv, d):
 # f32 rows: the in-graph RoPE spec may evaluate cos/sin in its cache dtype.
 @pytest.mark.parametrize("cos_sin_dtype", [jnp.bfloat16, jnp.float32])
 def test_matches_unfused_math(num_tokens, hq, rot, cos_sin_dtype):
-    hkv, d = 1, 256
-    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, rot, cos_sin_dtype)
-    mult = [(w.astype(jnp.float32) + 1.0).reshape(1, d) for w in (q_w, k_w)]
-    got = qk_norm_rope.qk_norm_rope(
-        qkv,
-        *mult,
-        cos_sin,
-        num_q_heads=hq,
-        num_kv_heads=hkv,
-        head_dim=d,
-        gate=True,
-        eps=EPS,
-        interpret=True,
-    )
-    # XLA:CPU sums a long array's rows in another order (2048 rows: 1202 of
-    # 4096 row norms differ by an ulp), so the reference runs per 256 rows.
-    ref = jax.jit(_reference, static_argnums=(4, 5, 6))
-    chunks = [
-        ref(qkv[i : i + 256], q_w, k_w, cos_sin[i : i + 256], hq, hkv, d)
-        for i in range(0, num_tokens, 256)
-    ]
-    want = [jnp.concatenate(parts) for parts in zip(*chunks, strict=True)]
-    # With f32 rows (or bf16 cos/sin FMA contraction on XLA:CPU) the products
-    # round, so a multiply-add the interpreted kernel contracts can land up to
-    # ~1-2 bf16 ulp off on a few elements across XLA:CPU architectures.
-    for name, g, w in zip(("q", "k", "gate"), got, want, strict=True):
-        assert g.shape == w.shape and g.dtype == w.dtype, name
-        np.testing.assert_allclose(
-            np.asarray(g.astype(jnp.float32)),
-            np.asarray(w.astype(jnp.float32)),
-            rtol=2.0**-6,
-            atol=2.0**-9,
-            err_msg=name,
-        )
+    _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, interpret=True)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_tokens",
+    [1, 8, 64, 128, 300, 2048],
+)
+@pytest.mark.parametrize("hq", [2, 4, 8])
+@pytest.mark.parametrize("rot", [64, 128])
+@pytest.mark.parametrize("cos_sin_dtype", [jnp.bfloat16, jnp.float32])
+def test_tpu_matches_unfused_math(num_tokens, hq, rot, cos_sin_dtype):
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    _check_unfused_math(num_tokens, hq, rot, cos_sin_dtype, interpret=False)
 
 
 @pytest.mark.parametrize(
@@ -176,12 +237,7 @@ def test_rejects_columns_of_another_layout():
         )
 
 
-@pytest.mark.parametrize("hq", [2, 4, 8])
-@pytest.mark.parametrize("num_tokens", [64, 300])
-@pytest.mark.parametrize("scales", [(1.0, 1.0), (0.37, 2.5)])
-def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
-    """With kv_dtype, k and v come out as the attention backend quantizes the
-    unfused k and v (layers/core/quantization.static_per_tensor_quantize_tensor)."""
+def _check_quantized_kv_matches(hq, num_tokens, scales, *, interpret: bool):
     hkv, d = 1, 256
     qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, 64)
     # Spread k and v past the fp8 range so the clamp is exercised.
@@ -198,11 +254,9 @@ def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
         gate=True,
         eps=EPS,
         kv_dtype="float8_e4m3fn",
-        interpret=True,
+        interpret=interpret,
     )
-    q_ref, k_ref, gate_ref = jax.jit(_reference, static_argnums=(4, 5, 6))(
-        qkv, q_w, k_w, cos_sin, hq, hkv, d
-    )
+    q_ref, k_ref, gate_ref = _reference_chunked(qkv, q_w, k_w, cos_sin, hq, hkv, d)
     v = qkv[:, (2 * hq + hkv) * d :]
 
     def quantize(x, scale):
@@ -216,13 +270,13 @@ def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
         ("gate", gate, gate_ref),
     ):
         assert got.shape == want.shape and got.dtype == want.dtype, name
-        if got.dtype == jnp.bfloat16:
-            np.testing.assert_allclose(
-                np.asarray(got.astype(jnp.float32)),
-                np.asarray(want.astype(jnp.float32)),
-                rtol=2.0**-6,
-                atol=2.0**-9,
-                err_msg=name,
+        if name == "q" and interpret:
+            # With bf16 cos/sin, any tiny ULP diff comes from XLA:CPU rms_norm
+            # row-sum reduction order across (tile, hq, d) vs (tile, d).
+            _assert_bf16_close_ulp(got, want, err_msg=name)
+        elif got.dtype == jnp.bfloat16:
+            np.testing.assert_array_equal(
+                _bf16_bits(got), _bf16_bits(want), err_msg=name
             )
         else:
             np.testing.assert_array_equal(
@@ -230,6 +284,25 @@ def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
                 np.asarray(want.astype(jnp.float32)),
                 err_msg=name,
             )
+
+
+@pytest.mark.parametrize("hq", [2, 4, 8])
+@pytest.mark.parametrize("num_tokens", [64, 300])
+@pytest.mark.parametrize("scales", [(1.0, 1.0), (0.37, 2.5)])
+def test_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
+    """With kv_dtype, k and v come out as the attention backend quantizes the
+    unfused k and v (layers/core/quantization.static_per_tensor_quantize_tensor)."""
+    _check_quantized_kv_matches(hq, num_tokens, scales, interpret=True)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("hq", [2, 4, 8])
+@pytest.mark.parametrize("num_tokens", [64, 300])
+@pytest.mark.parametrize("scales", [(1.0, 1.0), (0.37, 2.5)])
+def test_tpu_quantized_kv_matches_the_backend_quantize(hq, num_tokens, scales):
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    _check_quantized_kv_matches(hq, num_tokens, scales, interpret=False)
 
 
 @pytest.mark.tpu_test

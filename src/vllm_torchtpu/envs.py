@@ -926,7 +926,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
     # Opt-in fused Pallas q/k RMSNorm + partial NeoX RoPE + gate split (+ FP8
     # KV quantization on Pallas backend) for Qwen3-Next / Qwen3.5 gated
-    # attention (default off).
+    # attention (in-graph NeoX RoPE including mRoPE, or full-table NeoX RoPE).
+    # Off by default pending TPU prefill/decode/mixed benchmarks and xprof
+    # verification across admitted Hq (2, 4, 6, 8).
     "TPU_FUSED_QK_NORM_ROPE": env_bool("TPU_FUSED_QK_NORM_ROPE", default=False),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its

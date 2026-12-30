@@ -213,7 +213,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
-| `TPU_FUSED_QK_NORM_ROPE` | `False` | Opt-in. Fuses q/k GemmaRMSNorm, partial NeoX RoPE, gate split, and optional FP8 KV cache quantization into a single Pallas kernel for Qwen3-Next and Qwen3.5 gated attention. |
+| `TPU_FUSED_QK_NORM_ROPE` | `False` | Opt-in. Fuses q/k GemmaRMSNorm, partial NeoX RoPE (in-graph including mRoPE, or full-table), gate split, and optional FP8 KV cache quantization into a single Pallas kernel for Qwen3-Next and Qwen3.5 gated attention (`Hq` in `2, 4, 6, 8`; table-mode mRoPE stays unfused). Off by default pending TPU prefill, decode, and mixed A/B benchmarks and xprof trace verification across admitted `Hq`. |
 
 ### Sparse MLA SparseCore gather ring
 
