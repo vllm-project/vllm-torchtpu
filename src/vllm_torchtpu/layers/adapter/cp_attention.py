@@ -22,6 +22,7 @@ DCP ranks own *different* Q heads but share one GQA-replicated KV head.
 from __future__ import annotations
 
 import functools
+from typing import Literal
 
 import jax
 import torch
@@ -105,6 +106,7 @@ def _pallas_rpa_kernel_dcp(
     ),
     decode_query_size: int = 1,
     direct_fp8_q: bool = False,
+    compact_lse: bool | Literal["auto"] = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
@@ -143,7 +145,7 @@ def _pallas_rpa_kernel_dcp(
         attention_scope=attention_scope,
         decode_query_size=decode_query_size,
         return_lse=True,
-        compact_lse="auto" if envs.TPU_BATCHED_RPA_COMPACT_LSE else False,
+        compact_lse=compact_lse,
         out_dtype=out_dtype,
         kv_layout=kv_layout,
     )
@@ -232,6 +234,9 @@ def build_dcp_kernels(
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
+    compact_lse: bool | Literal["auto"] = (
+        "auto" if envs.TPU_BATCHED_RPA_COMPACT_LSE else False
+    )
     base_key = (
         sliding_window,
         sm_scale,
@@ -243,6 +248,7 @@ def build_dcp_kernels(
         cp_rank,
         kv_layout,
         decode_query_size,
+        compact_lse,
     )
     cache_key = ("dcp_cache", *base_key, direct_fp8_q)
     new_key = ("dcp_new", *base_key)
@@ -264,6 +270,7 @@ def build_dcp_kernels(
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             direct_fp8_q=direct_fp8_q,
+            compact_lse=compact_lse,
         )
         op_prefix = (
             "pallas::rpa_dcp_cache_fp8q" if direct_fp8_q else "pallas::rpa_dcp_cache"
@@ -285,6 +292,7 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.NEW_TOKENS_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
+            compact_lse=compact_lse,
         )
         cached_new = _DCP_KERNEL_REGISTRY[new_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_new_{_alloc_instance_id()}", fn
