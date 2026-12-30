@@ -574,8 +574,9 @@ def test_unreduced_overlap_routing_moe_guards_and_op_name(
             layer,
             build_op=lambda *args, **kw: seen.append((args, kw)) or "op",
         )
-        assert seen[-1][0][1:] == ("silu", None, False, False, None)
-        assert seen[-1][1] == {"reduce_output": False}
+        assert len(seen) == 1
+        assert seen[0][0][1:] == ("silu", None, False, False, None)
+        assert seen[0][1] == {"reduce_output": False}
 
         with pytest.raises(ValueError, match="EP == TP > 1"):
             _run_prebuild(layer, tp=4)

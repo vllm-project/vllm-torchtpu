@@ -401,6 +401,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         scatter_desc,
         "default" if vmem_fraction is None else vmem_fraction,
     )
+    reduce_output = True
     if unreduced_overlap:
         if envs.TPU_SUBGROUP_REDUCE_SCATTER:
             from vllm_torchtpu.distributed.subgroup_reduce_scatter import (
@@ -671,15 +672,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
                     SUPPORTED_PALLAS_AR3D_SIZES,
                     _tp_matches_ep_group(expected_size=ep),
                 )
-        return _build_op(
-            mesh,
-            activation,
-            None,
-            False,
-            False,
-            vmem_fraction,
-            reduce_output=False,
-        )
+        order = tuple(range(ep))
+        remote_scatter = False
+        use_sp = False
+        reduce_output = False
     return _build_op(
         mesh,
         activation,
@@ -687,6 +683,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        reduce_output=reduce_output,
     )
 
 
