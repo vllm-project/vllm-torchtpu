@@ -4679,3 +4679,209 @@ def test_forward_draft_skips_mark_draft_padding_when_keep_padding_mask(monkeypat
     )
     assert marks == [(8, 2)]
     assert run_keep_flags == [True, False]
+
+
+def test_mtp_sharded_collectives_skips_precompile_and_suspends_padding_mask(
+    monkeypatch,
+):
+    """Under TPU_MTP_SHARDED_COLLECTIVES=1 (PR #5246), #5254 skips
+    _precompile_mtp_forward when _draft_sv_session is set, skips
+    mark_loop_padding, disables keep_padding_mask in _precompile_mtp_fused_loop,
+    and suspends the padding mask in _forward_draft / _call_mtp_fused_loop."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    monkeypatch.setattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", True, raising=False)
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_forward_context", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_k: contextlib.nullcontext()
+    )
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _fake_suspend():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    monkeypatch.setattr(
+        token_padding, "suspend_padding_mask", _fake_suspend, raising=False
+    )
+
+    # 1. _precompile_mtp_forward returns early when _draft_sv_session is set.
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer._mtp_loop_model = None
+    proposer._draft_sv_session = object()
+    proposer.draft_model = object()
+    proposer.runner = SimpleNamespace(
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        uses_mrope=False,
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        mesh=object(),
+        _dp_num_tokens_across_dp=lambda n: n,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    warmup_called = False
+
+    def _fail_warmup(*_a, **_k):
+        nonlocal warmup_called
+        warmup_called = True
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.compilation.shape_variants.warmup_pass", _fail_warmup
+    )
+    proposer._precompile_mtp_forward()
+    assert not warmup_called
+
+    # 2. _forward_draft skips _mark_draft_padding and suspends padding mask.
+    proposer, _ = _forward_draft_harness(monkeypatch)
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+    marks: list[tuple[int, int]] = []
+    proposer._mark_draft_padding = lambda _c, nt, nv: marks.append((nt, nv))
+    proposer.draft_model = lambda **_k: (
+        events.append("draft") or (torch.zeros((8, 2)), torch.zeros((8, 2)))
+    )
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_forward_context", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_k: contextlib.nullcontext()
+    )
+    proposer._forward_draft(
+        chunk=SimpleNamespace(num_reqs=2, pcp_draft_layout=None),
+        input_ids=torch.zeros(8, dtype=torch.int32),
+        positions=torch.zeros(8, dtype=torch.int32),
+        target_hidden_states=torch.zeros((8, 2)),
+        step_idx=1,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_valid_tokens=2,
+        keep_padding_mask=True,
+    )
+    assert marks == []
+    assert events == ["enter", "draft", "exit"]
+
+    # 3. _call_mtp_fused_loop suspends padding mask even with
+    # keep_padding_mask=True, and _precompile_mtp_fused_loop passes False.
+    events.clear()
+    proposer._mtp_fused_loop_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[8])
+    )
+    proposer._mtp_fused_loop = lambda *_a: (events.append("fused") or torch.zeros(1))
+    proposer._mtp_fused_loop_warm = True
+    md = SimpleNamespace(
+        attn_metadata={},
+        seq_lens=torch.zeros(8, dtype=torch.int32),
+        base_seq_lens=torch.zeros(8, dtype=torch.int32),
+        num_rejected=torch.zeros(8, dtype=torch.int32),
+    )
+    proposer._call_mtp_fused_loop(
+        md,
+        torch.zeros((8, 2)),
+        torch.zeros(8, dtype=torch.int32),
+        torch.zeros((8, 2)),
+        keep_padding_mask=True,
+    )
+    assert events == ["enter", "fused", "exit"]
+
+    seen_keep: list[bool] = []
+    proposer._draft_hidden_size = lambda: 4
+    proposer._draft_target_hidden_size = lambda: 8
+    proposer._build_dp_dummy_draft = lambda n: SimpleNamespace(
+        chunk=object(),
+        loop_query_start_loc=torch.zeros(n + 1, dtype=torch.int32),
+        loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+    proposer._fused_loop_metadata = lambda *_a, **_k: object()
+    proposer._call_mtp_fused_loop = (
+        lambda _md, _lh, _pos, _h, *, keep_padding_mask=False: (
+            seen_keep.append(keep_padding_mask) or torch.zeros(1)
+        )
+    )
+    proposer.runner._mtp_prefill_only = False
+    proposer.runner.pcp_manager = None
+    proposer.runner.uses_mrope = False
+    proposer.runner._hidden_states_dtype = torch.bfloat16
+    proposer.runner.device = torch.device("cpu")
+    proposer.runner._precompile_timed = lambda _n: contextlib.nullcontext()
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda _x: None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.compilation.shape_variants.warmup_pass",
+        lambda _mod, _cfg, sizes, run_bucket: [run_bucket(s) for s in sizes],
+    )
+    proposer._precompile_mtp_fused_loop()
+    assert seen_keep == [False]
+
+    # 4. propose() skips mark_padding_on_device and passes keep_padding_mask=False.
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=4,
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    proposer.draft_chunks = [
+        _make_chunk(
+            input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+            position_ids=torch.zeros(3, dtype=torch.int32, device=device),
+            query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+            start_index=0,
+            num_reqs=3,
+            hidden=1,
+            device=device,
+            hidden_states=torch.zeros((3, 1), device=device),
+            attn_ctx=SimpleNamespace(use_max_model_len=True),
+        )
+    ]
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.tensor([0, 1, 2, 2], dtype=torch.int64, device=device),
+        np.zeros(3, dtype=np.int32),
+    )
+    proposer._loop_bucket = lambda _n: 4
+    propose_events: list[tuple[object, ...]] = []
+    monkeypatch.setattr(e3, "stage_h2d_upload", lambda _r, t: t)
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: propose_events.append(("mark", valid, padded)),
+    )
+    proposer._forward_draft = lambda *, step_idx, keep_padding_mask=False, **_k: (
+        propose_events.append(("forward", step_idx, keep_padding_mask))
+        or (torch.zeros((4, 1), device=device), torch.zeros((4, 1), device=device))
+    )
+    proposer._draft_gather_rows = lambda h, p, lh, _gi: (h[:4], p[:4], lh[:4])
+    proposer._draft_propose_token = lambda _lh: torch.zeros(
+        4, dtype=torch.int32, device=device
+    )
+    proposer.propose(
+        sampled_token_ids=[[1], [2], [3]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert propose_events == [
+        ("forward", 0, False),
+        ("forward", 1, False),
+    ]

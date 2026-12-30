@@ -832,6 +832,7 @@ class Eagle3Proposer:
         suspend_padding_ctx = (
             contextlib.nullcontext()
             if keep_padding_mask
+            and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
             else getattr(
                 token_padding, "suspend_padding_mask", contextlib.nullcontext
             )()
@@ -1746,7 +1747,11 @@ class Eagle3Proposer:
                 every row real; the next target forward restores its own mask.
                 Returns whether loop padding is actively managed for this chunk.
                 """
-                if self.speculative_config.method != "mtp" or self._draft_kv_shared:
+                if (
+                    self.speculative_config.method != "mtp"
+                    or self._draft_kv_shared
+                    or getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
+                ):
                     return False
                 p = padded_nr_per_chunk[ci]
                 rows = (
@@ -2422,7 +2427,9 @@ class Eagle3Proposer:
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
         )
-        if not keep_padding_mask:
+        sharded_mtp = bool(getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False))
+        effective_keep_padding = keep_padding_mask and not sharded_mtp
+        if not effective_keep_padding and not sharded_mtp:
             self._mark_draft_padding(chunk, input_ids.shape[0], num_valid_tokens)
         return self._run_draft_model(
             input_ids=input_ids,
@@ -2430,7 +2437,7 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
-            keep_padding_mask=keep_padding_mask,
+            keep_padding_mask=effective_keep_padding,
         )
 
     def _run_draft_model(
@@ -2458,6 +2465,7 @@ class Eagle3Proposer:
         suspend_padding_ctx = (
             contextlib.nullcontext()
             if keep_padding_mask
+            and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
             else getattr(
                 token_padding, "suspend_padding_mask", contextlib.nullcontext
             )()
@@ -2519,6 +2527,7 @@ class Eagle3Proposer:
         if (
             self.speculative_config.method != "mtp"
             or self._mtp_loop_model is not None
+            or getattr(self, "_draft_sv_session", None) is not None
             or runner._mtp_prefill_only
             or runner.pcp_manager is not None
         ):
@@ -2599,6 +2608,7 @@ class Eagle3Proposer:
                 keep_padding_mask=(
                     self.speculative_config.method == "mtp"
                     and not self._draft_kv_shared
+                    and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
                 ),
             )
             synchronize_tensors(out)
