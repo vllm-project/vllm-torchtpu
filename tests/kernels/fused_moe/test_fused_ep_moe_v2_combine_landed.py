@@ -222,7 +222,8 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 4, 128, 128
     hidden = lane_blocks * lanes
     # bf16 rows of 1024 bytes: unlike hidden and t_local (512), and unlike
-    # the 2048 bytes hidden would give at the f32 item size of `coef`.
+    # the 2048 bytes hidden would give at the f32 item size of `coef` or of
+    # the output.
     row_bytes = hidden * 2
     # 40960 bytes of tables against a 20480-byte budget, which the four
     # windows of a step's 640 entries just fit.
@@ -242,7 +243,7 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
         jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.uniform(0.05, 0.25, (t_local, topk)), jnp.float32),
-        jnp.bfloat16,
+        jnp.float32,
     )
     logged = []
     monkeypatch.setattr(
@@ -258,6 +259,7 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
     assert layer._combine_arrivals(*args).shape == (t_local, hidden)
     assert built == []
+    assert logged[-1].startswith("fused_ep_moe_v2: "), logged
     assert logged[-1].endswith(
         f"got {row_bytes}-byte rows; using XLA combine epilogue"
     ), logged

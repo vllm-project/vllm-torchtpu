@@ -188,7 +188,7 @@ def main(argv=None):
         type=int,
         default=[16384, 32768],
         help="t_local values whose pos and coef tables exceed SMEM, timed "
-        "xla vs windowed; before the windows these fell back to XLA.",
+        "xla vs windowed.",
     )
     parser.add_argument(
         "--in-smem",
