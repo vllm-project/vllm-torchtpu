@@ -116,15 +116,16 @@ class TestAttentionMetadataBuilderPlumbing:
             kv_cache_group_id=kv_cache_group_id,
         )
 
-    def _make_mamba_builder(self, runner, kv_cache_group_id=0, **spec_options):
+    def _make_mamba_builder(self, runner, kv_cache_group_id=0, **manager_params):
         spec = MambaSpec(
             block_size=16,
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
-            **spec_options,
         )
-        _set_kv_cache_group(runner, kv_cache_group_id, _mamba_group("gdn.0", spec))
+        _set_kv_cache_group(
+            runner, kv_cache_group_id, _mamba_group("gdn.0", spec, **manager_params)
+        )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
             layer_names=["gdn.0"],
@@ -640,7 +641,7 @@ class TestAttentionMetadataBuilderPlumbing:
         offsets = None
         if prefill_ckpts:
             spec_options = dict(
-                mamba_cache_mode="align",
+                enable_prefix_caching=True,
                 num_prefill_checkpoint_blocks=1,
                 prefill_checkpoint_alignment=1,
             )

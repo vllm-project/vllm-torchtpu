@@ -28,11 +28,12 @@ from jax.sharding import PartitionSpec
 from model_features_test_utils import turn_on
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_manager_ids
 from vllm_torchtpu.core.kv_cache_compat import (
     get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_num_speculative_blocks,
     get_mamba_prefill_checkpoint_alignment,
     unwrap_layer_spec,
 )
@@ -813,10 +814,11 @@ class TestVllmGatedDeltaNetAttention:
         vllm_config = _vllm_config()
         vllm_config.num_speculative_tokens = num_spec
 
-        spec = attn.get_kv_cache_spec(vllm_config)
+        config = attn.get_kv_cache_config(vllm_config)
 
-        assert isinstance(spec, MambaSpec)
-        assert spec.num_speculative_blocks == blocks
+        assert isinstance(config, KVCacheLayerConfig)
+        assert isinstance(unwrap_layer_spec(config), MambaSpec)
+        assert get_mamba_num_speculative_blocks(config) == blocks
 
     @pytest.mark.parametrize(
         ("kernel_module", "fits", "match"),
@@ -845,7 +847,7 @@ class TestVllmGatedDeltaNetAttention:
         vllm_config.num_speculative_tokens = 3
 
         with pytest.raises(ValueError, match=match):
-            attn.get_kv_cache_spec(vllm_config)
+            attn.get_kv_cache_config(vllm_config)
         expected = [] if kernel_module is None else [(2, 16, 128, 64)]
         assert module.fit_calls == expected
 
