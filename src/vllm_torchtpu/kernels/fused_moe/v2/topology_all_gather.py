@@ -174,8 +174,11 @@ _RAGGED_ROW_ALIGN = 8
 # Blocks each half of a shard's rows is cut into, so a core forwards a block
 # while the next one is still arriving.
 _RAGGED_SPLITS = 4
-# Words of each shard's row count in the count gather.
-_COUNT_WORDS = 8
+# Words of each shard's row count in the count gather. At 8 words XLA turns
+# the gather into an all-reduce over both SparseCores, outside the call,
+# that waits for the routing payload's gather to drain; a lane block of
+# words stays an all-gather inside the call, on its own SparseCore.
+_COUNT_WORDS = 128
 # A core's incoming chip streams, by (half, hop along its chain).
 _RAGGED_STREAMS = (("A", 1), ("A", 2), ("A", 3), ("B", 1), ("B", 2), ("B", 3))
 
