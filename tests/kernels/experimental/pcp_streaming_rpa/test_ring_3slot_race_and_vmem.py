@@ -345,8 +345,7 @@ def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
 ):
     """Run the 3-slot kernel at the Qwen3.5 PCP8 geometry and compare to float64."""
     mesh = _require_tpu_mesh((QWEN35_PCP_SIZE,))
-    q_block_size = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-    global_tokens = QWEN35_PCP_SIZE * q_block_size
+    global_tokens = QWEN35_PCP_SIZE * PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
     fx = _qwen35_fixture(kv_dtype)
     assert _rms(fx["stale"] - fx["expected"]) > 5.0 * fx["tol_rmse"]
     q_lens, history_lens, scale = fx["q_lens"], fx["history_lens"], fx["scale"]
@@ -410,7 +409,6 @@ def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
         k_scale=scale,
         v_scale=scale,
         cp_kv_cache_interleave_size=QWEN35_INTERLEAVE_SIZE,
-        q_block_size=q_block_size,
         kv_layout=kv_layout,
     )
     out = np.asarray(jax.device_get(output), dtype=np.float64)[inverse_order]

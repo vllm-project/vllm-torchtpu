@@ -1412,6 +1412,18 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
     )
 
 
+def _projection_token_block_size(shard_value_dim: int, comm_chunk_size: int) -> int:
+    """Token rows each projection step covers for a PCP-local Z shard width.
+
+    Z shards that fit one physical tile project two communication chunks per
+    step. Wider shards grow the live projection output and GDN state, so they
+    project one chunk per step.
+    """
+    if shard_value_dim > _TPU_TILE_ROWS * _TPU_TILE_COLUMNS:
+        return comm_chunk_size
+    return 2 * comm_chunk_size
+
+
 def _scatter_state_updates(
     pool: jax.Array,
     state_updates: jax.Array,
@@ -1580,11 +1592,8 @@ def fused_qkvz_projection_pcp_gdn(
     shard_value_dim = local_n_v * d_v
     local_dim = 2 * shard_key_dim + shard_value_dim
     expected_local_qkv_dim = 2 * full_key_dim + full_value_dim
-    # Preserve the two-chunk overlap for the original single-tile envelope.
-    # Wider Z shards grow the live projection output and GDN state; reduce
-    # the token tile only for those newly admitted shards.
-    projection_token_block_size = comm_chunk_size * (
-        1 if shard_value_dim > _TPU_TILE_ROWS * _TPU_TILE_COLUMNS else 2
+    projection_token_block_size = _projection_token_block_size(
+        shard_value_dim, comm_chunk_size
     )
     projection_out_block_size = local_dim
     expected_qkvz_dim = expected_local_qkv_dim + full_value_dim

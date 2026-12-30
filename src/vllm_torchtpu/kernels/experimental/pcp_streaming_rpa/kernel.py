@@ -50,6 +50,8 @@ ONLINE_STATE_INIT_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
 PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE = 512
 TPU_HBM_ROW_TILE = 16
 ONLINE_STATE_PADDED_LANES = 128
+# KV pages each attention pass keeps in VMEM; the ring rotates through them.
+KV_RING_SLOTS = 3
 TPU_KV_DMA_ALIGNMENT = 128
 KVLayout = batched_rpa_configs.KVLayout
 
@@ -1517,7 +1519,7 @@ def _run_pcp_page_groups_multi_head(
 
         def _round_loop(round_idx, carry):
             del carry
-            curr_slot = lax.rem(round_idx, 3)
+            curr_slot = lax.rem(round_idx, KV_RING_SLOTS)
             src_rank = lax.rem(my_id + pcp_size - round_idx, pcp_size)
 
             @pl.when(round_idx > 0)
@@ -1535,7 +1537,7 @@ def _run_pcp_page_groups_multi_head(
                     lane=lane,
                 )
 
-            next_slot = lax.rem(round_idx + 1, 3)
+            next_slot = lax.rem(round_idx + 1, KV_RING_SLOTS)
             safe_round_idx = jnp.minimum(round_idx, pcp_size - 2)
             safe_slot_free_round_idx = jnp.clip(round_idx - 2, 0, pcp_size - 2)
 
@@ -2061,7 +2063,7 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         packed_kv_groups = current_kv_local.shape[0]
         page_size = kv_cache_local.shape[-1]
-        kv_vmem_shape = (3, 1, *kv_cache_local.shape[2:])
+        kv_vmem_shape = (KV_RING_SLOTS, 1, *kv_cache_local.shape[2:])
         captured_kv_hbm_shape = (
             *current_kv_local.shape[:-1],
             local_tokens * pcp_size,
@@ -2070,7 +2072,14 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         packed_kv_groups = current_kv_local.shape[1]
         kv_packing = current_kv_local.shape[2]
         page_size = kv_cache_local.shape[2]
-        kv_vmem_shape = (3, 1, page_size, packed_kv_groups, kv_packing, head_dim)
+        kv_vmem_shape = (
+            KV_RING_SLOTS,
+            1,
+            page_size,
+            packed_kv_groups,
+            kv_packing,
+            head_dim,
+        )
         captured_kv_hbm_shape = (
             local_tokens * pcp_size,
             *current_kv_local.shape[1:],
@@ -2209,12 +2218,19 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         page_size = kv_cache_local.shape[-1]
         packed_kv_groups = kv_cache_local.shape[2]
-        kv_vmem_shape = (3, 1, *kv_cache_local.shape[2:])
+        kv_vmem_shape = (KV_RING_SLOTS, 1, *kv_cache_local.shape[2:])
     else:
         page_size = kv_cache_local.shape[2]
         packed_kv_groups = kv_cache_local.shape[3]
         kv_packing = kv_cache_local.shape[4]
-        kv_vmem_shape = (3, 1, page_size, packed_kv_groups, kv_packing, head_dim)
+        kv_vmem_shape = (
+            KV_RING_SLOTS,
+            1,
+            page_size,
+            packed_kv_groups,
+            kv_packing,
+            head_dim,
+        )
     num_tiles = tile_plan.shape[0]
     max_page_groups = num_tiles * block_tables.shape[1]
     num_lanes = 1

@@ -665,7 +665,7 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
         pcp_adapter, "sharded_pcp_ragged_paged_attention", fake_pcp_wrapper
     )
 
-    mesh = SimpleNamespace(shape={"pcp": 16, "tp": 2})
+    mesh = object()
     kernel = pcp_adapter.make_pcp_streaming_rpa_kernel(
         q_scale=None,
         k_scale=0.125,
@@ -682,11 +682,7 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
     assert len(params) == 8
     assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params)
 
-    args = (
-        object(),
-        SimpleNamespace(shape=(8192, 64, 256)),
-        *(object() for _ in range(6)),
-    )
+    args = tuple(object() for _ in range(8))
     assert kernel(*args) == (new_cache, output)
     assert captured["mesh"] is mesh
     assert captured["q"] is args[1]
@@ -705,6 +701,7 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
     assert captured["v_scale"] == 0.25
     assert captured["update_kv_cache"] is True
     assert captured["cp_kv_cache_interleave_size"] == 4
+    assert captured["q_block_size"] is None
 
 
 @pytest.mark.parametrize(
@@ -1300,12 +1297,11 @@ def test_streaming_passes_q_tile_selection_to_wrapper(monkeypatch, q_block_size)
         q_scale=None,
         k_scale=None,
         v_scale=None,
-        mesh=SimpleNamespace(shape={"pcp": 8, "tp": 1}),
+        mesh=object(),
         sliding_window=None,
         skip_kv_update=False,
         cp_kv_cache_interleave_size=128,
         q_block_size=q_block_size,
     )
-    query = SimpleNamespace(shape=(32768, 64, 256))
-    kernel(None, query, None, None, None, None, None, None)
+    kernel(*(object() for _ in range(8)))
     assert captured["q_block_size"] == q_block_size
