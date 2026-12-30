@@ -11,13 +11,16 @@ Arithmetic and rounding match the two buffered kernels: wo_a quantizes each
 group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 8192 with an FP32 scale, whose amax the wo_a epilogues collect.
 
-One kernel step holds at most MAX_TILE tokens in VMEM. Longer inputs
-(prefill) run equal token tiles as grid steps of one kernel, then a shorter
-last tile as a second, static call, each writing its rows of one shared
-output. Every quantization is per row, so tiling does not change any bits.
+One kernel step holds at most LARGE_TILE tokens in VMEM; a tile of more than
+MAX_TILE tokens makes room with shallower weight rings (LARGE_RINGS). Longer
+inputs (prefill) run equal token tiles as grid steps of one kernel, then a
+shorter last tile as a second, static call, each writing its rows of one
+shared output. Every quantization is per row, so tiling does not change any
+bits.
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -48,7 +51,8 @@ MXU_TILE = 256
 B_ISSUE = (5, 6, 7)
 # Weight streams yield to activation and scale copies.
 WEIGHT_PRIORITY = 1
-# All of v7's VMEM. A 320-token tile fits; 384 exceeds it by 224 KiB.
+# All of v7's VMEM. A 320-token tile with RINGS fits; 384 exceeds it by
+# 224 KiB.
 VMEM_LIMIT_BYTES = 64 * 1024**2
 # A single tile of up to DECODE_TILE rows (decode, or a short prefill
 # remainder) needs ~40 MiB (wo_b weight windows and wo_a groups dominate).
@@ -58,14 +62,34 @@ VMEM_LIMIT_BYTES = 64 * 1024**2
 DECODE_TILE = 64
 DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
 MAX_TILE = 320
-# Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
-# chain is faster until the chain's own cost catches up. v7, 50 calls each,
-# fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416 65.3 vs
-# 69.9 us. Token counts in (MAX_TILE, TWO_TILE_MIN) take the chain.
+# Measured when tiles were capped at MAX_TILE rows: just past it, two tiles
+# each read the full weights, so the two-kernel chain was faster until the
+# chain's own cost caught up. v7, 50 calls each, fused vs chain: T330 62.4 vs
+# 58.0 us, T384 64.3 vs 63.3 us, T416 65.3 vs 69.9 us. Token counts in
+# (MAX_TILE, TWO_TILE_MIN) take the chain.
 TWO_TILE_MIN = 416
 # Row granule of the 2D output DMA: Mosaic rejects bf16 row slices that are
 # not whole (16, 128) tiles (v7: T = 1, 100, 300 failed to compile).
 STORE_ROWS = 16
+
+
+class Rings(NamedTuple):
+    """VMEM rings of one token tile."""
+
+    x_depth: int  # activation groups in flight
+    w_depth: int  # wo_a weight groups in flight
+    window_depth: int  # wo_b weight windows in flight
+    b_issue: tuple[int, ...]  # B_ISSUE for the first window_depth windows
+
+
+RINGS = Rings(GROUP_DEPTH, GROUP_DEPTH, WINDOW_DEPTH, B_ISSUE)
+# Tiles of more than MAX_TILE rows (prefill chunks): fewer tiles, so fewer
+# full weight passes, with 2-deep weight rings to fit VMEM (3 + 3 exceeds it
+# by 1.4 MiB at 512 rows). Activations stay 3 deep: group g + 2's land during
+# step g. v7 T1024, 3 runs each: 4 x 256 rows 128.8 us; 2 x 512 rows 106.0,
+# with 2-deep activations 133.4.
+LARGE_TILE = 512
+LARGE_RINGS = Rings(3, 2, 2, (6, 7))
 
 
 def is_supported(
@@ -101,6 +125,7 @@ def _kernel(
     *refs,
     tokens: int,
     start: int | None,
+    b_issue: tuple[int, ...],
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
@@ -110,7 +135,7 @@ def _kernel(
         start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
+    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, b_issue=b_issue)
 
 
 def _aligned(start, size):
@@ -222,15 +247,15 @@ def _tile(
     out,  # [T, 5120] bf16
     # VMEM scratch; P is tokens rounded up to QUANT_ROWS. Padding rows of xb
     # stay zero, so they quantize and project to zeros.
-    xb,  # [GROUP_DEPTH, P, 8, 512] bf16
-    wab,  # [GROUP_DEPTH, 4096, 1024] fp8
+    xb,  # [x_depth, P, 8, 512] bf16
+    wab,  # [w_depth, 4096, 1024] fp8
     qa,  # [2, P, 4096] fp8, quantized wo_a input of groups g and g + 1
     ia,  # [2, P, 1] f32, their BF16 inverse scales
     y,  # [P, 8192] bf16, wo_a output
     ya,  # [P, 1] f32, running row amax of y
     qb,  # [P, 8192] fp8, quantized wo_b input
     xs,  # [P, 1] f32, its row scales
-    wbb,  # [WINDOW_DEPTH, 8192, WINDOW] fp8
+    wbb,  # [window_depth, 8192, WINDOW] fp8
     sav,  # [1, 8192] f32
     sbv,  # [5120] f32
     ob,  # [2, P, WINDOW] bf16
@@ -242,13 +267,14 @@ def _tile(
     *,
     start: int | jax.Array,
     tokens: int,
+    b_issue: tuple[int, ...],
 ):
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
     width = wa.shape[1] // groups
     windows = wb.shape[1] // WINDOW
     chunks = rows_p // QUANT_ROWS
-    group_depth, window_depth = xb.shape[0], wbb.shape[0]
+    x_depth, w_depth, window_depth = xb.shape[0], wab.shape[0], wbb.shape[0]
 
     def succ(slot, depth):
         # Next ring slot. Loops carry the slot instead of computing i % depth,
@@ -335,7 +361,7 @@ def _tile(
         )
 
     def issue_b(g):
-        for i, at in enumerate(B_ISSUE):
+        for i, at in enumerate(b_issue):
             if isinstance(g, int):
                 if g == at:
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
@@ -351,15 +377,15 @@ def _tile(
         # instead of behind every activation copy.
         x_copy(0, 0).start()
         wa_copy(0, 0).start()
-        for g in range(1, group_depth):
+        for g in range(1, x_depth):
             x_copy(g, g).start()
         sb_copy.start()
-        for g in range(1, group_depth):
+        for g in range(1, w_depth):
             wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if rows_p > tokens:
             xb[:, tokens:] = jnp.zeros(
-                (group_depth, rows_p - tokens, *xb.shape[2:]), xb.dtype
+                (x_depth, rows_p - tokens, *xb.shape[2:]), xb.dtype
             )
         x_copy(0, 0).wait()
         quantize_a(0, 0)
@@ -367,38 +393,56 @@ def _tile(
 
     # Step g quantizes group g + 1 and multiplies group g; the two are
     # independent, so the quantize's row chunks run between the matmul's
-    # K-tile pairs. slot is g's parity, static in every caller; cur is g's
-    # ring slot, which group g + group_depth reuses once g's matmul is done.
-    # Returns g + 1's slot.
-    def step(g, slot, cur):
-        nxt = succ(cur, group_depth)
+    # K-tile pairs. slot is g's parity, static in every caller; xcur and
+    # wcur are g's activation and weight ring slots, which groups g + x_depth
+    # and g + w_depth reuse once g's matmul is done. Returns g + 1's slots.
+    shared = x_depth == w_depth
+
+    def refill(g, xcur, wcur):
+        if g + x_depth < groups:
+            x_copy(g + x_depth, xcur).start()
+        if g + w_depth < groups:
+            wa_copy(g + w_depth, wcur).start(priority=WEIGHT_PRIORITY)
+
+    def step(g, slot, xcur, wcur):
+        xnxt = succ(xcur, x_depth)
+        wnxt = xnxt if shared else succ(wcur, w_depth)
         with jax.named_scope("op_a_group"):
             # Both waits first: the scheduler does not move vector work
             # across a DMA wait, so a wait between the two would serialize them.
-            x_copy(g + 1, nxt).wait()
-            wa_copy(g, cur).wait()
+            x_copy(g + 1, xnxt).wait()
+            wa_copy(g, wcur).wait()
             project_a(
                 g,
-                cur,
+                wcur,
                 slot,
                 lambda j: quantize_a(
-                    nxt, 1 - slot, aligned(j * QUANT_ROWS, QUANT_ROWS)
+                    xnxt, 1 - slot, aligned(j * QUANT_ROWS, QUANT_ROWS)
                 ),
             )
 
         if isinstance(g, int):
-            if g + group_depth < groups:
-                x_copy(g + group_depth, cur).start()
-                wa_copy(g + group_depth, cur).start(priority=WEIGHT_PRIORITY)
+            refill(g, xcur, wcur)
         else:
+            if shared:
 
-            @pl.when(g + group_depth < groups)
-            def _():
-                x_copy(g + group_depth, cur).start()
-                wa_copy(g + group_depth, cur).start(priority=WEIGHT_PRIORITY)
+                @pl.when(g + x_depth < groups)
+                def _():
+                    x_copy(g + x_depth, xcur).start()
+                    wa_copy(g + w_depth, wcur).start(priority=WEIGHT_PRIORITY)
+
+            else:
+
+                @pl.when(g + x_depth < groups)
+                def _():
+                    x_copy(g + x_depth, xcur).start()
+
+                @pl.when(g + w_depth < groups)
+                def _():
+                    wa_copy(g + w_depth, wcur).start(priority=WEIGHT_PRIORITY)
 
         issue_b(g)
-        return nxt
+        return xnxt, wnxt
 
     with jax.named_scope("op_a_first"):
         # Group 0's matmul needs only wa0, which lands before x1: run it
@@ -407,29 +451,31 @@ def _tile(
         project_a(0, 0, 0)
         x_copy(1, 1).wait()
         quantize_a(1, 1)
-    x_copy(group_depth, 0).start()
-    wa_copy(group_depth, 0).start(priority=WEIGHT_PRIORITY)
+    refill(0, 0, 0)
     issue_b(0)
 
     # Group 1 runs straight-line ahead of the loop, which removes a 0.8 us
     # gap after it on v7 T288. The loop then takes two steps per iteration
     # so every quantized-input slot is static; the rest run straight-line.
-    step(1, 1, 1)
+    step(1, 1, 1, 1)
     pairs = (groups - 3) // 2
 
+    # The loop carries one slot when both rings have the same depth.
     def pair(p, cur):
         g = 2 * p + 2
-        return step(g + 1, 1, step(g, 0, cur))
+        cur = step(g + 1, 1, *step(g, 0, *((cur, cur) if shared else cur)))
+        return cur[0] if shared else cur
 
-    jax.lax.fori_loop(0, pairs, pair, jnp.int32(2 % group_depth))
+    slots = (jnp.int32(2 % x_depth), jnp.int32(2 % w_depth))
+    jax.lax.fori_loop(0, pairs, pair, slots[0] if shared else slots)
     for g in range(2 + 2 * pairs, groups - 1):
-        step(g, g % 2, g % group_depth)
+        step(g, g % 2, g % x_depth, g % w_depth)
 
     with jax.named_scope("op_a_last"):
         last = groups - 1
         issue_b(last)
-        wa_copy(last, last % group_depth).wait()
-        project_a(last, last % group_depth, last % 2)
+        wa_copy(last, last % w_depth).wait()
+        project_a(last, last % w_depth, last % 2)
 
     def project_b(i, slot):
         def epilogue(p, mx, m, z):
@@ -495,7 +541,19 @@ def _tile(
         out_copy(windows - 1).wait()
 
 
-def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None):
+def _call(
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
+    out,
+    *,
+    tokens: int,
+    count: int,
+    start: int | None,
+    rings: Rings,
+):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
     tile at a static ``start``, written into ``out`` (fresh when None)."""
     total, heads, head_dim = x.shape
@@ -506,20 +564,23 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
     # STORE_ROWS-aligned rows; the caller's rows are sliced back out.
     padded = -(-total // STORE_ROWS) * STORE_ROWS
     rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
-    group_depth, window_depth = GROUP_DEPTH, WINDOW_DEPTH
+    x_depth, w_depth, window_depth, b_issue = rings
+    assert len(b_issue) == window_depth
+    assert all(0 <= at < heads // HEADS_PER_GROUP for at in b_issue)
+    assert heads // HEADS_PER_GROUP > max(x_depth, w_depth)
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start),
+        functools.partial(_kernel, tokens=tokens, start=start, b_issue=b_issue),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
         out_specs=pl.BlockSpec(memory_space=hbm),
         scratch_shapes=(
-            pltpu.VMEM((group_depth, rows, HEADS_PER_GROUP, head_dim), x.dtype),
-            pltpu.VMEM((group_depth, reduction, width), fp8),
+            pltpu.VMEM((x_depth, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+            pltpu.VMEM((w_depth, reduction, width), fp8),
             pltpu.VMEM((2, rows, reduction), fp8),
             pltpu.VMEM((2, rows, 1), f32),
             pltpu.VMEM((rows, features), x.dtype),
@@ -530,8 +591,8 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
             pltpu.VMEM((1, features), f32),
             pltpu.VMEM((n,), f32),
             pltpu.VMEM((2, rows, WINDOW), x.dtype),
-            pltpu.SemaphoreType.DMA((group_depth,)),
-            pltpu.SemaphoreType.DMA((group_depth,)),
+            pltpu.SemaphoreType.DMA((x_depth,)),
+            pltpu.SemaphoreType.DMA((w_depth,)),
             pltpu.SemaphoreType.DMA((window_depth,)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((2,)),
@@ -559,21 +620,44 @@ def fused_output_projection(
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
     total = x.shape[0]
-    groups = x.shape[1] // HEADS_PER_GROUP
-    assert len(B_ISSUE) == WINDOW_DEPTH and all(0 <= at < groups for at in B_ISSUE)
-    assert groups > GROUP_DEPTH
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary.
     sa = sa.reshape(1, wa.shape[1])
     count, tokens, rest = token_tiles(total)
+
+    def rings(rows):
+        return LARGE_RINGS if rows > MAX_TILE else RINGS
+
     # At most two kernels for any token count: the full tiles as grid steps
     # of one, a shorter remainder tile as a second, static call.
     out = None
     if count:
-        out = _call(x, wa, sa, wb, sb, None, tokens=tokens, count=count, start=None)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            None,
+            tokens=tokens,
+            count=count,
+            start=None,
+            rings=rings(tokens),
+        )
     if rest:
         start = count * tokens
-        out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=rest,
+            count=1,
+            start=start,
+            rings=rings(rest),
+        )
     assert out is not None
     # A no-op on the serving buckets, which are STORE_ROWS multiples.
     return out[:total] if out.shape[0] != total else out
@@ -581,11 +665,22 @@ def fused_output_projection(
 
 def token_tiles(total: int) -> tuple[int, int, int]:
     """(count, tokens, rest): ``count`` full tiles of ``tokens`` rows, a
-    QUANT_ROWS multiple of at most MAX_TILE, then a shorter last tile of
-    ``rest`` rows (0 if none). One tile up to MAX_TILE is the whole input."""
+    QUANT_ROWS multiple of at most MAX_TILE or LARGE_TILE, then a shorter last
+    tile of ``rest`` rows (0 if none); (0, 0, total) is one tile."""
     if total <= MAX_TILE:
         return 0, 0, total
-    tiles = -(-total // MAX_TILE)
+    small, large = -(-total // MAX_TILE), -(-total // LARGE_TILE)
+    # A large tile's rows cost more than a small tile's (it is compute bound,
+    # a small one weight-stream bound), so large tiles pay off only when they
+    # save a weight pass for every two of them. v7, us per call, small vs
+    # large tiles: T768 (3 vs 2) 96.4 vs 89.7, T1536 (5 vs 3) 170.3 vs 154.3;
+    # T1100 (4 vs 3) 130.0 vs 134.9, T1280 (4 vs 3) 138.4 vs 144.7.
+    if 2 * (small - large) < large:
+        tiles = small
+    elif large == 1:
+        return 0, 0, total
+    else:
+        tiles = large
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens

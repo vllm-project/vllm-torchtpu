@@ -109,11 +109,16 @@ def test_buffered_projection_traces_memory_space_boundary(monkeypatch, tokens):
         (288, 0, 0, 288),
         (300, 0, 0, 300),
         (320, 0, 0, 320),
-        (330, 1, 192, 138),
-        (416, 1, 224, 192),
-        (512, 2, 256, 0),
-        (1024, 4, 256, 0),
-        (2048, 6, 320, 128),
+        (330, 0, 0, 330),
+        (416, 0, 0, 416),
+        (512, 0, 0, 512),
+        (544, 1, 288, 256),
+        (768, 2, 384, 0),
+        (1024, 2, 512, 0),
+        (1100, 3, 288, 236),
+        (1280, 4, 320, 0),
+        (1536, 3, 512, 0),
+        (2048, 4, 512, 0),
     ],
 )
 def test_output_projection_token_tiles(total, count, tokens, rest):
@@ -123,7 +128,7 @@ def test_output_projection_token_tiles(total, count, tokens, rest):
     # Tiles cover every row once and fit in VMEM; the full tiles are whole
     # accumulator chunks, so the remainder starts on one.
     assert count * tokens + rest == total
-    assert tokens <= fo.MAX_TILE and rest <= fo.MAX_TILE
+    assert tokens <= fo.LARGE_TILE and rest <= fo.LARGE_TILE
     assert tokens % fo.QUANT_ROWS == 0
     assert count == 0 or rest < tokens
 
@@ -240,6 +245,10 @@ def projection_ops():
         (240, "mixed"),
         (288, "mixed"),
         (256, "random"),
+        (500, "random"),
+        (1024, "random"),
+        (1024, "mixed"),
+        (1472, "random"),
         (2048, "random"),
     ],
 )
