@@ -3251,6 +3251,13 @@ class TPUModelRunner(GPUModelRunner):
             layout_plan.descriptor.cache_key,
         )
 
+        # Prepare token substitution indices
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
+            )
+        )
+
         # Speculative decoding metadata.
         spec_decode_metadata = None
         if self.speculative_config:
@@ -3269,6 +3276,9 @@ class TPUModelRunner(GPUModelRunner):
                         num_draft_tokens,
                         self.query_start_loc_np[1 : num_reqs + 1],
                         padded_num_reqs,
+                        # execute_model gathers them from the substituted ids.
+                        drafts_on_device=self.scheduler_config.async_scheduling
+                        and len(cur_input_indices) > 0,
                     )
                 )
 
@@ -3462,13 +3472,6 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             self.set_active_loras(self.input_batch, padded_num_scheduled_tokens_per_req)
-
-        # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
-            )
-        )
 
         self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
 
@@ -3999,6 +4002,11 @@ class TPUModelRunner(GPUModelRunner):
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
                 )
+            # Metadata built with drafts_on_device holds an empty placeholder.
+            assert (
+                spec_decode_metadata is None
+                or spec_decode_metadata.draft_token_ids.numel() > 0
+            ), "drafts_on_device metadata without device drafts"
             draft_input_ids_src = input_ids
 
             # Slice the per-chunk multimodal mask/embeddings (the chunk

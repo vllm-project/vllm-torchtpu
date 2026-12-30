@@ -23,7 +23,8 @@ class SpecDecodeMetadata:
     """
 
     # [padded_logits_length] draft token id validated at each
-    # target_logits_indices slot.
+    # target_logits_indices slot. Built with `drafts_on_device`, an empty
+    # placeholder the caller replaces with the drafts it gathers on device.
     draft_token_ids: torch.Tensor
     # [padded_num_reqs] per-request draft-token count (device copy).
     draft_lengths: torch.Tensor
@@ -70,6 +71,9 @@ class SpeculativeDecodingManager:
         # (logits_indices, target_logits_indices, padded_logits_length) from
         # the cached build — needed to re-extract draft_token_ids on a hit.
         self._meta_cache_np: tuple[np.ndarray, np.ndarray, int] | None = None
+        # draft_token_ids of metadata built with `drafts_on_device`; empty, so a
+        # verification that read it instead of the device drafts would fail.
+        self._no_draft_token_ids: torch.Tensor | None = None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._staged_draft_copy is not None:
@@ -248,6 +252,7 @@ class SpeculativeDecodingManager:
         num_draft_tokens: np.ndarray,
         cu_num_scheduled_tokens: np.ndarray,
         padded_num_reqs: int,
+        drafts_on_device: bool = False,
     ) -> SpecDecodeMetadata:
         """Calculates indices for speculative decoding forward pass and
         rejection sampling.
@@ -256,6 +261,9 @@ class SpeculativeDecodingManager:
           num_draft_tokens: The number of draft tokens for each request.
           cu_num_scheduled_tokens: The cumulative number of scheduled tokens.
           padded_num_reqs: The padded number of requests.
+          drafts_on_device: The caller gathers the drafts to verify from the
+            substituted device input ids (async scheduling), so the host copy
+            of them is neither extracted nor uploaded.
 
         Returns:
           A SpecDecodeMetadata object containing the necessary indices for
@@ -273,14 +281,13 @@ class SpeculativeDecodingManager:
                 self._meta_cache_np
             )
             # draft_token_ids depends on this step's input_ids_cpu content —
-            # always re-extracted and re-transferred.
-            all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
-            padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
-            padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+            # re-extracted and re-transferred unless drafts_on_device.
             return SpecDecodeMetadata(
-                draft_token_ids=torch.from_numpy(padded_draft_token_ids).to(
-                    self.runner.device, non_blocking=True
+                draft_token_ids=self._draft_token_ids_for(
+                    logits_indices,
+                    target_logits_indices,
+                    padded_logits_length,
+                    drafts_on_device,
                 ),
                 draft_lengths=self._meta_cache.draft_lengths,
                 draft_lengths_cpu=self._meta_cache.draft_lengths_cpu,
@@ -331,10 +338,6 @@ class SpeculativeDecodingManager:
             f"logits_indices length {logits_indices.shape[0]}"
         )
 
-        # Compute the draft token ids for validation.
-        all_token_ids = self.runner.input_ids_cpu.numpy()
-        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
-
         # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
@@ -352,9 +355,6 @@ class SpeculativeDecodingManager:
 
         padded_num_draft_tokens = np.zeros(padded_num_reqs, dtype=np.int32)
         padded_num_draft_tokens[: num_draft_tokens.shape[0]] = num_draft_tokens
-
-        padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
-        padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
 
         padded_target_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_target_logits_indices[: target_logits_indices.shape[0]] = (
@@ -382,8 +382,11 @@ class SpeculativeDecodingManager:
         device = self.runner.device
 
         metadata = SpecDecodeMetadata(
-            draft_token_ids=torch.from_numpy(padded_draft_token_ids).to(
-                device, non_blocking=True
+            draft_token_ids=self._draft_token_ids_for(
+                logits_indices,
+                target_logits_indices,
+                padded_logits_length,
+                drafts_on_device,
             ),
             draft_lengths=torch.from_numpy(padded_num_draft_tokens).to(
                 device, non_blocking=True
@@ -416,3 +419,26 @@ class SpeculativeDecodingManager:
             padded_logits_length,
         )
         return metadata
+
+    def _draft_token_ids_for(
+        self,
+        logits_indices: np.ndarray,
+        target_logits_indices: np.ndarray,
+        padded_logits_length: int,
+        drafts_on_device: bool,
+    ) -> torch.Tensor:
+        """The drafts to validate, read from this step's host input ids and
+        uploaded; with `drafts_on_device`, the empty placeholder."""
+        if drafts_on_device:
+            if self._no_draft_token_ids is None:
+                self._no_draft_token_ids = torch.empty(
+                    0, dtype=torch.int32, device=self.runner.device
+                )
+            return self._no_draft_token_ids
+        all_token_ids = self.runner.input_ids_cpu.numpy()
+        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+        padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
+        padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+        return torch.from_numpy(padded_draft_token_ids).to(
+            self.runner.device, non_blocking=True
+        )
