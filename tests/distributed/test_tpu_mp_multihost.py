@@ -165,6 +165,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         port=9001,
         key_prefix="tpu_mp_nnodes",
         slices=[],
+        preset_sb="",
     )
     topology.assert_called_once_with(8)
     ports = "8500,8501,8502,8503" if base_port else "8070,8071,8072,8073"
@@ -228,6 +229,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         port=9001,
         key_prefix="tpu_mp_dp",
         check_host_ips=ANY,
+        preset_sb="",
     )
     topology.assert_called_once_with(8)
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
@@ -306,6 +308,7 @@ def test_dp_refuses_two_slices_on_one_host(monkeypatch, host_ips, repeated):
     for i, ip in enumerate(host_ips):
         published[f"tpu_mp_dp_ip_{i}"] = ip.encode()
         published[f"tpu_mp_dp_sb_host_{i}"] = ip.encode()
+        published[f"tpu_mp_dp_preset_sb_{i}"] = b""
     store = Mock()
     store.get.side_effect = published.__getitem__
     monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
@@ -518,6 +521,7 @@ def test_a_slice_of_two_hosts_describes_its_own_hosts(bootstrap, rank):
         port=9001,
         key_prefix="tpu_mp_nnodes",
         slices=[4, 4],
+        preset_sb=None,
     )
     first = rank // 2 * 2
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
@@ -706,6 +710,155 @@ def test_sliced_pipeline_overrides_preset_slicebuilder_addresses(
     rendezvous.return_value = _hosts(3)
     monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "preset-0:1,preset-1:2")
     mp.prepare_mp_multihost_env(_sliced_config(0, 3, 4, pp=3), _layout((2, 1), 3, 4))
+    rendezvous.assert_called_once_with(
+        num_peers=3,
+        peer_index=0,
+        master_addr="10.0.0.1",
+        port=9001,
+        key_prefix="tpu_mp_nnodes",
+        slices=[2, 1],
+        preset_sb=None,
+    )
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
         f"sb-{host}:{8070 + port}" for host in (0, 1) for port in range(4)
     )
+
+
+@pytest.mark.parametrize(
+    "peer0_preset,peer1_preset,expected_msg",
+    [
+        (
+            "10.0.0.1:18001,10.0.0.2:18002",
+            "10.0.0.1:19001,10.0.0.2:19002",
+            "mismatched TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        ),
+        (
+            "10.0.0.1:18001,10.0.0.2:18002",
+            "",
+            "node 1: unset",
+        ),
+    ],
+    ids=["different_values", "only_one_host_set"],
+)
+def test_rendezvous_rejects_mismatched_preset_slicebuilder_addresses(
+    monkeypatch, peer0_preset, peer1_preset, expected_msg
+):
+    stored = {
+        "test_ip_0": b"10.0.0.1",
+        "test_ip_1": b"10.0.0.2",
+        "test_sb_host_0": b"",
+        "test_sb_host_1": b"10.0.0.2" if not peer1_preset else b"",
+        "test_preset_sb_1": peer1_preset.encode(),
+        "test_xprof_session_id": b"99",
+    }
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    resolve = Mock(side_effect=AssertionError("should not resolve"))
+    validate = Mock(side_effect=AssertionError("should not validate"))
+    monkeypatch.setattr(mp, "resolve_local_slicebuilder_host", resolve)
+    monkeypatch.setattr(mp, "validate_slicebuilder_hosts", validate)
+    with pytest.raises(ValueError, match=expected_msg):
+        mp._rendezvous_hosts(
+            num_peers=2,
+            peer_index=0,
+            master_addr="10.0.0.1",
+            port=9001,
+            key_prefix="test",
+            preset_sb=peer0_preset,
+        )
+    resolve.assert_not_called()
+    validate.assert_not_called()
+
+
+def test_rendezvous_matches_preset_after_entry_whitespace_normalization(monkeypatch):
+    stored = {
+        "test_ip_0": b"10.0.0.1",
+        "test_ip_1": b"10.0.0.2",
+        "test_sb_host_0": b"",
+        "test_sb_host_1": b"",
+        "test_preset_sb_1": b"10.0.0.1:18001,10.0.0.2:18002",
+        "test_xprof_session_id": b"99",
+    }
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    monkeypatch.setattr(mp.time, "time_ns", lambda: 99)
+    host_ips, sb_hosts, session = mp._rendezvous_hosts(
+        num_peers=2,
+        peer_index=0,
+        master_addr="10.0.0.1",
+        port=9001,
+        key_prefix="test",
+        preset_sb=" 10.0.0.1:18001 , 10.0.0.2:18002 ",
+    )
+    assert host_ips == ["10.0.0.1", "10.0.0.2"]
+    assert sb_hosts == ["", ""]
+    assert session == "99"
+    assert stored["test_preset_sb_0"] == b"10.0.0.1:18001,10.0.0.2:18002"
+
+
+@pytest.mark.parametrize("mode", ["nnodes", "dp"])
+def test_mp_preset_ipv6_skips_hostname_resolution_and_dns_validation(monkeypatch, mode):
+    preset = "pod-0.svc:18001,pod-1.svc:18002"
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset)
+    key_prefix = "tpu_mp_nnodes" if mode == "nnodes" else "tpu_mp_dp"
+    stored = {
+        f"{key_prefix}_ip_1": b"2001:db8::2",
+        f"{key_prefix}_sb_host_1": b"",
+        f"{key_prefix}_preset_sb_1": preset.encode(),
+        f"{key_prefix}_xprof_session_id": b"99",
+    }
+    if mode == "nnodes":
+        stored[f"{key_prefix}_slices_1"] = b""
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "2001:db8::1")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        Mock(side_effect=AssertionError("DNS must not be queried")),
+    )
+    resolve = Mock(side_effect=AssertionError("resolve_local_slicebuilder_host called"))
+    validate = Mock(side_effect=AssertionError("validate_slicebuilder_hosts called"))
+    monkeypatch.setattr(mp, "resolve_local_slicebuilder_host", resolve)
+    monkeypatch.setattr(mp, "validate_slicebuilder_hosts", validate)
+    topology = Mock(return_value="1,2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+
+    if mode == "nnodes":
+        mp.prepare_mp_multihost_env(
+            SimpleNamespace(
+                nnodes=2,
+                node_rank=0,
+                local_world_size=1,
+                master_addr="2001:db8::1",
+                master_port=9000,
+            )
+        )
+    else:
+        assert mp.prepare_mp_multihost_dp_env(
+            SimpleNamespace(
+                data_parallel_size=2,
+                data_parallel_size_local=1,
+                data_parallel_rank=0,
+                data_parallel_rpc_port=9000,
+                data_parallel_master_ip="2001:db8::1",
+                world_size=1,
+                local_world_size=1,
+            ),
+            2,
+        )
+
+    resolve.assert_not_called()
+    validate.assert_not_called()
+    assert stored[f"{key_prefix}_sb_host_0"] == b""
+    assert stored[f"{key_prefix}_preset_sb_0"] == preset.encode()
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == preset
+    topology.assert_called_once_with(2)
