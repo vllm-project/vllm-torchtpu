@@ -435,9 +435,16 @@ def mhc_pre_gated(
     )
     (x2d,) = utils.pad_to(padded_tokens, x2d)
 
+    declared_vmem, cost_estimate = utils.decode_seam_params(
+        padded_tokens,
+        _vmem_need(tb),
+        vmem_limit_bytes,
+        bytes_accessed=padded_tokens * (2 * hc_hidden + 2 * hidden_size)
+        + 3 * hc_mult3 * hc_hidden * 2,
+    )
     compiler_params = pltpu.CompilerParams(
         dimension_semantics=("parallel",),
-        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_limit_bytes=declared_vmem,
         disable_bounds_checks=True,
     )
 
@@ -474,6 +481,7 @@ def mhc_pre_gated(
             jax.ShapeDtypeStruct((padded_tokens, hidden_size), jnp.bfloat16),
         ],
         compiler_params=compiler_params,
+        cost_estimate=cost_estimate,
     )(
         x2d,
         fn_hi,

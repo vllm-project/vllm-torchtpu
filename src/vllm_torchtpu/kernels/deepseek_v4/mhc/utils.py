@@ -17,6 +17,7 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 
 # bf16 tiles are (16, 128); keep token blocks sublane-aligned.
 SUBLANE = 16
@@ -25,6 +26,35 @@ SUBLANE = 16
 # fused_moe use the same constant). Never rely on the backend default —
 # it varies by Mosaic version.
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+
+
+# Decode seams of the gated kernels (one block of at most this many tokens)
+# declare only what they need, plus this margin, so XLA's memory-space
+# assignment can keep the next sublayer's projection weights in VMEM across
+# the call. Their device time at decode is mostly the Sinkhorn chain's
+# latency, which a FLOP count does not show, so their cost estimate states it
+# directly: ~5.5 us per decode seam on tpu7x, as bf16 MXU-equivalent FLOPs.
+DECODE_SEAM_TOKENS = 64
+DECODE_SEAM_VMEM_MARGIN_BYTES = 8 * 1024 * 1024
+DECODE_SEAM_COST_FLOPS = 6 * 10**9
+
+
+def decode_seam_params(
+    num_tokens: int, vmem_need: int, vmem_limit_bytes: int, bytes_accessed: int
+) -> tuple[int, pl.CostEstimate | None]:
+    """(declared VMEM, cost estimate) of a gated mHC kernel call.
+
+    Larger calls keep ``vmem_limit_bytes`` and no estimate.
+    """
+    if num_tokens > DECODE_SEAM_TOKENS:
+        return vmem_limit_bytes, None
+    declared = min(vmem_limit_bytes, vmem_need + DECODE_SEAM_VMEM_MARGIN_BYTES)
+    cost = pl.CostEstimate(
+        flops=DECODE_SEAM_COST_FLOPS,
+        transcendentals=0,
+        bytes_accessed=bytes_accessed,
+    )
+    return declared, cost
 
 
 def round_up(x: int, multiple: int) -> int:
