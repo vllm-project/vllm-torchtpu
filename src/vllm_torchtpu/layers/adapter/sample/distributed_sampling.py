@@ -422,3 +422,33 @@ def sample_by_cutoff_search(
     payload, u_cross = _shard_sample_payload(masked, vocab_start, tp_size, u)
     gathered = _all_gather_per_shard(payload, tp_size)
     return _pick_shard_winner(gathered, u_cross, greedy, temperatures)
+
+
+def sampled_token_logprobs(
+    owner: torch.nn.Module, hidden_states: torch.Tensor, tokens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(logprobs, ranks)`` for ``tokens`` from each rank's shard.
+
+    Reduces each shard before TP collectives, returning ``[B, 1]`` float32
+    log-probabilities and ``[B]`` int32 ranks (logits at or above the token).
+    """
+    logits, vocab_start, _, tp_size = _prepare_shard_logits(owner, hidden_states)
+    logits = logits.to(torch.float32)
+    token_ids = (
+        torch.arange(logits.shape[-1], dtype=torch.int32, device=logits.device)
+        + vocab_start
+    )
+    is_token = token_ids.unsqueeze(0) == tokens.to(torch.int32)
+    # Zero on every shard but the one that holds the token.
+    zero = torch.zeros((), dtype=logits.dtype, device=logits.device)
+    token_logit = torch.where(is_token, logits, zero).sum(dim=-1, keepdim=True)
+    shard_lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+    gathered = _all_gather_per_shard(
+        torch.cat([token_logit, shard_lse], dim=-1), tp_size
+    )
+    token_logit = gathered[:, :, 0].sum(dim=-1, keepdim=True)
+    logprobs = token_logit - torch.logsumexp(gathered[:, :, 1], dim=-1, keepdim=True)
+    # float32 counts are exact below 2**24 tokens.
+    shard_rank = (logits >= token_logit).sum(dim=-1, dtype=torch.float32)
+    ranks = tensor_model_parallel_all_reduce(shard_rank).to(torch.int32)
+    return logprobs, ranks
