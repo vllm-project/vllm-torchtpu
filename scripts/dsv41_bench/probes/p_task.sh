@@ -163,7 +163,7 @@ agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy
 }
 
 run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 8000 + i
-  local hosts n; read -ra hosts <<< "$P_HOSTS"
+  local hosts n root=$OUT; read -ra hosts <<< "$P_HOSTS"
   read -r D_IP D_PORT D_DP <<< "${D_ADDRS[$1]}"; PORT=$(( 8000 + $1 ))
   if (( K_D > 1 )); then
     n=$(( ${#hosts[@]} * 8 / K_D )); P_RANKS="$(( $1 * n )) $n" OUT=$OUT/d$1; mkdir -p "$OUT"
@@ -186,7 +186,13 @@ run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 
             --decode-rank "$r" --corpus-glob "$W/src/**/*.py" > "$OUT/smoke_rank$r.txt" 2>&1
         done
         python3 "$H/bc_report.py" smoke "$OUT"/smoke_rank*.txt | tee -a "$OUT/verdict"
-        (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; } ;;
+        (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; }
+        # The score needs every D: the others wait here, and stop within 10 minutes if one failed.
+        : > "$root/smoke_ok$1"
+        for _ in $(seq 120); do
+          n=$(find "$root" -maxdepth 1 -name 'smoke_ok*' | wc -l); (( n >= K_D )) && break; sleep 5
+        done
+        (( n >= K_D )) || { log "STOP: smoke passed on $n of $K_D D"; exit 7; } ;;
       1a)
         proxy_up 1a "$D_SLOTS" 64 0
         agentx 1a "$P_USERS"

@@ -41,15 +41,24 @@ def scrapes(metrics: pathlib.Path, lo: float, hi: float) -> list[tuple[int, path
     return [s for s in stamped if first[0] <= s[0] <= last[0]]
 
 
+# The logprob gap under which two first tokens are a tie: the same prompt moves by 0.1 to 1.2 between the PD
+# path and the reference in passing runs. A prompt with broken KV answers with words outside the reference's top.
+TIE = 1.0
+
+
 def smoke(files: list[str]) -> int:
-    """PASS when every pd / pd_hit row's first word matches the direct-D reference."""
+    """PASS when every pd / pd_hit row starts with the direct-D reference's first word, or one tied with it."""
     rows = []
     for name in files:
         for line in open(name, errors="replace"):
-            m = re.search(r"^\s*(\d+) (pd|pd_hit)\s+text (.+?) vs ref (.+?) max\|dlogprob\| (\S+)", line)
+            m = re.search(
+                r"^\s*(\d+) (pd|pd_hit)\s+text (.+?) vs ref (.+?) max\|dlogprob\| (\S+)\s+ref top5 (\[.*\])", line
+            )
             if m:
                 pd, ref = (ast.literal_eval(m.group(i)).split()[:1] for i in (3, 4))
-                rows.append((name, m.group(1), m.group(2), pd == ref, m.group(5)))
+                top = ast.literal_eval(m.group(6))
+                tied = [token.split()[:1] for token, logprob in top if top[0][1] - logprob <= TIE]
+                rows.append((name, m.group(1), m.group(2), pd == ref or pd in tied, m.group(5)))
     for row in rows:
         print("smoke", *row)
     ok = len(rows) == 4 * len(files) and all(r[3] for r in rows)
