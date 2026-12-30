@@ -48,6 +48,33 @@ _NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 # `TpuInfo.get_sublane_tiling` gives bf16: the gate / up split must fall on
 # one.
 _BF16_ROWS = 16
+# A tile's sublanes (`num_sublanes` of every chip): a token block is whole
+# rows of tiles.
+_SUBLANES = 8
+
+
+def swiglu_block(
+    num_tokens: int, hidden: int, inter: int, block_tokens: int, vmem_capacity: int
+) -> int:
+    """Tokens per grid step: the weights, double-buffered token and output
+    blocks, the f32 gate, up and output products and the bf16 gate, up,
+    SiLU and product within the kernel's VMEM limit (3/8 of the chip's).
+    Halves the block until it fits."""
+    limit = vmem_capacity * 3 // 8
+
+    def need(block: int) -> int:
+        return 6 * inter * hidden + block * (12 * hidden + 16 * inter)
+
+    block = min(block_tokens, num_tokens)
+    while need(block) > limit and block > _SUBLANES:
+        block = max(_SUBLANES, block // 2 // _SUBLANES * _SUBLANES)
+    if need(block) > limit:
+        raise NotImplementedError(
+            f"swiglu_mlp needs {need(block) / 2**20:.1f} MiB of VMEM at {block} "
+            f"tokens per block, above its {limit / 2**20:.0f} MiB limit; shard "
+            "the MLP over more chips"
+        )
+    return block
 
 
 def _dot(x: jax.Array, w: jax.Array, dims) -> jax.Array:
@@ -78,7 +105,8 @@ def swiglu_mlp(
         x: `[T, D]` bf16 input.
         w_gate_up: `[2 * I, D]` bf16 gate rows then up rows.
         w_down: `[I, D]` bf16 down projection (`[in, out]`).
-        block_tokens: tokens per grid step.
+        block_tokens: tokens per grid step at most (`swiglu_block`), a
+            multiple of 8.
 
     Returns:
         `[T, D]` bf16.
@@ -90,6 +118,7 @@ def swiglu_mlp(
         assert a.dtype == jnp.bfloat16, f"swiglu_mlp takes bf16, got {a.dtype}"
     assert w_gate_up.shape == (2 * inter, hidden), w_gate_up.shape
     assert w_down.shape == (inter, hidden), w_down.shape
+    assert block_tokens % _SUBLANES == 0, block_tokens
     if inter % _BF16_ROWS:
         raise NotImplementedError(
             f"swiglu_mlp splits the gate and up rows on a {_BF16_ROWS}-row tile; "
@@ -103,7 +132,7 @@ def swiglu_mlp(
             f"of weights exceed a quarter of the chip's "
             f"{vmem_capacity / 2**20:.0f} MiB; shard the MLP over more chips"
         )
-    block = min(block_tokens, num_tokens)
+    block = swiglu_block(num_tokens, hidden, inter, block_tokens, vmem_capacity)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     rows = pl.BlockSpec((block, hidden), lambda i: (i, 0))
     out_shape = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
