@@ -928,18 +928,21 @@ def split_staged_walk_products(
     mamba_ckpt_window: int,
     with_prefill_ckpts: bool,
     products: tuple,
-) -> tuple[dict[int, torch.Tensor], dict[int, tuple] | None]:
+    two_slot: bool = False,
+) -> tuple[dict[int, torch.Tensor], dict[int, tuple] | None, torch.Tensor | None]:
     """Maps the outputs of `_staged_walk_products` back to group ids.
 
-    Returns ({gid: table}, {gid: (state, ckpt | None, prefill_ckpt | None)}),
-    the second None without mamba entries. `with_prefill_ckpts` says whether
-    the products were computed with prefill checkpoint offsets.
+    Returns ({gid: table}, {gid: (state, ckpt | None, prefill_ckpt | None)},
+    window_boundary), the second None without mamba entries and the third
+    None unless `two_slot`. `with_prefill_ckpts` and `two_slot` say whether
+    the products were computed with prefill checkpoint offsets and with
+    two-slot checkpoint rows.
     """
     n_tables = len(gids)
     n_mamba = len(mamba_geom)
     tables = {gid: products[i] for i, gid in enumerate(gids)}
     if not n_mamba:
-        return tables, None
+        return tables, None, None
     states = products[n_tables : n_tables + n_mamba]
     rest = products[n_tables + n_mamba :]
     if mamba_ckpt_window > 1:
@@ -947,6 +950,10 @@ def split_staged_walk_products(
         rest = rest[n_mamba:]
     else:
         ckpts = (None,) * n_mamba
+    window_boundary = None
+    if two_slot:
+        window_boundary = rest[0]
+        rest = rest[1:]
     # Prefill checkpoint ids follow, one per group that declares them.
     prefill_ckpts = iter(rest)
     mamba_products: dict[int, tuple] = {}
@@ -957,7 +964,7 @@ def split_staged_walk_products(
             else None
         )
         mamba_products[gids[entry_index]] = (states[j], ckpts[j], prefill_ckpt)
-    return tables, mamba_products
+    return tables, mamba_products, window_boundary
 
 
 def stage_block_table_uploads(
@@ -1042,13 +1049,16 @@ def stage_block_table_uploads(
         ctx.query_start_loc if two_slot else None,
         two_slot,
     )
-    tables, mamba_products = split_staged_walk_products(
+    tables, mamba_products, window_boundary = split_staged_walk_products(
         plan.gids,
         plan.mamba_geom,
         ctx.mamba_ckpt_window,
         ctx.mamba_prefill_ckpt_offsets is not None,
         products,
+        two_slot,
     )
     ctx.staged_block_tables = tables
     if mamba_products is not None:
         ctx.staged_mamba_products = mamba_products
+    if window_boundary is not None:
+        ctx.mamba_window_boundary = window_boundary
