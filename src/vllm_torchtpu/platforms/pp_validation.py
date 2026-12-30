@@ -22,12 +22,11 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 )
 
 
-def _torch_tpu_builds_stage_meshes() -> bool:
-    """Whether the installed torch_tpu builds a Pallas mesh over a pipeline
-    stage's process group; its releases accept world-size meshes only."""
-    from torch_tpu._internal.pallas import pallas
-
-    return not hasattr(pallas, "_validate_pallas_mesh_world_size")
+def _serves_stages_of_several_devices() -> bool:
+    """Whether pipeline stages of several devices are served. torch_tpu builds
+    a Pallas mesh over a stage's process group, but no TPU test serves such a
+    stage yet."""
+    return False
 
 
 # The `layer_types` spellings vLLM counts as full-attention layers
@@ -99,15 +98,67 @@ _REMOVED_PIPELINE_ENVS = {
 }
 
 
+def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
+    """Refuses a pipeline over several slices on what it does not run yet;
+    checked before the slices are fitted to the stages and hosts, so the
+    first error names what to change first."""
+    from vllm_torchtpu import envs
+
+    parallel_config = vllm_config.parallel_config
+    # Each slice is a torch.distributed world of its own, brought up by the
+    # mp backend's --nnodes launch.
+    if parallel_config.data_parallel_size > 1:
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "data parallelism yet. Use --data-parallel-size 1."
+        )
+    if envs.TPU_MULTIHOST_BACKEND == "ray":
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) runs on the mp "
+            "backend only. Unset TPU_MULTIHOST_BACKEND and launch every host "
+            "with --nnodes and --node-rank."
+        )
+    if (
+        vllm_config.kv_transfer_config is not None
+        or vllm_config.cache_config.kv_offloading_size is not None
+    ):
+        # Every worker of an engine starts a KV connector with a broadcast
+        # over its pipeline group, which a sliced pipeline does not have;
+        # vLLM adds the connector of --kv-offloading-size after this check.
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "KV transfer connectors yet, KV offloading included. Drop "
+            "--kv-transfer-config and --kv-offloading-size."
+        )
+    if vllm_config.speculative_config is not None:
+        # A pipeline drafts only as prefill-only MTP on a KV producer, which
+        # needs the KV connector refused above.
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "speculative decoding yet. Drop --speculative-config."
+        )
+
+
 def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
     Raises NotImplementedError naming the unsupported feature, and
-    ValueError for a removed pipeline env var that is still set or a
+    ValueError for a removed pipeline env var that is still set, a
     buffered hand-off depth below one or deeper than a device's receive
-    flags allow.
+    flags allow, or slices (``additional_config["pp_slices"]``) that do not
+    split the stages and hosts into whole slices, which also refuses slices
+    on an engine without a pipeline. Resolves the slices
+    (``pp_slices.resolve_pipeline_slices``).
     """
+    from vllm_torchtpu.distributed.pp_slices import (
+        resolve_pipeline_slices,
+        slices_requested,
+    )
+
     parallel_config = vllm_config.parallel_config
+    if slices_requested(vllm_config):
+        _refuse_what_slices_do_not_run(vllm_config)
+    resolve_pipeline_slices(vllm_config)
     if parallel_config.pipeline_parallel_size <= 1:
         return
     for name, remedy in _REMOVED_PIPELINE_ENVS.items():
@@ -128,19 +179,18 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
             parallel_config.data_parallel_size > 1
             and parallel_config.enable_expert_parallel
         )
-    ) and not _torch_tpu_builds_stage_meshes():
+    ) and not _serves_stages_of_several_devices():
         # A stage of several devices builds its meshes, and the hand-off its
         # per-column mesh, over a group smaller than the world.
-        # TODO: google-pytorch/torch_tpu#4387 builds those for a group
-        # made standalone; make each stage group standalone and drop this
-        # guard once the pinned torch_tpu has it.
+        # TODO: Admit these stages once a TPU integration test serves
+        # PP x PCP prefill (and PP x DP-EP for the expert-parallel case).
         unsupported = (
             "pipeline stages of several devices (context parallelism, or expert "
-            "parallelism across data-parallel ranks) with this torch_tpu"
+            "parallelism across data-parallel ranks)"
         )
         remedy = (
-            " They need a torch_tpu that builds Pallas meshes over a stage's"
-            " process group."
+            " Use --prefill-context-parallel-size 1, and expert parallelism"
+            " only with --data-parallel-size 1."
         )
     elif (
         parallel_config.prefill_context_parallel_size > 1

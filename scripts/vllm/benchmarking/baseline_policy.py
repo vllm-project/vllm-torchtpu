@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -56,6 +57,35 @@ class BaselinePolicy:
     state: str = DEVELOPMENT
     owner: str | None = None
     approval: BaselineApproval | None = None
+
+
+def finite_number(value: Any) -> float | None:
+    """Return float(value) if value is a finite real number (not bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def positive_number(value: Any, name: str) -> float:
+    """Validate that value is a strictly positive finite float (not bool)."""
+    num = finite_number(value)
+    if num is None or num <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return num
+
+
+def check_completion_floor(completed: float, total: float) -> str | None:
+    """Return a completion-floor failure string, or None when at or above floor."""
+    if total <= 0:
+        return f"completed=0/0 (0.00%) target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
+    ratio = completed / total
+    if ratio + FLOAT_EPSILON < COMPLETION_FLOOR_RATIO:
+        return (
+            f"completed={completed:g}/{total:g} ({ratio * 100:.2f}%) "
+            f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
+        )
+    return None
 
 
 def reject_json_constant(token: str) -> Any:

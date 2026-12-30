@@ -60,10 +60,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     engine arguments shape the artifact, and its frontend arguments, which do not,
     are reported and ignored (see `ignored_frontend_args`).
     """
-    try:
-        from vllm.entrypoints.launchers.cli_args import make_arg_parser
-        from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+    try:
         parser: argparse.ArgumentParser = make_arg_parser(
             FlexibleArgumentParser(
                 prog="python -m vllm_torchtpu.experimental.export",
@@ -218,6 +218,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "them as an Orbax checkpoint in the existing artifact at --output-dir."
         ),
     )
+    export_group.add_argument(
+        "--runtime-reserve-gib",
+        type=float,
+        default=4.0,
+        help=(
+            "Per-device HBM (GiB) reserved for runtime helper executables and "
+            "temporary buffers when auto-sizing num_blocks to HBM (ignored when "
+            "--kv-cache-memory-bytes is set). Default 4.0."
+        ),
+    )
+    export_group.add_argument(
+        "--unified-hybrid-pool",
+        action="store_true",
+        default=False,
+        help=(
+            "Use a single unified physical page pool for both attention KV and "
+            "recurrent states."
+        ),
+    )
     # Internal: marks a worker process started by `main`.
     parser.add_argument("--export-worker", action="store_true", help=argparse.SUPPRESS)
     # Internal: set by the launchers on the workers they start.
@@ -242,6 +261,8 @@ _EXPORT_DESTS = frozenset(
         "max_verify_tokens",
         "debug_taps",
         "export_mode",
+        "runtime_reserve_gib",
+        "unified_hybrid_pool",
         "export_worker",
         "jax_coordinator",
         "checkpoint_data_dir",
@@ -533,6 +554,11 @@ def run_export_from_args(
             export_cfg, speculative_config=speculative_config
         )
 
+    reserve_gib = float(getattr(args, "runtime_reserve_gib", 4.0))
+    if reserve_gib < 0:
+        raise ValueError(f"--rvllm-runtime-reserve-gib must be >= 0, got {reserve_gib}")
+    rvllm_runtime_reserve_bytes = round(reserve_gib * (1024**3))
+
     if isinstance(model, api.ExportableTextOnlyLLM):
         exportable = model
     else:
@@ -540,6 +566,7 @@ def run_export_from_args(
             model=model,
             export_config=export_cfg,
             vllm_config=vllm_config,
+            unified_hybrid_pool=bool(getattr(args, "unified_hybrid_pool", False)),
         )
         cache_cfg = vllm_config.cache_config
         kv_cache_memory_bytes = cache_cfg.kv_cache_memory_bytes
@@ -549,7 +576,9 @@ def run_export_from_args(
             and cache_cfg.num_gpu_blocks_override is None
         ):
             exportable.fit_num_blocks_to_hbm(
-                cache_cfg.resolved_gpu_memory_utilization, kv_cache_memory_bytes
+                cache_cfg.resolved_gpu_memory_utilization,
+                kv_cache_memory_bytes,
+                rvllm_runtime_reserve_bytes=rvllm_runtime_reserve_bytes,
             )
 
     weights = (

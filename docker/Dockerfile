@@ -245,13 +245,14 @@ COPY --from=rvllm /out/ /usr/local/bin/
 # Verify that LD_PRELOAD resolves and core third-party runtime modules import
 # cleanly in the minimal base image (before ci/dev install additional
 # system packages), so every build catches missing runtime libraries before
-# prod is published.
+# prod is published. One interpreter imports all of them, so that a conflict
+# between their native libraries also fails the build. On x86_64, import
+# tpu_sync.api.torch.reshard_client rather than the bare tpu_sync namespace
+# package so the _tpu_raiden_torch extension and torch_tpu common library load.
 RUN test -e "$LD_PRELOAD" && \
+    if [ "$(uname -m)" = "x86_64" ]; then TPU_SYNC="tpu_sync.api.torch.reshard_client,"; fi && \
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
-    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, transformers, vllm" && \
-    if [ "$(uname -m)" = "x86_64" ]; then \
-      PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c "import tpu_sync"; \
-    fi
+    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, ${TPU_SYNC} transformers, vllm"
 
 
 # Variant 2: The CI Environment (CI/CD Variant)
@@ -266,7 +267,7 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
 ARG BUILD_TOOLCHAIN_PKGS
-# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, openssh-client, psmisc)
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, nodejs, openssh-client, psmisc)
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ${BUILD_TOOLCHAIN_PKGS} \
@@ -276,6 +277,7 @@ RUN apt-get update && \
       less \
       lsof \
       lsb-release \
+      nodejs \
       openssh-client \
       psmisc && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \

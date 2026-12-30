@@ -14,6 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import jax
@@ -47,7 +48,11 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
 )
-from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
+from vllm_torchtpu.kernels.mla.v2.tuned_params import (
+    TuningKey,
+    get_decode_tuned_params,
+    get_tuned_params,
+)
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_megacore
@@ -439,12 +444,18 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ):
     """Shards along KV heads.
 
-    `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
-    requests in [distribution[0], distribution[1]); each must hold exactly that
-    many query tokens. RPA v3 skips those requests when it is None.
+    `chunk_prefill_size` enables the fixed-length PREFILL stage of RPA v3 (and
+    of the hd64 kernel for head_dim 64) for the requests in [distribution[0],
+    distribution[1]); each must hold exactly that many query tokens. When it
+    is None, RPA v3 skips those requests and the hd64 kernel runs them as
+    MIXED.
+
+    `kv_update_only` writes the new K/V into the cache and skips the attention;
+    the returned output is unspecified. Only RPA v3 has this mode.
     """
 
     qkv_spec = P(None, "model", None)
@@ -470,12 +481,6 @@ def sharded_ragged_paged_attention(
     out_specs = (qkv_spec, kv_cache_spec)
 
     if use_hd64:
-        if chunk_prefill_size is not None:
-            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
-            # chunk_prefill_size through to it.
-            raise NotImplementedError(
-                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
-            )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
             ragged_paged_attention_hd64, strict_sliding_window=True
@@ -486,6 +491,12 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None and not use_hd64:
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
+        )
+    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+        # TODO: add kv_update_only to the hd64 and batched RPA kernels.
+        raise NotImplementedError(
+            "kv_update_only is only implemented in the RPA v3 kernel with "
+            "head_dim != 64; run a normal attention call to write the K/V."
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -533,6 +544,8 @@ def sharded_ragged_paged_attention(
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
+    if kv_update_only:
+        block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -715,6 +728,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -761,6 +775,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
     return kv_cache, output
@@ -861,7 +876,6 @@ def mla_attention(
             actual_r_dim=actual_r_dim,
             kv_dtype=kv_dtype_str,
         )
-        decode_tuned = get_tuned_params(decode_key)
 
         _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         max_num_seqs = seq_lens.shape[0]
@@ -879,6 +893,9 @@ def mla_attention(
             pages_per_seq=block_tables.shape[0] // max_num_seqs,
         )
         mixed_tuned = get_tuned_params(mixed_key)
+        decode_tuned = get_decode_tuned_params(
+            replace(mixed_key, case="batched_decode"), decode_key
+        )
 
         # Pass explicit block ratio tuples for (decode, prefill, mixed) stages
         num_kv_pages_per_blocks = (
@@ -981,6 +998,7 @@ def sparse_mla_write_kv_shard(
     dcp_size: int = 1,
     interleave_size: int = 1,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Write one step's latents into this shard's nope and rope caches.
 
@@ -1006,6 +1024,7 @@ def sparse_mla_write_kv_shard(
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            num_seqs=num_seqs,
         )
     return update_sparse_mla_kv_cache(
         kv_cache_nope,
@@ -1017,6 +1036,7 @@ def sparse_mla_write_kv_shard(
         query_start_loc,
         nope_spec=nope_spec,
         rope_spec=rope_spec,
+        num_seqs=num_seqs,
     )
 
 
@@ -1160,6 +1180,7 @@ def sparse_mla_attention(
             query_start_loc_,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
+            num_seqs=request_distribution_[2],
         )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
@@ -1370,6 +1391,7 @@ def sparse_mla_attention_dcp(
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             dcp_axis_name=dcp_axis_name,
+            num_seqs=request_distribution_[2],
         )
 
         # A rank owning none of a token's top-k still has to be handed one

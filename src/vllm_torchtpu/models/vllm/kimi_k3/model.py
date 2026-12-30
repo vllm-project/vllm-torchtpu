@@ -23,7 +23,7 @@ import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -74,9 +74,9 @@ from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import isolated_all_gather
 from vllm_torchtpu.layers.adapter.kda_attention import kda_state_dtype, kda_state_shape
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 from .attention import KimiDeltaAttention, MultiHeadLatentAttention
 from .collective_ops import TokenShardCollectives
@@ -525,15 +525,6 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return loaded_experts | ordinary_loaded
 
 
-def _tpu_tp_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Gather a materialized encoder output without leaving the TPU."""
-    materialized = fresh_buffer(input_)
-    synchronize_tensors(materialized)
-    gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
-    synchronize_tensors(gathered)
-    return gathered
-
-
 @MULTIMODAL_REGISTRY.register_processor(
     KimiK3MultiModalProcessor,
     info=KimiK3ProcessingInfo,
@@ -675,7 +666,7 @@ class KimiK3ForConditionalGeneration(
             with patch.object(
                 vision_utils,
                 "tensor_model_parallel_all_gather",
-                _tpu_tp_all_gather,
+                isolated_all_gather,
             ):
                 return vision_tower_forward(
                     self.vision_tower,
