@@ -7,7 +7,8 @@ instead of all 14 shapes sharing a single window and timing out.
 
 It also sends new requests' prompts to the workers as one buffer
 (`_pack_new_request_prompts`), packed in the engine core's input thread
-(`install_prompt_prepack`).
+(`install_prompt_prepack`), and their block ids as one buffer per KV cache
+group (`_pack_new_request_block_ids`).
 """
 
 import weakref
@@ -111,6 +112,41 @@ def _pack_new_request_prompts(scheduler_output: SchedulerOutput) -> None:
         new_req.prompt_token_ids = cast(list[int], packed)
 
 
+def _pack_block_ids(ids: list[int]) -> array:
+    """`array("i", ids)`, its leading null-block ids (0) filled as zero bytes.
+
+    A sliding-window group's list holds a null placeholder for every block
+    below the window, most of it at long context. Counting them and checking
+    that they lead the list run in C; any other list is converted as is.
+    """
+    nulls = ids.count(0)
+    if not nulls or any(ids[:nulls]):
+        return array("i", ids)
+    packed = array("i", bytes(nulls * array("i").itemsize))
+    packed.fromlist(ids[nulls:])
+    return packed
+
+
+def _pack_new_request_block_ids(scheduler_output: SchedulerOutput) -> None:
+    """Turn each new request's per-group block-id lists into `array("i")`s.
+
+    A request admitted at a long context carries one id per block in every
+    KV cache group (DeepSeek-V4.1 decode at 150k tokens: ~14.7k ids). The
+    broadcast pickles each id, every worker unpickles it into a new int, and
+    `BlockTable.append_row` writes the row from the list element by element. An
+    array pickles as one buffer and copies into the table as one block. The
+    worker's other use, `extend` with the ids of later steps, works on an array
+    alike. Unlike prompts, no gate: block ids reach no plugin-facing consumer.
+    """
+    for new_req in scheduler_output.scheduled_new_reqs:
+        if new_req.block_ids and isinstance(new_req.block_ids[0], list):
+            # Deliberately not the declared lists: the same ids, as buffers.
+            new_req.block_ids = cast(
+                tuple[list[int], ...],
+                tuple(_pack_block_ids(ids) for ids in new_req.block_ids),
+            )
+
+
 def _may_pack_prompts(vllm_config: VllmConfig) -> bool:
     """Whether no worker-side consumer can rely on the prompt being a list.
 
@@ -145,6 +181,7 @@ class TpuMultiprocExecutor(MultiprocExecutor):
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             _pack_new_request_prompts(scheduler_output)
+        _pack_new_request_block_ids(scheduler_output)
         return super().execute_model(scheduler_output, non_block)
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
