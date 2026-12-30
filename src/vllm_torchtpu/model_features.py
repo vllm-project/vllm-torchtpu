@@ -88,6 +88,26 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # `gdn_kernel_module` options (`gdn_attention_op.gdn_kernel_options`).
+    # Off by default: kernels/gdn/v3 takes none. TODO(yinlin09): removed once
+    # the kernel paths they select move into kernels/gdn/v3 and a same-rig
+    # decode A/B of Qwen3.5 with MTP on v7x and v6e shows no step slower with
+    # them on.
+    gdn_kernel_options: tuple = ()
+    gdn_pooled_kernel_options: tuple = ()
+
+    # GDN layers and the runner (speculative decoding of at least 2 tokens on
+    # the unified pool): keep two state blocks per request, the verify
+    # window's start state and its last state, instead of one per window
+    # position (docs/developers_guide/model_directories.md, "Two-slot GDN
+    # checkpoints"). Needs a `gdn_kernel_module` that runs them (its
+    # `two_slot_ckpts_fit`).
+    # Off by default: no kernel in kernels/gdn/v3 runs them, and they were
+    # timed only on Qwen3.8-2.4T. TODO(yinlin09): removed once two-slot
+    # checkpoints move into kernels/gdn/v3 and a same-rig decode A/B of
+    # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
+    gdn_two_slot_ckpts: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -103,6 +123,32 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        for name in ("gdn_kernel_options", "gdn_pooled_kernel_options"):
+            self._check_gdn_kernel_options(name, self.__dict__[name])
+
+    def _check_gdn_kernel_options(self, name: str, options: tuple) -> None:
+        """Options are (name, bool) pairs with unique names, and only for a
+        `gdn_kernel_module` other than kernels/gdn/v3."""
+        if not all(
+            isinstance(option, tuple)
+            and len(option) == 2
+            and isinstance(option[0], str)
+            and isinstance(option[1], bool)
+            for option in options
+        ):
+            raise TypeError(
+                f"shared feature {name!r} must be (name, bool) pairs, got {options!r}"
+            )
+        names = [option[0] for option in options]
+        if len(set(names)) != len(names):
+            raise ValueError(
+                f"shared feature {name!r} names an option twice: {options!r}"
+            )
+        if options and self.gdn_kernel_module == SharedFeatures.gdn_kernel_module:
+            raise ValueError(
+                f"shared feature {name!r} needs a gdn_kernel_module whose kernel "
+                f"takes it; kernels/gdn/v3 takes none, got {options!r}"
+            )
 
 
 _current = SharedFeatures()

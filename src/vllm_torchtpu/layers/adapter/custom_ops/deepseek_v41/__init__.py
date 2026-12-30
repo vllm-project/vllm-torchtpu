@@ -30,6 +30,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.indexer_op import (
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.mhc_op import (
     get_mhc_post_op,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.rope_op import (
+    get_kv_rope_op,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.swa_window_op import (
     dsv41_gather_swa_windows,
 )
@@ -44,5 +47,6 @@ __all__ = [
     "dsv41_sparse_mla_swa_attention",
     "dsv41_swa_attention",
     "dsv41_write_sub_rows_in_place",
+    "get_kv_rope_op",
     "get_mhc_post_op",
 ]

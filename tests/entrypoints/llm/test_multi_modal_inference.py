@@ -73,6 +73,13 @@ EXPECTED_TEXTS = {
         "landmark in Japan, viewed through the delicate branches of a cherry blossom "
         "tree in full bloom. The photograph is taken from a low angle, looking up "
         "through the pink blossoms, which creates a",
+        # In-graph RoPE (default on): cos/sin differ from the table by <=1 bf16
+        # ULP, which shifts greedy wording mid-sentence.
+        "Based on the image provided, here is a detailed description of its "
+        "content:\n\nThe image captures a vibrant and picturesque scene of a "
+        "cityscape, focusing on a prominent tower viewed through a foreground of "
+        "blooming cherry blossoms.\n\n-   **Main Subject:** The central focus is a "
+        "tall, modern tower, which is the Tokyo",
     ),
 }
 
