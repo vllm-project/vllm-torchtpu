@@ -79,6 +79,19 @@ VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 # more entries (same values; its expert streamed once per entry); the T64 step of the served c32 route trace
 # (tools/c32_served_routing.json) hits 73+ distinct experts in every layer (~3 rows each), so a split is rare.
 STREAM_MAX_BUCKET = int(os.environ.get("MKB_WS_STREAM_MAX_BUCKET", "32")) or None
+# MKB_WS_OPROJ_AR1 ("1" / "+" list of T, default off; read at trace time): the o_proj is computed inside Kernel A's
+# first all-reduce, one column chunk (H / n columns) at a time, and each chunk's reduce-scatter copy starts as soon
+# as the chunk is written (mega_moe.Ar1Fill): the copies go out under the remaining chunks' dots instead of after
+# the whole o_proj. The split terms / row scales are computed where the o_proj was (end of the attention) into two
+# small persistent buffers; each chunk is the same K contraction and epilogue per column as oproj_split, so the
+# same bits. The next layer's o_w / o_s / qk_tab prefetch then starts once the last chunk is written (it overwrites
+# the o_w buffer the chunks read). MKB_WS_OPROJ_AR1_UNROLL=1: the chunk loop unrolled (default a loop).
+OPROJ_AR1_ENV = "MKB_WS_OPROJ_AR1"
+OPROJ_AR1_UNROLL = os.environ.get("MKB_WS_OPROJ_AR1_UNROLL", "0") == "1"
+
+
+def oproj_ar1_on(t) -> bool:
+    return _onebar_on(os.environ.get(OPROJ_AR1_ENV, "0"), t)
 
 
 def ka_remote_scratch(parts, routed=True):
@@ -521,6 +534,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         snap_v = take(1)[0] if negctl else None
         ksnap_v = take(1)[0] if ka_negctl else None
         tbl_s, tbl_sem = take(2) if tsmem else (None, None)
+        oterm_v, osc_v = take(2) if oar1 else (None, None)
         hk = WsHookRefs(hk_in, hk_out, take(len(hook.scratch)) if hook is not None else [], me_s) \
             if hook is not None else None
 
@@ -627,6 +641,24 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     for c in ow_copy(lay + 1):
                         c.start()
             xa_r = res_c[1 - j % 2] if SHARE_XA else xa_v  # SHARE_XA: o_proj out in the residual-out buffer
+
+            def oproj_out(attn_v):
+                if not oar1:
+                    xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
+                    if not borrow:
+                        next_ow()
+                    return
+                # MKB_WS_OPROJ_AR1: only the split terms and row scales here; the dot runs in Kernel A's AR1 (ar1_fill)
+                terms, s_ = oproj_stage._split_terms(attn_v[...], stab_v[...], oscale)
+                oterm_v[...] = terms
+                osc_v[...] = jnp.broadcast_to(s_, osc_v.shape)
+
+            def ar1_chunk(tc):  # column chunk tc of the o_proj into xa_r (oproj_split's arithmetic per column)
+                cols = pl.ds(pl.multiple_of(tc * ocw, ocw), ocw)
+                y = jnp.dot(oterm_v[...], ow_v[:, cols], preferred_element_type=F32)
+                xa_r[:, cols] = (oproj_stage._combine(y, osc_v[:, :1], t).astype(BF16)
+                                 * os_v[:, cols].astype(BF16))
+            fill = mk.Ar1Fill(ar1_chunk, None if borrow else next_ow, OPROJ_AR1_UNROLL) if oar1 else None
 
             # MKB_WS_ATT_SCOPED: the attention-only buffers live in a scope around steps 1-13 (dead during the MoE block)
             def attn_part(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v):
@@ -741,10 +773,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
                 pf[0].wait()
                 pf[1].wait()
-                xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
-
-                if not borrow:
-                    next_ow()
+                oproj_out(attn_v)
 
             # attn="c4": layer.layers_call's attention stages 1-6 (cand_v: the gathered block scores [T, P] f32)
             def attn_part_c4(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v):
@@ -790,9 +819,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 sc.enter("mk_s13_oproj")
                 pf[0].wait()
                 pf[1].wait()
-                xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
-                if not borrow:
-                    next_ow()
+                oproj_out(attn_v)
             att_fn = attn_part_c4 if c4 else attn_part
             if att_scoped:
                 pl.run_scoped(att_fn, *att_shapes)
@@ -802,6 +829,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             def ka_block(kern, scr=ka_scr, is_ka=False):  # is_ka: the KA segment (ws_ka, own TP-dense experts)
+                if fill is not None:
+                    kern = functools.partial(kern, ar1_fill=fill)
                 vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
                 if ka_pre:
                     for (i, _), v in zip(KA_PRE, pre_v):
@@ -944,6 +973,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
         *([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []),  # the write's 16-row-padded k, v, ik
     ]
+    # MKB_WS_OPROJ_AR1: the o_proj's split terms [2 T, K] e4m3 and row scales (lane-broadcast [T, 128] f32)
+    oar1 = oproj_ar1_on(t)
+    ocw = g.h // g.n
+    assert not oar1 or (g.h % (128 * g.n) == 0 and parts.collective_id == mk.COLLECTIVE_ID), (g.h, g.n)
+    oar1_scr = [pltpu.VMEM((2 * t, hl * d), jnp.float8_e4m3fn), pltpu.VMEM((t, 128), F32)] if oar1 else []
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
     # c4: no lane-group gather round per layer, the skip's argument (KA_BARRIER_SKIP) does not hold: Kernel A keeps
     # its round
@@ -971,8 +1005,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
     scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + kseg_own + dbg_scr
     scratch += [pltpu.SMEM(tuple(plan.atable.shape), plan.atable.dtype), pltpu.SemaphoreType.DMA((1,))] if tsmem else []
+    scratch += oar1_scr
     scratch += list(hook.scratch) if hook is not None else []
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(kseg_own) + _bytes(fused_pers)
+                     + _bytes(oar1_scr)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + (
         (nrows * plan.width * 4 + cp["vmem_bytes"]) if (SCORES_SCOPED and not c4) else 0)
@@ -993,6 +1029,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ka_bytes = max(ka_bytes, ka.parts.vmem_used)
     vmem = persist_bytes + max(att_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"]),
                                ka_bytes) + (8 << 20)
+    if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
+        print(f"WS_VMEM_LIMIT t{t} need {vmem / 2**20:.2f} MiB limit {min(vmem, VMEM_CAP) / 2**20:.2f} MiB "
+              f"oproj_ar1 {oar1} ar1_extra {_bytes(oar1_scr) / 2**10:.1f} KiB", flush=True)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, g.h), BF16)]

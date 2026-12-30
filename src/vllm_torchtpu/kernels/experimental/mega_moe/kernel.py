@@ -98,6 +98,7 @@ def _barrier_semaphore():
     return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
 from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4.kernel import QB, _act
@@ -127,6 +128,28 @@ def _ar2l_split(ar2l, cw):
         if cw % k == 0 and (cw // k) % 128 == 0:
             return k
     return 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Ar1Fill:
+    """_kernel's ar1_fill (mkb ws MKB_WS_OPROJ_AR1): the first all-reduce's source (xa_ref, the o_proj partial) is
+    written by the parent inside the all-reduce, one column chunk [mp, h / n] at a time, each chunk's reduce-scatter
+    copy started right after its chunk is written. chunk(t) writes column chunk t (a traced index) of xa_ref; done()
+    (optional) runs once every chunk is written (e.g. the parent's next DMA into the buffers chunk() read). Flat:
+    the 7 peers' chunks in issue order, own chunk last; hier: the sibling core's 4 chunks with their d2d copies,
+    then the own core's 4; rh / shot / local: all chunks first, then the protocol unchanged. Only the time a chunk
+    is written changes: the bits do not. unroll: the chunk loop unrolled (default a loop: one chunk's code)."""
+    chunk: object
+    done: object = None
+    unroll: bool = False
+
+
+# hier full's d2d first stage order, (*_PEERS, 0) as a traced lookup (i in [0, 4))
+def _hier_mask(i):
+    m = 0
+    for k in range(len(_PEERS) - 1, -1, -1):
+        m = jnp.where(i == k, _PEERS[k], m)
+    return m
 
 
 # ---- rh: kernels/collectives/tp_all_reduce_rh's recursive-halving protocol in-kernel ------------------------------
@@ -702,7 +725,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
-            gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka"):
+            gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka", ar1_fill=None):
     probe, nfix = parse_probe(probe)
     # routed knob c (mkb ep_routed): the routed stream's down projections in 2 column passes, the sibling core's half
     # of the output first, whose share of the second all-reduce's d2d first stage then goes out under the second pass
@@ -808,7 +831,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
     def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None, on_chunk=None,
-                   phase="all"):
+                   phase="all", fill=None):
         """src [mp, h] (a VMEM ref) summed over the n ranks into dst; returns the sends to wait. Flat
         (hier None): tp_all_reduce's protocol, f32 sum in rank order, one rounding. hier "ag" / "full":
         tp_all_reduce_hier's two-level protocol on this layout ([mp, h], chunk = h / 8 columns); every element
@@ -826,6 +849,18 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         """
         assert on_chunk is None or (shot is None and not local), "on_chunk: flat, hier or rh protocol, no shot / local"
         assert phase == "all" or (not local and shot is None and (rh is not None or hier == "full")), (phase, hier)
+        assert fill is None or (phase == "all" and ar2l is None), "ar1_fill: one-phase all-reduce, no ar2l"
+
+        def fill_loop(lo, hi, body):
+            lax.fori_loop(lo, hi, lambda i, c: (body(i), c)[1], 0, unroll=bool(fill.unroll))
+
+        def fill_all():  # every chunk first (protocols without a per-chunk send)
+            fill_loop(0, n, fill.chunk)
+            if fill.done is not None:
+                fill.done()
+        if fill is not None and (local or shot is not None or rh is not None):
+            fill_all()
+            fill = None
         if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
             if under is not None:
@@ -841,8 +876,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 sems.at[i] for i in range(8))
         if shot is not None:
             out = []
-            for step in range(1, n):
-                t = lax.rem(me + step, n)
+            for step, t in flat.send_order(me, n):
                 c = pltpu.make_async_remote_copy(src, shot.at[me], rs_send.at[step], rs_recv.at[me],
                                                  device_id=(t,), device_id_type=_MESH)
                 c.start()
@@ -862,8 +896,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         def send_all(src_of, target, send_sem, recv_sem):
             out = []
             if ar2l is None:
-                for step in range(1, n):
-                    t = lax.rem(me + step, n)
+                for step, t in flat.send_order(me, n):  # MKB_AR_XOR: XOR peers, far first
                     c = pltpu.make_async_remote_copy(src_of(t), target, send_sem.at[step], recv_sem.at[me],
                                                      device_id=(t,), device_id_type=_MESH)
                     c.start()
@@ -891,8 +924,27 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 t = lax.rem(me + n - step, n)
                 pltpu.make_async_copy(dst_of(t), dst_of(t), recv_sem.at[t]).wait_recv()
 
+        def fill_sends():
+            # ar1_fill: chunk t written, then its reduce-scatter copy started, peers in send order, own chunk last
+            def body(i):
+                slot, t = flat.send_at(i, me, n)
+                fill.chunk(t)
+
+                @pl.when(i < n - 1)
+                def _():
+                    pltpu.make_async_remote_copy(chunk(src, t), recv.at[me], rs_send.at[slot], rs_recv.at[me],
+                                                 device_id=(t,), device_id_type=_MESH).start()
+            fill_loop(0, n, body)
+            if fill.done is not None:
+                fill.done()
+            # the same copies as descriptors, to wait their sends (same semaphore, same bytes)
+            return [pltpu.make_async_remote_copy(chunk(src, t), recv.at[me], rs_send.at[step], rs_recv.at[me],
+                                                 device_id=(t,), device_id_type=_MESH)
+                    for step, t in flat.send_order(me, n)]
+
         def flat_reduce_scatter(sends):
-            sends += send_all(lambda t: chunk(src, t), recv.at[me], rs_send, rs_recv)
+            sends += (fill_sends() if fill is not None else
+                      send_all(lambda t: chunk(src, t), recv.at[me], rs_send, rs_recv))
             recv[me] = src[:, pl.ds(pl.multiple_of(me * cw, cw), cw)]
             if under is not None:
                 under()
@@ -933,12 +985,22 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         if full:
             other = 1 - core
             order = (*_PEERS, 0)
+            if fill is not None:  # ar1_fill: each sibling-half quarter written, then its d2d copy started
+                def d2d_body(i):
+                    t = jnp.bitwise_xor(pos, _hier_mask(i))
+                    fill.chunk(other * _CHIPS + t)
+                    pltpu.make_async_remote_copy(chunk(src, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
+                                                 d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH).start()
+                fill_loop(0, _CHIPS, d2d_body)
+                fill_loop(0, _CHIPS, lambda q: fill.chunk(core * _CHIPS + q))  # own half, under the d2d copies
+                if fill.done is not None:
+                    fill.done()
             # 1. d2d reduce-scatter of the column halves, quarter by quarter in the order step 2 sends them.
             for i, mask in enumerate(order):
                 t = jnp.bitwise_xor(pos, mask)
                 c = pltpu.make_async_remote_copy(chunk(src, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
                                                  d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH)
-                if phase != "second":  # second: the first phase started it; rebuilt only to be waited
+                if phase != "second" and fill is None:  # second / fill: started already; rebuilt only to be waited
                     c.start()
                 sends.append(c)
             if phase == "first":
@@ -1048,7 +1110,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
         _sc.enter("mk_s22_ar1")
         sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
-                           under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
+                           under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None,
+                           fill=ar1_fill)
 
         # 2. residual add (rounded) + Gemma RMSNorm in f32.
         _sc.enter("mk_s23_norm")

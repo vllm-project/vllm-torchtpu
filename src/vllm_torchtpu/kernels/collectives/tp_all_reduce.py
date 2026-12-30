@@ -35,6 +35,7 @@ this unfused call keeps its own, leaner body.
 import dataclasses
 import functools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -48,6 +49,38 @@ COLLECTIVE_ID = 0
 # another group running ahead into a TP-wide kernel cannot complete its count.
 GROUP_COLLECTIVE_ID = 5
 _MESH = pl.DeviceIdType.MESH
+# MKB_AR_XOR=1 (default off; read at trace time through XOR_ORDER[0]): the n - 1 remote copies of one exchange
+# round (this flat all-reduce's reduce-scatter and all-gather, group_exchange, Kernel A's flat all-reduces) are
+# issued to peer me ^ m for m = n - 1, ..., 1 instead of (me + step) % n. With the tpu7x mesh order (index =
+# 2 * chip + core, chips in sorted (x, y) order) the diagonal chip's two cores (two ICI hops) go first, the
+# sibling core (on-package link) last. Each m is a permutation of the ranks, so no two ranks' k-th copies share
+# a target (the property (me + step) % n has). Only the issue order changes: the receive order, the semaphore per
+# source and the rank-order f32 sum stay, so the bits are the same. n must be a power of two (else the default).
+XOR_ORDER = [os.environ.get("MKB_AR_XOR", "0") == "1"]
+
+
+def xor_on(n: int) -> bool:
+    """Whether rounds over n ranks take the XOR issue order (MKB_AR_XOR and n a power of two > 1)."""
+    return bool(XOR_ORDER[0]) and n > 1 and n & (n - 1) == 0
+
+
+def send_order(me, n: int):
+    """The n - 1 sends of one round: [(send semaphore slot, peer)] in issue order. Default (me + s) % n on slot
+    s; under xor_on(n) me ^ m on slot m for m = n - 1 .. 1. Slots are distinct and in 1..n-1 either way."""
+    if xor_on(n):
+        return [(m, jnp.bitwise_xor(me, m)) for m in range(n - 1, 0, -1)]
+    return [(s, lax.rem(me + s, n)) for s in range(1, n)]
+
+
+def send_at(i, me, n: int):
+    """send_order's i-th entry for a traced i in [0, n); i = n - 1 gives (an unused slot, me): a loop over
+    i in [0, n) visits the n - 1 peers in issue order, then this rank's own index."""
+    if xor_on(n):
+        m = n - 1 - i
+        return m, jnp.bitwise_xor(me, m)
+    return i + 1, lax.rem(me + i + 1, n)
+
+
 _TILE_ROWS = 16  # bf16 sublane tiling
 _LANES = 128
 # Input, output and the n receive slots live in VMEM: ~3x the view.
@@ -116,8 +149,7 @@ def parts(n: int, m: int, h: int) -> Parts:
 
         def send_all(src_of, dst, send_sem, recv_sem):
             sends = []
-            for step in range(1, n):
-                t = lax.rem(me + step, n)
+            for step, t in send_order(me, n):
                 copy = pltpu.make_async_remote_copy(
                     src_of(t),
                     dst,
@@ -305,8 +337,7 @@ def group_parts(n: int, stride: int, gather: bool, interpret: bool = False) -> G
             return x_ref if gather else x_ref.at[j]
 
         sends = []
-        for step in range(1, g):
-            j = lax.rem(a + step, g)
+        for step, j in send_order(a, g):
             copy = pltpu.make_async_remote_copy(
                 block(j),
                 out_ref.at[a],

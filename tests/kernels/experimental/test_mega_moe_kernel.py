@@ -461,6 +461,21 @@ def test_ar2l_is_bitwise(monkeypatch, t, split):
     assert _report(got, want)["residual"]["ndiff"] == 0
 
 
+@pytest.mark.parametrize("t,shot", [(8, 0), (24, 0), (8, 1)])
+def test_ar_xor_order_is_bitwise(monkeypatch, t, shot):
+    """MKB_AR_XOR (tp_all_reduce.XOR_ORDER: flat all-reduce copies issued to me ^ m, m = 7 .. 1) gives the
+    default order's bits at every stage (flat protocol both all-reduces; shot: the one-shot first all-reduce)."""
+    wts = _weights(seed=15)
+    kw = dict(ar_shot=shot) if shot else None
+    base, want = _run(t, wts, mk_kw=kw)
+    monkeypatch.setattr(flat, "XOR_ORDER", [True])
+    jax.clear_caches()
+    got, _ = _run(t, wts, mk_kw=kw, ref_run=False)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+    assert _report(base, want)["residual"]["ndiff"] == 0
+
+
 @pytest.mark.parametrize("mutate", ["ar_dup_part", "ar_wrong_chunk"])
 def test_ar2l_fault_is_caught(monkeypatch, mutate):
     """Positive controls on the ar2l transfers: a duplicated column part or a chunk sent to the wrong peer turns
