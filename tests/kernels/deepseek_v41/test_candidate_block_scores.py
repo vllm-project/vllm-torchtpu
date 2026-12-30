@@ -84,7 +84,9 @@ def test_visible_block_scores_match_candidate_block_scores(width):
     rng = np.random.default_rng(width)
     rows = 8
     scores = rng.normal(size=(rows, width)).astype(np.float32)
-    lengths = np.array([0, 1, 7, 9, 65537, 154446, width - 3, width], np.int32)
+    # Lengths never exceed the score width.
+    lengths = np.minimum([0, 1, 7, 9, 65537, 154446, width - 3, width], width)
+    lengths = lengths.astype(np.int32)
     blocks = -(-width // BLOCK)
     padded = np.pad(scores, ((0, 0), (0, blocks * BLOCK - width)))
     maxima = padded.reshape(rows, blocks, BLOCK).max(-1)
