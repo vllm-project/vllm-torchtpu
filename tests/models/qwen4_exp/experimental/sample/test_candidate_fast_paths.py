@@ -115,25 +115,34 @@ def test_top_k_top_p_candidate_logits_with_masked_logits_compiled(device, dtype)
     logits[:, 5000] = float("-inf")
     logits[3] = float("-inf")
     logits[3, 100:160] = torch.randn(60, generator=gen).to(dtype)
-    top_k = torch.full((4, 1), 20, dtype=torch.int32)
+    # Padded row (top_k = 0) gets the unmasked candidates; at temperature > 1
+    # a missing -inf restore leaks finfo.min / temperature there.
+    logits = torch.cat([logits, logits[3:4]])
+    top_k = torch.tensor([[20], [20], [20], [20], [0]], dtype=torch.int32)
     top_p_val = 1.0 if dtype == torch.bfloat16 else 0.95
-    top_p = torch.full((4, 1), top_p_val, dtype=torch.float32)
+    top_p = torch.tensor([[top_p_val]] * 4 + [[1.0]], dtype=torch.float32)
+    temperatures = torch.tensor([[0.5]] * 4 + [[2.0]], dtype=torch.float32)
 
-    def scale(x):
-        return x.to(torch.float32) / 0.5
+    def scale(x, t):
+        return x.to(torch.float32) / t
 
-    expected = apply_top_k_top_p(scale(logits), top_k, top_p)
+    expected = apply_top_k_top_p(scale(logits, temperatures), top_k, top_p)
     compiled = torch.compile(
-        lambda x, k, p: top_k_top_p_candidate_logits(x, scale, k, p, 64),
+        lambda x, k, p, t: top_k_top_p_candidate_logits(
+            x, lambda y: scale(y, t), k, p, 64
+        ),
         backend="eager" if device == "cpu" else "tpu",
         fullgraph=True,
         dynamic=False,
     )
-    ids, masked = compiled(logits.to(device), top_k.to(device), top_p.to(device))
+    ids, masked = compiled(
+        logits.to(device), top_k.to(device), top_p.to(device), temperatures.to(device)
+    )
     ids, masked = ids.cpu(), masked.cpu()
     torch.testing.assert_close(masked, torch.gather(expected, 1, ids), rtol=0, atol=0)
     outside = torch.ones_like(expected, dtype=torch.bool).scatter(1, ids, False)
-    assert torch.all(expected[outside] == MASKED_LOGIT_VALUE)
+    active = (top_k > 0).squeeze(-1)
+    assert torch.all(expected[active][outside[active]] == MASKED_LOGIT_VALUE)
 
 
 @pytest.mark.parametrize("coarse", [False, True])
