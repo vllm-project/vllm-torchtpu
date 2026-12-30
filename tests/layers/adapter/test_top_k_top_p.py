@@ -415,6 +415,76 @@ def test_tpu_compiled_monotonic_keys_and_sorted_cutoff_match_cpu():
     assert torch.equal(tpu_masked.cpu(), cpu_masked)
 
 
+def test_apply_temperature_fp32_preserves_fp32_precision():
+    logits = torch.tensor([[1.0, 2.0, 3.0], [-1.5, 0.25, 4.0]], dtype=torch.bfloat16)
+    temps = torch.tensor([[0.6], [0.7]], dtype=torch.bfloat16)
+
+    out = sampling.apply_temperature_fp32(logits, temps)
+    expected = logits.to(torch.float32) / temps.to(torch.float32)
+
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert not torch.equal(out, (logits / temps).to(torch.float32))
+
+
+def test_apply_temperature_fp32_clamps_greedy_threshold_to_scale_one():
+    logits = torch.tensor([[1.0, -2.0, 3.0]] * 4, dtype=torch.bfloat16)
+    temps = torch.tensor(
+        [
+            [0.0],
+            [0.5 * sampling.SAMPLING_EPS],
+            [sampling.SAMPLING_EPS],
+            [0.5],
+        ],
+        dtype=torch.float32,
+    )
+
+    out = sampling.apply_temperature_fp32(logits, temps)
+
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out[:3], logits[:3].to(torch.float32), rtol=0, atol=0)
+    torch.testing.assert_close(
+        out[3], logits[3].to(torch.float32) / 0.5, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("apply_topk_topp", [True, False])
+def test_sample_masked_bf16_logits_mixed_greedy_and_random(apply_topk_topp):
+    logits = torch.tensor(
+        [
+            [1.0, 3.0, 2.0, -1.0],
+            [1.0, 2.0, 1.5, -1.0],
+        ],
+        dtype=torch.bfloat16,
+    )
+    temps = torch.tensor([[0.5 * sampling.SAMPLING_EPS], [0.6]], dtype=torch.float32)
+    scaled_logits = sampling.apply_temperature_fp32(logits, temps)
+    u = torch.tensor(
+        [
+            [0.999999, 0.000001, 0.000001, 0.000001],
+            [0.999999, 0.000001, 0.000001, 0.000001],
+        ],
+        dtype=torch.float32,
+    )
+    top_k = torch.tensor([[0], [3]], dtype=torch.int32)
+    top_p = torch.tensor([[1.0], [0.95]], dtype=torch.float32)
+
+    tokens, masked_logits = sampling.sample_masked(
+        logits,
+        scaled_logits,
+        temps,
+        u,
+        top_k,
+        top_p,
+        topk_candidates=0,
+        apply_topk_topp=apply_topk_topp,
+    )
+
+    assert masked_logits.dtype == torch.float32
+    assert int(tokens[0, 0].item()) == int(logits[0].argmax().item())
+    assert int(tokens[1, 0].item()) == 0
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()

@@ -10454,8 +10454,9 @@ class TPUModelRunner(GPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding for fixed-shape
         # H2D copies, using float32 temperatures to avoid bfloat16 truncation.
-        # `logits` supplies device and (when `padded_num_reqs` is None) rows.
-        # Padding rows take temperature `pad_temperature`.
+        # `logits` supplies the row count when `padded_num_reqs` is None
+        # (`stage_h2d_upload` uploads to `self.device`). Padding rows take
+        # temperature `pad_temperature`.
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
