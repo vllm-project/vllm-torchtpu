@@ -210,6 +210,10 @@ class ServingConfigs:
         return utils.get_dtype_packing(self.dtype_q)
 
     @property
+    def packing_out(self) -> int:
+        return utils.get_dtype_packing(self.dtype_out)
+
+    @property
     def packing_kv(self) -> int:
         return utils.get_dtype_packing(self.dtype_kv)
 
@@ -418,6 +422,11 @@ class RpaConfigs:
         return utils.align_to(self.model.num_q_heads_per_kv_head, packing_q)
 
     @property
+    def aligned_num_q_heads_per_kv_head_out(self) -> int:
+        packing_out = self.serve.packing_out
+        return utils.align_to(self.model.num_q_heads_per_kv_head, packing_out)
+
+    @property
     def kv_hbm_stride(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.model.num_kv_heads * 2
@@ -457,11 +466,21 @@ class RpaConfigs:
         return (
             int(
                 self.model.num_kv_heads
-                * self.aligned_num_q_heads_per_kv_head
+                * self.aligned_num_q_heads_per_kv_head_out
                 * self.aligned_q_head_dim
                 * out_dtype_bytes
             )
             >> 3
+        )
+
+    @property
+    def lse_bytes_per_token(self) -> int:
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return (
+            self.model.num_kv_heads
+            * self.aligned_num_q_heads_per_kv_head_out
+            * num_lanes
+            * jnp.dtype(self.serve.dtype_out).itemsize
         )
 
     @property
@@ -473,6 +492,20 @@ class RpaConfigs:
             self.block.bq_sz,
             q_per_kv_packing,
             self.serve.packing_q,
+            self.aligned_q_head_dim,
+        )
+
+    @property
+    def o_vmem_shape(self):
+        q_per_kv_packing = (
+            self.aligned_num_q_heads_per_kv_head_out // self.serve.packing_out
+        )
+        return (
+            self.block.batch_size,
+            self.model.num_kv_heads,
+            self.block.bq_sz,
+            q_per_kv_packing,
+            self.serve.packing_out,
             self.aligned_q_head_dim,
         )
 
@@ -542,20 +575,22 @@ class RpaConfigs:
         return get_lse_compact_shape(
             self.serve.total_q_tokens,
             self.model.num_kv_heads,
-            self.aligned_num_q_heads_per_kv_head,
+            self.aligned_num_q_heads_per_kv_head_out,
             pltpu.get_tpu_info().num_lanes,
         )
 
     @property
     def lse_vmem_shape(self):
         num_lanes = pltpu.get_tpu_info().num_lanes
-        q_per_kv_packing = self.aligned_num_q_heads_per_kv_head // self.serve.packing_q
+        q_per_kv_packing = (
+            self.aligned_num_q_heads_per_kv_head_out // self.serve.packing_out
+        )
         return (
             self.block.batch_size,
             self.model.num_kv_heads,
             self.block.bq_sz,
             q_per_kv_packing,
-            self.serve.packing_q,
+            self.serve.packing_out,
             num_lanes,
         )
 
@@ -685,6 +720,13 @@ class RpaConfigs:
             )
         if distribution.shape != (3,):
             raise ValueError(f"Expected {distribution.shape=} to be (3,).")
+
+        if self.serve.packing_q < self.serve.packing_out:
+            raise ValueError(
+                "Batched RPA does not support query dtype wider than output dtype "
+                f"(dtype_q={jnp.dtype(self.serve.dtype_q)}, "
+                f"dtype_out={jnp.dtype(self.serve.dtype_out)})."
+            )
 
         # Context Parallel Support
         if self.serve.cp_group_size is not None:

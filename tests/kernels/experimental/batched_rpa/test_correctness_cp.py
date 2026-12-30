@@ -729,6 +729,165 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             np.asarray(lse_padded, np.float32),
         )
 
+    @parameterized.product(
+        kv_layout=list(configs.KVLayout),
+        q_heads_per_kv=[2, 8],
+        compact_lse=[False, True],
+    )
+    def test_fp8_query_cache_only_separate_out_dtype(
+        self, kv_layout, q_heads_per_kv, compact_lse
+    ):
+        """FP8 queries with separate BF16 output & LSE in CACHE_ONLY mode."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+
+        rng = np.random.default_rng(17)
+        seq_specs = [(1, 32), (4, 64), (3, 160)]  # (q_len, prefix_len)
+        q_lens = [q for q, _ in seq_specs]
+        prefix_lens = [p for _, p in seq_specs]
+        kv_lens = [q + p for q, p in seq_specs]
+        starts = np.cumsum((0, *q_lens)).astype(np.int32)
+        num_kv_heads, head_dim, page_size = 2, 128, 128
+        num_q_heads = num_kv_heads * q_heads_per_kv
+        num_tokens = sum(q_lens)
+
+        query = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_q_heads, head_dim)),
+            jnp.float8_e4m3fn,
+        )
+        dummy_k = jnp.zeros((num_tokens, num_kv_heads, head_dim), jnp.float8_e4m3fn)
+        dummy_v = jnp.zeros((num_tokens, num_kv_heads, head_dim), jnp.float8_e4m3fn)
+
+        kv_shape_has = wrapper.get_kv_cache_shape(
+            6,
+            page_size,
+            num_kv_heads,
+            head_dim,
+            jnp.float8_e4m3fn,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        )
+        page_indices = jnp.array([4, 0, 2, 5, 1, 3], jnp.int32)
+        kv_cache_has = jnp.zeros(kv_shape_has, jnp.float8_e4m3fn)
+
+        prefix_k_list, prefix_v_list = [], []
+        for idx, p_len in enumerate(prefix_lens):
+            pk = jnp.asarray(
+                rng.normal(0, 0.5, (p_len, num_kv_heads, head_dim)),
+                jnp.float8_e4m3fn,
+            )
+            pv = jnp.asarray(
+                rng.normal(0, 0.5, (p_len, num_kv_heads, head_dim)),
+                jnp.float8_e4m3fn,
+            )
+            prefix_k_list.append(pk)
+            prefix_v_list.append(pv)
+            merged = merge_kv(pk, pv)
+            pages = page_indices[idx * 2 : (idx + 1) * 2]
+            n_pages = cdiv(p_len, page_size)
+            padded = jnp.pad(
+                merged,
+                ((0, n_pages * page_size - p_len), (0, 0), (0, 0), (0, 0)),
+                constant_values=0.0,
+            ).reshape(n_pages, page_size, *merged.shape[1:])
+            kv_cache_has = kv_cache_has.at[pages[:n_pages]].set(padded)
+
+        if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+            _, _, n_kv_groups, kv_pack, _ = kv_shape_has
+            kv_cache = (
+                kv_cache_has.reshape(6, page_size, n_kv_groups * kv_pack, head_dim)
+                .transpose(0, 2, 3, 1)
+                .reshape(
+                    6, n_kv_groups * kv_pack, head_dim // kv_pack, kv_pack, page_size
+                )
+            )
+        else:
+            kv_cache = kv_cache_has
+
+        output, new_cache, lse = wrapper.ragged_paged_attention(
+            query,
+            dummy_k,
+            dummy_v,
+            kv_cache,
+            jnp.asarray(kv_lens, jnp.int32),
+            page_indices,
+            jnp.asarray(starts),
+            jnp.array([1, 1, 3], jnp.int32),
+            sm_scale=head_dim**-0.5,
+            kv_layout=kv_layout,
+            attention_scope=configs.AttentionScope.CACHE_ONLY,
+            out_dtype=jnp.bfloat16,
+            return_lse=True,
+            compact_lse=compact_lse,
+        )
+        if not compact_lse:
+            out_no_lse, cache_no_lse = wrapper.ragged_paged_attention(
+                query,
+                dummy_k,
+                dummy_v,
+                kv_cache,
+                jnp.asarray(kv_lens, jnp.int32),
+                page_indices,
+                jnp.asarray(starts),
+                jnp.array([1, 1, 3], jnp.int32),
+                sm_scale=head_dim**-0.5,
+                kv_layout=kv_layout,
+                attention_scope=configs.AttentionScope.CACHE_ONLY,
+                out_dtype=jnp.bfloat16,
+                return_lse=False,
+                compact_lse=False,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_no_lse, np.float32),
+                np.asarray(output, np.float32),
+                atol=1e-3,
+                rtol=1e-3,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(cache_no_lse, np.float32),
+                np.asarray(kv_cache, np.float32),
+            )
+
+        self.assertEqual(output.dtype, jnp.bfloat16)
+        self.assertEqual(lse.dtype, jnp.bfloat16)
+        self.assertEqual(output.shape, query.shape)
+        self.assertEqual(lse.shape, query.shape[:2])
+        np.testing.assert_array_equal(
+            np.asarray(new_cache, np.float32),
+            np.asarray(kv_cache, np.float32),
+        )
+
+        queries = np.asarray(query, np.float32)
+        expected_out, expected_lse = [], []
+        for idx, (q_len, _) in enumerate(seq_specs):
+            ks = np.repeat(
+                np.asarray(prefix_k_list[idx], np.float32), q_heads_per_kv, axis=1
+            )
+            vs = np.repeat(
+                np.asarray(prefix_v_list[idx], np.float32), q_heads_per_kv, axis=1
+            )
+            q_slice = queries[starts[idx] : starts[idx + 1]]
+            scores = np.einsum("qhd,khd->hqk", q_slice, ks) * (head_dim**-0.5)
+            maximum = scores.max(axis=-1, keepdims=True)
+            weights = np.exp(scores - maximum)
+            denom = weights.sum(axis=-1, keepdims=True)
+            out_i = np.einsum("hqk,khd->qhd", weights / denom, vs)
+            lse_i = (maximum + np.log(denom))[:, :, 0].T
+            expected_out.append(out_i)
+            expected_lse.append(lse_i)
+
+        np.testing.assert_allclose(
+            np.asarray(output, np.float32),
+            np.concatenate(expected_out, axis=0),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(lse, np.float32),
+            np.concatenate(expected_lse, axis=0),
+            atol=5e-2,
+            rtol=2e-2,
+        )
+
     @parameterized.parameters(1, 2)
     def test_compact_lse_decode_nonzero_offset_and_block(self, num_kv_heads):
         """DECODE (bq_sz == 1) compact _stage_lse handles off0 > 0 and blk0 > 0."""

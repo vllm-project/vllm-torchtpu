@@ -93,6 +93,9 @@ from vllm_torchtpu.layers.adapter.cp_attention import (
 from vllm_torchtpu.layers.adapter.cp_attention import (
     forward_with_dcp as _forward_with_dcp,
 )
+from vllm_torchtpu.layers.adapter.cp_attention import (
+    resolve_dcp_q_ag_fp8_mode as _resolve_dcp_q_ag_fp8_mode,
+)
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_heads,
     all_gather_q_nope_pe_heads,
@@ -1696,7 +1699,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
-                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                dcp_kernel_kwargs = dict(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
                     logits_soft_cap=self.logits_soft_cap,
@@ -1708,6 +1711,32 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )
+                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                    **dcp_kernel_kwargs
+                )
+                _, direct_fp8_q = _resolve_dcp_q_ag_fp8_mode(
+                    dcp_world_size=self.dcp_world_size,
+                    kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
+                    warn_on_disable=True,
+                )
+                if direct_fp8_q:
+                    # Pre-register the direct uint8-FP8 CACHE_ONLY op before
+                    # Dynamo tracing; calling pallas.jax_op inside fullgraph
+                    # compile fails. Keep the default BF16 op registered too
+                    # for runtime dtype fallbacks.
+                    _build_dcp_kernels(**dcp_kernel_kwargs, direct_fp8_q=True)
+                    if (
+                        getattr(envs, "TPU_DCP_Q_AG_DIM0", False)
+                        and self.dcp_world_size > 1
+                        and self.num_kv_heads == 1
+                        and "q_is_dcp_4d"
+                        in inspect.signature(_build_dcp_kernels).parameters
+                    ):
+                        cast(Callable[..., Any], _build_dcp_kernels)(
+                            **dcp_kernel_kwargs,
+                            direct_fp8_q=True,
+                            q_is_dcp_4d=True,
+                        )
             return
 
         self.rpa_kernel = self._build_rpa_kernel(

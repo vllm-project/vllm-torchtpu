@@ -37,7 +37,10 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     wrapper as _batched_rpa_wrapper,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
+
+logger = init_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # LSE-weighted combination
@@ -102,6 +105,7 @@ def _pallas_rpa_kernel_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    direct_fp8_q: bool = False,
     compact_lse: bool | Literal["auto"] = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
@@ -114,6 +118,11 @@ def _pallas_rpa_kernel_dcp(
     kv_cache (its own write offset is otherwise global, not rank-local).
     """
     import jax.numpy as jnp
+
+    out_dtype = jnp.bfloat16 if direct_fp8_q else query.dtype
+    if direct_fp8_q:
+        # Zero-copy reinterpret of all-gathered E4M3FN bytes carried as uint8.
+        query = jax.lax.bitcast_convert_type(query, jnp.float8_e4m3fn)
 
     cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
@@ -137,6 +146,7 @@ def _pallas_rpa_kernel_dcp(
         decode_query_size=decode_query_size,
         return_lse=True,
         compact_lse=compact_lse,
+        out_dtype=out_dtype,
         kv_layout=kv_layout,
     )
     return new_kv_cache, output, lse
@@ -167,7 +177,15 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
     return torch.empty_like(kv_cache), torch.empty_like(query), lse
 
 
-def _build_dcp_kernel_op(op_name: str, fn):
+def _fake_dcp_fp8q(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
+    out = torch.empty(query.shape, dtype=torch.bfloat16, device=query.device)
+    lse = torch.empty(
+        query.shape[0], query.shape[1], dtype=torch.bfloat16, device=query.device
+    )
+    return torch.empty_like(kv_cache), out, lse
+
+
+def _build_dcp_kernel_op(op_name: str, fn, *, fake_fn=_fake_dcp):
     """Wrap fn (a _pallas_rpa_kernel_dcp partial) as a callable kernel.
 
     kv_cache (arg 0) is donated: CACHE_ONLY never mutates it, so its
@@ -180,7 +198,7 @@ def _build_dcp_kernel_op(op_name: str, fn):
     op = pallas.jax_op(
         op_name, fn, donate_argnums=(0,), mesh=None, input_partition_specs=None
     )
-    op.register_fake(_fake_dcp)
+    op.register_fake(fake_fn)
 
     def kernel_impl(kv_cache, *args, **kwargs):
         new_kv_cache, output, lse = op(kv_cache, *args, **kwargs)
@@ -203,6 +221,7 @@ def build_dcp_kernels(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    direct_fp8_q: bool = False,
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
 
@@ -231,7 +250,7 @@ def build_dcp_kernels(
         decode_query_size,
         compact_lse,
     )
-    cache_key = ("dcp_cache", *base_key)
+    cache_key = ("dcp_cache", *base_key, direct_fp8_q)
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -250,10 +269,16 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
+            direct_fp8_q=direct_fp8_q,
             compact_lse=compact_lse,
         )
+        op_prefix = (
+            "pallas::rpa_dcp_cache_fp8q" if direct_fp8_q else "pallas::rpa_dcp_cache"
+        )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
-            f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
+            f"{op_prefix}_{_alloc_instance_id()}",
+            fn,
+            fake_fn=_fake_dcp_fp8q if direct_fp8_q else _fake_dcp,
         )
 
     if cached_new is None:
@@ -279,6 +304,50 @@ def build_dcp_kernels(
 # ---------------------------------------------------------------------------
 # Top-level DCP forward
 # ---------------------------------------------------------------------------
+
+
+def resolve_dcp_q_ag_fp8_mode(
+    *,
+    dcp_world_size: int,
+    kv_cache_quantized_dtype: torch.dtype | None,
+    query_dtype: torch.dtype | None = None,
+    kv_cache_dtype: torch.dtype | None = None,
+    warn_on_disable: bool = False,
+) -> tuple[bool, bool]:
+    """Resolve ``(use_q_ag_fp8, direct_fp8_q)`` for DCP ``CACHE_ONLY`` attention.
+
+    Shared by ``initialize_kernel`` (static inputs only, with
+    ``warn_on_disable=True``) and ``forward_with_dcp`` (adding runtime
+    ``query_dtype`` / ``kv_cache_dtype`` checks) so kernel prebuild and forward
+    gating stay aligned.
+    """
+    if envs.TPU_DCP_Q_AG_FP8_DIRECT and not envs.TPU_DCP_Q_AG_FP8:
+        raise ValueError("TPU_DCP_Q_AG_FP8_DIRECT=1 requires TPU_DCP_Q_AG_FP8=1.")
+    if not envs.TPU_DCP_Q_AG_FP8:
+        return False, False
+
+    reasons: list[str] = []
+    if dcp_world_size <= 1:
+        reasons.append(f"dcp_world_size={dcp_world_size} (requires > 1)")
+    if kv_cache_quantized_dtype != torch.float8_e4m3fn:
+        reasons.append(
+            f"kv_cache_quantized_dtype={kv_cache_quantized_dtype} "
+            "(requires torch.float8_e4m3fn)"
+        )
+    if query_dtype is not None and query_dtype != torch.bfloat16:
+        reasons.append(f"query.dtype={query_dtype} (requires torch.bfloat16)")
+    if kv_cache_dtype is not None and kv_cache_dtype != torch.float8_e4m3fn:
+        reasons.append(
+            f"kv_cache.dtype={kv_cache_dtype} (requires torch.float8_e4m3fn)"
+        )
+    if reasons:
+        if warn_on_disable:
+            logger.warning_once(
+                "Disabling TPU_DCP_Q_AG_FP8: %s.",
+                ", ".join(reasons),
+            )
+        return False, False
+    return True, bool(envs.TPU_DCP_Q_AG_FP8_DIRECT)
 
 
 def forward_with_dcp(
@@ -316,6 +385,13 @@ def forward_with_dcp(
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
 
+    use_q_ag_fp8, direct_fp8_q = resolve_dcp_q_ag_fp8_mode(
+        dcp_world_size=dcp_world_size,
+        kv_cache_quantized_dtype=kv_cache_quantized_dtype,
+        query_dtype=query.dtype,
+        kv_cache_dtype=kv_cache.dtype,
+    )
+
     cache_kernel, new_kernel = build_dcp_kernels(
         sliding_window=sliding_window,
         sm_scale=sm_scale,
@@ -327,9 +403,25 @@ def forward_with_dcp(
         cp_rank=dcp_rank,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
+        direct_fp8_q=direct_fp8_q,
     )
 
-    query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+    if use_q_ag_fp8:
+        # Opt-in lossy E4M3FN query quantization for CACHE_ONLY: halves
+        # all_gather bytes while NEW_TOKENS_ONLY keeps BF16 (unlike the default
+        # path where q_scale=None keeps BF16 queries). Carry E4M3FN bytes as
+        # uint8 across all_gather; with TPU_DCP_Q_AG_FP8_DIRECT=1, pass uint8
+        # straight into CACHE_ONLY without widening back to BF16 first.
+        q_fp8 = torch.clamp(query, min=-448.0, max=448.0).to(torch.float8_e4m3fn)
+        q_u8 = q_fp8.view(torch.uint8).contiguous()
+        q_u8_ag = dcp_group.all_gather(q_u8, dim=1)
+        query_across_dcp = (
+            q_u8_ag
+            if direct_fp8_q
+            else q_u8_ag.view(torch.float8_e4m3fn).to(query.dtype)
+        )
+    else:
+        query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (
         key,
