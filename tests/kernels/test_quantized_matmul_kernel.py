@@ -531,6 +531,16 @@ def test_quantized_matmul_reciprocal_scale_on_exact_rows(
         )
 
 
+# The bf16 row scale abs_max * (1 / max) may round differently in Mosaic and
+# in XLA (see the exact-rows test above), and a different scale requantizes
+# the whole row. Measured in plain JAX on the inputs of the test below, moving
+# every row's scale by one or two bf16 steps changes the reference by at most
+# 0.68 (int8) and 2.27 (FP8) beyond rtol=2**-7 (outputs reach 65 in magnitude).
+# These tolerances cover that; half of one row's output fails every case.
+_RECIPROCAL_RTOL = 2**-7
+_RECIPROCAL_ATOL = {jnp.int8: 0.75, jnp.float8_e4m3fn: 2.5}
+
+
 @pytest.mark.parametrize(
     ("q_dtype", "bs", "n_input_features", "n_output_features"),
     itertools.product(
@@ -548,7 +558,7 @@ def test_quantized_matmul_reciprocal_scale_various_input_shapes(
 ) -> None:
     """Random bf16 rows with an all-zero row, at the tuned block sizes: the
     kernel with `reciprocal_scale=True` against the same arithmetic in plain
-    JAX, within this file's tolerance."""
+    JAX, within one or two bf16 steps of the row scale (see above)."""
     _require_tpu_v7()
     rng = np.random.default_rng(bs * n_input_features + n_output_features)
     x = rng.standard_normal((bs, n_input_features)).astype(np.float32)
@@ -564,4 +574,9 @@ def test_quantized_matmul_reciprocal_scale_various_input_shapes(
     )
     expected = _reciprocal_reference(x, w_q, w_scale, q_dtype)
     assert np.isfinite(np.asarray(output, np.float32)).all()
-    _assert_allclose(output, expected)
+    np.testing.assert_allclose(
+        np.asarray(output, np.float32),
+        np.asarray(expected, np.float32),
+        rtol=_RECIPROCAL_RTOL,
+        atol=_RECIPROCAL_ATOL[q_dtype],
+    )
