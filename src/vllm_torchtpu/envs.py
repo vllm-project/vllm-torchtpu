@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
+    TPU_ATTN_MOE_OVERLAP_SHARDED_RESIDUAL: bool = True
+    TPU_ATTN_MOE_OVERLAP_MIN_TOKENS: int = -1
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
@@ -105,6 +107,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_GDN_RMSNORM_GATED_FP8_QUANT: bool = False
+    TPU_ATTN_GATE_FP8_QUANT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -253,6 +257,10 @@ if TYPE_CHECKING:
     TPU_SUBGROUP_ALL_GATHER: bool = False
     TPU_SUBGROUP_AG_MODE: str = "default"
     TPU_RS3D_FUSE_SHARED_DOWN: bool = False
+    TPU_SHARED_EXPERT_PREQUANT_FP8: bool = False
+    TPU_MOE_PACK_ROUTER_LOGITS: bool = False
+    TPU_L0_GDN_PREQUANT_FP8: bool = False
+    TPU_MOE_RS_SHARED_FUSE: bool = False
     TPU_PALLAS_RS3D_FP8_HBM_INPUT: bool = False
     TPU_PALLAS_RS3D_PURE_PREFILL_GUARD: bool = False
     TPU_PALLAS_3D_AR: bool = False
@@ -530,6 +538,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": env_bool(
         "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", default=False
     ),
+    # Only consulted when TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=True.
+    # True (default): keep the residual sharded across layers via post-MoE
+    # reduce-scatter and FP8 all-gather before both attention and MoE.
+    # False: keep post-MoE all-reduce and replicated residual, only switching
+    # the pre-MoE h all-gather to quantized_all_gather_fp8.
+    "TPU_ATTN_MOE_OVERLAP_SHARDED_RESIDUAL": env_bool(
+        "TPU_ATTN_MOE_OVERLAP_SHARDED_RESIDUAL", default=True
+    ),
+    # Override the minimum token count required to activate TPU_ATTN_MOE_OVERLAP
+    # (and FP8 sharded-residual overlap). -1 auto-defaults to 2048 when
+    # TPU_SGRS_MODE starts with "a2a_" or is "pallas_3d_bf16", and otherwise
+    # preserves the legacy _MIN_PER_CHIP_SIZE_MB * TP formula.
+    "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS": env_int(
+        "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", default=-1
+    ),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),
     # DCP sparse MLA (SparseCore cache layout): gather and attend this many
@@ -582,6 +605,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Fuse GDN per-head RMSNormGated + dynamic per-row FP8 quant ahead of
+    # out_proj (M >= 512, default off).
+    "TPU_GDN_RMSNORM_GATED_FP8_QUANT": env_bool(
+        "TPU_GDN_RMSNORM_GATED_FP8_QUANT", default=False
+    ),
+    # Fuse attention output * sigmoid(gate) + dynamic per-row FP8 quant ahead
+    # of o_proj (M >= 512, default off).
+    "TPU_ATTN_GATE_FP8_QUANT": env_bool("TPU_ATTN_GATE_FP8_QUANT", default=False),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
@@ -1598,6 +1629,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in fusion of shared_experts.down_proj into Pallas 3D reduce-scatter.
     "TPU_RS3D_FUSE_SHARED_DOWN": env_bool("TPU_RS3D_FUSE_SHARED_DOWN", default=False),
+    # Opt-in reuse of pre-quantized (h_q, h_scale) from Qwen3.5
+    # quantized_all_gather_fp8 inside SharedExperts.gate_up_proj.
+    "TPU_SHARED_EXPERT_PREQUANT_FP8": env_bool(
+        "TPU_SHARED_EXPERT_PREQUANT_FP8", default=False
+    ),
+    # Opt-in packing of router_logits (and shared expert gate when bypassing
+    # MoERunner) into quantized_all_gather_fp8 so overlap issues 1 AG.
+    "TPU_MOE_PACK_ROUTER_LOGITS": env_bool("TPU_MOE_PACK_ROUTER_LOGITS", default=False),
+    # Opt-in single-shot quantization of layer-0 GDN input before
+    # in_proj_qkvz / in_proj_ba when sharded-residual overlap is active.
+    "TPU_L0_GDN_PREQUANT_FP8": env_bool("TPU_L0_GDN_PREQUANT_FP8", default=False),
+    # Opt-in joint routing_moe + shared-expert 2-stage subgroup RS + single AG
+    # (replaces shared-expert AR + routed AG on identity TP=EP=8 meshes with
+    # remote scatter enabled). Mutually exclusive with TPU_ROUTING_MOE_UNREDUCED.
+    "TPU_MOE_RS_SHARED_FUSE": env_bool("TPU_MOE_RS_SHARED_FUSE", default=False),
     # Opt-in pre-quantized HBM input handoff to Pallas 3D reduce-scatter.
     "TPU_PALLAS_RS3D_FP8_HBM_INPUT": env_bool(
         "TPU_PALLAS_RS3D_FP8_HBM_INPUT", default=False

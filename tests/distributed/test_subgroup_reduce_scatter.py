@@ -24,10 +24,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import torch
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.distributed import subgroup_reduce_scatter as srs
+from vllm_torchtpu.layers.adapter import routing_moe
 
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 _RAN_CPU_BY_N: dict[int, subprocess.CompletedProcess[str]] = {}
@@ -545,3 +547,149 @@ def test_qwen3_5_tp_reduce_scatter_dim0_routing(
         ("stock", (512, 4)),
         ("a2a", (1024, 4)),
     ]
+
+
+def test_prebuild_routing_moe_shared_rs_defaults_off_and_refuses_bad_configs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(
+            dp_size=1,
+            is_sequence_parallel=False,
+            pcp_size=1,
+            skip_final_all_reduce=False,
+        )
+    )
+    assert routing_moe.envs.TPU_MOE_RS_SHARED_FUSE is False
+    assert routing_moe.prebuild_routing_moe_shared_rs(layer, "silu") is None
+
+    monkeypatch.setattr(routing_moe.envs, "TPU_MOE_RS_SHARED_FUSE", True)
+    monkeypatch.setattr(routing_moe.envs, "TPU_USE_ROUTING_MOE", False)
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE=1"):
+        routing_moe.prebuild_routing_moe_shared_rs(layer, "silu")
+
+    monkeypatch.setattr(routing_moe.envs, "TPU_USE_ROUTING_MOE", True)
+    monkeypatch.setattr(routing_moe.envs, "TPU_ROUTING_MOE_UNREDUCED", True)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        routing_moe.prebuild_routing_moe_shared_rs(layer, "silu")
+
+    monkeypatch.setattr(routing_moe.envs, "TPU_ROUTING_MOE_UNREDUCED", False)
+    monkeypatch.setattr(
+        routing_moe,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            additional_config={},
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                tensor_parallel_size=8,
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="tpu_moe_remote_scatter=true"):
+        routing_moe.prebuild_routing_moe_shared_rs(layer, "silu")
+
+    monkeypatch.setattr(
+        routing_moe,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            additional_config={"tpu_moe_remote_scatter": True},
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                tensor_parallel_size=4,
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        routing_moe,
+        "build_ep_mesh",
+        lambda: SimpleNamespace(shape={routing_moe.EP_AXIS_NAME: 4}),
+    )
+    monkeypatch.setattr(routing_moe, "ep_rank_order", lambda: (0, 1, 2, 3))
+    with pytest.raises(ValueError, match="identity TP=EP=8"):
+        routing_moe.prebuild_routing_moe_shared_rs(layer, "silu")
+
+
+def test_moe_runner_unwraps_shared_experts_layer_and_checks_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_torchtpu.layers.adapter.custom_ops import moe_runner as mr
+
+    calls: list[str] = []
+
+    class _FakeSharedLayer:
+        def __init__(self, reduce_results: bool) -> None:
+            self.down_proj = SimpleNamespace(reduce_results=reduce_results)
+
+        def __call__(self, x):
+            calls.append("shared_layer")
+            return x
+
+    class _FakeSharedWrapper:
+        def __init__(self, layer) -> None:
+            self._layer = layer
+
+        def forward(self, *_a, **_kw):
+            raise AssertionError("wrapper.forward must not be called")
+
+    monkeypatch.setattr(mr, "routing_moe_shared_rs_supported", lambda _q: True)
+    monkeypatch.setattr(
+        mr.moe_routing,
+        "route",
+        lambda *_a, **_kw: (
+            calls.append("route") or (torch.ones(8, 2), torch.zeros(8, 2))
+        ),
+    )
+    monkeypatch.setattr(
+        mr,
+        "routing_moe_shared_rs",
+        lambda _q, _r, x, _w, _i, s: (calls.append("joint") or (x + s)),
+    )
+    monkeypatch.setattr(
+        mr.MoERunner, "forward", lambda self, *a, **kw: calls.append("super") or a[0]
+    )
+
+    runner = object.__new__(mr.VllmMoERunner)
+    object.__setattr__(
+        runner,
+        "_shared_experts",
+        _FakeSharedWrapper(_FakeSharedLayer(reduce_results=False)),
+    )
+    object.__setattr__(runner, "gate", None)
+    object.__setattr__(
+        runner, "moe_config", SimpleNamespace(skip_final_all_reduce=False)
+    )
+    object.__setattr__(
+        runner,
+        "routed_experts",
+        SimpleNamespace(
+            routed_scaling_factor=1.0,
+            quant_method=SimpleNamespace(_tpu_topk_weights_float32=False),
+        ),
+    )
+    object.__setattr__(runner, "routed_scaling_factor", 1.0)
+
+    x = torch.ones((8, 4))
+    out = runner.forward(x, torch.zeros((8, 8)))
+    assert calls == ["shared_layer", "route", "joint"]
+    assert torch.equal(out, x * 2)
+
+    # Non-unit runner routed_scaling_factor falls back cleanly.
+    calls.clear()
+    object.__setattr__(runner, "routed_scaling_factor", 2.5)
+    runner.forward(x, torch.zeros((8, 8)))
+    assert calls == ["super"]
+
+    # reduce_results=True falls back cleanly.
+    calls.clear()
+    object.__setattr__(runner, "routed_scaling_factor", 1.0)
+    object.__setattr__(
+        runner,
+        "_shared_experts",
+        _FakeSharedWrapper(_FakeSharedLayer(reduce_results=True)),
+    )
+    runner.forward(x, torch.zeros((8, 8)))
+    assert calls == ["super"]

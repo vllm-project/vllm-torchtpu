@@ -1694,3 +1694,56 @@ class TestMoERequantizationChunks:
         monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", value)
         with pytest.raises(ValueError):
             envs.TPU_MOE_REQUANT_CHUNK_BYTES  # noqa: B018
+
+
+def test_shared_expert_prequant_fp8_reuses_active_prequant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VllmFp8LinearMethodTPU.apply reuses _ACTIVE_SHARED_PREQUANT when armed."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+    method = object.__new__(fp8_mod.VllmFp8LinearMethodTPU)
+    method.w8a16_max_rows = 32
+    layer = SimpleNamespace(
+        weight=torch.zeros((16, 32), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones((32,), dtype=torch.float32),
+        _tpu_weight_flipped=True,
+    )
+    setattr(layer, fp8_mod.SHARED_EXPERT_PREQUANT_ATTR, True)
+    calls: list[str] = []
+    monkeypatch.setattr(envs, "TPU_SHARED_EXPERT_PREQUANT_FP8", True)
+    monkeypatch.setattr(
+        fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _xs, w, _ws: (
+            calls.append("pqmm"),
+            torch.ones((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16),
+        )[1],
+    )
+    monkeypatch.setattr(
+        fp8_mod,
+        "quantized_matmul",
+        lambda x, w, _ws, **_kw: (
+            calls.append("qmm"),
+            torch.zeros((x.shape[0], w.shape[1]), dtype=torch.bfloat16),
+        )[1],
+    )
+    x = torch.zeros((64, 16), dtype=torch.bfloat16)
+    x_q = torch.zeros((64, 16), dtype=torch.uint8)
+    x_s = torch.ones((64, 1), dtype=torch.float32)
+    fp8_mod._ACTIVE_SHARED_PREQUANT.append((x_q, x_s))
+    try:
+        out = method.apply(layer, x)
+        assert calls == ["pqmm"]
+        assert out.shape == (64, 32)
+        # Rows <= w8a16_max_rows keep quantized_matmul fallback.
+        calls.clear()
+        x_small = torch.zeros((16, 16), dtype=torch.bfloat16)
+        method.apply(layer, x_small)
+        assert calls == ["qmm"]
+    finally:
+        fp8_mod._ACTIVE_SHARED_PREQUANT.pop()

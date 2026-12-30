@@ -1848,3 +1848,44 @@ class TestNvfp4DummyInitialization:
             )
             scale = getattr(layer, f"{name}_weight_scale").cpu()
             torch.testing.assert_close(scale, torch.full_like(scale, 2.0 / fan_in**0.5))
+
+
+def test_nvfp4_moe_supports_internal_mk_and_dispatches_routing_moe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VllmNvfp4MoEMethod exposes routing_moe_supported in supports_internal_mk
+    and dispatches apply_monolithic through routing_moe when armed."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter import routing_moe as routing_moe_mod
+
+    method = object.__new__(VllmNvfp4MoEMethod)
+    method._use_adaptive_fused_moe = False
+    method._tpu_activation_str = "silu"
+    method._tpu_topk_weights_float32 = False
+    method.allow_fused_ep = False
+    assert method.supports_internal_mk is False
+
+    setattr(method, routing_moe_mod.ROUTING_MOE_OP_ATTR, object())
+    assert method.supports_internal_mk is True
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        moe_routing,
+        "route",
+        lambda *_a, **_kw: (
+            calls.append("route") or (torch.ones(4, 2), torch.zeros(4, 2))
+        ),
+    )
+    monkeypatch.setattr(
+        routing_moe_mod,
+        "routing_moe",
+        lambda _owner, _layer, x, _tw, _ti: (calls.append("routing_moe"), x)[1],
+    )
+    x = torch.ones((4, 8), dtype=torch.bfloat16)
+    out = method.apply_monolithic(
+        SimpleNamespace(), x, torch.zeros((4, 4), dtype=torch.bfloat16)
+    )
+    assert calls == ["route", "routing_moe"]
+    assert torch.equal(out, x)

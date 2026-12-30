@@ -2170,3 +2170,91 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+def test_gdn_rmsnorm_gated_fp8_quant_resolve_and_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPU_GDN_RMSNORM_GATED_FP8_QUANT resolves eligible FP8 out_proj layers and
+    dispatches through rmsnorm_gated_fp8_quant + prequantized_fp8_matmul."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op, gdn_attention_op
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    qm = object.__new__(VllmFp8LinearMethodTPU)
+    qm.w8a16_max_rows = 32
+    qm.online_fp8 = False
+    qm.online_fp8_policy = None
+    qm._linear_quant_config = (None, torch.float8_e4m3fn, None, False)
+
+    out_proj = SimpleNamespace(
+        prefix="layers.0.linear_attn.out_proj",
+        quant_method=qm,
+        bias=None,
+        input_is_parallel=True,
+        reduce_results=True,
+        tp_size=2,
+        weight=torch.zeros((256, 256), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones((256,), dtype=torch.float32),
+        _tpu_weight_flipped=True,
+    )
+    attn = SimpleNamespace(
+        num_v_heads=4,
+        tp_size=2,
+        head_v_dim=128,
+        norm=SimpleNamespace(
+            group_size=None,
+            norm_before_gate=True,
+            activation="silu",
+            eps=1e-6,
+            weight=torch.ones((128,), dtype=torch.float32),
+        ),
+        out_proj=out_proj,
+    )
+
+    monkeypatch.setattr(envs, "TPU_GDN_RMSNORM_GATED_FP8_QUANT", True, raising=False)
+    monkeypatch.setattr(
+        fp8_linear_op, "register_gated_fp8_ops", lambda: None, raising=False
+    )
+    events: list[str] = []
+    monkeypatch.setattr(
+        fp8_linear_op,
+        "rmsnorm_gated_fp8_quant",
+        lambda x, _z, _g, **_kw: (
+            events.append("rmsnorm_gated"),
+            (
+                torch.zeros((x.shape[0], x.shape[1] * x.shape[2]), dtype=torch.uint8),
+                torch.ones((x.shape[0], 1), dtype=torch.float32),
+            ),
+        )[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _xs, w, _ws: (
+            events.append("pqmm"),
+            torch.zeros((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16),
+        )[1],
+    )
+    monkeypatch.setattr(
+        gdn_attention_op,
+        "tensor_model_parallel_all_reduce",
+        lambda x: (events.append("ar"), x)[1],
+    )
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+
+    assert (
+        gdn_attention_op.VllmGatedDeltaNetAttention._resolve_rmsnorm_gated_fp8(attn)
+        is True
+    )
+    attn._tpu_rmsnorm_gated_fp8 = True
+    out = gdn_attention_op.VllmGatedDeltaNetAttention._apply_output_projection(
+        attn,
+        torch.zeros((1024, 2, 128), dtype=torch.bfloat16),
+        torch.zeros((1024, 2, 128), dtype=torch.bfloat16),
+        1024,
+    )
+    assert out.shape == (1024, 256)
+    assert events == ["rmsnorm_gated", "pqmm", "ar"]

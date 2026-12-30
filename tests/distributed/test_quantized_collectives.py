@@ -16,7 +16,10 @@
 import pytest
 import torch
 
-from vllm_torchtpu.distributed.collectives import quantized_all_gather
+from vllm_torchtpu.distributed.collectives import (
+    quantized_all_gather,
+    quantized_all_gather_fp8,
+)
 from vllm_torchtpu.layers.core.quantization import dequantize_tensor, quantize_tensor
 
 _FP8_E4M3_FINFO = torch.finfo(torch.float8_e4m3fn)
@@ -243,3 +246,39 @@ def test_fp8_round_trip_tol_reciprocal_ulps(dtype: torch.dtype) -> None:
 
     with pytest.raises(ValueError, match="non-negative"):
         fp8_round_trip_tol(x, reciprocal_ulps=-0.1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_quantized_all_gather_fp8_single_packed_collective(
+    dtype: torch.dtype,
+) -> None:
+    """Packed FP8 all-gather sends one int8[M_loc, K+128] collective and
+    round-trips (rows_u8, scales_f32) bit-exactly, with optional extra_payload."""
+    torch.manual_seed(11)
+    rows_per_rank = 8
+    hidden = 128
+    world_size = 4
+    x = torch.randn(rows_per_rank, hidden, dtype=dtype)
+    x[2].zero_()
+    group = _RecordingGroup(world_size=world_size)
+    rows_u8, scales = quantized_all_gather_fp8(x, group)
+
+    assert group.calls == [((rows_per_rank, hidden + 128), torch.int8, 0)]
+    q_ref, s_ref = quantize_tensor(x, quant_dtype=torch.float8_e4m3fn, axis=-1)
+    assert rows_u8.dtype == torch.uint8
+    assert scales.dtype == torch.float32
+    assert rows_u8.shape == (rows_per_rank * world_size, hidden)
+    assert scales.shape == (rows_per_rank * world_size, 1)
+    assert torch.equal(rows_u8, q_ref.view(torch.uint8).repeat(world_size, 1))
+    assert torch.equal(scales, s_ref.repeat(world_size, 1))
+
+    extra = torch.randn(rows_per_rank, 16, dtype=torch.bfloat16)
+    group2 = _RecordingGroup(world_size=world_size)
+    r2, s2, e2, packed2 = quantized_all_gather_fp8(
+        x, group2, extra_payload=extra, return_packed=True
+    )
+    assert group2.calls == [((rows_per_rank, hidden + 128 + 128), torch.int8, 0)]
+    assert torch.equal(r2, rows_u8)
+    assert torch.equal(s2, scales)
+    assert torch.equal(e2, extra.repeat(world_size, 1))
+    assert packed2.shape == (rows_per_rank * world_size, hidden + 256)

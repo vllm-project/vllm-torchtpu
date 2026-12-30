@@ -29,7 +29,11 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
-from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
+from vllm_torchtpu.layers.adapter import (
+    expert_placement,
+    moe_routing,
+    moe_routing_counts,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -38,7 +42,11 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
-from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
+from vllm_torchtpu.layers.adapter.routing_moe import (
+    routing_moe_shared_rs,
+    routing_moe_shared_rs_supported,
+    routing_moe_supported,
+)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -203,6 +211,73 @@ class VllmMoERunner(MoERunner):
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        quant_method = getattr(self, "_quant_method", None)
+        if quant_method is not None and routing_moe_shared_rs_supported(quant_method):
+            hidden_states = args[0] if args else kwargs["hidden_states"]
+            router_logits = args[1] if len(args) > 1 else kwargs["router_logits"]
+            input_ids = args[2] if len(args) > 2 else kwargs.get("input_ids")
+            shared_experts_input = (
+                args[3] if len(args) > 3 else kwargs.get("shared_experts_input")
+            )
+            shared_layer = (
+                None
+                if self.shared_experts is None
+                else getattr(self.shared_experts, "_layer", self.shared_experts)
+            )
+            down_proj = (
+                None
+                if shared_layer is None
+                else getattr(shared_layer, "down_proj", None)
+            )
+            shared_is_partial = down_proj is not None and (
+                getattr(down_proj, "reduce_results", True) is False
+            )
+            can_branch = (
+                not torch.compiler.is_compiling()
+                or shape_variants.can_branch_on_token_count()
+            )
+            max_toks = getattr(envs, "TPU_MOE_REPLICATED_REMOTE_SCATTER_MAX_TOKENS", 0)
+            runner_scale = getattr(self, "routed_scaling_factor", 1.0)
+            routed_scale = getattr(self.routed_experts, "routed_scaling_factor", 1.0)
+            if (
+                can_branch
+                and shared_layer is not None
+                and shared_is_partial
+                and shared_experts_input is None
+                and not self.moe_config.skip_final_all_reduce
+                and not getattr(self, "_fse_fuse_gate", False)
+                and not getattr(self, "_has_routed_output_transform", False)
+                and getattr(self, "zero_expert_type", None) is None
+                and runner_scale == 1.0
+                and routed_scale == 1.0
+                and hidden_states.ndim == 2
+                and hidden_states.shape[0] >= 8
+                and hidden_states.shape[0] % 8 == 0
+                and (max_toks == 0 or hidden_states.shape[0] <= max_toks)
+            ):
+                if self.gate is not None:
+                    router_logits, _ = self.gate(hidden_states)
+                router = getattr(self, "router", None)
+                if router is not None:
+                    router_logits = router.prepare_monolithic_logits(router_logits)
+                shared_partial = shared_layer(hidden_states)
+                topk_weights, topk_ids = moe_routing.route(
+                    self.routed_experts,
+                    hidden_states,
+                    router_logits,
+                    input_ids,
+                    topk_weights_float32=getattr(
+                        quant_method, "_tpu_topk_weights_float32", False
+                    ),
+                )
+                return routing_moe_shared_rs(
+                    quant_method,
+                    self.routed_experts,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    shared_partial,
+                )
         if not getattr(self, RUNNER_ARMED_ATTR, False):
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]

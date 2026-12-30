@@ -23,6 +23,7 @@ from einops import rearrange
 from jax.sharding import PartitionSpec
 from torch.tpu import pallas
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -38,6 +39,7 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.pcp import (
     get_or_create_pcp_mesh,
     get_pcp_rank,
@@ -49,6 +51,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -57,7 +60,10 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
@@ -392,6 +398,60 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             self._build_pooled_pcp_gdn_op(block_major=self._bm_kernel)
             if pcp_enabled
             else None
+        )
+        self._tpu_rmsnorm_gated_fp8 = self._resolve_rmsnorm_gated_fp8()
+        if self._tpu_rmsnorm_gated_fp8:
+            fp8_linear_op.register_fp8_linear_ops()
+            register_gated = getattr(fp8_linear_op, "register_gated_fp8_ops", None)
+            if register_gated is not None:
+                register_gated()
+        if envs.TPU_GDN_RMSNORM_GATED_FP8_QUANT and getattr(
+            self, "prefix", ""
+        ).endswith("layers.0.linear_attn"):
+            logger.info(
+                "GDN RMSNormGated FP8 layer 0: enabled=%s.",
+                self._tpu_rmsnorm_gated_fp8,
+            )
+
+    def _resolve_rmsnorm_gated_fp8(self) -> bool:
+        if not envs.TPU_GDN_RMSNORM_GATED_FP8_QUANT:
+            return False
+        if (
+            getattr(fp8_linear_op, "register_gated_fp8_ops", None) is None
+            or getattr(fp8_linear_op, "rmsnorm_gated_fp8_quant", None) is None
+        ):
+            logger.warning_once(
+                "TPU_GDN_RMSNORM_GATED_FP8_QUANT=1 ignored because gated_fp8 "
+                "custom ops are not registered in fp8_linear_op."
+            )
+            return False
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+        norm = getattr(self, "norm", None)
+        out_proj = getattr(self, "out_proj", None)
+        if (
+            norm is None
+            or out_proj is None
+            or getattr(norm, "group_size", None) is not None
+            or not getattr(norm, "norm_before_gate", False)
+            or getattr(norm, "activation", "") not in ("silu", "swish", "sigmoid")
+            or getattr(out_proj, "bias", None) is not None
+            or not getattr(out_proj, "input_is_parallel", False)
+        ):
+            return False
+        qm = getattr(out_proj, "quant_method", None)
+        if not isinstance(qm, VllmFp8LinearMethodTPU):
+            return False
+        if int(qm.w8a16_max_rows or 0) >= 512:
+            return False
+        if qm.online_fp8:
+            policy = qm.online_fp8_policy
+            return policy is None or policy.weight_scheme != "per_block"
+        _, requant_dtype, requant_block_size, blockwise_kernel = qm._linear_quant_config
+        return (
+            requant_dtype == torch.float8_e4m3fn
+            and requant_block_size is None
+            and not blockwise_kernel
         )
 
     def _keep_qkvz_layout(self, pcp_enabled: bool) -> None:
@@ -1064,8 +1124,42 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        rmsnorm_gated_fp8_quant = getattr(
+            fp8_linear_op, "rmsnorm_gated_fp8_quant", None
+        )
+        if (
+            getattr(self, "_tpu_rmsnorm_gated_fp8", False)
+            and rmsnorm_gated_fp8_quant is not None
+            and core_attn_out.dtype == torch.bfloat16
+            and z.dtype == torch.bfloat16
+            and shape_variants.can_branch_on_token_count()
+            # Strictly > 512 to stay disjoint from dcp_comm._PACKED_A2A_MAX_TOKENS.
+            and num_tokens > 512
+        ):
+            x_q, x_scale = rmsnorm_gated_fp8_quant(
+                core_attn_out,
+                z,
+                self.norm.weight,
+                eps=float(self.norm.eps),
+                use_sigmoid=self.norm.activation == "sigmoid",
+            )
+            w = cast(torch.Tensor, self.out_proj.weight)
+            if getattr(self.out_proj, KEEP_VLLM_LAYOUT_ATTR, False):
+                w = w.transpose(0, 1)
+            elif not getattr(self.out_proj, WEIGHT_FLIPPED_ATTR, False):
+                raise NotImplementedError(
+                    f"{self.out_proj.prefix}: pre-quantized FP8 requires (k, n) weights"
+                )
+            w_scale = cast(torch.Tensor, self.out_proj.weight_scale)
+            out = fp8_linear_op.prequantized_fp8_matmul(x_q, x_scale, w, w_scale)
+            if (
+                getattr(self.out_proj, "reduce_results", False)
+                and getattr(self.out_proj, "tp_size", 1) > 1
+            ):
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        norm_out = cast(Any, self.norm(core_attn_out, z))
+        core_attn_out = rearrange(norm_out, "... h d -> ... (h d)")
         output, _ = self.out_proj(core_attn_out)
         return output
 

@@ -674,8 +674,7 @@ def test_overlap_forward_fp8_flag_uses_fp8_h_gather_and_reduce_scatter(
     assert wire_fp8 == [
         ("reduce_scatter", torch.Size([16, 64]), torch.bfloat16),
         ("all_gather", torch.Size([8, 8]), torch.bfloat16),
-        ("all_gather", torch.Size([8, 64]), torch.int8),
-        ("all_gather", torch.Size([8, 1]), torch.float32),
+        ("all_gather", torch.Size([8, 192]), torch.int8),
         ("reduce_scatter", torch.Size([16, 64]), torch.bfloat16),
     ]
     assert expert_dtypes_fp8 == [torch.bfloat16]
@@ -711,12 +710,10 @@ def test_overlap_forward_fp8_mid_stack_full_attention_with_layer_scale(
         cfg=mid_cfg,
     )
     assert wire_fp8 == [
-        ("all_gather", torch.Size([8, 1024]), torch.int8),
-        ("all_gather", torch.Size([8, 1]), torch.float32),
+        ("all_gather", torch.Size([8, 1152]), torch.int8),
         ("reduce_scatter", torch.Size([16, 1024]), torch.bfloat16),
         ("all_gather", torch.Size([8, 8]), torch.bfloat16),
-        ("all_gather", torch.Size([8, 1024]), torch.int8),
-        ("all_gather", torch.Size([8, 1]), torch.float32),
+        ("all_gather", torch.Size([8, 1152]), torch.int8),
         ("reduce_scatter", torch.Size([16, 1024]), torch.bfloat16),
     ]
     assert expert_dtypes_fp8 == [torch.bfloat16]

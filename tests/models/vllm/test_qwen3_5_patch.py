@@ -553,6 +553,7 @@ def test_maybe_patch_routing_moe_unreduced_optin_and_guards(
 
     monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", True)
     monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", False)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_SHARDED_RESIDUAL", False)
     monkeypatch.setattr(Qwen3_5DecoderLayer, "__init__", qwen3_5_patch._orig_init)
     orig_has_forward = "forward" in Qwen3_5DecoderLayer.__dict__
     orig_forward = Qwen3_5DecoderLayer.__dict__.get("forward")
@@ -586,6 +587,578 @@ def test_overlap_min_tokens_pallas_3d_bf16(
 ) -> None:
     monkeypatch.setattr(envs, "TPU_SGRS_MODE", "pallas_3d_bf16")
     assert qwen3_5_patch._overlap_min_tokens(4096, 8, 2) == 2048
+
+
+def test_overlap_min_tokens_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """a2a_* defaults to 2048; TPU_ATTN_MOE_OVERLAP_MIN_TOKENS overrides (>512)."""
+    assert qwen3_5_patch._overlap_min_tokens(8192, 32, 2) == 16384
+    monkeypatch.setattr(envs, "TPU_SGRS_MODE", "a2a_int8_e8m0_pallas")
+    assert qwen3_5_patch._overlap_min_tokens(8192, 32, 2) == 2048
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", 1024)
+    assert qwen3_5_patch._overlap_min_tokens(8192, 32, 2) == 1024
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", 512)
+    with pytest.raises(ValueError, match="> 512"):
+        qwen3_5_patch._overlap_min_tokens(8192, 32, 2)
+
+
+@pytest.mark.parametrize("sharded_residual", [False, True])
+def test_p13c_fp8_ag_with_routing_moe_unreduced_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    sharded_residual: bool,
+) -> None:
+    """Supports Phase 1a (sharded_residual=False: FP8 AG_h + MoE AR) and
+    Phase 1b (sharded_residual=True: full sharded residual + RS + FP8 AG)."""
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+
+    cfg_moe = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")
+    )
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP", True)
+    monkeypatch.setattr(envs, "TPU_USE_ROUTING_MOE", True)
+    monkeypatch.setattr(envs, "TPU_ROUTING_MOE_UNREDUCED", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", True)
+    monkeypatch.setattr(envs, "TPU_ATTN_MOE_OVERLAP_SHARDED_RESIDUAL", sharded_residual)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+
+    orig_init = Qwen3_5DecoderLayer.__init__
+    had_fwd = "forward" in Qwen3_5DecoderLayer.__dict__
+    orig_fwd = Qwen3_5DecoderLayer.__dict__.get("forward")
+    had_model_init = "__init__" in Qwen3_5Model.__dict__
+    orig_model_init = Qwen3_5Model.__dict__.get("__init__")
+    had_model_fwd = "forward" in Qwen3_5Model.__dict__
+    orig_model_fwd = Qwen3_5Model.__dict__.get("forward")
+    try:
+        assert qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(cfg_moe) is None
+        if sharded_residual:
+            assert Qwen3_5Model.__init__ is qwen3_5_patch._patched_model_init
+            assert Qwen3_5Model.forward is qwen3_5_patch._overlap_model_forward
+        else:
+            assert Qwen3_5Model.__init__ is not qwen3_5_patch._patched_model_init
+            assert Qwen3_5Model.forward is not qwen3_5_patch._overlap_model_forward
+    finally:
+        Qwen3_5DecoderLayer.__init__ = orig_init
+        if had_fwd:
+            Qwen3_5DecoderLayer.forward = orig_fwd
+        elif "forward" in Qwen3_5DecoderLayer.__dict__:
+            delattr(Qwen3_5DecoderLayer, "forward")
+        if had_model_init:
+            Qwen3_5Model.__init__ = orig_model_init
+        elif "__init__" in Qwen3_5Model.__dict__:
+            delattr(Qwen3_5Model, "__init__")
+        if had_model_fwd:
+            Qwen3_5Model.forward = orig_model_fwd
+        elif "forward" in Qwen3_5Model.__dict__:
+            delattr(Qwen3_5Model, "forward")
+
+    events: list[str] = []
+    tp, m, d = 2, 4, 8
+    monkeypatch.setattr(qwen3_5_patch, "_MIN_PER_CHIP_SIZE_MB", 0)
+    monkeypatch.setattr(qwen3_5_patch, "get_tp_group", lambda: object())
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_tp_reduce_scatter_dim0",
+        lambda x, **_kw: (events.append("rs"), x[: x.shape[0] // tp])[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "tensor_model_parallel_all_reduce",
+        lambda x: (events.append("ar"), x)[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "quantized_all_gather_fp8",
+        lambda x, _g: (
+            events.append("fp8_ag"),
+            (
+                torch.zeros((x.shape[0] * tp, x.shape[1]), dtype=torch.uint8),
+                torch.ones((x.shape[0] * tp, 1), dtype=torch.float32),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_dequant_fp8_rows",
+        lambda q, _s, dt: torch.zeros(q.shape, dtype=dt),
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda x, _n: (events.append("bf16_ag"), x.repeat(tp, 1))[1],
+    )
+
+    def _norm(x, res=None):
+        if res is None:
+            return x
+        return x, x + res
+
+    layer = SimpleNamespace(
+        layer_type="full_attention",
+        layer_scale=False,
+        uses_sharded_residual=sharded_residual,
+        fp8_overlap_min_tokens=0 if sharded_residual else None,
+        input_layernorm=_norm,
+        post_attention_layernorm=_norm,
+        self_attn=lambda hidden_states, positions: (
+            events.append("attn"),
+            hidden_states,
+        )[1],
+        linear_attn=None,
+        mlp=SimpleNamespace(
+            tp_size=tp,
+            gate=lambda h: (torch.zeros((h.shape[0], 4)), None),
+            experts=lambda hidden_states, router_logits: (
+                events.append("experts"),
+                hidden_states,
+            )[1],
+        ),
+    )
+    x = torch.ones((m, d), dtype=torch.bfloat16)
+    res = torch.full((m // tp if sharded_residual else m, d), 2.0, dtype=torch.bfloat16)
+    pos = torch.arange(m)
+    out, out_res = qwen3_5_patch._overlap_forward(
+        layer, x[: m // tp] if sharded_residual else x, res, pos
+    )
+    if sharded_residual:
+        assert events == ["fp8_ag", "attn", "rs", "bf16_ag", "fp8_ag", "experts", "rs"]
+        assert out.shape == (m // tp, d)
+        assert out_res.shape == (m // tp, d)
+    else:
+        assert events == ["attn", "rs", "bf16_ag", "fp8_ag", "experts", "ar"]
+        assert out.shape == (m, d)
+        assert out_res.shape == (m, d)
+        assert torch.equal(out_res, x + res)
+
+
+def test_p13c_phase2_direct_prequantized_attn_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct prequantized FP8 input modes skip dequant+requant on attention."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    def _fake_fp8(
+        *,
+        w8a16_max_rows: int = 32,
+        keep_vllm_layout: bool = False,
+        weight_flipped: bool = True,
+        k: int = 8,
+        n: int = 16,
+    ):
+        qm = object.__new__(VllmFp8LinearMethodTPU)
+        qm.w8a16_max_rows = w8a16_max_rows
+        qm.online_fp8 = False
+        qm.online_fp8_policy = None
+        qm._linear_quant_config = (None, torch.float8_e4m3fn, None, False)
+        layer = SimpleNamespace(
+            prefix="fake",
+            quant_method=qm,
+            bias=None,
+            weight=torch.zeros(
+                (n, k) if keep_vllm_layout else (k, n), dtype=torch.float8_e4m3fn
+            ),
+            weight_scale=torch.ones((n,), dtype=torch.float32),
+        )
+        setattr(layer, qwen3_5_patch.KEEP_VLLM_LAYOUT_ATTR, keep_vllm_layout)
+        setattr(layer, qwen3_5_patch.WEIGHT_FLIPPED_ATTR, weight_flipped)
+        return layer
+
+    events: list[str] = []
+    tp, m, d = 2, 8, 8
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    monkeypatch.setattr(qwen3_5_patch, "get_tp_group", lambda: object())
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "quantized_all_gather_fp8",
+        lambda x, _g: (
+            events.append("packed_ag"),
+            (
+                torch.zeros((x.shape[0] * tp, x.shape[1]), dtype=torch.uint8),
+                torch.ones((x.shape[0] * tp, 1), dtype=torch.float32),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_dequant_fp8_rows",
+        lambda q, _s, dt: (events.append("dequant"), torch.zeros(q.shape, dtype=dt))[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _xs, w, _ws: (
+            events.append(f"pqmm:{tuple(w.shape)}"),
+            torch.zeros((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch, "_tp_reduce_scatter_dim0", lambda x, **_kw: x[: x.shape[0] // tp]
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda x, _n: x.repeat(tp, 1),
+    )
+
+    class _BaCallable:
+        def __init__(self, src):
+            self.__dict__.update(src.__dict__)
+
+        def __call__(self, x):
+            events.append("ba_bf16")
+            return torch.zeros((x.shape[0], 4), dtype=torch.bfloat16), None
+
+    class _FakeGdn:
+        _pcp_streaming_configured = False
+        head_k_dim = 4
+        head_v_dim = 4
+        value_dim = 8
+        tp_size = 1
+        tp_head_geometry = SimpleNamespace(local_conv_dim=lambda _k, _v: 8)
+
+        def __init__(self, ba_w8a16_max: int) -> None:
+            self.in_proj_qkvz = _fake_fp8(
+                keep_vllm_layout=True, weight_flipped=False, k=d, n=16
+            )
+            self.in_proj_ba = _BaCallable(
+                _fake_fp8(w8a16_max_rows=ba_w8a16_max, k=d, n=4)
+            )
+
+        def forward_projected(self, mixed_qkv, _z, _b, _a):
+            events.append("gdn_proj")
+            return torch.zeros((mixed_qkv.shape[0], d), dtype=torch.bfloat16)
+
+    def _norm(x, res=None):
+        return x if res is None else (x, x + res)
+
+    def _run_gdn_mode(ba_w8a16_max: int, expected_mode: str) -> list[str]:
+        events.clear()
+        gdn = _FakeGdn(ba_w8a16_max)
+        layer = SimpleNamespace(
+            layer_type="linear_attention",
+            layer_scale=False,
+            uses_sharded_residual=True,
+            fp8_overlap_min_tokens=4,
+            linear_attn=gdn,
+            self_attn=None,
+            input_layernorm=_norm,
+            post_attention_layernorm=_norm,
+            mlp=SimpleNamespace(
+                tp_size=tp,
+                gate=lambda h: (torch.zeros((h.shape[0], 4)), None),
+                experts=lambda hidden_states, router_logits: hidden_states,
+            ),
+        )
+        mode = qwen3_5_patch._resolve_overlap_attn_fp8_mode(layer, min_tokens=4096)
+        assert mode == expected_mode
+        layer._tpu_overlap_attn_fp8_mode = mode
+        x_loc = torch.ones((m // tp, d), dtype=torch.bfloat16)
+        qwen3_5_patch._overlap_forward(layer, x_loc, x_loc, torch.arange(m))
+        return list(events)
+
+    assert _run_gdn_mode(32, "fp8_only") == [
+        "packed_ag",
+        "pqmm:(8, 16)",
+        "pqmm:(8, 4)",
+        "gdn_proj",
+        "packed_ag",
+        "dequant",
+    ]
+    assert _run_gdn_mode(4096, "fp8_and_bf16") == [
+        "packed_ag",
+        "dequant",
+        "pqmm:(8, 16)",
+        "ba_bf16",
+        "gdn_proj",
+        "packed_ag",
+        "dequant",
+    ]
+
+    events.clear()
+    full_attn = SimpleNamespace(
+        qkv_proj=_fake_fp8(k=d, n=32),
+        _project_qkv_gate=lambda qkv, _pos: (
+            qkv[:, :d],
+            qkv[:, d : 2 * d],
+            qkv[:, 2 * d : 3 * d],
+            None,
+        ),
+        attn=lambda q, _k, _v: q,
+        o_proj=lambda x: (x, None),
+    )
+    full_layer = SimpleNamespace(
+        layer_type="full_attention",
+        layer_scale=False,
+        uses_sharded_residual=True,
+        fp8_overlap_min_tokens=4,
+        self_attn=full_attn,
+        linear_attn=None,
+        input_layernorm=_norm,
+        post_attention_layernorm=_norm,
+        mlp=SimpleNamespace(
+            tp_size=tp,
+            gate=lambda h: (torch.zeros((h.shape[0], 4)), None),
+            experts=lambda hidden_states, router_logits: hidden_states,
+        ),
+    )
+    assert (
+        qwen3_5_patch._resolve_overlap_attn_fp8_mode(full_layer, min_tokens=4096)
+        == "fp8_only"
+    )
+    full_layer._tpu_overlap_attn_fp8_mode = "fp8_only"
+    x_loc = torch.ones((m // tp, d), dtype=torch.bfloat16)
+    qwen3_5_patch._overlap_forward(full_layer, x_loc, x_loc, torch.arange(m))
+    assert events == ["packed_ag", "pqmm:(8, 32)", "packed_ag", "dequant"]
+
+
+def test_w13_combo_unloaded_weights_admitted_and_attn_gate_fp8_no_ar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Init-time admission works on unloaded bf16 weights, and fused attn-gate
+    FP8 keeps reduce_results=False on overlap full_attention layers."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        ATTN_OUT_FENCE_OP_ATTR,
+        VllmFp8LinearMethodTPU,
+    )
+
+    def _unloaded_fp8(*, w8a16_max_rows: int = 32):
+        qm = object.__new__(VllmFp8LinearMethodTPU)
+        qm.w8a16_max_rows = w8a16_max_rows
+        qm.online_fp8 = False
+        qm.online_fp8_policy = None
+        qm._linear_quant_config = (None, torch.float8_e4m3fn, None, False)
+        return SimpleNamespace(
+            prefix="unloaded",
+            quant_method=qm,
+            bias=None,
+            weight=torch.zeros((16, 8), dtype=torch.bfloat16),
+            weight_scale=torch.ones((16, 1), dtype=torch.float32),
+            input_is_parallel=True,
+            reduce_results=False,
+            tp_size=8,
+        )
+
+    gdn_layer = SimpleNamespace(
+        layer_type="linear_attention",
+        linear_attn=SimpleNamespace(
+            _pcp_streaming_configured=False,
+            in_proj_qkvz=_unloaded_fp8(),
+            in_proj_ba=_unloaded_fp8(),
+        ),
+    )
+    assert (
+        qwen3_5_patch._resolve_overlap_attn_fp8_mode(gdn_layer, min_tokens=4096)
+        == "fp8_only"
+    )
+
+    o_proj = _unloaded_fp8()
+    o_proj.weight = torch.zeros((8, 16), dtype=torch.float8_e4m3fn)
+    o_proj.weight_scale = torch.ones((16,), dtype=torch.float32)
+    setattr(o_proj, qwen3_5_patch.WEIGHT_FLIPPED_ATTR, True)
+    qkv_proj = _unloaded_fp8()
+    qkv_proj.weight = torch.zeros((8, 32), dtype=torch.float8_e4m3fn)
+    qkv_proj.weight_scale = torch.ones((32,), dtype=torch.float32)
+    setattr(qkv_proj, qwen3_5_patch.WEIGHT_FLIPPED_ATTR, True)
+    events: list[str] = []
+    setattr(o_proj, ATTN_OUT_FENCE_OP_ATTR, lambda x: (events.append("fence"), x)[1])
+    attn = SimpleNamespace(
+        attn_output_gate=True,
+        use_fused_output_gate=False,
+        qkv_proj=qkv_proj,
+        o_proj=o_proj,
+        _project_qkv_gate=lambda qkv, _p: (
+            qkv[:, :8],
+            qkv[:, 8:16],
+            qkv[:, 16:24],
+            qkv[:, 24:32],
+        ),
+        attn=lambda q, _k, _v: q,
+    )
+    full_layer = SimpleNamespace(layer_type="full_attention", self_attn=attn)
+    monkeypatch.setattr(envs, "TPU_ATTN_GATE_FP8_QUANT", True, raising=False)
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    assert (
+        qwen3_5_patch._resolve_overlap_attn_fp8_mode(full_layer, min_tokens=4096)
+        == "fp8_only"
+    )
+    assert (
+        qwen3_5_patch._resolve_attn_gate_fp8_enabled(full_layer, min_tokens=512) is True
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op,
+        "attn_gate_fp8_quant",
+        lambda a, _g: (
+            events.append("attn_gate_fp8"),
+            (
+                torch.zeros(a.shape, dtype=torch.uint8),
+                torch.ones((a.shape[0], 1), dtype=torch.float32),
+            ),
+        )[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _xs, w, _ws: (
+            events.append(f"pqmm:{tuple(w.shape)}"),
+            torch.zeros((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "tensor_model_parallel_all_reduce",
+        lambda x: (events.append("all_reduce"), x)[1],
+    )
+    qwen3_5_patch._forward_full_attn_prequantized(
+        attn,
+        torch.zeros((1024, 8), dtype=torch.uint8),
+        torch.ones((1024, 1), dtype=torch.float32),
+        torch.arange(1024),
+        fuse_attn_gate_fp8=True,
+    )
+    assert events == ["pqmm:(8, 32)", "fence", "attn_gate_fp8", "pqmm:(8, 16)"]
+
+
+def test_pack_router_logits_and_l0_gdn_prequant_and_shared_prequant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers TPU_MOE_PACK_ROUTER_LOGITS, TPU_L0_GDN_PREQUANT_FP8, and
+    TPU_SHARED_EXPERT_PREQUANT_FP8 stack push/pop around mlp.experts."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import _ACTIVE_SHARED_PREQUANT
+
+    tp, m, d = 2, 16, 8
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    monkeypatch.setattr(envs, "TPU_MOE_PACK_ROUTER_LOGITS", True)
+    monkeypatch.setattr(envs, "TPU_L0_GDN_PREQUANT_FP8", True)
+    monkeypatch.setattr(envs, "TPU_SHARED_EXPERT_PREQUANT_FP8", True)
+    monkeypatch.setattr(qwen3_5_patch, "get_tp_group", lambda: object())
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_tp_reduce_scatter_dim0",
+        lambda x, **_kw: x[: x.shape[0] // tp],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op, "_ops", {"quantize": object(), "matmul": object()}
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op,
+        "quantize_fp8_activations",
+        lambda x: (
+            events.append(("l0_quant", tuple(x.shape))),
+            (
+                torch.zeros(x.shape, dtype=torch.uint8),
+                torch.ones((x.shape[0], 1), dtype=torch.float32),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "quantized_all_gather_fp8",
+        lambda x, _g, extra_payload=None: (
+            events.append(
+                (
+                    "ag_fp8",
+                    tuple(x.shape),
+                    None if extra_payload is None else tuple(extra_payload.shape),
+                )
+            ),
+            (
+                torch.zeros((x.shape[0] * tp, x.shape[1]), dtype=torch.uint8),
+                torch.ones((x.shape[0] * tp, 1), dtype=torch.float32),
+                extra_payload.repeat(tp, 1),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_dequant_fp8_rows",
+        lambda q, _s, dt: torch.zeros(q.shape, dtype=dt),
+    )
+
+    class _FakeTpuTensor:
+        def __init__(self, t: torch.Tensor) -> None:
+            self._t = t
+            self.device = SimpleNamespace(type="tpu")
+            self.ndim = t.ndim
+            self.dtype = t.dtype
+            self.shape = t.shape
+
+        def __truediv__(self, other):
+            return self._t / other
+
+        def __radd__(self, other):
+            return other + self._t
+
+        def __add__(self, other):
+            return self._t + other
+
+    class _FakeGdn:
+        head_k_dim = 4
+        head_v_dim = 4
+        value_dim = 8
+        tp_size = 1
+        tp_head_geometry = SimpleNamespace(local_conv_dim=lambda _k, _v: 8)
+        in_proj_qkvz = SimpleNamespace(
+            prefix="qkvz",
+            weight=torch.zeros((d, 16), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones((16,), dtype=torch.float32),
+            _tpu_weight_flipped=True,
+        )
+        in_proj_ba = SimpleNamespace(
+            prefix="ba",
+            weight=torch.zeros((d, 4), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones((4,), dtype=torch.float32),
+            _tpu_weight_flipped=True,
+        )
+
+        def forward_projected(self, mixed_qkv, _z, _b, _a):
+            events.append(("gdn_proj", tuple(mixed_qkv.shape)))
+            return torch.zeros((mixed_qkv.shape[0], d), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        qwen3_5_patch.fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _xs, w, _ws: torch.zeros(
+            (x_q.shape[0], w.shape[1]), dtype=torch.bfloat16
+        ),
+    )
+
+    def _experts(hidden_states, router_logits):
+        events.append(("active_shared", len(_ACTIVE_SHARED_PREQUANT)))
+        assert len(_ACTIVE_SHARED_PREQUANT) == 1
+        assert _ACTIVE_SHARED_PREQUANT[-1][0].shape == (m, d)
+        return hidden_states
+
+    # Simulate TPU tensor check via FakeTensor-like device type on normed output.
+    def _input_norm(x):
+        return _FakeTpuTensor(x)
+
+    layer = SimpleNamespace(
+        layer_type="linear_attention",
+        layer_scale=False,
+        uses_sharded_residual=True,
+        fp8_overlap_min_tokens=4,
+        _tpu_overlap_attn_fp8_mode="fp8_only",
+        _tpu_shared_expert_prequant_fp8=True,
+        input_layernorm=_input_norm,
+        post_attention_layernorm=lambda x: x,
+        linear_attn=_FakeGdn(),
+        self_attn=None,
+        mlp=SimpleNamespace(
+            tp_size=tp,
+            gate=lambda h: (torch.ones((h.shape[0], 4), dtype=torch.bfloat16), None),
+            experts=_experts,
+        ),
+    )
+    x = torch.ones((m, d), dtype=torch.bfloat16)
+    assert not _ACTIVE_SHARED_PREQUANT
+    out, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(m))
+    assert not _ACTIVE_SHARED_PREQUANT
+    assert out.shape == (m // tp, d)
+    assert ("l0_quant", (m, d)) in events
+    assert ("ag_fp8", (m // tp, d), (m // tp, 4)) in events
+    assert ("active_shared", 1) in events
 
 
 def test_rs3d_fuse_shared_down_unreduced_overlap(
@@ -694,8 +1267,16 @@ def test_rs3d_fuse_shared_down_unreduced_overlap(
     )
     monkeypatch.setattr(
         qwen3_5_patch,
-        "quantized_all_gather",
-        lambda x, _g: x.repeat(8, 1),
+        "quantized_all_gather_fp8",
+        lambda x, _g: (
+            torch.zeros((x.shape[0] * 8, x.shape[1]), dtype=torch.uint8),
+            torch.ones((x.shape[0] * 8, 1), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch,
+        "_dequant_fp8_rows",
+        lambda q, _s, dt: torch.ones(q.shape, dtype=dt),
     )
     monkeypatch.setattr(
         qwen3_5_patch,
@@ -723,3 +1304,44 @@ def test_rs3d_fuse_shared_down_unreduced_overlap(
     out_pt, _ = qwen3_5_patch._overlap_forward(layer, x, None, torch.arange(1024))
     assert out_pt.shape == (128, d)
     assert shdn_calls == []
+
+
+def test_configure_sharded_residual_layers_sets_fp8_overlap_and_prequant_attrs(
+    monkeypatch,
+):
+    """Both backbone and MTP draft callers of configure_sharded_residual_layers
+    receive identical FP8 overlap and shared-expert prequant attributes."""
+    monkeypatch.setattr(qwen3_5_patch.envs, "TPU_SHARED_EXPERT_PREQUANT_FP8", True)
+    monkeypatch.setattr(qwen3_5_patch, "_overlap_min_tokens", lambda _h, _tp, _b: 128)
+    monkeypatch.setattr(
+        qwen3_5_patch, "_resolve_overlap_attn_fp8_mode", lambda _l, **_k: "full"
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch, "_resolve_attn_gate_fp8_enabled", lambda _l, **_k: True
+    )
+    monkeypatch.setattr(
+        qwen3_5_patch, "_prequantized_fp8_reject_reason", lambda _p, **_k: None
+    )
+
+    shared_gu = SimpleNamespace()
+    layer = SimpleNamespace(
+        layer_idx=10,
+        layer_type="full_attention",
+        mlp=SimpleNamespace(
+            tp_size=8,
+            experts=SimpleNamespace(
+                shared_experts=SimpleNamespace(gate_up_proj=shared_gu)
+            ),
+        ),
+    )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+    min_tokens = qwen3_5_patch.configure_sharded_residual_layers(
+        [layer], cfg, hidden_size=4096
+    )
+    assert min_tokens == 128
+    assert layer.uses_sharded_residual is True
+    assert layer.fp8_overlap_min_tokens == 128
+    assert layer._tpu_overlap_attn_fp8_mode == "full"
+    assert layer._tpu_attn_gate_fp8 is True
+    assert layer._tpu_shared_expert_prequant_fp8 is True
+    assert getattr(shared_gu, qwen3_5_patch.SHARED_EXPERT_PREQUANT_ATTR) is True
