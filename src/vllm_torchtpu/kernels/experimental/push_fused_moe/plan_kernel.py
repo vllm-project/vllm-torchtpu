@@ -367,7 +367,9 @@ def _small_sizes(g):
     return (2 * g + 3, g, 8, g, g)
 
 
-N_TABLE_OUTS = 1 + 5 + 5 + 1 + 3
+# The dispatch and shard tables, then the plan tables the pair kernels read.
+N_DISPATCH_TABLES = 1 + 5 + 5 + 1
+N_TABLE_OUTS = N_DISPATCH_TABLES + 3
 
 
 def _store_tables(t, outs, *, ep, g):
@@ -381,7 +383,9 @@ def _store_tables(t, outs, *, ep, g):
     for o, part in zip(kt_o, t["kernel_tables"]):
         o[...] = part[:ep, :g]
     counts_o[...] = t["counts"][:8, :ep]
-    pos_o, mir_o, run_o = outs[12:15]
+    if len(outs) == N_DISPATCH_TABLES:
+        return
+    pos_o, mir_o, run_o = outs[N_DISPATCH_TABLES:]
     for o, flat in ((pos_o, t["plan"][0]), (mir_o, t["plan"][1])):
         _store_flat(o, flat, ep * g)
     run_o[...] = t["plan"][2][:ep, :g]

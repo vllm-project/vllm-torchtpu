@@ -71,7 +71,10 @@ def _row_scale(maximum):
     return jnp.where(s == 0, 1.0, s)
 
 
-def _quantize_rows(x, q, scale, *, rows):
+def quantize_rows(x, q, scale, *, rows=32):
+    """quantize_tensor's FP8 rows and f32 row scales, bit for bit, from ref x
+    into refs q and scale, `rows` at a time."""
+
     def block(start, size):
         a = x[pl.ds(start, size), :].astype(jnp.float32)
         s = _row_scale(jnp.max(jnp.abs(a), axis=1, keepdims=True))
@@ -187,7 +190,7 @@ def _kernel(
     with jax.named_scope("se_input_wait"):
         pltpu.make_async_copy(x, xb, xsem).wait()
     with jax.named_scope("se_quant_x"):
-        _quantize_rows(xb, q, xs, rows=quant_rows)
+        quantize_rows(xb, q, xs, rows=quant_rows)
     for c in scales:
         c.wait()
 
@@ -376,6 +379,189 @@ def fp8_swiglu_down(h: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
     return xla_quantized_matmul(h, w2, s2)
 
 
+# The staged form (``staged_shared_expert``): the kernel that ran before (the push
+# MoE's routing exchange, whose HBM is otherwise idle) left the rows quantized and
+# most of the weights in VMEM, so the call is bound by the MXUs. Up to
+# STAGED_MAX_ROWS rows a core. The window widths set the dots' tiling: these
+# reproduce XLA's bits.
+STAGED_MAX_ROWS = 128
+STAGED_WIDTH = 768
+STAGED_DOWN_WIDTH = 2560
+_STAGED_ROW_CHUNKS = 4  # DMAs a down window moves as
+# The call holds 18 MB. XLA keeps both halves in VMEM up to this kernel for a
+# limit of 25 to 30 MiB; below and above it evicts one and reads it back.
+_STAGED_VMEM_BYTES = 28 << 20
+
+
+def is_staged_supported(
+    x: jax.Array, w13: jax.Array, s13: jax.Array, w2: jax.Array, s2: jax.Array
+) -> bool:
+    """Whether ``staged_shared_expert`` takes these per-core operands."""
+    if x.ndim != 2 or w13.ndim != 2 or w2.ndim != 2:
+        return False
+    tokens, k = x.shape
+    inter = w2.shape[0]
+    return (
+        0 < tokens <= STAGED_MAX_ROWS
+        and w13.shape == (k, 2 * inter)
+        and w2.shape[1] == k
+        and inter % STAGED_WIDTH == inter % _STAGED_ROW_CHUNKS == 0
+        and k % STAGED_DOWN_WIDTH == 0
+        and s13.shape == (2 * inter,)
+        and s2.shape == (k,)
+        and x.dtype == jnp.bfloat16
+        and w13.dtype == w2.dtype == jnp.float8_e4m3fn
+        and s13.dtype == s2.dtype == jnp.float32
+    )
+
+
+def _staged_kernel(
+    q,  # [T, k] fp8
+    xs,  # [T, 1] f32
+    gate,  # [k, inter] fp8
+    up,  # [k, inter] fp8
+    s13,  # [2 * inter] f32
+    w2,  # HBM [inter, k] fp8
+    s2,  # [k] f32
+    out,  # HBM [T, k] bf16
+    zb,  # [2, 2, T, width] f32: gate and up dots of two windows
+    h,  # [T, inter] bf16
+    hmax,  # [T, 1] f32
+    hq,  # [T, inter] fp8
+    hs,  # [T, 1] f32
+    zd,  # [2, T, down_width] f32
+    ob,  # [2, T, down_width] bf16
+    w2b,  # [inter, k] fp8
+    wsem,  # DMA [down windows]
+    osem,  # DMA [2]
+    *,
+    limit,
+):
+    inter = w2.shape[0]
+    width, down_width = zb.shape[3], zd.shape[2]
+    n_up, n_down = inter // width, w2.shape[1] // down_width
+
+    def dot(a, b):
+        return jax.lax.dot_general(
+            a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+
+    def down_copies(j):
+        rows = inter // _STAGED_ROW_CHUNKS
+        for c in range(_STAGED_ROW_CHUNKS):
+            at = (pl.ds(c * rows, rows), pl.ds(j * down_width, down_width))
+            yield pltpu.make_async_copy(w2.at[at], w2b.at[at], wsem.at[j])
+
+    def output(j):
+        return pltpu.make_async_copy(
+            ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
+        )
+
+    # Software-pipelined as `_kernel` is: window i + 1's dots are issued before
+    # window i's epilogue.
+    def gate_up_dots(i):
+        for c, w in enumerate((gate, up)):
+            zb[i % 2, c] = dot(q[...], w[:, pl.ds(i * width, width)])
+
+    def gate_up_epilogue(i):
+        zs = [
+            ((zb[i % 2, c] * xs[...]) * s13[pl.ds(col, width)][None, :]).astype(h.dtype)
+            for c, col in enumerate((i * width, inter + i * width))
+        ]
+        a = silu_and_mul_with_clamp(zs[0], zs[1], limit)
+        h[:, pl.ds(i * width, width)] = a
+        m = jnp.max(jnp.abs(a.astype(jnp.float32)), axis=1, keepdims=True)
+        hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
+
+    def down_dot(j):
+        for c in down_copies(j):
+            c.wait()
+        zd[j % 2] = dot(hq[...], w2b[:, pl.ds(j * down_width, down_width)])
+
+    def down_epilogue(j):
+        if j >= 2:
+            output(j - 2).wait()
+        z = (zd[j % 2] * hs[...]) * s2[pl.ds(j * down_width, down_width)][None, :]
+        ob[j % 2] = z.astype(out.dtype)
+        output(j).start()
+
+    # A loop, so that the copies start in a basic block of their own: started in
+    # the dots' block, the call takes 9.9 us instead of 6.8 (v7, T128).
+    @pl.loop(0, n_down, unroll=False)
+    def _(j):
+        for c in down_copies(j):
+            c.start()
+
+    with jax.named_scope("se_gate_up"):
+        gate_up_dots(0)
+        for i in range(n_up):
+            if i + 1 < n_up:
+                gate_up_dots(i + 1)
+            gate_up_epilogue(i)
+    with jax.named_scope("se_quant_h"):
+        s = _row_scale(hmax[...])
+        hs[...] = s
+        hq[...] = jnp.clip(h[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX).astype(
+            hq.dtype
+        )
+    with jax.named_scope("se_down"):
+        down_dot(0)
+        for j in range(n_down):
+            if j + 1 < n_down:
+                down_dot(j + 1)
+            down_epilogue(j)
+        for j in range(max(n_down - 2, 0), n_down):
+            output(j).wait()
+
+
+def staged_shared_expert(
+    q: jax.Array,
+    scale: jax.Array,
+    gate: jax.Array,
+    up: jax.Array,
+    s13: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    *,
+    limit: float,
+) -> jax.Array:
+    """``fp8_swiglu_mlp``, bit for bit, with quantize_rows' `q` and `scale`,
+    w13's halves `gate` and `up` already in VMEM (is_staged_supported). w2
+    streams in under their dots: XLA reserves 32 MiB of VMEM for each of its own
+    ops between the two kernels, and all three weights do not fit beside it."""
+    t = q.shape[0]
+    inter, k = w2.shape
+    f32, bf16, fp8 = jnp.float32, jnp.bfloat16, w2.dtype
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    scratch = (
+        vmem((2, 2, t, STAGED_WIDTH), f32),  # zb
+        vmem((t, inter), bf16),  # h
+        vmem((t, 1), f32),  # hmax
+        vmem((t, inter), fp8),  # hq
+        vmem((t, 1), f32),  # hs
+        vmem((2, t, STAGED_DOWN_WIDTH), f32),  # zd
+        vmem((2, t, STAGED_DOWN_WIDTH), bf16),  # ob
+        vmem((inter, k), fp8),  # w2b
+    )
+    in_vmem = pl.BlockSpec(memory_space=vmem)
+    in_hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        functools.partial(_staged_kernel, limit=limit),
+        out_shape=pltpu.HBM((t, k), bf16),
+        in_specs=(in_vmem,) * 5 + (in_hbm, in_vmem),
+        out_specs=in_hbm,
+        scratch_shapes=scratch + (dma((k // STAGED_DOWN_WIDTH,)), dma((2,))),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_STAGED_VMEM_BYTES),
+        # Not free to the scheduler (see fused_shared_expert).
+        cost_estimate=pl.CostEstimate(
+            flops=2 * t * 3 * k * inter,
+            transcendentals=t * inter,
+            bytes_accessed=w2.size + 2 * t * k,
+        ),
+        name=f"staged_shared_expert_t{t}",
+    )(q, scale, gate, up, s13, pltpu.with_memory_space_constraint(w2, pltpu.HBM), s2)
+
+
 # Chip-pair split of the gate_up projection (``fp8_swiglu_gate_up_pair``): the
 # two TensorCores of a chip each multiply both cores' rows by half of w13's
 # columns, so each streams half of it. Rows per core: multiples of 16 up to
@@ -531,7 +717,7 @@ def _matmul_pair_kernel(
         s_copy.start()
         x_copy.wait()
         # quantize_tensor's rows, bit for bit (as fused_shared_expert's).
-        _quantize_rows(xb, q, xs, rows=min(tokens, _FP8_ROW_TILE))
+        quantize_rows(xb, q, xs, rows=min(tokens, _FP8_ROW_TILE))
         for c in row_copies:
             c.start()
         pl.semaphore_wait(barrier, 1)

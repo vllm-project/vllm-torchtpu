@@ -41,6 +41,9 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu.kernels.experimental.push_fused_moe.decode_exchange import (
+    decode_exchange,
+)
 from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     build_routing_tables_sharded,
     local_sort_activations,
@@ -122,9 +125,13 @@ from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_gate_up_pair,
     fp8_swiglu_mlp,
     fp8_swiglu_mlp_pair,
+    staged_shared_expert,
 )
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     is_pair_supported as shared_expert_pair_supported,
+)
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    is_staged_supported as shared_expert_staged,
 )
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     is_supported as shared_expert_fused,
@@ -832,11 +839,13 @@ def fused_ep_moe_push(
         shared_fn=None,
         exchange_slab=None,
         pre_pairs=None,
+        slab=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
         `pre_tables` and `pre_pairs`, where the exchange kernel already built
-        them, are build_push_tables' and build_pair_rows' outputs;
+        them, are build_push_tables' and build_pair_rows' outputs; `slab`,
+        where it already pushed the first visits' rows, the expert slab;
         `shared_fn(x_l)`, the shared expert (or what is left of it), computed
         between the pre-push and the kernel."""
         me = rank_l[0, 0]
@@ -945,18 +954,19 @@ def fused_ep_moe_push(
         shared_x, barriered_runs = rest[: len(shared_x)], rest[len(shared_x) :]
         if not slim_prepush_barrier:
             runs = barriered_runs
-        slab = sc_dispatch_chunk_2core(
-            q_sorted,
-            seg,
-            counts_sc,
-            ep=ep,
-            g_local=g_local,
-            v0=0,
-            v1=n_pre,
-            slab_rows=ragged_stride,
-            name=f"moe_sc_prepush_2c_s{n_pre}",
-            rank=me,
-        )
+        if slab is None:
+            slab = sc_dispatch_chunk_2core(
+                q_sorted,
+                seg,
+                counts_sc,
+                ep=ep,
+                g_local=g_local,
+                v0=0,
+                v1=n_pre,
+                slab_rows=ragged_stride,
+                name=f"moe_sc_prepush_2c_s{n_pre}",
+                rank=me,
+            )
         shared_out = ()
         if shared_fn is not None:
             with jax.named_scope("moe_shared_expert"):
@@ -1254,6 +1264,7 @@ def fused_ep_moe_push(
         pre_tables = None
         pre_pairs = None
         exchange_slab = None
+        slab = None
         shared_in, shared_fn = x_l, None
         # On its unfused path the shared expert splits around the exchange.
         split_shared = (
@@ -1320,6 +1331,43 @@ def fused_ep_moe_push(
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 exchange, q_sorted, *pre_tables, exchange_slab = done(
                     handle, q_l, seg_start
+                )
+            elif (
+                wide_pairs
+                and form.quantized_activations
+                and shared_l is not None
+                and shared_expert_staged(x_l, *shared_l)
+            ):
+                exchange, q_sorted, pre_tables, pre_pairs, slab, staged = (
+                    decode_exchange(
+                        packed,
+                        rank_l[0, 0],
+                        q_l,
+                        tok,
+                        seg_start,
+                        ep=ep,
+                        e_total=e_total,
+                        topk=topk,
+                        scale_at=layout[0],
+                        count_at=layout[1],
+                        n_pre=n_pre,
+                        tile_m=capacity,
+                        light_prepush=light_prepush,
+                        single_barrier=bool(single_barrier),
+                        slab_rows=ragged_stride,
+                        shared=(x_l, w13),
+                    )
+                )
+                shared_in, scale, gate, up = staged
+                shared_fn = functools.partial(
+                    staged_shared_expert,
+                    scale=scale,
+                    gate=gate,
+                    up=up,
+                    s13=s13,
+                    w2=w2,
+                    s2=s2,
+                    limit=shared_limit,
                 )
             elif exchange_tables:
                 pair_kw = {}
@@ -1390,6 +1438,7 @@ def fused_ep_moe_push(
             shared_fn,
             exchange_slab,
             pre_pairs,
+            slab,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)

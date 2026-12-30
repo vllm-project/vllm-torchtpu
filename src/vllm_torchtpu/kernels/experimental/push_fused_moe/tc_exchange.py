@@ -195,11 +195,12 @@ def _exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem):
         pltpu.make_async_copy(blk, blk, send_sem).wait()
 
 
-def _compiler_params():
+def _compiler_params(vmem_limit_bytes=None):
     return pltpu.CompilerParams(
         collective_id=COLLECTIVE_ID,
         disable_bounds_checks=True,
         disable_semaphore_checks=True,
+        vmem_limit_bytes=vmem_limit_bytes,
     )
 
 

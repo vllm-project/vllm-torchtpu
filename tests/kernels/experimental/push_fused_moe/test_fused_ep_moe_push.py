@@ -958,12 +958,20 @@ def test_served_dims_split_exchange_is_bit_exact(shape):
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
-def test_served_dims_wide_pair_kernel_is_bit_exact():
-    """The mixed step's per-pair tables and local sort from the two wide pair
-    kernels change no arithmetic: at the served 48-slot layer with 1024 rows a
-    shard, a few hot experts and padded rows routed nowhere, routed and
-    shared outputs match the XLA tables' bit for bit."""
-    g_local, rows, topk = 48, 1024, 6
+# (g_local, rows per shard, split_exchange): a mixed step of the 48-slot target
+# layer, and a decode step of the 25-slot one, which takes the decode exchange
+# and the staged shared expert.
+WIDE_PAIR_SHAPES = {"mixed": (48, 1024, True), "decode": (25, 128, False)}
+
+
+@pytest.mark.parametrize("shape", sorted(WIDE_PAIR_SHAPES))
+def test_served_dims_wide_pair_kernel_is_bit_exact(shape):
+    """The per-pair tables and local sort from the wide pair kernels change no
+    arithmetic: with a few hot experts, padded rows routed nowhere and a shard
+    of nothing else, routed and shared outputs match the XLA tables' bit for
+    bit."""
+    g_local, rows, split = WIDE_PAIR_SHAPES[shape]
+    topk = 6
     mesh = _mesh()
     e_total = EP * g_local
     weights = _served_fp4_weights(mesh, 101, e_total=e_total)
@@ -973,6 +981,7 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
     rng = np.random.default_rng(103)
     pad = np.zeros((EP * rows, 1), bool)
     pad[rng.random(EP * rows) < 0.05] = True
+    pad[3 * rows : 4 * rows] = True
     gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
     bias = np.zeros(e_total, np.float32)
     bias[rng.choice(e_total, EP, replace=False)] = 3.0
@@ -998,7 +1007,7 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
         kernel_plan_tables=True,
         light_prepush=2,
         single_barrier=True,
-        split_exchange=True,
+        split_exchange=split,
         early_scale_scatter=2,
         pair_kernel=True,
         shared_expert=shared,
