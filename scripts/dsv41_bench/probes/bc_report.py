@@ -41,7 +41,7 @@ def scrapes(metrics: pathlib.Path, lo: float, hi: float) -> list[tuple[int, path
     return [s for s in stamped if first[0] <= s[0] <= last[0]]
 
 
-# The logprob gap under which two first tokens are a tie: the same prompt moves by 0.1 to 1.2 between the PD
+# The logprob gap under which two first tokens are a tie: the same prompt moves by 0.1 to 1.4 between the PD
 # path and the reference in passing runs. A prompt with broken KV answers with words outside the reference's top.
 TIE = 1.0
 

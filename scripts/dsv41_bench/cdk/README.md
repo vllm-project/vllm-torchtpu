@@ -56,8 +56,9 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 P_RANKS="0 12" SYS_CHIPS=14 CLIENT_P
   SYS_USERS=1280 SYS_SLOTS=21 AGENTX_SECONDS=1500 bash scripts/dsv41_bench/cdk/pd_run.sh ab
 ```
 
-Expect 1,529 at x 202.3 on dd9634ad1e (measured without its two small decode fixes), 1,533 at x 197.7 on
-26027a2da9, and 1,433 at x 173.0 on 249d39c7d8, before the merged kernels. The first two had 0.00% errors.
+Expect 1,549 at x 202.6 on d96b889e3a, 1,529 at x 202.3 on dd9634ad1e (measured without its two small decode fixes),
+1,533 at x 197.7 on 26027a2da9, and 1,433 at x 173.0 on 249d39c7d8, before the merged kernels. The first three had
+0.00% errors.
 A short run scores lower than an hour run because it includes more of the cache fill. Repeats of a short run differ
 by 0.1% to 1.2% in M tok/$ and 1% in x. Keep 1,280 users: they fill the prefill hosts' caches and D's slots
 (1,408 users gave 1,435 at x 188.1). A trace in the window (`D_TRACE_AT`) stops every stream for ~40 s: do not score
