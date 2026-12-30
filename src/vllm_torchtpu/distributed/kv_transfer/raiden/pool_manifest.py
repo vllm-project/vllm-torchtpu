@@ -1384,8 +1384,12 @@ TAG_DSV41_SWA_PAIRS = "dsv4.swa.pair"
 DSV41_SWA_PAIR_BYTES = 4 * 512
 # One DSv4.1 pool per (cache group, storage) (see `_dsv41_slab_pools`).
 TAG_DSV41_SLAB = "dsv4.slab"
-# Pools one full-attention slab is registered as (see `slice_dsv41_slabs`).
-DSV41_SLAB_SLICES = 8
+# Pools one full-attention slab is registered as (see `slice_dsv41_slabs`). A
+# slice that is uploading when a rank launches holds back the whole lockstep
+# step, so the cost per prompt falls with the slice size: with 8 (26 MB, 1.2 ms
+# each at 133K tokens) decode ran 5 to 8% slower at the live 7.5M arriving
+# tokens per second.
+DSV41_SLAB_SLICES = 32
 DSV4_CSA_COMPRESS_RATIO = 4
 # Halfplane Index-K: records per int32[128] owner row (see
 # vllm_torchtpu.kernels.deepseek_v41.index_key_layout.SLOTS).
