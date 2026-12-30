@@ -1105,7 +1105,7 @@ class TpuPlatform(Platform):
     def get_device_name(cls, device_id: int = 0) -> str:
         from torch.tpu import get_device_name
 
-        return get_device_name()
+        return get_device_name() or ""
 
     @classmethod
     def fp8_dtype(cls) -> torch.dtype:
