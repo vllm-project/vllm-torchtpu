@@ -155,6 +155,8 @@ class DSparkDeepseekV41Model(nn.Module):
         self.hc_eps = config.hc_eps
         self.rms_norm_eps = config.rms_norm_eps
         self.num_hidden_layers = config.num_hidden_layers
+        # Resolved from the checkpoint's spelling by `normalize_draft_config`.
+        self.mask_token_id = getattr(config, "dflash_config", {}).get("mask_token_id")
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
@@ -267,6 +269,26 @@ class DSparkDeepseekV41Model(nn.Module):
         assert self.embed_tokens is not None
         return self.embed_tokens(input_ids)
 
+    def _embed_draft_rows(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """``embed_input_ids`` of draft blocks, all but one row of each the
+        mask token.
+
+        A gather that reads one HBM row 128 times queues on that row's
+        channels (160 rows: 18.3 us, where 128 distinct rows take 5.4), so the
+        mask row is read once and the masked rows fetch distinct ids.
+        """
+        if self.mask_token_id is None:
+            return self.embed_input_ids(input_ids)
+        masked = input_ids == self.mask_token_id
+        distinct = torch.arange(
+            input_ids.shape[0], dtype=input_ids.dtype, device=input_ids.device
+        )
+        rows = self.embed_input_ids(torch.where(masked, distinct, input_ids))
+        mask_row = self.embed_input_ids(
+            torch.full_like(input_ids[:1], self.mask_token_id)
+        )
+        return torch.where(masked.unsqueeze(1), mask_row, rows)
+
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         """main_x = main_norm(main_proj(concat of target aux hidden states))."""
         return self.main_norm(self.main_proj(aux_hidden_states))
@@ -311,7 +333,7 @@ class DSparkDeepseekV41Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
+            inputs_embeds = self._embed_draft_rows(input_ids)
         hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
 
         residual = post_mix = res_mix = pre_mix = None
