@@ -420,7 +420,8 @@ def _publish_planned(banks, values, plan, group, shift, page_size, capacity, inf
 # from the TensorCore. A program that runs a SparseCore kernel pays a fixed
 # SparseCore start and drain (~8 + ~7 us measured on tpu7x per program); the
 # DSpark draft-KV program's only SparseCore work is this publish at decode.
-TC_PUBLISH_MAX_RECORDS = 64
+# At 192 records its three publishes still take 42 us here against 54 us.
+TC_PUBLISH_MAX_RECORDS = 192
 
 
 def _publish_packed_tc(banks, ids, words, masks, raw, interpret=False):
