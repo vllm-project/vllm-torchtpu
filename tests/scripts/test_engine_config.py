@@ -481,3 +481,32 @@ def test_lookup_engine_and_list_engines_cli_and_legacy_engines_dir_rejected(
     legacy_central.write_text("schema_version: 1\n")
     errors = validate_evals.validate_repo(repo, require_jsonschema=True)
     assert any("legacy central engines directory is removed" in e for e in errors)
+
+
+def test_render_engine_excludes_json_schema_from_accuracy_tolerance(repo):
+    """Combining mmlu_pro (0.02) and json_schema (0.0) keeps EVAL_TOLERANCE=0.02."""
+    (repo / _BENCH_REL / "loads" / "json_schema.yaml").write_text(
+        "schema_version: 1\n"
+        "id: json_schema\n"
+        "kind: accuracy\n"
+        "runner: json_schema\n"
+        "suite: json_schema\n"
+        "params: {}\n"
+    )
+    _edit(
+        _evals(repo) / f"{_PILOT}.yaml",
+        lambda d: d["checks"].append(
+            {
+                "load": "json_schema",
+                "golden": (
+                    "scripts/vllm/benchmarking/baselines/eval/"
+                    "json_schema.pass_rule.baseline.json"
+                ),
+                "gate": "required",
+                "tolerance": 0.0,
+            }
+        ),
+    )
+    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    rendered = validate_evals.render_engine(_PILOT, repo_root=repo)
+    assert _shell_values(rendered, ["EVAL_TOLERANCE"], {}) == ["0.02"]
