@@ -1746,19 +1746,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
     def runs_batched_rpa_schedule(self) -> bool:
         """Whether forward runs the batched kernel in one pass, with no sliding
         window and no KV kept whole over DCP, so that the runner checks each
-        step against the kernel's schedule capacity."""
+        step against the kernel's schedule capacity. A layer on another
+        kernel entry reads no other attribute here."""
+        if self._kernel_entry is not _pallas_rpa_kernel_batched:
+            return False
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
             or self.kv_replicated_over_dcp
-            or self.rpa_kernel_bundled is not None
+            or self.sharded_draft_dcp is not None
             or self.head_size == 64
         )
-        return (
-            self._kernel_entry is _pallas_rpa_kernel_batched
-            and not other_kernel
-            and self.sliding_window is None
-        )
+        return not other_kernel and self.sliding_window is None
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         """Process sinks after model loading - convert to float32 as required
