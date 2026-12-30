@@ -578,6 +578,7 @@ def _resolve_compressed_tensors_kv_cache_dtype(vllm_config: "VllmConfig") -> Non
     quant_config = vllm_config.quant_config
     if quant_config is None:
         return
+    # Avoid importing vllm.model_executor at platform-module import time.
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsConfig,
     )

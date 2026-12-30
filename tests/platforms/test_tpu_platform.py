@@ -2346,6 +2346,10 @@ def _ct_quant_config(kv_cache_scheme=None):
     )
 
 
+class _OtherQuantConfig(Fp8Config):
+    kv_cache_scheme = _FP8_KV_SCHEME
+
+
 @pytest.mark.parametrize(
     ("initial_dtype", "quant_factory", "expected_dtype"),
     [
@@ -2362,7 +2366,7 @@ def _ct_quant_config(kv_cache_scheme=None):
             "bfloat16",
             id="explicit-dtype",
         ),
-        pytest.param("auto", Fp8Config, "auto", id="non-ct-quant"),
+        pytest.param("auto", _OtherQuantConfig, "auto", id="non-ct-quant"),
         pytest.param("auto", lambda: None, "auto", id="no-quant"),
     ],
 )
