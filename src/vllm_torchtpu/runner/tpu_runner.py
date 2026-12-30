@@ -3884,11 +3884,20 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _reaches_prompt_tail(
-        self, scheduler_output: "SchedulerOutput", rows: int
+        self,
+        scheduler_output: "SchedulerOutput",
+        rows: int,
+        skip_single_token: bool = False,
     ) -> bool:
         """Whether a request's scheduled tokens end within its last ``rows``
-        prompt tokens or past the prompt."""
+        prompt tokens or past the prompt. ``skip_single_token`` leaves out
+        requests that stop at their first token."""
         for req_id, count in scheduler_output.num_scheduled_tokens.items():
+            params = (
+                self.requests[req_id].sampling_params if skip_single_token else None
+            )
+            if params is not None and params.max_tokens == 1:
+                continue
             index = self.input_batch.req_id_to_index[req_id]
             end = int(self.input_batch.num_computed_tokens_cpu[index]) + count
             if end > int(self.input_batch.num_prompt_tokens[index]) - rows:
@@ -3906,16 +3915,20 @@ class TPUModelRunner(GPUModelRunner):
         if not isinstance(self.drafter, DFlashProposer):
             return True
         kv_transfer_config = self.vllm_config.kv_transfer_config
-        if (
+        producer = (
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_producer
             and not kv_transfer_config.is_kv_consumer
-            # Async scheduling substitutes the drafts proposed on the final
-            # prefill step into the next step, so it still needs them.
-            and not self.vllm_config.scheduler_config.async_scheduling
-        ):
+        )
+        if producer and not self.vllm_config.scheduler_config.async_scheduling:
             return False
-        return self._reaches_prompt_tail(scheduler_output, 1)
+        # Async scheduling substitutes the drafts proposed on the final prefill
+        # step into the next step. A producer's request that stops at its first
+        # token has none, and drafting for it would write draft KV past the
+        # prompt into the pages the producer publishes.
+        return self._reaches_prompt_tail(
+            scheduler_output, 1, skip_single_token=producer
+        )
 
     def _needs_draft_context(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step's draft context rows are ever read.
@@ -7285,8 +7298,7 @@ class TPUModelRunner(GPUModelRunner):
                     # sampled drafts), whose sampling params are per request.
                     if not getattr(self.drafter, "sampled_draft", False):
                         logger.info(
-                            "Rejection warmup: stage=sample_and_verify rows=%d "
-                            "reqs=%d",
+                            "Rejection warmup: stage=sample_and_verify rows=%d reqs=%d",
                             num_tokens,
                             num_reqs,
                         )

@@ -187,10 +187,18 @@ def _lockstep_runner(**kwargs):
 
 
 @pytest.mark.parametrize(
-    "producer,consumer,needed",
-    [(True, False, False), (False, True, True), (True, True, True)],
+    "producer,consumer,is_async,max_tokens,needed",
+    [
+        (True, False, False, 1, False),
+        (True, False, True, 1, False),
+        (True, False, True, 8, True),
+        (False, True, True, 1, True),
+        (True, True, False, 1, True),
+    ],
 )
-def test_pd_producer_only_builds_draft_context(producer, consumer, needed):
+def test_pd_producer_only_builds_draft_context(
+    producer, consumer, is_async, max_tokens, needed
+):
     """A pure PD producer drops its one sampled token, so even its last prompt
     chunk needs only the draft context, never a propose."""
     runner = SimpleNamespace(
@@ -204,8 +212,11 @@ def test_pd_producer_only_builds_draft_context(producer, consumer, needed):
             kv_transfer_config=SimpleNamespace(
                 is_kv_producer=producer, is_kv_consumer=consumer
             ),
-            scheduler_config=SimpleNamespace(async_scheduling=False),
+            scheduler_config=SimpleNamespace(async_scheduling=is_async),
         ),
+        requests={
+            "0": SimpleNamespace(sampling_params=SimpleNamespace(max_tokens=max_tokens))
+        },
     )
     runner._reaches_prompt_tail = TPUModelRunner._reaches_prompt_tail.__get__(runner)
     output = SimpleNamespace(num_scheduled_tokens={"0": 2048})
