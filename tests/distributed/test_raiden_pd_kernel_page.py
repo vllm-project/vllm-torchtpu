@@ -790,33 +790,50 @@ def test_malformed_setting_is_refused(section, match):
     assert kv_transfer_page_option(SimpleNamespace(additional_config={})) is None
 
 
+_POOLED_HYBRID = "Qwen3_5MoeForConditionalGeneration"
+_SPLIT_HYBRID = "NemotronHForCausalLM"
+
+
 @pytest.mark.parametrize(
-    "hybrid,block,max_model_len,refused",
+    "hybrid,architecture,pool,block,max_model_len,refused",
     [
-        (False, 128, 4096, True),
-        (False, 256, 4096, False),
-        (False, 512, 4096, False),
+        (False, "OPTForCausalLM", None, 128, 4096, True),
+        (False, "OPTForCausalLM", None, 256, 4096, False),
+        (False, "OPTForCausalLM", None, 512, 4096, False),
         # Without --block-size vLLM prefers a block the backend supports.
-        (False, None, 4096, False),
+        (False, "OPTForCausalLM", None, None, 4096, False),
         # The minimum page (512 tokens at 256 sequences) raises the block.
-        (False, 128, 262144, False),
-        # A hybrid block is rounded up to the page (the Qwen3.5 decode-leg
-        # block size tests in tests/models/qwen3_5).
-        (True, 128, 4096, False),
+        (False, "OPTForCausalLM", None, 128, 262144, False),
+        # A hybrid block on the unified KV pool is rounded up to the page
+        # (the Qwen3.5 decode-leg block size tests in tests/models/qwen3_5).
+        (True, _POOLED_HYBRID, None, 128, 4096, False),
+        # A hybrid model on per-layer KV caches keeps its block: an
+        # architecture outside the pooled set, or a pooled one with the pool
+        # turned off.
+        (True, _SPLIT_HYBRID, None, 128, 4096, True),
+        (True, _POOLED_HYBRID, "0", 128, 4096, True),
+        (True, _SPLIT_HYBRID, None, 256, 4096, False),
+        (True, _POOLED_HYBRID, "0", 512, 4096, False),
     ],
 )
 def test_a_page_that_does_not_divide_the_block_size_is_refused(
-    monkeypatch, hybrid, block, max_model_len, refused
+    monkeypatch, hybrid, architecture, pool, block, max_model_len, refused
 ):
-    """A model that is not hybrid keeps its --block-size, raised at most to
-    the minimum page, so a page that does not divide that block would leave
-    vLLM's kernel block selection with no size ("No common block size" in
-    each worker after load_model()). The startup check refuses that page;
-    every block it admits is one the selection pages at the pinned page."""
+    """An engine keeps its --block-size, raised at most to the minimum page,
+    unless its model is a hybrid model on the unified KV pool, whose block
+    the platform rounds up to the page. A page that does not divide a kept
+    block would leave vLLM's kernel block selection with no size ("No
+    common block size" in each worker after load_model()). The startup check
+    refuses that page; every block it admits is one the selection pages at
+    the pinned page."""
     section = {"kernel_page_tokens": 256}
     with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
+        if pool is None:
+            monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        else:
+            monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", pool)
         config.model_config = SimpleNamespace(
-            is_hybrid=hybrid, max_model_len=max_model_len
+            is_hybrid=hybrid, architecture=architecture, max_model_len=max_model_len
         )
         config.scheduler_config.max_num_seqs = 256
         if block is not None:
@@ -831,7 +848,7 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
                 select_common_block_size(block, [BATCHED])
             return
         attention.check_kv_transfer_page(config, layout, BATCHED)
-        if hybrid:
+        if hybrid and pool is None and architecture == _POOLED_HYBRID:
             return
         if block is None:
             final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
