@@ -84,10 +84,12 @@ by subclassing `TpuOwnedKVCache`
 (`src/vllm_torchtpu/layers/adapter/owned_kv_cache.py`, a subclass of
 `AttentionLayerBase`):
 
-- `TpuOwnedKVCache` provides a default
-  `get_kv_cache_config(vllm_config) -> KVCacheLayerConfig | None` that wraps
-  `get_kv_cache_spec(vllm_config)` in `FullAttentionManager.layer_config(...)`;
-  subclasses needing a different `ManagerConfig` override `get_kv_cache_config`.
+- Implement `get_kv_cache_spec(vllm_config) -> KVCacheSpec | None` (the base
+  method raises `NotImplementedError`) or override
+  `get_kv_cache_config(vllm_config) -> KVCacheLayerConfig | None`. By default,
+  `TpuOwnedKVCache.get_kv_cache_config` wraps `get_kv_cache_spec(vllm_config)`
+  in `FullAttentionManager.layer_config(...)`; subclasses needing a different
+  `ManagerConfig` override `get_kv_cache_config`.
 - Leave `kv_cache_shape(num_blocks)` at its default (`None`) to let
   `normalize_kv_cache_specs_for_tpu` normalize the spec and let the attention
   backend derive the allocated tensor shape. An integer `MLAAttentionSpec`

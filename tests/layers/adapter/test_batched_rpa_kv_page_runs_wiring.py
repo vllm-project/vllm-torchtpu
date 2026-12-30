@@ -196,6 +196,14 @@ def _binding(
                 kv_cache_specs={},
                 manager_config=FullAttentionManager.config(),
                 block_size=_BLOCK,
+                unprojected_specs=(
+                    AttentionSpec(
+                        block_size=_BLOCK,
+                        num_kv_heads=1,
+                        head_size=256,
+                        dtype=torch.bfloat16,
+                    ),
+                ),
             )
         )
         tables.append(_block_table())

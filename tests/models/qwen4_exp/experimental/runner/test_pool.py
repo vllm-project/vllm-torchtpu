@@ -292,7 +292,6 @@ def test_pool_warmup_state_tables_match_serving(num_spec, prefill_ckpt):
                 g.manager_config,
                 params=replace(
                     g.manager_config.params,
-                    enable_prefix_caching=bool(prefill_ckpt),
                     num_speculative_blocks=num_spec,
                     num_prefill_checkpoint_blocks=prefill_ckpt,
                 ),
@@ -363,6 +362,7 @@ def test_pool_warmup_state_tables_match_serving(num_spec, prefill_ckpt):
         else:
             # The table is never read in the forward.
             assert item.mamba_prefill_ckpt_offsets is None
+            assert item.mamba_prefill_ckpt_indices is None
             assert item.block_tables.shape == (rows * window,)
 
 

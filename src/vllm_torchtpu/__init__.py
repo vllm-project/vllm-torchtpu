@@ -1268,10 +1268,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             kv_cache_config = factory_args["kv_cache_config"]
             dcp_world_size = factory_args["dcp_world_size"]
             scheduler_block_size = factory_args["scheduler_block_size"]
-            pcp_world_size = factory_args.get("pcp_world_size", 1)
             groups = kv_cache_config.kv_cache_groups
-            logical_pcp_world_size = pcp_world_size
-            if pcp_world_size == 1 and _is_attention_mamba_hybrid(groups):
+            logical_pcp_world_size = 1
+            if _is_attention_mamba_hybrid(groups):
                 # The Scheduler folds PCP into scheduler_block_size (via
                 # resolve_kv_cache_block_sizes above) but never passes a PCP
                 # size to the KVCacheManager. Recover the folded PCP factor
@@ -1308,10 +1307,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                         "TPU hybrid PCP cache coordination does not support DCP."
                     )
                 # The generic coordinator only needs logical token
-                # granularity. Encoding PCP into each group spec and then
-                # passing pcp_world_size=1 avoids multiplying block sizes
-                # twice and keeps its prefix-cache lookup, hashing, and
-                # allocation invariants internally consistent.
+                # granularity. Encoding PCP into each group's block sizes
+                # keeps its prefix-cache lookup, hashing, and allocation
+                # invariants internally consistent.
                 new_kv_cache_config = replace(
                     kv_cache_config,
                     kv_cache_groups=[
@@ -1326,8 +1324,6 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                     kv_cache_config.needs_kv_cache_zeroing
                 )
                 factory_args["kv_cache_config"] = new_kv_cache_config
-                if "pcp_world_size" in factory_args:
-                    factory_args["pcp_world_size"] = 1
 
             return original_factory(*bound.args, **bound.kwargs)
 
@@ -1589,12 +1585,11 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         del init_args["self"]
         kv_cache_config = init_args["kv_cache_config"]
         hash_block_size = init_args["hash_block_size"]
-        # vLLM v0.35 passes no pcp_world_size; _dcp_fine_prefix_match_unit
-        # already keeps hash == block under PCP, so `fine` stays False there.
+        # _dcp_fine_prefix_match_unit keeps hash == block under PCP, so `fine`
+        # stays False there.
         fine = (
             init_args["enable_caching"]
             and init_args["dcp_world_size"] > 1
-            and init_args.get("pcp_world_size", 1) == 1
             and len(kv_cache_config.kv_cache_groups) == 1
             and hash_block_size < init_args["scheduler_block_size"]
         )

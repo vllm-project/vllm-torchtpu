@@ -290,7 +290,7 @@ class NgramHashState(upstream.NgramHashState):
     def ensure_cache(self) -> bool:
         """Synchronize ``block_size`` with ``swa_cache_module`` and allocate slots.
 
-        ``VllmDeepseekV4SWACache.get_kv_cache_spec`` finalizes ``block_size``
+        ``VllmDeepseekV4SWACache.get_kv_cache_config`` finalizes ``block_size``
         after construction, and the bound ``kv_cache`` may be the overlaid CSA
         page tensor, so the logical block size comes from the module and never
         from ``kv_cache.shape``. The slot cache gets one extra trailing dummy
