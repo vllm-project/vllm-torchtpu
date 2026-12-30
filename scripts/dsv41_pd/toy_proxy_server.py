@@ -11,7 +11,10 @@ import itertools
 import json
 import logging
 import os
+import pickle
 import re
+import socket
+import sys
 
 try:
     import orjson
@@ -283,6 +286,8 @@ def _load_local_tokenizer():
     _LOCAL_TOKENIZER = tok
     logger.info("Proxy tokenizes prompts locally from %s", path)
     procs = int(os.environ.get("PROXY_TOKENIZER_PROCS", "8"))
+    if procs > 0:
+        procs = max(1, procs // _WORKERS)
     if orjson is not None and procs > 0:
         import concurrent.futures
         import multiprocessing
@@ -387,6 +392,9 @@ async def lifespan(app: FastAPI):
     """
     Lifespan context manager to handle startup and shutdown events.
     """
+    global _ROUTER_LINK
+    if _WORKER_SOCKET is not None:
+        _ROUTER_LINK = _RouterLink(*await asyncio.open_connection(sock=_WORKER_SOCKET))
     _load_local_tokenizer()
     # Startup: Initialize client pools for prefiller and decoder services
     app.state.prefill_clients = []
@@ -1260,6 +1268,10 @@ class _ContextDecodeRouter:
         if self.p_window > 0:
             self._admit()
 
+    def state(self) -> dict:
+        keys = ("active", "context", "waiting", "matched", "hashed")
+        return {k: getattr(self, k) for k in keys}
+
 
 def _context_tokens(req_data: dict) -> int:
     """Prompt length in tokens: exact for token ids, estimated from text."""
@@ -1315,6 +1327,101 @@ _SESSION_ROUTER = (
 )
 
 
+# PROXY_WORKERS=N (default 1) serves HTTP from N processes. One event loop relays
+# ~5,000 chunks/s; near that it is always busy and every hop queues in it (s296a:
+# 1,408 users, 95% of a core, 1 s of TTFT). The routers must see every request, so
+# they stay in the parent and the workers call them over a socket pair.
+_WORKERS = _env_int("PROXY_WORKERS", 1)
+_ROUTERS = {
+    "prefix": _PREFIX_ROUTER,
+    "session": _SESSION_ROUTER,
+    "decode": _DECODE_ROUTER,
+    "context": _CONTEXT_ROUTER,
+    "hit": _HIT_DIAG,
+}
+
+
+async def _run_router(router: str, method: str, args: tuple, kwargs: dict) -> Any:
+    result = getattr(_ROUTERS[router], method)(*args, **kwargs)
+    return await result if asyncio.iscoroutine(result) else result
+
+
+async def _read_message(reader: asyncio.StreamReader) -> Any:
+    size = int.from_bytes(await reader.readexactly(4), "little")
+    return pickle.loads(await reader.readexactly(size))
+
+
+def _write_message(writer: asyncio.StreamWriter, message: Any) -> None:
+    data = pickle.dumps(message)
+    writer.write(len(data).to_bytes(4, "little") + data)
+
+
+class _RouterLink:
+    """A worker's connection to the routers in the parent process."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self._writer = writer
+        self._calls: dict[int, asyncio.Future] = {}
+        self._ids = itertools.count()
+        self._task = asyncio.create_task(self._receive(reader))
+
+    async def _receive(self, reader: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                call_id, result, error = await _read_message(reader)
+                call = self._calls.pop(call_id, None)
+                if call is None or call.done():
+                    continue
+                if error is None:
+                    call.set_result(result)
+                else:
+                    call.set_exception(RuntimeError(error))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            os._exit(1)  # the parent and its routers are gone
+
+    def call(self, *request: Any) -> asyncio.Future:
+        call_id = next(self._ids)
+        self._calls[call_id] = future = asyncio.get_running_loop().create_future()
+        _write_message(self._writer, (call_id, *request))
+        return future
+
+
+_ROUTER_LINK: _RouterLink | None = None
+_WORKER_SOCKET: socket.socket | None = None
+
+
+def _route(router: str, method: str, *args: Any, **kwargs: Any) -> asyncio.Future:
+    """Calls a router's method, here or in the parent. The call is made even if
+    the caller does not await it, or is cancelled while it does: a stream that
+    its client dropped still releases its slot."""
+    if _ROUTER_LINK is not None:
+        return _ROUTER_LINK.call(router, method, args, kwargs)
+    return asyncio.ensure_future(_run_router(router, method, args, kwargs))
+
+
+async def _serve_routers(sockets: list[socket.socket]) -> None:
+    """The parent of the workers: runs their router calls until one of them exits."""
+
+    async def serve(sock: socket.socket) -> None:
+        reader, writer = await asyncio.open_connection(sock=sock)
+        running = set()
+
+        async def answer(call_id: int, *request: Any) -> None:
+            try:
+                reply = (call_id, await _run_router(*request), None)
+            except Exception as e:
+                reply = (call_id, None, repr(e))
+            _write_message(writer, reply)
+
+        while True:
+            task = asyncio.create_task(answer(*await _read_message(reader)))
+            running.add(task)
+            task.add_done_callback(running.discard)
+
+    gc.freeze()
+    await asyncio.gather(*(serve(sock) for sock in sockets))
+
+
 async def _handle_completions(api: str, request: Request):
     align = _align_join() if _ALIGN_S > 0 else None
     # (rank, tokens) reserved on D; the decode stream releases it once it owns it.
@@ -1351,20 +1458,22 @@ async def _handle_completions(api: str, request: Request):
             hashes = (blocks[0] if blocks else None) if _CONTEXT_ROUTER.caches is not None else None
             t_reserve = time.perf_counter()
             if window and p_rank is not None and _D_LATE:
-                await _CONTEXT_ROUTER.admit(tokens, p_rank, d=False)
+                await _route("context", "admit", tokens, p_rank, d=False)
                 p_slot = p_rank
                 return
             if window and not late_d:
-                rank = await _CONTEXT_ROUTER.admit(tokens, p_rank, pin, hashes=hashes)
+                rank = await _route("context", "admit", tokens, p_rank, pin, hashes=hashes)
                 p_slot = p_rank
             else:
-                rank = await _CONTEXT_ROUTER.reserve(tokens, pin, hashes)
+                rank = await _route("context", "reserve", tokens, pin, hashes)
             d_reserved = (rank, tokens)
+            wait_ms = (time.perf_counter() - t_reserve) * 1000
+            state = await _route("context", "state")
             print(
                 f"PERF PROXY decode_reserve req_id={request_id} rank={rank} "
-                f"tokens={tokens} wait_ms={(time.perf_counter() - t_reserve) * 1000:.2f} "
-                f"active={_CONTEXT_ROUTER.active[rank]} context={_CONTEXT_ROUTER.context[rank]} "
-                f"prefix_matched={_CONTEXT_ROUTER.matched}/{_CONTEXT_ROUTER.hashed}",
+                f"tokens={tokens} wait_ms={wait_ms:.2f} "
+                f"active={state['active'][rank]} context={state['context'][rank]} "
+                f"prefix_matched={state['matched']}/{state['hashed']}",
                 flush=True,
             )
 
@@ -1386,16 +1495,16 @@ async def _handle_completions(api: str, request: Request):
             if _DECODE_ROUTER is not None and not client_rank
             else None
         )
-        router = _PREFIX_ROUTER or _SESSION_ROUTER
+        router = "prefix" if _PREFIX_ROUTER is not None else "session"
         if "X-data-parallel-rank" not in forwarded and _PREFIX_ROUTER is not None:
-            routed = _PREFIX_ROUTER.assign(*blocks) if blocks is not None else None
+            routed = await _route("prefix", "assign", *blocks) if blocks is not None else None
             if routed is not None:
                 forwarded["X-data-parallel-rank"] = str((_P_FIRST + routed[0]) % _SESSION_AFFINITY_DP)
                 session_key = _session_key(req_data)
         elif "X-data-parallel-rank" not in forwarded and _SESSION_ROUTER is not None:
             if (session_key := _session_key(req_data)) is not None:
                 prompt_tokens = len(await request.body()) // 4
-                routed = _SESSION_ROUTER.assign(session_key, prompt_tokens)
+                routed = await _route("session", "assign", session_key, prompt_tokens)
                 forwarded["X-data-parallel-rank"] = str(routed[0])
         unreleased_route = routed
         if window:
@@ -1407,7 +1516,7 @@ async def _handle_completions(api: str, request: Request):
                 p_rank = None
             await reserve_decode(p_rank)
         route_log = (
-            f" rank={routed[0]} work={routed[1]} migrations={router.migrations}"
+            f" rank={routed[0]} work={routed[1]}"
             if routed is not None
             else ""
         )
@@ -1485,16 +1594,16 @@ async def _handle_completions(api: str, request: Request):
             )
         finally:
             if routed is not None:
-                router.release(*routed)
+                _route(router, "release", *routed)
                 unreleased_route = None
             if p_slot is not None and d_reserved is not None:
-                _CONTEXT_ROUTER.release_p(p_slot)
+                _route("context", "release_p", p_slot)
                 p_slot = None
         if d_reserved is None and _CONTEXT_ROUTER is not None and window:
             # PROXY_D_LATE: P answered; take the D slot, then free the P slot.
             await reserve_decode(None, late_d=True)
             if p_slot is not None:
-                _CONTEXT_ROUTER.release_p(p_slot)
+                _route("context", "release_p", p_slot)
                 p_slot = None
         t_prefill_recv = time.time()
         t_prefill_recv_perf = time.perf_counter()
@@ -1518,7 +1627,9 @@ async def _handle_completions(api: str, request: Request):
         if _HIT_DIAG is not None and response_json.get("prompt_token_ids"):
             ids = response_json["prompt_token_ids"]
             details = (response_json.get("usage") or {}).get("prompt_tokens_details") or {}
-            sess, rank_hit, glob = _HIT_DIAG.observe(
+            sess, rank_hit, glob = await _route(
+                "hit",
+                "observe",
                 session_key if routed is not None else None,
                 routed[0] if routed is not None else -1,
                 ids,
@@ -1563,15 +1674,14 @@ async def _handle_completions(api: str, request: Request):
                 _d_client = request.app.state.decode_clients[reserved[0] // _DECODE_DP]
                 d_forwarded = {**forwarded, "X-data-parallel-rank": str(reserved[0] % _DECODE_DP)}
             if d_hashes is not None:
-                d_rank, d_match, d_moved = _DECODE_ROUTER.assign(d_hashes)
+                d_rank, d_match, d_moved = await _route("decode", "assign", d_hashes)
                 if _DECODE_INSTANCES > 1:
                     _d_client = request.app.state.decode_clients[d_rank // _DECODE_DP]
                 d_forwarded = {**forwarded, "X-data-parallel-rank": str(d_rank % _DECODE_DP)}
                 print(
                     f"PERF PROXY decode_route req_id={request_id} rank={d_rank} "
                     f"p_rank={forwarded.get('X-data-parallel-rank')} "
-                    f"match_blocks={d_match} moved={int(d_moved)} "
-                    f"active={_DECODE_ROUTER.active} moves={_DECODE_ROUTER.moves}",
+                    f"match_blocks={d_match} moved={int(d_moved)}",
                     flush=True,
                 )
             try:
@@ -1604,9 +1714,9 @@ async def _handle_completions(api: str, request: Request):
                         flush=True,
                     )
                 if d_rank is not None:
-                    _DECODE_ROUTER.release(d_rank)
+                    _route("decode", "release", d_rank)
                 if reserved is not None:
-                    await _CONTEXT_ROUTER.release(*reserved)
+                    _route("context", "release", *reserved)
 
         # Streaming responses are SSE: clients such as aiperf pick the parser
         # from the Content-Type and reject `data:` lines served as JSON.
@@ -1620,8 +1730,7 @@ async def _handle_completions(api: str, request: Request):
         if align is not None:
             align.leave()
         if d_reserved is not None:
-            await _CONTEXT_ROUTER.release(*d_reserved)
-        import sys
+            _route("context", "release", *d_reserved)
         import traceback
 
         exc_info = sys.exc_info()
@@ -1632,9 +1741,9 @@ async def _handle_completions(api: str, request: Request):
     finally:
         # Failed or cancelled before P answered: free what the P hop held.
         if unreleased_route is not None:
-            (_PREFIX_ROUTER or _SESSION_ROUTER).release(*unreleased_route)
+            _route(router, "release", *unreleased_route)
         if p_slot is not None:
-            _CONTEXT_ROUTER.release_p(p_slot)
+            _route("context", "release_p", p_slot)
 
 
 @app.post("/v1/completions")
@@ -1656,11 +1765,9 @@ async def healthcheck():
         "decode_instances": len(app.state.decode_clients),
     }
     if _CONTEXT_ROUTER is not None:
-        health.update(
-            decode_active=_CONTEXT_ROUTER.active,
-            decode_context=_CONTEXT_ROUTER.context,
-            decode_waiting=_CONTEXT_ROUTER.waiting,
-        )
+        state = await _route("context", "state")
+        for k in ("active", "context", "waiting"):
+            health[f"decode_{k}"] = state[k]
     return health
 
 
@@ -1673,9 +1780,32 @@ if __name__ == "__main__":
     # aiperf reuses pooled connections after a session's idle gap; uvicorn's
     # 5 s default keep-alive closed some of them mid-reuse (AgentX c256 3600s:
     # 4 "Connection reset" / "Server disconnected" errors).
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=global_args.host,
         port=global_args.port,
         timeout_keep_alive=int(os.environ.get("PROXY_KEEP_ALIVE_S", "300")),
     )
+    parent_ends = []
+    for _ in range(_WORKERS if _WORKERS > 1 else 0):
+        parent_end, worker_end = socket.socketpair()
+        if os.fork() == 0:
+            for sock in (*parent_ends, parent_end):
+                sock.close()
+            _WORKER_SOCKET = worker_end
+            break
+        worker_end.close()
+        parent_ends.append(parent_end)
+    if _WORKER_SOCKET is None and parent_ends:
+        # Raises when a worker exits, which ends the other workers too.
+        asyncio.run(_serve_routers(parent_ends))
+    # The workers share the log: whole lines only.
+    sys.stdout.reconfigure(line_buffering=True, write_through=False)
+    # One listening socket each: the kernel then spreads the connections, where a
+    # shared one leaves them to whichever worker accepts first.
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if _WORKER_SOCKET is not None:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    listener.bind((global_args.host, global_args.port))
+    uvicorn.Server(config).run(sockets=[listener])

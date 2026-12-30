@@ -5,6 +5,7 @@ cancelled waiter or admitted request frees what it held."""
 
 import asyncio
 import importlib.util
+import socket
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,15 @@ pytestmark = pytest.mark.cpu_test
 _PATH = Path(__file__).resolve().parents[2] / "scripts/dsv41_pd/toy_proxy_server.py"
 
 
-def _router_cls():
+def _proxy_module():
     spec = importlib.util.spec_from_file_location("dsv41_toy_proxy_server", _PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module._ContextDecodeRouter
+    return module
+
+
+def _router_cls():
+    return _proxy_module()._ContextDecodeRouter
 
 
 def test_p_rank_window_admission():
@@ -102,5 +107,34 @@ def test_affinity_prefers_cached_prefix_without_raising_max():
         # least-loaded rank wins.
         assert await gate.reserve(10, hashes=b) == 2
         assert gate.context == [20, 30, 10]
+
+    asyncio.run(scenario())
+
+
+def test_workers_share_one_router():
+    """PROXY_WORKERS: two workers compete for one slot, and a release that its
+    caller never awaits (a dropped stream) still frees it."""
+
+    async def scenario():
+        proxy = _proxy_module()
+        proxy._ROUTERS["context"] = gate = proxy._ContextDecodeRouter(
+            dp=1, slots=1, rank_tokens=10**9
+        )
+        pairs = [socket.socketpair() for _ in range(2)]
+        parent = asyncio.ensure_future(proxy._serve_routers([p for p, _ in pairs]))
+        a, b = [
+            proxy._RouterLink(*await asyncio.open_connection(sock=w)) for _, w in pairs
+        ]
+        assert await a.call("context", "reserve", (10,), {}) == 0
+        waiter = b.call("context", "reserve", (20,), {})
+        state = await b.call("context", "state", (), {})
+        assert state["active"] == [1] and state["waiting"] == 1 and not waiter.done()
+        with pytest.raises(RuntimeError, match="no_such_method"):
+            await a.call("context", "no_such_method", (), {})
+        a.call("context", "release", (0, 10), {})
+        assert await waiter == 0 and gate.context == [20]
+        for link in (a, b):
+            link._task.cancel()
+        parent.cancel()
 
     asyncio.run(scenario())
