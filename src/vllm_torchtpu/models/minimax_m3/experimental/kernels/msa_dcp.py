@@ -205,15 +205,34 @@ def _stream_block(widths_ref, scores_ref, s_ref, sem, *, rows, chunk, step, dept
     HBM ``scores_ref [columns, R]``, copied (chunks, then steps) into slot
     ``i % depth`` of ``s_ref [depth, columns, rows]`` (DMA semaphores
     `sem`), which it returns; the next ``depth - 1`` blocks' columns are
-    copied into the other slots meanwhile (sequential grid)."""
+    copied into the other slots meanwhile (sequential grid). A
+    ``[depth, columns, rows / L, L]`` `s_ref` gets each column's rows as one
+    ``[rows / L, L]`` tile (a copy per ``L`` rows), so a column loads as a
+    vreg with no sublane relayout."""
     i, slot = pl.program_id(0), pl.program_id(0) % depth
     num_blocks = pl.num_programs(0)
+    if len(s_ref.shape) == 4 and s_ref.shape[2] * s_ref.shape[3] != rows:
+        raise ValueError(f"{rows}-row blocks in {s_ref.shape[2:]} column tiles")
 
     def copies(block, slot, op):
         n_chunks = widths_ref[block] // chunk
         n_steps = widths_ref[block] % chunk // step
 
         def copy(base, size):
+            if len(s_ref.shape) == 4:
+                lanes = s_ref.shape[3]
+                for g in range(s_ref.shape[2]):
+                    op(
+                        pltpu.make_async_copy(
+                            scores_ref.at[
+                                pl.ds(base, size),
+                                pl.ds(block * rows + g * lanes, lanes),
+                            ],
+                            s_ref.at[slot, pl.ds(base, size), g],
+                            sem.at[slot],
+                        )
+                    )
+                return
             op(
                 pltpu.make_async_copy(
                     scores_ref.at[pl.ds(base, size), pl.ds(block * rows, rows)],
@@ -720,7 +739,7 @@ def _candidates_kernel_dense(
 
     def group(j, lists, masked=True):
         base = pl.multiple_of(j * sub, sub)
-        cols = s[pl.ds(base, sub), :].reshape(sub, sub, lanes)
+        cols = s[pl.ds(base, sub)]  # [sub columns, sub, lanes]
         xs = []
         for c in range(sub):
             block = (base + c) * dcp + rank
@@ -1118,8 +1137,11 @@ def local_candidates(
             keys_bytes = topk * (num_tokens + pad) * 4
             if depth * slot_bytes + keys_bytes > msa_select._VMEM_LIMIT_BYTES * 3 // 4:
                 exchange = None
+            # Each column's rows as one vreg tile (`_stream_block`).
             scratch = [
-                pltpu.VMEM((depth, slot_cols, block_rows), jnp.float32),
+                pltpu.VMEM(
+                    (depth, slot_cols, _DENSE_SUBLANES, _DENSE_LANES), jnp.float32
+                ),
                 pltpu.SemaphoreType.DMA((depth,)),
             ]
             widths = jnp.concatenate([row_widths, scan_widths, clear_pairs])
