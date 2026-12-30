@@ -44,7 +44,7 @@ from jax.sharding import Mesh, PartitionSpec
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
-from vllm_torchtpu.kernels.glm53_dsa import kpool, selection
+from vllm_torchtpu.kernels.glm53_dsa import kpool, pool_sort, selection
 from vllm_torchtpu.kernels.glm53_dsa.query_quant import quantize_query_weights
 from vllm_torchtpu.kernels.index_selection.fp8.cache import (
     PackedFP8Layout,
@@ -419,7 +419,13 @@ def glm53_dsa_indexer_select(
                 selected,
                 use_sparsecore=use_sc,
             )
-            return kpool.pack_pools(ids, rows_slice(pos, start, count), kpool=kp)
+            row_pos = rows_slice(pos, start, count)
+            if pool_sort.supports(count, selected):
+                # Decode rows (2 or 4 per device); larger chunks sort faster in XLA.
+                return pool_sort.pack_pools(
+                    ids, row_pos, kpool_size=kp, interpret=scorer_interpret
+                )
+            return kpool.pack_pools(ids, row_pos, kpool=kp)
 
         if local <= chunk:
             return packed_rows(row_start, local)
