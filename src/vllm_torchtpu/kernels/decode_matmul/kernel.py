@@ -33,7 +33,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 # Rows of w per copy, and copies in flight. 128 x 8 was the fastest of
-# 128 x 8, 256 x 4, 256 x 6 and 512 x 4 on the shape above.
+# 128 x 8, 256 x 4, 256 x 6 and 512 x 4 on the shape above (tpu7x; one
+# entry until another shape or chip is measured).
 _K_CHUNK = 128
 _NUM_BUFFERS = 8
 # Largest row count the kernel takes. Past a few hundred rows the matmul is
@@ -42,6 +43,9 @@ DECODE_MATMUL_MAX_ROWS = 64
 # VMEM the weight slots may take: the slots hold _NUM_BUFFERS chunks of
 # [_K_CHUNK, N], so this bounds N (32 MiB: N <= 16384 in bf16).
 _WEIGHT_VMEM_BYTES = 32 << 20
+# VMEM for the resident x [rows, K] and f32 accumulator [rows, N], which the
+# limit's 8 MiB headroom covers.
+_RESIDENT_VMEM_BYTES = 6 << 20
 
 
 def supports_decode_matmul(
@@ -59,6 +63,7 @@ def supports_decode_matmul(
         and n % 128 == 0
         and _NUM_BUFFERS * _K_CHUNK * n * jnp.dtype(dtype).itemsize
         <= _WEIGHT_VMEM_BYTES
+        and rows * (k * jnp.dtype(dtype).itemsize + n * 4) <= _RESIDENT_VMEM_BYTES
     )
 
 

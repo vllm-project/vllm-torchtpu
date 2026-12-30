@@ -54,6 +54,7 @@ from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import (
     KimiGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_torchtpu.gdn_pool_layout import (
@@ -318,13 +319,14 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             not isinstance(weight, torch.Tensor)
             or weight.dtype != torch.bfloat16
             or not getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+            or getattr(layer, "bias", None) is not None
         ):
-            return  # not the flipped bf16 [K, N] weight this layout is for
+            return  # not the flipped, bias-free bf16 [K, N] weight this is for
         padding = -weight.shape[1] % 128
         if not padding:
             return
         padded = torch.nn.functional.pad(weight.data, (0, padding))
-        layer.weight = nn.Parameter(padded, requires_grad=False)
+        replace_parameter(layer, "weight", nn.Parameter(padded, requires_grad=False))
         if padded.device.type == "tpu":
             synchronize_tensors([layer.weight])
         self.in_proj_lane_padding = padding

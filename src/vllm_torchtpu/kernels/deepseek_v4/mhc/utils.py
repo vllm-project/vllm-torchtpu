@@ -33,7 +33,8 @@ DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 # assignment can keep the next sublayer's projection weights in VMEM across
 # the call. Their device time at decode is mostly the Sinkhorn chain's
 # latency, which a FLOP count does not show, so their cost estimate states it
-# directly: ~5.5 us per decode seam on tpu7x, as bf16 MXU-equivalent FLOPs.
+# directly: ~5.5 us per decode seam, as bf16 MXU-equivalent FLOPs. Measured
+# on tpu7x only; on a chip with a slower MXU the same count overstates it.
 DECODE_SEAM_TOKENS = 64
 DECODE_SEAM_VMEM_MARGIN_BYTES = 8 * 1024 * 1024
 DECODE_SEAM_COST_FLOPS = 6 * 10**9

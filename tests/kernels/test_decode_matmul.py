@@ -63,6 +63,7 @@ def _assert_close(got: jax.Array, want: np.ndarray) -> None:
         (32, 4000, 3328, False),
         (32, 4096, 16384, True),
         (32, 4096, 16512, False),
+        (64, 65536, 128, False),
     ],
 )
 def test_supports_decode_matmul(rows: int, k: int, n: int, ok: bool) -> None:
