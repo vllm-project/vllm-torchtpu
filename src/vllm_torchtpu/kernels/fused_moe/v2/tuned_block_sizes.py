@@ -48,9 +48,9 @@ INPUT_LAYOUT_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
 FFN_TILES: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 2,
 }
-# The smallest per-shard slab at which FFN_TILES applies: the 4096-tokens-per-
-# shard bucket at EP8, top-6, 384 experts, the one it was measured at, whose
-# experts hold four tiles or more.
+# The smallest per-shard slab at which FFN_TILES applies: the 2048-tokens-per-
+# shard bucket at EP8, top-6, 384 experts, whose experts hold two full tiles
+# and a tail on average.
 FFN_TILES_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
-    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 197120,
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 98816,
 }
