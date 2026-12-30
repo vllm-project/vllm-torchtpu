@@ -440,20 +440,21 @@ def test_table_kernel_matches_the_xla_tables(n_pre, skew):
         np.testing.assert_array_equal(cnt, np.asarray(want_counts))
 
 
-@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("mode,g_local", [(1, 25), (2, 25), (2, 49)])
 @pytest.mark.parametrize("n_pre", [1, 2, 3])
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
-def test_light_prepush_only_reorders_the_visits(mode, n_pre, skew):
+def test_light_prepush_only_reorders_the_visits(mode, g_local, n_pre, skew):
     """With light_prepush the table kernel visits the n_pre lightest experts
-    first (lightest at 0), then the rest most rows first (1) or rising to
-    the heaviest and falling back (2); the shard tables
-    the expert kernel reads per expert are unchanged, and the pre-push
-    counts follow the new first positions."""
+    first (lightest at 0), then the rest most rows first (1), or (2) with
+    one of the heaviest third in every three visits, on ranks of many slots
+    rising to the heaviest and falling back; the shard tables the expert
+    kernel reads per expert are unchanged, and the pre-push counts follow
+    the new first positions."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
         build_push_tables,
     )
 
-    ep, t_local, g_local, topk = 16, 288, 25, 6
+    ep, t_local, topk = 16, 288, 6
     idx, kw = _routing(ep, t_local, g_local, topk, skew=skew, seed=13)
     e_total = kw["e_total"]
     rows_by_dest = jnp.asarray(_counts(idx, ep, t_local, e_total))
@@ -483,8 +484,12 @@ def test_light_prepush_only_reorders_the_visits(mode, n_pre, skew):
         lp = min(n_pre, n_live)
         order = list(base[2][:n_live])
         rest = order[: n_live - lp]
-        if mode == 2:
+        if mode == 2 and g_local > 32:
             rest = rest[1::2][::-1] + rest[0::2]
+        elif mode == 2:
+            n_heavy = (len(rest) + 1) // 3
+            queues = [iter(rest[n_heavy:]), iter(rest[:n_heavy])]
+            rest = [next(queues[v % 3 == 1]) for v in range(len(rest))]
         want = order[n_live - lp :][::-1] + rest
         np.testing.assert_array_equal(light[2][:n_live], want)
         assert light[3][0] + light[3][1] == recv[want[:lp]].sum()

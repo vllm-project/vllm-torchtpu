@@ -431,27 +431,20 @@ def _build_push_moe_kernel(
         f"0 <= distance < nbuf={nbuf}, so that distance + 1 consecutive "
         "experts occupy distinct weight slots"
     )
-    # Distance zero has no runway: one slot, and a visit starts its own
-    # weights and then waits on them. Every prefetch site below is switched
-    # on this rather than deleted, because the two schedules differ only in
-    # WHERE the start happens -- a visit ahead, or at the visit's own head.
-    prefetches = prefetch_distance > 0
-
     # Whether each expert's weights are waited by the block that first reads
     # it rather than waiting at the beginning of each expert's visit.
     # fp4, fp8 expert FFN are running different code paths. This flag can
     # be activated only for fp4 expert FFN now. But the idea should be
     # applicable to fp8 expert FFN as well.
     streams_weights = rhs_packed4
-    # Whether issue async copy the NEXT expert's weights as soon as we finish
-    # reading the current expert's weights, instead of at the beginning of the
-    # next expert's visit.
-    #
-    # The overlap is free in VMEM, because the next start writes the slot its
-    # reader has just finished with: for example gate/up is dead from the
-    # last gate/up block of an expert's last tile, which is overlapped with
-    # a whole down matmul plus an epilogue.
-    starts_next_weights = streams_weights and not prefetches
+    # A streamed build refills a slab's slot the moment its last reader has
+    # gone, with the slab of the visit `nbuf` ahead: the weight queue then
+    # runs through a visit whose FFN outlasts one expert's read, where a
+    # refill at the next visit's head would leave HBM idle. The other formats
+    # refill whole slots a visit head at a time; at distance zero they have no
+    # runway, and a visit starts its own weights and then waits on them.
+    refills_on_retire = streams_weights
+    prefetches = prefetch_distance > 0
     if rhs_packed4:
         # Asked here, beside the other device reads, because the packed
         # four-bit layout is the one place a written-down device fact and a
@@ -747,15 +740,15 @@ def _build_push_moe_kernel(
                 sync(w1b_hbm, w1b_vm)
             if has_w2_bias:
                 sync(w2b_hbm, w2b_vm)
-            # With a runway, visits [0, distance] go to slots of their own
-            # (distance < nbuf), so they all start here and the weight queue
-            # streams across the head barrier and the dispatch issue; the
-            # visit loop's refills begin at visit 1. Without one, each visit
-            # starts its own. Guarded on b < n_visit, matching the head
+            # Visits [0, nbuf) go to slots of their own, so they all start
+            # here and the weight queue streams across the head barrier and
+            # the dispatch issue; the visit loop refills the slots from there
+            # on. Only a build that neither streams nor has a runway starts
+            # each visit's own. Guarded on b < n_visit, matching the head
             # waits. The range is clamped to the visit-list length. The slot
             # is traced, as at every refill: Mosaic cannot address a constant
             # third slot of the eight-bit builds' [slots, columns] scales.
-            if prefetches:
+            if prefetches or refills_on_retire:
 
                 def start(b, carry):
                     @pl.when(b < n_visit)
@@ -764,9 +757,7 @@ def _build_push_moe_kernel(
 
                     return carry
 
-                lax.fori_loop(
-                    0, min(prefetch_distance + 1, g_local), start, jnp.int32(0)
-                )
+                lax.fori_loop(0, min(nbuf, g_local), start, jnp.int32(0))
 
         prologue()
 
@@ -818,24 +809,35 @@ def _build_push_moe_kernel(
 
             lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
 
-        def _start_next_gate_up(visit_i, slot, last_tile):
-            """`() -> ()`: start the NEXT expert's gate/up slab, called from
-            the reader of the block that retires this expert's.
+        def _refill_retired(visit_i, slot, last_tile):
+            """`(gate_up_retired, down_retired)`, each `() -> ()`: start the
+            visit `nbuf` ahead's slab in `slot`, called from the reader of the
+            block that retires this expert's.
 
             The reader is where the start belongs for the same reason the
             wait is: it is the only place that knows which block is being
             read. A later tile of this expert would still be reading the
-            slab, so only the last tile starts the next one.
+            slab, so only the last tile starts the next one. The scale tables
+            go with the down slab, ahead of it in the queue: the next visit's
+            head waits for them, and their last read precedes this point.
             """
+            ahead = visit_i + nbuf
+            due = jnp.logical_and(last_tile, ahead < n_visit)
 
-            def start():
-                @pl.when(jnp.logical_and(last_tile, visit_i + 1 < n_visit))
+            def gate_up_retired():
+                @pl.when(due)
                 def _():
-                    w1_copy(visit_sm[visit_i + 1], slot).start(
-                        priority=WEIGHT_DMA_PRIORITY
-                    )
+                    w1_copy(visit_sm[ahead], slot).start(priority=WEIGHT_DMA_PRIORITY)
 
-            return start
+            def down_retired():
+                @pl.when(due)
+                def _():
+                    e = visit_sm[ahead]
+                    w1s_copy(e, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                    w2s_copy(e, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                    w2_copy(e, slot).start(priority=WEIGHT_DMA_PRIORITY)
+
+            return gate_up_retired, down_retired
 
         def _slab_waiter(expert, slot, first_tile):
             """`(copy, block) -> ()`: land the slab that block `block` opens,
@@ -860,7 +862,7 @@ def _build_push_moe_kernel(
 
             return wait
 
-        def _fp4_block_readers(slot, wait_slab=None, slab_retired=None):
+        def _fp4_block_readers(slot, wait_slab, gate_up_retired, down_retired):
             """(w1_block, w2_block) fp4 block readers at weight slot `slot`.
 
             The one genuinely fp4 place in the kernel: everything around it
@@ -868,18 +870,18 @@ def _build_push_moe_kernel(
             words are read as fp4 (e2m1) rather than as some other four-bit
             element type.
 
-            `wait_slab` is where a streamed slab is landed and
-            `slab_retired` fires at the last read of the gate/up one: the
-            reader is the one place that knows which block is about to be
-            contracted, so it is the one place either can sit without
-            costing a block of runway.
+            `wait_slab` is where a streamed slab is landed, and
+            `gate_up_retired` and `down_retired` fire at the last read of
+            theirs: the reader is the one place that knows which block is
+            about to be contracted, so it is the one place either can sit
+            without costing a block of runway.
             """
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
-                if wait_slab is not None and n_start == 0:
+                if n_start == 0:
                     wait_slab(w1_copy, b)
                 block = pltpu.bitcast(
                     w1_vm[
@@ -889,24 +891,19 @@ def _build_push_moe_kernel(
                     ],
                     FP4,
                 ).astype(FP8)
-                # slab_retired starts the next expert's gate/up DMA into the
-                # same VMEM slot. That is only safe after the last read of
-                # the current slab.
-                if (
-                    slab_retired is not None
-                    and b == hidden // rhs_qb - 1
-                    and n_end == w1_last_valid_column
-                ):
-                    slab_retired()
+                # The refill writes the VMEM this block was read from, so it
+                # starts only after the last read of the current slab.
+                if b == hidden // rhs_qb - 1 and n_end == w1_last_valid_column:
+                    gate_up_retired()
                 return block
 
             def w2_block(b, n_start, n_end, *, block_rows=None):
                 active_rows = rhs_qb if block_rows is None else block_rows
                 if not 0 < active_rows <= rhs_qb or active_rows % PACK4:
                     raise ValueError("FP4 block rows must be positive and pack-aligned")
-                if wait_slab is not None and n_start == 0:
+                if n_start == 0:
                     wait_slab(w2_copy, b)
-                return pltpu.bitcast(
+                block = pltpu.bitcast(
                     w2_vm[
                         slot,
                         pl.ds(b * packed_rows, active_rows // PACK4),
@@ -914,6 +911,9 @@ def _build_push_moe_kernel(
                     ],
                     FP4,
                 ).astype(FP8)
+                if b == inter // rhs_qb - 1 and n_end == hidden:
+                    down_retired()
+                return block
 
             return w1_block, w2_block
 
@@ -1058,7 +1058,7 @@ def _build_push_moe_kernel(
             # The weight slot indexes a contiguous counter so DISTANCE + 1 of
             # them occupy distinct slots; the DMA base stays the real expert.
             slot = lax.rem(visit_i, jnp.int32(nbuf))
-            if not prefetches and not starts_next_weights:
+            if not prefetches and not refills_on_retire:
                 # No runway: nobody started this visit's weights, so it
                 # starts them itself and waits on the two lines below.
                 # Refilling the one slot cannot race the previous visit's
@@ -1067,22 +1067,15 @@ def _build_push_moe_kernel(
                 # they have all retired by the loop's back edge, which is
                 # before this.
                 weight_starts(e, slot)
-            if starts_next_weights:
-                # Every later visit had its weights started by the one before,
-                # which is the whole point; the first has nobody to start them
-                # for it.
-
-                @pl.when(visit_i == 0)
-                def _():
-                    weight_starts(e, slot)
 
             weight_waits(e, slot)
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
             # readers, so no wait is needed. Visit 0's refill target was
-            # started by the prologue.
-            if prefetches:
+            # started by the prologue. (A streamed build's slots are refilled
+            # from inside the FFN that retires them.)
+            if prefetches and not refills_on_retire:
 
                 @pl.when(
                     jnp.logical_and(visit_i > 0, visit_i + prefetch_distance < n_visit)
@@ -1417,16 +1410,8 @@ def _build_push_moe_kernel(
                         first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
-                            wait_slab=(
-                                _slab_waiter(e, slot, first_tile)
-                                if streams_weights
-                                else None
-                            ),
-                            slab_retired=(
-                                _start_next_gate_up(visit_i, slot, last_tile)
-                                if starts_next_weights
-                                else None
-                            ),
+                            _slab_waiter(e, slot, first_tile),
+                            *_refill_retired(visit_i, slot, last_tile),
                         )
                         acc2, mid_scale = expert_ffn_blockscale(
                             act_rows,
@@ -1569,22 +1554,6 @@ def _build_push_moe_kernel(
                 )
 
             carry = lax.fori_loop(0, n_tiles, tile_body, carry)
-
-            if starts_next_weights:
-                # What the tile loop was still reading to its last block: the
-                # down slab, and the scale tables, which are read a block at a
-                # time beside the weights they scale.
-
-                @pl.when(visit_i + 1 < n_visit)
-                def _():
-                    nxt = visit_sm[visit_i + 1]
-                    # Scales first: they are all the next visit's head waits
-                    # for, and the down slab behind them is a megabyte-scale
-                    # queue they would otherwise sit out.
-                    if has_scales:
-                        w1s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                        w2s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                    w2_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
             return carry
 

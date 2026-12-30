@@ -85,6 +85,12 @@ def _flatten_row_list(rows, g, n):
     return flat
 
 
+# Up to this many local slots light_prepush 2 spreads the heavy visits; above,
+# it puts them mid-kernel (measured: 25 slots gain 2-10 us a layer from the
+# spread on real routing, 49 slots at 256 tokens a shard lose 19).
+SPREAD_MAX_SLOTS = 32
+
+
 def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
     """All tables from r3 [ep (s), ep (d), 128] (rows_by_dest[s, d*g+e] on
     lane e, zero past g), seg3 [ep (d), 128] (segment starts, same lanes)
@@ -142,22 +148,29 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
     if light_prepush:
         # The SparseCore pre-push carries the n_pre LIGHTEST experts with
         # rows (lightest at 0), so it moves the fewest bytes. The rest follow
-        # most rows first (1), or (2) rising to the heaviest mid-kernel and
-        # falling back: the heavy experts' rows, now dispatched by the
-        # kernel, get visits to arrive in. Both keep a light expert last,
-        # whose result push is the kernel's exposed tail. Same experts, same
-        # tiles: only the visit order changes.
+        # most rows first (1), or (2) an order that gives the heavy experts'
+        # rows, now dispatched by the kernel, visits to arrive in. Same
+        # experts, same tiles: only the visit order changes.
         n_lp = jnp.minimum(n_visit, n_pre)
         m = n_visit - n_lp
         light = (rank >= m) & (rank < n_visit)
         rest = rank
-        if light_prepush == 2:
-            # Most-rows rank r: odd r rise on the left, even r fall on the
-            # right from the peak r = 0.
+        if light_prepush == 2 and g > SPREAD_MAX_SLOTS:
+            # Rising to the heaviest mid-kernel and falling back: of the
+            # most-rows ranks, odd ones rise on the left, even ones fall on
+            # the right from the peak at rank 0.
             half = m >> 1
             rest = jnp.where(
                 (rank & 1) == 1, half - 1 - (rank >> 1), half + (rank >> 1)
             )
+        elif light_prepush == 2:
+            # One heavy visit in three, so that the next visits' rows and
+            # weight slabs arrive under each heavy one: the heaviest third
+            # takes visits 1, 4, 7, ..., the others fill 0, 2, 3, 5, 6, ...
+            # (* 43 >> 7 divides by 3 up to 127).
+            heavy = ((m + 1) * 43) >> 7
+            j = rank - heavy
+            rest = jnp.where(rank < heavy, rank * 3 + 1, j + ((j + 1) >> 1))
         rank = jnp.where(
             light, n_visit - 1 - rank, jnp.where(rank < m, rest + n_lp, rank)
         )
