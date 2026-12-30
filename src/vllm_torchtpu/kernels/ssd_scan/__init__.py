@@ -16,7 +16,10 @@
 from vllm_torchtpu.kernels.ssd_scan.ssd3_fused_pallas import (
     TPU_SSD3_BLOCK_LEN,
     PackedSSD3Prefill,
+    is_supported_by_ssd3_decode_pallas,
+    is_supported_by_ssd3_fused_pallas,
     is_supported_by_ssd3_prefill_pallas,
+    ssd3_decode_inplace_pallas,
     ssd3_fused_ragged_prefill_pallas,
 )
 from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
@@ -29,6 +32,9 @@ __all__ = [
     "TPU_SSD3_BLOCK_LEN",
     "chunk_scan_pallas",
     "chunk_state_pallas",
+    "is_supported_by_ssd3_decode_pallas",
+    "is_supported_by_ssd3_fused_pallas",
     "is_supported_by_ssd3_prefill_pallas",
+    "ssd3_decode_inplace_pallas",
     "ssd3_fused_ragged_prefill_pallas",
 ]
