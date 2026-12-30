@@ -276,16 +276,18 @@ def _check_head_matches_stock(
     check_sampler_inputs,
     allow_ties=False,
     edit_slots=None,
+    logits_dtype=torch.bfloat16,
 ):
     """The head against the stock sampler on the same logits and uniforms.
     With `allow_ties`, a greedy row's token or a logprob id may differ at an
     exact tie (`_untied_token_rows`, `_untied_logprob_rows`); everything else
     must be equal. `edit_slots(slots, live)` may change the head's slot
-    values first (`live[i]` is batch row i's slot)."""
+    values first (`live[i]` is batch row i's slot). The logits are
+    `logits_dtype`, and the slots hold temperatures rounded to it."""
     device, null_slot = runner.device, runner.max_num_reqs
     gen = torch.Generator().manual_seed(seed)
     variant = SamplerVariant.for_batch(runner, num_reqs)
-    logits = (torch.randn(num_rows, VOCAB, generator=gen) * 3).to(torch.bfloat16)
+    logits = (torch.randn(num_rows, VOCAB, generator=gen) * 3).to(logits_dtype)
     logits = logits.to(device)
     before, idx_mapping = _slots(runner, num_reqs, gen, logits.dtype)
     if edit_slots is not None:
@@ -407,11 +409,18 @@ def _check_head_matches_stock(
         assert torch.equal(after[field], before[field]), field
 
 
+# Some models return float32 logits from bfloat16 hidden states
+# (test_precompile_head_compiles_for_the_logits_dtype_the_warmup_records).
+# The head then has to temper by float32 temperatures, as the stock sampler
+# does; casting them to bfloat16 would round them.
+@pytest.mark.parametrize(
+    "logits_dtype", [torch.bfloat16, torch.float32], ids=["bfloat16", "float32"]
+)
 @pytest.mark.parametrize("max_num_logprobs", list(LOGPROBS))
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
 @pytest.mark.parametrize("num_reqs", [5, MAX_NUM_REQS])
 def test_head_matches_the_stock_sampler(
-    num_reqs, scenario, max_num_logprobs, monkeypatch
+    num_reqs, scenario, max_num_logprobs, logits_dtype, monkeypatch
 ):
     runner = _runner(scenario, num_reqs, max_num_logprobs)
     assert SamplerVariant.for_batch(runner, num_reqs) == SamplerVariant(
@@ -424,6 +433,7 @@ def test_head_matches_the_stock_sampler(
         monkeypatch,
         seed=num_reqs * 100 + len(scenario),
         check_sampler_inputs=True,
+        logits_dtype=logits_dtype,
     )
 
 

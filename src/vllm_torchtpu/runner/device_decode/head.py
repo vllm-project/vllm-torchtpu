@@ -31,6 +31,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import LogprobsLists
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.sampler_math import (
     gather_logprobs_impl,
     sample_from_logits_impl,
@@ -265,9 +266,7 @@ def decode_head_impl(
     return tokens, packed
 
 
-_decode_head_compiled = torch.compile(
-    decode_head_impl, backend="tpu", fullgraph=True, dynamic=False
-)
+_decode_head_compiled = tpu_compile(decode_head_impl)
 
 
 def decode_head(
