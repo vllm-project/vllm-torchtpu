@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import codecs
 import collections
+import gc
 import hashlib
 import itertools
 import json
@@ -449,6 +450,10 @@ async def lifespan(app: FastAPI):
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
         f"and {len(app.state.decode_clients)} decode clients."
     )
+    # The routers' tables (~850K prefix blocks) live as long as the proxy. Every
+    # full collection walked them, about once in 7 s, and stopped all streams for
+    # 0.2 s; frozen objects are not walked.
+    gc.freeze()
 
     yield
 
