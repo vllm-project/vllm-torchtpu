@@ -75,6 +75,17 @@ _NUM_BUFFERS = 6
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
+# Compact mode: from this many padded tokens on, each expert runs on its routed
+# rows only, gathered into tiles of _COMPACT_ROWS rows (one tile per expert
+# unless more rows route to it), instead of on every row with zero route
+# weights. At 256 rows an expert sees ~7 routed rows under top-8 of 288, so
+# the dense loop's MXU rows and VPU epilogue are ~97% padding. At 64 rows the
+# dense loop already streams weights as fast as the compact one would (each
+# unit's epilogue on 64 rows hides under its weight transfer), so the gather
+# and write-back would only add work; 128 is the first padded size where the
+# dense epilogue stops hiding (one GLM-5.3-Flash rank: 334 -> 327 us).
+_COMPACT_MIN_TOKENS = 128
+_COMPACT_ROWS = 32
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -492,6 +503,213 @@ def _routed_kernel(
     )
 
 
+def _compact_routes(coeff_ref, tok_v, tok, sem, *, m):
+    """Compact mode's route table (see _kernel's compact_scratch) from the
+    route weights coeff_ref [m, 128]: tok_v[p, s] the p-th routed token of slot
+    s (ascending), row m the per-slot counts. Starts its copy to SMEM, only
+    the rows some slot fills; returns a function that waits for it."""
+    f32, i32 = jnp.float32, jnp.int32
+    routed = coeff_ref[...] != 0
+    row = lax.broadcasted_iota(i32, (m, m), 0)
+    col = lax.broadcasted_iota(i32, (m, m), 1)
+    # Routed tokens before each token, per slot: 0/1 operands, exact in f32.
+    before = jnp.dot(
+        (col < row).astype(jnp.bfloat16),
+        routed.astype(jnp.bfloat16),
+        preferred_element_type=f32,
+    )
+    pos = jnp.where(routed, before, -1.0)
+    counts = jnp.sum(routed.astype(f32), axis=0, keepdims=True)
+    tok_v[pl.ds(m, 8), :] = jnp.broadcast_to(counts, (8, counts.shape[1])).astype(i32)
+    token = lax.broadcasted_iota(i32, routed.shape, 0).astype(f32)
+    most = jnp.max(counts).astype(i32)
+
+    def fill(p, carry):
+        hit = pos == p.astype(f32)
+        tok_v[pl.ds(p, 1), :] = jnp.sum(
+            jnp.where(hit, token, 0.0), axis=0, keepdims=True
+        ).astype(i32)
+        return carry
+
+    lax.fori_loop(0, most, fill, 0)
+    chunks = (most + 7) // 8
+
+    def rows(r0):
+        return pltpu.make_async_copy(tok_v.at[pl.ds(r0, 8)], tok.at[pl.ds(r0, 8)], sem)
+
+    def start(j, carry):
+        rows(pl.multiple_of(j * 8, 8)).start()
+        return carry
+
+    def wait(j, carry):
+        rows(pl.multiple_of(j * 8, 8)).wait()
+        return carry
+
+    rows(m).start()
+    lax.fori_loop(0, chunks, start, 0)
+
+    def copied():
+        rows(m).wait()
+        lax.fori_loop(0, chunks, wait, 0)
+
+    return copied
+
+
+def _lane_block_adder(ref, r0, n_rows):
+    """add(n, chunk) for accumulate into ref [h / 128, rows, 128]: chunk [n_rows,
+    _N_CHUNK] holds output columns [n, n + _N_CHUNK) of rows r0 .. r0 + n_rows."""
+
+    def add(n, chunk):
+        for c in range(_N_CHUNK // 128):
+            ref[n // 128 + c, pl.ds(r0, n_rows), :] += chunk[:, c * 128 : (c + 1) * 128]
+
+    return add
+
+
+def _run_compact(
+    count,
+    units,
+    ids_ref,
+    acc_ref,
+    coeff_ref,
+    xs_ref,
+    w1_ring,
+    w2_ring,
+    w1_scale_ring,
+    w2_scale_ring,
+    buffers,
+    transfers,
+    first_matmul,
+    accumulate,
+    *,
+    m,
+    h,
+    nb,
+    nblk,
+    rc,
+    weight_dtype,
+):
+    """_kernel's routed loop in compact mode: the dense loop's ring, unit order
+    and one-unit-ahead first matmul, on each expert's routed rows (tile 0 is
+    the one carried ahead; further tiles of a unit run in place). An expert's
+    rows are gathered before its first unit and written back after its last,
+    so each accumulator row receives the same additions in the same order as
+    in the dense loop. Tile rows past an expert's routed count hold an earlier
+    expert's rows (or uninitialized VMEM): they are computed on row by row and
+    never written back. buffers: (x3, xg, xg_s, cg, yg, tok) of
+    compact_scratch."""
+    x3, xg, xg_s, cg, yg, tok = buffers
+    cols = lax.broadcasted_iota(jnp.int32, (rc, cg.shape[1]), 1)
+
+    def each_row(k, copy_row):
+        e = ids_ref[k]
+
+        def row(r, carry):
+            copy_row(r, tok[r, e])
+            return carry
+
+        lax.fori_loop(0, tok[m, e], row, 0)
+
+    def gather_x(k):
+        def copy_row(r, t):
+            for c in range(h // 128):
+                xg[c, pl.ds(r, 1), :] = x3[c, pl.ds(t, 1), :]
+            for b in range(h // _Q_BLOCK):
+                xg_s[b, pl.ds(r, 1), :] = xs_ref[b, pl.ds(t, 1), :]
+
+        each_row(k, copy_row)
+
+    def gather_acc(k):
+        def copy_row(r, t):
+            for c in range(h // 128):
+                yg[c, pl.ds(r, 1), :] = acc_ref[c, pl.ds(t, 1), :]
+            cg[pl.ds(r, 1), :] = coeff_ref[pl.ds(t, 1), :]
+
+        each_row(k, copy_row)
+
+    def scatter(k):
+        def copy_row(r, t):
+            for c in range(h // 128):
+                acc_ref[c, pl.ds(t, 1), :] = yg[c, pl.ds(r, 1), :]
+
+        each_row(k, copy_row)
+
+    def first_row(j):
+        return 0 if isinstance(j, int) else pl.multiple_of(j * rc, rc)
+
+    def tile_matmul(j, slot):
+        r0 = first_row(j)
+
+        def lhs(k):
+            blocks = [
+                xg[k // 128 + c, pl.ds(r0, rc), :] for c in range(_Q_BLOCK // 128)
+            ]
+            return jnp.concatenate(blocks, axis=1).astype(weight_dtype)
+
+        return first_matmul(w1_ring.at[slot], lhs, lambda b: xg_s[b, pl.ds(r0, rc), :])
+
+    def tile_finish(step, j, acc1):
+        slot = step % nb
+        e = ids_ref[step // nblk]
+        r0 = first_row(j)
+        coeff = jnp.sum(
+            jnp.where(cols == e, cg[pl.ds(r0, rc), :], 0.0), axis=1, keepdims=True
+        )
+        accumulate(
+            acc1,
+            coeff,
+            w1_scale_ring[slot],
+            w2_ring.at[slot],
+            w2_scale_ring[slot],
+            _lane_block_adder(yg, r0, rc),
+        )
+
+    def extra_tiles(step):
+        def tile(j, carry):
+            tile_finish(step, j, tile_matmul(j, step % nb))
+            return carry
+
+        lax.fori_loop(1, (tok[m, ids_ref[step // nblk]] + rc - 1) // rc, tile, 0)
+
+    @pl.when(count > 0)
+    def run():
+        gather_x(0)
+        gather_acc(0)
+        for copy in transfers(jnp.int32(0)):
+            copy.wait()
+
+        def unit(step, acc1):
+            # As the dense loop's expert_body; the next expert's hidden rows
+            # are gathered once this expert's last tile matmul has read xg, its
+            # accumulator rows once this expert's rows are written back.
+            nxt = step + 1
+            k = step // nblk
+            last = step % nblk == nblk - 1
+            extra_tiles(step)
+            pl.when(last)(functools.partial(gather_x, k + 1))
+            for copy in transfers(nxt):
+                copy.wait()
+            acc1_next = tile_matmul(0, nxt % nb)
+            tile_finish(step, 0, acc1)
+
+            @pl.when(last)
+            def next_expert():
+                scatter(k)
+                gather_acc(k + 1)
+
+            @pl.when(step + nb < units)
+            def refill():
+                for copy in transfers(step + nb):
+                    copy.start()
+
+            return acc1_next
+
+        acc1 = lax.fori_loop(0, units - 1, unit, tile_matmul(0, 0))
+        extra_tiles(units - 1)
+        tile_finish(units - 1, 0, acc1)
+        scatter(count - 1)
+
+
 def _kernel(
     active_ref,
     rank_ref,
@@ -528,7 +746,7 @@ def _kernel(
     a2a_recv,
     ag_send,
     ag_recv,
-    *,
+    *compact_scratch,
     m,
     h,
     i,
@@ -538,6 +756,7 @@ def _kernel(
     weight_dtype,
     rows=None,
     ib=None,
+    compact=None,
     swiglu_limit=None,
     replica_hbm=None,
     local_experts=None,
@@ -576,7 +795,8 @@ def _kernel(
         _Q_BLOCK columns.
       xs_ref [h / _Q_BLOCK, m, 128] f32: their scales, one [m, 128] plane per
         column block, repeated over lanes.
-      acc_ref [m, h] f32: this rank's partial sum.
+      acc_ref [m, h] f32: this rank's partial sum ([h / 128, m, 128] in
+        compact mode, see compact below).
       acc_bf16 [m, h] bf16: the same, as the all-reduce source.
       recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
       red [m, c] bf16: this rank's reduced column chunk.
@@ -593,6 +813,21 @@ def _kernel(
     exact because SiLU(gate) * up is elementwise in the intermediate and the
     down projection sums over it.
       shared_sem DMA [4]: shared expert transfers.
+      compact_scratch (compact mode only, see compact below): x3 [h / 128, m,
+        128] f32, the quantizer's scaled hidden states (xq before its cast);
+        xg [h / 128, c, 128] f32, x3 rows of the expert's routed tokens; xg_s
+        [h / _Q_BLOCK, c, 128] f32, their xs_ref rows; cg [c, 128] f32, their
+        coeff rows; yg [h / 128, c, 128] f32, their accumulator rows;
+        tok_v [m + 8, 128] int32 and tok [m + 8, 128] int32 (SMEM) with a
+        DMA semaphore: tok[p, s] is the p-th routed token of slot s, row m the
+        slots' routed-token counts; c = m rounded up to compact.
+
+    compact (static): None runs every expert on all m rows. An int runs each
+    active expert on its routed rows only, in tiles of `compact` rows: the
+    rows' hidden states and accumulator rows are gathered at the expert's
+    first unit and written back after its last, each row's partial sums added
+    in the same order as on all rows. acc_ref is then [h / 128, m, 128] (a
+    lane-wide last dim lets a scalar token index address one row).
       a2a_send DMA [n], a2a_recv DMA: all-to-all.
       ag_send DMA [n], ag_recv DMA: all-gather.
 
@@ -610,6 +845,8 @@ def _kernel(
     x_ready makes x_ref and shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
+    if compact is not None:
+        x3, xg, xg_s, cg, yg, tok_v, tok, tok_sem = compact_scratch
     qmax = float(jnp.finfo(weight_dtype).max)
     chunk = h // n_ranks
     barrier = pltpu.get_barrier_semaphore()
@@ -726,27 +963,29 @@ def _kernel(
         )
         return copies
 
-    def first_matmul(w1):
+    def first_matmul(w1, lhs=None, scales=None):
         """xq @ w1 ([h, 2 width] ref) in f32, each _Q_BLOCK-row slab of w1
         against its column block of the hidden states, scaled by that block's
-        row scales before the sum."""
+        row scales before the sum. lhs(k) and scales(b) give another row set's
+        quantized column block k and scale plane b (default: all m rows)."""
         acc = None
         for k in range(0, h, _Q_BLOCK):
             part = jnp.matmul(
-                xq_ref[:, k : k + _Q_BLOCK],
+                xq_ref[:, k : k + _Q_BLOCK] if lhs is None else lhs(k),
                 w1[k : k + _Q_BLOCK, :],
                 preferred_element_type=jnp.float32,
             )
-            xs = xs_ref[k // _Q_BLOCK]
+            xs = xs_ref[k // _Q_BLOCK] if scales is None else scales(k // _Q_BLOCK)
             part = part * jnp.concatenate([xs] * (part.shape[1] // 128), axis=1)
             acc = part if acc is None else acc + part
         return acc
 
-    def accumulate(acc1, coeff, w1_scale, w2, w2_scale):
+    def accumulate(acc1, coeff, w1_scale, w2, w2_scale, add=None):
         """Finish one expert from its first-matmul result acc1 [m, 2 width]
         (x scales applied): dequantize, SiLU(gate) * up weighted by coeff
         [m, 1], quantize per row per _Q_BLOCK columns, and add the second
-        matmul with w2 [width, h] into acc_ref."""
+        matmul with w2 [width, h] into acc_ref (add(n, chunk) adds output
+        columns [n, n + _N_CHUNK) elsewhere)."""
         width = acc1.shape[1] // 2  # the routed or the shared intermediate size
         acc1 = acc1 * w1_scale
         gate, up = acc1[:, :width], acc1[:, width:]
@@ -772,7 +1011,10 @@ def _kernel(
                 )
                 part = part * ms
                 acc2 = part if acc2 is None else acc2 + part
-            acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
+            if add is None:
+                acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
+            else:
+                add(n, acc2 * w2_scale[:, n : n + _N_CHUNK])
 
     # Prime the weight ring: start the weight transfers of the first
     # min(units, nb) ring units (active experts, or their blocks) into slots
@@ -788,18 +1030,22 @@ def _kernel(
                 for copy in transfers(jnp.int32(initial)):
                     copy.start()
 
+    if compact is not None:
+        routes_copied = _compact_routes(coeff_ref, tok_v, tok, tok_sem, m=m)
     if x_ready is not None:
         x_ready()
-    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
+    acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
     # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
     # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
     for k in range(0, h, _Q_BLOCK):
         x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
         xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
-        xq_ref[:, k : k + _Q_BLOCK] = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(
-            weight_dtype
-        )
+        scaled = x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)
+        xq_ref[:, k : k + _Q_BLOCK] = scaled.astype(weight_dtype)
         xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
+        if compact is not None:
+            for c in range(_Q_BLOCK // 128):
+                x3[k // 128 + c] = scaled[:, c * 128 : (c + 1) * 128]
 
     # Shared expert first; its weights were issued at entry with the routed primes.
     for copy in shared_copies:
@@ -811,9 +1057,34 @@ def _kernel(
         shared_w1_scale_vmem[...],
         shared_w2_vmem,
         shared_w2_scale_vmem[...],
+        None if compact is None else _lane_block_adder(acc_ref, 0, m),
     )
 
-    @pl.when(count > 0)
+    if compact is not None:
+        routes_copied()
+        _run_compact(
+            count,
+            units,
+            ids_ref,
+            acc_ref,
+            coeff_ref,
+            xs_ref,
+            w1_ring,
+            w2_ring,
+            w1_scale_ring,
+            w2_scale_ring,
+            (x3, xg, xg_s, cg, yg, tok),
+            transfers,
+            first_matmul,
+            accumulate,
+            m=m,
+            h=h,
+            nb=nb,
+            nblk=nblk,
+            rc=compact,
+            weight_dtype=weight_dtype,
+        )
+
     def run_routed():
         for copy in transfers(jnp.int32(0)):
             copy.wait()
@@ -846,6 +1117,9 @@ def _kernel(
 
         last = lax.fori_loop(0, units - 1, expert_body, first_matmul(w1_ring.at[0]))
         finish(units - 1, last)
+
+    if compact is None:
+        pl.when(count > 0)(run_routed)
 
     # Read here, not at entry: a prologue may fill rank_ref by DMA.
     me = rank_ref[0]
@@ -896,7 +1170,11 @@ def _kernel(
     # TP attention, all-reduce: all-to-all + local sum over column chunks (rank
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
-    acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+    if compact is None:
+        acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+    else:
+        for c in range(h // 128):
+            acc_bf16[:, c * 128 : (c + 1) * 128] = acc_ref[c].astype(acc_bf16.dtype)
     all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
     col = pl.multiple_of(me * chunk, chunk)
     gather = [
@@ -938,11 +1216,24 @@ def _unit_bytes(h, width, wt):
     return 3 * h * width * wt + (2 * width + h) * 4
 
 
-def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
+def _compact_bytes(m, h, rc):
+    """compact_scratch's VMEM (acc_ref's [h / 128, m, 128] replaces [m, h])."""
+    f32 = 4
+    c = -(-m // rc) * rc
+    return f32 * (
+        m * h  # x3
+        + 2 * c * h  # xg, yg
+        + (h // _Q_BLOCK) * c * 128  # xg_s
+        + c * 128  # cg
+        + (m + 8) * 128  # tok_v
+    )
+
+
+def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, rc=None):
     """Everything the call declares but the routed weight ring: the shared
-    expert and the token-proportional buffers."""
+    expert and the token-proportional buffers (with rc, compact mode's)."""
     f32, bf16 = 4, 2
-    shared = _unit_bytes(h, i_s, wt)
+    shared = _unit_bytes(h, i_s, wt) + (0 if rc is None else _compact_bytes(m, h, rc))
     rows = m * (
         h * bf16  # hidden
         + (experts + (-experts) % 128) * f32  # coeff
@@ -958,18 +1249,8 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
     return shared + rows
 
 
-def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None):
-    """(ib, nb) for `m` padded tokens: the block width (None for whole
-    experts) and the ring depth, chosen at trace time.
-
-    Whole experts, depth _weight_ring_depth, whenever three whole-expert slots
-    alone fit VMEM: the decision depends on the expert's size only, so small
-    experts (Qwen3.5, GLM-5.2 at TP) never switch mode with the token count.
-    Otherwise (or when i_block forces it) each expert streams in blocks of ib
-    intermediate columns, ib the first of _I_BLOCKS narrower than and dividing
-    i, the ring as deep as fits beside the token-side buffers (3 to
-    _NUM_BUFFERS units). No such width: whole experts.
-    """
+def _plan(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, rc):
+    """plan_weight_ring with compact mode's tile rows rc (None: dense)."""
     wt = jnp.dtype(weight_dtype).itemsize
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     if i_block is None:
@@ -987,12 +1268,60 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
             capacity
             - _VMEM_RESERVE
             - live
-            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt)
+            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt, rc)
         )
         return free // _unit_bytes(h, w, wt)
 
     ib = next((w for w in widths if fit(w) >= 3), widths[-1])
     return ib, max(3, min(_NUM_BUFFERS, fit(ib)))
+
+
+def compact_rows(
+    m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None, scatter_rows=False
+):
+    """Compact mode's tile rows for m padded tokens, or None for the dense
+    loop (see _kernel's compact). Compact mode needs the slots in one 128-lane
+    coeff row, the TP all-reduce output, room in SMEM for its route table, and
+    room in VMEM for its buffers that leaves the dense loop's weight ring as
+    it is."""
+    if m < _COMPACT_MIN_TOKENS or experts > 128 or scatter_rows:
+        return None
+    # The SMEM route table, [m + 8, 128] int32, beside the kernel's scalars.
+    if (m + 8) * 128 * 4 > pltpu.get_tpu_info().smem_capacity_bytes // 2:
+        return None
+    plan = _plan(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, _COMPACT_ROWS)
+    if plan != _plan(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, None):
+        return None
+    ib, nb = plan
+    wt = jnp.dtype(weight_dtype).itemsize
+    need = (
+        nb * _unit_bytes(h, i if ib is None else ib, wt)
+        + _token_side_bytes(m, h, i_s, experts, n_ranks, wt, _COMPACT_ROWS)
+        + _VMEM_RESERVE
+    )
+    if need > pltpu.get_tpu_info().vmem_capacity_bytes:
+        return None
+    return _COMPACT_ROWS
+
+
+def plan_weight_ring(
+    m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None, scatter_rows=False
+):
+    """(ib, nb) for `m` padded tokens: the block width (None for whole
+    experts) and the ring depth, chosen at trace time.
+
+    Whole experts, depth _weight_ring_depth, whenever three whole-expert slots
+    alone fit VMEM: the decision depends on the expert's size only, so small
+    experts (Qwen3.5, GLM-5.2 at TP) never switch mode with the token count.
+    Otherwise (or when i_block forces it) each expert streams in blocks of ib
+    intermediate columns, ib the first of _I_BLOCKS narrower than and dividing
+    i, the ring as deep as fits beside the token-side buffers (3 to
+    _NUM_BUFFERS units). No such width: whole experts.
+    """
+    rc = compact_rows(
+        m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, scatter_rows
+    )
+    return _plan(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, rc)
 
 
 def vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype):
@@ -1002,8 +1331,9 @@ def vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype):
     m = tokens + (-tokens) % 16
     wt = jnp.dtype(weight_dtype).itemsize
     ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype)
+    rc = compact_rows(m, h, i, i_s, experts, n_ranks, weight_dtype)
     return nb * _unit_bytes(h, i if ib is None else ib, wt) + _token_side_bytes(
-        m, h, i_s, experts, n_ranks, wt
+        m, h, i_s, experts, n_ranks, wt, rc
     )
 
 
@@ -1307,7 +1637,12 @@ def _launch(
     i_s = shared_hbm[2].shape[0]
     weight_dtype = w1.dtype
     # The token-side buffers hold one column / SMEM entry per slot.
-    ib, nb = plan_weight_ring(m, h, i, i_s, slots_total, n_ranks, weight_dtype, i_block)
+    ib, nb = plan_weight_ring(
+        m, h, i, i_s, slots_total, n_ranks, weight_dtype, i_block, rows is not None
+    )
+    compact = compact_rows(
+        m, h, i, i_s, slots_total, n_ranks, weight_dtype, i_block, rows is not None
+    )
     w = i if ib is None else ib  # ring slot width
     chunk = h // n_ranks
     if rows is None:
@@ -1333,8 +1668,22 @@ def _launch(
         rows=rows,
         ib=ib,
         swiglu_limit=swiglu_limit,
+        compact=compact,
         **body_kwargs,
     )
+    compact_scratch = []
+    if compact is not None:
+        c = -(-m // compact) * compact
+        compact_scratch = [
+            pltpu.VMEM((h // 128, m, 128), jnp.float32),
+            pltpu.VMEM((h // 128, c, 128), jnp.float32),
+            pltpu.VMEM((h // _Q_BLOCK, c, 128), jnp.float32),
+            pltpu.VMEM((c, 128), jnp.float32),
+            pltpu.VMEM((h // 128, c, 128), jnp.float32),
+            pltpu.VMEM((m + 8, 128), jnp.int32),
+            pltpu.SMEM((m + 8, 128), jnp.int32),
+            pltpu.SemaphoreType.DMA(()),
+        ]
     replica_scratch = []
     replica_operands = ()
     if replicas:
@@ -1363,7 +1712,9 @@ def _launch(
                 pltpu.VMEM((1, h), jnp.float32),
                 pltpu.VMEM((m, h), weight_dtype),
                 pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
-                pltpu.VMEM((m, h), jnp.float32),
+                pltpu.VMEM(
+                    (m, h) if compact is None else (h // 128, m, 128), jnp.float32
+                ),
                 pltpu.VMEM(acc_bf16_shape, wire),
                 pltpu.VMEM(recv_shape, wire),
                 pltpu.VMEM(red_shape, wire),
@@ -1374,6 +1725,7 @@ def _launch(
                 pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA((n_ranks,)),
                 pltpu.SemaphoreType.DMA(()),
+                *compact_scratch,
                 *replica_scratch,
                 *extra_scratch,
             ],
@@ -1391,7 +1743,8 @@ def _launch(
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{tag}-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{clamp}{f'-replicas_{replicas}' if replicas else ''}",
+        f"{clamp}{f'-replicas_{replicas}' if replicas else ''}"
+        f"{f'-compact_{compact}' if compact else ''}",
     )(
         *scalars,
         *inputs,

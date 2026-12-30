@@ -34,6 +34,9 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     replica_source_block,
     vmem_bytes,
 )
+from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode_kernel as kernel_module,
+)
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
 
 pytestmark = pytest.mark.multichip
@@ -254,15 +257,16 @@ def _fallback(
     )
 
 
-def _inputs(setup, m, ep, padded, seed, x_scale=1.0):
+def _inputs(setup, m, ep, padded, seed, x_scale=1.0, hot=False):
     """(run, ids): random routing for m tokens, replicated on every rank;
-    run(fn) gives each rank's output, [N, m, H]."""
+    run(fn) gives each rank's output, [N, m, H]. hot=True routes every token
+    to experts 0 .. TOPK - 1 (in random order)."""
     mesh, sh, rank, weights, shared_gate_weight = setup
     rng = np.random.default_rng(seed)
     x = (rng.normal(size=(m, H)) * x_scale).astype(np.float32)
     n_global = N * E if ep else E
     ids = np.stack(
-        [rng.choice(n_global, TOPK, replace=False) for _ in range(m)]
+        [rng.choice(TOPK if hot else n_global, TOPK, replace=False) for _ in range(m)]
     ).astype(np.int32)
     tw = rng.dirichlet(np.ones(TOPK), size=m).astype(np.float32)
     if padded:
@@ -377,6 +381,16 @@ def test_vmem_bound_matches_build_limits():
         assert plan_weight_ring(m, 4096, 1024, 128, 64, 8, F8)[0] is None
     assert plan_weight_ring(16, 6144, 2048, 128, 16, 16, F8) == (256, 6)
     assert vmem_bytes(256, 6144, 2048, 128, 16, 16, F8) <= have
+    # Compact mode only where its buffers leave the dense ring as it is:
+    # GLM-5.3-Flash EP8 (36 experts + 18 replica slots of i 2048) from 128
+    # tokens; not Qwen3.5 EP, nor GLM-5.2 EP16, at 256.
+    for m in (64, 128, 256):
+        assert plan_weight_ring(m, 4096, 2048, 256, 54, 8, F8) == (256, 6)
+        assert vmem_bytes(m, 4096, 2048, 256, 54, 8, F8) <= have
+    assert kernel_module.compact_rows(64, 4096, 2048, 256, 54, 8, F8) is None
+    assert kernel_module.compact_rows(256, 4096, 2048, 256, 54, 8, F8) == 32
+    assert kernel_module.compact_rows(256, 4096, 1024, 128, 64, 8, F8) is None
+    assert kernel_module.compact_rows(256, 6144, 2048, 128, 16, 16, F8) is None
 
 
 @pytest.mark.parametrize("m", [8, 32, 128])
@@ -601,3 +615,88 @@ def test_routed_matches_xla_routing(setup, m, blocked, replicas):
     assert _max_rel(got[0], ref[0]) < 1e-2
     unbiased = run(functools.partial(routed, drop_bias=True), x, scores, bias)
     assert _max_rel(unbiased[0], ref[0]) > 0.08
+
+
+@pytest.mark.parametrize("m", [128, 256])
+@pytest.mark.parametrize("hot", [False, True])
+@pytest.mark.parametrize("mode", ["blocked", "replicas", "whole", "routed"])
+def test_compact_rows_match_dense_bitwise(setup, monkeypatch, m, hot, mode):
+    """From _COMPACT_MIN_TOKENS rows on, each expert runs on its routed rows
+    only; every accumulator row receives the same additions in the same order
+    as in the dense loop, so the output is bit-identical to it. GLM-5.3's
+    layer (EP, clamp, routed scale) streamed in blocks ("blocked", with replica
+    slots "replicas"), as whole experts ("whole"), and routed in the kernel
+    with replica slots ("routed", up to its 128 rows). hot=True routes every
+    token to the same TOPK experts, so each takes every row, in several tiles.
+    The output also matches the decomposed layer, and a reference missing one
+    routed expert does not (must-fail control)."""
+    if mode == "routed" and m > 128:
+        pytest.skip("in-kernel routing takes at most 128 rows")
+    i_block = None if mode == "whole" else 128
+    slots = E + (REPLICAS if mode in ("replicas", "routed") else 0)
+    run, ids = _inputs(setup, m, ep=True, padded=True, seed=800 + m, hot=hot)
+    if mode == "routed":
+        fn = functools.partial(_routed_from_routes, ids=ids, i_block=i_block)
+    else:
+        fn = _replicated if mode == "replicas" else functools.partial(_fused, ep=True)
+        fn = functools.partial(fn, glm=True, i_block=i_block, swiglu_limit=CLAMP)
+    plan = (m, H, INTER, INTER_S, slots, N, F8, i_block)
+    assert kernel_module.compact_rows(*plan) is not None
+    got = run(fn)
+    monkeypatch.setattr(kernel_module, "_COMPACT_MIN_TOKENS", 1 << 30)
+    assert kernel_module.compact_rows(*plan) is None
+    dense = run(fn)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(got, dense)
+    if mode == "routed":
+        return  # its routes come from scores, not from ids: compared above
+    ref = run(functools.partial(_reference, ep=True, glm=True, swiglu_limit=CLAMP))
+    assert _max_rel(got[0], ref[0]) < 0.08
+    broken = run(
+        functools.partial(
+            _reference,
+            skip_expert=int(ids[0, 0]) % E,
+            ep=True,
+            glm=True,
+            swiglu_limit=CLAMP,
+        )
+    )
+    assert _max_rel(got[0], broken[0]) > 0.08
+
+
+def _routed_from_routes(rank, x, w1, w2, w1_scale, w2_scale, *rest, ids, i_block):
+    """fused_moe_decode_routed with replica slots, its scores making every
+    token pick `ids` (score 1 on the picked experts, else a small one)."""
+    *shared, _gate, _tw, _ti = rest
+    j = jnp.arange(REPLICAS)
+    source = replica_source_block(rank.reshape(()), j, N)
+    replicas = tuple(
+        jax.lax.all_gather(w[:REPLICAS], "d")[source, j]
+        for w in (w1, w2, w1_scale, w2_scale)
+    )
+    m = x.shape[0]
+    picked = (
+        jnp.zeros((m, N * E), jnp.float32)
+        .at[jnp.arange(m)[:, None], jnp.asarray(ids)]
+        .set(1.0)
+    )
+    scores = jax.nn.sigmoid(picked * 4.0 - 2.0 + 0.01 * jnp.arange(N * E) / (N * E))
+    return fused_moe_decode_routed(
+        rank.reshape(-1),
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        *shared,
+        scores,
+        None,
+        topk=TOPK,
+        renormalize=True,
+        n_ranks=N,
+        expert_start=rank.reshape(()) * E,
+        routed_scale=GLM_SCALE,
+        i_block=i_block,
+        swiglu_limit=CLAMP,
+        replica_weights=replicas,
+    )

@@ -140,6 +140,13 @@ arms only with TP attention (DP 1).
   order. The route weight zeroes the rows the expert does not own. At decode
   sizes this is cheaper than sorting, permuting and combining. Nothing
   intermediate goes to HBM.
+- **Compact rows.** From 128 padded tokens, when its buffers leave the weight
+  ring unchanged, each active expert runs on its routed rows only: a per-slot
+  table of routed tokens is built in the kernel, and each expert's hidden
+  states, route weights and accumulator rows are gathered into 32-row tiles
+  before its first unit and written back after its last. Each accumulator row
+  gets the same additions in the same order, so the output is bit-identical
+  to the all-rows loop. The kernel name ends in `-compact_32`.
 - **Active-expert compaction.** XLA builds a dense `[T, E]` route-weight table
   and an active mask. The kernel compacts the active expert ids into SMEM and
   visits only those.
