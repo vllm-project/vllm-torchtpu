@@ -497,8 +497,12 @@ def dequant_input_pack(
         x_scale_f32.reshape(batch_size, 1).astype(jnp.float32),
         (batch_size, num_lanes),
     )
-    if batch_size < tile_rows:
-        pad = tile_rows - batch_size
+    target_rows = max(
+        tile_rows,
+        pl.cdiv(batch_size, tpu_info.num_sublanes) * tpu_info.num_sublanes,
+    )
+    if batch_size < target_rows:
+        pad = target_rows - batch_size
         x_q_in = jnp.pad(x_q_in, ((0, pad), (0, 0)))
         x_s_2d = jnp.pad(x_s_2d, ((0, pad), (0, 0)))
 

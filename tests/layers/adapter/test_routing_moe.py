@@ -568,15 +568,16 @@ def test_op_body_matches_a_reference(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    ("batch_size", "dim_size"),
+    ("batch_size", "in_cols", "dim_size"),
     [
-        pytest.param(5, 256, id="batch_lt_tile_rows"),
-        pytest.param(13, 256, id="non_mult_tile_or_8"),
-        pytest.param(37, 512, id="multi_tile_non_mult_8_multi_block"),
+        pytest.param(5, 256, 256, id="batch_lt_tile_rows"),
+        pytest.param(13, 256, 256, id="non_mult_tile_or_8"),
+        pytest.param(37, 512, 512, id="multi_tile_non_mult_8_multi_block"),
+        pytest.param(13, 384, 256, id="wider_input_sliced_to_dim_size"),
     ],
 )
 def test_dequant_input_pack_matches_tokamax_input_pack(
-    two_devices, batch_size, dim_size
+    two_devices, batch_size, in_cols, dim_size
 ):
     """Pallas dequant_input_pack matches tokamax input_pack on bf16 input.
 
@@ -590,9 +591,22 @@ def test_dequant_input_pack_matches_tokamax_input_pack(
     amax = np.maximum(np.abs(x_raw).max(axis=1, keepdims=True), 1e-12)
     scale_np = (amax / float(jnp.finfo(jnp.float8_e4m3fn).max)).astype(np.float32)
     x_f8_np = np.asarray(x_raw / scale_np, jnp.float8_e4m3fn)
-    x_q = jax.device_put(
-        jax.lax.bitcast_convert_type(jnp.asarray(x_f8_np), jnp.uint8), dev
-    )
+    if in_cols > dim_size:
+        x_q_np = np.full(
+            (batch_size, in_cols),
+            np.asarray(
+                jax.lax.bitcast_convert_type(jnp.float8_e4m3fn(127.0), jnp.uint8)
+            ),
+            dtype=np.uint8,
+        )
+        x_q_np[:, :dim_size] = np.asarray(
+            jax.lax.bitcast_convert_type(jnp.asarray(x_f8_np), jnp.uint8)
+        )
+        x_q = jax.device_put(jnp.asarray(x_q_np), dev)
+    else:
+        x_q = jax.device_put(
+            jax.lax.bitcast_convert_type(jnp.asarray(x_f8_np), jnp.uint8), dev
+        )
     x_scale = jax.device_put(jnp.asarray(scale_np), dev)
     x_bf16_ref = jax.device_put(
         jnp.asarray(x_f8_np.astype(np.float32) * scale_np, jnp.bfloat16), dev
@@ -869,8 +883,149 @@ def test_build_op_and_dq_op_plumb_fast_metadata_and_sparse_flags():
 
 
 @pytest.mark.parametrize(
+    ("batch_size", "in_cols", "dim_size", "tile_rows", "want_rows"),
+    [
+        pytest.param(5, 256, 256, 16, 16, id="lt_tile_rows"),
+        pytest.param(13, 384, 256, 16, 16, id="wider_input_lt_tile"),
+        pytest.param(37, 256, 256, 16, 40, id="gt_tile_rows_non_mult_sublanes"),
+        pytest.param(40, 256, 256, 16, 40, id="gt_tile_rows_sublane_aligned"),
+    ],
+)
+def test_dequant_input_pack_pads_rows_and_slices_cols_in_bounds(
+    batch_size, in_cols, dim_size, tile_rows, want_rows
+):
+    """dequant_input_pack pads HBM inputs to cover every sublane-rounded DMA."""
+    real_pack = bridge.tk_modular.pack
+    tpu_info = tk_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
+    num_sublanes = tpu_info.num_sublanes
+    num_lanes = tpu_info.num_lanes
+    captured_inputs = []
+    captured_kernel_fn = []
+
+    def _fake_pl_kernel(fn, *, out_type, **_kw):
+        captured_kernel_fn.append(fn)
+
+        def _run(x_q_in, x_s_2d):
+            captured_inputs.append((x_q_in, x_s_2d))
+            return jnp.zeros(out_type.shape, out_type.dtype)
+
+        return _run
+
+    x_q = jnp.arange(batch_size * in_cols, dtype=jnp.int8).reshape(batch_size, in_cols)
+    x_s = jnp.ones((batch_size, 1), dtype=jnp.float32)
+    out_format = tk_out_format.ActivationFormat(dtype=jnp.bfloat16, quant=None)
+    orig_cfg_create = real_pack.config.InputPackConfig.create
+
+    def _cfg_with_tile_rows(*args, **kwargs):
+        cfg = orig_cfg_create(*args, **kwargs)
+        plan = SimpleNamespace(
+            tile_rows=tile_rows,
+            num_buffers=cfg.plan.num_buffers,
+            vmem_limit_bytes=cfg.plan.vmem_limit_bytes,
+        )
+        return SimpleNamespace(
+            spec=cfg.spec,
+            plan=plan,
+            tpu_info=tpu_info,
+            num_tiles=-(-batch_size // tile_rows),
+            num_active_buffers=min(cfg.plan.num_buffers, -(-batch_size // tile_rows)),
+            kernel_name=cfg.kernel_name,
+        )
+
+    with (
+        patch.object(
+            real_pack.extended_tpu_info, "get_extended_tpu_info", return_value=tpu_info
+        ),
+        patch.object(
+            real_pack.config.InputPackConfig, "create", side_effect=_cfg_with_tile_rows
+        ),
+        patch.object(routing_moe_kernels.pl, "kernel", side_effect=_fake_pl_kernel),
+    ):
+        routing_moe_kernels.dequant_input_pack(x_q, x_s, out_format, dim_size=dim_size)
+
+    (x_q_in, x_s_2d) = captured_inputs[0]
+    assert x_q_in.shape == (want_rows, in_cols)
+    assert x_s_2d.shape == (want_rows, num_lanes)
+    if batch_size == want_rows:
+        assert x_q_in is x_q
+    else:
+        assert np.all(np.asarray(x_q_in[batch_size:]) == 0)
+        assert np.all(np.asarray(x_s_2d[batch_size:]) == 0)
+
+    # Check copy_in DMA slices stay strictly within padded HBM bounds and slice
+    # trailing columns when in_cols != dim_size.
+    class _FakeIndexedRef:
+        def __init__(self, shape, idx):
+            self.shape = shape
+            self.idx = idx
+
+    class _FakeRef:
+        def __init__(self, shape):
+            self.shape = shape
+
+        @property
+        def at(self):
+            shape = self.shape
+
+            class _At:
+                def __getitem__(self, idx):
+                    return _FakeIndexedRef(shape, idx)
+
+            return _At()
+
+    copies = []
+
+    class _FakeCopy:
+        def start(self, **_kw):
+            return None
+
+        def wait(self):
+            return None
+
+    def _fake_async_copy(src, dst, _sem):
+        copies.append((src, dst))
+        return _FakeCopy()
+
+    cfg = captured_kernel_fn[0].keywords["cfg"]
+    in_q_ref = _FakeRef(x_q_in.shape)
+    in_s_ref = _FakeRef(x_s_2d.shape)
+    with (
+        patch.object(
+            routing_moe_kernels.pltpu, "make_async_copy", side_effect=_fake_async_copy
+        ),
+        patch.object(routing_moe_kernels.pl, "loop", lambda *_a: lambda f: None),
+    ):
+        captured_kernel_fn[0](
+            in_q_ref,
+            in_s_ref,
+            _FakeRef((batch_size,)),
+            q_scratch_ref=_FakeRef((cfg.plan.num_buffers, tile_rows, dim_size)),
+            scale_scratch_ref=_FakeRef((cfg.plan.num_buffers, tile_rows, num_lanes)),
+            out_scratch_ref=_FakeRef(
+                (cfg.plan.num_buffers, tile_rows, 1, 2, num_lanes)
+            ),
+            send_sem_ref=_FakeRef((cfg.plan.num_buffers,)),
+            recv_sem_ref=_FakeRef((cfg.plan.num_buffers,)),
+        )
+
+    assert len(copies) >= 2
+    for tile_idx in range(cfg.num_tiles):
+        start_row = tile_idx * tile_rows
+        rem = max(batch_size, tile_rows) - start_row
+        raw_rows = min(tile_rows, rem)
+        rounded_rows = -(-raw_rows // num_sublanes) * num_sublanes
+        assert start_row + rounded_rows <= want_rows
+    first_q_src = copies[0][0]
+    if in_cols != dim_size:
+        assert isinstance(first_q_src.idx, tuple)
+        assert first_q_src.idx[1].size == dim_size
+    else:
+        assert not isinstance(first_q_src.idx, tuple)
+
+
+@pytest.mark.parametrize(
     "case",
-    ["quantized_out_format", "non_bf16_dtype", "non_2d_input"],
+    ["quantized_out_format", "non_bf16_dtype", "non_2d_input", "wider_input"],
 )
 def test_dequant_input_pack_fallback_avoids_recursion(case):
     """Fallback under _tokamax_dequant_to_compact_ctx calls orig_pack."""
@@ -891,10 +1046,17 @@ def test_dequant_input_pack_fallback_avoids_recursion(case):
         layout_util=real_pack.layout_util,
     )
 
+    dim_size = 8
     if case == "non_2d_input":
         x_f8 = jnp.ones((2, 4, 8), dtype=jnp.float8_e4m3fn)
         x_scale = jnp.full((2, 4, 1), 2.0, dtype=jnp.float32)
         out_format = tk_out_format.ActivationFormat(dtype=jnp.bfloat16, quant=None)
+    elif case == "wider_input":
+        lead = jnp.ones((4, 8), dtype=jnp.float8_e4m3fn)
+        trail = jnp.full((4, 8), 16.0, dtype=jnp.float8_e4m3fn)
+        x_f8 = jnp.concatenate([lead, trail], axis=1)
+        x_scale = jnp.full((4, 1), 2.0, dtype=jnp.float32)
+        out_format = tk_out_format.ActivationFormat(dtype=jnp.float32, quant=None)
     else:
         x_f8 = jnp.ones((4, 8), dtype=jnp.float8_e4m3fn)
         x_scale = jnp.full((4, 1), 2.0, dtype=jnp.float32)
@@ -912,7 +1074,7 @@ def test_dequant_input_pack_fallback_avoids_recursion(case):
         patch.object(bridge.tk_modular, "pack", fake_orig_pack),
         patch.object(routing_moe_kernels.logger, "warning_once") as warn_mock,
         patch.object(routing_moe_kernels.logger, "info_once") as info_mock,
-        bridge._tokamax_dequant_to_compact_ctx(x_q, x_scale, dim_size=8),
+        bridge._tokamax_dequant_to_compact_ctx(x_q, x_scale, dim_size=dim_size),
     ):
         res = bridge.tk_modular.pack.input_pack(x_q, out_format, plan="p")
 
@@ -927,9 +1089,11 @@ def test_dequant_input_pack_fallback_avoids_recursion(case):
     assert res == ("fallback", passed_x)
     assert passed_x.dtype == jnp.bfloat16
     assert passed_fmt is out_format and passed_plan == "p"
+    expected_shape = (4, 8) if case == "wider_input" else x_f8.shape
+    assert passed_x.shape == expected_shape
     np.testing.assert_allclose(
         np.asarray(passed_x, np.float32),
-        np.full(x_f8.shape, 2.0, np.float32),
+        np.full(expected_shape, 2.0, np.float32),
         rtol=1e-2,
     )
 
