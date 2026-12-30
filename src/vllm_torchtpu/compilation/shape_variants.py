@@ -284,17 +284,15 @@ def symint_permutation(
     new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
     keys = [old_srcs[i] for i in old_ints]
     new_keys = [new_srcs[i] for i in new_ints]
-    if (
-        any(key is None for key in keys)
-        or any(key is None for key in new_keys)
-        or Counter(keys) != Counter(new_keys)
-    ):
+    if None in keys or None in new_keys or Counter(keys) != Counter(new_keys):
         return None
-    # Duplicate keys share the same (root_source, expr_str) and therefore the
-    # same runtime integer, so matching them in order preserves every arg.
+    # A key can repeat: a guard that equates two sizes (Qwen3.5's layer-0
+    # token check, or rotary) replaces one symbol by the other, and both
+    # placeholders then resolve to the same source and expression. Such
+    # placeholders carry the same value, so they pair up in order.
     new_by_key: dict[Any, list[int]] = {}
-    for i in new_ints:
-        new_by_key.setdefault(new_srcs[i], []).append(i)
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], []).append(n)
     perm = [0] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         perm[o] = n
@@ -347,9 +345,11 @@ def _symint_bucket_plan(
     old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
     if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
         return None
-    new_by_key = {new_srcs[i]: i for i in new_ints}
-    if len(new_by_key) != len(new_ints):
-        return None
+    # A key can repeat, as in symint_permutation. Such placeholders carry the
+    # same value, so any of them serves.
+    new_by_key: dict[Any, int] = {}
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], n)
     plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         plan[o] = (True, n)
@@ -483,7 +483,11 @@ class BucketExecutables:
                 return lambda *args: runnable(args[index])
             pick = operator.itemgetter(*picks)
             return lambda *args: runnable(*pick(args))
-        diff = f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
+        diff = (
+            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
+            if signature == new_signature
+            else f"{signature} vs {new_signature}"
+        )
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
             f"inputs differ ({diff}). The live graph may take more inputs "

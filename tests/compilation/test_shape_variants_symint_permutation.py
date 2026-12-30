@@ -171,7 +171,7 @@ def test_symint_bucket_plan_binds_plain_root_and_floordiv():
     assert plan == [(True, 0), (False, 16), (False, 4)]
 
 
-def test_symint_bucket_plan_refuses_duplicate_new_sources():
+def test_symint_bucket_plan_pairs_repeated_new_sources():
     import sympy
     from torch.utils._sympy.functions import FloorDiv
 
@@ -182,12 +182,11 @@ def test_symint_bucket_plan_refuses_duplicate_new_sources():
     dup_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
     dup_srcs = (None, ("input_ids", "root"), ("input_ids", "root"))
 
-    assert (
-        shape_variants._symint_bucket_plan(
-            (old_sig, old_srcs), (dup_sig, dup_srcs), size=16, old_exprs=old_exprs
-        )
-        is None
+    # Both new SymInts carry the root's value, so the first serves.
+    plan = shape_variants._symint_bucket_plan(
+        (old_sig, old_srcs), (dup_sig, dup_srcs), size=16, old_exprs=old_exprs
     )
+    assert plan == [(True, 0), (True, 1), (False, 4)]
 
 
 def test_two_symints_swapped_order_matches_by_source():
@@ -220,6 +219,57 @@ def test_two_symints_swapped_order_matches_by_source():
     assert adopted is not None
     x = torch.randn(4, 8)
     assert torch.equal(adopted(x, 7, 3), first(x, 3, 7))
+
+
+def test_symints_equated_by_a_guard_pair_up_in_order():
+    # As in Qwen3.5: a guard equated the input_ids and positions sizes, so
+    # both SymInt placeholders resolve to the input_ids source, and the two
+    # traces first use them at different points.
+    def graph(order: tuple[str, ...]) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        root = env.create_symbol(4, _size_source("input_ids"))
+        other = env.create_symbol(4, _size_source("positions"))
+        env._set_replacement(other, root, "guard equated the two sizes")
+        meta = {
+            "x": mode.from_tensor(torch.zeros(4, 8)),
+            "y": mode.from_tensor(torch.zeros(4, 8)),
+            "n": env.create_symintnode(root, hint=4),
+            "m": env.create_symintnode(other, hint=4),
+        }
+        g = fx.Graph()
+        nodes = {}
+        for name in order:
+            nodes[name] = g.placeholder(name)
+            nodes[name].meta["example_value"] = meta[name]
+        # x / n is not symmetric in its operands, so passing a SymInt where
+        # x belongs changes the result.
+        xn = g.call_function(torch.div, (nodes["x"], nodes["n"]))
+        ym = g.call_function(torch.mul, (nodes["y"], nodes["m"]))
+        g.output(g.call_function(torch.add, (xn, ym)))
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    def keys(g: fx.GraphModule) -> tuple[tuple, tuple]:
+        return shape_variants._signature(g), shape_variants._symint_sources(g)
+
+    first = graph(("x", "n", "y", "m"))
+    second = graph(("m", "x", "y", "n"))
+    # Tensors keep their order; the two SymInts pair up in order.
+    assert shape_variants.symint_permutation(keys(first), keys(second)) == [1, 0, 2, 3]
+    adopted = _handed(first, second)
+    assert adopted is not None
+    x, y = torch.randn(4, 8), torch.randn(4, 8)
+    assert torch.equal(adopted(5, x, y, 5), second(5, x, y, 5))
+
+
+def test_repeated_keys_with_different_counts_refuse():
+    # Same set of sources, different multiplicities: no pairing exists.
+    sig = (("torch.float32", (4, 8)), "SymInt", "SymInt", "SymInt")
+    a = ("L['input_ids'].size()[0]", "root")
+    b = ("L['positions'].size()[1]", "root")
+    old = (sig, (None, a, a, b))
+    new = (sig, (None, a, b, b))
+    assert shape_variants.symint_permutation(old, new) is None
 
 
 def test_dropping_unsourced_symint_refuses_even_with_bucket_size():

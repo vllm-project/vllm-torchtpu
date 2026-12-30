@@ -640,3 +640,75 @@ def test_update_on_device_matches_update():
 def test_mark_padding_on_device_without_state_is_a_noop():
     token_padding.set_padding_state(None)
     token_padding.mark_padding_on_device(1, 4)
+
+
+def _count_writes(monkeypatch, state):
+    writes = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src, **kwargs):
+        writes.append(src.clone())
+        return real_copy(src, **kwargs)
+
+    monkeypatch.setattr(state.local_padding_mask, "copy_", counting_copy)
+    return writes
+
+
+def test_update_writes_only_changed_padded_rows(monkeypatch):
+    """Only `update` writes the mask, so a repeat of the last padded row range
+    writes nothing, with every shared feature at its default."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    writes = _count_writes(monkeypatch, state)
+    state.update(3, 6)
+    state.update(3, 6)
+    state.update(1, 4)
+    state.update(3, 6)
+    assert len(writes) == 3
+    # No padded row: the same mask whatever the counts.
+    state.update(6, 6)
+    state.update(2, 2)
+    state.update(4, 3)
+    assert len(writes) == 4
+    state.update(3, 6)
+    assert len(writes) == 5
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 3 + [True] * 3 + [False] * 2
+    )
+
+
+def test_update_after_update_on_device_does_not_skip_stale_written_cache(monkeypatch):
+    """update_on_device clears _written so a subsequent update with the same
+    padded range still clears the draft mask instead of early-returning."""
+    state = TokenPaddingState.create(128, "cpu")
+    writes = _count_writes(monkeypatch, state)
+
+    state.update(128, 128)
+    assert len(writes) == 1
+    assert not state.get_local_padding_mask(128).any()
+
+    state.update_on_device(64, 128)
+    assert len(writes) == 2
+    assert state._written is None
+    assert not state.get_local_padding_mask(64).any()
+    assert state.get_local_padding_mask(128)[64:].all()
+
+    state.update(128, 128)
+    assert len(writes) == 3
+    assert not state.get_local_padding_mask(128).any()
+
+
+def test_mark_padding_describes_a_draft_forward():
+    """A drafter marks its own rows before it runs; the next target step's
+    mark replaces them."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    token_padding.set_padding_state(state)
+    try:
+        token_padding.mark_padding(5, 8)
+        assert state.get_local_padding_mask(8).tolist() == [False] * 5 + [True] * 3
+        token_padding.mark_padding(2, 6)
+        assert state.get_local_padding_mask(8).tolist() == (
+            [False] * 2 + [True] * 4 + [False] * 2
+        )
+    finally:
+        token_padding.set_padding_state(None)

@@ -41,6 +41,10 @@ class TokenPaddingState:
     _device_masks: dict[tuple[int, int], torch.Tensor] = field(
         default_factory=dict, repr=False, compare=False
     )
+    # The padded row range last written (None: not written yet): only
+    # `update` writes the mask, so a repeat of that range writes nothing.
+    # `update_on_device` clears this so the next `update` does not skip.
+    _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(
@@ -71,6 +75,12 @@ class TokenPaddingState:
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask without blocking the stream."""
+        padded_rows = (local_valid_tokens, local_padded_tokens)
+        if local_valid_tokens >= local_padded_tokens:
+            padded_rows = (0, 0)
+        if self._written == padded_rows:
+            return
+        self._written = padded_rows
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         if self.retain_host is not None:
@@ -89,6 +99,7 @@ class TokenPaddingState:
             mask = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
             mask[local_valid_tokens:local_padded_tokens] = True
             cached = self._device_masks[key] = mask.to(self.local_padding_mask.device)
+        self._written = None
         self.local_padding_mask.copy_(cached)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
