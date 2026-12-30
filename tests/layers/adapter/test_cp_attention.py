@@ -782,3 +782,15 @@ def test_dcp_gray_packed_a2a_routing_and_fallbacks(
         layer, torch.ones(16, 8, 128), k_small, k_small, torch.empty(1), metadata
     )
     assert routes[-1] == ("ag_rs", gray_group, layer.dcp_gray_rank)
+
+
+def test_fake_dcp_q4d_output_shape_and_fp8_u8_dtype():
+    kv_cache = torch.empty((2, 4, 8), dtype=torch.bfloat16)
+    for q_dtype in (torch.bfloat16, torch.uint8):
+        query = torch.empty((2, 4, 2, 16), dtype=q_dtype)
+        new_kv, out, lse = cp_attention._fake_dcp_q4d(kv_cache, query)
+        assert new_kv.shape == kv_cache.shape
+        assert out.shape == (4, 4, 16)
+        assert lse.shape == (4, 4)
+        assert out.dtype == torch.bfloat16
+        assert lse.dtype == torch.bfloat16

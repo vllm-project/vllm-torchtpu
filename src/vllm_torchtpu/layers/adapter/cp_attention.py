@@ -171,8 +171,10 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
 def _fake_dcp_q4d(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
     dcp_sz, m_tok, h_loc, d_head = query.shape
     out_shape = (m_tok, dcp_sz * h_loc, d_head)
-    out = torch.empty(out_shape, dtype=query.dtype, device=query.device)
-    lse = torch.empty(m_tok, dcp_sz * h_loc, dtype=query.dtype, device=query.device)
+    # Direct FP8 queries arrive as uint8 bytes; the kernel outputs bf16.
+    out_dtype = torch.bfloat16 if query.dtype == torch.uint8 else query.dtype
+    out = torch.empty(out_shape, dtype=out_dtype, device=query.device)
+    lse = torch.empty(m_tok, dcp_sz * h_loc, dtype=out_dtype, device=query.device)
     return torch.empty_like(kv_cache), out, lse
 
 
