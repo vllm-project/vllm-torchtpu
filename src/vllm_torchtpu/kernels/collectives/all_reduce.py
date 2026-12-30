@@ -124,7 +124,7 @@ def _cost_estimate(x: jax.Array, n: int, *, oneshot: bool) -> pl.CostEstimate:
     return estimate(
         flops=(n - 1) * summed,
         bytes_accessed=(reads + 1) * nbytes(x),  # and the output
-        remote_bytes=sends * nbytes(x),
+        remote_bytes_transferred=sends * nbytes(x),
     )
 
 
@@ -362,7 +362,7 @@ def produce_all_reduce_shard(
             flops=cost_estimate.flops + reduced.flops,
             transcendentals=cost_estimate.transcendentals,
             bytes_accessed=cost_estimate.bytes_accessed + nbytes(out),
-            remote_bytes=reduced.remote_bytes_transferred,
+            remote_bytes_transferred=reduced.remote_bytes_transferred,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -903,7 +903,7 @@ def _ring_rows_call(
         cost_estimate=estimate(
             flops=(n - 1) * whole.size / n if phase == "scatter" else 0,
             bytes_accessed=sum(map(nbytes, inputs)) + sum(map(nbytes, out_shape)),
-            remote_bytes=remote_bytes,
+            remote_bytes_transferred=remote_bytes,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -1115,7 +1115,7 @@ def produce_reduce_scatter_ring_shard(
             flops=cost_estimate.flops + (n - 1) * rows * cols / n,
             transcendentals=cost_estimate.transcendentals,
             bytes_accessed=cost_estimate.bytes_accessed + nbytes(out) // n,
-            remote_bytes=(n - 1) * nbytes(out) / n,
+            remote_bytes_transferred=(n - 1) * nbytes(out) / n,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
