@@ -42,6 +42,7 @@ from ..common.mhc import (
     pack_mix_weights,
     post,
 )
+from . import csa2_adapter
 from .attention import (
     DeepseekV41Attention,
     _cache_slots,
@@ -154,6 +155,8 @@ class DSparkDeepseekV41Model(nn.Module):
         self.hc_eps = config.hc_eps
         self.rms_norm_eps = config.rms_norm_eps
         self.num_hidden_layers = config.num_hidden_layers
+        # Resolved from the checkpoint's spelling by `normalize_draft_config`.
+        self.mask_token_id = getattr(config, "dflash_config", {}).get("mask_token_id")
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
@@ -223,9 +226,13 @@ class DSparkDeepseekV41Model(nn.Module):
                 raise ValueError("CSA2 supports DSpark blocks of at most 64 queries")
             layer.attn.non_causal_multi_token_decode = True
             layer.attn.dspark_block_size = int(dspark_block_size)
-            # The draft step has TensorCore work (main_proj) to hide the
-            # SparseCore row fetch behind.
+            # Large draft batches have TensorCore work to hide the SparseCore
+            # row fetch behind (`ROPE_ROWS_SPARSE_CORE_MIN`).
             layer.attn.rope_rows_on_sparse_core = True
+            # The draft program's only SparseCore work at decode buckets is
+            # its three SWA publishes: on the TensorCore it pays no SparseCore
+            # program start and drain.
+            layer.attn.small_swa_publish_on_tensorcore = True
             mark_dspark_draft_moe(layer.ffn.experts)
 
         compact_rope_caches(
@@ -262,6 +269,26 @@ class DSparkDeepseekV41Model(nn.Module):
         assert self.embed_tokens is not None
         return self.embed_tokens(input_ids)
 
+    def _embed_draft_rows(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """``embed_input_ids`` of draft blocks, all but one row of each the
+        mask token.
+
+        A gather that reads one HBM row 128 times queues on that row's
+        channels (160 rows: 18.3 us, where 128 distinct rows take 5.4), so the
+        mask row is read once and the masked rows fetch distinct ids.
+        """
+        if self.mask_token_id is None:
+            return self.embed_input_ids(input_ids)
+        masked = input_ids == self.mask_token_id
+        distinct = torch.arange(
+            input_ids.shape[0], dtype=input_ids.dtype, device=input_ids.device
+        )
+        rows = self.embed_input_ids(torch.where(masked, distinct, input_ids))
+        mask_row = self.embed_input_ids(
+            torch.full_like(input_ids[:1], self.mask_token_id)
+        )
+        return torch.where(masked.unsqueeze(1), mask_row, rows)
+
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         """main_x = main_norm(main_proj(concat of target aux hidden states))."""
         return self.main_norm(self.main_proj(aux_hidden_states))
@@ -286,12 +313,17 @@ class DSparkDeepseekV41Model(nn.Module):
             main_x = self.combine_hidden_states(target_hidden_states)
         else:
             main_x = target_hidden_states
-        for i, layer in enumerate(cast(Iterable[DeepseekV41DecoderLayer], self.layers)):
-            attn = layer.attn
-            layer_md = None if metadata is None else metadata[i]
-            _insert_context_kv(
-                attn, _context_kv(attn, main_x, positions), positions, layer_md
-            )
+        # Draft layers share positions and block tables: compute their RoPE
+        # rows and cache slots once, as a target stage does.
+        with stage_attention_cache_scope():
+            for i, layer in enumerate(
+                cast(Iterable[DeepseekV41DecoderLayer], self.layers)
+            ):
+                attn = layer.attn
+                layer_md = None if metadata is None else metadata[i]
+                _insert_context_kv(
+                    attn, _context_kv(attn, main_x, positions), positions, layer_md
+                )
         return main_x
 
     def forward(
@@ -301,7 +333,7 @@ class DSparkDeepseekV41Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
+            inputs_embeds = self._embed_draft_rows(input_ids)
         hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
 
         residual = post_mix = res_mix = pre_mix = None
@@ -357,6 +389,8 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         # The target's vocab-parallel heads (`prepare_tpu_draft_sampler`).
         self._vocab_parallel = None
+        self._gumbel_drafts = None
+        self._logits_head_paired = False
 
     # --- Hooks consumed by DFlashProposer / DSparkProposer -----------------
 
@@ -407,16 +441,28 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         from vllm_torchtpu.kernels.markov_sampling import slot_rows
 
         from . import vocab_parallel
-        from .dspark_sampling import initialize_logits_head, initialize_samples
+        from .dspark_sampling import (
+            initialize_gumbel_drafts,
+            initialize_logits_head,
+            initialize_samples,
+        )
 
         self._decode_samples = None
         self._decode_logits = None
+        self._gumbel_drafts = None
         self._vocab_parallel = None
         self._slot_rows = slot_rows
         self._pallas_logits_shape = is_supported_shape
         if not (tp_size == 1 and sample_from_anchor and block_size == 5):
             return None
         assert self.lm_head is not None
+        markov = self.model.markov_head
+        markov_fits = all(
+            head.weight.shape == (129280, 256) and head.weight.dtype == torch.bfloat16
+            for head in (markov.markov_w1, markov.markov_w2)
+        )
+        if markov_fits:
+            self._gumbel_drafts = initialize_gumbel_drafts()
         if vocab_parallel_head.is_vocab_parallel(self.lm_head):
             if envs.TPU_DEEPSEEK_V41_DRAFT_VP_PICKS:
                 return self._prepare_vocab_parallel_picks(block_size)
@@ -431,14 +477,10 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             )
             return None
         weight = cast(torch.Tensor, self.lm_head.weight)
-        markov = self.model.markov_head
         if not (
-            weight.shape == (129280, 5120)
+            markov_fits
+            and weight.shape == (129280, 5120)
             and weight.dtype == torch.bfloat16
-            and markov.markov_w2.weight.shape == (129280, 256)
-            and markov.markov_w2.weight.dtype == torch.bfloat16
-            and markov.markov_w1.weight.shape == (129280, 256)
-            and markov.markov_w1.weight.dtype == torch.bfloat16
         ):
             return None
         self._decode_samples = initialize_samples()
@@ -552,6 +594,37 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         )
         return tokens if slot_reqs == num_reqs else tokens[:num_reqs]
 
+    def gumbel_drafts(
+        self,
+        logits: torch.Tensor,
+        anchors: torch.Tensor,
+        temperatures: torch.Tensor,
+        q_temperatures: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The proposer's sampled drafts of slot-major base ``logits`` in one
+        kernel (`dspark_sampling.gumbel_drafts`): the int32 drafts, their bf16
+        q rows, their log q and the next Gumbel state; None for a shape it
+        does not take."""
+        from vllm_torchtpu.kernels.markov_sampling import GUMBEL_ROWS
+
+        if (
+            self._gumbel_drafts is None
+            or anchors.shape[0] not in GUMBEL_ROWS
+            or logits.dtype != torch.bfloat16
+        ):
+            return None
+        markov = self.model.markov_head
+        return self._gumbel_drafts(
+            logits,
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            anchors.to(torch.int32),
+            temperatures,
+            q_temperatures,
+            state,
+        )
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
         assert self.lm_head is not None
@@ -560,8 +633,19 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
                 self.lm_head, self.model.norm(hidden_states)
             )
         if fp8_head.is_fp8(self.lm_head):
-            return fp8_head.logits(self.lm_head, self.model.norm(hidden_states))
+            return fp8_head.logits(
+                self.lm_head,
+                self.model.norm(hidden_states),
+                paired=self._logits_head_paired,
+            )
         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+
+    def pair_logits_head(self) -> None:
+        """TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: split the draft logits'
+        LM head with the chip-mate, which runs every draft forward at the same
+        shape (the draft's MoE collectives already need that)."""
+        fp8_head.pair(self.lm_head, csa2_adapter.chip_pair_ids())
+        self._logits_head_paired = True
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)

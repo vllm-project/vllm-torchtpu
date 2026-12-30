@@ -11,9 +11,9 @@ block id each time a request crosses a block boundary in some group.
 `BlockTableDeltaStager` keeps the last uploaded packed buffer on device, plus a
 host mirror of its contents, for each staging layout. On the next walk with the
 same layout it diffs only the rows that may have changed against the mirror.
-It uploads the changed `(flat_index, value)` pairs as one fixed-size
-`int32[2, DELTA_CAPACITY]` tensor and scatters them into the device copy.
-A walk with no changes uploads nothing. A walk with more changes than
+It uploads the changed `(index, value)` pairs as one fixed-size
+`int32[tables, 2, DELTA_CAPACITY]` tensor and scatters them into the device
+copy. A walk with no changes uploads nothing. A walk with more changes than
 `DELTA_CAPACITY`, or with a new layout, falls back to the full upload.
 
 Rows that may have changed are found through per-row version counters. They
@@ -24,11 +24,13 @@ only writers of the host table: no `vllm_torchtpu` code writes it directly.
 `TPU_VERIFY_INCREMENTAL_BLOCK_TABLE=1` rechecks the whole table every step.
 
 The device tensor is only ever read by `_staged_walk_products_compiled`, whose
-outputs are fresh buffers, so reusing it across steps is safe. The scatter
-program is functional (clone + index_put), so the previous buffer is never
-written in place. Those outputs are only read too, so a walk that gets back
-the same device copy reuses the last walk's outputs instead of rerunning the
-program (`cached_products`).
+outputs are fresh buffers, so reusing it across steps is safe. Those outputs
+are only read too, so the next walk hands them out again (`cached_products`),
+and a delta goes into them rather than into the packed buffer they were split
+from: every pass over these tables moves tens of MB (DeepSeek-V4.1 decode at
+48 requests: 19.7 MB, 13-16 us), and scattering into the tables takes one
+where a scatter into the buffer and a new split took three. The scatter
+program is functional, so no table is written in place.
 """
 
 from __future__ import annotations
@@ -169,16 +171,20 @@ def ensure_tracked(block_table: Any) -> int:
 
 
 def _apply_block_table_delta(
-    staged: torch.Tensor, update: torch.Tensor
-) -> torch.Tensor:
-    """`staged` with `staged[update[0]] = update[1]`, as a new tensor.
+    update: torch.Tensor, *tables: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """Each table with `table[update[i, 0]] = update[i, 1]`, as new tensors.
 
-    Padding slots repeat a real `(index, value)` pair, so duplicate indices
-    always carry identical values and the scatter result is order-independent.
+    Padding slots rewrite the table's first entry with the value it holds
+    after the update, so duplicate indices always carry identical values and
+    the scatter result is order-independent.
     """
-    out = staged.clone()
-    out[update[0].to(torch.int64)] = update[1]
-    return out
+    return tuple(
+        table.index_put((index.to(torch.int64),), value)
+        for table, (index, value) in zip(
+            tables, (pairs.unbind() for pairs in update.unbind()), strict=True
+        )
+    )
 
 
 _apply_block_table_delta_compiled = DirectCompiled(
@@ -186,10 +192,32 @@ _apply_block_table_delta_compiled = DirectCompiled(
 )
 
 
-def apply_block_table_delta(staged: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
-    if staged.device.type == "tpu":
-        return _apply_block_table_delta_compiled(staged, update)
-    return _apply_block_table_delta(staged, update)
+def apply_block_table_delta(
+    update: torch.Tensor, *tables: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    if tables[0].device.type == "tpu":
+        return _apply_block_table_delta_compiled(update, *tables)
+    return _apply_block_table_delta(update, *tables)
+
+
+def _pack_update(
+    index: np.ndarray, value: np.ndarray, starts: np.ndarray, mirror: np.ndarray
+) -> np.ndarray:
+    """`_apply_block_table_delta`'s `[tables, 2, capacity]` update for changed
+    entries of the packed buffer, whose table i begins at `starts[i]`.
+    `mirror` already holds the new values."""
+    owner = np.searchsorted(starts, index, side="right") - 1
+    order = np.argsort(owner, kind="stable")
+    owner = owner[order]
+    counts = np.bincount(owner, minlength=starts.size)
+    slot = np.arange(owner.size) - (np.cumsum(counts) - counts)[owner]
+    update = np.zeros(
+        (starts.size, 2, _delta_capacity(int(counts.max()))), dtype=np.int32
+    )
+    update[:, 1] = mirror[starts][:, None]
+    update[owner, 0, slot] = index[order] - starts[owner]
+    update[owner, 1, slot] = value[order]
+    return update
 
 
 @dataclass
@@ -209,10 +237,13 @@ class _EntryState:
 
 @dataclass
 class _Layout:
+    # The packed buffer. Deltas stop updating it once `products` holds its
+    # tables; from then on it only identifies them (`cached_products`).
     dev: torch.Tensor
-    mirror: np.ndarray  # int32, equal to `dev` element for element
+    # int32, equal to the packed `products`, or without them to `dev`.
+    mirror: np.ndarray
     entries: list[_EntryState]
-    # (source buffer, split geometry, outputs) of the last products program.
+    # (source buffer, split geometry, tables) of a table-only products program.
     products: tuple[torch.Tensor, tuple, tuple[torch.Tensor, ...]] | None = None
 
 
@@ -221,7 +252,7 @@ class BlockTableDeltaStager:
 
     def __init__(self) -> None:
         self._layouts: OrderedDict[tuple, _Layout] = OrderedDict()
-        self._zero_update: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._zero_update: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self.num_full = 0
         self.num_delta = 0
         self.num_reuse = 0
@@ -374,16 +405,15 @@ class BlockTableDeltaStager:
         runs.append((np.array(idx, dtype=np.int64), np.array(vals, dtype=np.int64)))
         count += len(idx)
         if count:
-            update = np.empty((2, _delta_capacity(count)), dtype=np.int32)
-            np.concatenate(
-                [i for i, _ in runs], out=update[0, :count], casting="unsafe"
-            )
-            np.concatenate(
-                [v for _, v in runs], out=update[1, :count], casting="unsafe"
-            )
-            update[:, count:] = update[:, :1]
-            update_dev = upload(torch.from_numpy(update))
-            layout.dev = apply_block_table_delta(layout.dev, update_dev)
+            index, value = (np.concatenate(side) for side in zip(*runs, strict=True))
+            source, geom, tables = layout.products or (None, ((0,),), (layout.dev,))
+            starts = np.array([start for start, *_ in geom], dtype=np.int64)
+            update = _pack_update(index, value, starts, layout.mirror)
+            tables = apply_block_table_delta(upload(torch.from_numpy(update)), *tables)
+            if source is None:
+                (layout.dev,) = tables
+            else:
+                layout.products = (source, geom, tables)
             self.num_delta += 1
         else:
             self.num_reuse += 1
@@ -431,7 +461,8 @@ class BlockTableDeltaStager:
     def cached_products(
         self, key: tuple, staged_dev: torch.Tensor, geom: tuple
     ) -> tuple[torch.Tensor, ...] | None:
-        """The products program's outputs for `staged_dev`, if already run."""
+        """The tables split from `staged_dev`, with every delta since, if the
+        products program has run."""
         layout = self._layouts.get(key)
         if layout is None or layout.products is None:
             return None
@@ -447,23 +478,25 @@ class BlockTableDeltaStager:
         geom: tuple,
         outputs: tuple[torch.Tensor, ...],
     ) -> None:
-        """Remember the products program's outputs for the current device copy."""
+        """Remember the current device copy's tables; deltas now go to them."""
         layout = self._layouts.get(key)
         if layout is not None and layout.dev is staged_dev:
             layout.products = (staged_dev, geom, outputs)
 
-    def warm(self, staged_dev: torch.Tensor) -> None:
-        """Compile the scatter for this layout during dummy runs (no-op update)."""
-        device = staged_dev.device
+    def warm(self, *tables: torch.Tensor) -> None:
+        """Compile the scatter into these tables during dummy runs, whose
+        tables are all zeros (no-op update)."""
+        device = tables[0].device
         sizes = (
             DELTA_BUCKETS if envs.TPU_BLOCK_TABLE_DELTA_BUCKETS else (DELTA_CAPACITY,)
         )
         for size in sizes:
-            zero = self._zero_update.get((device, size))
+            key = (device, len(tables), size)
+            zero = self._zero_update.get(key)
             if zero is None:
-                zero = torch.zeros((2, size), dtype=torch.int32).to(device)
-                self._zero_update[(device, size)] = zero
-            apply_block_table_delta(staged_dev, zero)
+                zero = torch.zeros((len(tables), 2, size), dtype=torch.int32).to(device)
+                self._zero_update[key] = zero
+            apply_block_table_delta(zero, *tables)
 
     def verify(self, key: tuple, expected_flat: torch.Tensor) -> None:
         """Raise unless the mirror and the device copy equal `expected_flat`."""
@@ -475,7 +508,8 @@ class BlockTableDeltaStager:
                 f"incremental block table mirror diverged at {bad.size} entries "
                 f"(first {bad[:8].tolist()})"
             )
-        device_copy = layout.dev.cpu().numpy()
+        tables = (layout.dev,) if layout.products is None else layout.products[2]
+        device_copy = np.concatenate([t.cpu().numpy().reshape(-1) for t in tables])
         if not np.array_equal(device_copy, expected):
             bad = np.flatnonzero(device_copy != expected)
             raise RuntimeError(

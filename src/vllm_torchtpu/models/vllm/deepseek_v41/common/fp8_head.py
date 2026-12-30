@@ -13,12 +13,20 @@ MXU would bind first from ~180 rows. Not bit-exact: the logits change.
 import functools
 from typing import Any, cast
 
+import jax
 import torch
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.kernels.logits_head import logits_head_fp8
+from vllm_torchtpu.kernels.logits_head import (
+    PAIR_MAX_ROWS,
+    logits_head_fp8,
+    logits_head_fp8_pair,
+)
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.deepseek_v41.common.engram_columns import (
+    ep_mesh_and_chip_groups,
+)
 from vllm_torchtpu.models.vllm.deepseek_v41.common.vocab_parallel_head import (
     _logits_processor_reason,
 )
@@ -62,6 +70,59 @@ def _op():
     return op
 
 
+def _pair_logits(
+    hidden: jax.Array, weight: jax.Array, scale: jax.Array, ids: jax.Array
+) -> jax.Array:
+    # Every rank scores the same row count, so both cores of a chip take the
+    # same branch.
+    if hidden.shape[0] <= PAIR_MAX_ROWS:
+        return logits_head_fp8_pair(hidden, weight, scale, ids)
+    return logits_head_fp8(hidden, weight, scale)
+
+
+@functools.cache
+def _pair_op():
+    mesh, _ = ep_mesh_and_chip_groups()
+    rows = P(mesh.axis_names[0], None)
+    specs = (rows,) * 4
+
+    # jax_op reads the annotations.
+    def head(
+        hidden: jax.Array, weight: jax.Array, scale: jax.Array, ids: jax.Array
+    ) -> jax.Array:
+        return jax.shard_map(
+            _pair_logits, mesh=mesh, in_specs=specs, out_specs=rows, check_vma=False
+        )(hidden, weight, scale, ids)
+
+    op = pallas.jax_op(
+        "pallas::logits_head_fp8_pair",
+        head,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=rows,
+    )
+    op.register_fake(
+        lambda hidden, weight, scale, ids: hidden.new_empty(
+            (hidden.shape[0], weight.shape[0]), dtype=torch.bfloat16
+        )
+    )
+    return op
+
+
+def pair(lm_head: torch.nn.Module, ids: tuple[int, int]) -> None:
+    """Let ``logits(..., paired=True)`` split the head's weight with the
+    chip-mate (``logits_head_fp8_pair``); ``ids`` is the rank's
+    ``csa2_adapter.chip_pair_ids``. Outside a trace: it builds the EP mesh."""
+    if not is_fp8(lm_head):
+        raise ValueError(
+            "An LM head split over a chip's cores needs TPU_DEEPSEEK_V41_FP8_LM_HEAD=1"
+        )
+    lm_head.fp8_pair_ids = torch.tensor(
+        [ids], dtype=torch.int32, device=lm_head.weight.device
+    )
+    lm_head.fp8_pair_op = _pair_op()
+
+
 def apply(lm_head: torch.nn.Module, logits_processor) -> None:
     """Replace the whole BF16 head with its FP8 form and attach the op."""
     reason = _logits_processor_reason(lm_head, logits_processor)
@@ -82,6 +143,14 @@ def is_fp8(lm_head: torch.nn.Module | None) -> bool:
     return getattr(lm_head, "fp8_op", None) is not None
 
 
-def logits(lm_head: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
-    """[T, D] rows -> [T, V] BF16 logits."""
+def logits(
+    lm_head: torch.nn.Module, hidden: torch.Tensor, *, paired: bool = False
+) -> torch.Tensor:
+    """[T, D] rows -> [T, V] BF16 logits. ``paired``: every EP rank makes this
+    call, with the same T, in a program its chip-mate runs too (``pair``);
+    same logits."""
+    if paired:
+        return lm_head.fp8_pair_op(
+            hidden, lm_head.weight, lm_head.fp8_scale, lm_head.fp8_pair_ids
+        )
     return lm_head.fp8_op(hidden, lm_head.weight, lm_head.fp8_scale)

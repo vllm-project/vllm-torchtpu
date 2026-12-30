@@ -31,6 +31,7 @@ from collections.abc import Iterator
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import envs
@@ -73,7 +74,6 @@ class DSparkProposer(DFlashProposer):
         self._q_log_every = int(os.environ.get("TPU_DSPARK_SAMPLED_DRAFT_LOG", "0"))
         self._q_calls = 0
         if self.sampled_draft:
-            self._dflash_forward_and_sample = self._sampled_forward_and_sample
             # The Gumbel draws' generator state (uniform_draws), on a stream
             # of its own: the verify draws from initial_state(seed), and
             # sharing it would tie each draft to its own accept test.
@@ -240,12 +240,31 @@ class DSparkProposer(DFlashProposer):
         self._finish_q_cache()
         return result
 
-    def _sampled_forward_and_sample(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        block_size: int,
+    def _forward_row_buckets(self, padded_len: int) -> list[int]:
+        """A request bucket overshoots most steps' query blocks (17 requests
+        run as 32): the sampled forward also takes the row counts of
+        ``TPU_DSPARK_DRAFT_ROWS`` that only this request bucket can need."""
+        if not self.sampled_draft:
+            return [padded_len]
+        below = max(
+            (n for n in self._draft_token_paddings() if n < padded_len), default=0
+        )
+        return sorted(
+            {n for n in envs.TPU_DSPARK_DRAFT_ROWS if below < n < padded_len}
+            | {padded_len}
+        )
+
+    def _run_draft(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, rows: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.sampled_draft:
+            return self._sampled_forward_and_sample(input_ids, positions, rows)
+        return super()._run_draft(input_ids, positions, rows)
+
+    def _sampled_forward_and_sample(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        block_size = self.block_size
         chunk, self._cur_chunk = self._cur_chunk, None
         padded_num_reqs = input_ids.shape[0] // block_size
         temps_cpu = torch.zeros(padded_num_reqs, dtype=torch.float32)
@@ -264,6 +283,7 @@ class DSparkProposer(DFlashProposer):
             self._sampled_forward_compiled(
                 input_ids,
                 positions,
+                rows,
                 block_size,
                 temps,
                 self._gumbel_state,
@@ -282,6 +302,7 @@ class DSparkProposer(DFlashProposer):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
+        rows: int,
         block_size: int,
         temps: torch.Tensor,
         gumbel_state: torch.Tensor,
@@ -294,7 +315,8 @@ class DSparkProposer(DFlashProposer):
         tuple[torch.Tensor, torch.Tensor] | None,
         torch.Tensor,
     ]:
-        """Backbone forward + sequential Markov sampling from q, in-graph.
+        """Backbone forward of the first ``rows`` rows + sequential Markov
+        sampling from q, in-graph.
 
         x_k = argmax(q_k + T * G_k), q_k = base_k + markov(x_{k-1}), which is
         a draw from softmax(q_k / T) (T = 0 rows: argmax, the greedy draft).
@@ -311,8 +333,16 @@ class DSparkProposer(DFlashProposer):
         call.
         """
         assert self.draft_model is not None
-        hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
-        padded_num_reqs = hidden.shape[0] // block_size
+        padded_len = input_ids.shape[0]
+        hidden = self.draft_model.model(
+            input_ids=input_ids[:rows], positions=positions[:rows]
+        )
+        # Rows past `rows` belong to padding requests, whose drafts nobody
+        # reads. The draws below keep the request bucket's shapes, so the same
+        # noise falls on the same draft at every row count.
+        if rows < padded_len:
+            hidden = F.pad(hidden, (0, 0, 0, padded_len - rows))
+        padded_num_reqs = padded_len // block_size
         # Position-major rows (k * padded_num_reqs + request) from the head
         # on: permuting the [rows, D] hidden costs D-wide rows, while any
         # [rows, vocab] tensor in request-major order would need a vocab-wide
@@ -324,20 +354,34 @@ class DSparkProposer(DFlashProposer):
             .reshape(padded_num_reqs * block_size, -1)
         )
         logits = self.draft_model.compute_draft_logits(valid_hidden)
+        ids_3d = input_ids[: padded_num_reqs * block_size].view(
+            padded_num_reqs, block_size
+        )
+        prev = ids_3d[:, 0]
+        scale = temps + rejection_sampler.TEMPERATURE_EPS
+        # Optional model capability: the loop below as one kernel, for drafts
+        # drawn from q as cached.
+        one_kernel = getattr(self.draft_model, "gumbel_drafts", None)
+        if one_kernel is not None and fused_verify and self.draft_temp_scale == 1.0:
+            drawn = one_kernel(logits, prev, temps, scale, gumbel_state)
+            if drawn is not None:
+                drafts, q, logq, gumbel_state = drawn
+                return (
+                    drafts.view(block_size, padded_num_reqs).t().to(torch.int64),
+                    hidden,
+                    (q, drafts),
+                    (temps.repeat(block_size), logq),
+                    gumbel_state,
+                )
         vocab = logits.shape[-1]
         u, _, gumbel_state = uniform_draws.uniform_draws(
             gumbel_state, padded_num_reqs * block_size, vocab, 0
         )
         u = u.clamp(min=1e-20, max=1.0 - 1e-7)
         noise = -torch.log(-torch.log(u)) * temps.repeat(block_size).view(-1, 1)
-        ids_3d = input_ids[: padded_num_reqs * block_size].view(
-            padded_num_reqs, block_size
-        )
-        prev = ids_3d[:, 0]
         draft_tokens = []
         q_list = []
         logq_list = []
-        scale = (temps + rejection_sampler.TEMPERATURE_EPS).view(padded_num_reqs, 1)
         for i in range(block_size):
             bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
             # Cached q is already divided by tau, so the rejection sampler's
@@ -351,7 +395,7 @@ class DSparkProposer(DFlashProposer):
             if fused_verify:
                 # log q(x) from the row already in hand: two reductions and
                 # one gather, nothing [rows, vocab] is written.
-                logq = torch.log_softmax(q_i / scale, dim=-1)
+                logq = torch.log_softmax(q_i / scale.view(-1, 1), dim=-1)
                 logq_list.append(logq.gather(1, draft.unsqueeze(1)).squeeze(1))
             step = self.draft_model.map_draft_to_target(draft)
             draft_tokens.append(step)

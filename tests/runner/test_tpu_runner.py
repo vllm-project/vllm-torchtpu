@@ -2804,7 +2804,7 @@ class TestInputStagingFence:
             _vocab_parallel_rows=lambda: None,
             _publish_dp_agreed_rows=lambda n: None,
             forward_model=forward_model,
-            compute_selected_logits=lambda out, idx, padded_rows=None: out,
+            _selected_logits=lambda out, idx: out,
             _dp_logits_rows=lambda rows: None,
         )
         for name in (

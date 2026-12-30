@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: bool = False
     TPU_DEEPSEEK_V41_FP8_LM_HEAD: bool = False
+    TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -47,6 +49,8 @@ if TYPE_CHECKING:
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
     TPU_ONEHOT_TABLE_LOOKUP: bool = True
+    TPU_SPEC_VERIFY_DMA_ROW_GATHER: bool = False
+    TPU_DSPARK_DRAFT_ROWS: tuple[int, ...] = ()
     TPU_INLINE_DEDUPLICATED_CALLS: bool = True
     TPU_SORT_ON_SPARSECORE: bool = True
     TPU_ASYNC_ALL_TO_ALL: bool = True
@@ -754,6 +758,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_FP8_LM_HEAD": env_bool(
         "TPU_DEEPSEEK_V41_FP8_LM_HEAD", default=False
     ),
+    # DP>1 / EP with the FP8 LM head: each chip's two TensorCores split the
+    # head's weight tiles and score both cores' rows (logits_head_fp8_pair), so
+    # a core streams half of the weight. Same logits, in steps of up to 192
+    # tokens per rank. LOGITS is the target's head: every rank, idle ones
+    # included, scores its rows padded to the step's token bucket.
+    # DSPARK_LOGITS is the DSpark draft's, whose rows are DP-wide already.
+    "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT", default=False
+    ),
+    "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT", default=False
+    ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows
     # (`rope_gather.by_row_blocks`). Data movement only; outputs unchanged.
@@ -784,6 +800,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # starts) by token as a one-hot sum instead of a gather or a bucketize
     # (`layers/core/table_lookup.py`). Integer-exact.
     "TPU_ONEHOT_TABLE_LOOKUP": env_bool("TPU_ONEHOT_TABLE_LOOKUP", default=True),
+    # Non-greedy spec verify in one program (`RejectionSampler.sample_and_verify`):
+    # pick the one row of p and of q each request samples from by a 0/1 matmul
+    # instead of XLA's gather. Exact for finite logits (no -inf grammar mask).
+    "TPU_SPEC_VERIFY_DMA_ROW_GATHER": env_bool(
+        "TPU_SPEC_VERIFY_DMA_ROW_GATHER", default=False
+    ),
+    # Comma-separated row counts the sampled DSpark draft forward runs besides
+    # whole request buckets (8/16/32/48 requests x block size): 128 holds 25
+    # requests of five drafts, which otherwise run as 32 (160 rows). Each count
+    # is one more compiled draft forward.
+    "TPU_DSPARK_DRAFT_ROWS": lambda: tuple(
+        int(n) for n in os.getenv("TPU_DSPARK_DRAFT_ROWS", "").split(",") if n.strip()
+    ),
     # Compile without libtpu's deduplicated calls (--xla_tpu_enable_deduplicated_calls=
     # false). With them, a program of many identical layers calls shared functions
     # from every layer; when one layer's functions exceed the instruction region,

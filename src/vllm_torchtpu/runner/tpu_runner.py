@@ -92,6 +92,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 from vllm_torchtpu.distributed.pp_wave import PPWave, pp_rank_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
+from vllm_torchtpu.kernels.logits_head import PAIR_MAX_ROWS
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import (
@@ -162,6 +163,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     SpecLogprobsChunk,
+    split_valid_token_ids,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -297,6 +299,17 @@ def _rollback_offsets_migrate(
     fn(read_offsets, src_t, dst_t)
 
 
+@direct_compile(backend="tpu")
+def _pad_indices(indices: torch.Tensor, rows: int) -> torch.Tensor:
+    """Row ``indices`` padded with row 0 to ``rows`` of them."""
+    return torch.nn.functional.pad(indices, (0, rows - indices.shape[0]))
+
+
+@direct_compile(backend="tpu")
+def _first_rows(logits: torch.Tensor, rows: int) -> torch.Tensor:
+    return logits[:rows]
+
+
 def _spec_logprob_row_tokens(
     next_tokens: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -363,6 +376,19 @@ def _upload_unchanged(runner, slot: str, values: np.ndarray) -> torch.Tensor:
     device = stage_h2d_upload(runner, torch.from_numpy(host))
     cache[slot] = (host, device)
     return device
+
+
+def _previous_step_rows(
+    req_ids: list[str | None], req_id_to_index_copy: dict[str, int]
+) -> np.ndarray:
+    """Each request's row in the previous step's async results, -1 for one the
+    previous step did not sample. int64 [len(req_ids)]."""
+    assert None not in req_ids
+    return np.fromiter(
+        (req_id_to_index_copy.get(req_id, -1) for req_id in req_ids),
+        dtype=np.int64,
+        count=len(req_ids),
+    )
 
 
 def _substitute_placeholder(
@@ -703,6 +729,9 @@ class TPUModelRunner(GPUModelRunner):
     # The language model whose vocab-parallel heads compute the target's
     # logits, set after load (`_init_vocab_parallel_logits`).
     _vocab_parallel_model: torch.nn.Module | None = None
+    # The target's LM head split over the chip pair, a program of its own, set
+    # after load (`_init_logits_head_pair`).
+    _paired_logits: DirectCompiled | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -2428,15 +2457,27 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(pools)
 
     def _prepare_async_token_substitution_indices(
-        self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
+        self,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+        previous_positions: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if self._pre_async_results is None:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+        """Input slots the previous step's device tokens fill, and their sources.
 
-        token_in_tpu_cur_input_indices_list = []
-        token_in_tpu_pre_next_tokens_indices_list = []
-        acc_cur_len = 0
-        layout_plan = self._last_sequence_layout_plan
+        Every scheduled slot of a request the previous step sampled maps, in
+        order, to the source span `[position * stride, ...)` of the previous
+        step's `[bonus, draft_1..K]` rows (stride 1 + K for spec decode, else
+        1). Slots outside this rank's layout slice are dropped.
+        """
+        empty = np.array([], dtype=np.int32)
+        if self._pre_async_results is None or num_reqs == 0:
+            return empty, empty
+        if previous_positions is None:
+            previous_positions = _previous_step_rows(
+                self.input_batch.req_ids[start_index : start_index + num_reqs],
+                self._pre_async_results.req_id_to_index_copy,
+            )
 
         # 1+K for spec — `[bonus, draft_1..K]`), so a request's source span
         # starts at `position * stride`.
@@ -2447,38 +2488,36 @@ class TPUModelRunner(GPUModelRunner):
         ):
             stride = 1 + self.speculative_config.num_speculative_tokens
 
-        for i in range(num_reqs):
-            req_id = self.input_batch.req_ids[start_index + i]
-            n_sched = int(num_scheduled_tokens_per_req[i])
-            acc_cur_len += n_sched
-            assert req_id is not None
-            if req_id not in self._pre_async_results.req_id_to_index_copy:
-                continue
-
-            # Map this request's last `n_sched` input slots to its source span
-            # `[position*stride .. +n_sched-1]`. Non-spec (stride 1, n_sched 1)
-            # reduces to the original single-slot mapping.
-            src_start = self._pre_async_results.req_id_to_index_copy[req_id] * stride
-            for j in range(n_sched):
-                request_major_index = acc_cur_len - n_sched + j
-                if layout_plan is None:
-                    cur_input_index = request_major_index
-                else:
-                    cur_input_index = layout_plan.local_index_for_request_major_token(
-                        request_major_index
-                    )
-                    if cur_input_index is None:
-                        continue
-                token_in_tpu_cur_input_indices_list.append(cur_input_index)
-                token_in_tpu_pre_next_tokens_indices_list.append(src_start + j)
-
-        if len(token_in_tpu_cur_input_indices_list) > 0:
-            return (
-                np.array(token_in_tpu_cur_input_indices_list, dtype=np.int32),
-                np.array(token_in_tpu_pre_next_tokens_indices_list, dtype=np.int32),
-            )
+        n_sched = np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int64)
+        span = int(n_sched[0])
+        if previous_positions.min() >= 0 and (n_sched == span).all():
+            # Steady decode: every request was sampled and schedules 1 + K.
+            request_major = np.arange(num_reqs * span)
+            sources = (previous_positions[:, None] * stride + np.arange(span)).ravel()
         else:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+            keep = previous_positions >= 0
+            kept_n = n_sched[keep]
+            num_kept = int(kept_n.sum())
+            if num_kept == 0:
+                return empty, empty
+            # Offset of each kept slot inside its request's span.
+            offsets = np.arange(num_kept) - np.repeat(
+                np.cumsum(kept_n) - kept_n, kept_n
+            )
+            request_starts = np.cumsum(n_sched) - n_sched
+            request_major = np.repeat(request_starts[keep], kept_n) + offsets
+            sources = np.repeat(previous_positions[keep] * stride, kept_n) + offsets
+
+        layout_plan = self._last_sequence_layout_plan
+        if layout_plan is not None:
+            cur = layout_plan.local_indices_for_request_major_tokens(request_major)
+            local = cur >= 0
+            cur, sources = cur[local], sources[local]
+        else:
+            cur = request_major
+        if cur.size == 0:
+            return empty, empty
+        return cur.astype(np.int32), sources.astype(np.int32)
 
     def _apply_async_token_substitution(
         self,
@@ -2880,11 +2919,7 @@ class TPUModelRunner(GPUModelRunner):
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
-            ]
+            valid_sampled_token_ids, _ = split_valid_token_ids(pre_next_tokens_cpu)
 
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
@@ -3440,6 +3475,7 @@ class TPUModelRunner(GPUModelRunner):
             )
             target_num_reqs = self.num_reqs_most_model_len
 
+        previous_positions = None
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
         # per-request rejected count on-device, keyed by req position.
@@ -3460,17 +3496,16 @@ class TPUModelRunner(GPUModelRunner):
                 else subtract_num_rejected_tokens
             )
 
+            previous_positions = _previous_step_rows(
+                self.input_batch.req_ids[start_index : start_index + num_reqs],
+                self._pre_async_results.req_id_to_index_copy,
+            )
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
+            seq_idx_np[:num_reqs] = previous_positions
+            pos_idx_np[:total_num_scheduled_tokens] = np.repeat(
+                previous_positions, num_scheduled_tokens_per_req
+            )
             seq_lens, self.position_ids = subtract(
                 seq_lens,
                 self.position_ids,
@@ -3493,7 +3528,7 @@ class TPUModelRunner(GPUModelRunner):
         # Prepare token substitution indices
         cur_input_indices, pre_next_tokens_indices = (
             self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
+                start_index, num_reqs, num_scheduled_tokens_per_req, previous_positions
             )
         )
 
@@ -4554,8 +4589,11 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
                 # A chunk of partial prefills only: sample_tokens discards
-                # each token it samples, so it samples zeros, not the head.
-                samples = self._chunk_samples(scheduler_output, start_index, end_index)
+                # each token it samples, so it samples zeros, not the head;
+                # a paired head runs anyway, as the chip-mate waits in it.
+                samples = self._logits_paired(num_tokens_padded) or self._chunk_samples(
+                    scheduler_output, start_index, end_index
+                )
                 if sample_hidden_states is None:
                     hidden_states = sequence_layout_planner.finalize_hidden_states(
                         hidden_states,
@@ -5832,6 +5870,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_engram_column_parallel()
         self._init_output_projection_pairs()
         self._init_q_projection_pairs()
+        self._init_logits_head_pair()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -5867,6 +5906,7 @@ class TPUModelRunner(GPUModelRunner):
                 # fails at launch with RuntimeProgramInputMismatch.
                 runner_utils.relayout_rope_tables(draft_model)
                 self._init_draft_projection_pairs(draft_model)
+                self._init_draft_logits_head_pair(draft_model)
 
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
@@ -6196,11 +6236,12 @@ class TPUModelRunner(GPUModelRunner):
                 if dp_rows is None:
                     # The S1 vocab-parallel head pairs its collectives by row
                     # count too (_vocab_parallel_rows).
-                    padded = self._vocab_parallel_rows()
                     _idx = torch.zeros(
-                        padded or num_reqs, dtype=torch.int32, device=out.device
+                        self._vocab_parallel_rows() or num_reqs,
+                        dtype=torch.int32,
+                        device=out.device,
                     )
-                    _ = self.compute_selected_logits(out, _idx, padded_rows=padded)
+                    _ = self._selected_logits(out, _idx)
                 elif self._dp_step_shard_samples:
                     # Rows at temperature 0: greedy, nothing sampled. Distinct
                     # zero tensors, as precompiled: an alias would recompile.
@@ -6672,6 +6713,22 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                if self._logits_paired(num_tokens):
+                    for rows in sorted(
+                        {*self.num_reqs_paddings, *self.num_tokens_paddings}
+                    ):
+                        if rows > num_tokens:
+                            break
+                        indices = torch.zeros(rows, dtype=torch.int32).to(self.device)
+                        synchronize_tensors(
+                            self._selected_logits(dummy_hidden, indices)
+                        )
+                        logger.info(
+                            "  -- num_tokens: %d, logits rows: %d, chip pair",
+                            num_tokens,
+                            rows,
+                        )
+                    continue
                 for rows, padded in logits_shapes:
                     indices = torch.zeros(rows, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(
@@ -8815,6 +8872,38 @@ class TPUModelRunner(GPUModelRunner):
             len(paired_q),
         )
 
+    def _init_logits_head_pair(self) -> None:
+        if not envs.TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT:
+            return
+        flag = "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT"
+        if self._pcp_enabled or self.max_num_reqs > self.num_tokens_paddings[0]:
+            raise ValueError(
+                f"{flag}=1 needs token buckets that hold a row of every request "
+                f"({self.max_num_reqs}), and no PCP"
+            )
+        model = self._lockstep_deepseek_v41(flag)
+        model.pair_logits_head()
+
+        def paired_logits(
+            hidden_states: torch.Tensor, indices: torch.Tensor
+        ) -> torch.Tensor:
+            return model.compute_paired_logits(
+                torch.index_select(hidden_states, 0, indices)
+            )
+
+        self._paired_logits = DirectCompiled(paired_logits, backend="tpu")
+
+    def _init_draft_logits_head_pair(self, draft_model) -> None:
+        if not envs.TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT:
+            return
+        drafter = self._async_drafter
+        if not (isinstance(drafter, DFlashProposer) and drafter._dp_lockstep_sharded()):
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT=1 needs a lockstep DSpark "
+                "draft"
+            )
+        draft_model.pair_logits_head()
+
     def _lockstep_deepseek_v41(self, flag: str):
         """The DeepSeek-V4.1 model, for a flag whose collectives every EP
         rank must run."""
@@ -9187,10 +9276,25 @@ class TPUModelRunner(GPUModelRunner):
             )
         return padded
 
+    def _logits_paired(self, bucket: int) -> bool:
+        """Whether a step of ``bucket`` tokens per rank computes the target's
+        logits with the chip-mate (TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT). Every
+        rank does then, whatever rows it samples."""
+        return self._paired_logits is not None and bucket <= PAIR_MAX_ROWS
+
     def _selected_logits(
         self, hidden_states: torch.Tensor, indices: torch.Tensor
     ) -> torch.Tensor:
-        padded = self._padded_logits_rows(indices.shape[0])
+        bucket, rows = hidden_states.shape[0], indices.shape[0]
+        if self._logits_paired(bucket):
+            # The chip-mates write into each other's buffers, so the head is a
+            # program of the bucket alone: the same one on every rank.
+            assert self._paired_logits is not None
+            if rows == bucket:
+                return self._paired_logits(hidden_states, indices)
+            padded_indices = _pad_indices(indices, bucket)
+            return _first_rows(self._paired_logits(hidden_states, padded_indices), rows)
+        padded = self._padded_logits_rows(rows)
         return self.compute_selected_logits(hidden_states, indices, padded_rows=padded)
 
     def _logits_from_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
