@@ -11,54 +11,90 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-agnostic greedy DFlash2 proposer for TPU.
+"""Model-agnostic DFlash2 proposer for TPU.
 
 Follows upstream's ``DFlash2Speculator`` draft step
 (``vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py``):
 run the drafter backbone, compute top-k candidates per mask slot, score
 transition edges with the candidate selector, and walk one candidate per
-slot. Everything else (context K/V, input layout, buckets, precompile, DP
-lockstep, async) is inherited from ``DFlashProposer``.
+slot (greedily or sampled at each request's temperature, returning ``q``).
+Everything else (context K/V, input layout, buckets, precompile, DP lockstep,
+async) is inherited from ``DFlashProposer``.
 """
 
 from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.utils import DraftChunkInputs, sample_draft_tokens
+
+logger = init_logger(__name__)
+
+# TODO(#3602): remove this temporary gate once verification consumes q.
+_PROBABILISTIC_ENABLED = False
 
 
 def selector_walk(
     edges: torch.Tensor,
     candidate_ids: torch.Tensor,
-) -> torch.Tensor:
-    """Greedy sequential walk over selector edges, one candidate per step.
+    temperatures: torch.Tensor | None = None,
+    uniform: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Sequential walk over selector edges, one candidate per step.
 
     Follows upstream's ``_selector_walk_kernel``. Step 0 reads predecessor
     row 0 (every row holds the anchor score); step ``s > 0`` reads the row of
-    the candidate chosen at ``s - 1``.
+    the candidate chosen at ``s - 1``. With ``temperatures`` and ``uniform``,
+    each ``T > 0`` row is sampled via Gumbel-max and returns ``q``
+    (``softmax(row / T)``, scaling ``T = 0`` rows by 1 since greedy rows
+    verify by argmax); otherwise the walk is greedy and returns ``q = None``.
 
     Args:
         edges: FP32 ``[R, N, top_k, top_k]`` transition scores.
         candidate_ids: ``[R, N, top_k]`` candidate token IDs.
+        temperatures: Optional FP32 ``[R]`` per-request temperatures.
+        uniform: Optional FP32 ``[R, N, top_k]`` Uniform(0, 1) draws.
 
     Returns:
-        Draft token IDs ``[R, N]`` in ``candidate_ids.dtype``.
+        ``(draft_ids, q)`` where ``draft_ids`` is ``[R, N]`` in
+        ``candidate_ids.dtype`` and ``q`` is FP32 ``[R, N, top_k]`` or None.
     """
+    if (temperatures is None) != (uniform is None):
+        raise ValueError(
+            "selector_walk requires both temperatures and uniform, or neither"
+        )
     num_reqs, num_steps, top_k = candidate_ids.shape
     assert edges.shape == (num_reqs, num_steps, top_k, top_k), edges.shape
+    if temperatures is not None:
+        assert uniform is not None
+        assert temperatures.shape == (num_reqs,), temperatures.shape
+        assert uniform.shape == (num_reqs, num_steps, top_k), uniform.shape
     # Mirrors upstream's FP32 load in _selector_walk_kernel.
     edges = edges.float()
     previous = torch.zeros(num_reqs, 1, 1, dtype=torch.long, device=edges.device)
     tokens = []
+    probs: list[torch.Tensor] = []
     for step in range(num_steps):
         row = edges[:, step].gather(1, previous.expand(-1, 1, top_k)).squeeze(1)
-        index = row.argmax(dim=-1, keepdim=True)
+        if temperatures is None:
+            index = row.argmax(dim=-1, keepdim=True)
+        else:
+            assert uniform is not None
+            idx, step_q = sample_draft_tokens(row, temperatures, uniform[:, step])
+            index = idx.unsqueeze(-1)
+            probs.append(step_q)
         tokens.append(candidate_ids[:, step].gather(1, index))
         previous = index[:, :, None]
-    return torch.cat(tokens, dim=1)
+    q = torch.stack(probs, dim=1) if temperatures is not None else None
+    return torch.cat(tokens, dim=1), q
 
 
 class DFlash2Proposer(DFlashProposer):
@@ -67,19 +103,24 @@ class DFlash2Proposer(DFlashProposer):
     def __init__(self, runner, vllm_config: VllmConfig) -> None:
         super().__init__(runner, vllm_config)
         spec = self.speculative_config
-        if spec.draft_sample_method != "greedy":
-            # TODO(#3602): support probabilistic DFlash2 drafting.
-            raise NotImplementedError(
-                "DFlash2 on TPU only supports greedy drafting "
-                f"(draft_sample_method='greedy'), got {spec.draft_sample_method!r}; "
-                "set draft_sample_method='greedy'."
-            )
         if spec.enable_adaptive_verification:
             # TODO(#3602): support adaptive verification for DFlash2.
             raise NotImplementedError(
                 "DFlash2 on TPU does not support enable_adaptive_verification=True; "
                 "disable enable_adaptive_verification."
             )
+        self.probabilistic = spec.draft_sample_method == "probabilistic"
+        self._zero_sampling_cache: dict[
+            tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        if self.probabilistic and not _PROBABILISTIC_ENABLED:
+            # TODO(#3602): lift once verification consumes q.
+            raise NotImplementedError(
+                "Probabilistic DFlash2 drafting on TPU is not yet enabled "
+                "until verification consumes q; set draft_sample_method='greedy'."
+            )
+        if self.probabilistic:
+            self._fallback_to_greedy_if_replicated("DFlash2")
 
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
@@ -99,6 +140,13 @@ class DFlash2Proposer(DFlashProposer):
                 "DFlash2 draft model lacks model.candidate_selector.top_k; "
                 "expected a DFlash2-family drafter."
             )
+        if self.probabilistic and self._dp_lockstep_sharded():
+            # Keep greedy until EP-DP lockstep is verified end-to-end with q.
+            logger.warning_once(
+                "DFlash2: probabilistic drafting is unsupported under EP-DP "
+                "lockstep; falling back to greedy drafting."
+            )
+            self.probabilistic = False
 
     def draft_step_hbm_bytes(self) -> int:
         """Peak transient HBM of one draft step at the largest draft bucket.
@@ -139,20 +187,71 @@ class DFlash2Proposer(DFlashProposer):
             drafts, head_bytes
         )
         fp32_bytes = torch.float32.itemsize
+        probabilistic_bytes = (
+            2 * drafts * top_k * fp32_bytes if self.probabilistic else 0
+        )
         return (
             candidate_head_bytes  # candidate-head logits and top-k workspace
             + tokens * 2 * intermediate * act_bytes  # MLP gate_up activations
             + drafts * top_k * top_k * fp32_bytes  # FP32 selector edge scores
             + 2 * drafts * top_k * rank * fp32_bytes  # FP32 codebook gathers
+            + probabilistic_bytes  # uniform draws and FP32 q
         )
 
-    @tpu_compile
-    def _dflash_forward_and_sample(
+    def _zero_sampling_inputs(
+        self, rows: int, noise_shape: tuple[int, ...]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (rows, noise_shape)
+        cached = self._zero_sampling_cache.get(key)
+        if cached is None:
+            cached = (
+                torch.zeros(rows, dtype=torch.float32, device=self.runner.device),
+                torch.zeros(
+                    noise_shape, dtype=torch.float32, device=self.runner.device
+                ),
+            )
+            self._zero_sampling_cache[key] = cached
+        return cached
+
+    def _draft_forward(
+        self,
+        forward_context: Callable[[], contextlib.AbstractContextManager[None]],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        chunk: DraftChunkInputs | None,
+        warmup: bool = False,
+    ) -> tuple[torch.Tensor, Any]:
+        if not self.probabilistic:
+            return super()._draft_forward(
+                forward_context, input_ids, positions, chunk, warmup=warmup
+            )
+
+        assert self.draft_model is not None
+        block_size = self.block_size
+        padded_num_reqs = input_ids.shape[0] // block_size
+        num_steps = block_size - 1
+        top_k = int(self.draft_model.model.candidate_selector.top_k)
+        shape = (padded_num_reqs, num_steps, top_k)
+
+        if chunk is None or self.runner.input_batch.all_greedy:
+            # Reuse cached zeros so all-greedy, padding, and warmup forwards
+            # share the single compiled program without host RNG or H2D cost.
+            temperatures, uniform = self._zero_sampling_inputs(padded_num_reqs, shape)
+        else:
+            temperatures, uniform = self._make_draft_sampling_inputs(
+                padded_num_reqs, chunk, shape
+            )
+        with forward_context():
+            return self._dflash_forward_and_sample_probabilistic(
+                input_ids, positions, block_size, temperatures, uniform
+            )
+
+    def _candidate_edges(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.draft_model is not None
         hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
         padded_num_reqs = hidden.shape[0] // block_size
@@ -171,5 +270,33 @@ class DFlash2Proposer(DFlashProposer):
         edges = self.draft_model.model.candidate_selector(
             candidate_ids, unary_logits, mask_hidden, anchor_ids
         )
-        draft_ids = selector_walk(edges, candidate_ids)
+        return hidden, candidate_ids, edges
+
+    @tpu_compile
+    def _dflash_forward_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden, candidate_ids, edges = self._candidate_edges(
+            input_ids, positions, block_size
+        )
+        draft_ids, _ = selector_walk(edges, candidate_ids)
         return draft_ids, hidden
+
+    @tpu_compile
+    def _dflash_forward_and_sample_probabilistic(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        temperatures: torch.Tensor,
+        uniform: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        _, candidate_ids, edges = self._candidate_edges(
+            input_ids, positions, block_size
+        )
+        draft_ids, q = selector_walk(edges, candidate_ids, temperatures, uniform)
+        assert q is not None
+        return draft_ids, (candidate_ids.to(torch.int32), q)
