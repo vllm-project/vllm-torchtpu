@@ -1532,6 +1532,24 @@ def sparse_ragged_paged_attention(
         else None
     )
 
+    if dense_plan is not None:
+        # Dense rows first: they wait on the SparseCore-built bitmap, which is
+        # then issued to the SparseCore ahead of the chunks' gathers, and those
+        # run beside the dense attention. The chunks below write whole batches
+        # before each chunk's first dense row, so neither overwrites the other.
+        _, first_row, num_rows, first_bound = dense_plan
+        q = causal_dense.causal_dense_nope_attention(
+            q,
+            cache_kv_nope,
+            first_row,
+            num_rows,
+            first_bound,
+            page_indices,
+            dense_bitmap,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+
     for i in range(num_chunks):
         start_pos = i * gather_and_attention_chunk_size
         end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
@@ -1544,8 +1562,7 @@ def sparse_ragged_paged_attention(
             lse,
             start_pos=start_pos,
             end_pos=end_pos,
-            # Rows from the chunk's first dense row on are left to
-            # `causal_dense` below.
+            # Rows from the chunk's first dense row on are `causal_dense`'s.
             token_end=(
                 token_end
                 if dense_plan is None
@@ -1582,21 +1599,6 @@ def sparse_ragged_paged_attention(
             q, lse = result
         else:
             q = result
-
-    if dense_plan is not None:
-        # Rows from each chunk's first dense row on still hold their queries.
-        _, first_row, num_rows, first_bound = dense_plan
-        q = causal_dense.causal_dense_nope_attention(
-            q,
-            cache_kv_nope,
-            first_row,
-            num_rows,
-            first_bound,
-            page_indices,
-            dense_bitmap,
-            sm_scale=sm_scale,
-            k_scale=k_scale,
-        )
 
     # [max_num_tokens, actual_num_q_heads, actual_head_dim]
     out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)
