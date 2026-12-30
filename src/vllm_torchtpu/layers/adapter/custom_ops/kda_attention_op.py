@@ -226,8 +226,10 @@ def _build_fused_core(
         # (K - 1, 1, dim) slot layout so it is read in place; the pooled path
         # hands in its gathered slots flat.
         # The kernel wants the weight transposed to [dim, 1, kernel_size].
-        conv_weight_flat = conv_weight.reshape(kernel_size, -1)
-        conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
+        # One 3-D swap, which cancels the wrapper's swap back to
+        # [kernel_size, 1, dim]: a reshape between the two swaps left XLA a
+        # transpose copy and a relayout of the weight on every call.
+        conv_weight_flat = jnp.swapaxes(conv_weight.reshape(kernel_size, 1, -1), 0, 2)
         read_offsets = None
         if num_spec_tokens > 0:
             if slot_read_offsets is None:
