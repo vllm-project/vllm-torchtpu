@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
@@ -485,7 +486,10 @@ def test_raiden_qwen35_admission_topology_multi_connector_dcp(
                 pipeline_parallel_size=1,
                 decode_context_parallel_size=2,
             ),
-            cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: "HND"),
+            cache_config=SimpleNamespace(
+                kv_cache_layout="LBHNC",
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+            ),
             kv_transfer_config=SimpleNamespace(
                 kv_connector=multi_connector,
                 kv_connector_extra_config={"connectors": connectors, **outer_extra},
