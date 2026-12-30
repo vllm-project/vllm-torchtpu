@@ -215,6 +215,14 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
     With MOE_FUSED_EP_SORTED_GATHER the mesh stays in rank order too, and the
     activation all-gather gets the device-id order on its own instead; see
     `ep_sorted_gather_group`.
+
+    Exception: `layers/adapter/paired_moe.py` builds its own 4-device stage
+    mesh (used only when every `build_ep_mesh` MoE op is off and `TP=PCP=1`,
+    so no other op in the compiled model forward shares that
+    DeviceAssignment). Unlike the 8-rank PCI-order vs ascending-id case above,
+    ranks on a paired 2-chip x 2-core stage are already chip-paired via
+    `VLLM_TPU_DEVICE_ORDER`, and ordering the higher-ID chip first keeps both
+    host orientations on the faster all-gather schedule.
     """
     if len(set(device_ids)) != len(device_ids):
         raise RuntimeError(

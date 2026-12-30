@@ -113,17 +113,21 @@ def _build_op(
 
 def _paired(ids: tuple[int, ...]) -> bool:
     # Check runtime device IDs. PCI enumeration can differ from rank order.
-    return len(ids) == 4 and ids[0] ^ 1 == ids[1] and ids[2] ^ 1 == ids[3]
+    return ids[0] ^ 1 == ids[1] and ids[2] ^ 1 == ids[3]
 
 
 def _canonical_paired_mesh_ids(ids: tuple[int, ...]) -> tuple[int, ...]:
     """Order a 2-chip x 2-core stage with the higher-ID chip first.
 
-    On TPU v7x 2x2x2 stages, an ascending DeviceAssignment [0, 1, 2, 3]
-    selects XLA's 2DAllGatherOnMajorDim emitter, whereas [2, 3, 0, 1]
-    selects 1DAllGatherNonMajorDimHierarchical.
+    On TPU v7x 2x2x2 paired stages, ascending and chip-descending device
+    assignments over the same chip pair compile to different XLA all-gather
+    schedules; putting the higher-ID chip first avoids the slower path on
+    ascending-host slices.
+
+    TODO: Remove once XLA selects the faster all-gather schedule regardless
+    of whether the 2-chip stage assignment is ascending or chip-descending.
     """
-    if _paired(ids) and ids[0] < ids[2]:
+    if ids[0] < ids[2]:
         return (ids[2], ids[3], ids[0], ids[1])
     return ids
 
@@ -177,6 +181,8 @@ def prebuild_paired_moe(layer, activation: str) -> PairedMoeOps | None:
     # Packing is row-local. Only the two-hop reduction requires chip pairs
     # and an explicit deployment choice of the BF16 summation tree.
     use_paired_rs = bool(envs.VLLM_TPU_DEVICE_ORDER) and _paired(ids)
+    # Only reorder when paired reduction is opted in via VLLM_TPU_DEVICE_ORDER;
+    # otherwise keep the default rank-ordered mesh and BF16 reduction tree.
     mesh_ids = _canonical_paired_mesh_ids(ids) if use_paired_rs else ids
     if mesh_ids != ids:
         by_id = {int(d.id): d for d in ranked.devices.flat}

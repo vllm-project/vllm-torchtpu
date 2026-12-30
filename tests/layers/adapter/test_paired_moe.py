@@ -13,9 +13,11 @@
 # limitations under the License.
 """EP4 must own dispatch and combine together, only on an eligible stage."""
 
+import os
+import subprocess
 import sys
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import jax
 import jax.numpy as jnp
@@ -23,10 +25,12 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import PartitionSpec
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from vllm.distributed import parallel_state
 
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.layers.adapter import paired_moe as bridge
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 from vllm_torchtpu.layers.core import paired_moe as core
 
 
@@ -103,7 +107,7 @@ def layer(monkeypatch):
         ("0,2,4,6,1,3,5,7", (0, 1, 2, 4), (0, 1, 2, 4), False),
     ],
 )
-def test_select_reduction_in_ep_rank_order(
+def test_keep_rank_order_when_not_canonicalized(
     layer, monkeypatch, order, ids, expected_ids, paired
 ):
     ranked_meshes = []
@@ -337,6 +341,12 @@ def test_build_logits_ag_op_registers_sharded_spec_and_fake(monkeypatch):
     assert captured["mesh"] is hmesh
     assert captured["in_specs"] == (spec,)
     assert captured["out_specs"] == spec
+    assert captured["sm"] == {
+        "mesh": hmesh,
+        "in_specs": (spec,),
+        "out_specs": spec,
+        "check_vma": False,
+    }
     assert captured["fn"].__annotations__ == {"x": jax.Array, "return": jax.Array}
     for rows, dtype in ((16, torch.bfloat16), (1024, torch.float32)):
         sample = torch.empty((rows, 256), dtype=dtype)
@@ -345,95 +355,137 @@ def test_build_logits_ag_op_registers_sharded_spec_and_fake(monkeypatch):
         assert fake_out.dtype == dtype
 
 
-@pytest.mark.parametrize("tokens_per_rank", [16, 64])
-@pytest.mark.parametrize("paired_rs", [True, False])
-def test_chip_swapped_gather_order_is_bit_exact_per_rank(tokens_per_rank, paired_rs):
-    """Gathering router_logits and x in [2, 3, 0, 1] order with per-rank
-    experts_start and reducing back by mesh index yields bit-exact outputs per
-    EP rank vs [0, 1, 2, 3] order, for both paired BF16 reduction and psum_scatter."""
-    gen = torch.Generator().manual_seed(42)
-    ep_size, experts_per_rank, hidden, topk = 4, 4, 16, 2
-    num_experts = ep_size * experts_per_rank
+_DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
-    x_by_rank = [
-        torch.randn((tokens_per_rank, hidden), generator=gen, dtype=torch.bfloat16)
-        for _ in range(ep_size)
-    ]
-    logits_by_rank = [
-        torch.randn((tokens_per_rank, num_experts), generator=gen, dtype=torch.float32)
-        for _ in range(ep_size)
-    ]
-    expert_weights = torch.randn(
-        (num_experts, hidden, hidden), generator=gen, dtype=torch.bfloat16
+
+def _run_logits_ag_on_reordered_mesh() -> None:
+    devices = jax.devices("cpu")
+    assert len(devices) >= 4
+    reordered = [devices[2], devices[3], devices[0], devices[1]]
+    mesh = Mesh(np.asarray(reordered), axis_names=(EP_AXIS_NAME,))
+    spec = PartitionSpec(EP_AXIS_NAME)
+    sharding = NamedSharding(mesh, spec)
+
+    captured: dict = {}
+
+    class _FakeOp:
+        def register_fake(self, fn):
+            captured["fake"] = fn
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        captured["name"] = name
+        captured["fn"] = fn
+        captured["mesh"] = mesh
+        captured["in_specs"] = input_partition_specs
+        captured["out_specs"] = output_partition_specs
+        return _FakeOp()
+
+    fake_pallas = NS(jax_op=fake_jax_op)
+    bridge._build_logits_ag_op.cache_clear()
+    try:
+        with patch.dict(
+            sys.modules,
+            {"torch.tpu": NS(pallas=fake_pallas), "torch.tpu.pallas": fake_pallas},
+        ):
+            bridge._build_logits_ag_op(mesh)
+    finally:
+        bridge._build_logits_ag_op.cache_clear()
+
+    tokens_per_rank, num_experts, hidden = 3, 8, 5
+    # Put distinct rows on each physical device id (0..3). On `mesh`, positions
+    # 0..3 hold devices [2, 3, 0, 1], so the gather must concatenate in that
+    # chip-swapped order rather than ascending device-id order.
+    logits_by_dev = {
+        d.id: jnp.asarray(
+            (d.id * tokens_per_rank + np.arange(tokens_per_rank, dtype=np.float32))[
+                :, None
+            ]
+            * 100.0
+            + np.arange(num_experts, dtype=np.float32)
+        )
+        for d in devices[:4]
+    }
+    hidden_by_dev = {
+        d.id: jnp.asarray(
+            (d.id * tokens_per_rank + np.arange(tokens_per_rank, dtype=np.float32))[
+                :, None
+            ]
+            * 100.0
+            + np.arange(hidden, dtype=np.float32)
+        )
+        for d in devices[:4]
+    }
+    logits = jax.make_array_from_single_device_arrays(
+        (4 * tokens_per_rank, num_experts),
+        sharding,
+        [jax.device_put(logits_by_dev[d.id], d) for d in reordered],
+    )
+    x = jax.make_array_from_single_device_arrays(
+        (4 * tokens_per_rank, hidden),
+        sharding,
+        [jax.device_put(hidden_by_dev[d.id], d) for d in reordered],
     )
 
-    def run_mesh(order: tuple[int, ...]) -> dict[int, torch.Tensor]:
-        # Both logits and hidden states gather in `order`
-        # (mesh index m -> EP rank order[m]).
-        gathered_x = torch.cat([x_by_rank[r] for r in order], dim=0)
-        gathered_logits = torch.cat([logits_by_rank[r] for r in order], dim=0)
-        probs = gathered_logits.softmax(dim=-1)
-        topk_w, topk_ids = torch.topk(probs, k=topk, dim=-1)
-        topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    out_logits = jax.jit(captured["fn"])(logits)
+    hidden_ag = jax.jit(
+        jax.shard_map(
+            lambda t: jax.lax.all_gather(t, EP_AXIS_NAME, axis=0, tiled=True),
+            mesh=mesh,
+            in_specs=(spec,),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )
+    out_x = hidden_ag(x)
 
-        # Each mesh position m owns EP rank `r = order[m]`'s experts via its own
-        # `experts_start = r * experts_per_rank` (not `m * experts_per_rank`).
-        partials_by_mesh_idx = []
-        for ep_rank in order:
-            start = ep_rank * experts_per_rank
-            end = start + experts_per_rank
-            partial = torch.zeros_like(gathered_x)
-            for e in range(start, end):
-                mask = topk_ids == e
-                if mask.any():
-                    tok_idx, k_idx = mask.nonzero(as_tuple=True)
-                    proj = (gathered_x[tok_idx] @ expert_weights[e]).to(torch.bfloat16)
-                    partial.index_add_(
-                        0,
-                        tok_idx,
-                        (proj * topk_w[tok_idx, k_idx].unsqueeze(-1)).to(
-                            torch.bfloat16
-                        ),
-                    )
-            partials_by_mesh_idx.append(partial)
+    expected_logits = np.concatenate(
+        [np.asarray(logits_by_dev[d.id]) for d in reordered], axis=0
+    )
+    assert out_logits.sharding.spec == spec
+    assert out_logits.shape == (16 * tokens_per_rank, num_experts)
+    assert len(out_logits.addressable_shards) == 4
+    for shard_l, shard_x in zip(
+        out_logits.addressable_shards, out_x.addressable_shards
+    ):
+        assert shard_l.device == shard_x.device
+        arr_l = np.asarray(shard_l.data)
+        arr_x = np.asarray(shard_x.data)
+        assert arr_l.shape == (4 * tokens_per_rank, num_experts)
+        assert arr_x.shape == (4 * tokens_per_rank, hidden)
+        np.testing.assert_array_equal(arr_l, expected_logits)
+        np.testing.assert_array_equal(arr_l[:, 0], arr_x[:, 0])
 
-        # Reduce-scatter block m back to mesh index m (= EP rank order[m]).
-        out_by_ep_rank = {}
-        for m, ep_rank in enumerate(order):
-            sl = slice(m * tokens_per_rank, (m + 1) * tokens_per_rank)
-            if paired_rs:
-                # Two-hop BF16 tree from paired_reduce_scatter:
-                # (local_pair_sum) + (remote_pair_sum), where sibling is m ^ 1
-                # and remote peer is m ^ 2.
-                local_sum = (
-                    partials_by_mesh_idx[m][sl] + partials_by_mesh_idx[m ^ 1][sl]
-                )
-                remote_sum = (
-                    partials_by_mesh_idx[m ^ 2][sl] + partials_by_mesh_idx[m ^ 3][sl]
-                )
-                out_by_ep_rank[ep_rank] = local_sum + remote_sum
-            else:
-                # Standard psum_scatter across mesh ranks (order-independent in fp32
-                # sum over disjoint expert contributions: at most topk ranks contribute
-                # per token, summed in EP-rank order for deterministic comparison).
-                acc = torch.zeros((tokens_per_rank, hidden), dtype=torch.float32)
-                for p in partials_by_mesh_idx:
-                    acc = acc + p[sl].float()
-                out_by_ep_rank[ep_rank] = acc.to(torch.bfloat16)
-        return out_by_ep_rank
 
-    ref = run_mesh((0, 1, 2, 3))
-    swapped = run_mesh((2, 3, 0, 1))
-    for ep_rank in range(ep_size):
-        assert torch.equal(swapped[ep_rank], ref[ep_rank])
+def test_logits_all_gather_runs_shard_map_and_aligns_with_hidden_gather():
+    """Real 4-device JAX shard_map execution of _build_logits_ag_op on a
+    [2, 3, 0, 1] Mesh produces (4T, E) per shard in the same row order as the
+    hidden-state all_gather in paired_ep_moe."""
+    if len(jax.devices("cpu")) >= 4:
+        _run_logits_ag_on_reordered_mesh()
+        return
+    flags = [
+        f
+        for f in os.environ.get("XLA_FLAGS", "").split()
+        if not f.startswith(_DEVICE_COUNT_FLAG)
+    ]
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}=4"]),
+    )
+    proc = subprocess.run(
+        [sys.executable, __file__],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-5000:]
 
 
 def test_fp8_apply_monolithic_uses_paired_logits_all_gather(monkeypatch):
     """Armed VllmFp8MoEMethodTPU.apply_monolithic gathers router_logits via
     paired_ops.logits_all_gather rather than get_dp_group().all_gather."""
-    from vllm.distributed import parallel_state
-
-    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
     x = torch.randn(4, 16, dtype=torch.bfloat16)
     local_logits = torch.randn(4, 8, dtype=torch.float32)
@@ -485,3 +537,7 @@ def test_fp8_apply_monolithic_uses_paired_logits_all_gather(monkeypatch):
     assert call_args[5].shape == (16, 2)
     assert call_args[6].shape == (16, 2)
     assert torch.equal(call_args[7], torch.tensor([64], dtype=torch.int32))
+
+
+if __name__ == "__main__":
+    _run_logits_ag_on_reordered_mesh()
