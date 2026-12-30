@@ -521,7 +521,7 @@ def verify_pure_temp(
 
     is_greedy = temperatures <= SAMPLING_EPS
     accepted = torch.where(
-        is_greedy, draft == greedy, (accept_u.unsqueeze(-1) < p_draft) & finite
+        is_greedy, draft == greedy, accept_u.unsqueeze(-1) < p_draft
     ) & (draft >= 0)
     winner = torch.stack([shard_weight.view(torch.int32), gathered[:, :, 3]], dim=-1)
     tokens = _pick_shard_winner(winner, u_cross, greedy, temperatures)
