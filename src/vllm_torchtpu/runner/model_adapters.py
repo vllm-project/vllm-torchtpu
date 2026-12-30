@@ -20,9 +20,10 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`,
 `profile_in_warmup`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`,
-`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
+`after_warmup`, `try_forward`, `on_kv_cache_config`, `kv_cache_budget`,
+`connector_kv_caches`, `warmup_failure_is_fatal`, `sample_verify_chunk`,
+`verify_logits`, `skip_verify_precompile`, `precompile` and
+`get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -177,9 +178,14 @@ class ModelHooks:
         return available
 
     def connector_kv_caches(self, runner: Any) -> dict[str, torch.Tensor]:
-        """Per-block side buffers (first dimension: the KV block count) that a
-        KV connector moves with each block, keyed by a unique name; the
-        runner registers them with the KV caches."""
+        """Per-block side buffers (first dimension: the KV block count) that
+        the host KV offload saves and loads with each block, keyed by a name
+        no KV cache layer uses; the runner registers them with the KV caches.
+
+        Only `TPURaidenOffloadingConnector` moves them: with any other KV
+        connector (P/D included) a non-empty result raises. Its host store
+        allocates them for each host block on top of `cpu_bytes_to_use`.
+        """
         del runner
         return {}
 

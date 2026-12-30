@@ -162,7 +162,11 @@ class SharedFeatures:
     # row. TODO(OswaldHe): remove once the recorded leaf specs say which
     # layers keep split (nope, rope) arrays, so the store decides from them
     # for every model.
-    sparse_mla_kv_arrays_multi_shape: bool = False
+    # Graph-neutral: only the host KV offload's registration reads it; no
+    # traced program does.
+    sparse_mla_kv_arrays_multi_shape: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):

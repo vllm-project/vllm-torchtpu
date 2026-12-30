@@ -72,6 +72,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor 
 )
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
+from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
@@ -332,6 +333,10 @@ def test_sparse_page_and_block_tokens_follow_the_declared_layout():
         match=r"8 ranks need 1024-token blocks \(128 tokens a page\), not 512",
     ):
         sparse_page_tokens(split, 512)
+    with pytest.raises(ValueError, match="kv_shard_page_tokens=0"):
+        sparse_page_tokens(
+            _declared_sparse_mla(kv_token_shards=8, kv_shard_page_tokens=0), 1024
+        )
 
 
 @pytest.mark.parametrize("layout", ["sparsecore", "tensorcore"])
@@ -360,6 +365,38 @@ def test_get_kv_cache_spec_sparse_mla_split_by_token(monkeypatch, layout):
     assert (window.block_size, window.page_size_bytes) == (128, page)
     assert window.state_content_bytes == page // 128
     assert window.sliding_window == 512
+    # The runner pads every attention page to the page each layer allocates
+    # (`_attention_page_sizes` counts the split layers' 128-token pages).
+    assert runner.cache_config.mamba_page_size_padded == page
+
+
+def test_get_kv_cache_spec_refuses_a_declared_layout_on_one_pinned_page(monkeypatch):
+    """A dense MLA layer next to a split sparse one makes the runner pin one
+    page size for every attention layer, which would drop the split: the
+    spec pass raises instead."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    runner = _sparse_mla_spec_runner(block_size=1024)
+    runner.cache_config.kv_cache_layout = "LBNHC"
+    dense = MagicMock(spec=MLAAttention)
+    dense.num_kv_heads = 1
+    dense.head_size = 576
+    dense.use_sparse = False
+    layers = {"mla_0": _declared_sparse_mla(kv_token_shards=8), "mla_1": dense}
+    with pytest.raises(NotImplementedError, match="pins one page size"):
+        _sparse_mla_specs(runner, layers)
+
+
+def test_get_kv_cache_spec_refuses_a_window_without_the_hybrid_manager(monkeypatch):
+    """A declared window needs vLLM's hybrid KV cache manager for its
+    sliding-window group."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    runner = _sparse_mla_spec_runner(block_size=1024)
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = True
+    layers = {"mla_0": _declared_sparse_mla(kv_token_shards=8, kv_sliding_window=512)}
+    with pytest.raises(NotImplementedError, match="disable-hybrid-kv-cache-manager"):
+        _sparse_mla_specs(runner, layers)
 
 
 def _build_mock_cpu_runner(
@@ -3923,6 +3960,83 @@ def test_initialize_kv_cache_allocates_owned_shape(
     assert cache.dtype == torch.uint8
 
 
+@patch("vllm_torchtpu.utils.tpu_bind_kv_cache")
+@patch(
+    "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+    return_value=False,
+)
+@patch("vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch.InputBatch")
+def test_initialize_kv_cache_allocates_split_sparse_mla_pages(
+    mock_input_batch, mock_has_kv_transfer, mock_bind_kv_cache, monkeypatch
+):
+    """Sparse MLA layers whose caches 8 ranks split by token, one over the
+    whole context and one in a 512-token window group, share one KV cache
+    tensor: each gets (nope, rope) arrays of 128-token pages, within the
+    region's budget."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+    ):
+        runner = _build_mock_cpu_runner(
+            block_size=1024, kv_cache_dtype=torch.float8_e4m3fn
+        )
+    page, blocks = 128 * 640, 6
+    dsa = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 1024,
+    )
+    window = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 128,
+        sliding_window=512,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page * blocks,
+                layers=["layer.0.attn", "layer.1.attn"],
+                layer_stride=page * blocks,
+                block_stride=page,
+            )
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["layer.0.attn"], kv_cache_spec=dsa),
+            KVCacheGroupSpec(layer_names=["layer.1.attn"], kv_cache_spec=window),
+        ],
+    )
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "layer.0.attn": _declared_sparse_mla(kv_token_shards=8),
+        "layer.1.attn": _declared_sparse_mla(kv_token_shards=8, kv_sliding_window=512),
+    }
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.kv_caches = []
+    mock_bt = MagicMock()
+    mock_bt.max_num_blocks_per_req = 1
+    mock_bt.get_cpu_tensor.return_value = torch.zeros((1, 1), dtype=torch.int32)
+    mock_input_batch.return_value.block_table = [mock_bt, mock_bt]
+    runner.input_batch = mock_input_batch.return_value
+
+    runner.initialize_kv_cache(kv_cache_config)
+
+    caches = mock_bind_kv_cache.call_args[0][0]
+    want = [(blocks, 128, 4, 128), (blocks, 32, 4, 128)]
+    for name in ("layer.0.attn", "layer.1.attn"):
+        nope, rope = caches[name]
+        assert [tuple(nope.shape), tuple(rope.shape)] == want, name
+
+
 def _pad_owned_regions(groups, owned_block_shapes, sparse_mla_layers=None):
     """`_pad_native_attention_regions` on `groups` ((layer names, spec) pairs)
     with the pool unshareable, so every group's native geometry is budgeted."""
@@ -3983,6 +4097,17 @@ def test_sparse_mla_groups_budget_their_published_page():
     # the MLA backend's shape: the test discriminates.
     unnamed = _pad_owned_regions(groups, {})
     assert min(spec.page_size_padded for spec in unnamed.values()) > 8 * page
+
+    # A third group outside the sparse layers (a dense bf16 MLA layer) adds
+    # its native page to the shared one: every region holds both.
+    dense = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    native = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        16, 1, 576, torch.bfloat16
+    )
+    out = _pad_owned_regions(groups + [(["layer.3.attn"], dense)], {}, names)
+    assert {spec.page_size_padded for spec in out.values()} == {page + native}
 
 
 def test_owned_cache_shape_is_budgeted_as_allocated():
@@ -4618,7 +4743,8 @@ def test_register_kv_connector_adds_the_model_hooks_side_buffers():
 
     caches = {"attn.0": torch.zeros(4, 16)}
     registered = []
-    connector = SimpleNamespace(register_kv_caches=registered.append)
+    connector = MagicMock(spec=TPURaidenOffloadingConnector)
+    connector.register_kv_caches.side_effect = registered.append
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
@@ -4639,3 +4765,75 @@ def test_register_kv_connector_adds_the_model_hooks_side_buffers():
     assert registered[1]["attn.0"] is caches["attn.0"]
     assert registered[1]["side.state"] is side
     assert list(caches) == ["attn.0"]
+
+
+def _register_side_buffers(connector, caches, side):
+    class Hooks(ModelHooks):
+        def connector_kv_caches(self, runner):
+            return side
+
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = SimpleNamespace(model_hooks=Hooks())
+    with (
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        return manager._register_kv_connector(caches)
+
+
+def test_side_buffers_need_the_host_kv_offload_connector():
+    """Only the host KV offload moves side buffers: a P/D connector would hand
+    over blocks without them, so registration raises."""
+    connector = SimpleNamespace(register_kv_caches=MagicMock())
+    with pytest.raises(NotImplementedError, match=r"side buffers \['side.state'\]"):
+        _register_side_buffers(
+            connector, {"attn.0": torch.zeros(4, 16)}, {"side.state": torch.zeros(4, 2)}
+        )
+    connector.register_kv_caches.assert_not_called()
+
+
+def test_side_buffers_may_not_reuse_a_kv_cache_layer_name():
+    connector = MagicMock(spec=TPURaidenOffloadingConnector)
+    with pytest.raises(ValueError, match=r"\['attn.0'\] reuse KV cache layer names"):
+        _register_side_buffers(
+            connector, {"attn.0": torch.zeros(4, 16)}, {"attn.0": torch.zeros(4, 2)}
+        )
+    connector.register_kv_caches.assert_not_called()
+
+
+def test_override_budget_applies_the_kv_cache_budget_hook():
+    """The block-count override paths size from the budget the hook leaves,
+    as `TPUWorker.determine_available_memory` does."""
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            return available - 1000
+
+    runner = SimpleNamespace(
+        model_hooks=Hooks(),
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
+        ),
+        device=None,
+        vllm_config=SimpleNamespace(parallel_config=None),
+        post_profile_hbm_reserves=lambda: [200, 300],
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = runner
+    with (
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.utils.compute_hbm_budget",
+            return_value=SimpleNamespace(available=10_000),
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.utils.min_across_ep_dp",
+            side_effect=lambda parallel_config, value: value,
+        ),
+    ):
+        assert manager._available_kv_cache_hbm() == 10_000 - 500 - 1000

@@ -830,9 +830,22 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
+        # The model's per-block state outside its KV cache spec comes out of
+        # the budget here: after the adapter's budget, which replaces the
+        # measured one, and before the minimum across EP/DP engines, so
+        # every engine sizes its blocks from what its KV cache may take.
+        before_hook = local_available
         local_available = model_hooks(self.model_runner).kv_cache_budget(
             self.model_runner, local_available
         )
+        model_kv_state = before_hook - local_available
+        if model_kv_state:
+            logger.info(
+                "KV cache budget from the model's kv_cache_budget hook: "
+                "%.2f GiB (measured %.2f GiB)",
+                local_available / utils.GBYTES,
+                before_hook / utils.GBYTES,
+            )
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
@@ -847,6 +860,7 @@ class TPUWorker(WorkerBase):
         draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
         encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
         pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
+        model_kv_state_gb = round(model_kv_state / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -862,6 +876,7 @@ class TPUWorker(WorkerBase):
             "draft_probs_hbm_reserve_gb=%rGiB | "
             "encoder_rows_hbm_reserve_gb=%rGiB | "
             "pcp_streaming_hbm_reserve_gb=%rGiB | "
+            "model_kv_state_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -876,6 +891,7 @@ class TPUWorker(WorkerBase):
             draft_probs_hbm_reserve_gb,
             encoder_rows_hbm_reserve_gb,
             pcp_streaming_hbm_reserve_gb,
+            model_kv_state_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -918,8 +934,10 @@ class TPUWorker(WorkerBase):
                 f"{draft_step_hbm_reserve_gb=}GiB, "
                 f"{draft_probs_hbm_reserve_gb=}GiB, "
                 f"{encoder_rows_hbm_reserve_gb=}GiB, "
-                f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
-                f"{total_hbm_limit_cap_gb=}GiB by "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB), plus the model's "
+                f"per-block state outside its KV cache spec "
+                f"({model_kv_state_gb=}GiB, from its kv_cache_budget hook), "
+                f"exceeds {total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
 

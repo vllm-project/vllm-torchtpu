@@ -1122,11 +1122,30 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
     assert worker.determine_available_memory() == expected * utils.GBYTES
 
 
-def test_determine_available_memory_leaves_the_model_hooks_share(monkeypatch):
+@pytest.mark.parametrize(
+    "dp_size, expert_parallel, peer_gb, sized_gb, seen_gb, expected_gb",
+    [
+        # The measured 6 GiB (7 GiB minus the 1 GiB reserve); a third stays.
+        (1, False, 0, None, 6, 2),
+        # Before the minimum across EP/DP engines: a peer with 1.5 GiB wins.
+        (2, True, 1.5, None, 6, 1.5),
+        # After the adapter's budget, which replaces the measured one.
+        (1, False, 0, 9, 9, 3),
+    ],
+)
+def test_determine_available_memory_leaves_the_model_hooks_share(
+    monkeypatch, dp_size, expert_parallel, peer_gb, sized_gb, seen_gb, expected_gb
+):
     """A model that keeps per-block state outside its KV cache spec takes its
-    share out of the budget before the KV blocks are sized from it."""
+    share out of the budget before the KV blocks are sized from it: after the
+    adapter's budget and before the minimum across EP/DP engines. The worker
+    logs the lowered budget."""
     worker = _ep_dp_worker(
-        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+        monkeypatch,
+        dp_size=dp_size,
+        expert_parallel=expert_parallel,
+        local=7 * utils.GBYTES,
+        peer=int(peer_gb * utils.GBYTES),
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=utils.GBYTES,
@@ -1141,10 +1160,40 @@ def test_determine_available_memory_leaves_the_model_hooks_share(monkeypatch):
             seen.append((runner, available))
             return available // 3
 
-    worker.model_runner.model_hooks = Hooks()
+    class Adapter(ModelAdapter):
+        bind_model = begin_step = prepare_inputs = dummy_run = None
+        get_kv_cache_spec = initialize_kv_cache = None
 
-    assert worker.determine_available_memory() == 2 * utils.GBYTES
-    assert seen == [(worker.model_runner, 6 * utils.GBYTES)]
+        def kv_cache_memory_budget(self):
+            return sized_gb * utils.GBYTES
+
+    worker.model_runner.model_hooks = Hooks()
+    if sized_gb is not None:
+        worker.model_runner.model_adapter = Adapter()
+    log = MagicMock()
+    monkeypatch.setattr(tpu_worker, "logger", log)
+
+    assert worker.determine_available_memory() == int(expected_gb * utils.GBYTES)
+    assert seen == [(worker.model_runner, seen_gb * utils.GBYTES)]
+    hook_logs = [
+        c for c in log.info.call_args_list if "kv_cache_budget hook" in c.args[0]
+    ]
+    assert len(hook_logs) == 1
+
+
+def test_out_of_memory_error_names_the_model_hooks_share(monkeypatch):
+    """When the hook's share leaves nothing, the error shows that share."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=2 * utils.GBYTES, peer=0
+    )
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            return 0
+
+    worker.model_runner.model_hooks = Hooks()
+    with pytest.raises(ValueError, match=r"model_kv_state_gb=2\.0GiB"):
+        worker.determine_available_memory()
 
 
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
