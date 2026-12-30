@@ -146,14 +146,20 @@ def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
             - 1,
         )
         monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+        logged = []
+        monkeypatch.setattr(
+            kernel.logger, "info_once", lambda msg, *a: logged.append(msg % a)
+        )
         windowed = kernel._build_combine_kernel(**args, landed=landed)
         windowed = jax.block_until_ready(windowed(arrivals, coef, pos))
     # A window read before its DMA wait shows up as a race in interpret mode.
     assert ipc.races is not None and not ipc.races.races_found
     assert _windowed(names)
     # The landed kernel takes its tables by scalar prefetch, so a windowed
-    # build never builds it.
+    # build never builds it, and says so when landed was asked for.
     assert len(_landed(names)) == landed_builds
+    fallback = [m for m in logged if "using the windowed per-row DMA" in m]
+    assert bool(fallback) is landed, logged
     np.testing.assert_array_equal(
         np.asarray(windowed, dtype=np.float32), np.asarray(prefetch, dtype=np.float32)
     )
