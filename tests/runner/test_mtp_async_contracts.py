@@ -27,14 +27,17 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.worker import gpu_model_runner
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUCopyState,
+)
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+    CachedRequestState,
+    InputBatch,
 )
 
 pytestmark = pytest.mark.tpu_test
@@ -85,7 +88,6 @@ def make_runner(device, monkeypatch, k):
     runner._mamba_state_pos = {}
     runner._mamba_offset_seeded = set()
     runner._read_offset_scratch = {}
-    runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
     # Real upstream batch operations and CPU token buffers. The kernels being
@@ -123,13 +125,7 @@ def cached_step(runner, req_ids, *, num_scheduled=4):
     output.total_num_scheduled_tokens = num_scheduled * len(req_ids)
     output.scheduled_cached_reqs = CachedRequestData(
         req_ids=list(req_ids),
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={
-            rid: runner.requests[rid].prompt_token_ids
-            + runner.requests[rid].output_token_ids
-            for rid in req_ids
-        },
         new_block_ids=[None] * len(req_ids),
         num_computed_tokens=[
             runner.requests[rid].num_computed_tokens for rid in req_ids
@@ -172,6 +168,7 @@ def test_mamba_read_offset_follows_storage_owner(
     runner._mamba_copy_plan = [(0, [torch.zeros((16, 8), device=device)])]
     runner._mamba_state_block_size = 256
     runner._mamba_ckpt_window = 4
+    runner._two_slot_ckpts = False
     runner._pool_block_split = 1
     runner.cache_config = SimpleNamespace(block_size=256)
     runner._pending_mamba_state_copies = []
@@ -241,6 +238,7 @@ def test_mamba_read_offset_follows_storage_owner(
                 block_ids=a.block_ids,
                 num_computed_tokens=0,
                 lora_request=None,
+                prefill_token_ids=list(range(10)),
             )
         ]
         enter("A", output)
@@ -252,18 +250,16 @@ def test_mamba_read_offset_follows_storage_owner(
     assert actual == expected, "same live KV owner must retain its accepted checkpoint"
 
 
-def scheduler_for(request, k):
+def scheduler_for(request):
     scheduler = object.__new__(AsyncScheduler)
     scheduler.requests = {request.request_id: request}
     scheduler.defer_block_free = False
     scheduler._inflight_prefills = set()
-    scheduler.enable_return_routed_experts = False
     scheduler.num_sampled_tokens_per_step = 1
-    scheduler.use_v2_model_runner = False
+    scheduler.current_step = 0
+    scheduler.decode_stagger = 1
     scheduler.use_pp = False
     scheduler.scheduler_config = SimpleNamespace(async_scheduling=True)
-    scheduler.prev_step_scheduled_req_ids = {request.request_id}
-    scheduler._spec_token_placeholders = [-1] * k
     return scheduler
 
 
@@ -276,7 +272,7 @@ def test_bootstrap_commits_once_after_upstream_update(device, monkeypatch, k):
     runner.input_batch.refresh_metadata()
     request = Request("A", list(range(10)), state.sampling_params, None)
     request.status = RequestStatus.RUNNING
-    scheduler = scheduler_for(request, k)
+    scheduler = scheduler_for(request)
     prefill = SchedulerOutput.make_empty()
     prefill.num_scheduled_tokens = {"A": 10}
     prefill.total_num_scheduled_tokens = 10
@@ -317,7 +313,6 @@ def test_bootstrap_commits_once_after_upstream_update(device, monkeypatch, k):
     decode.scheduled_spec_decode_tokens = {"A": [-1] * k} if k else {}
     decode.scheduled_cached_reqs = scheduler._make_cached_request_data(
         [request],
-        [],
         decode.num_scheduled_tokens,
         decode.scheduled_spec_decode_tokens,
         {"A": KVCacheBlocks(([],))},
@@ -340,9 +335,10 @@ def substitution_runner(device, k):
     runner = object.__new__(TPUModelRunner)
     runner.device = device
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
-    runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     return runner
 
 
@@ -424,7 +420,7 @@ def test_dynamic_schedule_verifies_leading_drafts(device, num_spec_tokens_to_sch
         "A", list(range(10)), SamplingParams(temperature=0, max_tokens=32), None
     )
     request.status = RequestStatus.RUNNING
-    scheduler = scheduler_for(request, k)
+    scheduler = scheduler_for(request)
     prefill = SchedulerOutput.make_empty()
     prefill.num_scheduled_tokens = {"A": 10}
     prefill.total_num_scheduled_tokens = 10
