@@ -17,7 +17,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import config, pcp_metadata
+from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+    config,
+    pcp_metadata,
+    pcp_wrapper,
+)
 
 _PROJECTION_TOKEN_BLOCK_SIZE = 1024
 _NUM_QKV_OUT_BLOCKS = 72
@@ -157,6 +161,16 @@ def test_schedule_splits_cross_request_batch_flat_pcp_rounds(projection_chunks):
         np.asarray(metadata.p_id_is_last_tile.data[:7]),
         [False, False, False, True, False, False, True],
     )
+
+
+@pytest.mark.parametrize(
+    ("shard_value_dim", "chunks"),
+    [(128, 2), (1024, 2), (1152, 1), (2048, 1)],
+)
+def test_projection_token_block_is_one_chunk_past_one_z_tile(shard_value_dim, chunks):
+    # One physical Z tile holds 8 x 128 = 1024 value channels.
+    block = pcp_wrapper._projection_token_block_size(shard_value_dim, 128)
+    assert block == chunks * 128
 
 
 def test_dual_coordinates_separate_token_ownership_from_absolute_state():
