@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prepare and gather packed FP8 candidate caches for cross-layer reuse."""
 
+import functools
 from collections.abc import Callable
 from typing import NamedTuple, cast
 
@@ -603,7 +604,7 @@ def canonical_candidate_blocks(
 def _canonical_candidate_blocks_ref(
     candidates, table, block, width, cache_pages, page_size
 ):
-    """Partition each pair into three sorted segments with two XLA sorts.
+    """Partition each pair into three sorted segments with two Pallas sorts.
 
     The first sort finds who lists each block, the second orders the union by
     (segment, ID); no union slot is compared with every candidate.
@@ -626,27 +627,13 @@ def _canonical_candidate_blocks_ref(
         (physical_block_ids.reshape(*flat.shape, parts) >= 0) | ~needed, axis=-1
     )
     valid &= (flat >= 0) & (flat < blocks)
-    # Sorting (ID, query) keys puts a block's query-0 listings right before
-    # its query-1 listings, so neighbours alone tell who lists it, repeats
-    # included. Each block keeps one representative: its first query-1 key,
-    # else its last query-0 key.
     second = jnp.arange(flat.shape[1]) >= per_query
-    keys = jnp.sort(jnp.where(valid, flat * 2 + second, 2 * blocks), axis=-1)
-    previous = jnp.pad(keys[:, :-1], ((0, 0), (1, 0)), constant_values=-1)
-    following = jnp.pad(keys[:, 1:], ((0, 0), (0, 1)), constant_values=-1)
-    listed_second = (keys & 1) == 1
-    first_second = listed_second & (previous != keys)
-    only_first = ~listed_second & (following != keys) & (following != keys + 1)
-    # Segments A-only, shared, B-only; repeats and invalid IDs sort last.
-    category = jnp.where(
-        first_second, jnp.where(previous == keys - 1, 1, 2), jnp.where(only_first, 0, 3)
-    )
-    ids = keys >> 1
-    category = jnp.where(ids < blocks, category, 3)
     shift = max(1, blocks.bit_length())
     if 3 << shift > jnp.iinfo(jnp.int32).max:
         raise ValueError("Candidate block IDs leave no room for the segment key")
-    keys = jnp.sort((category << shift) | ids, axis=-1)
+    keys = _segment_keys(
+        jnp.where(valid, flat * 2 + second, 2 * blocks), blocks=blocks, shift=shift
+    )
     candidate_block_ids = jnp.where(keys >> shift < 3, keys & ((1 << shift) - 1), -1)
     physical_block_ids = resolve_candidate_blocks(
         candidate_block_ids,
@@ -659,6 +646,139 @@ def _canonical_candidate_blocks_ref(
         [(keys >> shift == segment).sum(axis=1) for segment in range(3)], axis=1
     )
     return candidate_block_ids, physical_block_ids, counts.astype(jnp.int32)
+
+
+# The sort layout assumes an (8, 128) int32 vector: one row per sublane.
+_SORT_ROWS, _SORT_LANES = 8, 128
+
+
+def _segment_keys(keys, *, blocks, shift):
+    """Sorted (segment << shift | ID) keys of rows of (ID << 1 | query) keys.
+
+    Invalid listings are 2 * blocks. Row tiles holding no valid listing skip
+    both sorts: their result is constant, so the cost follows the live pairs,
+    not the bucket.
+    """
+    rows, count = keys.shape
+    width = max(_SORT_LANES, 1 << (count - 1).bit_length())
+    padded_rows = pl.cdiv(rows, _SORT_ROWS) * _SORT_ROWS
+    keys = jnp.pad(
+        keys,
+        ((0, padded_rows - rows), (0, width - count)),
+        constant_values=2 * blocks,
+    )
+    live = (keys != 2 * blocks).reshape(padded_rows // _SORT_ROWS, -1).any(axis=1)
+    spec = pl.BlockSpec((_SORT_ROWS, width), lambda i, _: (i, 0))
+    result = pl.pallas_call(
+        functools.partial(_segment_keys_kernel, blocks=blocks, shift=shift),
+        out_shape=jax.ShapeDtypeStruct(keys.shape, jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(padded_rows // _SORT_ROWS,),
+            in_specs=(spec,),
+            out_specs=spec,
+        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=jax.default_backend() != "tpu",
+        name="paged_mqa_candidate_segments",
+    )(live.astype(jnp.int32), keys)
+    # The kernel stores sorted position l * chunks + c at column c * lanes + l.
+    result = result.reshape(padded_rows, width // _SORT_LANES, _SORT_LANES)
+    return result.transpose(0, 2, 1).reshape(padded_rows, width)[:rows, :count]
+
+
+def _segment_keys_kernel(live_ref, keys_ref, out_ref, *, blocks, shift):
+    lanes = _SORT_LANES
+    live = live_ref[pl.program_id(0)] != 0
+
+    @pl.when(jnp.logical_not(live))
+    def empty():
+        # Every listing is invalid: one repeated key in the last segment.
+        out_ref[...] = jnp.full(out_ref.shape, (3 << shift) | blocks, jnp.int32)
+
+    @pl.when(live)
+    def partition():
+        # Sorting ignores input order, so each column holds any listing.
+        chunks = [
+            keys_ref[:, pl.ds(c * lanes, lanes)]
+            for c in range(keys_ref.shape[1] // lanes)
+        ]
+        lane = lax.broadcasted_iota(jnp.int32, chunks[0].shape, 1)
+        chunks = _bitonic_sort(chunks, lane)
+        # Sorted (ID, query) keys put a block's query-0 listings right before
+        # its query-1 listings, so neighbours alone tell who lists it, repeats
+        # included. Each block keeps one representative: its first query-1
+        # key, else its last query-0 key.
+        edge = jnp.full_like(chunks[0], -1)
+        last = jnp.where(lane == 0, edge, pltpu.roll(chunks[-1], 1, 1))
+        first = jnp.where(lane == lanes - 1, edge, pltpu.roll(chunks[0], lanes - 1, 1))
+        segments = []
+        for c, x in enumerate(chunks):
+            previous = chunks[c - 1] if c else last
+            following = chunks[c + 1] if c + 1 < len(chunks) else first
+            listed_second = (x & 1) == 1
+            first_second = listed_second & (previous != x)
+            only_first = ~listed_second & (following != x) & (following != x + 1)
+            # Segments A-only, shared, B-only; repeats and invalid IDs sort last.
+            category = jnp.where(
+                first_second,
+                jnp.where(previous == x - 1, 1, 2),
+                jnp.where(only_first, 0, 3),
+            )
+            ids = x >> 1
+            category = jnp.where(ids < blocks, category, 3)
+            segments.append((category << shift) | ids)
+        for c, x in enumerate(_bitonic_sort(segments, lane)):
+            out_ref[:, pl.ds(c * lanes, lanes)] = x
+
+
+def _bitonic_sort(chunks, lane):
+    """Sort each row ascending; row r's position l * len(chunks) + c is chunks[c][r, l].
+
+    Low position bits select the vector, so the short distances, which most
+    steps use, pair whole vectors; only the long ones rotate lanes.
+    """
+    size = 2
+    while size <= len(chunks) * chunks[0].shape[-1]:
+        distance = size // 2
+        while distance:
+            chunks = _compare_exchange(chunks, lane, size, distance)
+            distance //= 2
+        size *= 2
+    return chunks
+
+
+def _compare_exchange(chunks, lane, size, distance):
+    count, lanes = len(chunks), chunks[0].shape[-1]
+    chunks = list(chunks)
+    # Ascending where position & size == 0: a vector bit or a lane bit.
+    ascending = None if size < count else (lane & (size // count)) == 0
+    if distance < count:
+        for c in range(count):
+            if c & distance:
+                continue
+            low = jnp.minimum(chunks[c], chunks[c + distance])
+            high = jnp.maximum(chunks[c], chunks[c + distance])
+            if ascending is not None:
+                low, high = (
+                    jnp.where(ascending, low, high),
+                    jnp.where(ascending, high, low),
+                )
+            elif c & size:
+                low, high = high, low
+            chunks[c], chunks[c + distance] = low, high
+        return chunks
+    step = distance // count
+    lower = (lane & step) == 0
+    take_min = lower == ascending
+    for c, x in enumerate(chunks):
+        partner = jnp.where(
+            lower, pltpu.roll(x, lanes - step, 1), pltpu.roll(x, step, 1)
+        )
+        chunks[c] = jnp.where(
+            take_min, jnp.minimum(x, partner), jnp.maximum(x, partner)
+        )
+    return chunks
 
 
 def _resolve_blocks_sc(blocks, table, block, cache_pages, page_size):

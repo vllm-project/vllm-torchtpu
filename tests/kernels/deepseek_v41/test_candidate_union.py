@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XLA candidate pair unions: segments, repeats, invalid IDs, page validity."""
+"""Candidate pair unions: segments, repeats, invalid IDs, page validity."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -56,16 +56,17 @@ def _expected(candidates, table, block, width, page_size):
 
 
 @pytest.mark.parametrize(
-    "rows,per_query,blocks,table_columns,page_size,block,repeats",
+    "rows,per_query,blocks,table_columns,page_size,block,repeats,idle",
     [
-        (16, 2048, 131072, 4096, 256, 8, False),  # Decode: 1M-token contexts.
-        (16, 2048, 131072, 4096, 256, 8, True),
-        (4, 128, 2000, 70, 8, 16, True),  # Blocks spanning two pages.
-        (3, 64, 300, 40, 256, 8, False),
+        (16, 2048, 131072, 4096, 256, 8, False, 0),  # Decode: 1M-token contexts.
+        (16, 2048, 131072, 4096, 256, 8, True, 0),
+        (4, 128, 2000, 70, 8, 16, True, 0),  # Blocks spanning two pages.
+        (3, 64, 300, 40, 256, 8, False, 0),
+        (20, 100, 5000, 70, 256, 8, True, 12),  # Idle trailing pairs, odd count.
     ],
 )
 def test_candidate_union(
-    rows, per_query, blocks, table_columns, page_size, block, repeats
+    rows, per_query, blocks, table_columns, page_size, block, repeats, idle
 ):
     rng = np.random.default_rng(rows * per_query + block)
     candidates = np.stack(
@@ -79,6 +80,7 @@ def test_candidate_union(
     candidates[rng.random(candidates.shape) < 0.05] = -1
     shared = rng.random((rows, per_query)) < 0.6
     candidates[:, 1][shared] = candidates[:, 0][shared]
+    candidates[rows - idle :] = -1
     table = rng.integers(0, CACHE_PAGES, (rows, table_columns)).astype(np.int32)
     table[rng.random(table.shape) < 0.02] = -1
     width = blocks * block
