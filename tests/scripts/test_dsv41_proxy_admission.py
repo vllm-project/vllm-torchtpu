@@ -138,3 +138,22 @@ def test_workers_share_one_router():
         parent.cancel()
 
     asyncio.run(scenario())
+
+
+def test_preload_fills_free_slots_before_it_queues():
+    async def scenario():
+        gate = _router_cls()(dp=2, slots=1, rank_tokens=10**9, preload=1)
+        assert await gate.reserve(100) == 0
+        # Rank 1 has the free slot; then rank 1, with less context, takes the
+        # first extra request.
+        assert await gate.reserve(10) == 1
+        assert await gate.reserve(10) == 1
+        # Rank 1 already has one waiting, so rank 0 is next, whatever its context.
+        assert await gate.reserve(10) == 0
+        full = asyncio.ensure_future(gate.reserve(10))
+        await asyncio.sleep(0)
+        assert not full.done() and gate.active == [2, 2]
+        await gate.release(0, 100)
+        assert await full == 0
+
+    asyncio.run(scenario())

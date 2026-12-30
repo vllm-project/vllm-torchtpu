@@ -25,6 +25,8 @@
 #   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host;  ""
 #                   D_JOB: up to K_D of them); too old ones are replaced
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
+#   D_PRELOAD       requests a D rank holds beyond SYS_SLOTS, whose KV  2
+#                   it pulls while they wait for a slot (dp16)
 #   D_LATE          1: the proxy takes a D slot only once P answered  1
 #   D_AFFINITY      1: the proxy prefers the D rank caching the prefix 1
 #   P_API_SERVERS, D_API_SERVERS  API server processes per P host / on D 8, 16
@@ -50,8 +52,8 @@ IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna
 CLUSTER=${CLUSTER:-cloud-tpu-shared-capacity-cdk} MEM=${MEM:-900Gi} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
 K_P=${K_P:-1} K_D=${K_D:-1} D_TOPO=${D_TOPO:-ep8} PHASES=${PHASES:-smoke 1a} SYS_USERS=${SYS_USERS:-570} SYS_SLOTS=${SYS_SLOTS:-11}
 case $D_TOPO in
-  ep8) D_RECIPE=$RECIPE D_TASK=d_ep8.sh D_CHIPS=4 ;;
-  dp16) D_RECIPE=$RECIPE-dp16 D_TASK=d16_task.sh D_CHIPS=8 ;;
+  ep8) D_RECIPE=$RECIPE D_TASK=d_ep8.sh D_CHIPS=4 D_PRELOAD=0 ;;
+  dp16) D_RECIPE=$RECIPE-dp16 D_TASK=d16_task.sh D_CHIPS=8 D_PRELOAD=${D_PRELOAD:-2} ;;
   *) echo "D_TOPO is ep8 or dp16" >&2; exit 2 ;;
 esac
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); head=$(git -C "$repo" rev-parse --short=10 HEAD)
@@ -130,7 +132,7 @@ done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
 for j in "$P_JOB" "${ds[@]}" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
-d_cmd="D_TAP=${D_TAP:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_cmd="SYS_SLOTS=$SYS_SLOTS D_PRELOAD=$D_PRELOAD D_TAP=${D_TAP:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=() d_globs=
 for i in "${!ds[@]}"; do
   d_inbox[i]=$(inbox "${ds[$i]}"); submit "${d_inbox[i]}" "$name-d" "$d_cmd"
@@ -144,7 +146,7 @@ for i in "${!peers[@]}"; do
 done
 PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
-P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS='$SYS_USERS' SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
+P_SERVE=$(( 1 - CLIENT_POD )) D_PRELOAD=$D_PRELOAD D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS='$SYS_USERS' SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P and D start within ~25 min, then $PHASES"
 for _ in $(seq 1800); do  # <= 5 h

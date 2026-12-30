@@ -312,6 +312,27 @@ def test_a_waiting_request_takes_a_slot_only_when_its_kv_is_exact():
         assert dp_step._enters_in_slot(scheduler, request) == enters, request_id
 
 
+def test_loaded_requests_beyond_the_row_cap_do_not_grow_the_step():
+    """A decode rank loads the next requests' KV while its rows are full. Counted
+    into the promise, one of them moved all 16 ranks to the next program size."""
+    scheduler = _Scheduler()
+    scheduler.max_num_active_reqs = rows = BUCKETS[2] // (1 + DRAFTS)
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(
+        is_kv_producer=False, is_kv_consumer=True
+    )
+    scheduler.connector = SimpleNamespace(skips_prefix_replay=lambda request: True)
+    scheduler.running = [_Request(f"r{i}", 500, 500, False) for i in range(rows)]
+    for busy in (rows, rows - 1):  # Full, then with one row free.
+        scheduler.running = scheduler.running[:busy]
+        for name in ("next", "after"):
+            request = _Request(name, 500, 499, False)
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+            request.kv_transfer_params = {"remote_host": "p"}
+            scheduler.kv_holding_waiting.append(request)
+            scheduler.finished_recving_kv_req_ids.add(name)
+        assert dp_step._promised_slots(scheduler) == rows
+
+
 def test_a_prefill_server_admits_on_every_step():
     """Its ranks never promise slots, so a prompt never waits for a step."""
     scheduler = _Scheduler()

@@ -64,3 +64,31 @@ def test_admission_in_the_wait_is_the_next_schedules(
     assert in_wait == in_schedule
     # The sibling found the prefix in the cache: it loads less than the prefix.
     assert in_wait["sibling"][1] < len(PROMPT)
+
+
+def test_a_load_starts_while_every_row_is_busy(tmp_path, monkeypatch, same_step):  # noqa: F811
+    scheduler = make_scheduler(tmp_path, monkeypatch, budget=2048)
+    connector = scheduler.connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.side_effect = lambda request, local: (
+        request.num_tokens - 1 - local,
+        True,
+    )
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    connector.has_pending_block_frees.return_value = False
+    scheduler.max_num_active_reqs = 1
+
+    def load(name, prompt):
+        request = make_request(name, prompt)
+        request.kv_transfer_params = {"remote_host": "prefill"}
+        scheduler.add_request(request)
+        assert admit_off.ineligible(scheduler, request) is None
+        assert admit_off.admit_one(scheduler, request)
+        scheduler.finished_recving_kv_req_ids.add(name)
+        return request
+
+    load("running", PROMPT)
+    assert "running" in scheduler.schedule().num_scheduled_tokens
+    load("next", tokens(3, 1500))
+    assert "next" not in scheduler.schedule().num_scheduled_tokens
+    scheduler.max_num_active_reqs = 2  # a row frees
+    assert "next" in scheduler.schedule().num_scheduled_tokens

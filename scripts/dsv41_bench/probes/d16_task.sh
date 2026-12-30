@@ -39,6 +39,8 @@ export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16
 # every 512 takes 0.21 ms off the mean step (s201d).
 # The second table takes 11.8 GiB per rank; 0.93, the colocated recipe's share, gives most of it back to KV.
 extra='--hf-overrides {"head_dtype":"bfloat16"} --dp-sync-interval 512 --gpu-memory-utilization 0.93'
+# With early pulls (D_PRELOAD) a rank holds more requests than rows; the cap keeps its step at the 128-row program.
+(( ${D_PRELOAD:-0} == 0 )) || extra+=" --max-num-active-seqs $SYS_SLOTS"
 if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (server_step_worker.py)
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"

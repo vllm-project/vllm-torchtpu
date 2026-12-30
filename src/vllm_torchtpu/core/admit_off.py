@@ -206,9 +206,11 @@ def ineligible(sched: Any, request: Any) -> str | None:
         return "holds_blocks"
     if sched.pause_state != PauseState.UNPAUSED:
         return "paused"
+    # Not max_num_active_reqs: a load takes no row of the step, so the next
+    # request's KV can arrive while every row is busy. schedule() gives it a row.
     if (
         len(sched.running) + sched.num_waiting_for_streaming_input
-        >= sched.max_num_active_reqs
+        >= sched.max_num_running_reqs
     ):
         return "no_slot"
     if sched.kv_cache_manager.usage > MAX_POOL_USAGE:

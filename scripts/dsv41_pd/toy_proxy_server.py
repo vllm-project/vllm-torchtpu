@@ -1120,6 +1120,10 @@ class _ContextDecodeRouter:
     held until D takes the request, which bounds the finished KV pinned in
     P's HBM by the window.
 
+    PROXY_DECODE_PRELOAD=N lets a rank hold N requests beyond its slots, whose
+    KV it pulls while they wait for one (D caps its rows with
+    --max-num-active-seqs). The ranks with the fewest such requests go first.
+
     PROXY_DECODE_AFFINITY=1 also sends a request to the D rank holding its
     longest cached prefix (block hashes as _DecodeRouter, an LRU of
     PROXY_DECODE_CACHE_TOKENS per rank), as long as that does not raise the
@@ -1130,12 +1134,13 @@ class _ContextDecodeRouter:
 
     def __init__(
         self, dp: int, slots: int, rank_tokens: int, p_ranks: int = 0, p_window: int = 0,
-        cache_tokens: int = 0,
+        cache_tokens: int = 0, preload: int = 0,
     ):
         if dp < 1 or slots < 1:
             raise ValueError("context routing needs PROXY_DECODE_DP and PROXY_DECODE_SLOTS >= 1")
         self.dp = dp
         self.slots = slots
+        self.preload = preload
         self.rank_tokens = rank_tokens
         self.active = [0] * dp
         self.context = [0] * dp
@@ -1159,6 +1164,9 @@ class _ContextDecodeRouter:
         or with affinity the longest cached prefix among the ranks that keep
         the largest summed context no higher than that choice would."""
         fits = [r for r in ranks if self._fits(r, tokens)]
+        # How many requests would wait on each rank for a slot, this one included.
+        ahead = {r: max(self.active[r] + 1 - self.slots, 0) for r in fits}
+        fits = [r for r in fits if ahead[r] == min(ahead.values())]
         best = min(fits, key=lambda r: (self.context[r], self.active[r], r))
         if self.caches is not None and hashes:
             ceiling = max(max(self.context), self.context[best] + tokens)
@@ -1189,7 +1197,7 @@ class _ContextDecodeRouter:
 
     def _fits(self, rank: int, tokens: int) -> bool:
         # An empty rank takes any request, so one over the token cap still runs.
-        return self.active[rank] < self.slots and (
+        return self.active[rank] < self.slots + self.preload and (
             self.active[rank] == 0 or self.context[rank] + tokens <= self.rank_tokens
         )
 
@@ -1294,6 +1302,7 @@ _CONTEXT_ROUTER = (
             if os.environ.get("PROXY_DECODE_AFFINITY", "0") == "1"
             else 0
         ),
+        preload=_env_int("PROXY_DECODE_PRELOAD", 0),
     )
     if os.environ.get("PROXY_DECODE_ROUTING") == "context"
     else None
