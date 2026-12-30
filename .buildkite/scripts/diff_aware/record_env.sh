@@ -61,17 +61,21 @@ diff_aware_upload_recordings() {
 # their own, named by this job's retry: build_map.py reads a folder with no
 # manifest, one where a listed file never arrived, or one with recordings from
 # a retry that left no manifest, as an upload that stopped part-way. Every
-# upload (a retried job, a pod's SIGTERM trap) adds its own. An empty folder
-# gets none, as it uploads nothing.
+# upload (a retried job, a pod's SIGTERM trap) adds its own. Empty files (such
+# as pytest.installed) are not listed: they hold no record to lose, and an
+# upload that skipped them must not read as incomplete. An empty folder gets
+# no manifest, as it uploads nothing.
 _diff_aware_list_upload() {
-  local dir="${FNREC_OUT:-}" names="" manifest f
+  local dir="${FNREC_OUT:-}" names="" files=0 manifest f
   [ -n "$dir" ] && [ -d "$dir" ] || return 0
   for f in "$dir"/*; do
     [ -f "$f" ] || continue
     case "${f##*/}" in manifest.*) continue ;; esac
+    files=1
+    [ -s "$f" ] || continue
     names+="${f##*/}"$'\n'
   done
-  [ -n "$names" ] || return 0
+  [ "$files" = 1 ] || return 0
   manifest="$dir/manifest.${BUILDKITE_RETRY_COUNT:-0}.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
   if ! { printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest"; }; then
     rm -f "$manifest.tmp"

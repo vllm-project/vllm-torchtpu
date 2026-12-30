@@ -243,9 +243,12 @@ class RecordEnvTest(unittest.TestCase):
         script = (
             f". {_REPO_ROOT / _RECORD_ENV}\n"
             "diff_aware_upload_recordings\n"
-            'touch "$FNREC_OUT/fn.h.a.1.txt" "$FNREC_OUT/pytest.1.jsonl"\n'
+            'echo x > "$FNREC_OUT/fn.h.a.1.txt"\n'
+            'echo x > "$FNREC_OUT/pytest.1.jsonl"\n'
+            # Empty, like the marker install.py writes: never listed.
+            ': > "$FNREC_OUT/pytest.installed"\n'
             "diff_aware_upload_recordings\n"
-            'touch "$FNREC_OUT/fn.h.b.2.txt"\n'
+            'echo x > "$FNREC_OUT/fn.h.b.2.txt"\n'
             "diff_aware_upload_recordings\n"
         )
         env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
@@ -268,7 +271,7 @@ class RecordEnvTest(unittest.TestCase):
         self.assertTrue(all(p.name.startswith(prefix) for p in manifests), manifests)
         self.assertEqual(
             sorted(p.name for p in out.iterdir() if p not in manifests),
-            ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],
+            ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl", "pytest.installed"],
         )
         self.assertEqual(
             sorted(sorted(p.read_text(encoding="utf-8").split()) for p in manifests),
