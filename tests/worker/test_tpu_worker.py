@@ -1598,9 +1598,9 @@ class _ReloadableModel(torch.nn.Module):
         return set(params)
 
 
-def test_runner_reload_weights_reloads_the_model_in_place():
-    """vLLM's in-place reload through the runner, on a weight the TPU linear
-    method has flipped, then a reset of the state built from the old weights."""
+def _reloadable_runner():
+    """A model with one dense weight the TPU linear method has flipped, and a
+    runner stand-in for TPUModelRunner.reload_weights that records resets."""
     method = VllmUnquantizedLinearMethod()
     model = _ReloadableModel()
     model.proj = torch.nn.Module()
@@ -1608,7 +1608,6 @@ def test_runner_reload_weights_reloads_the_model_in_place():
     model.proj.quant_method = method
     record_metadata_for_reloading(model)
     method.process_weights_after_loading(model.proj)
-    live = model.proj.weight
     resets = []
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -1621,6 +1620,14 @@ def test_runner_reload_weights_reloads_the_model_in_place():
         reset_encoder_cache=lambda: resets.append("encoder"),
         reset_mm_cache=lambda: resets.append("mm"),
     )
+    return method, model, runner, resets
+
+
+def test_runner_reload_weights_reloads_the_model_in_place():
+    """vLLM's in-place reload through the runner, on a weight the TPU linear
+    method has flipped, then a reset of the state built from the old weights."""
+    method, model, runner, resets = _reloadable_runner()
+    live = model.proj.weight
     new_weight = torch.randn(32, 16)
 
     TPUModelRunner.reload_weights(
@@ -1631,6 +1638,33 @@ def test_runner_reload_weights_reloads_the_model_in_place():
     x = torch.randn(4, 16)
     torch.testing.assert_close(method.apply(model.proj, x), x @ new_weight.T)
     assert resets == ["lora", "encoder", "mm"]
+
+
+@pytest.mark.parametrize("guard", ["megakernel", "sequence_parallel"])
+def test_runner_reload_weights_refuses_stale_weight_copies(guard):
+    """Like TPUWorker's other in-place weight updates, the reload refuses a
+    serving megakernel and sequence-parallel linears, whose load-time copies
+    of the weights it would leave stale, before it changes any weight."""
+    from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
+
+    _, model, runner, resets = _reloadable_runner()
+    loaded = model.proj.weight.detach().clone()
+    if guard == "megakernel":
+        runner._megakernel = SimpleNamespace(serving=True)
+        refused = pytest.raises(MegakernelUnsupported, match="weight_update")
+    else:
+        sp_linear = SequenceParallelLinear.__new__(SequenceParallelLinear)
+        torch.nn.Module.__init__(sp_linear)
+        model.sp = sp_linear
+        refused = pytest.raises(NotImplementedError, match="stale")
+
+    with refused:
+        TPUModelRunner.reload_weights(
+            runner, weights_iterator=[("proj.weight", torch.randn(32, 16))]
+        )
+
+    torch.testing.assert_close(model.proj.weight, loaded)
+    assert resets == []
 
 
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])

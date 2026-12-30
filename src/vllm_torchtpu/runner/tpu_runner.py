@@ -7309,9 +7309,18 @@ class TPUModelRunner(GPUModelRunner):
         """Reloads the weights in place, for TPUWorker.reload_weights. The
         body of vLLM v0.33.0's GPUModelRunner.reload_weights, which the copy
         in runner/vllm_v1 does not keep: vLLM's in-place reload, then a reset
-        of the LoRA, encoder and multimodal state built from the old weights."""
+        of the LoRA, encoder and multimodal state built from the old weights.
+
+        Like TPUWorker's other in-place weight updates, it first refuses a
+        serving megakernel and sequence-parallel linears: the reload would
+        leave the megakernel's packed weights and the linears' load-time
+        replicas of the other ranks' shards stale."""
         from vllm.model_executor.model_loader.reload import inplace
 
+        from vllm_torchtpu.distributed import sequence_parallel
+
+        megakernel_adapter.guard_weight_update(self)
+        sequence_parallel.guard_weight_update(self.get_model())
         inplace.reload_weights(
             self.vllm_config,
             self.get_model(),
