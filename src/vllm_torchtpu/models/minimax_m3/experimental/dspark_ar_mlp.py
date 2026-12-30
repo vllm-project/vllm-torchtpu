@@ -72,8 +72,8 @@ SELFTEST_TIMEOUT_S = 300
 _SELFTEST_REL_TOL = 2**-5
 
 # The largest draft bucket the kernel takes: its deviceless tpu7x compiles and
-# the arm self-test cover 16..320 rows (2 gate_up + 2 down tiles in flight at
-# 320; fewer prefetched bytes than the XLA path's weight stream beyond).
+# the arm self-test cover 16..320 rows (bf16: 4 gate_up + 6 down tiles in
+# flight at 320 under `rh.MLP_VMEM_WIDE_BYTES`).
 MAX_ROWS = 320
 
 A = jax.Array

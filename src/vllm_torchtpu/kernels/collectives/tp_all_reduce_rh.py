@@ -589,6 +589,14 @@ MLP_KT = 512
 MLP_NT = 512
 # Its VMEM limit (a tpu7x TensorCore has 64 MiB).
 MLP_VMEM_BYTES = 48 << 20
+# The limit for row counts where MLP_VMEM_BYTES leaves fewer than
+# MLP_MIN_GU_SLOTS gate_up tiles in flight: there the weights left to stream
+# after the all-reduce dominate (TP8 tpu7x, bf16 mode, 8-TC bench, per call:
+# 256 rows 62.4 -> 59.7 us, 288 rows 66.9 -> 64.9, 320 rows 78.3 -> 71.0).
+# With more tiles fitting the 48 MiB limit, prefetching further slows the
+# all-reduce (160 rows 40.2 -> 41.1 us at 60 MiB). f32 mode is not measured.
+MLP_VMEM_WIDE_BYTES = 60 << 20
+MLP_MIN_GU_SLOTS = 4
 # Down tiles in flight it keeps room for (one-TensorCore probe kw/armlp, 128
 # rows, after a 22.7 us spin: 2 tiles 33.0 us, 4 tiles 28.5, 6 tiles 28.7).
 MLP_DN_SLOTS = 5
@@ -612,11 +620,21 @@ def mlp_vmem_bytes(m: int, h: int, i2: int, slots_gu: int, slots_dn: int,
 def mlp_slots(m: int, h: int, i2: int, mode: str = "bf16",
               xchg: bool = False) -> tuple[int, int] | None:
     """(gate_up tiles, down tiles) in flight for [m, h] rows within
-    MLP_VMEM_BYTES (4 MiB headroom); None when one gate_up and two down tiles
-    do not fit or the shape does not tile."""
+    MLP_VMEM_BYTES, or MLP_VMEM_WIDE_BYTES where that leaves fewer than
+    MLP_MIN_GU_SLOTS gate_up tiles (4 MiB headroom); None when one gate_up and
+    two down tiles do not fit MLP_VMEM_BYTES or the shape does not tile."""
     if not supported(m, h) or m % 8 or h % MLP_KT or h % MLP_NT or i2 % 256:
         return None
-    room = MLP_VMEM_BYTES - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode, xchg)
+    slots = _mlp_slots(m, h, i2, mode, xchg, MLP_VMEM_BYTES)
+    # A shape that does not fit the base limit keeps the caller's other path.
+    if slots is not None and slots[0] < MLP_MIN_GU_SLOTS:
+        slots = _mlp_slots(m, h, i2, mode, xchg, MLP_VMEM_WIDE_BYTES)
+    return slots
+
+
+def _mlp_slots(m: int, h: int, i2: int, mode: str, xchg: bool,
+               limit: int) -> tuple[int, int] | None:
+    room = limit - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode, xchg)
     gu_tile, dn_tile = MLP_KT * i2 * 2, (i2 // 2) * MLP_NT * 2
     # gate_up first (consumption order), keeping MLP_DN_SLOTS down tiles in
     # flight where two gate_up tiles fit beside them (with two down tiles the

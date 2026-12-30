@@ -452,6 +452,26 @@ def test_rh_add_norm_mlp(interpret, rows, mode):
     _close(y, ref, 2.0**-5)
 
 
+@pytest.mark.parametrize("rows", [64, 160, 224, 256, 320])
+def test_mlp_slots_widen_only_where_gate_up_starves(rows):
+    """The wide VMEM limit applies only where the base limit fits but leaves
+    fewer than MLP_MIN_GU_SLOTS gate_up tiles in flight, and its tiles fit it;
+    a shape the base limit does not fit stays unsupported."""
+    i2 = 3072
+    base = rh._mlp_slots(rows, H, i2, "bf16", True, rh.MLP_VMEM_BYTES)
+    slots = rh.mlp_slots(rows, H, i2, "bf16", True)
+    if base is None:
+        assert slots is None
+        return
+    g, d = slots
+    if base[0] >= rh.MLP_MIN_GU_SLOTS:
+        assert (g, d) == base
+    else:
+        assert g >= rh.MLP_MIN_GU_SLOTS
+        need = rh.mlp_vmem_bytes(rows, H, i2, g, d, "bf16", True) + (4 << 20)
+        assert need <= rh.MLP_VMEM_WIDE_BYTES
+
+
 @pytest.mark.parametrize("rows,mode,nparts", [(16, "f32", 2), (96, "bf16", 3)])
 def test_rh_fused_xchg_same_bits(interpret, rows, mode, nparts):
     """The MLP and linear kernels give the same bits with the all-reduce's
