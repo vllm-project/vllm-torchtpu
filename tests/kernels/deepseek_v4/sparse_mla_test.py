@@ -238,6 +238,34 @@ def create_cache(rng, total_pages, page_size, head_dim, kv_dtype):
 
 
 class CorrectnessTest(parameterized.TestCase):
+    @parameterized.parameters(
+        (16, 2048),
+        (120, 172000),
+        (128, 2048),
+        (130, 172000),
+        (1000, 16384),
+        (1024, 1048576),
+    )
+    def test_gather_page_ids(self, tokens, context):
+        """Page ids of a decode request and a prompt chunk, with invalid ids, at
+        token counts on both sides of the reached-chunk path."""
+        rng = np.random.default_rng(tokens)
+        seqs, pages_per_seq, page_size = 8, 4096, 64
+        table = rng.permutation(seqs * pages_per_seq).astype(np.int32)
+        visible = min(context // 4, pages_per_seq * page_size)
+        records = rng.integers(0, visible, (tokens, 512), dtype=np.int32)
+        records[:6] = rng.integers(0, 150_000 // 4, (min(6, tokens), 512))
+        records[:, -32:] = -1
+        seq_ids = np.where(np.arange(tokens) < 6, 3, 5).astype(np.int32)
+        page_ids = records // page_size
+        expected = table.reshape(seqs, pages_per_seq)[
+            seq_ids[:, None], np.clip(page_ids, 0, pages_per_seq - 1)
+        ]
+        actual = sparse_mla.gather_page_ids(
+            jnp.asarray(table), jnp.asarray(page_ids), jnp.asarray(seq_ids), seqs
+        )
+        np.testing.assert_array_equal(np.asarray(actual), expected)
+
     @parameterized.parameters((16, 16), (128, 125), (256, 204), (272, 257), (256, 0))
     def test_two_bank_prefetch_preserves_attention(self, tokens, valid):
         """Lookahead keeps each chunk's KV and tail bounds paired with its query."""
