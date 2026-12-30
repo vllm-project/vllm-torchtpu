@@ -5346,6 +5346,17 @@ def test_precompile_selected_logits_includes_spec_verify_rows(
             compute_selected_logits=_capture,
             compute_selected_top_tokens=_capture,
         )
+        if num_spec_tokens > 0 and not mtp_prefill_only:
+            max_target_rows = tpu_runner._get_padded_token_len(
+                num_tokens_paddings,
+                min(max_num_reqs * (num_spec_tokens + 1), num_tokens_paddings[-1]),
+            )
+            runner.structured_decoding_manager = SimpleNamespace(
+                target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
+            )
+        runner._verify_logits_paddings = TPUModelRunner._verify_logits_paddings.__get__(
+            runner
+        )
         getattr(TPUModelRunner, method_name)(runner)
         return seen
 
@@ -5407,15 +5418,17 @@ def test_precompile_selected_logits_includes_spec_verify_rows(
     assert (384, 512) in seen_below_max_reqs
 
     # Token bucket below MIN_NUM_SEQS (< 8) must warm both verify rows (4)
-    # and the smallest request bucket (8).
+    # and the smallest request bucket (8). Bucket 1 is never a verify logits
+    # length (needs at least one draft plus its bonus), so (t, 1) is skipped.
     seen_below_min_seqs = _run(
         num_spec_tokens=2,
         max_num_reqs=128,
         num_reqs_paddings=[8, 16, 32, 64, 128],
-        num_tokens_paddings=[4, 128, 512],
+        num_tokens_paddings=[1, 4, 128, 512],
     )
     assert (4, 4) in seen_below_min_seqs
     assert (4, 8) in seen_below_min_seqs
+    assert all(r != 1 for _, r in seen_below_min_seqs)
 
 
 def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monkeypatch):
@@ -6216,6 +6229,78 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
                 ((chunk_reqs,), int32),
                 ((num_tokens,), int32),
             ) in warmed_subtract, (num_verify, total)
+
+
+@pytest.mark.parametrize(
+    ("method_name", "use_greedy_owner"),
+    [
+        ("_precompile_compute_selected_logits", False),
+        ("_precompile_compute_top_tokens", True),
+    ],
+)
+def test_selected_logits_precompile_covers_every_spec_step(
+    monkeypatch, method_name: str, use_greedy_owner: bool
+):
+    """Every step a served spec-decode batch can take hands selected-logits
+    and top-tokens a (num_tokens, final_logits_indices.shape[0]) pair that
+    precompile warmed, verified against real `get_spec_decode_metadata`."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _out: None)
+
+    runner = _glue_runner()
+    K = runner.speculative_config.num_speculative_tokens
+    pads = runner.num_tokens_paddings
+    warmed: set[tuple[int, int]] = set()
+
+    def _capture(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        warmed.add((h.shape[0], idx.shape[0]))
+        return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
+
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 16)
+    runner.num_reqs_paddings = tpu_runner._get_req_paddings(
+        tpu_runner.MIN_NUM_SEQS, runner.max_num_reqs
+    )
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._greedy_head_owner = SimpleNamespace() if use_greedy_owner else None
+    runner.pcp_manager = None
+    runner.compute_selected_logits = _capture
+    runner.compute_selected_top_tokens = _capture
+
+    getattr(TPUModelRunner, method_name)(runner)
+
+    manager = _fresh_metadata_manager(
+        torch.device("cpu"), torch.zeros(pads[-1], dtype=torch.int32), pads
+    )
+    counts = [11, 15, *range(20, 32), 34, 35, *range(38, 49), 1, 8, 33]
+    for num_verify in counts:
+        verify_tokens = num_verify * (1 + K)
+        totals = [verify_tokens] + [t for t in pads if t > verify_tokens]
+        for total in totals:
+            num_tokens = tpu_runner._get_padded_token_len(pads, total)
+            num_reqs = num_verify + (total > verify_tokens)
+            if num_reqs > runner.scheduler_config.max_num_seqs:
+                continue
+            drafts = [K] * num_verify
+            scheduled = [1 + K] * num_verify
+            if total > verify_tokens:
+                drafts.append(0)
+                scheduled.append(total - verify_tokens)
+            md = manager.get_spec_decode_metadata(
+                num_draft_tokens=np.array(drafts, dtype=np.int32),
+                cu_num_scheduled_tokens=np.cumsum(np.array(scheduled, dtype=np.int32)),
+                padded_num_reqs=tpu_runner._get_padded_num_reqs_with_upper_limit(
+                    num_reqs, runner.max_num_reqs
+                ),
+            )
+            num_rows = md.final_logits_indices.shape[0]
+            assert (num_tokens, num_rows) in warmed, (
+                method_name,
+                num_verify,
+                total,
+                num_tokens,
+                num_rows,
+            )
 
 
 def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):

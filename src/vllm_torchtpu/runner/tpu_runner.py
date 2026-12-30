@@ -8208,10 +8208,13 @@ class TPUModelRunner(GPUModelRunner):
         do, hence the min.
         """
         assert self.speculative_config is not None
-        return _max_spec_verify_logits_len(
+        return _get_padded_token_len(
             self.num_tokens_paddings,
-            self.max_num_reqs,
-            self.speculative_config.num_speculative_tokens,
+            min(
+                self.max_num_reqs
+                * (self.speculative_config.num_speculative_tokens + 1),
+                self.num_tokens_paddings[-1],
+            ),
         )
 
     @contextlib.contextmanager
@@ -11364,18 +11367,6 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
     return paddings[index]
 
 
-def _max_spec_verify_logits_len(
-    num_tokens_paddings: list[int],
-    max_num_reqs: int,
-    num_speculative_tokens: int,
-) -> int:
-    """Return the largest verify chunk padded_logits_length."""
-    return _get_padded_token_len(
-        num_tokens_paddings,
-        min(max_num_reqs * (num_speculative_tokens + 1), num_tokens_paddings[-1]),
-    )
-
-
 def _selected_logits_rows_for_tokens(
     num_tokens: int,
     num_reqs_paddings: list[int],
@@ -11409,19 +11400,9 @@ def _precompile_row_indexed_logits(
 ) -> None:
     """Warm a row-indexed logits or top-tokens subgraph over token and row buckets."""
     hsize = runner.model_config.get_hidden_size()
-    num_spec_tokens = (
-        runner.speculative_config.num_speculative_tokens
-        if runner.speculative_config is not None and not runner._mtp_prefill_only
-        else 0
-    )
-    verify_paddings: list[int] = []
-    if num_spec_tokens > 0:
-        max_logits_len = _max_spec_verify_logits_len(
-            runner.num_tokens_paddings,
-            runner.max_num_reqs,
-            num_spec_tokens,
-        )
-        verify_paddings = [t for t in runner.num_tokens_paddings if t <= max_logits_len]
+    # A verify chunk has at least one draft plus its bonus (>= 2 rows); skip
+    # bucket 1 if compile_sizes holds it (matching _async_spec_glue_shapes).
+    verify_paddings = [t for t in runner._verify_logits_paddings() if t >= 2]
     with runner._precompile_timed(name):
         for num_tokens in runner.num_tokens_paddings:
             dummy_hidden = torch.zeros(
@@ -11437,6 +11418,7 @@ def _precompile_row_indexed_logits(
                 indices = torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
                 out = fn(dummy_hidden, indices)
                 synchronize_tensors(out)
+                del out
                 if log_shapes:
                     logger.info("  -- num_tokens: %d, rows: %d", num_tokens, num_rows)
 
