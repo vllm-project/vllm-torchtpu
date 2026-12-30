@@ -137,8 +137,10 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=7)
     args = parser.parse_args()
     d = args.divisor
-    if d <= 0 or d & (d - 1):
-        parser.error(f"--divisor must be a positive power of two, got {d}")
+    if not 2 <= d <= 2**30 or d & (d - 1):
+        parser.error(f"--divisor must be a power of two from 2 to 2**30, got {d}")
+    if args.reps < 1:
+        parser.error(f"--reps must be at least 1, got {args.reps}")
     print(f"device: {jax.devices()[0].device_kind}, jax {jax.__version__}")
     result = {"divisor": d, "values_checked": check_each_value(d)}
     for sign, name in ((-1, "negative"), (1, "positive")):
