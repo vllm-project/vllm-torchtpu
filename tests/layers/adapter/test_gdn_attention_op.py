@@ -2243,14 +2243,22 @@ def test_extract_mamba_step_metadata_contracts(
 def test_tokamax_gdn_op_tags_names_and_rejects_pooled_pcp(
     monkeypatch, cpu_vllm_config_context
 ):
+    import jax
+    from jax.sharding import Mesh
+
     attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    attn.num_k_heads = 8
+    attn.num_v_heads = 8
+    attn.head_k_dim = 4
+    attn.head_v_dim = 4
     pcp_mesh = SimpleNamespace(shape={"pcp": 8, "tp": 1})
+    cpu_mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
     monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "8")
 
     with (
         set_vllm_model_wrapper_context(
-            mesh=_mesh(), vllm_config=_vllm_config(pcp_size=8)
+            mesh=cpu_mesh, vllm_config=_vllm_config(pcp_size=8, block_size=4)
         ),
         patch.object(gdn_attention_op.pallas, "jax_op") as mock_jax_op,
         patch.object(gdn_attention_op, "get_pcp_world_size", return_value=8),
@@ -2264,8 +2272,68 @@ def test_tokamax_gdn_op_tags_names_and_rejects_pooled_pcp(
 
     regular_call, pcp_call = mock_jax_op.call_args_list
     assert regular_call.args[0].startswith("pallas::gdn_attention_tokamax_")
+    assert regular_call.args[1].keywords["use_tokamax"] is True
+    assert regular_call.args[1].keywords["tokamax_decode_tile"] == 8
     assert pcp_call.args[0].startswith("pallas::gdn_attention_pcp_tokamax_")
+    assert pcp_call.args[1].keywords["use_tokamax"] is True
+    assert pcp_call.args[1].keywords["tokamax_decode_tile"] == 8
     assert mock_shared_op.call_args.args[0] == "gdn_attention_pooled_tokamax"
     assert mock_shared_op.call_args.args[1][-4:-2] == (True, 8)
     with pytest.raises(NotImplementedError, match="VLLM_TPU_USE_TOKAMAX_GDN=1"):
         pooled_pcp_impl()
+
+    # Mutating env tile after op build must not change the traced body's tile.
+    monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "16")
+    seen_tiles: list[int | None] = []
+
+    def fake_tokamax_gdn(qkv, b, a, states, *args, n_v, d_v, **kwargs):
+        del b, a, args
+        seen_tiles.append(kwargs.get("decode_tile_size"))
+        return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
+
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper",
+        SimpleNamespace(fused_conv1d_gdn=fake_tokamax_gdn),
+    )
+
+    dense_fn = regular_call.args[1]
+    dense_fn(
+        jnp.zeros((4, 96), jnp.bfloat16),
+        jnp.zeros((4, 8), jnp.bfloat16),
+        jnp.zeros((4, 8), jnp.bfloat16),
+        jnp.zeros((4, 3, 96), jnp.float32),
+        jnp.zeros((4, 8, 4, 4), jnp.float32),
+        jnp.zeros((96, 1, 4), jnp.bfloat16),
+        None,
+        jnp.zeros((8,), jnp.float32),
+        jnp.zeros((8,), jnp.float32),
+        jnp.array([1, 2], jnp.int32),
+        jnp.array([0, 2, 4], jnp.int32),
+        jnp.array([0, 2, 2], jnp.int32),
+        jnp.array([2, 2], jnp.int32),
+    )
+    pooled_fn = mock_shared_op.call_args.args[2]
+    pooled_fn(
+        jnp.zeros((4, 96), jnp.bfloat16),
+        jnp.zeros((4, 8), jnp.bfloat16),
+        jnp.zeros((4, 8), jnp.bfloat16),
+        jnp.zeros((4, 4, 2, 8), jnp.bfloat16),
+        jnp.zeros((96, 1, 4), jnp.bfloat16),
+        None,
+        jnp.zeros((8,), jnp.float32),
+        jnp.zeros((8,), jnp.float32),
+        jnp.array([1, 2], jnp.int32),
+        jnp.array([0, 2, 4], jnp.int32),
+        jnp.array([0, 2, 2], jnp.int32),
+        jnp.array([2, 2], jnp.int32),
+    )
+    assert seen_tiles == [8, 8]

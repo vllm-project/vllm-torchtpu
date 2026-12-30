@@ -3315,6 +3315,15 @@ def test_tokamax_gdn_validation_and_env_forwarding(monkeypatch):
     with pytest.raises(NotImplementedError, match="prefill context parallelism"):
         tpu_platform._validate_tokamax_gdn_config(cfg)
 
+    pcp1_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen3_5MoeForConditionalGeneration"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        cache_config=SimpleNamespace(),
+    )
+    tpu_platform._validate_tokamax_gdn_config(pcp1_cfg)
+    monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", "0")
+    tpu_platform._validate_tokamax_gdn_config(pcp1_cfg)
+
     monkeypatch.setattr(tpu_platform, "unified_kv_layout_enabled", lambda _cfg: False)
     tpu_platform._validate_tokamax_gdn_config(cfg)
 

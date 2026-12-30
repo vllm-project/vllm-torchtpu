@@ -201,6 +201,7 @@ def test_worker_offsets_match_manager_reservations_dcp2_opt_in(
 ):
     """Exercise upstream KVCacheManager/MambaManager + checkpoint units at DCP=2."""
     default_pool.setenv("VLLM_TPU_GDN_PREFILL_CKPT_DCP2", "1")
+    assert prefill_checkpoint_enabled(_vllm_config(decode_context_parallel_size=2))
     geometry = Geometry(
         block=BLOCK,
         hash_block=BLOCK,
@@ -211,9 +212,13 @@ def test_worker_offsets_match_manager_reservations_dcp2_opt_in(
         decode_context_parallel_size=2,
     )
     lockstep = Lockstep(geometry, scheduler_split)
+    assert lockstep.scheduler.block_size == 2 * BLOCK
+    assert lockstep.manager.coordinator.enable_partial_hash_hits
+    assert lockstep.units.cache_hit_alignment_tokens == BLOCK
+    assert lockstep.mamba.cache_hit_alignment_tokens == BLOCK
     request = make_request("dcp2", _token_ids(22000), BLOCK)
     chunks, reserved = _reservations(lockstep, request)
-    assert chunks == [15360, 6640]
+    assert chunks == [12288, 9712]
     assert reserved == [None, 18432]
     lockstep.free(request)
     second = make_request("dcp2-hit", _token_ids(28000), BLOCK)

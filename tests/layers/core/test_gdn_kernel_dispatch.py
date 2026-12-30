@@ -145,8 +145,13 @@ def test_the_options_are_part_of_the_compile_cache_key(options_module, monkeypat
 
 # The PCP prefill keeps the shared kernel whatever the feature says: none of the
 # Qwen3.5-397B serving configurations the copy was validated with ran prefill
-# context parallelism.
-_SHARED_KERNEL_CALLERS = ("gdn_kernel_wrapper", "run_jax_gdn_attention_pcp_tp_prefill")
+# context parallelism. `_get_gdn_wrapper` references `gdn_v3_wrapper.__name__`
+# only to skip the Tokamax override warning on the default shared kernel.
+_SHARED_KERNEL_CALLERS = (
+    "_get_gdn_wrapper",
+    "gdn_kernel_wrapper",
+    "run_jax_gdn_attention_pcp_tp_prefill",
+)
 
 
 def test_the_layer_calls_a_kernel_only_through_the_dispatch():
@@ -545,3 +550,24 @@ def test_tokamax_override_drops_model_kernel_options(monkeypatch, run):
     assert len(seen_kwargs) == 1
     assert "custom_opt" not in seen_kwargs[0]
     assert seen_kwargs[0]["decode_tile_size"] == 4
+
+
+def test_tokamax_override_warns_only_for_non_default_kernel_module(monkeypatch):
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, tokamax_name, SimpleNamespace())
+
+    with patch.object(gdn_attention.logger, "warning_once") as mock_warn:
+        gdn_attention._get_gdn_wrapper(None, use_tokamax=True)
+        gdn_attention._get_gdn_wrapper(SHARED, use_tokamax=True)
+        assert mock_warn.call_count == 0
+        gdn_attention._get_gdn_wrapper(GDN_KERNEL_COPY, use_tokamax=True)
+        assert mock_warn.call_count == 1
+        assert GDN_KERNEL_COPY in str(mock_warn.call_args.args)

@@ -436,6 +436,10 @@ def test_tokamax_gdn_decode_tile_size_env_override(monkeypatch):
 
     monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "8")
     assert gdn_attention._gdn_decode_tile_kwargs() == {"decode_tile_size": 8}
+    assert (
+        gdn_attention._gdn_decode_tile_kwargs(use_tokamax=True, decode_tile_size=None)
+        == {}
+    )
 
     monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "16")
     assert gdn_attention._gdn_decode_tile_kwargs() == {"decode_tile_size": 16}
@@ -451,6 +455,61 @@ def test_tokamax_gdn_decode_tile_size_env_override(monkeypatch):
 
     monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "0")
     assert gdn_attention._gdn_decode_tile_kwargs() == {}
+
+
+def test_explicit_tokamax_and_tile_override_env(monkeypatch):
+    seen = {}
+
+    def fake_tokamax_gdn(
+        qkv,
+        b,
+        a,
+        states,
+        conv_weight,
+        conv_bias,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        **kwargs,
+    ):
+        del qkv, b, a, conv_weight, conv_bias, a_log, dt_bias
+        del query_start_loc, state_indices, distribution, seq_lens
+        seen["decode_tile_size"] = kwargs.get("decode_tile_size")
+        return states, jnp.zeros((NUM_TOKENS, 4), jnp.bfloat16)
+
+    _patch_tokamax_wrapper(
+        monkeypatch, types.SimpleNamespace(fused_conv1d_gdn=fake_tokamax_gdn)
+    )
+    monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "0")
+    monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "8")
+
+    inputs = _pooled_inputs()
+    gdn_attention.run_jax_gdn_attention_pooled_local(
+        inputs["j_mixed_qkv"],
+        inputs["j_b"],
+        inputs["j_a"],
+        inputs["recurrent_state"],
+        inputs["j_conv_weight"],
+        None,
+        inputs["j_A_log"],
+        inputs["j_dt_bias"],
+        inputs["query_start_loc"],
+        inputs["state_indices"],
+        inputs["distribution"],
+        inputs["seq_lens"],
+        n_kq=2,
+        n_v=2,
+        d_k=4,
+        d_v=4,
+        kernel_size=4,
+        pool_block_tokens=4,
+        use_tokamax=True,
+        tokamax_decode_tile=16,
+    )
+    assert seen["decode_tile_size"] == 16
 
 
 def test_pcp_tp_prefill_routes_to_tokamax_with_decode_tile_size(monkeypatch):

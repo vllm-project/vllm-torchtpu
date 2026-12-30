@@ -15,6 +15,7 @@
 lockstep, for the GDN internal prefill checkpoint tests."""
 
 import inspect
+import math
 import random
 from collections import Counter
 from dataclasses import dataclass
@@ -77,6 +78,11 @@ class Geometry:
 
     @property
     def scheduler_block(self) -> int:
+        if self.decode_context_parallel_size > 1:
+            attn_block = (
+                self.attention_block or self.hash_block
+            ) * self.decode_context_parallel_size
+            return math.lcm(self.block, attn_block)
         return self.attention_block or self.block
 
     def reserves_every_chunk(self) -> bool:
@@ -138,6 +144,7 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
         # The scheduler passes use_eagle_block_drop, True under MTP.
         use_eagle=geometry.eagle,
         enable_kv_cache_events=True,
+        dcp_world_size=geometry.decode_context_parallel_size,
         num_hash_lookahead_tokens=geometry.lookahead,
     )
 

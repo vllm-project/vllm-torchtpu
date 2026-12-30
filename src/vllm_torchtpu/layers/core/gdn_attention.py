@@ -81,7 +81,7 @@ def _get_gdn_wrapper(
 ) -> ModuleType:
     """Returns Tokamax GDN wrapper when opted in, else vendored v3."""
     if _use_tokamax_gdn(use_tokamax):
-        if kernel_module is not None:
+        if kernel_module not in (None, gdn_v3_wrapper.__name__):
             logger.warning_once(
                 "VLLM_TPU_USE_TOKAMAX_GDN=1 replaces configured "
                 "gdn_kernel_module %r with Tokamax fused_conv1d_gdn.",
