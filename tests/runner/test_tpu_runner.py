@@ -5114,7 +5114,9 @@ def _distributed_noise_runner():
     return SimpleNamespace(
         _distributed_sampling_owner=object(),
         pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
-        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
+        ),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,
         num_reqs_paddings=[2],
@@ -5126,6 +5128,9 @@ def _distributed_noise_runner():
         sample_distributed_topk_topp=tokens,
         sample_distributed_pure_temp=tokens,
         sample_distributed_cutoff_search=tokens,
+        gather_distributed_sampled_logprobs=lambda hidden, token_ids: SimpleNamespace(
+            logprobs=torch.zeros(token_ids.shape)
+        ),
     )
 
 
