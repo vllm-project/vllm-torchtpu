@@ -15,12 +15,9 @@
 
 A model may keep each small per-layer parameter (a norm weight, gate
 biases) in one stack for all its layers: rows `[L, d]`, or columns `[k, L]`
-for vectors shorter than 128 values (in the HLO of xprof traces on a v6e, XLA
-laid out an `[L, k]` array column-major; a Pallas operand is row-major). In
-those traces, XLA copied one layer's entry out of the stack before every
-call of a kernel that took the entry as its own operand. A kernel instead
-takes the stack whole, with the entry's index among its scalar-prefetch
-operands:
+for vectors shorter than 128 values. A kernel takes the stack whole, with
+the entry's index among its scalar-prefetch operands, so XLA doesn't copy
+the entry out of the stack before each call:
 
 - a row stack in VMEM through `row_spec`, which fetches the tile of rows
   that holds the entry, and `pick_row`, which takes the row out of it;
@@ -37,6 +34,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import nbytes
 from vllm_torchtpu.kernels.pow2_div import floor_div, floor_mod
 
 
@@ -58,8 +56,8 @@ def row_spec(stack: jax.Array, index: Callable[..., jax.Array]) -> pl.BlockSpec:
 
 def row_block_bytes(stack: jax.Array) -> int:
     """Bytes of the block `row_spec` fetches, for a kernel's cost estimate."""
-    bits = _block_rows(stack) * stack.shape[1] * jax.dtypes.itemsize_bits(stack.dtype)
-    return bits // 8
+    block = jax.ShapeDtypeStruct((_block_rows(stack), stack.shape[1]), stack.dtype)
+    return nbytes(block)
 
 
 def pick_row(block: jax.Array, index: jax.Array) -> jax.Array:

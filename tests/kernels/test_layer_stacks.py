@@ -102,3 +102,10 @@ def test_row_block_bytes_count_the_block_row_spec_fetches(rows, dtype, block_row
         assert row_spec(stack, lambda i: 0).block_shape == (block_rows, 256)
         bits = block_rows * 256 * jax.dtypes.itemsize_bits(dtype)
         assert row_block_bytes(stack) == bits // 8
+
+
+def test_row_block_bytes_round_a_partial_byte_up():
+    """A short int4 stack of 5 x 3 elements fills 60 bits: 8 bytes, as
+    `cost_estimate.nbytes` counts it."""
+    with v6e_device():
+        assert row_block_bytes(jnp.zeros((5, 3), jnp.int4)) == 8

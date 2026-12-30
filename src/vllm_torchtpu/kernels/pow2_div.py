@@ -15,12 +15,9 @@
 
 `x // d` and `x % d` on int32 values reach Mosaic as a signed division plus
 a floor correction (`jnp.floor_divide`, `jnp.remainder`), also when `d` is a
-power of two. On a v6e, a kernel loop of dependent scalar divisions by 4
-took 12.1 ns per iteration with `//` and 9.2 ns with `floor_div`. That adds
-up in a kernel that walks requests or KV blocks one at a time. In two's
-complement an arithmetic right shift by `k` is floor division by `2**k` and a
-mask with `2**k - 1` is the floor modulo, for every sign, so these give the
-same values as `//` and `%`.
+power of two. In two's complement an arithmetic right shift by `k` is floor
+division by `2**k`, and a mask with `2**k - 1` is the floor modulo, for every
+sign, so these give the same values as `//` and `%`.
 """
 
 from __future__ import annotations

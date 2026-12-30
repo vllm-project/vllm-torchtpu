@@ -13,10 +13,8 @@
 # limitations under the License.
 """Cost estimates for TensorCore kernels.
 
-Observed in xprof traces on a v6e: a `pallas_call` without a
-`pl.CostEstimate` counted as free in XLA's cost analysis, XLA scheduled no
-other work to overlap with it, and XProf's FLOPS utilization and roofline left
-it out. An estimate counts the kernel's matmul FLOPs (two per multiply-add)
+XLA's cost analysis counts a `pallas_call` without a `pl.CostEstimate` as
+free. An estimate counts the kernel's matmul FLOPs (two per multiply-add)
 and its larger elementwise work, its exp, sigmoid, rsqrt and trigonometric
 calls as transcendentals, and the bytes it moves between HBM and VMEM, each
 operand counted once.
