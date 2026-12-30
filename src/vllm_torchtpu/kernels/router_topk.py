@@ -35,7 +35,7 @@ NEG = -3.0e38
 MAX_BLOCK_ROWS = 512
 
 
-def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int, use_argmax: bool = False):
+def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int):
     """One block of rows: top ``topk`` by repeated max-and-mask.
 
     Scores at or below ``NEG`` are clamped up to it first, so every row has a
@@ -51,17 +51,10 @@ def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int, use_argmax: bool =
     masked = jnp.finfo(x.dtype).min
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
     for j in range(topk):
-        if use_argmax:
-            # XLA argmax breaks ties toward the lowest index. Avoid
-            # take_along_axis, which fails Mosaic lowering with
-            # "Multiple source vregs along gather dimension" for n > 128.
-            m = jnp.max(x, axis=1, keepdims=True)
-            idx = jnp.argmax(x, axis=1).astype(jnp.int32)
-        else:
-            m = jnp.max(x, axis=1, keepdims=True)
-            # Lowest column attaining the max; the rest fill with the last expert
-            # so the min never selects a phantom.
-            idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
+        m = jnp.max(x, axis=1, keepdims=True)
+        # Lowest column attaining the max; the rest fill with the last expert
+        # so the min never selects a phantom.
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
         w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx.astype(jnp.int32)
         x = jnp.where(iota == idx[:, None], masked, x)
@@ -175,9 +168,8 @@ def select(
     topk: int,
     interpret: bool = False,
     *,
-    block_rows_override: int | None = None,
-    use_argmax_override: bool | None = None,
-    v2_mode_override: str | None = None,
+    block_rows: int | None = None,
+    mode: str = "rowmax",
 ) -> tuple[jax.Array, jax.Array]:
     """Top-k over ``[rows, experts]`` f32 scores, values descending.
 
@@ -191,59 +183,24 @@ def select(
     one.
     """
     rows, n = scores.shape
-    fast = False
-    env_block = 0
-    v2_mode = v2_mode_override
-    need_env = (
-        block_rows_override is None
-        or use_argmax_override is None
-        or v2_mode_override is None
-    )
-    if need_env:
-        try:
-            from vllm_torchtpu import envs
-
-            fast = bool(envs.TPU_ROUTER_TOPK_FAST)
-            env_block = int(envs.TPU_ROUTER_TOPK_BLOCK_ROWS)
-            if v2_mode is None and bool(envs.TPU_ROUTER_TOPK_V2):
-                v2_mode = str(envs.TPU_ROUTER_TOPK_V2_MODE)
-        except Exception:  # noqa: BLE001
-            fast = False
-            env_block = 0
-            if v2_mode_override is None:
-                v2_mode = None
-    if v2_mode is not None:
-        if v2_mode not in ("chunk128", "argmax", "argmax_rt32"):
-            raise ValueError(f"Unsupported router_topk v2 mode: {v2_mode!r}")
-        if block_rows_override is not None and block_rows_override > 0:
-            max_block = block_rows_override
-        elif env_block > 0:
-            max_block = env_block
-        else:
-            max_block = MAX_BLOCK_ROWS
-        if v2_mode == "chunk128" and _can_use_chunk128(n, topk):
+    if block_rows is not None and block_rows <= 0:
+        raise ValueError(f"block_rows must be positive, got {block_rows}")
+    max_block = MAX_BLOCK_ROWS if block_rows is None else block_rows
+    if mode == "rowmax":
+        kernel = functools.partial(_select_kernel, topk=topk, n=n)
+    elif mode == "rowmax_chunk128":
+        if _can_use_chunk128(n, topk):
             kernel = functools.partial(_select_kernel_chunk128, topk=topk, n=n)
-        elif v2_mode == "argmax_rt32":
-            kernel = functools.partial(
-                _select_kernel_argmax, topk=topk, n=n, row_tile=32
-            )
         else:
             kernel = functools.partial(
                 _select_kernel_argmax, topk=topk, n=n, row_tile=0
             )
+    elif mode == "rowmax_argmax":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=0)
+    elif mode == "rowmax_argmax_rt32":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=32)
     else:
-        use_argmax = False if use_argmax_override is None else use_argmax_override
-        if block_rows_override is not None and block_rows_override > 0:
-            max_block = block_rows_override
-        elif env_block > 0:
-            max_block = env_block
-        elif fast:
-            max_block = 32
-        else:
-            max_block = MAX_BLOCK_ROWS
-        kernel = functools.partial(
-            _select_kernel, topk=topk, n=n, use_argmax=use_argmax
-        )
+        raise ValueError(f"Unsupported router_topk mode: {mode!r}")
     block = min(max_block, rows)
     return pl.pallas_call(
         kernel,
@@ -261,6 +218,12 @@ def select(
     )(scores)
 
 
-def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
+def router_topk(
+    scores: jax.Array,
+    topk: int,
+    *,
+    mode: str = "rowmax",
+    block_rows: int | None = None,
+) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
-    return select(scores, topk)
+    return select(scores, topk, block_rows=block_rows, mode=mode)

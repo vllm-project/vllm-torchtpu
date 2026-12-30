@@ -86,6 +86,23 @@ def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
 
 
+@pytest.fixture
+def hashed_factors(monkeypatch) -> list:
+    """The factors each `compute_tpu_compilation_hash` call hashes, in call
+    order."""
+    hashed = []
+    real_dumps = tpu_compiler_module.json.dumps
+
+    def recording_dumps(obj, **kwargs):
+        hashed.append(obj)
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(
+        tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+    )
+    return hashed
+
+
 def _runtime_hashed_files() -> tuple[Path, set[str]]:
     """The source root and the files under it that the runtime cache key
     hashes, relative to that root."""
@@ -199,7 +216,9 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
-    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+    def test_tpu_hash_covers_shared_features_turned_on(
+        self, monkeypatch, hashed_factors
+    ):
         """A feature a model directory turns on can change a graph without
         changing the config; with every feature at its default the key is
         the one main computes."""
@@ -215,17 +234,7 @@ class TestTpuCompilerCache:
                 default=False, metadata=model_features.GRAPH_NEUTRAL
             )
 
-        hashed = []
-        real_dumps = tpu_compiler_module.json.dumps
-
-        def recording_dumps(obj, **kwargs):
-            hashed.append(obj)
-            return real_dumps(obj, **kwargs)
-
         monkeypatch.setattr(model_features, "SharedFeatures", Features)
-        monkeypatch.setattr(
-            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
-        )
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
@@ -247,7 +256,9 @@ class TestTpuCompilerCache:
             )
             both_on = compute_tpu_compilation_hash(self._config())
 
-        default_factors, turned_on_factors, neutral_factors, both_factors = hashed
+        default_factors, turned_on_factors, neutral_factors, both_factors = (
+            hashed_factors
+        )
         # All features at their defaults: no key at all, as on main.
         assert "model_features" not in default_factors
         assert turned_on_factors["model_features"] == {"graph_feature": True}
@@ -350,6 +361,36 @@ class TestTpuCompilerCache:
 
         assert first == first_again
         assert first != hosts_swapped
+
+    def test_tpu_hash_covers_the_installed_model_all_reduce(
+        self, monkeypatch, hashed_factors
+    ):
+        """A model all-reduce installed at load replaces vLLM's in the
+        compiled programs, so the key names its class; with none installed
+        the key is the one main computes."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import tpu_communicator as comm
+
+        class _AllReduce:
+            pass
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(comm, "_model_all_reduce", None)
+            vllm_all_reduce = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                comm, "_model_all_reduce", comm._Installed(_AllReduce(), (0, 1))
+            )
+            installed = compute_tpu_compilation_hash(self._config())
+
+        vllm_factors, installed_factors = hashed_factors
+        assert "model_all_reduce" not in vllm_factors
+        assert installed_factors["model_all_reduce"] == (
+            f"{_AllReduce.__module__}.{_AllReduce.__qualname__}"
+        )
+        assert installed != vllm_all_reduce
 
     def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
         """Reloading newly compiled executables or changing the Tier-2 cache
@@ -529,6 +570,41 @@ class TestTpuCompilerCache:
                 }
             )
         )
+        # Same extra_per_rank as rep1, different placed layer.
+        rep3_path = tmp_path / "rep3.json"
+        rep3_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "extra_per_rank": 1,
+                    "layers": {"4": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+                }
+            )
+        )
+        # Same extra_per_rank and placed layer, different max_reps (2 vs 4).
+        rep_m2_path = tmp_path / "rep_m2.json"
+        rep_m2_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 6], [4, 5, 0], [6, 7, 1]]},
+                }
+            )
+        )
+        rep_m4_path = tmp_path / "rep_m4.json"
+        rep_m4_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 7], [4, 5, 7], [0, 6, 7]]},
+                }
+            )
+        )
 
         def placed(value):
             expert_placement.clear_cache()
@@ -544,9 +620,14 @@ class TestTpuCompilerCache:
                 assert unplaced == placed(str(perm_path))
                 rep1 = placed(str(rep1_path))
                 rep2 = placed(str(rep2_path))
+                rep3 = placed(str(rep3_path))
+                rep_m2 = placed(str(rep_m2_path))
+                rep_m4 = placed(str(rep_m4_path))
                 assert rep1 != unplaced
                 assert rep2 != unplaced
                 assert rep1 != rep2
+                assert rep3 != rep1
+                assert rep_m2 != rep_m4
         finally:
             expert_placement.clear_cache()
 

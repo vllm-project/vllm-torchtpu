@@ -277,12 +277,9 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         raise _refusal("there is no EP group")
     ep = mesh.shape[EP_AXIS_NAME]
     local_experts = layer.w13_weight.shape[0]
-    from vllm_torchtpu.layers.adapter import expert_placement
-
-    expected_global = expert_placement.num_slots(layer) or layer.global_num_experts
-    if expected_global != local_experts * ep:
+    if layer.global_num_experts != local_experts * ep:
         raise _refusal(
-            f"{expected_global} experts don't split evenly over "
+            f"{layer.global_num_experts} experts don't split evenly over "
             f"{ep} EP ranks of {local_experts}"
         )
     # tokamax's use_sp=False means every device holds the same tokens, which

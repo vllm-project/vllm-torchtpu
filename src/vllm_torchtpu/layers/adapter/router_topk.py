@@ -18,11 +18,16 @@ elsewhere as the identical plain-torch algorithm in
 ``layers/core/rowmax_topk.py``.
 """
 
+import functools
+
 import torch
 from torch.tpu import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.router_topk import router_topk
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
+
+_ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
 
 
 def _fake_router_topk(scores: torch.Tensor, topk: int):
@@ -33,9 +38,15 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
     )
 
 
+def _build_kernel_fn(mode: str):
+    """Build the JAX callable bound to ``pallas::moe_router_topk``."""
+    return functools.partial(router_topk, mode=mode) if mode != "sort" else router_topk
+
+
 # Registered at import, not lazily: this op is called from inside the MoE
 # forward, and Dynamo cannot trace a lock-guarded registration there.
-_op = pallas.jax_op("pallas::moe_router_topk", router_topk)
+_KERNEL_FN = _build_kernel_fn(_ROUTER_TOPK)
+_op = pallas.jax_op("pallas::moe_router_topk", _KERNEL_FN)
 _op.register_fake(_fake_router_topk)
 
 

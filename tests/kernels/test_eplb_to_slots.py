@@ -56,7 +56,7 @@ def test_eplb_to_slots_replicas_match_to_slots(num_experts, rows, topk):
         slot_table[e, : rep_counts[e]] = rng.choice(
             num_experts + 64, size=int(rep_counts[e]), replace=False
         )
-    topk_ids_np = rng.integers(-2, num_experts, size=(rows, topk), dtype=np.int32)
+    topk_ids_np = rng.integers(-2, num_experts + 5, size=(rows, topk), dtype=np.int32)
     got = np.asarray(
         eplb_to_slots(
             jnp.asarray(topk_ids_np),

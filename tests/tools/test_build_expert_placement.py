@@ -183,11 +183,17 @@ def test_balance_with_replicas_and_cli_extra_per_rank(tmp_path, capsys):
     extra = 2
     placed = builder.balance_with_replicas(counts, EP, extra_per_rank=extra)
     local = E // EP + extra
-    for ranks in placed:
+    per_rank = E // EP
+    for row, ranks in zip(counts, placed, strict=True):
         assert len(ranks) == EP
         assert all(len(held) == local and len(set(held)) == local for held in ranks)
         seen = {e for held in ranks for e in held}
         assert seen == set(range(E))
+        reps = np.bincount([e for held in ranks for e in held], minlength=E)
+        assert reps[0] == int(reps.max()) and reps[0] > 1
+        linear = row.reshape(EP, per_rank).sum(1)
+        balanced = np.array([sum(row[e] / reps[e] for e in held) for held in ranks])
+        assert balanced.max() / balanced.mean() < linear.max() / linear.mean()
 
     files = tmp_path / "counts"
     files.mkdir()
@@ -212,3 +218,14 @@ def test_balance_with_replicas_and_cli_extra_per_rank(tmp_path, capsys):
     assert placement.has_replicas(0) and placement.has_replicas(1)
     lines = capsys.readouterr().out.splitlines()
     assert sum("slots=" in line for line in lines) >= 2
+
+
+def test_balance_with_replicas_two_hot_experts_ep2():
+    counts = np.array([[100, 100, 1, 1]], dtype=np.int64)
+    (ranks,) = builder.balance_with_replicas(counts, ep_size=2, extra_per_rank=1)
+    assert all(len(held) == 3 and len(set(held)) == 3 for held in ranks)
+    reps = np.bincount([e for held in ranks for e in held], minlength=4)
+    assert reps.tolist() == [2, 2, 1, 1]
+    linear = counts[0].reshape(2, 2).sum(1)
+    balanced = np.array([sum(counts[0][e] / reps[e] for e in held) for held in ranks])
+    assert balanced.max() / balanced.mean() < linear.max() / linear.mean()

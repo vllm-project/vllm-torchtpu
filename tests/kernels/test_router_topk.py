@@ -168,12 +168,12 @@ def test_grid_rounds_up_over_the_tuned_block(rows, grid):
 
 
 V2_MODES = [
-    pytest.param("chunk128", 512, id="chunk128_b512"),
-    pytest.param("chunk128", 256, id="chunk128_b256"),
-    pytest.param("argmax", 512, id="argmax_b512"),
-    pytest.param("argmax", 256, id="argmax_b256"),
-    pytest.param("argmax_rt32", 512, id="argmax_rt32_b512"),
-    pytest.param("argmax_rt32", 256, id="argmax_rt32_b256"),
+    pytest.param("rowmax_chunk128", 512, id="chunk128_b512"),
+    pytest.param("rowmax_chunk128", 256, id="chunk128_b256"),
+    pytest.param("rowmax_argmax", 512, id="argmax_b512"),
+    pytest.param("rowmax_argmax", 256, id="argmax_b256"),
+    pytest.param("rowmax_argmax_rt32", 512, id="argmax_rt32_b512"),
+    pytest.param("rowmax_argmax_rt32", 256, id="argmax_rt32_b256"),
 ]
 
 
@@ -186,8 +186,8 @@ def test_v2_matches_torch_reference_and_partial_blocks(mode, block, rows):
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows_override=block,
-        v2_mode_override=mode,
+        block_rows=block,
+        mode=mode,
     )
     rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
     np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
@@ -205,8 +205,8 @@ def test_v2_real_routing_distribution(mode, block):
         jnp.asarray(scores.numpy()),
         TOPK,
         interpret=True,
-        block_rows_override=block,
-        v2_mode_override=mode,
+        block_rows=block,
+        mode=mode,
     )
     rw, ri = rowmax_topk(scores, TOPK)
     np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
@@ -229,8 +229,8 @@ def test_v2_poisoned_rows_match_reference(mode, block, bad):
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows_override=block,
-        v2_mode_override=mode,
+        block_rows=block,
+        mode=mode,
     )
     tw, ti = rowmax_topk(torch.from_numpy(scores), TOPK)
     assert np.isnan(np.asarray(kw)).all()
@@ -264,85 +264,121 @@ def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode, block):
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows_override=block,
-        v2_mode_override=mode,
+        block_rows=block,
+        mode=mode,
     )
     rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
     np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
     np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
 
 
-@pytest.mark.parametrize("mode", ["chunk128", "argmax", "argmax_rt32"])
+@pytest.mark.parametrize(
+    "mode", ["rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"]
+)
 @pytest.mark.parametrize("n,topk", [(128, 10), (300, 10), (512, 1), (2048, 10)])
-def test_v2_fallbacks_and_topk1(mode, n, topk):
+def test_v2_fallbacks_and_topk1(monkeypatch, mode, n, topk):
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.kernels.router_topk import (
+        _select_kernel_argmax,
+        _select_kernel_chunk128,
+    )
+
+    captured_fns = []
+    orig_pallas_call = pl.pallas_call
+
+    def spy_pallas_call(*args, **kwargs):
+        captured_fns.append((args[0].func, dict(args[0].keywords)))
+        return orig_pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "pallas_call", spy_pallas_call)
     rng = np.random.default_rng((n, topk))
     scores = rng.random((32, n), dtype=np.float32)
     kw, ki = select(
         jnp.asarray(scores),
         topk,
         interpret=True,
-        v2_mode_override=mode,
+        mode=mode,
     )
     rw, ri = rowmax_topk(torch.from_numpy(scores), topk)
     np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
     np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+    assert len(captured_fns) == 1
+    fn, fn_kw = captured_fns[0]
+    if mode == "rowmax_chunk128" and (n, topk) == (512, 1):
+        assert fn is _select_kernel_chunk128
+    elif mode == "rowmax_argmax_rt32":
+        assert fn is _select_kernel_argmax and fn_kw["row_tile"] == 32
+    else:
+        assert fn is _select_kernel_argmax and fn_kw["row_tile"] == 0
 
 
 def test_v2_env_wiring_and_platform_cache_keys(monkeypatch):
     from jax.experimental import pallas as pl
 
     from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.router_topk import (
+        _select_kernel,
+        _select_kernel_argmax,
+        _select_kernel_chunk128,
+    )
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-    assert envs.TPU_ROUTER_TOPK_V2 is False
-    assert envs.TPU_ROUTER_TOPK_V2_MODE == "chunk128"
-    with pytest.raises(ValueError, match="Unsupported router_topk v2 mode"):
+    assert envs.TPU_MOE_ROUTER_TOPK == "rowmax"
+    with pytest.raises(ValueError, match="Unsupported router_topk mode"):
         select(
             jnp.zeros((8, EXPERTS), dtype=jnp.float32),
             TOPK,
             interpret=True,
-            v2_mode_override="bogus",
+            mode="bogus",
         )
 
-    captured_blocks = []
+    captured = []
     orig_pallas_call = pl.pallas_call
 
     def spy_pallas_call(*args, **kwargs):
-        captured_blocks.append(kwargs["in_specs"][0].block_shape)
+        captured.append(
+            (args[0].func, dict(args[0].keywords), kwargs["in_specs"][0].block_shape)
+        )
         return orig_pallas_call(*args, **kwargs)
 
-    # TPU_ROUTER_TOPK_FAST=True selects block=32 when v2 is off.
-    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2", False)
-    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_FAST", True)
-    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_BLOCK_ROWS", 0)
     monkeypatch.setattr(pl, "pallas_call", spy_pallas_call)
     scores = np.random.default_rng(7).random((512, EXPERTS), dtype=np.float32)
-    kw_f, ki_f = select(jnp.asarray(scores), TOPK, interpret=True)
     rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
-    assert captured_blocks == [(32, EXPERTS)]
-    np.testing.assert_array_equal(np.asarray(kw_f), rw.numpy())
-    np.testing.assert_array_equal(np.asarray(ki_f), ri.numpy())
 
-    # TPU_ROUTER_TOPK_V2=True keeps block=MAX_BLOCK_ROWS even with FAST=True.
-    captured_blocks.clear()
-    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2", True)
-    monkeypatch.setattr(envs, "TPU_ROUTER_TOPK_V2_MODE", "chunk128")
-    kw, ki = select(jnp.asarray(scores), TOPK, interpret=True)
-    assert captured_blocks == [(MAX_BLOCK_ROWS, EXPERTS)]
-    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
-    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+    for mode, expected_fn, expected_rt in (
+        ("rowmax", _select_kernel, None),
+        ("rowmax_chunk128", _select_kernel_chunk128, None),
+        ("rowmax_argmax", _select_kernel_argmax, 0),
+        ("rowmax_argmax_rt32", _select_kernel_argmax, 32),
+    ):
+        captured.clear()
+        kw, ki = select(jnp.asarray(scores), TOPK, interpret=True, mode=mode)
+        assert len(captured) == 1
+        fn, fn_kw, block_shape = captured[0]
+        assert fn is expected_fn
+        assert block_shape == (MAX_BLOCK_ROWS, EXPERTS)
+        if expected_rt is not None:
+            assert fn_kw["row_tile"] == expected_rt
+        np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+        np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
 
-    for env_name in (
+    assert "TPU_MOE_ROUTER_TOPK" in TpuPlatform.additional_env_vars
+    for removed in (
         "TPU_ROUTER_TOPK_FAST",
         "TPU_ROUTER_TOPK_BLOCK_ROWS",
         "TPU_ROUTER_TOPK_V2",
         "TPU_ROUTER_TOPK_V2_MODE",
     ):
-        assert env_name in TpuPlatform.additional_env_vars
+        assert not hasattr(envs, removed)
+        assert removed not in TpuPlatform.additional_env_vars
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("mode", ["chunk128", "argmax", "argmax_rt32"])
+@pytest.mark.parametrize(
+    "mode", ["rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"]
+)
 def test_v2_tpu_matches_rowmax_topk(mode):
     """Run router_topk v2 on TPU (interpret=False) with ties, poisoned rows,
     and a partial last block against CPU rowmax_topk."""
@@ -368,8 +404,8 @@ def test_v2_tpu_matches_rowmax_topk(mode):
             s,
             TOPK,
             interpret=False,
-            block_rows_override=512,
-            v2_mode_override=mode,
+            block_rows=512,
+            mode=mode,
         )
     )
     kw, ki = fn(jnp.asarray(scores))
