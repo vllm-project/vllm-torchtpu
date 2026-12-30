@@ -56,15 +56,16 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 P_RANKS="0 12" SYS_CHIPS=14 CLIENT_P
   SYS_USERS=1280 SYS_SLOTS=21 AGENTX_SECONDS=1500 bash scripts/dsv41_bench/cdk/pd_run.sh ab
 ```
 
-Expect 1,533 at x 197.7 on 26027a2da9 (0.00% errors), and 1,433 at x 173.0 on 249d39c7d8, before its kernels.
+Expect 1,529 at x 202.3 on dd9634ad1e (measured without its two small decode fixes), 1,533 at x 197.7 on
+26027a2da9, and 1,433 at x 173.0 on 249d39c7d8, before the merged kernels. The first two had 0.00% errors.
 A short run scores lower than an hour run because it includes more of the cache fill. Repeats of a short run differ
-by 0.1% to 1.2% in M tok/$ and 1% in x. Keep 1,280 users: they fill the prefill hosts' 420 GiB caches and D's slots
+by 0.1% to 1.2% in M tok/$ and 1% in x. Keep 1,280 users: they fill the prefill hosts' caches and D's slots
 (1,408 users gave 1,435 at x 188.1). A trace in the window (`D_TRACE_AT`) stops every stream for ~40 s: do not score
 such a run.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
-which a P pod with a 420 GiB cache does not have); its chips are not scored.
+which a P pod with a 512 GiB cache does not have); its chips are not scored.
 `CLUSTER=cloud-tpu-shared-capacity-cdk` holds both v7x-8 and v7x-16 slices in one cluster.
 
 ## CDK recipes
