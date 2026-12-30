@@ -1,0 +1,112 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A large all-reduce in row chunks, each chunk's row-wise consumer beside the
+next chunk's reduction.
+
+XLA runs an all-reduce of at least
+``--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes`` on the
+SparseCore, asynchronously to the TensorCore, but a consumer of the whole
+result waits for all of it. :func:`all_reduce_rows_then` reduces the rows in
+chunks and runs the consumer of chunk k on the TensorCore while chunk k + 1
+reduces, so only the first chunk's reduction and the last chunk's consumer
+stay exposed.
+
+XLA would merge independent chunk all-reduces into one, and its scheduler
+would wait for every chunk before the first consumer, so the chunks are
+chained: chunk k + 1's operand passes an optimization barrier with chunk k's
+result and chunk k - 1's consumer outputs. That leaves one order: chunk
+k + 1's reduction starts once chunk k - 1's consumer is done, and runs beside
+chunk k's consumer.
+
+A chunk under the threshold would run on the TensorCore, so the chunk count
+follows the flag (:func:`row_chunks`): with tpu7x's default (64 MiB, from
+``env_override``) an [8192, 4096] bf16 all-reduce stays whole; at 16 MiB it
+splits in 4.
+"""
+
+from collections.abc import Callable
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+
+from vllm_torchtpu.env_override import libtpu_flag_value
+
+SC_ALL_REDUCE_OFFLOAD_FLAG = (
+    "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes"
+)
+
+# More chunks hide more of the reduction but pay a fixed cost per chunk in
+# both the all-reduce and its consumer.
+MAX_ROW_CHUNKS = 4
+
+# Rows per chunk stay a multiple of the bf16 sublane tile.
+_ROW_ALIGN = 16
+
+
+def sc_all_reduce_offload_min_bytes() -> int | None:
+    """The SparseCore all-reduce offload threshold libtpu reads from
+    ``LIBTPU_INIT_ARGS`` (the user's, or ``env_override``'s default), or
+    None."""
+    value = libtpu_flag_value(SC_ALL_REDUCE_OFFLOAD_FLAG)
+    return int(value) if value else None
+
+
+def row_chunks(rows: Any, row_bytes: int) -> int:
+    """How many row chunks an all-reduce of `rows` rows of `row_bytes` is
+    reduced in: the most, up to MAX_ROW_CHUNKS, that split the rows evenly and
+    each stay at the SparseCore offload threshold; 1 for none.
+
+    `rows` may be a traced token count: each comparison is then a guard on
+    it, which the backbone warmup traces each side of
+    (compilation/shape_variants.py)."""
+    threshold = sc_all_reduce_offload_min_bytes()
+    if not threshold:
+        return 1
+    n = MAX_ROW_CHUNKS
+    while n > 1:
+        if rows * row_bytes >= n * threshold and rows % (n * _ROW_ALIGN) == 0:
+            return n
+        n //= 2
+    return 1
+
+
+def all_reduce_rows_then(
+    partial: jax.Array,
+    axis_name: Any,
+    consumer: Callable[..., tuple[jax.Array, ...]],
+    *rows: jax.Array,
+) -> tuple[jax.Array, ...]:
+    """`consumer(psum(partial, axis_name), *rows)` for a row-wise `consumer`
+    whose outputs are all token-major, with `partial` reduced in
+    :func:`row_chunks` chunks and each chunk's consumer beside the next
+    chunk's reduction. Inside a shard_map over `axis_name`."""
+    n = row_chunks(
+        partial.shape[0], partial.size // partial.shape[0] * partial.dtype.itemsize
+    )
+    if n == 1:
+        return consumer(jax.lax.psum(partial, axis_name), *rows)
+    parts = jnp.split(partial, n)
+    chunk_rows = list(zip(*(jnp.split(r, n) for r in rows)))
+    reduced = jax.lax.psum(parts[0], axis_name)
+    outs: list[tuple[jax.Array, ...]] = []
+    for k in range(n):
+        if k + 1 < n:
+            after = (reduced, *(outs[-1] if outs else ()))
+            operand, _ = jax.lax.optimization_barrier((parts[k + 1], after))
+            next_reduced = jax.lax.psum(operand, axis_name)
+        outs.append(consumer(reduced, *chunk_rows[k]))
+        if k + 1 < n:
+            reduced = next_reduced
+    return tuple(jnp.concatenate(chunks, axis=0) for chunks in zip(*outs))

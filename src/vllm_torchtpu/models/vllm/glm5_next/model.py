@@ -52,6 +52,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.attention.attention import (
     get_attention_context,
@@ -87,8 +88,12 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.distributed.ep_mesh import ep_group_is_tp_group
+from vllm_torchtpu.distributed.row_chunked_all_reduce import row_chunks
 from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_layout_for_config
 from vllm_torchtpu.kernels.deepseek_v4.mhc import utils as mhc_utils
+from vllm_torchtpu.layers.adapter import fused_moe_decode
 from vllm_torchtpu.layers.adapter.custom_ops import glm53_kda_tpu
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
@@ -383,7 +388,10 @@ class Glm5NextMoE(nn.Module):
         config: Any,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        reduce_results: bool = True,
     ) -> None:
+        """reduce_results=False: the caller all-reduces the output where
+        `output_is_partial` says it is TP-partial."""
         super().__init__()
         self.hidden_size = int(config.hidden_size)
         self.num_experts = int(config.n_routed_experts)
@@ -438,6 +446,14 @@ class Glm5NextMoE(nn.Module):
             router_logits_dtype=torch.float32,
         )
         _enable_tpu_swiglu_clamp(self.experts, self.swiglu_limit)
+        if not reduce_results:
+            fused_moe_decode.defer_gmm_reduce(self.experts)
+
+    def output_is_partial(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `forward(hidden_states)` is TP-partial: with
+        reduce_results=False, the fused MoE op's GMM steps
+        (`fused_moe_decode.defer_gmm_reduce`)."""
+        return fused_moe_decode.gmm_output_is_partial(self.experts, hidden_states)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         is_2d = hidden_states.ndim == 2
@@ -468,6 +484,7 @@ class Glm5NextMLAAttention(nn.Module):
         *,
         vllm_config: VllmConfig | None = None,
         topk_buffer_rows: int | None = None,
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -523,6 +540,7 @@ class Glm5NextMLAAttention(nn.Module):
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=reduce_results,
             prefix=f"{prefix}.o_proj",
         )
         self.mla_impl = glm53_mla_impl(config)
@@ -614,7 +632,8 @@ class Glm5NextMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Attention output `[T, hidden]`."""
+        """Attention output `[T, hidden]` (TP-partial with
+        reduce_results=False)."""
         q_lora, _ = self.q_a_proj(hidden_states)
         q_lora = self.q_a_layernorm(q_lora)
         kv_a, _ = self.kv_a_proj_with_mqa(hidden_states)
@@ -647,6 +666,8 @@ class MhcDeferredPost(NamedTuple):
     residual: torch.Tensor  # [T, hc_mult, hidden_size] bf16
     post: torch.Tensor  # [T, hc_mult, 1] f32
     comb: torch.Tensor  # [T, hc_mult, hc_mult] f32
+    # sublayer_out is TP-partial: the seam all-reduces it first.
+    partial: bool = False
 
 
 # `post = 2 * sigmoid(...)` in the GLM-5.3 hyper-connection.
@@ -765,6 +786,8 @@ class Glm5NextHyperConnection(nn.Module):
                 GLM53_HC_POST_MULT,
                 self.hc_sinkhorn_iters,
                 self.rms_norm_eps,
+                # Its all-reduce runs over the EP mesh.
+                reduce_fused=ep_group_is_tp_group(),
                 operands_in_hbm=self.follows_moe,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
@@ -791,6 +814,27 @@ class Glm5NextHyperConnection(nn.Module):
         """
         weights = self._prepared_weights()
         return self.mhc_ops.fused(sublayer_out, residual, post, comb, *weights)
+
+    def settle(
+        self, deferred: MhcDeferredPost
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`post_pre` of a deferred post whose sublayer output may be
+        TP-partial. Its all-reduce runs inside the seam op, in row chunks
+        beside the seam (`reduce_fused`), in steps where it splits into
+        chunks (`row_chunks`), else before the seam."""
+        x, residual, post, comb = deferred[:4]
+        if not deferred.partial:
+            return self.post_pre(x, residual, post, comb)
+        reduce_fused = self.mhc_ops.reduce_fused
+        # The op splits by the same rule on the same rows; with 1 chunk it
+        # would reduce, then run the seam, as below.
+        if (
+            reduce_fused is not None
+            and shape_variants.can_branch_on_token_count()
+            and row_chunks(x.shape[0], x.shape[1] * x.element_size()) > 1
+        ):
+            return reduce_fused(x, residual, post, comb, *self._prepared_weights())
+        return self.post_pre(tensor_model_parallel_all_reduce(x), residual, post, comb)
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -831,6 +875,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 config=KdaLayerConfig(config),
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.self_attn",
+                reduce_results=False,
             )
         else:
             self.self_attn = Glm5NextMLAAttention(
@@ -840,13 +885,17 @@ class Glm5NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 vllm_config=vllm_config,
+                reduce_results=False,
             )
 
+        # Every sublayer output is left TP-partial for the mHC seam after it
+        # to all-reduce (`Glm5NextHyperConnection.settle`).
         if config.mlp_layer_types[layer_idx] == "sparse":
             self.mlp: nn.Module = Glm5NextMoE(
                 config=config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                reduce_results=False,
             )
         else:
             self.mlp = Glm5NextMLP(
@@ -854,6 +903,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 intermediate_size=int(config.intermediate_size),
                 swiglu_limit=float(config.swiglu_limit),
                 quant_config=quant_config,
+                reduce_results=False,
                 prefix=f"{prefix}.mlp",
             )
 
@@ -877,15 +927,16 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_streams
             post, comb, norm_attn_in = attn_hc.pre(residual)
         else:
-            residual, post, comb, norm_attn_in = attn_hc.post_pre(
-                deferred.sublayer_out, deferred.residual, deferred.post, deferred.comb
-            )
+            residual, post, comb, norm_attn_in = attn_hc.settle(deferred)
         attn_out = self._run_attention(norm_attn_in, positions)
-        residual, post, comb, norm_ffn_in = ffn_hc.post_pre(
-            attn_out, residual, post, comb
+        residual, post, comb, norm_ffn_in = ffn_hc.settle(
+            MhcDeferredPost(attn_out, residual, post, comb, partial=True)
         )
         ffn_out = self.mlp(norm_ffn_in)
-        return residual, MhcDeferredPost(ffn_out, residual, post, comb)
+        partial = not isinstance(self.mlp, Glm5NextMoE) or self.mlp.output_is_partial(
+            norm_ffn_in
+        )
+        return residual, MhcDeferredPost(ffn_out, residual, post, comb, partial)
 
     def _run_attention(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -992,8 +1043,11 @@ class Glm5NextTextModel(nn.Module):
         if deferred is not None:
             # Settle the post the last layer deferred.
             last_layer = cast(Glm5NextDecoderLayer, self.layers[self.end_layer - 1])
+            sublayer_out = deferred.sublayer_out
+            if deferred.partial:
+                sublayer_out = tensor_model_parallel_all_reduce(sublayer_out)
             hidden_streams = last_layer.ffn_hc.mhc_ops.post(
-                deferred.sublayer_out, deferred.residual, deferred.post, deferred.comb
+                sublayer_out, deferred.residual, deferred.post, deferred.comb
             )
 
         if not get_pp_group().is_last_rank:

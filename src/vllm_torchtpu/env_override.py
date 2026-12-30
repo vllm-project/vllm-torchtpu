@@ -181,6 +181,17 @@ def set_libtpu_flag_default(flag_name: str, value: str) -> None:
     logger.info("Appended default flag to LIBTPU_INIT_ARGS: %s", new_args)
 
 
+def libtpu_flag_value(flag_name: str) -> str | None:
+    """The value libtpu takes for ``flag_name`` from ``LIBTPU_INIT_ARGS``
+    (its last occurrence), or None when the flag is not set."""
+    value = None
+    for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+        name, _, v = token.partition("=")
+        if name == flag_name:
+            value = v
+    return value
+
+
 def experimental_libtpu_init_args() -> list[str]:
     """The flags libtpu will read from ``LIBTPU_INIT_ARGS``, one per token.
 

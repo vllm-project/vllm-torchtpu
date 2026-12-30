@@ -132,6 +132,14 @@ def get_ep_group() -> Any | None:
     return group if group is not None and int(group.world_size) > 1 else None
 
 
+def ep_group_is_tp_group() -> bool:
+    """Whether the EP group is exactly the TP group (EP on, DP 1), so a
+    collective over the EP mesh is one over the TP group."""
+    ep = get_ep_group()
+    tp = parallel_state.get_tp_group()
+    return ep is not None and sorted(ep.ranks) == sorted(tp.ranks)
+
+
 def ep_device_ids() -> tuple[int, ...] | None:
     """Global TPU device ids of the EP group, in EP-rank order.
 

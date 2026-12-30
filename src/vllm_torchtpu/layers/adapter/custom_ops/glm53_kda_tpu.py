@@ -203,8 +203,12 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         config: Any,
         vllm_config: VllmConfig,
         prefix: str = "",
+        reduce_results: bool = True,
     ) -> None:
+        """reduce_results=False: ``o_proj``'s output is left TP-partial for
+        the caller to all-reduce."""
         super().__init__(config, vllm_config, prefix)
+        self.o_proj.reduce_results = reduce_results
         if self.conv1d.bias is not None:
             raise NotImplementedError(
                 "The TPU KDA ops take a bias-free short convolution."
@@ -540,7 +544,8 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Projections, KDA and ``o_proj``; returns the layer output.
+        """Projections, KDA and ``o_proj``; returns the layer output
+        (TP-partial with reduce_results=False).
 
         Before the state cache exists (profiling runs, including the compiled
         memory profile) the KDA output is zeros, so the projections and

@@ -314,6 +314,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
     # Builds the low-latency TP all-reduce op (`pallas::low_latency_all_reduce`).
     "vllm_torchtpu/distributed/low_latency_all_reduce.py",
+    # Builds the chunked all-reduce inside the mHC seam op
+    # (`pallas::deepseek_v4_mhc_reduce_fused_gated_v1`).
+    "vllm_torchtpu/distributed/row_chunked_all_reduce.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",

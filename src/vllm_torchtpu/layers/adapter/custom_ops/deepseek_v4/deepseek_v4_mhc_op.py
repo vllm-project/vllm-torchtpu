@@ -28,6 +28,12 @@ import torch
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu.distributed.ep_mesh import (
+    EP_AXIS_NAME,
+    build_ep_mesh,
+    ep_group_is_tp_group,
+)
+from vllm_torchtpu.distributed.row_chunked_all_reduce import all_reduce_rows_then
 from vllm_torchtpu.kernels.deepseek_v4.mhc import (
     fused_post_pre_kernel,
     post_kernel,
@@ -525,6 +531,77 @@ def _gated_kwargs(
     )
 
 
+def _mhc_reduce_fused_gated_op(*consts: Any):
+    """``fused`` on the TP all-reduce of `x`, reduced inside the op in row
+    chunks, each chunk's seam beside the next chunk's reduction
+    (`distributed/row_chunked_all_reduce.py`). Runs over the EP mesh, so the
+    EP group must be the TP group."""
+    mesh = build_ep_mesh()  # collective: every rank builds the op or none does
+    if mesh is None or not ep_group_is_tp_group():
+        raise ValueError(
+            "The mHC seam reduces its sublayer's TP-partial output over the EP "
+            "mesh, so the EP group must be the TP group."
+        )
+    op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v1" + _gated_suffix(*consts)
+    op = _mhc_op_cache.get(op_name)
+    if op is not None:
+        return op
+    seam = functools.partial(_mhc_fused_gated_jax, **_gated_kwargs(*consts))
+    rows = P(EP_AXIS_NAME)
+
+    def per_rank(x, residual, post_layer_mix, comb_res_mix, *weights):
+        return all_reduce_rows_then(
+            x,
+            EP_AXIS_NAME,
+            lambda xr, r, p, c: seam(xr, r, p, c, *weights),
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+        )
+
+    # torch_tpu infers static arguments from annotations: every operand is a
+    # jax.Array.
+    def fn(
+        x: jax.Array,
+        residual: jax.Array,
+        post_layer_mix: jax.Array,
+        comb_res_mix: jax.Array,
+        fn_hi: jax.Array,
+        fn_mid: jax.Array,
+        fn_lo: jax.Array,
+        gate_table: jax.Array,
+        norm_weight: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return jax.shard_map(
+            per_rank,
+            mesh=mesh,
+            in_specs=(rows,) * 4 + _WEIGHT_SPECS,
+            out_specs=(rows,) * 4,
+            check_vma=False,
+        )(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn_hi,
+            fn_mid,
+            fn_lo,
+            gate_table,
+            norm_weight,
+        )
+
+    op = pallas.jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(rows,) * 4 + _WEIGHT_SPECS,
+        output_partition_specs=(rows,) * 4,
+    )
+    op.register_fake(_fake_mhc_fused_gated)
+    _mhc_op_cache[op_name] = op
+    return op
+
+
 class MHCGatedOps(NamedTuple):
     """The gated mHC ops: each site's gates, Sinkhorn and sublayer-input
     RMSNorm run inside its kernel, on ``MHCPreparedWeights``.
@@ -536,11 +613,15 @@ class MHCGatedOps(NamedTuple):
     gate_table, norm_weight)``
         ``MHCOps.fused``'s outputs, the layer input normalized likewise.
     ``post`` is ``MHCOps.post``.
+    ``reduce_fused``, when asked for: ``fused`` with `x` the sublayer's
+        TP-partial output, all-reduced inside the op
+        (``_mhc_reduce_fused_gated_op``); else None.
     """
 
     pre: Any
     fused: Any
     post: Any
+    reduce_fused: Any = None
 
 
 def get_mhc_gated_ops(
@@ -550,12 +631,14 @@ def get_mhc_gated_ops(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     norm_eps: float,
+    reduce_fused: bool = False,
     *,
     operands_in_hbm: bool = False,
 ) -> MHCGatedOps:
     """Build (or fetch) the gated mHC ops; same outside-the-trace
-    requirement as ``get_mhc_ops``. ``operands_in_hbm`` is the fused seam's
-    flag of that name (``fused_post_pre_kernel.fused_post_pre_gated``)."""
+    requirement as ``get_mhc_ops``, and with `reduce_fused` every rank must
+    build them (its mesh comes from a collective). ``operands_in_hbm`` is the
+    fused seam's flag of that name (``fused_post_pre_kernel.fused_post_pre_gated``)."""
     consts = (
         rms_eps,
         hc_pre_eps,
@@ -568,4 +651,5 @@ def get_mhc_gated_ops(
         pre=_mhc_pre_gated_op(*consts),
         fused=_mhc_fused_gated_op(*consts, operands_in_hbm=operands_in_hbm),
         post=get_mhc_post_op(),
+        reduce_fused=_mhc_reduce_fused_gated_op(*consts) if reduce_fused else None,
     )

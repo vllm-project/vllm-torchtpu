@@ -101,6 +101,10 @@ _RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
 # token cap.
 _DECODE_STEPS_OP_ATTR = "_fused_moe_decode_steps_op"
 _RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_max_tokens"
+# defer_gmm_reduce's request, and the token cap above which an every-step op
+# armed on it returns the GMM path's output TP-partial.
+_RUNNER_DEFER_GMM_REDUCE_ATTR = "_fused_moe_decode_defer_gmm_reduce"
+_RUNNER_GMM_PARTIAL_ABOVE_ATTR = "_fused_moe_decode_gmm_partial_above"
 # The shared expert's tensors become non-persistent buffers of the routed layer,
 # so they stay module state Dynamo traces like any weight (a tensor reached
 # through a plain attribute makes traces of the same graph disagree on inputs).
@@ -153,6 +157,30 @@ def fused_moe_decode_serves(runner: Any, x: torch.Tensor) -> bool:
     )
 
 
+def defer_gmm_reduce(runner: Any) -> None:
+    """Ask that `runner`'s layer, if armed for every step, return its steps
+    above the token cap TP-partial: its caller all-reduces them (beside what
+    consumes them). Decode steps stay reduced in the kernel. Before arming."""
+    object.__setattr__(runner, _RUNNER_DEFER_GMM_REDUCE_ATTR, True)
+
+
+def gmm_output_is_partial(runner: Any, x: torch.Tensor) -> bool:
+    """Whether `runner`'s output for `x` is TP-partial (`defer_gmm_reduce`,
+    armed for every step, above the token cap), in a trace that may branch on
+    the token count."""
+    max_tokens = getattr(runner, _RUNNER_GMM_PARTIAL_ABOVE_ATTR, None)
+    if max_tokens is None:
+        return False
+    if not shape_variants.can_branch_on_token_count():
+        # The op still returns partial sums above the cap; a trace that
+        # cannot tell those steps apart would leave them unreduced.
+        raise RuntimeError(
+            "A MoE layer armed with defer_gmm_reduce traced outside the "
+            "backbone warmup, which cannot branch on the token count."
+        )
+    return x.shape[0] > max_tokens
+
+
 def _gmm_layer(
     x,
     w1,
@@ -172,6 +200,7 @@ def _gmm_layer(
     shared_gated,
     routed_scale,
     swiglu_limit,
+    reduce=True,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
@@ -218,7 +247,8 @@ def _gmm_layer(
             )
             * shared
         )
-    return jax.lax.psum(shared + routed, EP_AXIS_NAME)
+    out = shared + routed
+    return jax.lax.psum(out, EP_AXIS_NAME) if reduce else out
 
 
 def _layer(
@@ -247,8 +277,10 @@ def _layer(
     route=None,
     scores=None,
     score_bias=None,
+    gmm_reduce=True,
 ):
-    """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
+    """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above
+    (all-reduced unless not `gmm_reduce`).
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. replica_weights: the
     kernel's replica slots (the GMM MoE needs none). route: (topk,
@@ -275,6 +307,7 @@ def _layer(
             shared_gated=shared_gated,
             routed_scale=routed_scale,
             swiglu_limit=swiglu_limit,
+            reduce=gmm_reduce,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -355,12 +388,14 @@ def _build_op(
     swiglu_limit: float | None = None,
     replicas: bool = False,
     route: tuple[int, bool, float] | None = None,
+    gmm_reduce: bool = True,
 ):
     """replicas: the op takes the layer's replica slots (w1, w2, w1 scale,
     w2 scale, each [R, ...]) as four more per-rank operands. route: (topk,
     renormalize, route_scale): the op also takes the router's scores [T, nE]
     f32 and correction bias [nE] f32, replicated, last, and decode steps
-    route in the kernel (see _layer)."""
+    route in the kernel (see _layer). gmm_reduce=False: steps above the token
+    cap come out TP-partial (`defer_gmm_reduce`)."""
     key = (
         id(mesh),
         n_ranks,
@@ -372,6 +407,7 @@ def _build_op(
         swiglu_limit,
         replicas,
         route,
+        gmm_reduce,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -387,6 +423,7 @@ def _build_op(
         routed_scale=routed_scale,
         swiglu_limit=swiglu_limit,
         route=route,
+        gmm_reduce=gmm_reduce,
     )
 
     specs = (
@@ -1045,7 +1082,14 @@ def arm_fused_moe_decode(
         n_ranks,
         envs.FUSED_MOE_DECODE_REPLICAS,
         tuple(
-            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale, limit)
+            (
+                getattr(r, "layer_name", "?"),
+                ep,
+                shared[4] is not None,
+                scale,
+                limit,
+                getattr(r, _RUNNER_DEFER_GMM_REDUCE_ATTR, False),
+            )
             for r, shared, ep, scale, limit in plan
         ),
     )
@@ -1117,6 +1161,9 @@ def arm_fused_moe_decode(
         route = (
             _in_kernel_route(runner, n_ranks) if replicas and not shared_gated else None
         )
+        gmm_reduce = not getattr(runner, _RUNNER_DEFER_GMM_REDUCE_ATTR, False)
+        if not gmm_reduce:
+            object.__setattr__(runner, _RUNNER_GMM_PARTIAL_ABOVE_ATTR, max_tokens)
         setattr(
             runner._quant_method,
             FUSED_MOE_DECODE_OP_ATTR,
@@ -1131,6 +1178,7 @@ def arm_fused_moe_decode(
                 swiglu_limit,
                 bool(replicas),
                 route[1:] if route is not None else None,
+                gmm_reduce,
             ),
         )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
@@ -1209,10 +1257,10 @@ def fused_moe_decode(
     (shared + routed) output.
 
     One torch op for every token count; above the cap the exported program
-    runs the GMM MoE path (with its own all-reduce), so an armed layer always
-    returns the reduced sum. A layer that routes in the kernel also hands the
-    op the router's scores and bias; in the steps the kernel routes, nothing
-    reads topk_weights and topk_ids.
+    runs the GMM MoE path (with its own all-reduce, unless the layer asked
+    `defer_gmm_reduce`), so an armed layer returns the reduced sum. A layer
+    that routes in the kernel also hands the op the router's scores and bias;
+    in the steps the kernel routes, nothing reads topk_weights and topk_ids.
     """
     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
         getattr(layer, name) for name in _SHARED_BUFFERS
