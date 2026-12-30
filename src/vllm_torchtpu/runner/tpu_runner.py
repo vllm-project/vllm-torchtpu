@@ -4607,8 +4607,6 @@ class TPUModelRunner(GPUModelRunner):
             )
         assert accept_u is not None
         assert req_temperatures is not None
-        assert req_top_k is not None
-        assert req_top_p is not None
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
@@ -4621,8 +4619,8 @@ class TPUModelRunner(GPUModelRunner):
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
             temperatures=req_temperatures[md.segment_ids],
-            top_k=req_top_k[md.segment_ids],
-            top_p=req_top_p[md.segment_ids],
+            top_k=None if req_top_k is None else req_top_k[md.segment_ids],
+            top_p=None if req_top_p is None else req_top_p[md.segment_ids],
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
@@ -6169,13 +6167,19 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
                     self.device
                 )
-                for all_greedy in [False, True]:
+                # _build_padded_sampling_params passes top-k/top-p as tensors,
+                # or as None when no request uses them: warm both variants.
+                for all_greedy, top_k, top_p in (
+                    (False, dummy_top_k, dummy_top_p),
+                    (False, None, None),
+                    (True, dummy_top_k, dummy_top_p),
+                ):
                     out = self.sample_from_logits_func(
                         dummy_logits,
                         dummy_temperatures,
                         dummy_u,
-                        dummy_top_k,
-                        dummy_top_p,
+                        top_k,
+                        top_p,
                         all_greedy=all_greedy,
                     )
                     synchronize_tensors(out)
@@ -6453,22 +6457,25 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens,
                         num_reqs,
                     )
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                    )
-                    synchronize_tensors(out)
+                    # top-k/top-p are None when no request uses them
+                    # (_build_padded_sampling_params): warm both variants.
+                    for top_k, top_p in ((warm_top_k, warm_top_p), (None, None)):
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=top_k,
+                            top_p=top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                        )
+                        synchronize_tensors(out)
                     logger.info(
                         "  -- padded_logits_length: %d, num_seqs: %d",
                         num_tokens,
@@ -7595,7 +7602,13 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Per-row temperature, top-k and top-p for one sampled chunk.
+
+        top-k and top-p are None together when no request in the batch uses
+        either, so the sampler programs skip both masks. One switch for both
+        keeps it to two compiled variants per bucket (see the precompiles).
+        """
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
@@ -7618,25 +7631,27 @@ class TPUModelRunner(GPUModelRunner):
             return cached[1]
 
         temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
-        top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
-        top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
-
         temps_cpu[:num_active_reqs].copy_(batch.temperature_cpu_tensor[active])
-        active_top_k = batch.top_k_cpu_tensor[active]
-        top_k_cpu[:num_active_reqs].copy_(
-            torch.where(
-                active_top_k >= self.vocab_size,
-                torch.zeros_like(active_top_k),
-                active_top_k,
+        temps = temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
+        if batch.no_top_k and batch.no_top_p:
+            params = (temps, None, None)
+        else:
+            top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
+            top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+            active_top_k = batch.top_k_cpu_tensor[active]
+            top_k_cpu[:num_active_reqs].copy_(
+                torch.where(
+                    active_top_k >= self.vocab_size,
+                    torch.zeros_like(active_top_k),
+                    active_top_k,
+                )
             )
-        )
-        top_p_cpu[:num_active_reqs].copy_(batch.top_p_cpu_tensor[active])
-
-        params = (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-        )
+            top_p_cpu[:num_active_reqs].copy_(batch.top_p_cpu_tensor[active])
+            params = (
+                temps,
+                top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+                top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            )
         # The host rows are rewritten in place each step; the cache owns a copy.
         self._padded_sampling_params[key] = (tuple(h.copy() for h in host), params)
         return params
@@ -7962,8 +7977,8 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         u: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
         all_greedy: bool = False,
     ) -> torch.Tensor:
         """``_sample_from_logits`` as one compiled program called directly
@@ -7986,8 +8001,8 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         u: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
         all_greedy: bool = False,
     ) -> torch.Tensor:
         """

@@ -454,6 +454,75 @@ def test_apply_top_k_top_p_neutral_is_noop(device):
     assert torch.equal(out, logits)
 
 
+def test_apply_top_k_top_p_none_matches_neutral_tensors(device):
+    """None leaves a mask out; the result is bit-identical to passing that
+    mask's neutral value (top_k=0, top_p=1) for every row."""
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn((3, 257), generator=generator).to(device)
+    neutral_k = torch.zeros((3, 1), dtype=torch.int32, device=device)
+    neutral_p = torch.ones((3, 1), dtype=torch.float32, device=device)
+    top_k = torch.tensor([[5], [0], [40]], dtype=torch.int32, device=device)
+    top_p = torch.tensor([[0.9], [0.5], [1.0]], dtype=torch.float32, device=device)
+
+    assert torch.equal(apply_top_k_top_p(logits, None, None), logits)
+    assert torch.equal(
+        apply_top_k_top_p(logits, None, None),
+        apply_top_k_top_p(logits, neutral_k, neutral_p),
+    )
+    assert torch.equal(
+        apply_top_k_top_p(logits, top_k, None),
+        apply_top_k_top_p(logits, top_k, neutral_p),
+    )
+    assert torch.equal(
+        apply_top_k_top_p(logits, None, top_p),
+        apply_top_k_top_p(logits, neutral_k, top_p),
+    )
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_rejection_sampler_random_without_masks_matches_neutral(device, synthetic):
+    """do_sampling with top_k/top_p None selects the same tokens as neutral
+    per-row tensors."""
+    if synthetic:
+        sampler = _synthetic_sampler([0.7, 0.4, 0.2], device)
+    else:
+        sampler = RejectionSampler()
+    generator = torch.Generator().manual_seed(1)
+    num_tokens, vocab = 6, 300
+    target_logits = (3 * torch.randn((num_tokens, vocab), generator=generator)).to(
+        device
+    )
+    draft_token_ids = torch.randint(
+        0, vocab, (num_tokens,), generator=generator, dtype=torch.int32
+    ).to(device)
+    num_draft_tokens = torch.tensor([3, 3], dtype=torch.int32, device=device)
+    segment_ids, group_indices = _segment_info([3, 3], device)
+    kwargs = dict(
+        draft_token_ids=draft_token_ids,
+        num_draft_tokens=num_draft_tokens,
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([7, 8], dtype=torch.int32, device=device),
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=3,
+        temperatures=torch.full(
+            (num_tokens, 1), 0.8, dtype=torch.float32, device=device
+        ),
+        accept_u=torch.rand((num_tokens,), generator=generator).to(device),
+        recover_u=torch.rand((num_tokens, vocab), generator=generator).to(device),
+        do_sampling=True,
+    )
+
+    neutral = sampler(
+        top_k=torch.zeros((num_tokens, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((num_tokens, 1), dtype=torch.float32, device=device),
+        **kwargs,
+    )
+    no_masks = sampler(top_k=None, top_p=None, **kwargs)
+
+    assert torch.equal(no_masks, neutral)
+
+
 def test_rejection_sampler_random_all_accepted_uses_bonus(device):
     sampler = RejectionSampler()
     draft_token_ids = torch.tensor([1, 2], dtype=torch.int32, device=device)

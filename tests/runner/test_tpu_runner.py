@@ -3206,6 +3206,45 @@ def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
     assert int(out_bf16.item()) == 0
 
 
+@pytest.mark.parametrize(
+    ("no_top_k", "no_top_p", "expect_masks"),
+    [(True, True, False), (False, True, True), (True, False, True)],
+)
+def test_build_padded_sampling_params_skips_unused_masks(
+    no_top_k, no_top_p, expect_masks
+):
+    """top-k/top-p come back as None together only when no request uses
+    either, so the sampler programs leave both masks out."""
+    vocab_size = 16
+    input_batch = SimpleNamespace(
+        no_top_k=no_top_k,
+        no_top_p=no_top_p,
+        temperature_cpu_tensor=torch.tensor([0.5, 1.0, 0.7]),
+        top_k_cpu_tensor=torch.tensor(
+            [vocab_size, vocab_size if no_top_k else 4, vocab_size],
+            dtype=torch.int32,
+        ),
+        top_p_cpu_tensor=torch.tensor([1.0, 1.0, 1.0 if no_top_p else 0.9]),
+    )
+    runner = SimpleNamespace(input_batch=input_batch, vocab_size=vocab_size)
+    logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16)
+
+    temps, top_k, top_p = TPUModelRunner._build_padded_sampling_params(
+        runner, 1, 3, logits
+    )
+
+    torch.testing.assert_close(
+        temps, torch.tensor([[1.0], [0.7], [1.0], [1.0]], dtype=torch.bfloat16)
+    )
+    if not expect_masks:
+        assert top_k is None and top_p is None
+        return
+    expected_k = [4 if not no_top_k else 0, 0, 0, 0]
+    expected_p = [1.0, 1.0 if no_top_p else 0.9, 1.0, 1.0]
+    assert top_k.view(-1).tolist() == expected_k
+    torch.testing.assert_close(top_p.view(-1), torch.tensor(expected_p))
+
+
 def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     """All TPUModelRunner call sites into sample_from_logits_func must draw
     uniform random noise `u` in float32 even when logits are bfloat16."""
@@ -3249,7 +3288,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         sample_from_logits_func=fake_sample_from_logits,
     )
     TPUModelRunner._precompile_sample_from_logits(precompile_runner)
-    assert seen_u_dtypes == [torch.float32, torch.float32]
+    assert seen_u_dtypes == [torch.float32] * 3
     seen_u_dtypes.clear()
 
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
