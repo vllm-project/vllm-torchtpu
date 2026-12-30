@@ -35,7 +35,7 @@ local script = (importstr 'compile_cache.sh') + |||
   : "${CDK_OUTPUT_DIR:=/cdk-outputs}"
   export VLLM_HOST_IP="$POD_IP" JOB_COMPLETION_INDEX="$JOBSET_JOB_INDEX"
   export HEAD_HOST="${JS_NAME}-slice-0-0.${JS_NAME}"
-  apt-get update -qq && apt-get install -y -qq libibverbs1 >/dev/null
+  timeout 300 apt-get update -qq && timeout 300 apt-get install -y -qq libibverbs1 >/dev/null
   export DSV41_BENCH_COMPILE_CACHE_DIR=/tmp/dsv41-compile-cache
   cc_init "$CC_PREFIX" 2x2x2 "$JOBSET_JOB_INDEX" >> "$CDK_OUTPUT_DIR/tasks.log" 2>&1
   inbox=/cdk-outputs/inbox outbox="$CDK_OUTPUT_DIR/outbox" done_dir=/cdk-outputs/done

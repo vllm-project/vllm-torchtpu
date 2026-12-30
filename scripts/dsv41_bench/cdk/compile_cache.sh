@@ -19,7 +19,10 @@ cc_init() {  # cc_init <gs://prefix> <topology> <host rank>
   CC_GCS="$1/$2-$(printf '%s\n%s\n' "$IMAGE" "$versions" | sha256sum | cut -c1-16)/host$3"
   CC_DIR="$DSV41_BENCH_COMPILE_CACHE_DIR"
   mkdir -p "$CC_DIR/tier2" "$CC_DIR/tier3"
-  if gcloud storage ls "$CC_GCS/" > /dev/null 2>&1 && gcloud storage rsync -r --no-user-output-enabled "$CC_GCS" "$CC_DIR/tier3"; then
+  # A restore takes under a minute (57 GB); one hung for an hour on 2026-12-30 and held a 32-chip run. A second try
+  # skips the files already here.
+  local restore=(timeout --kill-after=10 300 gcloud storage rsync -r --no-user-output-enabled "$CC_GCS" "$CC_DIR/tier3")
+  if timeout --kill-after=10 60 gcloud storage ls "$CC_GCS/" > /dev/null 2>&1 && { "${restore[@]}" || "${restore[@]}"; }; then
     echo "[compile-cache] restored $(du -sh "$CC_DIR/tier3" | cut -f1) from $CC_GCS in $((SECONDS - t0)) s"
   else
     echo "[compile-cache] cold: nothing restored from $CC_GCS"

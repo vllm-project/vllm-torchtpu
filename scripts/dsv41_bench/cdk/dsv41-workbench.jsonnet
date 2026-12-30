@@ -27,7 +27,7 @@ local script = (importstr 'compile_cache.sh') + |||
   set -uo pipefail
   : "${CDK_OUTPUT_DIR:=/cdk-outputs}"
   cd /workspace/vllm-torchtpu
-  apt-get update -qq && apt-get install -y -qq libibverbs1 >/dev/null
+  timeout 300 apt-get update -qq && timeout 300 apt-get install -y -qq libibverbs1 >/dev/null
   uv pip install --system -q pytest  # deps (tpu-sync-torch) come from the image
   export JAX_COMPILATION_CACHE_DIR=/tmp/jax-cache PYTHONUNBUFFERED=1 TMPDIR=/dev/shm
   export DSV41_BENCH_COMPILE_CACHE_DIR=/tmp/dsv41-compile-cache
