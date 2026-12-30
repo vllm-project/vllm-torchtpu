@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the hierrs_tc reduce-scatter kernels."""
 
+import math
 from unittest import mock
 
 import jax
@@ -23,8 +24,14 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.collectives.hierrs_tc import config as hrs_config
-from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch, kernel_stream
+from vllm_torchtpu.kernels.collectives.hierrs_tc import (
+    dispatch,
+    kernel_oneshot_rs_ag,
+    kernel_stream,
+)
 from vllm_torchtpu.kernels.collectives.hierrs_tc import wrapper as hrs
+from vllm_torchtpu.kernels.fp8_wire import FP8_E4M3_MAX
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 jax.config.parse_flags_with_absl()
 
@@ -42,14 +49,14 @@ def _make_mesh(num_devices: int, axis_name: str) -> jax.sharding.Mesh:
 
 
 def _hierarchical_reduce_scatter(
-    x, *, mesh, in_specs, num_micro_batches=None, **kwargs
+    x, *, mesh, in_specs, num_micro_batches=None, **fp8_kwargs
 ):
     return jax.shard_map(
         lambda local_x: hrs.hierarchical_reduce_scatter_local(
             local_x,
             num_devices=mesh.devices.size,
             num_micro_batches=num_micro_batches,
-            **kwargs,
+            **fp8_kwargs,
         ),
         mesh=mesh,
         in_specs=in_specs,
@@ -58,12 +65,12 @@ def _hierarchical_reduce_scatter(
     )(x)
 
 
-def _reduce_scatter_stream(x, *, mesh, order=None):
+def _reduce_scatter_stream(x, *, mesh, order=None, **fp8_kwargs):
     axis = mesh.axis_names[0]
     spec = P(axis, None)
     return jax.shard_map(
         lambda local_x: kernel_stream.reduce_scatter_stream_local(
-            local_x, axis_name=axis, order=order
+            local_x, axis_name=axis, order=order, **fp8_kwargs
         ),
         mesh=mesh,
         in_specs=spec,
@@ -75,8 +82,82 @@ def _reduce_scatter_stream(x, *, mesh, order=None):
 # The kernel and psum sum in different orders, so near-zero outputs defeat
 # an elementwise rtol; measured agreement is ~48 dB.
 _MIN_BF16_SNR_DB = 40.0
+# One e4m3 rounding is ~32 dB, and the wire rounds at both hypercube steps
+# (~31.5 dB modelled). Less than this is a kernel bug, not FP8.
+_MIN_FP8_SNR_DB = 28.0
 
 _BF16_TRUTH_SLACK = 1.5
+
+_EPS = 1e-6
+
+
+def _reduce_scatter_epilogue(
+    x, residual, post_norm_weight, scale, next_norm_weight, *, mesh, order, fp8_wire
+):
+    """Outputs are stacked by mesh index."""
+    axis = mesh.axis_names[0]
+    sharded, replicated = P(axis, None), P()
+
+    def local(x, residual, post_norm_weight, scale, next_norm_weight):
+        out = kernel_stream.reduce_scatter_epilogue_stream_local(
+            x,
+            residual,
+            post_norm_weight=post_norm_weight,
+            scale=scale,
+            next_norm_weight=next_norm_weight,
+            eps=_EPS,
+            axis_name=axis,
+            order=order,
+            fp8_wire=fp8_wire,
+        )
+        return out[0] if next_norm_weight is None else out
+
+    return jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(sharded, sharded, replicated, replicated, replicated),
+        out_specs=sharded if next_norm_weight is None else (sharded,) * 3,
+        check_vma=False,
+    )(x, residual, post_norm_weight, scale, next_norm_weight)
+
+
+def _reduce_scatter_epilogue_oneshot(
+    x, residual, post_norm_weight, scale, next_norm_weight, *, mesh, order
+):
+    """Outputs are stacked by mesh index so every rank's gather is checked."""
+    axis = mesh.axis_names[0]
+    sharded, replicated = P(axis, None), P()
+
+    def local(x, residual, post_norm_weight, scale, next_norm_weight):
+        res_out, gathered_out, xs_out = (
+            kernel_oneshot_rs_ag.reduce_scatter_epilogue_oneshot_local(
+                x,
+                residual,
+                post_norm_weight=post_norm_weight,
+                scale=scale,
+                next_norm_weight=next_norm_weight,
+                eps=_EPS,
+                axis_name=axis,
+                order=order,
+            )
+        )
+        return (
+            (res_out, gathered_out)
+            if next_norm_weight is None
+            else (res_out, gathered_out, xs_out)
+        )
+
+    return jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(sharded, sharded, replicated, replicated, replicated),
+        out_specs=(sharded, sharded) if next_norm_weight is None else (sharded,) * 3,
+        check_vma=False,
+    )(x, residual, post_norm_weight, scale, next_norm_weight)
+
+
+def _rms_norm(x: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + _EPS) * weight
 
 
 def _snr_db(signal: jax.Array, noise: jax.Array) -> float:
@@ -85,6 +166,14 @@ def _snr_db(signal: jax.Array, noise: jax.Array) -> float:
     if noise_power == 0.0:
         return float("inf")
     return 10.0 * jnp.log10(signal_power / noise_power).item()
+
+
+def _fp8_snr_db(ref: jax.Array, out: jax.Array) -> float:
+    ref_f32 = ref.astype(jnp.float32)
+    snr = _snr_db(ref_f32, out.astype(jnp.float32) - ref_f32)
+    # Infinite means the output is bit-exact, i.e. the FP8 wire never ran.
+    assert math.isfinite(snr), "FP8 output is bit-identical to the reference"
+    return snr
 
 
 def _reference_reduce_scatter(
@@ -187,8 +276,9 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
 
     @parameterized.product(
         num_micro_batches=[2, 4],
+        wire=["bf16", "fp8_static", "fp8_dynamic"],
     )
-    def test_no_race_multi_micro_batch(self, num_micro_batches):
+    def test_no_race_multi_micro_batch(self, num_micro_batches, wire):
         # The write-after-read races showed at 512 local rows, not at 128.
         self._requires_devices(8)
         axis_name = "x"
@@ -207,7 +297,9 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
             .sum(axis=0)
         )
         scale = float(jnp.max(jnp.abs(truth))) or 1.0
-        tol = 0.05
+        fp8_comm = wire != "bf16"
+        fp8_kw = dict(fp8_static_scale=16.0) if wire == "fp8_static" else {}
+        tol = 0.15 if fp8_comm else 0.05
 
         first, worst = None, 0.0
         for i in range(runs):
@@ -217,6 +309,8 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
                     mesh=mesh,
                     in_specs=in_specs,
                     num_micro_batches=num_micro_batches,
+                    fp8_comm=fp8_comm,
+                    **fp8_kw,
                 ),
                 jnp.float32,
             )
@@ -226,23 +320,129 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
             else:
                 self.assertTrue(
                     bool(jnp.array_equal(first, out)),
-                    msg=f"mb={num_micro_batches}: run {i} "
+                    msg=f"mb={num_micro_batches} {wire}: run {i} "
                     f"differs from run 0 on identical input -- race",
                 )
 
         self.assertLess(
             worst,
             tol,
-            msg=f"mb={num_micro_batches}: max relative error "
+            msg=f"mb={num_micro_batches} {wire}: max relative error "
             f"{worst:.4g} over {runs} runs exceeds {tol}",
         )
 
+    def _shard_on_8_devices(self, x):
+        self._requires_devices(8)
+        mesh = _make_mesh(8, "x")
+        in_specs = P("x", None)
+        x_sharded = jax.device_put(x, jax.sharding.NamedSharding(mesh, in_specs))
+        return x_sharded, dict(mesh=mesh, in_specs=in_specs)
+
+    @parameterized.product(
+        seq_len=[512, 1024, 2048],
+        hidden=[2048, 4096, 8192],
+    )
+    def test_fp8_dynamic_scale_quality(self, seq_len, hidden):
+        snr_values = []
+        for seed in range(5):
+            x_sharded, mesh_kw = self._shard_on_8_devices(
+                jax.random.normal(
+                    jax.random.key(seed), (seq_len, hidden), dtype=jnp.bfloat16
+                )
+            )
+            ref = _reference_reduce_scatter(x_sharded, **mesh_kw)
+            out_fp8 = _hierarchical_reduce_scatter(x_sharded, **mesh_kw, fp8_comm=True)
+            snr_values.append(_fp8_snr_db(ref, out_fp8))
+        avg_snr = sum(snr_values) / len(snr_values)
+        self.assertGreater(
+            avg_snr,
+            _MIN_FP8_SNR_DB,
+            msg=f"seq_len={seq_len} hidden={hidden}: SNR {avg_snr:.1f} dB",
+        )
+
+    def test_fp8_dynamic_scale_is_finite_on_wide_range_input(self):
+        x_sharded, mesh_kw = self._shard_on_8_devices(
+            jax.random.normal(jax.random.key(42), (1024, 4096), dtype=jnp.bfloat16)
+            * 10.0
+        )
+        out = _hierarchical_reduce_scatter(x_sharded, **mesh_kw, fp8_comm=True)
+        self.assertTrue(jnp.all(jnp.isfinite(out)))
+
+    @parameterized.parameters(None, 0.0625)
+    def test_fp8_zero_input_gives_zero(self, fp8_static_scale):
+        x_sharded, mesh_kw = self._shard_on_8_devices(
+            jnp.zeros((1024, 4096), dtype=jnp.bfloat16)
+        )
+        out = _hierarchical_reduce_scatter(
+            x_sharded,
+            **mesh_kw,
+            fp8_comm=True,
+            fp8_static_scale=fp8_static_scale,
+        )
+        self.assertAllClose(out, jnp.zeros_like(out), atol=0.0)
+
+    def _static_scale_for(self, ref):
+        # Half the FP8 range: partial sums can exceed the final value.
+        max_abs = float(jnp.max(jnp.abs(ref.astype(jnp.float32))))
+        return FP8_E4M3_MAX / (2.0 * max(max_abs, 1e-6))
+
+    @parameterized.product(
+        seq_len=[1024, 2048],
+        hidden=[4096, 8192],
+    )
+    def test_fp8_static_scale_quality(self, seq_len, hidden):
+        snr_values = []
+        for seed in range(5):
+            x_sharded, mesh_kw = self._shard_on_8_devices(
+                jax.random.normal(
+                    jax.random.key(seed), (seq_len, hidden), dtype=jnp.bfloat16
+                )
+            )
+            ref = _reference_reduce_scatter(x_sharded, **mesh_kw)
+            out_static = _hierarchical_reduce_scatter(
+                x_sharded,
+                **mesh_kw,
+                fp8_comm=True,
+                fp8_static_scale=self._static_scale_for(ref),
+            )
+            self.assertTrue(jnp.all(jnp.isfinite(out_static)))
+            snr_values.append(_fp8_snr_db(ref, out_static))
+        avg_snr = sum(snr_values) / len(snr_values)
+        self.assertGreater(
+            avg_snr,
+            _MIN_FP8_SNR_DB,
+            msg=f"seq_len={seq_len} hidden={hidden}: SNR {avg_snr:.1f} dB",
+        )
+
+    def test_fp8_static_scale_tracks_dynamic(self):
+        x_sharded, mesh_kw = self._shard_on_8_devices(
+            jax.random.normal(jax.random.key(7), (2048, 4096), dtype=jnp.bfloat16)
+        )
+        ref = _reference_reduce_scatter(x_sharded, **mesh_kw)
+        dynamic = _fp8_snr_db(
+            ref, _hierarchical_reduce_scatter(x_sharded, **mesh_kw, fp8_comm=True)
+        )
+        static = _fp8_snr_db(
+            ref,
+            _hierarchical_reduce_scatter(
+                x_sharded,
+                **mesh_kw,
+                fp8_comm=True,
+                fp8_static_scale=self._static_scale_for(ref),
+            ),
+        )
+        self.assertGreater(min(dynamic, static), _MIN_FP8_SNR_DB)
+        self.assertLess(abs(dynamic - static), 1.5, msg=f"{dynamic=:.1f} {static=:.1f}")
+
     @parameterized.parameters(
         # Two micro-batches is where step 1 used to overwrite a step-0 landing
-        # slot under skew; four is the control.
+        # slot under skew; four is the control. FP8 runs the static
+        # scale, the path the race was reproduced on at 2048 rows.
         ("bf16", 256, 2),
         ("bf16", 512, 2),
         ("bf16", 1024, 4),
+        ("fp8", 2048, 2),
+        ("fp8", 2048, 4),
     )
     def test_no_race_under_inter_chip_skew(self, wire, local_rows, num_micro_batches):
         self._requires_devices(8)
@@ -250,6 +450,9 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         mesh = _make_mesh(n, axis_name)
         in_specs = P(axis_name, None)
         sharding = jax.sharding.NamedSharding(mesh, in_specs)
+        wire_kwargs = (
+            dict(fp8_comm=True, fp8_static_scale=16.0) if wire == "fp8" else {}
+        )
         tol = 0.05
         reps = 4
 
@@ -280,6 +483,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
                             in_specs=in_specs,
                             num_micro_batches=num_micro_batches,
                             _debug_entry_delay=(late_chip, num_copies),
+                            **wire_kwargs,
                         ),
                         jnp.float32,
                     )
@@ -287,19 +491,35 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
                         f"{wire} rows={local_rows} mb={num_micro_batches} "
                         f"late_chip={late_chip} copies={num_copies} rep={rep}"
                     )
-                    scale = float(jnp.max(jnp.abs(truth))) or 1.0
-                    err = float(jnp.max(jnp.abs(out - truth))) / scale
-                    self.assertLess(
-                        err,
-                        tol,
-                        msg=f"{where}: relative error {err:.3g} -- skew race",
-                    )
+                    if wire == "fp8":
+                        # FP8 rounding is too coarse for a max-error bound, so
+                        # score each device's block: one corrupted block fails.
+                        worst = min(
+                            _snr_db(t, o - t)
+                            for t, o in zip(
+                                jnp.split(truth, n), jnp.split(out, n), strict=True
+                            )
+                        )
+                        self.assertGreater(
+                            worst,
+                            _MIN_FP8_SNR_DB,
+                            msg=f"{where}: worst block SNR {worst:.1f} dB -- skew race",
+                        )
+                    else:
+                        scale = float(jnp.max(jnp.abs(truth))) or 1.0
+                        err = float(jnp.max(jnp.abs(out - truth))) / scale
+                        self.assertLess(
+                            err,
+                            tol,
+                            msg=f"{where}: relative error {err:.3g} -- skew race",
+                        )
 
     @parameterized.product(
+        fp8_comm=[False, True],
         rows_per_device=[1024, 4096, 16384],
         order=[tuple(range(8)), _TPU7X_RANK_AT_MESH_INDEX],
     )
-    def test_stream_matches_reference(self, rows_per_device, order):
+    def test_stream_matches_reference(self, fp8_comm, rows_per_device, order):
         """Mesh index i gets the sum of row block order[i]."""
         self._requires_devices(8)
         axis_name, hidden, n = "x", 4096, 8
@@ -308,7 +528,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         block = rows_per_device // n
         # A fresh input per case: a stale-buffer bug looks right on a repeat.
         x = jax.random.normal(
-            jax.random.key(rows_per_device + order[2]),
+            jax.random.key(rows_per_device + 7 * fp8_comm + order[2]),
             (n * rows_per_device, hidden),
             dtype=jnp.bfloat16,
         )
@@ -318,10 +538,11 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
             jax.device_put(x_ordered, sharding), mesh, in_specs
         )
         out = _reduce_scatter_stream(
-            jax.device_put(x, sharding), mesh=mesh, order=order
+            jax.device_put(x, sharding), mesh=mesh, fp8_comm=fp8_comm, order=order
         )
         snr = _snr_db(ref, out.astype(jnp.float32) - ref.astype(jnp.float32))
-        self.assertGreater(snr, _MIN_BF16_SNR_DB, msg=f"SNR {snr:.1f} dB")
+        min_snr = _MIN_FP8_SNR_DB if fp8_comm else _MIN_BF16_SNR_DB
+        self.assertGreater(snr, min_snr, msg=f"SNR {snr:.1f} dB")
 
     @parameterized.product(
         # No caller selects one micro-batch (config.py _MIN_SAFE_MICRO_BATCHES).
@@ -371,19 +592,32 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
             (2048, 7168),
         ],
         order=[tuple(range(8)), _TPU7X_RANK_AT_MESH_INDEX],
+        wire=["bf16", "fp8"],
     )
-    def test_dispatch_matches_rank_ordered_reduce_scatter(self, shape, order):
+    def test_dispatch_matches_rank_ordered_reduce_scatter(self, shape, order, wire):
         """Mesh index i holds rank order[i]'s input and gets its block's sum."""
         self._requires_devices(8)
         rows, hidden = shape
         n, axis_name = 8, "x"
         mesh = _make_mesh(n, axis_name)
         sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
-        fn = jax.jit(dispatch.make_reduce_scatter_fn(mesh, order, axis_name=axis_name))
+        fp8 = wire == "fp8"
+        fn = jax.jit(
+            dispatch.make_reduce_scatter_fn(
+                mesh,
+                order,
+                axis_name=axis_name,
+                fp8_comm=fp8,
+                fp8_static_scale=16.0 if fp8 else None,
+            )
+        )
+        # Smaller calls keep the bf16 wire.
+        on_fp8 = fp8 and rows * hidden * 2 >= dispatch.FP8_MIN_BYTES
+        min_snr = _MIN_FP8_SNR_DB if on_fp8 else _MIN_BF16_SNR_DB
         block = rows // n
         # Two calls with new data, as serving makes one per MoE layer.
         for call in range(2):
-            rng = np.random.default_rng([rows, hidden, *order, call])
+            rng = np.random.default_rng([rows, hidden, *order, int(fp8), call])
             per_rank = [
                 rng.standard_normal((rows, hidden), dtype=np.float32) for _ in range(n)
             ]
@@ -397,9 +631,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
                 [summed[r * block : (r + 1) * block] for r in order], axis=0
             )
             snr = _snr_db(want, np.asarray(out, np.float32) - want)
-            self.assertGreater(
-                snr, _MIN_BF16_SNR_DB, msg=f"call {call}: SNR {snr:.1f} dB"
-            )
+            self.assertGreater(snr, min_snr, msg=f"call {call}: SNR {snr:.1f} dB")
 
     def test_stream_supported_shapes(self):
         self.assertTrue(kernel_stream.supports_stream(8 * 128, 4096, 2))
@@ -412,6 +644,414 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         self.assertTrue(kernel_stream.supports_stream(8 * 1024, 6656, 2))
         self.assertFalse(kernel_stream.supports_stream(8 * 1024, 7168, 2))
 
+    @parameterized.product(
+        order=[tuple(range(8)), _TPU7X_RANK_AT_MESH_INDEX],
+        fp8_wire=[False, True],
+        post_norm=[False, True],
+        with_scale=[False, True],
+        next_norm=[False, True],
+    )
+    def test_stream_epilogue_matches_reference(
+        self, order, fp8_wire, post_norm, with_scale, next_norm
+    ):
+        """Every combination of optional epilogue operands on both wires."""
+        self._requires_devices(8)
+        # 4 blocks per device: one more than the kernel has slots.
+        axis_name, hidden, n, rows_per_device = "x", 1024, 8, 4096
+        chunk = rows_per_device // n
+        mesh = _make_mesh(n, axis_name)
+        sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
+        seed = order[2] + 2 * fp8_wire + 4 * post_norm + 8 * with_scale
+        keys = jax.random.split(jax.random.key(seed), 4)
+        x = jax.random.normal(
+            keys[0], (n * rows_per_device, hidden), dtype=jnp.bfloat16
+        )
+        residual = jax.random.normal(keys[1], (n * chunk, hidden), dtype=jnp.bfloat16)
+
+        def weight(key):
+            return 1.0 + 0.1 * jax.random.normal(key, (hidden,), dtype=jnp.bfloat16)
+
+        post_norm_weight = weight(keys[2]) if post_norm else None
+        next_norm_weight = weight(keys[3]) if next_norm else None
+        scale = jnp.asarray([0.75], jnp.bfloat16) if with_scale else None
+
+        def run():
+            out = _reduce_scatter_epilogue(
+                jax.device_put(x, sharding),
+                jax.device_put(residual, sharding),
+                post_norm_weight,
+                scale,
+                next_norm_weight,
+                mesh=mesh,
+                order=order,
+                fp8_wire=fp8_wire,
+            )
+            return [np.asarray(a) for a in (out if next_norm else (out,))]
+
+        first = run()
+        ref = np.asarray(x, np.float32).reshape(n, n, chunk, hidden).sum(axis=0)
+        ref = ref[list(order)]
+        if post_norm:
+            ref = _rms_norm(ref, np.asarray(post_norm_weight, np.float32))
+        ref = ref + np.asarray(residual, np.float32).reshape(n, chunk, hidden)
+        if with_scale:
+            ref = ref * 0.75
+        got = first[0].astype(np.float32).reshape(n, chunk, hidden)
+        min_snr = _MIN_FP8_SNR_DB if fp8_wire else _MIN_BF16_SNR_DB
+        snr = _snr_db(jnp.asarray(ref), jnp.asarray(got - ref))
+        self.assertGreater(snr, min_snr, msg=f"residual SNR {snr:.1f} dB")
+        if fp8_wire:
+            # Proves the lossy FP8 inter-chip wire ran rather than falling back to bf16.
+            self.assertLess(snr, _MIN_BF16_SNR_DB, msg=f"residual SNR {snr:.1f} dB")
+
+        if next_norm:
+            _, x_q, x_scale = first
+            self.assertEqual(x_q.shape, (rows_per_device, hidden))
+            self.assertEqual(x_scale.shape, (rows_per_device, 1))
+            expected = _rms_norm(got, np.asarray(next_norm_weight, np.float32))
+            dequantized = (
+                np.asarray(x_q.view(jnp.float8_e4m3fn), np.float32) * x_scale
+            ).reshape(n, chunk, hidden)
+            snr = _snr_db(jnp.asarray(expected), jnp.asarray(dequantized - expected))
+            self.assertGreater(snr, _MIN_FP8_SNR_DB, msg=f"FP8 rows SNR {snr:.1f} dB")
+            ref_scale = quantize_block(
+                jnp.asarray(expected, jnp.bfloat16), -1, jnp.float8_e4m3fn
+            )[1]
+            np.testing.assert_allclose(
+                x_scale,
+                np.asarray(ref_scale, np.float32).reshape(rows_per_device, 1),
+                rtol=2e-2,
+            )
+
+        for a, b in zip(first, run()):
+            self.assertTrue(
+                np.array_equal(a.view(np.uint8), b.view(np.uint8)),
+                msg="two runs on identical input disagree -- race, not precision",
+            )
+
+    def test_stream_epilogue_fp8_wire_multi_scale_block(self):
+        """Exercises `n_scale_blocks = 2` in `_pack_fp8_wire`/`_unpack_fp8_wire`
+        at Gemma 4 31B width (`hidden = 5376 > 4096`)."""
+        self._requires_devices(8)
+        axis_name, hidden, n, rows_per_device = "x", 5376, 8, 1024
+        chunk = rows_per_device // n
+        mesh = _make_mesh(n, axis_name)
+        sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
+        keys = jax.random.split(jax.random.key(5376), 4)
+        x = jax.random.normal(
+            keys[0], (n * rows_per_device, hidden), dtype=jnp.bfloat16
+        )
+        residual = jax.random.normal(keys[1], (n * chunk, hidden), dtype=jnp.bfloat16)
+        post_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[2], (hidden,), dtype=jnp.bfloat16
+        )
+        next_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[3], (hidden,), dtype=jnp.bfloat16
+        )
+        scale = jnp.asarray([0.75], jnp.bfloat16)
+
+        out = _reduce_scatter_epilogue(
+            jax.device_put(x, sharding),
+            jax.device_put(residual, sharding),
+            post_norm_weight,
+            scale,
+            next_norm_weight,
+            mesh=mesh,
+            order=_TPU7X_RANK_AT_MESH_INDEX,
+            fp8_wire=True,
+        )
+        first = [np.asarray(a) for a in out]
+        ref = np.asarray(x, np.float32).reshape(n, n, chunk, hidden).sum(axis=0)
+        ref = _rms_norm(
+            ref[list(_TPU7X_RANK_AT_MESH_INDEX)],
+            np.asarray(post_norm_weight, np.float32),
+        )
+        ref = (ref + np.asarray(residual, np.float32).reshape(n, chunk, hidden)) * 0.75
+        got = first[0].astype(np.float32).reshape(n, chunk, hidden)
+        snr = _snr_db(jnp.asarray(ref), jnp.asarray(got - ref))
+        self.assertGreater(snr, _MIN_FP8_SNR_DB, msg=f"residual SNR {snr:.1f} dB")
+        self.assertLess(snr, _MIN_BF16_SNR_DB, msg=f"residual SNR {snr:.1f} dB")
+
+        _, x_q, x_scale = first
+        self.assertEqual(x_q.shape, (rows_per_device, hidden))
+        self.assertEqual(x_scale.shape, (rows_per_device, 1))
+        expected = _rms_norm(got, np.asarray(next_norm_weight, np.float32))
+        dequantized = (
+            np.asarray(x_q.view(jnp.float8_e4m3fn), np.float32) * x_scale
+        ).reshape(n, chunk, hidden)
+        fp8_snr = _snr_db(jnp.asarray(expected), jnp.asarray(dequantized - expected))
+        self.assertGreater(
+            fp8_snr, _MIN_FP8_SNR_DB, msg=f"FP8 rows SNR {fp8_snr:.1f} dB"
+        )
+
+    @parameterized.product(
+        order=[(0, 1, 2, 3), (2, 3, 0, 1)],
+        fp8_wire=[False, True],
+        rows_per_device=[4 * 128, 4 * 512],
+    )
+    def test_stream_epilogue_two_chips_matches_reference(
+        self, order, fp8_wire, rows_per_device
+    ):
+        """Four devices (two chips, one inter-chip step), 1 and 4 blocks per device."""
+        self._requires_devices(4)
+        axis_name, hidden, n = "x", 1024, 4
+        chunk = rows_per_device // n
+        mesh = _make_mesh(n, axis_name)
+        sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
+        keys = jax.random.split(jax.random.key(order[0] + 2 * fp8_wire), 4)
+        x = jax.random.normal(
+            keys[0], (n * rows_per_device, hidden), dtype=jnp.bfloat16
+        )
+        residual = jax.random.normal(keys[1], (n * chunk, hidden), dtype=jnp.bfloat16)
+        post_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[2], (hidden,), dtype=jnp.bfloat16
+        )
+        next_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[3], (hidden,), dtype=jnp.bfloat16
+        )
+        scale = jnp.asarray([0.75], jnp.bfloat16)
+
+        def run():
+            out = _reduce_scatter_epilogue(
+                jax.device_put(x, sharding),
+                jax.device_put(residual, sharding),
+                post_norm_weight,
+                scale,
+                next_norm_weight,
+                mesh=mesh,
+                order=order,
+                fp8_wire=fp8_wire,
+            )
+            return [np.asarray(a) for a in out]
+
+        first = run()
+        ref = np.asarray(x, np.float32).reshape(n, n, chunk, hidden).sum(axis=0)
+        ref = _rms_norm(ref[list(order)], np.asarray(post_norm_weight, np.float32))
+        ref = (ref + np.asarray(residual, np.float32).reshape(n, chunk, hidden)) * 0.75
+        got = first[0].astype(np.float32).reshape(n, chunk, hidden)
+        min_snr = _MIN_FP8_SNR_DB if fp8_wire else _MIN_BF16_SNR_DB
+        snr = _snr_db(jnp.asarray(ref), jnp.asarray(got - ref))
+        self.assertGreater(snr, min_snr, msg=f"residual SNR {snr:.1f} dB")
+        if fp8_wire:
+            # Proves the lossy FP8 inter-chip wire ran rather than falling back to bf16.
+            self.assertLess(snr, _MIN_BF16_SNR_DB, msg=f"residual SNR {snr:.1f} dB")
+
+        _, x_q, x_scale = first
+        self.assertEqual(x_q.shape, (rows_per_device, hidden))
+        self.assertEqual(x_scale.shape, (rows_per_device, 1))
+        expected = _rms_norm(got, np.asarray(next_norm_weight, np.float32))
+        dequantized = (
+            np.asarray(x_q.view(jnp.float8_e4m3fn), np.float32) * x_scale
+        ).reshape(n, chunk, hidden)
+        snr = _snr_db(jnp.asarray(expected), jnp.asarray(dequantized - expected))
+        self.assertGreater(snr, _MIN_FP8_SNR_DB, msg=f"FP8 rows SNR {snr:.1f} dB")
+
+        for a, b in zip(first, run()):
+            self.assertTrue(
+                np.array_equal(a.view(np.uint8), b.view(np.uint8)),
+                msg="two runs on identical input disagree -- race, not precision",
+            )
+
+    def test_stream_epilogue_fp8_wire_isolates_non_finite_row(self):
+        """An Inf/NaN row must not poison other rows in its 64-row half-block."""
+        self._requires_devices(8)
+        axis_name, hidden, n, rows_per_device = "x", 1024, 8, 8 * 128
+        chunk = rows_per_device // n
+        mesh = _make_mesh(n, axis_name)
+        sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
+        keys = jax.random.split(jax.random.key(99), 4)
+        x = jax.random.normal(
+            keys[0], (n * rows_per_device, hidden), dtype=jnp.bfloat16
+        )
+        # Inject Inf and NaN into rank 0's local row `6 * chunk` (block
+        # order[2] = 6 -> destination mesh index 2 on chip 1), so device 0
+        # packs the poisoned half-block through `_pack_fp8_wire` before sending
+        # across ICI.
+        x_np = np.asarray(x).copy()
+        poisoned_row = _TPU7X_RANK_AT_MESH_INDEX[2] * chunk
+        x_np[poisoned_row, : hidden // 2] = np.float32(np.inf).astype(jnp.bfloat16)
+        x_np[poisoned_row, hidden // 2 :] = np.float32(np.nan).astype(jnp.bfloat16)
+        x_bad = jnp.asarray(x_np, dtype=jnp.bfloat16)
+        residual = jax.random.normal(keys[1], (n * chunk, hidden), dtype=jnp.bfloat16)
+        post_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[2], (hidden,), dtype=jnp.bfloat16
+        )
+        next_norm_weight = 1.0 + 0.1 * jax.random.normal(
+            keys[3], (hidden,), dtype=jnp.bfloat16
+        )
+        scale = jnp.asarray([0.75], jnp.bfloat16)
+
+        out = _reduce_scatter_epilogue(
+            jax.device_put(x_bad, sharding),
+            jax.device_put(residual, sharding),
+            post_norm_weight,
+            scale,
+            next_norm_weight,
+            mesh=mesh,
+            order=_TPU7X_RANK_AT_MESH_INDEX,
+            fp8_wire=True,
+        )
+        got = np.asarray(out[0], np.float32).reshape(n, chunk, hidden)
+        # Prove the poisoned row actually crossed the FP8 wire to mesh index 2, row 0.
+        self.assertFalse(np.all(np.isfinite(got[2, 0, :])))
+        # Every other row — including rows 1..63 of mesh index 2's poisoned half-block —
+        # must stay finite and accurate.
+        other_mask = np.ones((n, chunk), dtype=bool)
+        other_mask[2, 0] = False
+        other_rows = got[other_mask]
+        self.assertTrue(np.all(np.isfinite(other_rows)))
+        ref = np.asarray(x, np.float32).reshape(n, n, chunk, hidden).sum(axis=0)
+        ref = _rms_norm(
+            ref[list(_TPU7X_RANK_AT_MESH_INDEX)],
+            np.asarray(post_norm_weight, np.float32),
+        )
+        ref = (ref + np.asarray(residual, np.float32).reshape(n, chunk, hidden)) * 0.75
+        ref_other = ref[other_mask]
+        snr = _snr_db(jnp.asarray(ref_other), jnp.asarray(other_rows - ref_other))
+        self.assertGreater(
+            snr, _MIN_FP8_SNR_DB, msg=f"non-poisoned rows SNR {snr:.1f} dB"
+        )
+
+    def _check_oneshot_epilogue(
+        self,
+        *,
+        rows: int,
+        hidden: int,
+        order: tuple[int, ...],
+        post_norm: bool,
+        with_scale: bool,
+        next_norm: bool,
+    ) -> None:
+        self._requires_devices(8)
+        axis_name, n = "x", 8
+        chunk = rows // n
+        mesh = _make_mesh(n, axis_name)
+        sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))
+        seed = rows + hidden + order[2] + 2 * post_norm + 4 * with_scale + 8 * next_norm
+        keys = jax.random.split(jax.random.key(seed), 4)
+        x = jax.random.normal(keys[0], (n * rows, hidden), dtype=jnp.bfloat16)
+        residual = jax.random.normal(keys[1], (rows, hidden), dtype=jnp.bfloat16)
+
+        def weight(key):
+            return 1.0 + 0.1 * jax.random.normal(key, (hidden,), dtype=jnp.bfloat16)
+
+        post_norm_weight = weight(keys[2]) if post_norm else None
+        next_norm_weight = weight(keys[3]) if next_norm else None
+        scale = jnp.asarray([0.75], jnp.bfloat16) if with_scale else None
+
+        def run():
+            out = _reduce_scatter_epilogue_oneshot(
+                jax.device_put(x, sharding),
+                jax.device_put(residual, sharding),
+                post_norm_weight,
+                scale,
+                next_norm_weight,
+                mesh=mesh,
+                order=order,
+            )
+            return [np.asarray(a) for a in out]
+
+        first = run()
+        ref = np.asarray(x, np.float32).reshape(n, n, chunk, hidden).sum(axis=0)
+        ref_mesh = ref[list(order)]
+        if post_norm:
+            ref_mesh = _rms_norm(ref_mesh, np.asarray(post_norm_weight, np.float32))
+        ref_mesh = ref_mesh + np.asarray(residual, np.float32).reshape(n, chunk, hidden)
+        if with_scale:
+            ref_mesh = ref_mesh * 0.75
+
+        got_res = first[0].astype(np.float32).reshape(n, chunk, hidden)
+        snr = _snr_db(jnp.asarray(ref_mesh), jnp.asarray(got_res - ref_mesh))
+        self.assertGreater(snr, _MIN_BF16_SNR_DB, msg=f"residual SNR {snr:.1f} dB")
+
+        inv_order = [order.index(r) for r in range(n)]
+        expected_rank_res = got_res[inv_order].reshape(rows, hidden)
+
+        if next_norm:
+            _, x_q_all, x_scale_all = first
+            x_q_by_dev = x_q_all.reshape(n, rows, hidden)
+            x_scale_by_dev = x_scale_all.reshape(n, rows, 1)
+            for dev in range(1, n):
+                self.assertTrue(np.array_equal(x_q_by_dev[0], x_q_by_dev[dev]))
+                self.assertTrue(
+                    np.array_equal(
+                        x_scale_by_dev[0].view(np.uint32),
+                        x_scale_by_dev[dev].view(np.uint32),
+                    )
+                )
+            expected_norm = _rms_norm(
+                expected_rank_res, np.asarray(next_norm_weight, np.float32)
+            )
+            dequantized = (
+                np.asarray(x_q_by_dev[0].view(jnp.float8_e4m3fn), np.float32)
+                * x_scale_by_dev[0]
+            )
+            snr = _snr_db(
+                jnp.asarray(expected_norm), jnp.asarray(dequantized - expected_norm)
+            )
+            self.assertGreater(snr, _MIN_FP8_SNR_DB, msg=f"FP8 gather SNR {snr:.1f} dB")
+            ref_scale = quantize_block(
+                jnp.asarray(expected_norm, jnp.bfloat16), -1, jnp.float8_e4m3fn
+            )[1]
+            np.testing.assert_allclose(
+                x_scale_by_dev[0],
+                np.asarray(ref_scale, np.float32).reshape(rows, 1),
+                rtol=2e-2,
+            )
+        else:
+            _, gathered_res = first
+            gathered_by_dev = gathered_res.reshape(n, rows, hidden)
+            for dev in range(1, n):
+                self.assertTrue(
+                    np.array_equal(
+                        gathered_by_dev[0].view(np.uint16),
+                        gathered_by_dev[dev].view(np.uint16),
+                    )
+                )
+            np.testing.assert_array_equal(
+                gathered_by_dev[0].astype(np.float32), expected_rank_res
+            )
+
+        for a, b in zip(first, run()):
+            self.assertTrue(
+                np.array_equal(a.view(np.uint8), b.view(np.uint8)),
+                msg="two runs on identical input disagree -- race, not precision",
+            )
+
+    @parameterized.product(
+        order=[tuple(range(8)), _TPU7X_RANK_AT_MESH_INDEX],
+        post_norm=[False, True],
+        with_scale=[False, True],
+        next_norm=[False, True],
+    )
+    def test_oneshot_epilogue_optional_operands(
+        self, order, post_norm, with_scale, next_norm
+    ):
+        """All optional operand combinations at rows=128 (16 rows/rank)."""
+        self._check_oneshot_epilogue(
+            rows=128,
+            hidden=1024,
+            order=order,
+            post_norm=post_norm,
+            with_scale=with_scale,
+            next_norm=next_norm,
+        )
+
+    @parameterized.product(
+        rows=[128, 256, 512, 1024],
+        next_norm=[False, True],
+    )
+    def test_oneshot_epilogue_token_counts_odd_half_lanes(self, rows, next_norm):
+        """Decode token buckets with odd `(hidden // 2) // 128` (`hidden=768`)."""
+        self._check_oneshot_epilogue(
+            rows=rows,
+            hidden=768,
+            order=_TPU7X_RANK_AT_MESH_INDEX,
+            post_norm=True,
+            with_scale=True,
+            next_norm=next_norm,
+        )
+
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
 class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
@@ -419,7 +1059,70 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
     HIDDEN = 4096
     BF16_ITEMSIZE = 2
 
-    def test_micro_batch_floor(self):
+    def test_stream_epilogue_supported_shapes(self):
+        self.assertTrue(kernel_stream.supports_stream_epilogue(8 * 128, 5376))
+        self.assertTrue(kernel_stream.supports_stream_epilogue(8 * 128, 5760))
+        self.assertTrue(kernel_stream.supports_stream_epilogue(8 * 2048, 5376))
+        self.assertFalse(kernel_stream.supports_stream_epilogue(8 * 64, 5376))
+        self.assertFalse(kernel_stream.supports_stream_epilogue(8 * 128, 5376 + 64))
+        self.assertFalse(kernel_stream.supports_stream_epilogue(8 * 128, 6144))
+        self.assertFalse(kernel_stream.supports_stream_epilogue(8 * 128, 8192))
+        # Four devices: row counts align to 4 x 128 instead of 8 x 128.
+        self.assertTrue(
+            kernel_stream.supports_stream_epilogue(4 * 128, 5376, num_devices=4)
+        )
+        self.assertFalse(kernel_stream.supports_stream_epilogue(4 * 128, 5376))
+        self.assertFalse(
+            kernel_stream.supports_stream_epilogue(4 * 64, 5376, num_devices=4)
+        )
+        # Static FP8 wire halves the landing buffers and adds equal FP8 send buffers.
+        self.assertEqual(
+            kernel_stream.scratch_bytes(self.HIDDEN, self.BF16_ITEMSIZE, False),
+            kernel_stream.scratch_bytes(self.HIDDEN, self.BF16_ITEMSIZE, True),
+        )
+        # Two chips skip hypercube step 0, so step-0 scratch slots stay unallocated.
+        two_chip = kernel_stream._vmem_shapes(
+            5376,
+            jnp.bfloat16,
+            lanes=128,
+            wire=kernel_stream._WireMode.FP8_PACKET,
+            num_chips=2,
+            residual=True,
+            rows_out=True,
+        )
+        self.assertIsNone(two_chip[2])
+        self.assertIsNone(two_chip[4])
+        assert two_chip[0] is not None
+        self.assertEqual(two_chip[0][0][1], 2)
+
+    def test_oneshot_supported_shapes(self):
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 5376))
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(256, 5376))
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(512, 5376))
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(1024, 5376))
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(1024, 6144))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(1024, 6400))
+        self.assertTrue(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 768))
+        # Single-shot RS + AG is 8-device only; TP=4 keeps XLA all-reduce below 512.
+        self.assertFalse(
+            kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 5376, num_devices=4)
+        )
+        # Sub-128 or non-multiple-of-128 rows require call-time padding and are
+        # left to native XLA all-reduce.
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(64, 5376))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(192, 5376))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(0, 5376))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(1032, 5376))
+        # Aligned row counts above the 1024-row cap exceed single-shot VMEM budget.
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(1152, 5376))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(2048, 5376))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 128))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 257))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 5376 + 128))
+        self.assertFalse(kernel_oneshot_rs_ag.supports_oneshot_rs_ag(128, 8192))
+
+    @parameterized.parameters(False, True)
+    def test_micro_batch_floor(self, fp8_comm):
         self.assertEqual(
             hrs_config._MIN_SAFE_MICRO_BATCHES,
             2,
@@ -427,7 +1130,7 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
         )
         for rows in self.PRODUCTION_ROWS:
             mb = hrs_config.pick_num_micro_batches(
-                rows, self.HIDDEN, self.BF16_ITEMSIZE, num_devices=8
+                rows, self.HIDDEN, self.BF16_ITEMSIZE, fp8_comm, num_devices=8
             )
             self.assertGreaterEqual(
                 mb,
@@ -436,11 +1139,12 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
             )
             self.assertLessEqual(mb, hrs_config._MAX_MICRO_BATCHES)
 
-    def test_micro_batches_split_hidden_evenly(self):
+    @parameterized.parameters(False, True)
+    def test_micro_batches_split_hidden_evenly(self, fp8_comm):
         for hidden in (2048, 4096, 5120, 7168):
             for rows in self.PRODUCTION_ROWS + (8192, 16384):
                 mb = hrs_config.pick_num_micro_batches(
-                    rows, hidden, self.BF16_ITEMSIZE, num_devices=8
+                    rows, hidden, self.BF16_ITEMSIZE, fp8_comm, num_devices=8
                 )
                 self.assertTrue(
                     hrs_config.splits_hidden_evenly(hidden, mb, 8),
@@ -467,14 +1171,19 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
         self.assertTrue(hrs.is_supported_by_hierrs_tc(8, 1024, 4096))
         self.assertFalse(hrs.is_supported_by_hierrs_tc(8, 1024, 2816))
 
-    def test_work_set_is_three_bytes_per_element(self):
+    def test_work_set_is_three_bytes_per_element_on_both_wires(self):
+        scale_bytes = 2 * 8 * 8 * hrs_config.SCALE_LANE * 4
         for rows in self.PRODUCTION_ROWS:
             elems = rows * self.HIDDEN
-            self.assertEqual(
-                hrs._work_set_bytes(rows, self.HIDDEN, self.BF16_ITEMSIZE), 3 * elems
+            bf16 = hrs._work_set_bytes(
+                rows, self.HIDDEN, self.BF16_ITEMSIZE, False, 8, 8
             )
+            self.assertEqual(bf16, 3 * elems)
+            fp8 = hrs._work_set_bytes(rows, self.HIDDEN, self.BF16_ITEMSIZE, True, 8, 8)
+            self.assertEqual(fp8, 3 * elems + scale_bytes)
 
-    def test_work_scratch_falls_back_when_it_cannot_fit(self):
+    @parameterized.parameters(False, True)
+    def test_work_scratch_falls_back_when_it_cannot_fit(self, fp8_comm):
         fake_info = mock.Mock(vmem_capacity_bytes=64 * 2**20)
         with mock.patch.object(hrs.pltpu, "get_tpu_info", return_value=fake_info):
             for rows, mb, expected in (
@@ -485,7 +1194,7 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                 (4096, 4, False),
             ):
                 enabled, frac = hrs._plan_work_scratch(
-                    rows, self.HIDDEN, self.BF16_ITEMSIZE, mb, 0.95
+                    rows, self.HIDDEN, self.BF16_ITEMSIZE, fp8_comm, 8, 8 * mb, mb, 0.95
                 )
                 self.assertEqual(
                     enabled,

@@ -91,7 +91,7 @@ def _check(rank: int) -> dict:
     out: dict = {}
     # Stock layers through the TPU vocab patch, handed the serving-layout EP group.
     os.environ["TPU_DP_VOCAB_PARALLEL"] = "1"
-    dvp.group_for_new_layer = lambda *_args: ep
+    dvp.group_for_new_layer = lambda *_args, **_kwargs: ep
     with set_current_vllm_config(VllmConfig()):
         embed = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.bfloat16)
         head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.bfloat16)

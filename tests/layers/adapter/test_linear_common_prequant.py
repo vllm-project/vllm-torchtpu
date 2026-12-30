@@ -52,6 +52,20 @@ def test_prequant_path_matches_the_quantized_matmul_bit_for_bit(seed):
     )
 
 
+def test_the_prequant_matmul_is_the_quantized_matmuls_contraction(monkeypatch):
+    """One implementation: the op's body is `xla_prequantized_matmul`, the
+    contraction `xla_quantized_matmul` runs on rows it quantized itself."""
+    calls = []
+
+    def contraction(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "out"
+
+    monkeypatch.setattr(linear_common, "xla_prequantized_matmul", contraction)
+    assert linear_common._prequant_matmul_jax(1, 2, 3, 4) == "out"
+    assert calls == [((1, 2, 3, 4), {"out_dtype": jnp.bfloat16})]
+
+
 def test_ops_fake_shapes():
     linear_common.prebuild_prequant_ops()
     with FakeTensorMode():

@@ -20,11 +20,12 @@ import torch
 from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,
+    xla_prequantized_matmul,
     xla_quantized_matmul,
 )
 from vllm_torchtpu.logger import init_logger
@@ -56,7 +57,30 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
 
-def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jnp.dtype:
+class PrequantLinearMethod:
+    """A linear method that can also apply its layer to rows already
+    quantized per row to FP8 (`quantize_rows`' values and scales), as the
+    Qwen3.5 model patch's sequence-parallel FP8 all-gather and fused input
+    norm hand them over. Callers dispatch on this class, not on the method's
+    attributes."""
+
+    def apply_prequant(
+        self,
+        layer: torch.nn.Module,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def serves_prequant_rows(self, layer: torch.nn.Module) -> bool:
+        """Whether `apply_prequant` on `layer` computes what `apply` computes
+        from the bf16 rows the FP8 rows were quantized from. No, unless the
+        method says so: a bf16 `apply` does not see FP8-rounded rows."""
+        return False
+
+
+def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.
 
     Integer weights pair with int8 activations; floating-point (FP8) weights
@@ -196,14 +220,7 @@ def _prequant_matmul_jax(
     `x_q` [m, k] fp8 with its per-row scales `x_s` [m, 1]; `w_q` the (k, n)
     weight with its per-channel scale `w_s` [n]. bf16 out.
     """
-    out = jax.lax.dot_general(
-        x_q,
-        w_q,
-        dimension_numbers=(((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    out = out * x_s * jnp.expand_dims(w_s, 0)
-    return out.astype(jnp.bfloat16)
+    return xla_prequantized_matmul(x_q, x_s, w_q, w_s, out_dtype=jnp.bfloat16)
 
 
 _prequant_matmul_op: Callable | None = None

@@ -812,7 +812,12 @@ def test_the_bridge_bakes_the_armed_cap_into_the_op_it_builds(unarmed, monkeypat
     monkeypatch.setattr(wrapper, "moe_lowtok", lowtok_selected)
     monkeypatch.setattr(wrapper, "prepare_routed_gmm_inputs", standard_selected)
     get = functools.partial(
-        bridge._get_fused_moe_custom_op, topk=4, activation="silu", use_ep=True
+        bridge._get_fused_moe_custom_op,
+        topk=4,
+        activation="silu",
+        use_ep=True,
+        skip_padded_tokens=False,
+        has_row_info=False,
     )
     before = get()
     wrapper.set_lowtok_max_tokens(128)

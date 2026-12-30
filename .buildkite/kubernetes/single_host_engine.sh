@@ -62,9 +62,33 @@ export TPU_TOPOLOGY=2x2x1
 #
 # -F, not -f: the file does not exist yet, and the engine creates it a minute or
 # so from now.
+stream_pid=""
 if [[ -n "${STREAM_LOG:-}" ]]; then
   mkdir -p "$(dirname "${STREAM_LOG}")"
   tail -F "${STREAM_LOG}" 2>/dev/null &
+  stream_pid=$!
 fi
 
-exec "$@"
+# Diff-aware recording, off unless CI_DIFF_AWARE_RECORD=1. Multi-pod JobSet
+# roles share BUILDKITE_STEP_KEY and BUILDKITE_PARALLEL_JOB, so tag by role to
+# keep peer artifact paths apart.
+diff_aware_upload=""
+if [[ "${CI_DIFF_AWARE_RECORD:-}" == "1" ]]; then
+  # shellcheck disable=SC2034  # read by record_env.sh
+  DIFF_AWARE_POD="${ROLE:-${GPC_ROLE:-$(hostname -s 2>/dev/null || echo pod)}}"
+  # shellcheck source=.buildkite/scripts/diff_aware/record_env.sh
+  # shellcheck disable=SC1091
+  . .buildkite/scripts/diff_aware/record_env.sh
+fi
+
+if [[ -z "${diff_aware_upload}" ]]; then
+  exec "$@"
+fi
+
+_da_rc=0
+diff_aware_run "$@" || _da_rc=$?
+if [[ -n "$stream_pid" ]]; then
+  kill "$stream_pid" 2>/dev/null || true
+fi
+diff_aware_upload_recordings
+exit "$_da_rc"
