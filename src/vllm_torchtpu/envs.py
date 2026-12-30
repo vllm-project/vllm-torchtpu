@@ -1005,7 +1005,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions built per page, the values of the
     # uncached keys masked in the window's last rows only (from a scalar
-    # bound), 3 requests a grid step from `_ATTEND_GROUP3_MIN_REQS` on;
+    # bound), `_ATTEND_WIDE_GROUP` requests a grid step from
+    # `_ATTEND_WIDE_GROUP_MIN_REQS` on;
     # "pf3"/"pf4": pages prefetched two/three grid steps ahead.
     "TPU_DRAFT_ATTEND_OPT": lambda: os.getenv("TPU_DRAFT_ATTEND_OPT", ""),
     # EP steps of up to this many tokens with fp4 (NVFP4) experts run the
