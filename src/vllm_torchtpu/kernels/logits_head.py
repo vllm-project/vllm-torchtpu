@@ -191,6 +191,200 @@ def _tiles(hidden, weight, scales, *, tile_start: int, num_tiles: int) -> jax.Ar
     )(hidden, weight, *(scales or ()))
 
 
+# Chip-pair split (`logits_head_fp8_pair`): the two TensorCores of a chip each
+# multiply both cores' rows by half of the weight's SLICE_TILE-row tiles (half
+# 0 takes the extra tile of an odd count) and send the mate its rows of them,
+# so each streams half of the weight. Past PAIR_MAX_ROWS rows a core, the FP8
+# MXU and not the weight read bounds the split head.
+PAIR_MAX_ROWS = 192
+PAIR_DEPTH = 3  # weight tiles in flight
+PAIR_OUT_SLOTS = 3  # output tiles in flight to HBM and to the chip-mate
+_FP8_ROW_TILE = 32
+# Barrier semaphore id; distinct from the MoE kernels' (0-2) and the paired
+# output, Q-B and shared-expert projections' (3-5).
+PAIR_COLLECTIVE_ID = 6
+
+
+def _pair_kernel(
+    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
+    h,  # [R, K] fp8: this core's quantized rows
+    hs,  # [R, 1] f32: their row scales
+    w,  # HBM [V, K] fp8
+    ws,  # HBM [1, V] f32
+    out,  # HBM [R, V] bf16: this core's logits
+    hb,  # [2R, K] fp8: half h's rows at rows h * R
+    hsb,  # [2R, 1] f32
+    wb,  # [depth, tile, K] fp8
+    wsb,  # [1, V] f32
+    ob,  # [slots, 2R, tile] bf16
+    rsem,  # DMA [2]: local row copies
+    wsem,  # DMA [depth + 1]: weight tiles, then the weight scales
+    osem,  # DMA [slots]: local output copies
+    ssem,  # DMA [slots]: outputs to the mate
+    rsend,  # DMA [2]: this core's rows to the mate
+    rrecv,  # DMA [2]: the mate's rows
+    orecv,  # DMA: the mate's tiles of this core's rows
+):
+    rows = h.shape[0]
+    depth, slots, tile = wb.shape[0], ob.shape[0], wb.shape[1]
+    total = w.shape[0] // tile
+    first = (total + 1) // 2  # half 0's tiles
+    mate, half = ids[0], ids[1]
+    mine_tiles = jnp.where(half == 0, first, total - first)
+    t0 = half * first
+    peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
+    mine = pl.multiple_of(half * rows, _FP8_ROW_TILE)
+    theirs = pl.multiple_of(rows - mine, _FP8_ROW_TILE)
+
+    def cols(i):
+        return pl.ds(pl.multiple_of((t0 + i) * tile, tile), tile)
+
+    def w_copy(i):
+        s = i % depth
+        return pltpu.make_async_copy(w.at[cols(i)], wb.at[s], wsem.at[s])
+
+    def out_copy(i):
+        s = i % slots
+        return pltpu.make_async_copy(
+            ob.at[s, pl.ds(mine, rows)], out.at[:, cols(i)], osem.at[s]
+        )
+
+    def out_send(i):
+        s = i % slots
+        return pltpu.make_async_remote_copy(
+            ob.at[s, pl.ds(theirs, rows)], out.at[:, cols(i)], ssem.at[s], orecv, **peer
+        )
+
+    operands = tuple(enumerate(((h, hb), (hs, hsb))))
+    row_copies = tuple(
+        pltpu.make_async_copy(src, dst.at[pl.ds(mine, rows)], rsem.at[r])
+        for r, (src, dst) in operands
+    )
+    row_sends = tuple(
+        pltpu.make_async_remote_copy(
+            src, dst.at[pl.ds(mine, rows)], rsend.at[r], rrecv.at[r], **peer
+        )
+        for r, (src, dst) in operands
+    )
+    scale_copy = pltpu.make_async_copy(ws, wsb, wsem.at[depth])
+
+    # Both cores must be inside this call before either writes to the other's
+    # scratch or output; signal first, wait once the local copies are queued.
+    barrier = pltpu.get_barrier_semaphore()
+    pl.semaphore_signal(barrier, 1, **peer)
+    for c in row_copies:
+        c.start()
+    scale_copy.start()
+    for i in range(depth):
+        w_copy(i).start()
+    pl.semaphore_wait(barrier, 1)
+    for c in row_sends:
+        c.start()
+    for c in row_copies:
+        c.wait()
+    for c in row_sends:
+        c.wait_recv()  # the mate's rows, same sizes, same semaphores
+    scale_copy.wait()
+
+    def body(i, carry):
+        @pl.when(i >= slots)
+        def _():
+            out_copy(i - slots).wait()
+            out_send(i - slots).wait_send()
+
+        w_copy(i).wait()
+        logits = jax.lax.dot_general(
+            hb[...],
+            wb[i % depth],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+
+        @pl.when(i + depth < mine_tiles)
+        def _():
+            w_copy(i + depth).start()
+
+        # `_slice_logits`' order: row scale, then column scale.
+        ob[i % slots] = (logits * hsb[...] * wsb[:, cols(i)]).astype(ob.dtype)
+        out_copy(i).start()
+        out_send(i).start()
+        return carry
+
+    jax.lax.fori_loop(0, mine_tiles, body, 0)
+
+    def drain(i, carry):
+        out_copy(i).wait()
+        out_send(i).wait_send()
+        return carry
+
+    jax.lax.fori_loop(mine_tiles - slots, mine_tiles, drain, 0)
+
+    def receive(i, carry):
+        out_send(0).wait_recv()  # every tile from the mate has one size
+        return carry
+
+    jax.lax.fori_loop(0, total - mine_tiles, receive, 0)
+    for c in row_sends:
+        c.wait_send()
+
+
+def logits_head_fp8_pair(
+    hidden: jax.Array, weight: jax.Array, weight_scale: jax.Array, ids: jax.Array
+) -> jax.Array:
+    """``logits_head_fp8(hidden, weight, weight_scale)``, bit for bit, with the
+    weight's tiles split between this core and its chip-mate, which runs the
+    same call on its own rows: each multiplies both cores' rows by its tiles
+    and sends the mate its rows of them. Up to PAIR_MAX_ROWS rows. ``ids`` is
+    [the mate's mesh index, this core's half]; call inside ``shard_map`` over
+    the mesh axis ``ids`` indexes. Logits that leave the program cost a copy:
+    the mate writes into them, so XLA keeps them where both cores have them at
+    one address, which a program output is not."""
+    rows, width = hidden.shape
+    vocab = weight.shape[0]
+    assert rows <= PAIR_MAX_ROWS and weight.dtype == FP8 and weight.shape[1] == width
+    assert weight_scale.shape == (1, vocab) and vocab % SLICE_TILE == 0
+    # The kernel starts PAIR_DEPTH weight copies before its loop.
+    assert vocab // SLICE_TILE // 2 >= max(PAIR_DEPTH, PAIR_OUT_SLOTS)
+    padded = -(-rows // _FP8_ROW_TILE) * _FP8_ROW_TILE
+    hidden_q, hidden_scale = quantize_rows(
+        jnp.pad(hidden, ((0, padded - rows), (0, 0)))
+    )
+    hbm, any_space = (pl.BlockSpec(memory_space=m) for m in (pltpu.HBM, pl.ANY))
+    weight, weight_scale = (
+        pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in (weight, weight_scale)
+    )
+    dma, f32 = pltpu.SemaphoreType.DMA, jnp.float32
+    logits = pl.pallas_call(
+        _pair_kernel,
+        out_shape=jax.ShapeDtypeStruct((padded, vocab), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[any_space, any_space, hbm, hbm],
+            out_specs=hbm,
+            scratch_shapes=(
+                pltpu.VMEM((2 * padded, width), FP8),
+                pltpu.VMEM((2 * padded, 1), f32),
+                pltpu.VMEM((PAIR_DEPTH, SLICE_TILE, width), FP8),
+                pltpu.VMEM((1, vocab), f32),
+                pltpu.VMEM((PAIR_OUT_SLOTS, 2 * padded, SLICE_TILE), jnp.bfloat16),
+                dma((2,)),
+                dma((PAIR_DEPTH + 1,)),
+                dma((PAIR_OUT_SLOTS,)),
+                dma((PAIR_OUT_SLOTS,)),
+                dma((2,)),
+                dma((2,)),
+                dma,
+            ),
+            grid=(),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=PAIR_COLLECTIVE_ID, vmem_limit_bytes=48 * 1024 * 1024
+        ),
+        name=f"logits_head_fp8_pair_m{padded}",
+    )(ids.astype(jnp.int32).reshape(2), hidden_q, hidden_scale, weight, weight_scale)
+    return logits[:rows]
+
+
 # Lanes of `logits_head_slice_records`'s [rows, 128] int32 output.
 RECORD_LANES = 128
 _NO_COLUMN = 2**30

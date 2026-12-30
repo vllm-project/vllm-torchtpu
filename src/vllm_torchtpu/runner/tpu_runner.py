@@ -92,6 +92,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 from vllm_torchtpu.distributed.pp_wave import PPWave, pp_rank_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
+from vllm_torchtpu.kernels.logits_head import PAIR_MAX_ROWS
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import (
@@ -296,6 +297,17 @@ def _rollback_offsets_migrate(
         else _rollback_offsets_migrate_impl
     )
     fn(read_offsets, src_t, dst_t)
+
+
+@direct_compile(backend="tpu")
+def _pad_indices(indices: torch.Tensor, rows: int) -> torch.Tensor:
+    """Row ``indices`` padded with row 0 to ``rows`` of them."""
+    return torch.nn.functional.pad(indices, (0, rows - indices.shape[0]))
+
+
+@direct_compile(backend="tpu")
+def _first_rows(logits: torch.Tensor, rows: int) -> torch.Tensor:
+    return logits[:rows]
 
 
 def _spec_logprob_row_tokens(
@@ -717,6 +729,9 @@ class TPUModelRunner(GPUModelRunner):
     # The language model whose vocab-parallel heads compute the target's
     # logits, set after load (`_init_vocab_parallel_logits`).
     _vocab_parallel_model: torch.nn.Module | None = None
+    # The target's LM head split over the chip pair, a program of its own, set
+    # after load (`_init_logits_head_pair`).
+    _paired_logits: DirectCompiled | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -4561,8 +4576,11 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
                 # A chunk of partial prefills only: sample_tokens discards
-                # each token it samples, so it samples zeros, not the head.
-                samples = self._chunk_samples(scheduler_output, start_index, end_index)
+                # each token it samples, so it samples zeros, not the head;
+                # a paired head runs anyway, as the chip-mate waits in it.
+                samples = self._logits_paired(num_tokens_padded) or self._chunk_samples(
+                    scheduler_output, start_index, end_index
+                )
                 if sample_hidden_states is None:
                     hidden_states = sequence_layout_planner.finalize_hidden_states(
                         hidden_states,
@@ -5839,6 +5857,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_engram_column_parallel()
         self._init_output_projection_pairs()
         self._init_q_projection_pairs()
+        self._init_logits_head_pair()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -5874,6 +5893,7 @@ class TPUModelRunner(GPUModelRunner):
                 # fails at launch with RuntimeProgramInputMismatch.
                 runner_utils.relayout_rope_tables(draft_model)
                 self._init_draft_output_projection_pairs(draft_model)
+                self._init_draft_logits_head_pair(draft_model)
 
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
@@ -6203,11 +6223,12 @@ class TPUModelRunner(GPUModelRunner):
                 if dp_rows is None:
                     # The S1 vocab-parallel head pairs its collectives by row
                     # count too (_vocab_parallel_rows).
-                    padded = self._vocab_parallel_rows()
                     _idx = torch.zeros(
-                        padded or num_reqs, dtype=torch.int32, device=out.device
+                        self._vocab_parallel_rows() or num_reqs,
+                        dtype=torch.int32,
+                        device=out.device,
                     )
-                    _ = self.compute_selected_logits(out, _idx, padded_rows=padded)
+                    _ = self._selected_logits(out, _idx)
                 elif self._dp_step_shard_samples:
                     # Rows at temperature 0: greedy, nothing sampled. Distinct
                     # zero tensors, as precompiled: an alias would recompile.
@@ -6679,6 +6700,22 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                if self._logits_paired(num_tokens):
+                    for rows in sorted(
+                        {*self.num_reqs_paddings, *self.num_tokens_paddings}
+                    ):
+                        if rows > num_tokens:
+                            break
+                        indices = torch.zeros(rows, dtype=torch.int32).to(self.device)
+                        synchronize_tensors(
+                            self._selected_logits(dummy_hidden, indices)
+                        )
+                        logger.info(
+                            "  -- num_tokens: %d, logits rows: %d, chip pair",
+                            num_tokens,
+                            rows,
+                        )
+                    continue
                 for rows, padded in logits_shapes:
                     indices = torch.zeros(rows, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(
@@ -8812,6 +8849,38 @@ class TPUModelRunner(GPUModelRunner):
             layer.pair_output_projection()
         logger.info("Draft output projections split over chip pairs: %d", len(layers))
 
+    def _init_logits_head_pair(self) -> None:
+        if not envs.TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT:
+            return
+        flag = "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT"
+        if self._pcp_enabled or self.max_num_reqs > self.num_tokens_paddings[0]:
+            raise ValueError(
+                f"{flag}=1 needs token buckets that hold a row of every request "
+                f"({self.max_num_reqs}), and no PCP"
+            )
+        model = self._lockstep_deepseek_v41(flag)
+        model.pair_logits_head()
+
+        def paired_logits(
+            hidden_states: torch.Tensor, indices: torch.Tensor
+        ) -> torch.Tensor:
+            return model.compute_paired_logits(
+                torch.index_select(hidden_states, 0, indices)
+            )
+
+        self._paired_logits = DirectCompiled(paired_logits, backend="tpu")
+
+    def _init_draft_logits_head_pair(self, draft_model) -> None:
+        if not envs.TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT:
+            return
+        drafter = self._async_drafter
+        if not (isinstance(drafter, DFlashProposer) and drafter._dp_lockstep_sharded()):
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT=1 needs a lockstep DSpark "
+                "draft"
+            )
+        draft_model.pair_logits_head()
+
     def _lockstep_deepseek_v41(self, flag: str):
         """The DeepSeek-V4.1 model, for a flag whose collectives every EP
         rank must run."""
@@ -9184,10 +9253,25 @@ class TPUModelRunner(GPUModelRunner):
             )
         return padded
 
+    def _logits_paired(self, bucket: int) -> bool:
+        """Whether a step of ``bucket`` tokens per rank computes the target's
+        logits with the chip-mate (TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT). Every
+        rank does then, whatever rows it samples."""
+        return self._paired_logits is not None and bucket <= PAIR_MAX_ROWS
+
     def _selected_logits(
         self, hidden_states: torch.Tensor, indices: torch.Tensor
     ) -> torch.Tensor:
-        padded = self._padded_logits_rows(indices.shape[0])
+        bucket, rows = hidden_states.shape[0], indices.shape[0]
+        if self._logits_paired(bucket):
+            # The chip-mates write into each other's buffers, so the head is a
+            # program of the bucket alone: the same one on every rank.
+            assert self._paired_logits is not None
+            if rows == bucket:
+                return self._paired_logits(hidden_states, indices)
+            padded_indices = _pad_indices(indices, bucket)
+            return _first_rows(self._paired_logits(hidden_states, padded_indices), rows)
+        padded = self._padded_logits_rows(rows)
         return self.compute_selected_logits(hidden_states, indices, padded_rows=padded)
 
     def _logits_from_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:

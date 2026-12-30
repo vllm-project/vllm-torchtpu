@@ -455,6 +455,9 @@ def _run_dummy_run(monkeypatch, runner, *, num_tokens=256, dp_lockstep=False):
     )
 
     runner.compute_selected_logits = MagicMock()
+    runner._paired_logits = None
+    for name in ("_logits_paired", "_padded_logits_rows", "_selected_logits"):
+        setattr(runner, name, types.MethodType(getattr(TPUModelRunner, name), runner))
     runner._dp_logits_rows = lambda rows: None
     TPUModelRunner._dummy_run(
         runner,

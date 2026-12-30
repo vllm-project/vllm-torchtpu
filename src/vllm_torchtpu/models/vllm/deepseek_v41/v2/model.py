@@ -49,6 +49,7 @@ from ..config import (
     ExecutionMode,
     engram_cpu_offload,
 )
+from . import csa2_adapter
 from .attention import (
     DeepseekV41Attention,
     _block_table,
@@ -1945,6 +1946,17 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             for module in layer.modules():
                 if isinstance(module, DeepseekV41Attention):
                     module.pair_q_projection()
+
+    def pair_logits_head(self) -> None:
+        """TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT: let ``compute_paired_logits``
+        split the LM head with the chip-mate; the runner calls this once the
+        weights are processed."""
+        fp8_head.pair(self.lm_head, csa2_adapter.chip_pair_ids())
+
+    def compute_paired_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``compute_logits`` of rows every EP rank passes with this same row
+        count, in a program the chip-mate runs too."""
+        return fp8_head.logits(self.lm_head, hidden_states, paired=True)
 
     def _build_vocab_parallel_heads(self) -> None:
         from vllm_torchtpu.distributed.ep_mesh import get_ep_group

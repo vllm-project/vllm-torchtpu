@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: bool = False
     TPU_DEEPSEEK_V41_FP8_LM_HEAD: bool = False
+    TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -749,6 +751,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bit-exact). Exclusive with the vocabulary-parallel heads.
     "TPU_DEEPSEEK_V41_FP8_LM_HEAD": env_bool(
         "TPU_DEEPSEEK_V41_FP8_LM_HEAD", default=False
+    ),
+    # DP>1 / EP with the FP8 LM head: each chip's two TensorCores split the
+    # head's weight tiles and score both cores' rows (logits_head_fp8_pair), so
+    # a core streams half of the weight. Same logits, in steps of up to 192
+    # tokens per rank. LOGITS is the target's head: every rank, idle ones
+    # included, scores its rows padded to the step's token bucket.
+    # DSPARK_LOGITS is the DSpark draft's, whose rows are DP-wide already.
+    "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT", default=False
+    ),
+    "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT", default=False
     ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows

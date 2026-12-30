@@ -38,6 +38,7 @@ RUNNER_METHODS = (
     "_vocab_parallel_logits_shapes",
     "_padded_logits_rows",
     "_compute_padded_logits",
+    "_logits_paired",
     "_selected_logits",
     "_logits_from_hidden",
     "_precompile_compute_selected_logits",
@@ -70,6 +71,7 @@ def _runner(monkeypatch, max_num_reqs, paddings, k):
         _dp_lockstep_enabled=lambda: True,
         # The opt-in vocab-parallel heads (VOCAB_PARALLEL_HEADS) are off.
         _vocab_parallel_model=None,
+        _paired_logits=None,  # nor does the chip pair split the head
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         model_config=SimpleNamespace(get_hidden_size=lambda: HIDDEN),

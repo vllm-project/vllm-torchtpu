@@ -42,6 +42,7 @@ from ..common.mhc import (
     pack_mix_weights,
     post,
 )
+from . import csa2_adapter
 from .attention import (
     DeepseekV41Attention,
     _cache_slots,
@@ -357,6 +358,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         # The target's vocab-parallel heads (`prepare_tpu_draft_sampler`).
         self._vocab_parallel = None
+        self._logits_head_paired = False
 
     # --- Hooks consumed by DFlashProposer / DSparkProposer -----------------
 
@@ -560,8 +562,19 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
                 self.lm_head, self.model.norm(hidden_states)
             )
         if fp8_head.is_fp8(self.lm_head):
-            return fp8_head.logits(self.lm_head, self.model.norm(hidden_states))
+            return fp8_head.logits(
+                self.lm_head,
+                self.model.norm(hidden_states),
+                paired=self._logits_head_paired,
+            )
         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+
+    def pair_logits_head(self) -> None:
+        """TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: split the draft logits'
+        LM head with the chip-mate, which runs every draft forward at the same
+        shape (the draft's MoE collectives already need that)."""
+        fp8_head.pair(self.lm_head, csa2_adapter.chip_pair_ids())
+        self._logits_head_paired = True
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)
