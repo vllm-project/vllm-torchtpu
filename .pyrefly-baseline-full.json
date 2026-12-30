@@ -1126,16 +1126,6 @@
       "concise_description": "Unexpected keyword argument `model_config`"
     },
     {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unbound-name",
-      "concise_description": "`next_token_ids_np` may be uninitialized"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unbound-name",
-      "concise_description": "`last_token_indices` may be uninitialized"
-    },
-    {
       "path": "src/vllm_torchtpu/spec_decode/utils.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `Tensor` has no attribute `embed_tokens`"
