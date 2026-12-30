@@ -14,11 +14,16 @@
 """Picks the hierrs_tc kernel for a reduce-scatter in EP-rank order."""
 
 import jax
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
     reduce_scatter_stream_local,
     supports_stream,
+)
+from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream_16 import (
+    reduce_scatter_stream_16_local,
+    supports_stream_16_hidden,
 )
 from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
     hierarchical_reduce_scatter_local,
@@ -50,13 +55,16 @@ def make_reduce_scatter_fn(
     axis_name: str,
     fp8_comm: bool = False,
     fp8_static_scale: float | None = None,
+    interpret: bool | pltpu.InterpretParams = False,
 ):
     """Reduce-scatter in which mesh index i gets the block of rank `order[i]`.
 
-    Both kernels read the blocks in that order themselves, so the input is
+    The kernels read the blocks in that order themselves, so the input is
     never copied to reorder it. With `fp8_comm`, calls of at least
-    FP8_MIN_BYTES per device send FP8 between chips, scaled by
-    `fp8_static_scale`.
+    FP8_MIN_BYTES per device send FP8 between chips (keeping BF16 on 16 devices
+    when `hidden` exceeds the FP8 VMEM budget), scaled by `fp8_static_scale`.
+    `interpret` is forwarded on the 16-device path only (ignored by the 8-device
+    kernels).
     """
     if fp8_static_scale is not None and fp8_static_scale <= 0:
         raise ValueError(f"fp8_static_scale must be > 0, got {fp8_static_scale}")
@@ -70,6 +78,21 @@ def make_reduce_scatter_fn(
     def local(part: jax.Array) -> jax.Array:
         rows, hidden = part.shape
         fp8 = fp8_comm and part.nbytes >= FP8_MIN_BYTES
+        if num_devices == 16:
+            fp8 = fp8 and supports_stream_16_hidden(
+                hidden, part.dtype.itemsize, fp8_comm=True
+            )
+            return reduce_scatter_stream_16_local(
+                part,
+                axis_name=axis_name,
+                order=order,
+                fp8_comm=fp8,
+                # Unused when fp8 is False (fp8_comm=True requires a scale above).
+                fp8_static_scale=(
+                    fp8_static_scale if fp8_static_scale is not None else 16.0
+                ),
+                interpret=interpret,
+            )
         if uses_stream(rows, hidden, part.dtype.itemsize):
             if not fp8:
                 return reduce_scatter_stream_local(
