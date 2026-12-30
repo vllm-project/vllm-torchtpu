@@ -26,7 +26,8 @@ turns on (`plan.shared_features`); what stays here is model-owned:
 - the megakernel driver (`on_load`, `before_capture`, `try_forward`,
   `warmup_failure_is_fatal`) and the warmup flag (`after_warmup`);
 - the GDN tail-fold prefill checkpoint units (`on_kv_cache_config`);
-- the token padding mask switches (`SkipUnchangedTokenPaddingState`).
+- the token padding mask switches (`SkipUnchangedTokenPaddingState`);
+- the one-shot TP all-reduce (`get_model_all_reduce`).
 """
 
 from collections.abc import Callable
@@ -238,6 +239,13 @@ class RunnerSteps(ModelHooks):
         self.runner.warmup_done = False
 
     # --- ModelHooks -----------------------------------------------------------
+
+    def get_model_all_reduce(self, runner):
+        """The served reference's one-shot TP all-reduce
+        (VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS), else None."""
+        from ..oneshot_all_reduce import model_all_reduce
+
+        return model_all_reduce()
 
     def on_load(self, runner) -> None:
         if (

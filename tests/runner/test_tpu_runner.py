@@ -3312,6 +3312,7 @@ class TestUnifiedReadOffsetMigration:
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = block_size
         runner._mamba_ckpt_window = ckpt_window
+        runner._two_slot_ckpts = False
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
         for name in (
@@ -3658,6 +3659,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _has_mamba_state=False,
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
+        _two_slot_ckpts=False,
         _prefill_ckpt_units=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},
@@ -4893,7 +4895,9 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             logits_list,
             num_reqs_list,
             scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
-            model_config=SimpleNamespace(max_logprobs=max_logprobs),
+            model_config=SimpleNamespace(
+                max_logprobs=5 if max_logprobs == 0 else max_logprobs
+            ),
             # Temperature 0: every row samples its argmax, whatever the noise.
             _build_padded_sampling_params=lambda start, end, logits: (
                 torch.zeros((logits.shape[0], 1)),
@@ -4911,13 +4915,17 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
         runner.sample_from_logits_func = (
             TPUModelRunner.sample_from_logits.__wrapped__.__get__(runner)
         )
-        gather_logprobs = TPUModelRunner.gather_logprobs.__wrapped__.__get__(runner)
 
-        def recording_gather_logprobs(*args, **kwargs):
-            gathered.append(gather_logprobs(*args, **kwargs))
-            return gathered[-1]
+        def recording(gather):
+            def record(*args, **kwargs):
+                gathered.append(gather(*args, **kwargs))
+                return gathered[-1]
 
-        runner.gather_logprobs = recording_gather_logprobs
+            return record
+
+        for name in ("gather_logprobs", "gather_sampled_token_logprobs"):
+            gather = getattr(TPUModelRunner, name).__wrapped__.__get__(runner)
+            setattr(runner, name, recording(gather))
         return TPUModelRunner.sample_tokens(runner, None)
 
     deferred = run(async_scheduling)
@@ -6278,6 +6286,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         drafter=drafter,
         _async_drafter=drafter,
         _pp_is_last=True,
+        _two_slot_ckpts=False,
         _is_async_drafter=is_async,
         _load_async_drafter=lambda: events.append("draft"),
         _relayout_tables=lambda draft_model: None,

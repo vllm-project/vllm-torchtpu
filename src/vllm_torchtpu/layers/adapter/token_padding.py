@@ -58,6 +58,9 @@ class TokenPaddingState:
     _zero_qsl_cache: dict[
         tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor
     ] = field(default_factory=dict, init=False, repr=False)
+    # The padded row range last written (None: not written yet): only
+    # `update` writes the mask, so a repeat of that range writes nothing.
+    _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     def zero_qsl_like(self, qsl: torch.Tensor) -> torch.Tensor:
         """Return a cached zero leaf device tensor matching `qsl`'s shape/dtype."""
@@ -101,6 +104,12 @@ class TokenPaddingState:
         """Write this rank's token padding mask without blocking the stream."""
         if self.use_device_qsl_mask:
             return
+        padded_rows = (local_valid_tokens, local_padded_tokens)
+        if local_valid_tokens >= local_padded_tokens:
+            padded_rows = (0, 0)
+        if self._written == padded_rows:
+            return
+        self._written = padded_rows
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         if self.retain_host is not None:
