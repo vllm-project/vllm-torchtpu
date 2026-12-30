@@ -19,12 +19,17 @@ Start one process per host on a private network. Supply host 0's reachable
 address and this host's zero-based rank (0–1 for prefill, 0–3 for decode).
 Choose a fresh absolute directory on fast local storage for the launch
 plan, asynchronous scheduler logs and XProf traces. Keep host clocks in sync.
-The checkpoint must have 78 FP8 layers and decode requires an MTP layer.
+
+Use the official HuggingFace `zai-org/GLM-5.4-FP8` checkpoint directly (78
+physical layers plus the MTP layer, 142 shards, block-128x128 FP8) with no
+offline weight conversion. `vllm-torchtpu` performs 1-stage online
+requantization from block-128x128 FP8 to per-channel FP8 on load. Do not use
+the MXFP8 `zai-org/GLM-5.4` checkpoint, which the launcher rejects.
 
 ```bash
 export LEADER_ADDR=host0 HOST_RANK=0
 MODE=prefill  # or decode
-MODEL_DIR=/models/glm-loop
+MODEL_DIR=/models/GLM-5.4-FP8
 RESULT_DIR=/tmp/glm-loop-$MODE
 python scripts/glm54_bench/serve.py --mode "$MODE" --model "$MODEL_DIR" \
     --result-dir "$RESULT_DIR"
@@ -92,6 +97,11 @@ unpadded row lengths and `sampling-*-rank*.json` for loaded sampling owners.
   per DP, 1024 batched tokens and 1,048,576 maximum context. Retaining SWA
   prefix blocks every 2048 tokens aligns both PP4 and DCP2 extensions.
   Dense indexer V2, gathered KV reuse and the Pallas lowering cache default on.
+- Full runs load weights directly from official block-128x128 FP8 checkpoints
+  with 1-stage online per-channel FP8 requantization at load time. Conflicting
+  blockwise requantization environment overrides (`REQUANTIZE_BLOCK_SIZE`,
+  `MOE_REQUANTIZE_BLOCK_SIZE`, `ENABLE_QUANTIZED_MATMUL_KERNEL`) are cleared
+  from the server environment on both prefill and decode.
 - Prefill uses chunked PP4, handoff depth two and serial compilation. Full
   prefill uses the device order `0,2,4,6,1,3,5,7` for paired EP4 reduction
   when the runtime IDs form chip pairs. This changes BF16 reduction order.

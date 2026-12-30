@@ -28,6 +28,11 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _DEVICES = 8
 _HOSTS = {"pp4": 1, "mtp5": 1, "prefill": 2, "decode": 4}
+_BLOCKWISE_REQUANT_ENV_VARS = (
+    "REQUANTIZE_BLOCK_SIZE",
+    "MOE_REQUANTIZE_BLOCK_SIZE",
+    "ENABLE_QUANTIZED_MATMUL_KERNEL",
+)
 
 
 def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
@@ -114,6 +119,11 @@ def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
 
 def server_env(overrides: dict[str, str]) -> dict[str, str]:
     env = os.environ | overrides
+    # Strip inherited blockwise requantization overrides so both prefill and
+    # decode perform 1-stage online requantization from block-128x128 FP8 to
+    # per-channel FP8 at load time.
+    for key in _BLOCKWISE_REQUANT_ENV_VARS:
+        env.pop(key, None)
     if "VLLM_PP_LAYER_PARTITION" in overrides:
         # An explicit implementation enables fused EP even with the flag off.
         env.pop("MOE_FUSED_EP_KERNEL_IMPL", None)
@@ -272,6 +282,12 @@ def _check_model(model: Path, mode: str) -> None:
         return
     text = config.get("text_config") or config
     quant = config.get("quantization_config") or text.get("quantization_config") or {}
+    if quant.get("quant_method") == "mxfp8":
+        raise ValueError(
+            "MXFP8 checkpoints (e.g. zai-org/GLM-5.4) are not supported directly; "
+            "use the official 78-layer block-128x128 FP8 checkpoint "
+            "(zai-org/GLM-5.4-FP8)"
+        )
     if (
         config.get("model_type") not in ("glm_loop", "glm_loop_text")
         or text.get("num_hidden_layers") != 78
@@ -280,8 +296,12 @@ def _check_model(model: Path, mode: str) -> None:
         or text.get("loop_cycles", 2) != 2
         or text.get("loop_coda_layers", 24) != 24
         or quant.get("quant_method") != "fp8"
+        or quant.get("weight_block_size") != [128, 128]
     ):
-        raise ValueError("Expected a full 78-layer GLM Loop FP8 checkpoint")
+        raise ValueError(
+            "Expected a full 78-layer GLM Loop block-128x128 FP8 checkpoint "
+            "(e.g. zai-org/GLM-5.4-FP8)"
+        )
     if mode == "decode" and text.get("num_nextn_predict_layers", 1) < 1:
         raise ValueError("Decode needs an MTP layer")
 
