@@ -38,8 +38,8 @@ LANES = 128
 MAX_DEVICES = 8
 # (ranks, rows, hidden, live rows): every live-row bucket and either side of
 # it, the full path, the pair form (4 and 8 ranks, 256 KiB at 64 x 2048 and
-# 32 x 4096) and the direct form (4 ranks, up to 16 KiB: 16 x 2048 with 4 live
-# rows, 16 x 512).
+# 32 x 4096, also on a folded slab) and the direct form (4 ranks, up to 16 KiB:
+# 16 x 2048 with 4 live rows, 16 x 512).
 CASES = [
     (4, 16, 512, 16),
     (4, 16, 512, 4),
@@ -58,6 +58,8 @@ CASES = [
     (8, 64, 2048, 64),
     (8, 64, 2048, 33),
     (8, 32, 4096, 32),
+    (8, 32, 4096, 16),
+    (8, 32, 4096, 9),
 ]
 
 

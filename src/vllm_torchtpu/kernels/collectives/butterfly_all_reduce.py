@@ -28,7 +28,7 @@ Three variants take less time, with the same adds in the same order:
   it fits a bucket of m / 4 or m / 2 rows (`fold_rows`); they are refolded
   lane-dense to [m, h * b / m] first, and rows from the bucket on come out 0,
   the zero-tail contract of moe_tp_decode's all-reduce too.
-- Pairs (n >= 4, from `PAIR_MIN_BYTES`): the chip pair exchanges halves
+- Pairs (n = 4, 8, from `PAIR_MIN_BYTES`): the chip pair exchanges halves
   (a reduce-scatter), each core runs the butterfly's cross-chip steps on its
   half of the pair's sum, and the pair exchanges the reduced halves back. The
   cross-chip steps carry half the bytes for one more die-to-die step.
@@ -104,9 +104,14 @@ def bucket_rows(m: int, h: int, lanes: int, live: int) -> int:
     return next((b for b in fold_rows(m, h, lanes) if live <= b), m)
 
 
+def pairs_fit(n: int, w: int, lanes: int) -> bool:
+    """Whether the pair form can take a partial of width w over n ranks (rank
+    counts it was measured at, lane-aligned halves)."""
+    return n in PAIR_MIN_BYTES and (w // 2) % lanes == 0
+
+
 def _pairs(n: int, m: int, w: int, lanes: int) -> bool:
-    least = PAIR_MIN_BYTES.get(n, PAIR_MIN_BYTES[max(PAIR_MIN_BYTES)])
-    return n >= 4 and m * w * 2 >= least and (w // 2) % lanes == 0
+    return pairs_fit(n, w, lanes) and m * w * 2 >= PAIR_MIN_BYTES[n]
 
 
 def _direct(n: int, m: int, w: int) -> bool:
