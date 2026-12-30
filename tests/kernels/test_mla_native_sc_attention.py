@@ -29,6 +29,27 @@ ROPE_DIM = 64
 HEAD_DIM = NOPE_DIM + ROPE_DIM
 
 
+def _reference_physical_indices(
+    topk_idx, page_table, cu_q_lens, page_size, total_pages
+):
+    """NumPy physical rows of `prepare_gather_indices`, incl. the `-1` scatter."""
+    topk_idx, page_table, cu_q_lens = map(np.asarray, (topk_idx, page_table, cu_q_lens))
+    num_tokens, topk = topk_idx.shape
+    pages_per_seq = page_table.shape[0] // (cu_q_lens.shape[0] - 1)
+    seq = np.searchsorted(cu_q_lens[1:], np.arange(num_tokens), side="right")
+    logical = np.clip(topk_idx // page_size, 0, pages_per_seq - 1)
+    page = page_table.reshape(-1, pages_per_seq)[seq[:, None], logical]
+    # int32 products wrap, as on device.
+    flat = np.arange(num_tokens * topk, dtype=np.int32).reshape(num_tokens, topk)
+    with np.errstate(over="ignore"):
+        scattered_page = (flat * np.int32(104729)) % total_pages
+        scattered_offset = (flat * np.int32(15485863)) % page_size
+    padding = topk_idx == -1
+    page = np.where(padding, scattered_page, page)
+    offset = np.where(padding, scattered_offset, topk_idx % page_size)
+    return (page * page_size + offset).astype(np.int32)
+
+
 def _build_problem(rng, *, k_scale, query_tokens=128, topk=256, num_heads=8):
     page_size = 256
     cache_tokens = 8192
@@ -563,7 +584,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         cap,
         block_tokens,
     ):
-        """`prepare_capped_window_indices` == window-major `prepare_gather_indices`.
+        """`prepare_capped_window_indices` == window-major reference rows.
 
         Every live window, bit for bit, incl. the `-1` scatter (non-power-of-2
         page counts and page sizes take the in-kernel f32 divmod).
@@ -583,18 +604,12 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         topk_idx = jnp.asarray(
             np.where(np.arange(topk)[None] < counts[:, None], logical, -1), jnp.int32
         )
-        _, phys = sparse_mla.prepare_gather_indices(
-            topk_idx,
-            page_table,
-            cu_q_lens,
-            page_size=page_size,
-            total_num_pages=total_pages,
+        phys = _reference_physical_indices(
+            topk_idx, page_table, cu_q_lens, page_size, total_pages
         )
         windows = topk // cap
-        want = (
-            np.asarray(phys)
-            .reshape(num_tokens // chunk, chunk, windows, cap)
-            .transpose(0, 2, 1, 3)
+        want = phys.reshape(num_tokens // chunk, chunk, windows, cap).transpose(
+            0, 2, 1, 3
         )
 
         def got(lw, total=total_pages):
@@ -615,6 +630,51 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             np.testing.assert_array_equal(got(lw)[:, :lw], want[:, :lw])
         # Positive control: a different scatter modulus moves the padding rows.
         self.assertFalse(np.array_equal(got(windows, total_pages + 1), want))
+
+    @parameterized.product(
+        (
+            {"page_size": 1024, "total_pages": 8064, "pages_per_seq": 128},
+            {"page_size": 96, "total_pages": 1001, "pages_per_seq": 300},
+        ),
+        num_tokens=(16, 40, 512),
+        block_tokens=(None, 8),
+    )
+    def test_prepare_gather_indices_match_reference(
+        self, page_size, total_pages, pages_per_seq, num_tokens, block_tokens
+    ):
+        """`prepare_gather_indices` rows and counts, bit for bit, incl. the `-1`
+        scatter, at any token tile (40 tokens: no 16/32/64 tile divides them)."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Mosaic kernel requires a TPU")
+        rng = np.random.default_rng(num_tokens + page_size)
+        topk = 2176
+        num_seqs = 3
+        page_table = jnp.asarray(
+            rng.integers(0, total_pages, size=num_seqs * pages_per_seq), jnp.int32
+        )
+        cu_q_lens = jnp.array(
+            [0, num_tokens // 4, num_tokens // 2, num_tokens], jnp.int32
+        )
+        counts = rng.integers(0, topk + 1, size=num_tokens)
+        logical = rng.integers(0, pages_per_seq * page_size, size=(num_tokens, topk))
+        topk_idx = jnp.asarray(
+            np.where(np.arange(topk)[None] < counts[:, None], logical, -1), jnp.int32
+        )
+        kv_lens, phys = sparse_mla.prepare_gather_indices(
+            topk_idx,
+            page_table,
+            cu_q_lens,
+            page_size=page_size,
+            total_num_pages=total_pages,
+            block_tokens=block_tokens,
+        )
+        np.testing.assert_array_equal(np.asarray(kv_lens), counts)
+        np.testing.assert_array_equal(
+            np.asarray(phys),
+            _reference_physical_indices(
+                topk_idx, page_table, cu_q_lens, page_size, total_pages
+            ),
+        )
 
     @parameterized.product(
         (

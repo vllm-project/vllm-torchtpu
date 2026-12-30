@@ -69,69 +69,8 @@ def _largest_divisor(x: int, cap: int) -> int:
 
 
 _GATHER_PAGE_CHUNK = 128
-
-
-def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
-    logical = logical_ref[...]  # i32[block_tokens, topk]
-    out = jnp.zeros_like(logical)
-    for c in range(num_chunks):
-        window_chunk = windows_ref[
-            :, c * _GATHER_PAGE_CHUNK : (c + 1) * _GATHER_PAGE_CHUNK
-        ]  # i32[block_tokens, 128]
-        local = logical - c * _GATHER_PAGE_CHUNK
-        gathered = jnp.take_along_axis(
-            window_chunk, jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1), axis=1
-        )
-        out = jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, out)
-    out_ref[...] = out
-
-
-def gather_page_ids(
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
-    seq_page_ids: jax.Array,  # i32[num_tokens, topk]  (logical page within seq)
-    seq_ids_segment: jax.Array,  # i32[num_tokens]  (token -> seq id)
-    max_num_seqs: int,
-    *,
-    block_tokens: int = 8,
-) -> jax.Array:
-    """Gathers physical page ids for the CSA top-k tokens."""
-    num_tokens, topk = seq_page_ids.shape
-    pages_per_seq = page_indices.shape[0] // max_num_seqs
-    num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
-    padded_pps = num_chunks * _GATHER_PAGE_CHUNK
-
-    page_table = page_indices.reshape(max_num_seqs, pages_per_seq)
-    if padded_pps != pages_per_seq:
-        page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
-    # Per-token page-table window. This is a whole-row gather.
-    windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
-    logical = jnp.clip(seq_page_ids, 0, pages_per_seq - 1)
-
-    padded_tokens = align_to(num_tokens, block_tokens)
-    if padded_tokens != num_tokens:
-        pad = padded_tokens - num_tokens
-        windows = jnp.pad(windows, ((0, pad), (0, 0)))
-        logical = jnp.pad(logical, ((0, pad), (0, 0)))
-
-    out = pl.pallas_call(
-        functools.partial(_gather_page_ids_kernel, num_chunks=num_chunks),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
-            in_specs=[
-                pl.BlockSpec((block_tokens, padded_pps), lambda t: (t, 0)),
-                pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
-            ],
-            out_specs=pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
-            grid=(padded_tokens // block_tokens,),
-        ),
-        out_shape=jax.ShapeDtypeStruct((padded_tokens, topk), jnp.int32),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
-            disable_bounds_checks=True,
-        ),
-        name="gather_page_ids",
-    )(windows, logical)
-    return out[:num_tokens]
+# Token tiles of `prepare_gather_indices`, largest first.
+PREPARE_GATHER_BLOCK_TOKENS = (64, 32, 16, 8)
 
 
 def _floor_divmod_const(x: jax.Array, d: int) -> tuple[jax.Array, jax.Array]:
@@ -1520,43 +1459,48 @@ def prepare_gather_indices(
     *,
     page_size: int,
     total_num_pages: int,
+    block_tokens: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
     Depends only on the indexer output and the page table, not on the query.
+    With a page table, the rows come from the one-window case of
+    `prepare_capped_window_indices` (page lookup, offsets and the `-1` scatter
+    in one kernel), in token tiles of `block_tokens` (default: the largest of
+    `PREPARE_GATHER_BLOCK_TOKENS` dividing the token count).
     """
-    max_num_seqs = cu_q_lens.shape[0] - 1
     num_tokens, topk = topk_indices.shape
     # TODO: skip gather for padding tokens in topk_indices.
     kv_lens = jnp.sum(topk_indices != -1, axis=-1)
-    is_padding = topk_indices == -1
-    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
-        num_tokens, topk
-    )
     if page_indices is not None:
+        max_num_seqs = cu_q_lens.shape[0] - 1
         num_page_indices = page_indices.shape[0]
         if num_page_indices % max_num_seqs != 0:
             raise ValueError(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
-        tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-        seq_ids_segment = jnp.repeat(
-            jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
+        if block_tokens is None:
+            block_tokens = next(
+                (b for b in PREPARE_GATHER_BLOCK_TOKENS if num_tokens % b == 0),
+                num_tokens,
+            )
+        physical_indices = prepare_capped_window_indices(
+            topk_indices,
+            page_indices,
+            cu_q_lens,
+            jnp.ones((), jnp.int32),
+            chunk_size=num_tokens,
+            topk_cap=topk,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+            block_tokens=block_tokens,
         )
-        seq_page_ids = topk_indices // page_size
-        token_offset = topk_indices % page_size
-        page_ids = gather_page_ids(
-            page_indices, seq_page_ids, seq_ids_segment, max_num_seqs
-        )
-
-        # Scatter "-1" padding across the cache to avoid read hot spots.
-        scattered_page_ids = (flat_element_index * 104729) % total_num_pages
-        scattered_token_offset = (flat_element_index * 15485863) % page_size
-        page_ids = jnp.where(is_padding, scattered_page_ids, page_ids)
-        token_offset = jnp.where(is_padding, scattered_token_offset, token_offset)
-        physical_indices = page_ids * page_size + token_offset
     else:
+        is_padding = topk_indices == -1
+        flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
+            num_tokens, topk
+        )
         total_tokens = total_num_pages * page_size
         scattered_physical = (flat_element_index * 15485863) % total_tokens
         physical_indices = jnp.where(is_padding, scattered_physical, topk_indices)
