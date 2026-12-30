@@ -88,7 +88,6 @@ def make_runner(device, monkeypatch, k):
     runner._mamba_state_pos = {}
     runner._mamba_offset_seeded = set()
     runner._read_offset_scratch = {}
-    runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
     # Real upstream batch operations and CPU token buffers. The kernels being
@@ -169,6 +168,7 @@ def test_mamba_read_offset_follows_storage_owner(
     runner._mamba_copy_plan = [(0, [torch.zeros((16, 8), device=device)])]
     runner._mamba_state_block_size = 256
     runner._mamba_ckpt_window = 4
+    runner._two_slot_ckpts = False
     runner._pool_block_split = 1
     runner.cache_config = SimpleNamespace(block_size=256)
     runner._pending_mamba_state_copies = []
@@ -335,9 +335,10 @@ def substitution_runner(device, k):
     runner = object.__new__(TPUModelRunner)
     runner.device = device
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
-    runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     return runner
 
 

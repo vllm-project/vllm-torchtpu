@@ -77,6 +77,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
+        _trace_replay=None,
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],
@@ -85,6 +86,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             spec_decode_metadata_list=[object() if verify else None],
             mamba_state_indices_list=None,
             mamba_boundary_plans=None,
+            mamba_window_boundaries=None,
             pooler_output_list=[],
             top_tokens=False,
             distributed_sampling_modes=[],
@@ -128,6 +130,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         _sample_spec_verify_chunk=lambda *_args: torch.tensor([[7, -1]]),
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
@@ -141,6 +144,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

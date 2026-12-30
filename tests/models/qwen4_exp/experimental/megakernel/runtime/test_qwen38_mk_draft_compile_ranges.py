@@ -13,7 +13,7 @@
 # limitations under the License.
 """The MK draft programs compile only at the kernel's rows, whatever config is current.
 
-za9j c4 a TPU run: the step-0 program was constructed under the stock draft config;
+Failure this guards: the step-0 program was constructed under the stock draft config;
 vLLM's compile wrapper builds its backend from the *current* config, so the step-0
 draft kernel was compiled at every stock size up to max_num_batched_tokens (3072 rows,
 VMEM 678 MiB) and the spec-decode warmup hung. Here the stock config carries stock

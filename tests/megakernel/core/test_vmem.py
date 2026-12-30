@@ -150,6 +150,9 @@ def test_vmem_phase_overlay_and_conflict(fake_ex: ExecSpec):
     # with shape[-2] == 2 is NOT guessed packed, while packed=True folds sublane words;
     # unknown scratch raises.
     assert vmem._vmem_storage_bytes((128,), F32) == 8 * 128 * 4
+    assert vmem._vmem_storage_bytes((1, 256), F32) == 1024
+    assert vmem._vmem_storage_bytes((2, 1, 300), F32) == 2 * 384 * 4
+    assert vmem._vmem_storage_bytes((1, 256), jnp.bfloat16) == 1024
     assert vmem._vmem_storage_bytes((3, 2, 128), jnp.bfloat16) == 3 * 16 * 128 * 2
     assert vmem._vmem_storage_bytes((2, 64, 4, 128), FP8, packed=True) == 2 * 256 * 128
     with pytest.raises(MegakernelConfigError, match="Unsupported scratch spec"):
@@ -296,3 +299,160 @@ def test_fit_default_tiles_on_fake_model_spec(monkeypatch, caplog):
     vmem._fit_ring_depths_cached.cache_clear()
     with pytest.raises(TypeError, match="internal build_scratch bug"):
         vmem._fit_ring_depths(ms_large, ex_64, default_32, 1 << 20, shrink_nbe=False)
+
+
+def test_vmem_skips_unused_dpool_and_owns_part(fake_ex: ExecSpec):
+    """Dynamic-only models omit `dpool`; `owns_part` omits `part`; packed FP8 is 1 B."""
+
+    class DynamicOnlyModule(Module):
+        name = "dyn_only"
+        reduction = "custom"
+        owns_part = True
+
+        def weights(self, g: FakeGeometry, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [WeightDecl("dyn_w", K=g.H, N=256, dtype=FP8, stream_ring="dynamic")]
+
+    ms_dyn = ModelSpec(
+        "dyn_only_model",
+        config=FakeGeometry(L=1, att_every=1, H=256),
+        layer_type=LayerType("lt", slots=(DynamicOnlyModule(),)),
+    )
+    ex_tpu = dataclasses.replace(fake_ex, interpret=False)
+    p = planner.plan(ms_dyn, ex_tpu)
+    assert p.static_kinds == () and p.dynamic_kinds == ("dyn_w",)
+    _, scr = vmem.build_scratch(ms_dyn, ex_tpu, p)
+    assert "dpool" not in scr
+    assert "part" not in scr
+    assert "epool" in scr and "esem" in scr
+    for ring_buf in ("send", "recv", "ag_send", "ag_recv", "s2_send", "s2_recv"):
+        assert ring_buf not in scr
+
+    class SharedPartModule(DynamicOnlyModule):
+        name = "shared_part_dyn"
+        owns_part = False
+
+    ms_part = ModelSpec(
+        "shared_part_model",
+        config=FakeGeometry(L=1, att_every=1, H=256),
+        layer_type=LayerType("lt", slots=(SharedPartModule(),)),
+    )
+    _, scr_part = vmem.build_scratch(ms_part, ex_tpu)
+    assert "part" in scr_part
+
+    qa_sh = (8, 256, 1, 4, 256)
+    assert vmem._vmem_storage_bytes(qa_sh, FP8, packed=True) == 2 << 20
+    assert vmem._vmem_storage_bytes(qa_sh, FP8, packed=False) == 16 << 20
+
+
+def test_vmem_scratch_req_packed_flag(fake_ex: ExecSpec):
+    """Module-declared `ScratchReq(..., packed=True)` uses packed VMEM sizing."""
+    packed_sh = (8, 256, 1, 4, 256)
+
+    class PackedScratchModule(Module):
+        name = "packed_scratch"
+        reduction = "custom"
+        owns_part = True
+
+        def __init__(self, packed: bool):
+            self._packed = packed
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq(
+                    "custom_ring",
+                    pltpu.VMEM(packed_sh, FP8),
+                    packed=self._packed,
+                )
+            ]
+
+    def _build(packed: bool):
+        ms = ModelSpec(
+            f"packed_flag_{packed}",
+            config=FakeGeometry(L=1, att_every=1, H=256),
+            layer_type=LayerType("lt", slots=(PackedScratchModule(packed),)),
+        )
+        ex = dataclasses.replace(
+            fake_ex,
+            interpret=True,
+            tiles=dataclasses.replace(TINY_TILES, vmem_mib=32),
+        )
+        return vmem.build_scratch(ms, ex)[0]
+
+    cp_packed = _build(True)
+    cp_unpacked = _build(False)
+    assert cp_unpacked.vmem_bytes - cp_packed.vmem_bytes == (16 << 20) - (2 << 20)
+
+
+def test_vmem_switchslot_scratch_alias_reduces_vmem(fake_ex: ExecSpec):
+    """`Tiles.scratch_alias=True` aliases disjoint SwitchSlot VMEM onto `gq_pool`."""
+    from vllm_torchtpu.megakernel.core.spec import SwitchSlot
+
+    class _GDNBranch(Module):
+        name = "gdn_br"
+        reduction = "custom"
+        owns_part = True
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq("pg_conv", pltpu.VMEM((32, 256), F32)),  # 32 KiB
+                ScratchReq("sbuf", pltpu.VMEM((64, 256), F32)),  # 64 KiB
+            ]
+
+    class _QSABranch(Module):
+        name = "qsa_br"
+        reduction = "custom"
+        owns_part = True
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq("qi_s", pltpu.VMEM((64, 256), F32)),  # 64 KiB
+                ScratchReq("qi_q", pltpu.VMEM((32, 256), F32)),  # 32 KiB
+            ]
+
+    ms = ModelSpec(
+        "gq_alias",
+        config=FakeGeometry(L=4, att_every=4, H=256),
+        layer_type=LayerType(
+            "lt",
+            slots=(
+                SwitchSlot(
+                    "mix", branches=(_GDNBranch(), _QSABranch()), branch_counts=(3, 1)
+                ),
+            ),
+        ),
+    )
+    ex_off = dataclasses.replace(
+        fake_ex,
+        interpret=False,
+        tiles=dataclasses.replace(TINY_TILES, scratch_alias=False),
+    )
+    ex_on = dataclasses.replace(
+        fake_ex,
+        interpret=False,
+        tiles=dataclasses.replace(TINY_TILES, scratch_alias=True),
+    )
+    cp_off, scr_off = vmem.build_scratch(ms, ex_off)
+    cp_on, scr_on = vmem.build_scratch(ms, ex_on)
+    assert not cp_off.scratch_aliases and "gq_pool" not in scr_off
+    assert "gq_pool" in scr_on and scr_on["gq_pool"].shape == (768, 128)
+    assert cp_on.scratch_aliases == (
+        ("pg_conv", "gq_pool", 0, 256, (32, 256), jnp.dtype(F32)),
+        ("sbuf", "gq_pool", 256, 512, (64, 256), jnp.dtype(F32)),
+        ("qi_s", "gq_pool", 0, 512, (64, 256), jnp.dtype(F32)),
+        ("qi_q", "gq_pool", 512, 256, (32, 256), jnp.dtype(F32)),
+    )
+    by_name = {name: (off, nr) for name, _, off, nr, _, _ in cp_on.scratch_aliases}
+    for branch_keys in (("pg_conv", "sbuf"), ("qi_s", "qi_q")):
+        spans = sorted(by_name[k] for k in branch_keys)
+        for (o0, n0), (o1, _) in zip(spans, spans[1:]):
+            assert o0 + n0 <= o1
+    assert cp_off.vmem_bytes - cp_on.vmem_bytes == 96 * 1024
+    # In interpret mode (typed=True), scratch aliasing is disabled.
+    cp_interp, scr_interp = vmem.build_scratch(
+        ms, dataclasses.replace(ex_on, interpret=True)
+    )
+    assert not cp_interp.scratch_aliases and "gq_pool" not in scr_interp
