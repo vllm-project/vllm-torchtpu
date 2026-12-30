@@ -66,7 +66,6 @@ from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups as default_get_kv_cache_groups,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     HiddenStateCacheSpec,
     KVCacheGroup,
@@ -77,6 +76,7 @@ from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
@@ -428,11 +428,7 @@ def _best_hybrid_group_size(
         for lc, layers in buckets.items()
     ]
     min_attn_group_size = max(
-        (
-            len(layers)
-            for lc, layers in buckets.items()
-            if issubclass(lc.manager_cls, FullAttentionManager)
-        ),
+        (len(layers) for lc, layers in buckets.items() if is_full_attention_entry(lc)),
         default=1,
     )
     # Break ties toward larger group sizes (fewer groups).

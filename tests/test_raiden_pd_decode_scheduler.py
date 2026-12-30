@@ -270,13 +270,11 @@ def _no_forward_runner_output(kv_output: KVConnectorOutput) -> ModelRunnerOutput
     )
 
 
-# vLLM v0.35.0 removed full-block EAGLE dropping (get_reusable_prefix_length
-# reserves only num_hash_lookahead_tokens), so both mtp=False and mtp=True align
-# a 40-token prompt with BLOCK_SIZE=16 to prefix=32.
-@pytest.mark.parametrize(("mtp", "prefix"), [(False, 32), (True, 32)])
-def test_aligned_load_survives_tail_replay(
-    shared_model_config, scheduler_cls, mtp, prefix
-):
+# With BLOCK_SIZE=16 and a 40-token prompt, prefix reuse reserves only the
+# hash lookahead tokens, so both mtp=False and mtp=True align to prefix=32.
+@pytest.mark.parametrize("mtp", [False, True])
+def test_aligned_load_survives_tail_replay(shared_model_config, scheduler_cls, mtp):
+    prefix = 32
     scheduler, hasher = _build_decode_scheduler(
         shared_model_config, scheduler_cls, hybrid=True, align=True, mtp=mtp
     )

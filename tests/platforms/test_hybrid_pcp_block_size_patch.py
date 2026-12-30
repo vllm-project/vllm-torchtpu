@@ -223,6 +223,12 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
         block_size=2048,
         dcp_sharded=False,
     )
+    empty_replicated_attn_group = KVCacheGroup(
+        kv_cache_specs={},
+        manager_config=attn_layer.manager_config,
+        block_size=2048,
+        dcp_sharded=False,
+    )
     empty_attn_group = KVCacheGroup(
         kv_cache_specs={},
         manager_config=attn_layer.manager_config,
@@ -237,6 +243,7 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
             KVCacheGroup.from_layers({"replicated_attn": replicated_attn_layer}),
             KVCacheGroup.from_layers({"gdn": mamba_layer}),
             empty_mamba_group,
+            empty_replicated_attn_group,
             empty_attn_group,
         ],
     )
@@ -245,10 +252,12 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
     #   replicated_attn(2048, dcp_sharded=False) -> 2048,
     #   gdn(2048, dcp_sharded=False) -> 2048,
     #   empty_mamba(2048, dcp_sharded=False) -> 2048,
+    #   empty_replicated_attn(2048, dcp_sharded=False) -> 2048,
     #   empty_attn(1024, dcp_sharded=True) -> 4096, so
     #   physical_scheduler_block_size = 4096 and logical_pcp_world_size = 1.
-    # - If replicated_attn or empty_mamba were scaled by DCP, lcm would inflate
-    #   to 8192 and raise ValueError against scheduler_block_size=4096.
+    # - If replicated_attn, empty_mamba, or empty_replicated_attn were scaled
+    #   by DCP, lcm would inflate to 8192 and raise ValueError against
+    #   scheduler_block_size=4096.
     # - If empty_attn were NOT scaled by DCP, lcm would stay 2048, inferring
     #   logical_pcp_world_size = 2 and raising ValueError because hybrid PCP
     #   does not support DCP.
@@ -265,6 +274,7 @@ def test_hybrid_dcp_empty_groups_use_manager_policy():
     )
     assert isinstance(coordinator, HybridKVCacheCoordinator)
     assert [m.block_size for m in coordinator.single_type_managers] == [
+        2048,
         2048,
         2048,
         2048,

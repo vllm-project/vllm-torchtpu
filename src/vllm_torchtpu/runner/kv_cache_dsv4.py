@@ -91,7 +91,9 @@ class DsV4KVCacheAllocator:
     ) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
-        Both use sliding-window MLA specs, so the name separates them.
+        On vLLM v0.35+, `group`'s manager policy identifies sliding-window
+        caches while the `"swa_cache"` name separates them from compressor
+        state caches.
         """
         if "swa_cache" not in layer_name:
             return False

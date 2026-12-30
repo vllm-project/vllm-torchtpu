@@ -124,6 +124,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheLayerEntry,
     SlidingWindowMLASpec,
+    get_kernel_sliding_window,
     get_manager_cls,
     get_sliding_window,
     group_block_size,
@@ -394,9 +395,10 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
 
 def is_draft_kv_layer_config(entry: Any) -> bool:
     """Whether `entry` is a speculative drafter's sliding-window K/V layer
-    config (`KVCacheLayerConfig.is_draft=True`, `SlidingWindowManager`,
-    non-MLA `AttentionSpec`), which `skip_draft_kv` keeps off host once
-    promoted into a full-attention group."""
+    config (`KVCacheLayerConfig.is_draft=True`, non-MLA `AttentionSpec`,
+    either `SlidingWindowManager` or a DCP full-attention entry carrying a
+    kernel-enforced sliding window), which `skip_draft_kv` keeps off host
+    once promoted into a full-attention group."""
     if not is_layer_config(entry):
         return False
     spec = unwrap_layer_spec(entry)
@@ -404,7 +406,10 @@ def is_draft_kv_layer_config(entry: Any) -> bool:
         isinstance(spec, AttentionSpec)
         and not isinstance(spec, MLAAttentionSpec)
         and entry.is_draft
-        and is_sliding_window_entry(entry)
+        and (
+            is_sliding_window_entry(entry)
+            or get_kernel_sliding_window(entry) is not None
+        )
     )
 
 

@@ -61,7 +61,11 @@ from tests.runner.runner_input_test_utils import (
     attention_layer_mock as _attention_layer_mock,
 )
 from vllm_torchtpu import utils
-from vllm_torchtpu.core.kv_cache_compat import unwrap_layer_spec
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_kernel_sliding_window,
+    make_full_attention_entry,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.core.mamba_checkpoint_retention import (
     OFF,
     OWN,
@@ -79,6 +83,10 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
+from vllm_torchtpu.offload.raiden_store import (
+    attach_draft_kv_layer_names,
+    is_draft_kv_layer_config,
+)
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
@@ -4135,20 +4143,20 @@ def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
     page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
         16, kv_heads, 128, torch.bfloat16
     )
-    exact = dataclasses.replace(
-        FullAttentionManager.layer_config(
-            AttentionSpec(
-                block_size=16,
-                num_kv_heads=kv_heads,
-                head_size=128,
-                dtype=runner.kv_cache_dtype,
-                page_size_padded=page_bytes,
-            )
-        ),
+    exact = make_full_attention_entry(
+        block_size=16,
+        num_kv_heads=kv_heads,
+        head_size=128,
+        dtype=runner.kv_cache_dtype,
+        page_size_padded=page_bytes,
+        sliding_window=sliding_window,
         is_draft=True,
     )
     assert _is_full_attention(new)
     assert new.is_draft == exact.is_draft
+    assert get_kernel_sliding_window(new) == sliding_window
+    assert is_draft_kv_layer_config(new) is (sliding_window is not None)
+    assert is_draft_kv_layer_config(exact) is (sliding_window is not None)
     new_spec = new.spec
     exact_spec = exact.spec
     assert (
@@ -4177,6 +4185,7 @@ def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
             spec.page_size_bytes,
             entry.is_draft,
             entry.manager_cls,
+            get_kernel_sliding_window(entry),
         )
 
     assert offload_fields(new) == offload_fields(exact)
@@ -4201,13 +4210,32 @@ def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
         specs = {**target, "draft.0": draft_entry, "draft.1": draft_entry}
         groups = get_kv_cache_groups(runner.vllm_config, specs)
         config = get_kv_cache_config_from_groups(runner.vllm_config, groups, 4)
+        draft_names = attach_draft_kv_layer_names(config, specs)
         return (
             [(sorted(g.layer_names), g.manager_cls.__name__) for g in groups],
             config.num_blocks,
             [dataclasses.asdict(t) for t in config.kv_cache_tensors],
+            draft_names,
         )
 
-    assert plan(new) == plan(exact)
+    planned = plan(new)
+    assert planned == plan(exact)
+    expected_draft = (
+        frozenset({"draft.0", "draft.1"}) if sliding_window is not None else frozenset()
+    )
+    assert planned[3] == expected_draft
+
+    # Replicated DCP drafter path must preserve the kernel window identically.
+    rep_runner, rep_layers = _draft_dcp_runner(sharded=False)
+    rep_layers["draft.0"].sliding_window = sliding_window
+    rep_layers["draft.0"].is_draft_layer = True
+    with patch(
+        "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+        return_value=rep_layers,
+    ):
+        rep_entry = rep_runner.get_kv_cache_spec()["draft.0"]
+    assert get_kernel_sliding_window(rep_entry) == sliding_window
+    assert is_draft_kv_layer_config(rep_entry) is (sliding_window is not None)
 
 
 @pytest.mark.parametrize(

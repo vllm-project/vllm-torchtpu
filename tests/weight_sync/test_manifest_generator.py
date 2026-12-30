@@ -958,13 +958,14 @@ def test_transformers_backend_mapper_and_tp_aware_rmsnorm() -> None:
     _assert_round_trip(generate_manifest(m_bmp, tp_size=1), hf_bmp)
 
     # Mismatched base_model_prefix or conflicting orig_to_new_prefix fails closed
-    m_bad_bmp = Qwen2ForCausalLM()
-    m_bad_bmp.model.base_model_prefix = "model"
-    m_bad_bmp.hf_to_vllm_mapper = SimpleNamespace(
-        orig_to_new_regex={re.compile(r"^transformer\.(.+)"): r"model.\1"}
-    )
-    with pytest.raises(NotImplementedError, match="orig_to_new_regex"):
-        generate_manifest(m_bad_bmp)
+    for bad_bmp in ("model", "backbone"):
+        m_bad_bmp = Qwen2ForCausalLM()
+        m_bad_bmp.model.base_model_prefix = bad_bmp
+        m_bad_bmp.hf_to_vllm_mapper = SimpleNamespace(
+            orig_to_new_regex={re.compile(r"^transformer\.(.+)"): r"model.\1"}
+        )
+        with pytest.raises(NotImplementedError, match="orig_to_new_regex"):
+            generate_manifest(m_bad_bmp)
 
     m_conflict = Qwen2ForCausalLM()
     m_conflict.model.base_model_prefix = "transformer"

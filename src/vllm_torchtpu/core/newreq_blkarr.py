@@ -41,7 +41,7 @@ logger = init_logger(__name__)
 
 _PATCH_FLAG = "_tpu_newreq_blkarr_patch"
 # sha256 of normalized source (blank lines dropped, lines right-stripped,
-# "\0" after each function) for vLLM v0.34.0 NewRequestData.from_request.
+# "\0" after each function) for vLLM v0.35.0 NewRequestData.from_request.
 FROM_REQUEST_SHA256 = "4697db0a90704a7b3f7c3ca6b6eb1b8ccd0fe78a45ff49b4f726b1c61f41bb63"
 
 

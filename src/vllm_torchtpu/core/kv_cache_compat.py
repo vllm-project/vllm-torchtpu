@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Mapping, Sequence
-from dataclasses import Field, replace
+from dataclasses import Field, dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from typing import Any, ClassVar, Protocol, TypeGuard, cast
 
@@ -147,6 +147,7 @@ type KVCachePolicySubject = (
 )
 
 KVCacheLayerConfig: Any = None
+KernelSlidingWindowLayerConfig: Any = None
 ManagerConfig: Any = None
 KVCacheGroup: Any = None
 KVCacheGroupSpec: Any = None
@@ -169,6 +170,22 @@ if HAS_KV_CACHE_LAYER_CONFIG:
         KVCacheLayerConfig,
         ManagerConfig,
     )
+
+    @dataclass(frozen=True, slots=True)
+    class _KernelSlidingWindowLayerConfig(KVCacheLayerConfig):
+        """Full-attention layer config whose kernel applies a sliding window.
+
+        DCP drafters use `FullAttentionManager` because vLLM's
+        `SlidingWindowManager` rejects DCP, while preserving the
+        kernel-enforced window so Raiden `skip_draft_kv` recognizes the
+        drafter. Excluded from equality so it never affects grouping.
+        """
+
+        kernel_sliding_window: int | None = field(
+            default=None, kw_only=True, compare=False
+        )
+
+    KernelSlidingWindowLayerConfig = _KernelSlidingWindowLayerConfig
 else:
     from vllm.v1.kv_cache_interface import (
         ChunkedLocalAttentionSpec,
@@ -366,9 +383,6 @@ def group_representative_spec(group: KVCacheGroupEntry) -> KVCacheSpec:
     spec = cast(KVCacheGroupSpecLike, group).kv_cache_spec
     if is_uniform_type_spec(spec):
         return spec.first_spec
-    nested = _composite_spec_map(spec)
-    if nested:
-        return next(iter(nested.values()))
     return spec
 
 
@@ -524,6 +538,24 @@ def get_sliding_window(entry_or_group: KVCachePolicySubject) -> int | None:
     return None
 
 
+def get_kernel_sliding_window(entry_or_group: KVCachePolicySubject) -> int | None:
+    """Return the kernel-enforced sliding window on a full-attention entry.
+
+    DCP drafters use `FullAttentionManager` because vLLM's
+    `SlidingWindowManager` rejects DCP, while the attention kernel still
+    enforces a sliding window; `make_full_attention_entry` preserves that
+    window so Raiden `skip_draft_kv` still recognizes the drafter.
+    """
+    if HAS_KV_CACHE_LAYER_CONFIG:
+        if KernelSlidingWindowLayerConfig is not None and isinstance(
+            entry_or_group, KernelSlidingWindowLayerConfig
+        ):
+            window = cast(Any, entry_or_group).kernel_sliding_window
+            return int(window) if window is not None else None
+        return None
+    return get_sliding_window(entry_or_group)
+
+
 def get_attention_chunk_size(entry_or_group: KVCachePolicySubject) -> int | None:
     """Return the attention chunk size for a group, layer config, or spec."""
     params = _manager_params(entry_or_group)
@@ -676,13 +708,14 @@ def make_full_attention_entry(
 ) -> KVCacheLayerEntry:
     """Build a full-attention `KVCacheLayerConfig` or `FullAttentionSpec`.
 
-    On vLLM v0.35+, any `sliding_window` keyword argument is ignored because
-    sliding-window policy lives on `SlidingWindowManager` rather than
-    `FullAttentionManager`.
+    On vLLM v0.35+, if `sliding_window` is provided, the entry keeps
+    `FullAttentionManager` (for DCP compatibility) while preserving the
+    kernel-enforced window on `KernelSlidingWindowLayerConfig` so Raiden
+    `skip_draft_kv` still recognizes sliding-window drafters.
     """
     if HAS_KV_CACHE_LAYER_CONFIG:
         is_draft = kwargs.pop("is_draft", False)
-        kwargs.pop("sliding_window", None)
+        sliding_window = kwargs.pop("sliding_window", None)
         spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
@@ -691,6 +724,13 @@ def make_full_attention_entry(
             **kwargs,
         )
         cfg = _managers_v2.FullAttentionManager.layer_config(spec)
+        if sliding_window is not None:
+            return cast(Any, KernelSlidingWindowLayerConfig)(
+                manager_config=cfg.manager_config,
+                spec=cfg.spec,
+                is_draft=is_draft,
+                kernel_sliding_window=int(sliding_window),
+            )
         return replace(cfg, is_draft=is_draft) if is_draft else cfg
     assert FullAttentionSpec is not None
     return FullAttentionSpec(

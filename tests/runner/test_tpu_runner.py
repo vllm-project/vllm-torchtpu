@@ -1066,22 +1066,16 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
 
 
 def test_spec_warmup_keeps_optimistic_output_placeholders():
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
-
     captured = []
     requests = _warmup_requests()
-    group = KVCacheGroup.from_layers(
-        {
-            "layer": FullAttentionManager.layer_config(
-                AttentionSpec(
-                    block_size=256,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.bfloat16,
-                )
-            )
-        }
+    group = _kv_group(
+        AttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        ),
+        layer_names=("layer",),
     )
 
     def execute_model(so):

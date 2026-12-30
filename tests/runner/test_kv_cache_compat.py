@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pickle
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -393,3 +394,34 @@ def test_can_layers_share_block_table_wraps_mamba_and_mixed_entries():
         assert kcc.is_exact_full_attention_entry(offload_cfg) is False
         with pytest.raises(TypeError, match="GroupOffloadConfig"):
             kcc._representative_leaf_spec(offload_cfg)
+
+
+def test_make_full_attention_entry_preserves_kernel_sliding_window():
+    plain = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    windowed = kcc.make_full_attention_entry(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    assert kcc.is_full_attention_entry(windowed)
+    assert kcc.is_exact_full_attention_entry(windowed)
+    assert not kcc.is_sliding_window_entry(windowed)
+    assert kcc.get_sliding_window(windowed) is None
+    assert kcc.get_kernel_sliding_window(plain) is None
+    assert kcc.get_kernel_sliding_window(windowed) == 128
+
+    draft = kcc.mark_entry_as_draft(windowed)
+    replaced = kcc.replace_layer_spec(
+        draft,
+        AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        ),
+    )
+    unpickled = pickle.loads(pickle.dumps(replaced))
+    assert kcc.get_kernel_sliding_window(unpickled) == 128
+    assert raiden_store.is_draft_kv_layer_config(unpickled) is True
+    assert not raiden_store.is_draft_kv_layer_config(kcc.mark_entry_as_draft(plain))

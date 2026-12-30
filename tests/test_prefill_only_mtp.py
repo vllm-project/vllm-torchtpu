@@ -423,7 +423,8 @@ def test_a_scheduler_with_its_own_split_keeps_it(tiny_model):
 
 def test_the_cut_still_runs_vllms_mamba_split(tiny_model):
     # A hybrid model's scheduler aligns prefill chunks with vLLM's split
-    # ("align" Mamba cache); the cut must keep calling it.
+    # (block-aligned Mamba state under prefix caching); the cut must keep
+    # calling it.
     scheduler = _scheduler(Scheduler, _config(tiny_model))
     scheduler.need_mamba_block_aligned_split = True
     cut.install_prompt_end_cut(scheduler)
