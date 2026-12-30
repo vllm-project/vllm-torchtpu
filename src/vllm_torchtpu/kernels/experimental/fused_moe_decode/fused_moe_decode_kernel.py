@@ -132,27 +132,21 @@ def replica_holder_block(block, j, n_ranks):
 _REPLICA_PASSES = 2
 
 
-def _assign_replicas(touched_ref, rank_ref, load_ref, active_ref, moved, *, e, r, n):
-    """Which of this rank's e + r expert slots compute this step, into
-    active_ref. Every rank runs the same scalar loop on the same inputs, so
-    all agree on one holder per touched expert; this needs the routing to be
-    bitwise identical on every rank (TP attention gives each rank the same
-    tokens), or an expert could run on both holders or on neither.
-
-    touched_ref [n e] int32: 1 where a token routes to global expert g.
-    load_ref [n] int32: touched experts per block, all at their own block.
-    moved [n r] (scratch): 1 where block b's replicated expert j runs on its
-      replica holder instead.
-    A replicated expert moves to (or back from) its other holder when that
-    leaves the two holders' loads closer: each move lowers the larger load.
+def _balance_replicas(touched, loads, *, n, r):
+    """The replica moves of one step: flags[b][j] = 1 where block b's
+    replicated expert j runs on its replica holder instead of block b.
+    touched[b][j] (bool scalars): a token routes to local expert j < r of
+    block b; loads[b] (int32 scalars): touched experts per block, all at their
+    own block. A replicated expert moves to (or back from) its other holder
+    when that leaves the two holders' loads closer: each move lowers the
+    larger load.
 
     The passes are unrolled into straight-line scalar code: every visit's
     expert and holders are static, so the loads stay in scalar registers and
     a move is a select, with no loop, division or branch per visit (this runs
-    before any routed weight transfer is issued)."""
-    me = rank_ref[1]
-    loads = [load_ref[b] for b in range(n)]
-    touched = [[touched_ref[b * e + j] != 0 for j in range(r)] for b in range(n)]
+    before any routed weight transfer is issued). Its code grows with
+    _REPLICA_PASSES * n * r."""
+    loads = list(loads)
     flags = [[jnp.int32(0)] * r for _ in range(n)]
     for _ in range(_REPLICA_PASSES):
         for b in range(n):
@@ -167,6 +161,26 @@ def _assign_replicas(touched_ref, rank_ref, load_ref, active_ref, moved, *, e, r
                 loads[b] = loads[b] + delta
                 loads[other] = loads[other] - delta
                 flags[b][j] = jnp.where(move, 1 - flags[b][j], flags[b][j])
+    return flags
+
+
+def _assign_replicas(touched_ref, rank_ref, load_ref, active_ref, moved, *, e, r, n):
+    """Which of this rank's e + r expert slots compute this step, into
+    active_ref. Every rank runs the same scalar code on the same inputs, so
+    all agree on one holder per touched expert; this needs the routing to be
+    bitwise identical on every rank (TP attention gives each rank the same
+    tokens), or an expert could run on both holders or on neither.
+
+    touched_ref [n e] int32: 1 where a token routes to global expert g.
+    load_ref [n] int32: touched experts per block, all at their own block.
+    moved [n r] (scratch): _balance_replicas' flags."""
+    me = rank_ref[1]
+    flags = _balance_replicas(
+        [[touched_ref[b * e + j] != 0 for j in range(r)] for b in range(n)],
+        [load_ref[b] for b in range(n)],
+        n=n,
+        r=r,
+    )
     for b in range(n):
         for j in range(r):
             moved[b * r + j] = flags[b][j]
@@ -214,16 +228,6 @@ def _replica_kernel(
     slots' weights rw1/rw2/rw1_scale/rw2_scale [R, ...] after the experts'.
     Scratch: _kernel's, then active [E + R] and moved [n R] (SMEM)."""
     *body_scratch, active_ref, moved = scratch
-    _assign_replicas(
-        touched_ref,
-        rank_ref,
-        load_ref,
-        active_ref,
-        moved,
-        e=local_experts,
-        r=replicas,
-        n=kwargs["n_ranks"],
-    )
     _kernel(
         active_ref,
         rank_ref,
@@ -242,6 +246,17 @@ def _replica_kernel(
         *body_scratch,
         replica_hbm=(rw1_hbm, rw2_hbm, rw1_scale_hbm, rw2_scale_hbm),
         local_experts=local_experts,
+        prologue=functools.partial(
+            _assign_replicas,
+            touched_ref,
+            rank_ref,
+            load_ref,
+            active_ref,
+            moved,
+            e=local_experts,
+            r=replicas,
+            n=kwargs["n_ranks"],
+        ),
         **kwargs,
     )
 
@@ -295,6 +310,8 @@ def _kernel(
     swiglu_limit=None,
     replica_hbm=None,
     local_experts=None,
+    prologue=None,
+    x_ready=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -355,6 +372,11 @@ def _kernel(
     replica_hbm: with replicated experts (see _replica_kernel), the (w1, w2,
     w1 scale, w2 scale) HBM refs of this rank's replica slots; expert slots
     local_experts .. experts - 1 stream from them, slot e - local_experts.
+
+    prologue, x_ready: called once the barrier is signalled and the shared
+    expert's transfers are started, and once the routed ring is primed:
+    prologue fills active_ref (and whatever else the ring and loop read),
+    x_ready makes x_ref and shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0]
@@ -381,27 +403,16 @@ def _kernel(
     ]
     for copy in shared_copies:
         copy.start()
-
-    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
-    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
-    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
-    for k in range(0, h, _Q_BLOCK):
-        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
-        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
-        xq_ref[:, k : k + _Q_BLOCK] = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(
-            weight_dtype
-        )
-        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
+    if prologue is not None:
+        prologue()
     cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
 
-    def compact(e, count):
-        @pl.when(active_ref[e] != 0)
-        def record():
-            ids_ref[count] = e
-
-        return count + (active_ref[e] != 0).astype(jnp.int32)
-
-    count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+    # Compact the active slot ids, unrolled and branch-free: each slot id is
+    # stored at the next free position, which only an active slot claims.
+    count = jnp.int32(0)
+    for e in range(experts):
+        ids_ref[count] = jnp.int32(e)
+        count = count + (active_ref[e] != 0).astype(jnp.int32)
     # Ring units: one per active expert, or nblk per active expert (blocked).
     units = count if ib is None else count * nblk
 
@@ -546,6 +557,19 @@ def _kernel(
             def prime(*, initial=initial):
                 for copy in transfers(jnp.int32(initial)):
                     copy.start()
+
+    if x_ready is not None:
+        x_ready()
+    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
+    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
+    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
+    for k in range(0, h, _Q_BLOCK):
+        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
+        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
+        xq_ref[:, k : k + _Q_BLOCK] = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(
+            weight_dtype
+        )
+        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
 
     # Shared expert first; its weights were issued at entry with the routed primes.
     for copy in shared_copies:
