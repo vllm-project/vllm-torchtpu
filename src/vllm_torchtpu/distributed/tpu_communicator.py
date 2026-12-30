@@ -18,6 +18,10 @@ sums those matching-TP partials across DP and returns this DP rank's token
 slice. vLLM's existing ``reduce_results`` TP all-reduce remains responsible for
 the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
+
+Sequence-parallel MoE layers gather and scatter over the EP group instead; a
+step below ``sequence_parallel.min_rows`` keeps its rows replicated over TP and
+takes the replicated branches below.
 """
 
 from collections.abc import Sequence
@@ -29,14 +33,14 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
     DeviceCommunicatorBase,
 )
-from vllm.distributed.parallel_state import get_dp_group, get_ep_group
+from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_group
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     agreed_refusal_reason,
     moe_combine_reduce_scatter,
 )
-from vllm_torchtpu.layers.adapter import small_all_reduce_op
+from vllm_torchtpu.layers.adapter import sequence_parallel, small_all_reduce_op
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -196,6 +200,12 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         _model_all_reduce = None
         super().destroy()
 
+    def _replicated_dp_group(self):
+        """The DP group a replicated sequence-parallel step gathers over, or
+        None with a single DP engine."""
+        group = get_dp_group()
+        return group if group.world_size > 1 else None
+
     def dispatch_router_logits(
         self,
         hidden_states: torch.Tensor,
@@ -207,6 +217,13 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                return hidden_states, router_logits
+            hidden_states = dp_group.all_gather(hidden_states, dim=0)
+            router_logits = dp_group.all_gather(router_logits, dim=0)
+            return hidden_states, router_logits
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, router_logits
@@ -239,6 +256,14 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                return hidden_states, topk_weights, topk_ids
+            hidden_states = dp_group.all_gather(hidden_states, dim=0)
+            topk_weights = dp_group.all_gather(topk_weights, dim=0)
+            topk_ids = dp_group.all_gather(topk_ids, dim=0)
+            return hidden_states, topk_weights, topk_ids
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, topk_weights, topk_ids
@@ -253,6 +278,17 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                # Every rank holds every row: sum the expert partials in place.
+                return group.all_reduce(hidden_states)
+            # This DP engine's rows, summed over the DP ranks of this TP rank,
+            # then over TP: the EP-wide sum of the expert partials. (The
+            # small reduce-scatter takes only a DP group that is the whole
+            # mesh, which needs TP = 1; sequence parallelism needs TP > 1.)
+            out = dp_group.reduce_scatter(hidden_states, dim=0)
+            return get_tp_group().all_reduce(out)
         if is_sequence_parallel:
             return moe_combine_reduce_scatter(group, hidden_states)
         # DP-only combine: the Pallas reduce-scatter when armed for the DP mesh.
