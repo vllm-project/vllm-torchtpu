@@ -82,7 +82,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 from vllm_torchtpu import envs, expert_relayout, gc_policy, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.compilation.direct_call import direct_compile
+from vllm_torchtpu.compilation.direct_call import DirectCompiled, direct_compile
 from vllm_torchtpu.distributed import host_allreduce
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
@@ -6005,7 +6005,11 @@ class TPUModelRunner(GPUModelRunner):
             dtype=self._hidden_states_dtype,
         ).to(self.device)
 
+    @torch.no_grad()
     def _precompile_compute_selected_logits(self) -> None:
+        # The target heads only run under no_grad (execute_model, _dummy_run)
+        # and dynamo guards on grad mode: a head compiled with grad enabled
+        # is traced and loaded again on its first serving call, every rank.
         hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
@@ -6077,6 +6081,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
 
+    @torch.no_grad()
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_logits_from_hidden_states"):
@@ -7845,7 +7850,6 @@ class TPUModelRunner(GPUModelRunner):
             return self.compute_selected_logits(hidden_states, indices)
         return self.compute_logits_vocab_parallel(hidden_states, indices, dp_rows)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_logits_vocab_parallel(
         self,
         hidden_states: torch.Tensor,
@@ -7853,7 +7857,31 @@ class TPUModelRunner(GPUModelRunner):
         dp_rows: int,
     ) -> torch.Tensor:
         """Logits of the selected rows, padded to the DP-wide ``dp_rows`` for
-        the vocab-parallel head's collectives, then cut back."""
+        the vocab-parallel head's collectives, then cut back.
+
+        One compiled program called directly (``DirectCompiled``): every
+        rank runs it on every decode step, where Dynamo's per-call wrapper
+        costs host time. It reads the vocab-parallel heads, whose weights a
+        reload copies in place; it must read no attribute that is reassigned,
+        since the direct call does not guard on them.
+        """
+        program = self.__dict__.get("_direct_logits_vocab_parallel")
+        if program is None:
+            runner = self
+
+            def logits_vocab_parallel(*args):
+                return runner._logits_vocab_parallel(*args)
+
+            program = DirectCompiled(logits_vocab_parallel, backend="tpu")
+            self._direct_logits_vocab_parallel = program
+        return program(hidden_states, indices, dp_rows)
+
+    def _logits_vocab_parallel(
+        self,
+        hidden_states: torch.Tensor,
+        indices: torch.Tensor | None,
+        dp_rows: int,
+    ) -> torch.Tensor:
         selected = (
             hidden_states
             if indices is None
