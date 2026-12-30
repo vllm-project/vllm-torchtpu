@@ -861,13 +861,15 @@ def _validate_lm_eval_params(
             expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
         except ValueError:
             expected_seeds = ()
-        if not any(k in matched_cfg for k in seed_keys):
+        if len(expected_seeds) != 4:
+            mismatches.append(f"invalid seed spec {load_params['seed']!r}")
+        elif not all(k in matched_cfg for k in seed_keys):
             mismatches.append(
                 f"seed expected {expected_seeds!r}, got missing seed fields in config"
             )
         else:
             actual_seeds = tuple(matched_cfg.get(k) for k in seed_keys)
-            if len(expected_seeds) == 4 and actual_seeds != expected_seeds:
+            if actual_seeds != expected_seeds:
                 mismatches.append(
                     f"seed expected {expected_seeds!r}, got {actual_seeds!r}"
                 )
