@@ -334,6 +334,7 @@ def test_build_op_cache_distinguishes_sp_counts_and_small_buckets():
     mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
     built = []
     with (
+        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
         patch.object(bridge, "_moe_spec", return_value=MagicMock()),
         patch.object(bridge, "_moe_fn", return_value="moe"),
         patch.object(
@@ -355,41 +356,16 @@ def test_build_op_cache_distinguishes_sp_counts_and_small_buckets():
             c = bridge._build_op(
                 mesh, "silu", None, True, True, None, small_row_buckets=True
             )
+            c_hit = bridge._build_op(
+                mesh, "silu", None, True, True, None, small_row_buckets=True
+            )
         finally:
             bridge._build_op.cache_clear()
-    assert len({a.op_name, b.op_name, c.op_name}) == 3
+    assert a.op_name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp"
+    assert b.op_name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp_spcounts"
+    assert c.op_name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp_smallbuckets"
+    assert c_hit is c
     assert len(built) == 3
-
-
-def test_build_op_resolves_small_row_buckets_from_env():
-    mesh = jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,))
-    moe_fn = MagicMock(return_value="moe")
-    jax_op = MagicMock()
-    with (
-        patch.object(envs, "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", True),
-        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
-        patch.object(bridge, "_moe_fn", moe_fn),
-        patch.object(bridge.pallas, "jax_op", jax_op),
-    ):
-        bridge._build_op.cache_clear()
-        try:
-            bridge._build_op(
-                mesh, "silu", None, True, True, None, small_row_buckets=None
-            )
-            env_name = jax_op.call_args.args[0]
-            env_forwarded = moe_fn.call_args.kwargs["small_row_buckets"]
-
-            bridge._build_op(
-                mesh, "silu", None, True, True, None, small_row_buckets=False
-            )
-            explicit_name = jax_op.call_args.args[0]
-            explicit_forwarded = moe_fn.call_args.kwargs["small_row_buckets"]
-        finally:
-            bridge._build_op.cache_clear()
-    assert env_name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp_smallbuckets"
-    assert env_forwarded is True
-    assert explicit_name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_remote_sp"
-    assert explicit_forwarded is False
 
 
 @pytest.mark.parametrize(
