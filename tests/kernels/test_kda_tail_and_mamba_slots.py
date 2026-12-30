@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for KDA padded-tail clearing and deterministic Mamba slot freeing."""
 
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -40,8 +41,9 @@ def _bf16(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0):
 @pytest.mark.parametrize("num_spec_tokens", [0, 3], ids=["plain", "spec3"])
 def test_fused_core_zeros_uninitialized_padded_tail_rows(monkeypatch, num_spec_tokens):
     """Padded bucket rows `[query_start_loc[-1], num_tokens)` left uninitialized
-    by `fused_conv1d_gdn` (e.g. NaN / Inf recycled HBM bytes) must be zeroed
-    before `_gated_output_norm`."""
+    by `fused_conv1d_gdn` (e.g. NaN / Inf recycled HBM bytes) must come out of
+    the output norm as zeros. With more tokens than requests the op runs the
+    Pallas norm (`gdn_output_norm.gated_output_norm`), in interpret mode here."""
     h, d = NUM_HEADS, HEAD_DIM
     rng = np.random.default_rng(17)
     real_tokens, padded_tokens = 5, 8
@@ -54,6 +56,10 @@ def test_fused_core_zeros_uninitialized_padded_tail_rows(monkeypatch, num_spec_t
 
     monkeypatch.setattr(
         kda_attention_op.gdn_wrapper, "fused_conv1d_gdn", _fake_fused_conv1d_gdn
+    )
+    norm_pl = kda_attention_op.gdn_output_norm.pl
+    monkeypatch.setattr(
+        norm_pl, "pallas_call", functools.partial(norm_pl.pallas_call, interpret=True)
     )
     core = _build_fused_core(LOWER_BOUND, EPS, num_spec_tokens=num_spec_tokens)
 

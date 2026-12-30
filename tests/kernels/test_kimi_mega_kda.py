@@ -64,6 +64,11 @@ def test_fused_kda_segment_dispatch(
     monkeypatch.setattr(
         kda_attention_op, "_gated_output_norm", lambda output, *args: output
     )
+    monkeypatch.setattr(
+        kda_attention_op.gdn_output_norm,
+        "gated_output_norm",
+        lambda output, *args: output,
+    )
     core = kda_attention_op._build_fused_core(-5.0, 1e-6, spec_tokens)
     with jax.disable_jit():
         out, conv, recurrent = core(

@@ -35,6 +35,7 @@ from vllm_torchtpu.gdn_pool_layout import (
 )
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.kernels.gdn.v3 import config as gdn_config
+from vllm_torchtpu.kernels.gdn.v3 import output_norm as gdn_output_norm
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_wrapper
 from vllm_torchtpu.layers.core.causal_conv1d import ragged_causal_conv1d
 from vllm_torchtpu.logger import init_logger
@@ -169,8 +170,9 @@ def _build_fused_core(
     invokes its batched and per-sequence programs separately so empty verify
     windows and empty prefill segments do not touch state.
 
-    Only `_gated_output_norm` stays outside, since the fused kernel has no
-    notion of the output gate.
+    Only the gated output norm stays outside, since the fused kernel has no
+    notion of the output gate: `_gated_output_norm` in one-token-per-request
+    programs, `gdn_output_norm.gated_output_norm` in larger ones.
 
     With `paged_state_shape` (the recurrent state's `(H, D, V)`) and
     `paged_state_dtypes` (conv, recurrent), the two state operands are uint32
@@ -206,7 +208,7 @@ def _build_fused_core(
             abi_state = jax.ShapeDtypeStruct((0, *paged_state_shape), jnp.float32)
             conv_dtype, recurrent_dtype = paged_state_dtypes
             state_dtypes = dict(conv_dtype=conv_dtype, recurrent_dtype=recurrent_dtype)
-        num_tokens, _, num_heads, head_dim, head_v_dim = _check_kda_abi(
+        num_tokens, num_sequences, num_heads, head_dim, head_v_dim = _check_kda_abi(
             mixed_qkv,
             raw_gate,
             beta,
@@ -301,13 +303,21 @@ def _build_fused_core(
             (new_conv_state, new_pool), out = run_kernel(conv_state, recurrent_state)
 
         # `fused_conv1d_gdn` allocates an uninitialized HBM output buffer and
-        # only writes `[0, total_tokens)`. Clear padded tail rows before the
-        # fp32 output norm so recycled high-exponent / NaN HBM bytes cannot
-        # overflow `output * output` or propagate into downstream MXU ops.
-        valid_row = jnp.arange(num_tokens) < total_tokens
-        out = jnp.where(valid_row[:, None], out, 0)
-        safe_gate = jnp.where(valid_row[:, None], output_gate, 0)
+        # only writes `[0, total_tokens)`. Both norms clear padded tail rows
+        # first so recycled high-exponent / NaN HBM bytes cannot overflow
+        # `output * output` or propagate into downstream MXU ops.
         output = out.reshape(num_tokens, num_heads, head_v_dim)
+        if num_tokens > num_sequences:
+            # Programs with more token rows than state slots (prefill buckets,
+            # verify windows): one Pallas pass. In one-token-per-request
+            # programs XLA's fusions cost less than a kernel launch.
+            output = gdn_output_norm.gated_output_norm(
+                output, output_gate, norm_weight, eps, total_tokens
+            )
+            return output, new_conv_state, new_pool
+        valid_row = jnp.arange(num_tokens) < total_tokens
+        output = jnp.where(valid_row[:, None, None], output, 0)
+        safe_gate = jnp.where(valid_row[:, None], output_gate, 0)
         output = _gated_output_norm(
             output, safe_gate, norm_weight, eps, mixed_qkv.dtype
         )
