@@ -22,9 +22,19 @@ that hold its heads. Three arms on 8 chips (a TPU v6e-8), bf16:
 * `separate` -- `mla_gated_output`, then the two-shot `all_reduce_shard`.
 * `xla`      -- `mla_gated_output`, then `lax.psum`.
 
+For longer steps under sequence parallelism, three more arms end in a
+reduce-scatter instead:
+
+* `fused`    -- `mla_gated_output_reduce_scatter_shard`: the output computed
+  in the ring's kernel, each ring step's rows while the previous step's sums
+  cross the links.
+* `separate` -- `mla_gated_output`, then `reduce_scatter_ring_shard`.
+* `xla`      -- `mla_gated_output`, then `lax.psum_scatter`.
+
 The defaults are Hy4-Flash's (hidden 3,072, latent 512, value head 256) at
 TP=8: 8 heads a chip in its sliding-window layers and 4 in its DSA layers,
-at a decode step's 16 tokens and at 128, the most the two-shot reduces.
+at a decode step's 16 tokens and at 128, the most the two-shot reduces, and
+the reduce-scatter at 1,024 and 2,048 tokens.
 Each arm runs in a loop inside one `shard_map` program; the time per call is
 the difference of two loop lengths, so the launch cost cancels. The script
 checks that `fused` and `separate` agree bit for bit before timing.
@@ -123,6 +133,19 @@ def main() -> None:
         default=["16x8", "16x4", "128x8"],
         help="TOKENSxHEADS (heads a chip)",
     )
+    parser.add_argument(
+        "--scatter-cases",
+        nargs="+",
+        default=["1024x8", "1024x4", "2048x8"],
+        help="TOKENSxHEADS for the reduce-scatter arms",
+    )
+    parser.add_argument(
+        "--ring",
+        nargs=N,
+        type=int,
+        default=[0, 2, 4, 6, 7, 5, 3, 1],
+        help="the chips in link order (default: a TPU v6e-8's 2 x 4 grid)",
+    )
     parser.add_argument("--lengths", nargs=2, type=int, default=[100, 300])
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--out", default=None, help="write the results as JSON")
@@ -164,6 +187,47 @@ def main() -> None:
             f"{tokens:4d} tokens x {heads} heads: fused {row['fused_us']:7.2f} us, "
             f"separate {row['separate_us']:7.2f} us, xla {row['xla_us']:7.2f} us "
             f"(fused == separate, bit for bit)"
+        )
+    ring = dict(axis_name="x", num_devices=N, ring=tuple(args.ring))
+
+    def separate_scatter(*a):
+        out = gated_output.mla_gated_output(*a)
+        return all_reduce.reduce_scatter_ring_shard(out, collective_id=0, **ring)
+
+    def xla_scatter(*a):
+        out = gated_output.mla_gated_output(*a)
+        return jax.lax.psum_scatter(out, "x", scatter_dimension=0, tiled=True)
+
+    scatter_arms = (
+        (
+            "fused",
+            functools.partial(
+                gated_output.mla_gated_output_reduce_scatter_shard,
+                collective_id=1,
+                **ring,
+            ),
+        ),
+        ("separate", separate_scatter),
+        ("xla", xla_scatter),
+    )
+    for case in args.scatter_cases:
+        tokens, heads = (int(v) for v in case.split("x"))
+        stack = stacked_args(tokens, heads, seed=tokens * heads)
+        got = [
+            np.asarray(mapped(mesh, fn)(*stack), np.float32)
+            for _, fn in scatter_arms[:2]
+        ]
+        np.testing.assert_array_equal(got[0], got[1])
+        row = {"tokens": tokens, "heads": heads, "collective": "reduce-scatter"}
+        for name, fn in scatter_arms:
+            row[f"{name}_us"] = round(
+                per_call_us(mesh, fn, stack, tuple(args.lengths), args.reps), 2
+            )
+        results.append(row)
+        print(
+            f"{tokens:4d} tokens x {heads} heads, reduce-scatter: fused "
+            f"{row['fused_us']:7.2f} us, separate {row['separate_us']:7.2f} us, "
+            f"xla {row['xla_us']:7.2f} us (fused == separate, bit for bit)"
         )
     if args.out:
         with open(args.out, "w") as f:

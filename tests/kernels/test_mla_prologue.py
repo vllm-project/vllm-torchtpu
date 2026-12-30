@@ -27,9 +27,8 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_device
 from vllm_torchtpu.kernels.mla import prologue
-
-pytestmark = pytest.mark.tpu_test
 
 HIDDEN, Q_LORA, LATENT, NOPE, ROPE = 3072, 1024, 512, 192, 64
 EPS = 1e-6
@@ -106,6 +105,16 @@ def _reference(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_
     )
 
 
+def _weight_bytes(heads: int) -> int:
+    return 2 * (
+        (LATENT + ROPE) * HIDDEN
+        + Q_LORA * HIDDEN
+        + heads * (NOPE + ROPE) * Q_LORA
+        + heads * NOPE * LATENT
+    )
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "num_tokens, heads, block_tokens",
     [
@@ -113,13 +122,18 @@ def _reference(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_
         (16, 4, 512),  # decode, DSA layer heads
         (600, 4, 512),  # a partial last token block
         (1024, 8, 512),  # two whole token blocks
-        # Every head on each rank (Hy4-Flash's `dsa_kv_shards`), in the smaller
-        # blocks that fit VMEM next to the 32 heads' weights.
-        (1024, 32, 128),
+        # Every head on each rank: on a v6e the default block halves to the
+        # 128 tokens that fit VMEM next to the 32 heads' weights. A v7x's
+        # VMEM can't hold those weights.
+        (1024, 32, 512),
     ],
 )
 def test_mla_prologue_matches_unfused_math(num_tokens, heads, block_tokens):
     args, entries = _inputs(num_tokens, heads)
+    if _weight_bytes(heads) > pltpu.get_tpu_info().vmem_capacity_bytes // 4:
+        with pytest.raises(NotImplementedError, match="keeps its weights in VMEM"):
+            prologue.mla_prologue(*args, eps=EPS, block_tokens=block_tokens)
+        return
     got = prologue.mla_prologue(*args, eps=EPS, block_tokens=block_tokens)
     want = _reference(*entries)
     names = ("q_c", "ql_nope", "q_pe", "kv_c", "k_pe")
@@ -133,6 +147,7 @@ def test_mla_prologue_matches_unfused_math(num_tokens, heads, block_tokens):
         assert np.mean(a == b) > 0.3, f"{name}: too few bit-exact values"
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("num_tokens, heads", [(16, 8), (600, 4)])
 def test_mla_prologue_pads_q_pe_with_zeros(num_tokens, heads):
     args, _ = _inputs(num_tokens, heads)
@@ -149,6 +164,7 @@ def test_mla_prologue_pads_q_pe_with_zeros(num_tokens, heads):
         )
 
 
+@pytest.mark.tpu_test
 def test_mla_prologue_takes_the_stacks_as_they_are():
     """The stacks of RoPE frequencies and norm weights, and the indices,
     reach the Mosaic call as they are: no XLA op slices the layer's entries
@@ -160,6 +176,7 @@ def test_mla_prologue_takes_the_stacks_as_they_are():
         assert f"%arg{arg}" in operands.split(", "), (arg, operands)
 
 
+@pytest.mark.tpu_test
 def test_mla_prologue_estimates_its_matmuls_and_rotations():
     heads = 8
     args, _ = _inputs(16, heads)
@@ -184,3 +201,43 @@ def test_mla_prologue_estimates_its_matmuls_and_rotations():
         + 4 * (3 + 16 + ROPE // 2 * LAYERS)
         + 2 * tile * (Q_LORA + LATENT)
     )
+
+
+def _block(heads: int, vmem_mib: int, block_tokens: int = 512) -> int | None:
+    return prologue.prologue_block(
+        hidden=HIDDEN,
+        q_lora=Q_LORA,
+        heads=heads,
+        nope=NOPE,
+        latent=LATENT,
+        rope_dim=ROPE,
+        q_pe_lanes=128,
+        weight_bytes=_weight_bytes(heads),
+        block_tokens=block_tokens,
+        num_tokens=2048,
+        vmem_capacity=vmem_mib * 2**20,
+    )
+
+
+def test_mla_prologue_halves_its_block_until_it_fits():
+    """Hy4-Flash's 8 heads keep 512-token blocks on a v6e (128 MiB) and
+    take 256 on a v7x (64 MiB); 32 heads take 128 on a v6e."""
+    assert _block(8, 128) == 512
+    assert _block(8, 64) == 256
+    assert _block(32, 128) == 128
+    # 31.4 MiB of weights and 8 tokens over half of 64 MiB.
+    assert _block(32, 64) is None
+
+
+def test_mla_prologue_rejects_weights_over_a_quarter_of_vmem():
+    """36 heads' weights take 34.1 MiB, over a quarter of a v6e's VMEM."""
+    args, _ = _inputs(8, 4)
+    heads = 36
+    shapes = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args]
+    shapes[7] = jax.ShapeDtypeStruct((heads * (NOPE + ROPE), Q_LORA), jnp.bfloat16)
+    shapes[8] = jax.ShapeDtypeStruct((heads, NOPE, LATENT), jnp.bfloat16)
+    with (
+        v6e_device(),
+        pytest.raises(NotImplementedError, match="keeps its weights in VMEM"),
+    ):
+        jax.eval_shape(lambda *a: prologue.mla_prologue(*a, eps=EPS), *shapes)
