@@ -664,6 +664,7 @@ def stage_block_table_uploads(
             functools.partial(stage_h2d_upload, runner),
         )
     verify = staged_dev is not None and envs.TPU_VERIFY_INCREMENTAL_BLOCK_TABLE
+    warm_delta = False
 
     if staged_dev is None and is_dummy and not verify:
         # An idle EP-DP rank runs a dummy forward every step its peers decode;
@@ -706,8 +707,7 @@ def stage_block_table_uploads(
             staged_dev = stage_h2d_upload(runner, flat)
             if is_dummy:
                 runner._dummy_block_table_dev[offset] = staged_dev
-            if stager is not None and is_dummy:
-                stager.warm(staged_dev)
+                warm_delta = stager is not None
             elif stager is not None and delta_key is not None:
                 stager.record_full(
                     delta_key,
@@ -752,6 +752,10 @@ def stage_block_table_uploads(
         if reuse:
             assert stager is not None and delta_key is not None
             stager.keep_products(delta_key, staged_dev, geom, products)
+    if warm_delta:
+        assert stager is not None
+        # The tables a live walk's delta goes to (`try_stage`).
+        stager.warm(*((staged_dev,) if mamba_geom else products))
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
