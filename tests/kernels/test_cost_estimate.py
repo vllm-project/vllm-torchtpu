@@ -37,6 +37,8 @@ def test_nbytes_counts_each_operand_once_and_none_as_zero():
 def test_nbytes_counts_packed_types_at_their_bit_width():
     assert nbytes(jax.ShapeDtypeStruct((128,), jnp.int4)) == 64
     assert nbytes(jax.ShapeDtypeStruct((8, 128), jnp.float4_e2m1fn)) == 512
+    # An odd count of 4-bit elements fills part of its last byte.
+    assert nbytes(jax.ShapeDtypeStruct((3,), jnp.int4)) == 2
 
 
 @pytest.mark.parametrize(

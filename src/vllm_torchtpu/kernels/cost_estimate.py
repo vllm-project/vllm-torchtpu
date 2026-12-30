@@ -32,9 +32,10 @@ from jax.experimental import pallas as pl
 
 def nbytes(*arrays: jax.Array | jax.ShapeDtypeStruct | None) -> int:
     """Bytes of the arrays' elements; None counts zero. Sub-byte types
-    count their packed size (an int4 element is half a byte)."""
+    count their packed size (an int4 element is half a byte), rounded up to
+    whole bytes."""
     return sum(
-        math.prod(a.shape) * jax.dtypes.itemsize_bits(a.dtype) // 8
+        (math.prod(a.shape) * jax.dtypes.itemsize_bits(a.dtype) + 7) // 8
         for a in arrays
         if a is not None
     )

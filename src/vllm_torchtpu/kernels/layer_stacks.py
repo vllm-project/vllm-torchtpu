@@ -58,7 +58,8 @@ def row_spec(stack: jax.Array, index: Callable[..., jax.Array]) -> pl.BlockSpec:
 
 def row_block_bytes(stack: jax.Array) -> int:
     """Bytes of the block `row_spec` fetches, for a kernel's cost estimate."""
-    return _block_rows(stack) * stack.shape[1] * jnp.dtype(stack.dtype).itemsize
+    bits = _block_rows(stack) * stack.shape[1] * jax.dtypes.itemsize_bits(stack.dtype)
+    return bits // 8
 
 
 def pick_row(block: jax.Array, index: jax.Array) -> jax.Array:
