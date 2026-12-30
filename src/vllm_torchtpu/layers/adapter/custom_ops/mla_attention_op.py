@@ -1201,6 +1201,21 @@ class VllmTPUMLAAttention(MLAAttention):
         )
         self._tq_weights_rotated = True
 
+    def _maybe_fold_tq_hadamard(self, prev_w_uk: Parameter | None) -> None:
+        """Fold H_512 into freshly extracted W_UK_T/W_UV; idempotent on re-entry."""
+        if getattr(self, "W_UK_T", None) is not prev_w_uk:
+            self._tq_weights_rotated = False
+        if (
+            not getattr(self, "_tq_weights_rotated", False)
+            and (
+                self.use_sparse
+                or self.indexer is not None
+                or self.topk_indices_buffer is not None
+            )
+            and PallasMLAttentionBackendImpl._is_turboquant(self)
+        ):
+            self._fold_tq_hadamard()
+
     def process_weights_after_loading(self) -> None:
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
@@ -1228,18 +1243,7 @@ class VllmTPUMLAAttention(MLAAttention):
                 assert kv_b_weight is not None
                 self.kv_b_proj.weight = kv_b_weight
 
-        if getattr(self, "W_UK_T", None) is not prev_w_uk:
-            self._tq_weights_rotated = False
-        if (
-            not getattr(self, "_tq_weights_rotated", False)
-            and (
-                self.use_sparse
-                or self.indexer is not None
-                or self.topk_indices_buffer is not None
-            )
-            and PallasMLAttentionBackendImpl._is_turboquant(self)
-        ):
-            self._fold_tq_hadamard()
+        self._maybe_fold_tq_hadamard(prev_w_uk)
 
         device = torch.device("tpu")
 

@@ -435,20 +435,43 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
     assert not _is_deepseek_v32_indexer_spec(tq_spec)
     assert _is_deepseek_v32_indexer_spec(ctrl_spec)
 
-    # Verify _fold_tq_hadamard preserves (q @ W_UK_T) @ H and (o @ H) @ W_UV.
+    # Verify _fold_tq_hadamard preserves (q @ W_UK_T) @ H and (o @ H) @ W_UV,
+    # and _maybe_fold_tq_hadamard is idempotent on re-entry when W_UK_T is reused.
     mla = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
     torch.nn.Module.__init__(mla)
+    mla.use_sparse = True
+    mla.indexer = None
+    mla.topk_indices_buffer = None
+    mla.kv_cache_dtype = "turboquant_4bit_nc"
     gen = torch.Generator().manual_seed(0)
     w_uk = torch.randn(2, 16, 512, generator=gen, dtype=torch.float32)
     w_uv = torch.randn(2, 512, 16, generator=gen, dtype=torch.float32)
     mla.W_UK_T = Parameter(w_uk.clone(), requires_grad=False)
     mla.W_UV = Parameter(w_uv.clone(), requires_grad=False)
     mla._tq_weights_rotated = False
-    mla._fold_tq_hadamard()
-    assert mla._tq_weights_rotated is True
     h = torch.from_numpy(tq.make_mla_latent_tables().hadamard)
+    # 1. Fresh W_UK_T rotates once.
+    mla._maybe_fold_tq_hadamard(prev_w_uk=None)
+    assert mla._tq_weights_rotated is True
     torch.testing.assert_close(mla.W_UK_T.data, w_uk @ h, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(mla.W_UV.data, h @ w_uv, atol=1e-4, rtol=1e-4)
+    # 2. Re-entry with same W_UK_T leaves weights unchanged (no H @ H undo).
+    rotated_uk = mla.W_UK_T.data.clone()
+    rotated_uv = mla.W_UV.data.clone()
+    mla._maybe_fold_tq_hadamard(prev_w_uk=mla.W_UK_T)
+    assert mla._tq_weights_rotated is True
+    torch.testing.assert_close(mla.W_UK_T.data, rotated_uk)
+    torch.testing.assert_close(mla.W_UV.data, rotated_uv)
+    # 3. Freshly reassigned W_UK_T/W_UV gets rotated once.
+    prev_ref = mla.W_UK_T
+    w_uk2 = torch.randn(2, 16, 512, generator=gen, dtype=torch.float32)
+    w_uv2 = torch.randn(2, 512, 16, generator=gen, dtype=torch.float32)
+    mla.W_UK_T = Parameter(w_uk2.clone(), requires_grad=False)
+    mla.W_UV = Parameter(w_uv2.clone(), requires_grad=False)
+    mla._maybe_fold_tq_hadamard(prev_w_uk=prev_ref)
+    assert mla._tq_weights_rotated is True
+    torch.testing.assert_close(mla.W_UK_T.data, w_uk2 @ h, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(mla.W_UV.data, h @ w_uv2, atol=1e-4, rtol=1e-4)
 
     # Verify sparse_mla_attention_dcp rejects TQ nope_spec (token_bytes != 512).
     with pytest.raises(NotImplementedError, match="TurboQuant"):
@@ -478,7 +501,6 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     from unittest.mock import MagicMock
 
     import torch
-    from vllm.config import ModelConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,
@@ -489,17 +511,29 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     model_dir = str(tmp_path)
 
     def _fake_model_config(self):
-        mc = MagicMock(spec=ModelConfig)
+        mc = MagicMock()
         mc.use_mla = True
         mc.is_hybrid = False
         mc.is_deepseek_mla = True
         mc.is_encoder_decoder = False
         mc.is_multimodal_model = False
         mc.is_attention_free = False
+        mc.is_pooling_model = False
+        mc.is_cross_encoder = False
+        mc.is_mm_prefix_lm = False
+        mc.uses_mrope = False
+        mc.runner_type = "generate"
+        mc.convert_type = "none"
+        mc.pooler_config = None
+        mc.multimodal_config = None
+        mc.encoder_config = None
         mc.enable_sleep_mode = False
         mc.disable_sliding_window = False
+        mc.disable_cascade_attn = False
         mc.enforce_eager = False
         mc.max_model_len = 8192
+        mc.max_logprobs = 20
+        mc.seed = 0
         mc.dtype = torch.bfloat16
         mc.quantization = None
         mc.model = model_dir
