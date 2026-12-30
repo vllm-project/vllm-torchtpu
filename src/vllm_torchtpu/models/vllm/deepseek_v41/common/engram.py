@@ -513,12 +513,17 @@ _FUSED_PREP_OP = None
 
 
 def _fused_prep_op():
-    """Torch op for ``engram_prep``: 10 arrays (the cache donated), 7 statics."""
+    """Torch op for ``engram_prep``: 10 arrays (the cache donated), 7 statics.
+
+    Called eagerly once per step, ahead of the encoder head, through
+    ``EagerJaxOp``.
+    """
     global _FUSED_PREP_OP
     if _FUSED_PREP_OP is None:
         from jax.sharding import PartitionSpec as P
         from torch_tpu._internal import pallas
 
+        from vllm_torchtpu.layers.adapter.custom_ops.eager_jax_op import EagerJaxOp
         from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
             get_pallas_op_mesh,
             get_vllm_model_wrapper_context,
@@ -595,7 +600,7 @@ def _fused_prep_op():
                 torch.empty_like(input_ids, dtype=torch.bool),
             )
         )
-        _FUSED_PREP_OP = op
+        _FUSED_PREP_OP = EagerJaxOp(op)
     return _FUSED_PREP_OP
 
 

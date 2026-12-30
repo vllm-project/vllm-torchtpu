@@ -75,13 +75,24 @@ def _inputs(device, requests, per_request, padding):
     return data
 
 
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("tiles", [True, False])
 @pytest.mark.parametrize("requests,per_request,padding", [(48, 6, 0), (5, 6, 7)])
 def test_fused_prep_matches_separate_calls(
-    device, monkeypatch, tiles, requests, per_request, padding
+    device, monkeypatch, tiles, requests, per_request, padding, deferred
 ):
     if device.type != "tpu":
         pytest.skip("the fused prep op runs on TPU")
+    if deferred:
+        # As served: the op's outputs and the slot-cache copy stay deferred
+        # until a later call consumes them.
+        from torch_tpu._internal import execution_mode
+
+        monkeypatch.setattr(
+            execution_mode,
+            "eager_mode",
+            execution_mode.EagerMode.DEFER_AND_FUSE,
+        )
     from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
@@ -132,5 +143,7 @@ def test_fused_prep_matches_separate_calls(
         )
         assert torch.equal(hashes.cpu(), ref.cpu())
         assert torch.equal(keep.cpu(), (~image_sentinel_mask(ids)).cpu())
-        assert torch.equal(fused._cache.cpu(), separate._cache.cpu())
         data["positions"] = positions + per_request
+    # Read only now, so the second call consumes the first call's slot-cache
+    # copy while it may still be pending.
+    assert torch.equal(fused._cache.cpu(), separate._cache.cpu())
