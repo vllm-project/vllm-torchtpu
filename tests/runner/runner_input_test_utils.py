@@ -93,6 +93,8 @@ def _make_runner(
     runner.model_adapter = None
     runner.lora_config = None
     runner.speculative_config = None
+    # `_init_speculative_decoding` sets it on every runner.
+    runner.drafter = None
     runner.reorder_batch_threshold = 1
     runner._pcp_enabled = pcp_size > 1
     runner._mtp_enabled = mtp_enabled
