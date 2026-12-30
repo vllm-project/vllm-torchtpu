@@ -955,26 +955,39 @@ def _attend_step(
         # A full block is one copy; a shorter request copies its rows one
         # by one (rows past its tokens stay stale and are masked).
         full = qlen_ref[req] == q_block
-        rows_in = [
-            (
-                j < qlen_ref[req],
-                pltpu.make_async_copy(
-                    q_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
-                    q_buf.at[dst, pl.ds(j, 1)],
-                    q_sem.at[dst],
-                ),
-            )
-            for j in range(q_block)
-        ]
+        rows_in = row_copies(
+            qlen_ref[req],
+            lambda j: pltpu.make_async_copy(
+                q_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
+                q_buf.at[dst, pl.ds(j, 1)],
+                q_sem.at[dst],
+            ),
+        )
         block_in = pltpu.make_async_copy(
             q_hbm.at[pl.ds(qstart_ref[req], q_block)], q_buf.at[dst], q_sem.at[dst]
         )
         return [(live, pages + [(full, block_in), (jnp.logical_not(full), rows_in)])]
 
+    def row_copies(num_rows, copy):
+        """A short request's row copies ``copy(j)``, j < ``num_rows``, as a
+        `run` node: a loop, so that the compiler branches around them
+        rather than predicating every row's copy into the step."""
+
+        def node(method):
+            def row(j, carry):
+                getattr(copy(j), method)()
+                return carry
+
+            jax.lax.fori_loop(0, num_rows, row, 0)
+
+        return node
+
     def run(tree, method):
         for todo, item in tree:
             if isinstance(item, list):
                 op = functools.partial(run, item, method)
+            elif callable(item):
+                op = functools.partial(item, method)
             else:
                 op = getattr(item, method)
             if todo is None:
@@ -1025,17 +1038,14 @@ def _attend_step(
         block_out = pltpu.make_async_copy(
             o_buf.at[src], o_hbm.at[pl.ds(qstart_ref[req], q_block)], o_sem.at[src]
         )
-        rows = [
-            (
-                j < qlen_ref[req],
-                pltpu.make_async_copy(
-                    o_buf.at[src, pl.ds(j, 1)],
-                    o_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
-                    o_sem.at[src],
-                ),
-            )
-            for j in range(q_block)
-        ]
+        rows = row_copies(
+            qlen_ref[req],
+            lambda j: pltpu.make_async_copy(
+                o_buf.at[src, pl.ds(j, 1)],
+                o_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
+                o_sem.at[src],
+            ),
+        )
         return [(valid, [(full, block_out), (jnp.logical_not(full), rows)])]
 
     @pl.when(g > 1)
