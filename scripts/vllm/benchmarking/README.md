@@ -573,18 +573,16 @@ nothing and exits `0`.
 
 ## Manual uBench Evaluation Workflow (`.github/workflows/ubench-eval.yml`)
 
-`.github/workflows/ubench-eval.yml` provides a standalone request-only entry
-point supporting both manual `workflow_dispatch` runs and PR `issue_comment`
-commands to request an out-of-band uBench evaluation run on TPU hardware. The
-workflow declares read-only `permissions: { contents: read }`, uses no secrets,
-sparse-checks out `.github/scripts` from the default branch (never PR code) with
+`.github/workflows/ubench-eval.yml` provides a standalone request-only
+`workflow_dispatch` entry point to request an out-of-band uBench evaluation run
+on TPU hardware. The workflow declares read-only
+`permissions: { contents: read }`, uses no secrets, sparse-checks out
+`.github/scripts` from the default branch (never PR code) with
 `persist-credentials: false`, validates the event payload with
 `python3 -I .github/scripts/ubench_eval_request.py`, writes a "Request Recorded"
 job summary, and exits within its 5-minute timeout.
 
-### Trigger modes and inputs
-
-#### Manual `workflow_dispatch`
+### Workflow inputs
 
 Submitted `nightly` and `main` dispatches are gated by
 `vars.UBENCH_EVAL_LIVE == 'true'`. Manual `ref_type=pr` dispatches are gated
@@ -596,66 +594,39 @@ separately by `vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`.
 | `ref_type` | choice | `nightly` (default), `main`, or `pr` |
 | `target_ref` | string | Valid `YYYYMMDD` date for `nightly`, 7 to 40 hex commit SHA for `main`, or `<pr_number>@<sha40>` (positive PR number and 40 lowercase hex chars) for `pr` |
 
-#### PR comment trigger (`issue_comment`, `types: [created]`)
-
-Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`. The workflow filters
-commenters by `author_association` (`OWNER`, `MEMBER`, or `COLLABORATOR`); this
-workflow gate is intentionally coarse so the workflow needs no API token or
-write permissions (`MEMBER` includes read-only org members and `COLLABORATOR`
-includes read-only collaborators), and the external uBench poller must enforce
-strict write-access and maintainer authorization before launching any run.
-
-Post a new pull-request comment whose entire trimmed body matches:
-
-```text
-/ubench <eval_id> <sha40>
-```
-
-Both `workflow_dispatch` and `issue_comment` share the same allowlist of
-`<eval_id>` values in `.github/scripts/ubench_eval_request.py`
-(`qwen3_5_35b_a3b_fp8_eval` today; repo-manifest eval IDs such as
-`qwen3.5-35b-fp8-tp4-ep` will be added once the manifest recipe lands after
-#5035). The workflow rejects bots, outside commenters (`author_association`
-outside `OWNER`/`MEMBER`/`COLLABORATOR`), non-PR issues, edited or deleted
-comments, comments with any surrounding text, Markdown quotes, HTML comments,
-code fences, or multiple lines, unallowlisted `<eval_id>` tokens, non-40-char
-lowercase SHAs, and re-runs (`run_attempt != 1`).
-
 ### Repository variables and external poller wire protocol
 
 The workflow stays inert until `vars.UBENCH_EVAL_LIVE` (submitted `nightly` and
-`main` dispatches), `vars.UBENCH_EVAL_PR_DISPATCH_LIVE` (manual `pr` dispatch),
-and/or `vars.UBENCH_EVAL_PR_COMMENTS_LIVE` (`issue_comment`) are set to `'true'`
-on `vllm-project/vllm-torchtpu`.
+`main` dispatches) and/or `vars.UBENCH_EVAL_PR_DISPATCH_LIVE` (manual `pr`
+dispatch) are set to `'true'` on `vllm-project/vllm-torchtpu`.
 
 An external outbound-only uBench polling service watches completed successful
-runs of `ubench-eval.yml` whose `head_branch` is `main` (runs from other
-branches are rejected fail-closed so branch copies cannot drop validation or
-alter `run-name`). It parses one of two `run-name` wire formats:
+`workflow_dispatch` runs of `ubench-eval.yml` whose `head_branch` is `main`
+(runs from other branches are rejected fail-closed so branch copies cannot drop
+validation or alter `run-name`). It parses the workflow's `run-name` wire
+format:
 
 ```text
 uBench Eval | config=<config_id> | ref_type=<main|nightly|pr> | target_ref=<target_ref>
-uBench Eval | pr=<pr_number> | comment=<comment_id>
 ```
 
 Each recorded request maps to the deterministic request ID
-`gh-run-<github.run_id>-<github.run_attempt>`. For `workflow_dispatch`, using
-`Re-run all jobs` in GitHub Actions increments `github.run_attempt` and creates
-a new request ID. For `issue_comment` triggers, re-runs are rejected
-(`run_attempt` must be `1`) so prior PR comments cannot be replayed; post a new
-comment to trigger another run.
+`gh-run-<github.run_id>-<github.run_attempt>`. Using `Re-run all jobs` in
+GitHub Actions increments `github.run_attempt` and creates a new request ID.
 
 For submitted `workflow_dispatch` runs, the external poller enforces an
 allowlist of ref types (`nightly` by default) and triggering logins, pins an
 immutable CI-built `@sha256` image digest, launches the allowlisted evaluation
 recipe in an isolated namespace, and records verdicts and results internally.
-PR triggers (`ref_type=pr` and `issue_comment`) remain disabled in both
-repository variables and poller config until the multi-party PR authorization
-gate (all required CI/CD checks green on the exact 40-char SHA, manual
-`APPROVED` review from an allowlisted reviewer or file owner distinct from the
-PR author, numeric actor ID allowlist, non-fork head SHA verification, unedited
-comment body check, and a separate CI-only immutable PR image repository) and
-sanitized GitHub Check Run publisher are implemented and enabled.
+PR triggers (`ref_type=pr`) remain disabled in both repository variables and
+poller config until the multi-party PR authorization gate (all required CI/CD
+checks green on the exact 40-char SHA, manual `APPROVED` review from an
+allowlisted reviewer or file owner distinct from the PR author, numeric actor
+ID allowlist, non-fork head SHA verification, and a separate CI-only immutable
+PR image repository) and sanitized GitHub Check Run publisher are implemented
+and enabled. PR comment triggers (`issue_comment`) will be added in a follow-up
+PR together with that poller gate so repository comments do not create skipped
+workflow runs before the PR lane launches.
 
 ### External runner contract for `run_eval_flow.sh`
 

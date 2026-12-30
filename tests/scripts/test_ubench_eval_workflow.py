@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -41,21 +42,14 @@ _ALLOWLISTED_EVAL_ID = "qwen3_5_35b_a3b_fp8_eval"
 _VALID_SHA40 = "d692d7ba3bd52ab0be809073392d2886c9010e29"
 _OTHER_SHA40 = "61fafa7d90ce8383854f16c5b4ca84f61395b160"
 
-_EXPECTED_RUN_NAME_EXPRESSION = (
-    "${{ github.event_name == 'issue_comment' && "
-    "format('uBench Eval | pr={0} | comment={1}', "
-    "github.event.issue.number, github.event.comment.id) || "
-    "format('uBench Eval | config={0} | ref_type={1} | target_ref={2}', "
-    "inputs.config_id, inputs.ref_type, inputs.target_ref) }}"
+_EXPECTED_RUN_NAME = (
+    "uBench Eval | config=${{ inputs.config_id }} "
+    "| ref_type=${{ inputs.ref_type }} | target_ref=${{ inputs.target_ref }}"
 )
 _DISPATCH_RUN_NAME_WIRE_PATTERN = re.compile(
     r"^uBench Eval \| config=(?P<config_id>[A-Za-z0-9_.-]+) "
     r"\| ref_type=(?P<ref_type>main|nightly|pr) "
     r"\| target_ref=(?P<target_ref>[A-Za-z0-9@]+)$"
-)
-_COMMENT_RUN_NAME_WIRE_PATTERN = re.compile(
-    r"^uBench Eval \| pr=(?P<pr_number>[1-9][0-9]*) "
-    r"\| comment=(?P<comment_id>[1-9][0-9]*)$"
 )
 _GITHUB_ENV_KEYS = (
     "GITHUB_EVENT_NAME",
@@ -82,51 +76,6 @@ def _make_dispatch_payload(
             "target_ref": target_ref,
         },
         "ref": "refs/heads/main",
-        "repository": {"full_name": "vllm-project/vllm-torchtpu"},
-    }
-
-
-def _make_issue_comment_payload(
-    body: object = f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}",
-    *,
-    action: object = "created",
-    pr_number: object = 5035,
-    pull_request: object = None,
-    include_pull_request: bool = True,
-    comment_id: object = 2987654321,
-    author_association: object = "COLLABORATOR",
-    comment_user_type: object = "User",
-    comment_user_id: object = 257918665,
-    sender_type: object = "User",
-    sender_id: object = 257918665,
-) -> dict[str, Any]:
-    issue: dict[str, Any] = {"number": pr_number}
-    if include_pull_request:
-        issue["pull_request"] = (
-            pull_request
-            if pull_request is not None
-            else {
-                "url": "https://api.github.com/repos/vllm-project/vllm-torchtpu/pulls/5035"
-            }
-        )
-    return {
-        "action": action,
-        "issue": issue,
-        "comment": {
-            "id": comment_id,
-            "body": body,
-            "author_association": author_association,
-            "user": {
-                "id": comment_user_id,
-                "login": "reviewer",
-                "type": comment_user_type,
-            },
-        },
-        "sender": {
-            "id": sender_id,
-            "login": "reviewer",
-            "type": sender_type,
-        },
         "repository": {"full_name": "vllm-project/vllm-torchtpu"},
     }
 
@@ -167,6 +116,9 @@ def _run_script_subprocess(
     *,
     event_name: str,
     payload: object,
+    script_path: pathlib.Path = _SCRIPT_PATH,
+    isolated: bool = True,
+    pythonpath: pathlib.Path | None = None,
     run_id: str = "19482710421",
     run_attempt: str = "1",
     step_summary: pathlib.Path | None = None,
@@ -181,10 +133,13 @@ def _run_script_subprocess(
         "GITHUB_RUN_ID": run_id,
         "GITHUB_RUN_ATTEMPT": run_attempt,
     }
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(pythonpath)
     if step_summary is not None:
         env["GITHUB_STEP_SUMMARY"] = str(step_summary)
+    argv = [sys.executable, *(["-I"] if isolated else []), str(script_path)]
     return subprocess.run(
-        [sys.executable, "-I", str(_SCRIPT_PATH)],
+        argv,
         cwd=cwd or tmp_path,
         env=env,
         capture_output=True,
@@ -199,8 +154,7 @@ def test_ubench_eval_workflow_security_contract() -> None:
 
     # PyYAML 1.1 parses bare `on:` as boolean True.
     triggers = workflow.get("on", workflow.get(True))
-    assert set(triggers) == {"issue_comment", "workflow_dispatch"}
-    assert triggers["issue_comment"] == {"types": ["created"]}
+    assert set(triggers) == {"workflow_dispatch"}
 
     inputs = triggers["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"config_id", "ref_type", "target_ref"}
@@ -221,9 +175,11 @@ def test_ubench_eval_workflow_security_contract() -> None:
     concurrency = workflow["concurrency"]
     assert concurrency["cancel-in-progress"] is False
     assert "\n" not in concurrency["group"]
-    assert "ubench-eval-comment-{0}" in concurrency["group"]
-    assert "github.event.comment.id" in concurrency["group"]
-    assert "ubench-eval-{0}-{1}-{2}" in concurrency["group"]
+    expected_group = (
+        "ubench-eval-${{ inputs.config_id }}"
+        "-${{ inputs.ref_type }}-${{ inputs.target_ref }}"
+    )
+    assert concurrency["group"] == expected_group
 
     job = workflow["jobs"]["ubench-eval"]
     assert job["name"] == "Record uBench Eval Request"
@@ -234,11 +190,6 @@ def test_ubench_eval_workflow_security_contract() -> None:
     assert "vars.UBENCH_EVAL_LIVE == 'true'" in job_if
     assert "inputs.ref_type == 'pr'" in job_if
     assert "vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'" in job_if
-    assert "vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'" in job_if
-    assert "github.event.issue.pull_request != null" in job_if
-    assert "github.event.sender.type != 'Bot'" in job_if
-    assert "github.event.comment.author_association" in job_if
-    assert "contains(github.event.comment.body, '/ubench')" in job_if
 
     # Sparse checkout of default-branch `.github/scripts` only, then isolated
     # Python execution with zero expression interpolation or env forwarding.
@@ -263,26 +214,9 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
     workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
     run_name = workflow["run-name"]
     assert "\n" not in run_name
-    assert run_name == _EXPECTED_RUN_NAME_EXPRESSION
-    assert "comment.body" not in run_name
-    assert "comment.user" not in run_name
-    assert "issue.title" not in run_name
+    assert run_name == _EXPECTED_RUN_NAME
 
-    # Verify issue_comment title branch emits pure integer identifiers.
-    comment_template = "uBench Eval | pr={0} | comment={1}"
-    assert comment_template in run_name
-    rendered_comment = comment_template.format(5035, 2987654321)
-    comment_match = _COMMENT_RUN_NAME_WIRE_PATTERN.match(rendered_comment)
-    assert comment_match is not None
-    assert comment_match.groupdict() == {
-        "pr_number": "5035",
-        "comment_id": "2987654321",
-    }
-
-    # Verify workflow_dispatch title branch preserves legacy main/nightly
-    # format and encodes both PR number and SHA40 for ref_type=pr.
     dispatch_template = "uBench Eval | config={0} | ref_type={1} | target_ref={2}"
-    assert dispatch_template in run_name
     for config_id, ref_type, target_ref in (
         (_ALLOWLISTED_EVAL_ID, "main", "61fafa7"),
         (_ALLOWLISTED_EVAL_ID, "main", _OTHER_SHA40),
@@ -349,116 +283,6 @@ def test_ubench_eval_workflow_dispatch_validation(
     assert rc == expected_rc, stderr
 
 
-@pytest.mark.parametrize(
-    ("body", "expected_rc"),
-    [
-        # Exact trimmed single-line command forms.
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 0),
-        (f"  /ubench\t{_ALLOWLISTED_EVAL_ID}   {_VALID_SHA40}  \r\n", 0),
-        (f"\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n", 0),
-        # Surrounding prose, HTML comments, quotes, fences, or multiple lines.
-        ("Can someone run /ubench on this PR?", 1),
-        (f"Running eval:\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        (f"<!--\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n-->", 1),
-        (f"<!-- /ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40} -->", 1),
-        (f"> quoted\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        (f"> /ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        (f"```\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n```", 1),
-        (f"~~~\n/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n~~~", 1),
-        (f"> quoted\u2028/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        (
-            f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\n"
-            f"/ubench {_ALLOWLISTED_EVAL_ID} {_OTHER_SHA40}",
-            1,
-        ),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}\nThanks!", 1),
-        # Wrong command casing, arity, or non-ASCII whitespace.
-        (f"/UBENCH {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        ("/ubench", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID}", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40} extra", 1),
-        (f"/ubench\u00a0{_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}", 1),
-        # Unallowlisted or malformed eval_id values.
-        (f"/ubench totally-made-up {_VALID_SHA40}", 1),
-        (f"/ubench qwen3.5-35b-fp8-tp4-ep {_VALID_SHA40}", 1),
-        (f"/ubench $(id) {_VALID_SHA40}", 1),
-        (f"/ubench `id` {_VALID_SHA40}", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID};id {_VALID_SHA40}", 1),
-        # Invalid SHA40 values.
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} 61fafa7", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40[:-1]}", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40}a", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40.upper()}", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {'g' * 40}", 1),
-        (f"/ubench {_ALLOWLISTED_EVAL_ID} {_VALID_SHA40};id", 1),
-    ],
-)
-def test_ubench_eval_workflow_issue_comment_body_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-    body: str,
-    expected_rc: int,
-) -> None:
-    rc, _stdout, stderr = _run_main(
-        monkeypatch,
-        capsys,
-        tmp_path,
-        event_name="issue_comment",
-        payload=_make_issue_comment_payload(body=body),
-        run_attempt="1",
-    )
-    assert rc == expected_rc, stderr
-    assert "Traceback" not in stderr
-
-
-@pytest.mark.parametrize(
-    ("payload_kwargs", "run_attempt", "expected_error"),
-    [
-        ({"include_pull_request": False}, "1", "only supported on pull requests"),
-        ({"pull_request": "not-a-dict"}, "1", "only supported on pull requests"),
-        ({"comment_user_type": "Bot"}, "1", "non-bot GitHub User"),
-        ({"comment_user_type": "Organization"}, "1", "non-bot GitHub User"),
-        ({"comment_user_id": 0}, "1", "non-bot GitHub User"),
-        ({"sender_type": "Bot"}, "1", "Event sender must match"),
-        ({"sender_id": 999999999}, "1", "Event sender must match"),
-        ({"action": "edited"}, "1", "Only newly created PR comments"),
-        ({"action": "deleted"}, "1", "Only newly created PR comments"),
-        ({"pr_number": 0}, "1", "Invalid pull request number"),
-        ({"pr_number": -5}, "1", "Invalid pull request number"),
-        ({"pr_number": True}, "1", "Invalid pull request number"),
-        ({"pr_number": "5035"}, "1", "Invalid pull request number"),
-        ({"comment_id": 0}, "1", "Invalid comment id"),
-        ({"comment_id": -1}, "1", "Invalid comment id"),
-        ({"comment_id": True}, "1", "Invalid comment id"),
-        ({"author_association": "NONE"}, "1", "OWNER, MEMBER, or COLLABORATOR"),
-        ({"author_association": "CONTRIBUTOR"}, "1", "OWNER, MEMBER, or COLLABORATOR"),
-        ({"author_association": None}, "1", "OWNER, MEMBER, or COLLABORATOR"),
-        ({"body": None}, "1", "Comment body must be a string"),
-        ({}, "2", "run_attempt must be 1"),
-    ],
-)
-def test_ubench_eval_workflow_issue_comment_metadata_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-    payload_kwargs: dict[str, Any],
-    run_attempt: str,
-    expected_error: str,
-) -> None:
-    rc, _stdout, stderr = _run_main(
-        monkeypatch,
-        capsys,
-        tmp_path,
-        event_name="issue_comment",
-        payload=_make_issue_comment_payload(**payload_kwargs),
-        run_attempt=run_attempt,
-    )
-    assert rc == 1
-    assert expected_error in stderr
-    assert "Traceback" not in stderr
-
-
 @pytest.mark.parametrize("bad_run_id", ["", "0", "abc", "12a", "-1", "19482710421\n"])
 def test_ubench_eval_workflow_rejects_invalid_run_id(
     monkeypatch: pytest.MonkeyPatch,
@@ -502,15 +326,16 @@ def test_ubench_eval_workflow_rejects_unsupported_event_and_bad_payloads(
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
 ) -> None:
-    rc, _stdout, stderr = _run_main(
-        monkeypatch,
-        capsys,
-        tmp_path,
-        event_name="pull_request",
-        payload=_make_dispatch_payload(),
-    )
-    assert rc == 1
-    assert "Unsupported GitHub event." in stderr
+    for bad_event in ("pull_request", "issue_comment"):
+        rc, _stdout, stderr = _run_main(
+            monkeypatch,
+            capsys,
+            tmp_path,
+            event_name=bad_event,
+            payload=_make_dispatch_payload(),
+        )
+        assert rc == 1
+        assert "Unsupported GitHub event." in stderr
 
     rc, _stdout, stderr = _run_main(
         monkeypatch,
@@ -555,7 +380,7 @@ def test_ubench_eval_workflow_rejects_unsupported_event_and_bad_payloads(
     malformed_path.write_text("{not-json", encoding="utf-8")
     for key in _GITHUB_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(malformed_path))
     monkeypatch.setenv("GITHUB_RUN_ID", "19482710421")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
@@ -567,7 +392,7 @@ def test_ubench_eval_workflow_rejects_unsupported_event_and_bad_payloads(
     assert "Traceback" not in captured.err
 
 
-def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
+def test_ubench_eval_workflow_ignores_stdlib_shadowing_with_isolated_flag(
     tmp_path: pathlib.Path,
 ) -> None:
     calendar_dir = tmp_path / "calendar"
@@ -576,15 +401,36 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
         "raise RuntimeError('boom')", encoding="utf-8"
     )
     (tmp_path / "json.py").write_text("raise RuntimeError('boom')", encoding="utf-8")
+    copied_script = tmp_path / "ubench_eval_request.py"
+    shutil.copy2(_SCRIPT_PATH, copied_script)
 
+    valid_payload = _make_dispatch_payload(
+        config_id=_ALLOWLISTED_EVAL_ID,
+        ref_type="nightly",
+        target_ref="20261210",
+    )
+
+    # Without `-I`, the shadowing modules in `PYTHONPATH` / script dir trigger boom.
+    non_isolated = _run_script_subprocess(
+        tmp_path,
+        event_name="workflow_dispatch",
+        payload=valid_payload,
+        script_path=copied_script,
+        isolated=False,
+        pythonpath=tmp_path,
+        cwd=tmp_path,
+    )
+    assert non_isolated.returncode != 0
+    assert "boom" in non_isolated.stderr
+
+    # With `-I`, both script-directory and PYTHONPATH shadowing are ignored.
     valid_nightly = _run_script_subprocess(
         tmp_path,
         event_name="workflow_dispatch",
-        payload=_make_dispatch_payload(
-            config_id=_ALLOWLISTED_EVAL_ID,
-            ref_type="nightly",
-            target_ref="20261210",
-        ),
+        payload=valid_payload,
+        script_path=copied_script,
+        isolated=True,
+        pythonpath=tmp_path,
         cwd=tmp_path,
     )
     assert valid_nightly.returncode == 0, valid_nightly.stderr
@@ -600,19 +446,14 @@ def test_ubench_eval_workflow_ignores_cwd_stdlib_shadowing(
             ref_type="nightly",
             target_ref="20260230",
         ),
+        script_path=copied_script,
+        isolated=True,
+        pythonpath=tmp_path,
         cwd=tmp_path,
     )
     assert invalid_nightly.returncode == 1
     assert "must be a valid YYYYMMDD calendar date" in invalid_nightly.stderr
     assert "Traceback" not in invalid_nightly.stderr
-
-    valid_comment = _run_script_subprocess(
-        tmp_path,
-        event_name="issue_comment",
-        payload=_make_issue_comment_payload(),
-        cwd=tmp_path,
-    )
-    assert valid_comment.returncode == 0, valid_comment.stderr
 
 
 def test_ubench_eval_workflow_writes_safe_dispatch_summary(
@@ -675,63 +516,3 @@ def test_ubench_eval_workflow_writes_safe_dispatch_summary(
             check=False,
         )
         assert internal_check.returncode == 0, internal_check.stdout
-
-
-def test_ubench_eval_workflow_issue_comment_summary_never_echoes_untrusted_text(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    step_summary = tmp_path / "comment_summary.md"
-    rc, stdout, stderr = _run_main(
-        monkeypatch,
-        capsys,
-        tmp_path,
-        event_name="issue_comment",
-        payload=_make_issue_comment_payload(),
-        run_attempt="1",
-        step_summary=step_summary,
-    )
-    assert rc == 0, stderr
-    written = step_summary.read_text(encoding="utf-8")
-    assert "## uBench Eval Request Recorded" in written
-    assert "| Request ID | `gh-run-19482710421-1` |" in written
-    assert "| Event | `issue_comment` |" in written
-    assert "| Pull Request | `#5035` |" in written
-    assert "| Comment ID | `2987654321` |" in written
-    assert f"| Eval ID | `{_ALLOWLISTED_EVAL_ID}` |" in written
-    assert f"| Commit SHA | `{_VALID_SHA40}` |" in written
-    assert f"eval_id={_ALLOWLISTED_EVAL_ID}" in stdout
-
-    internal_check = subprocess.run(
-        [
-            sys.executable,
-            str(_REPO_ROOT / "tools" / "check_internal_refs.py"),
-            str(step_summary),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert internal_check.returncode == 0, internal_check.stdout
-
-    # Failing comment writes nothing to step summary and never echoes comment text.
-    sentinel = tmp_path / "should_not_exist"
-    untrusted_marker = "UNTRUSTED_COMMENT_MARKER_9911"
-    failed_summary = tmp_path / "failed_summary.md"
-    failed_rc, failed_stdout, failed_stderr = _run_main(
-        monkeypatch,
-        capsys,
-        tmp_path,
-        event_name="issue_comment",
-        payload=_make_issue_comment_payload(
-            body=f"/ubench bad$(touch {sentinel}) {untrusted_marker}"
-        ),
-        run_attempt="1",
-        step_summary=failed_summary,
-    )
-    assert failed_rc == 1
-    assert not sentinel.exists()
-    assert not failed_summary.exists()
-    assert untrusted_marker not in failed_stdout
-    assert untrusted_marker not in failed_stderr

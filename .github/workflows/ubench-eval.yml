@@ -12,25 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 name: uBench Eval
-run-name: >-
-  ${{
-  github.event_name == 'issue_comment' &&
-  format('uBench Eval | pr={0} | comment={1}', github.event.issue.number, github.event.comment.id) ||
-  format('uBench Eval | config={0} | ref_type={1} | target_ref={2}', inputs.config_id, inputs.ref_type, inputs.target_ref)
-  }}
+run-name: uBench Eval | config=${{ inputs.config_id }} | ref_type=${{ inputs.ref_type }} | target_ref=${{ inputs.target_ref }}
 
 # Standalone request-only evaluation trigger. Separate from
 # `.github/workflows/ci-command.yml`: supports manual `workflow_dispatch` for
-# submitted builds (`vars.UBENCH_EVAL_LIVE == 'true'`), manual `ref_type=pr`
-# dispatch (`vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`), and PR comment
-# `/ubench <eval_id> <sha40>` triggers (`vars.UBENCH_EVAL_PR_COMMENTS_LIVE ==
-# 'true'`). Needs only `contents: read` to sparse-checkout `.github/scripts`
-# from the default branch (never PR code), uses no secrets, and records a
-# validated request for an external outbound-only uBench poller.
+# submitted builds (`vars.UBENCH_EVAL_LIVE == 'true'`) and separately gated
+# manual `ref_type=pr` dispatch (`vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'`).
+# Needs only `contents: read` to sparse-checkout `.github/scripts` from the
+# default branch (never PR code), uses no secrets, and records a validated
+# request for an external outbound-only uBench poller.
 
 on:
-  issue_comment:
-    types: [created]
   workflow_dispatch:
     inputs:
       config_id:
@@ -57,34 +49,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: >-
-    ${{
-    github.event_name == 'issue_comment' &&
-    format('ubench-eval-comment-{0}', github.event.comment.id) ||
-    format('ubench-eval-{0}-{1}-{2}', inputs.config_id, inputs.ref_type, inputs.target_ref)
-    }}
+  group: ubench-eval-${{ inputs.config_id }}-${{ inputs.ref_type }}-${{ inputs.target_ref }}
   cancel-in-progress: false
 
 jobs:
   ubench-eval:
     name: Record uBench Eval Request
-    # `author_association` is only a coarse zero-API pre-filter (MEMBER and
-    # COLLABORATOR include read-only users); the external uBench poller
-    # enforces strict write-access / maintainer authorization.
     if: >-
       github.repository == 'vllm-project/vllm-torchtpu' &&
-      ((github.event_name == 'workflow_dispatch' &&
-      inputs.ref_type != 'pr' &&
-      vars.UBENCH_EVAL_LIVE == 'true') ||
-      (github.event_name == 'workflow_dispatch' &&
-      inputs.ref_type == 'pr' &&
-      vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true') ||
-      (github.event_name == 'issue_comment' &&
-      vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true' &&
-      github.event.issue.pull_request != null &&
-      github.event.sender.type != 'Bot' &&
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-      contains(github.event.comment.body, '/ubench')))
+      ((inputs.ref_type != 'pr' && vars.UBENCH_EVAL_LIVE == 'true') ||
+      (inputs.ref_type == 'pr' && vars.UBENCH_EVAL_PR_DISPATCH_LIVE == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
