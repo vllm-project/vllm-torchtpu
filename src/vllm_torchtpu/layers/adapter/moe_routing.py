@@ -245,6 +245,11 @@ def _select_routing(
         return simulated
     custom_routing_fn = layer.custom_routing_function
     if custom_routing_fn is not None:
+        if weights_dtype is not None:
+            raise NotImplementedError(
+                "moe_routing.route does not support weights_dtype override "
+                "with layer.custom_routing_function."
+            )
         return custom_routing_fn(
             hidden_states=hidden_states,
             gating_output=router_logits,

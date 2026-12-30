@@ -450,13 +450,27 @@ def _reference_moe(x, weights, ids, w1, w2):
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
-def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padded):
+@pytest.mark.parametrize("fast_metadata", [False, True], ids=["std_meta", "fast_meta"])
+@pytest.mark.parametrize(
+    "sparse_output_reduce", [False, True], ids=["dense_combine", "sparse_combine"]
+)
+def test_op_body_matches_a_reference(
+    two_devices,
+    use_sp,
+    order,
+    moe_plan,
+    padded,
+    fast_metadata,
+    sparse_output_reduce,
+):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
-    both scatter modes, a lowered routing_gmm VMEM budget, and padded rows
-    that reach the op with zero weights."""
-    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 16
+    both scatter modes, a lowered routing_gmm VMEM budget, padded rows
+    that reach the op with zero weights, and fast-metadata/sparse-combine."""
+    ep, local, hidden, inter, topk = 2, 4, 256, 256, 2
+    # fast_metadata switches 1-D sort_key_val calls with >= 1024 elements.
+    rows = 512 if fast_metadata else 16
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
     w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
@@ -481,17 +495,52 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     def put(a, spec):
         return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
 
-    moe = bridge._moe_fn(mesh, spec, moe_plan, None if order == (0, 1) else order)
-    out = jax.jit(moe)(
-        put(x, spec.act_pspec),
-        put(weights, spec.act_pspec),
-        put(ids.astype(np.int32), spec.act_pspec),
-        put(w1_q[held], spec.w1_pspec),
-        put(w2_q[held], spec.w2_pspec),
-        put(w1_scale[held], spec.w1_scale_pspec),
-        put(w2_scale[held], spec.w2_scale_pspec),
-        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
-    )
+    orig_sort = bridge._FastMetaLaxProxy.sort_key_val
+    sort_unstable_calls = 0
+
+    def _spy_sort(self, keys, values, *args, **kwargs):
+        nonlocal sort_unstable_calls
+        before = self._hits["sort_key_val"]
+        out_sort = orig_sort(self, keys, values, *args, **kwargs)
+        sort_unstable_calls += self._hits["sort_key_val"] - before
+        return out_sort
+
+    with (
+        patch.object(envs, "TPU_MOE_FAST_METADATA", fast_metadata),
+        patch.object(envs, "TPU_MOE_OUTPUT_REDUCE_SPARSE", sparse_output_reduce),
+        patch.object(bridge._FastMetaLaxProxy, "sort_key_val", _spy_sort),
+        patch.object(
+            bridge,
+            "_make_sparse_output_reduce_kernel",
+            wraps=bridge._make_sparse_output_reduce_kernel,
+        ) as sparse_spy,
+    ):
+        moe = bridge._moe_fn(
+            mesh,
+            spec,
+            moe_plan,
+            None if order == (0, 1) else order,
+            fast_metadata=envs.TPU_MOE_FAST_METADATA,
+            sparse_output_reduce=envs.TPU_MOE_OUTPUT_REDUCE_SPARSE,
+        )
+        out = jax.jit(moe)(
+            put(x, spec.act_pspec),
+            put(weights, spec.act_pspec),
+            put(ids.astype(np.int32), spec.act_pspec),
+            put(w1_q[held], spec.w1_pspec),
+            put(w2_q[held], spec.w2_pspec),
+            put(w1_scale[held], spec.w1_scale_pspec),
+            put(w2_scale[held], spec.w2_scale_pspec),
+            put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+        )
+    if fast_metadata:
+        assert sort_unstable_calls >= 1
+    else:
+        assert sort_unstable_calls == 0
+    if sparse_output_reduce:
+        assert sparse_spy.call_count >= 1
+    else:
+        assert sparse_spy.call_count == 0
 
     w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
     w2_deq = w2_q.astype(np.float32) * w2_scale[:, 0]
@@ -503,6 +552,58 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.tpu_test
+def test_sparse_output_reduce_kernel_matches_tokamax_original(two_devices):
+    """Our copied sparse combine._kernel matches tokamax's original kernel."""
+    dev = two_devices[0]
+    num_tokens, topk, hidden = 16, 4, 256
+    rng = np.random.default_rng(1)
+    rows_2d = jnp.asarray(
+        rng.standard_normal((num_tokens * topk, hidden)) * 0.25, jnp.bfloat16
+    )
+    rows_2d = jax.device_put(rows_2d, dev)
+    rows_packed = bridge.tk_modular.pack.input_pack(
+        rows_2d,
+        out_format=tk_out_format.ActivationFormat(dtype=jnp.bfloat16, quant=None),
+    )
+
+    weights_np = np.abs(rng.standard_normal((num_tokens, topk))).astype(np.float32)
+    # Exercise +0.0, -0.0, and span == 0 padded tokens.
+    weights_np[0, :] = 0.0
+    weights_np[1, 0] = -0.0
+    weights_np[1, 2] = 0.0
+    weights_np[2, 1:3] = -0.0
+    weights = jax.device_put(jnp.asarray(weights_np, jnp.bfloat16), dev)
+    topk_indices = jax.device_put(
+        jnp.broadcast_to(jnp.arange(topk, dtype=jnp.int32), (num_tokens, topk)),
+        dev,
+    )
+
+    tk_combine = bridge.tk_modular.combine
+    tk_combine.output_reduce_unpack.clear_cache()
+    orig_out = np.asarray(
+        tk_combine.output_reduce_unpack(rows_packed, weights, topk_indices, 0, topk),
+        np.float32,
+    )
+    with (
+        patch.object(
+            bridge,
+            "_make_sparse_output_reduce_kernel",
+            wraps=bridge._make_sparse_output_reduce_kernel,
+        ) as sparse_spy,
+        bridge._tokamax_output_reduce_sparse_ctx(),
+    ):
+        sparse_out = np.asarray(
+            tk_combine.output_reduce_unpack(
+                rows_packed, weights, topk_indices, 0, topk
+            ),
+            np.float32,
+        )
+    assert sparse_spy.call_count == 1
+    np.testing.assert_allclose(sparse_out, orig_out, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(sparse_out[0], 0.0)
 
 
 def test_fast_metadata_ctx_switches_only_large_1d_sort_is_stable():
@@ -547,6 +648,134 @@ def test_sparse_output_reduce_ctx_arms_and_restores_combine_kernel():
         assert tk_combine._kernel is None
 
 
+def test_fast_metadata_ctx_warns_when_missing_or_zero_hits():
+    with (
+        patch.object(bridge.tk_modular, "jax", None),
+        patch.object(bridge.logger, "warning_once") as warn_mock,
+        bridge._tokamax_fast_metadata_ctx(),
+    ):
+        pass
+    warn_mock.assert_called_once()
+    msg = warn_mock.call_args.args[0] % warn_mock.call_args.args[1:]
+    assert "TPU_MOE_FAST_METADATA=1" in msg
+    assert "sort_key_val=0" in msg
+
+    class _FakeLax:
+        def sort_key_val(self, keys, values, *args, **kwargs):
+            return keys, values
+
+    fake_orig = SimpleNamespace(lax=_FakeLax())
+    with (
+        patch.object(bridge.tk_modular, "jax", fake_orig),
+        patch.object(bridge.logger, "warning_once") as warn_mock,
+        bridge._tokamax_fast_metadata_ctx(),
+    ):
+        bridge.tk_modular.jax.lax.sort_key_val(
+            jnp.zeros((512,), dtype=jnp.int32),
+            jnp.zeros((512,), dtype=jnp.int32),
+            is_stable=True,
+        )
+    warn_mock.assert_called_once()
+    msg = warn_mock.call_args.args[0] % warn_mock.call_args.args[1:]
+    assert "TPU_MOE_FAST_METADATA=1" in msg
+    assert "sort_key_val=0" in msg
+
+
+def test_build_op_and_dq_op_plumb_fast_metadata_and_sparse_flags():
+    moe_fn = MagicMock(return_value="moe")
+    jax_op = MagicMock(side_effect=lambda name, *_a, **_kw: MagicMock(op_name=name))
+    with (
+        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
+        patch.object(bridge, "_moe_fn", moe_fn),
+        patch.object(bridge.pallas, "jax_op", jax_op),
+    ):
+        bridge._build_op.cache_clear()
+        op_default = bridge._build_op(
+            "m1", "silu", None, False, True, None, False, False
+        )
+        op_both = bridge._build_op("m1", "silu", None, False, True, None, True, True)
+        assert op_default is not op_both
+        assert op_default is bridge._build_op(
+            "m1", "silu", None, False, True, None, False, False
+        )
+        assert op_both is bridge._build_op(
+            "m1", "silu", None, False, True, None, True, True
+        )
+        bridge._build_op.cache_clear()
+    assert jax_op.call_args_list[0].args[0].endswith("_sp")
+    assert jax_op.call_args_list[1].args[0].endswith("_sp_fastmeta_sparse")
+    assert moe_fn.call_args_list[1].kwargs == {
+        "fast_metadata": True,
+        "sparse_output_reduce": True,
+    }
+
+    seen = []
+    with (
+        patch.object(envs, "TPU_MOE_FAST_METADATA", True),
+        patch.object(envs, "TPU_MOE_OUTPUT_REDUCE_SPARSE", True),
+    ):
+        _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
+    assert seen[0][6:] == (True, True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["quantized_out_format", "non_bf16_dtype", "non_2d_input"],
+)
+def test_dequant_input_pack_fallback_avoids_recursion(case):
+    """Fallback under _tokamax_dequant_to_compact_ctx calls orig_pack."""
+    real_pack = bridge.tk_modular.pack
+    calls = []
+
+    def _fake_orig_input_pack(x, out_format=None, *, plan=None):
+        calls.append((x, out_format, plan))
+        return ("fallback", x)
+
+    fake_orig_pack = SimpleNamespace(
+        input_pack=_fake_orig_input_pack,
+        out_format_lib=real_pack.out_format_lib,
+        spec_lib=real_pack.spec_lib,
+        extended_tpu_info=real_pack.extended_tpu_info,
+        plan_lib=real_pack.plan_lib,
+        config=real_pack.config,
+        layout_util=real_pack.layout_util,
+    )
+
+    if case == "non_2d_input":
+        x_f8 = jnp.ones((2, 4, 8), dtype=jnp.float8_e4m3fn)
+        x_scale = jnp.full((2, 4, 1), 2.0, dtype=jnp.float32)
+        out_format = tk_out_format.ActivationFormat(dtype=jnp.bfloat16, quant=None)
+    else:
+        x_f8 = jnp.ones((4, 8), dtype=jnp.float8_e4m3fn)
+        x_scale = jnp.full((4, 1), 2.0, dtype=jnp.float32)
+        out_format = (
+            tk_out_format.ActivationFormat(
+                dtype=jnp.bfloat16,
+                quant=tk_out_format.Subchannel(block_size=128),
+            )
+            if case == "quantized_out_format"
+            else tk_out_format.ActivationFormat(dtype=jnp.float32, quant=None)
+        )
+    x_q = jax.lax.bitcast_convert_type(x_f8, jnp.uint8)
+
+    with (
+        patch.object(bridge.tk_modular, "pack", fake_orig_pack),
+        bridge._tokamax_dequant_to_compact_ctx(x_q, x_scale, dim_size=8),
+    ):
+        res = bridge.tk_modular.pack.input_pack(x_q, out_format, plan="p")
+
+    assert len(calls) == 1
+    passed_x, passed_fmt, passed_plan = calls[0]
+    assert res == ("fallback", passed_x)
+    assert passed_x.dtype == jnp.bfloat16
+    assert passed_fmt is out_format and passed_plan == "p"
+    np.testing.assert_allclose(
+        np.asarray(passed_x, np.float32),
+        np.full(x_f8.shape, 2.0, np.float32),
+        rtol=1e-2,
+    )
+
+
 def test_prebuild_routing_moe_dequant_gates_and_hidden_size():
     layer = _layer()
     with patch.object(envs, "TPU_MOE_DEQUANT_TO_COMPACT", False):
@@ -562,6 +791,8 @@ def test_prebuild_routing_moe_dequant_gates_and_hidden_size():
         seen = []
         with (
             patch.object(envs, "TPU_ROUTING_MOE_UNREDUCED", True, create=True),
+            patch.object(envs, "TPU_MOE_FAST_METADATA", True),
+            patch.object(envs, "TPU_MOE_OUTPUT_REDUCE_SPARSE", False),
             patch.object(
                 bridge, "get_current_vllm_config_or_none", return_value=vllm_config
             ),
@@ -575,7 +806,46 @@ def test_prebuild_routing_moe_dequant_gates_and_hidden_size():
         ):
             got = bridge.prebuild_routing_moe_dequant(layer, "silu", hidden_size=128)
         assert got == "dq_op"
-        assert seen == [(mesh, "silu", None, False, False, None, False, 128)]
+        assert seen == [
+            (mesh, "silu", None, False, False, None, False, 128, True, False)
+        ]
+
+
+@pytest.mark.parametrize(
+    ("moe_cfg", "additional_config", "match"),
+    [
+        (_moe_config(dp_size=2), {}, "replicated tokens"),
+        (_moe_config(sequence_parallel=True), {}, "replicated tokens"),
+        (
+            _moe_config(sequence_parallel=True),
+            {"tpu_moe_remote_scatter": True},
+            "replicated tokens",
+        ),
+        (
+            _moe_config(dp_size=1, sequence_parallel=False),
+            {"tpu_moe_remote_scatter": True},
+            "hold its own tokens",
+        ),
+    ],
+)
+def test_prebuild_routing_moe_dequant_rejects_unsupported_layouts(
+    moe_cfg, additional_config, match
+):
+    layer = _layer(moe_config=moe_cfg)
+    layer._tpu_routing_moe_unreduced_overlap = True
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    vllm_config = SimpleNamespace(additional_config=additional_config)
+    with (
+        patch.object(envs, "TPU_MOE_DEQUANT_TO_COMPACT", True),
+        patch.object(envs, "TPU_ROUTING_MOE_UNREDUCED", True, create=True),
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
+        patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "ep_rank_order", return_value=(0, 1)),
+        pytest.raises(ValueError, match=match),
+    ):
+        bridge.prebuild_routing_moe_dequant(layer, "silu", hidden_size=128)
 
 
 def test_build_dq_op_fake_uses_hidden_size_and_forward_supports_nvfp4():
@@ -589,10 +859,15 @@ def test_build_dq_op_fake_uses_hidden_size_and_forward_supports_nvfp4():
         patch.object(bridge.pallas, "jax_op", jax_op),
     ):
         built = bridge._build_dq_op.__wrapped__(
-            "mesh", "silu", None, False, False, None, False, 256
+            "mesh", "silu", None, False, False, None, False, 256, True, True
         )
     assert built is op_mock
-    assert jax_op.call_args.args[0].endswith("_unreduced_h256")
+    assert jax_op.call_args.args[0].endswith("_unreduced_h256_fastmeta_sparse")
+    assert moe_dq_fn.call_args.kwargs == {
+        "hidden_size": 256,
+        "fast_metadata": True,
+        "sparse_output_reduce": True,
+    }
     fake_fn = op_mock.register_fake.call_args.args[0]
     fake_out = fake_fn(torch.empty((4, 384), dtype=torch.uint8))
     assert fake_out.shape == (4, 256)
