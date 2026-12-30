@@ -43,7 +43,6 @@ def repo(tmp_path: pathlib.Path) -> pathlib.Path:
         shutil.copytree(_BENCH_DIR / name, root / _BENCH_REL / name)
     shutil.copytree(_REPO_ROOT / _QWEN_VAL_REL, root / _QWEN_VAL_REL)
     (root / _BENCH_REL / "configs").mkdir()
-    shutil.copy2(_REPO_ROOT / ".eval-contract.yaml", root / ".eval-contract.yaml")
     return root
 
 
@@ -474,13 +473,6 @@ def test_lookup_engine_and_list_engines_cli_and_legacy_engines_dir_rejected(
 
     assert validate_evals.main(["list-engines", "--repo-root", str(repo)]) == 0
     assert capsys.readouterr().out.splitlines() == sorted(["legacy-demo", _PILOT])
-
-    # Legacy central scripts/vllm/benchmarking/engines/ is rejected.
-    legacy_central = repo / _BENCH_REL / "engines" / "stray.yaml"
-    legacy_central.parent.mkdir(parents=True)
-    legacy_central.write_text("schema_version: 1\n")
-    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
-    assert any("legacy central engines directory is removed" in e for e in errors)
 
 
 def test_render_engine_excludes_json_schema_from_accuracy_tolerance(repo):

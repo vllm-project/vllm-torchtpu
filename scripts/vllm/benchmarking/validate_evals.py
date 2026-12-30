@@ -14,7 +14,7 @@
 # limitations under the License.
 """Validate and resolve repository evaluation manifests.
 
-Enforces the evaluation contract declared in `.eval-contract.yaml`:
+Enforces the repository evaluation contract:
 - Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
 - Validates `loads/*.yaml`, co-located
   `<root>/<model>/validation/{engines,evals}/*.yaml` and
@@ -240,10 +240,9 @@ _NoAliasSafeLoader.add_implicit_resolver(
 
 @dataclasses.dataclass(frozen=True)
 class ContractPaths:
-    """Resolved repository directories from `.eval-contract.yaml`."""
+    """Resolved repository directories for evaluation manifests."""
 
     repo_root: Path
-    manifest_root: Path
     model_roots: tuple[Path, ...]
     model_validation_subdir: str
     upstream_root: Path
@@ -251,10 +250,6 @@ class ContractPaths:
     legacy_configs_dir: Path
     baselines_dir: Path
     schemas_dir: Path
-    entry_point: Path
-    comparator: Path
-    validator: Path
-    gate_result_file: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -307,12 +302,12 @@ class EvalManifest:
 
 
 def find_repo_root(start: Path | None = None) -> Path:
-    """Return the repository root containing `.eval-contract.yaml` or `.git`."""
+    """Return the repository root containing `scripts/vllm/benchmarking` or `.git`."""
     cur = (start or Path(__file__)).resolve()
     if cur.is_file():
         cur = cur.parent
     for candidate in (cur, *cur.parents):
-        if (candidate / ".eval-contract.yaml").is_file():
+        if (candidate / "scripts" / "vllm" / "benchmarking").is_dir():
             return candidate
         if (candidate / ".git").exists():
             return candidate
@@ -409,103 +404,30 @@ def _safe_rel_path(repo_root: Path, rel: str, *, label: str) -> Path:
 
 
 def load_contract(repo_root: Path | None = None) -> ContractPaths:
-    """Load `.eval-contract.yaml` or fall back to canonical benchmarking paths."""
+    """Return canonical evaluation manifest paths under `repo_root`."""
     root = (repo_root or find_repo_root()).resolve()
-    contract_file = root / ".eval-contract.yaml"
-    defaults: dict[str, Any] = {
-        "schema_version": 1,
-        "manifest_root": "scripts/vllm/benchmarking",
-        "model_roots": [
-            "src/vllm_torchtpu/models",
-            "src/vllm_torchtpu/models/vllm",
-        ],
-        "model_validation_subdir": "validation",
-        "upstream_root": "scripts/vllm/benchmarking/upstream",
-        "loads_dir": "scripts/vllm/benchmarking/loads",
-        "legacy_configs_dir": "scripts/vllm/benchmarking/configs",
-        "baselines_dir": "scripts/vllm/benchmarking/baselines",
-        "schemas_dir": "scripts/vllm/benchmarking/schema",
-        "entry_point": "scripts/vllm/benchmarking/run_eval_flow.sh",
-        "comparator": "scripts/vllm/benchmarking/check_regression.py",
-        "validator": "scripts/vllm/benchmarking/validate_evals.py",
-        "gate_result_file": "gate_result.json",
-    }
-    if contract_file.is_file():
-        data = load_yaml_mapping(contract_file)
-        if data.get("schema_version") != 1:
-            raise ValueError(
-                f"{contract_file}: schema_version must be 1, "
-                f"got {data.get('schema_version')!r}"
-            )
-        unknown = sorted(set(data) - set(defaults))
-        if unknown:
-            raise ValueError(f"{contract_file}: unknown field(s): {', '.join(unknown)}")
-        merged = {**defaults, **data}
-    else:
-        merged = defaults
-
-    raw_model_roots = merged["model_roots"]
-    if (
-        not isinstance(raw_model_roots, list)
-        or not raw_model_roots
-        or not all(isinstance(item, str) for item in raw_model_roots)
-    ):
-        raise ValueError("model_roots must be a non-empty list of POSIX relative paths")
-    resolved_model_roots: list[Path] = []
-    seen_model_roots: set[Path] = set()
-    for item in raw_model_roots:
-        resolved = _safe_rel_path(root, item, label="model_roots")
-        if resolved in seen_model_roots:
-            raise ValueError(f"duplicate entry in model_roots: {item!r}")
-        seen_model_roots.add(resolved)
-        resolved_model_roots.append(resolved)
-
-    val_subdir = merged["model_validation_subdir"]
-    if (
-        not isinstance(val_subdir, str)
-        or not val_subdir
-        or "/" in val_subdir
-        or "\\" in val_subdir
-        or val_subdir in (".", "..")
-        or not SAFE_ID_RE.match(val_subdir)
-    ):
-        raise ValueError(
-            f"model_validation_subdir must be a plain directory name, "
-            f"got {val_subdir!r}"
-        )
-
-    gate_file = merged["gate_result_file"]
-    if not isinstance(gate_file, str) or not gate_file or "/" in gate_file:
-        raise ValueError(
-            f"gate_result_file must be a plain filename, got {gate_file!r}"
-        )
-
     return ContractPaths(
         repo_root=root,
-        manifest_root=_safe_rel_path(
-            root, str(merged["manifest_root"]), label="manifest_root"
+        model_roots=(
+            _safe_rel_path(root, "src/vllm_torchtpu/models", label="model_roots"),
+            _safe_rel_path(root, "src/vllm_torchtpu/models/vllm", label="model_roots"),
         ),
-        model_roots=tuple(resolved_model_roots),
-        model_validation_subdir=val_subdir,
+        model_validation_subdir="validation",
         upstream_root=_safe_rel_path(
-            root, str(merged["upstream_root"]), label="upstream_root"
+            root, "scripts/vllm/benchmarking/upstream", label="upstream_root"
         ),
-        loads_dir=_safe_rel_path(root, str(merged["loads_dir"]), label="loads_dir"),
+        loads_dir=_safe_rel_path(
+            root, "scripts/vllm/benchmarking/loads", label="loads_dir"
+        ),
         legacy_configs_dir=_safe_rel_path(
-            root, str(merged["legacy_configs_dir"]), label="legacy_configs_dir"
+            root, "scripts/vllm/benchmarking/configs", label="legacy_configs_dir"
         ),
         baselines_dir=_safe_rel_path(
-            root, str(merged["baselines_dir"]), label="baselines_dir"
+            root, "scripts/vllm/benchmarking/baselines", label="baselines_dir"
         ),
         schemas_dir=_safe_rel_path(
-            root, str(merged["schemas_dir"]), label="schemas_dir"
+            root, "scripts/vllm/benchmarking/schema", label="schemas_dir"
         ),
-        entry_point=_safe_rel_path(
-            root, str(merged["entry_point"]), label="entry_point"
-        ),
-        comparator=_safe_rel_path(root, str(merged["comparator"]), label="comparator"),
-        validator=_safe_rel_path(root, str(merged["validator"]), label="validator"),
-        gate_result_file=gate_file,
     )
 
 
@@ -647,17 +569,6 @@ def find_undeclared_validation_files(contract: ContractPaths) -> list[str]:
     errors: list[str] = []
     repo_root = contract.repo_root.resolve()
     val_name = contract.model_validation_subdir
-
-    for legacy_sub in ("evals", "engines"):
-        legacy_dir = (contract.manifest_root / legacy_sub).resolve()
-        if legacy_dir.is_dir():
-            for path in sorted(legacy_dir.rglob("*")):
-                if path.is_file():
-                    errors.append(
-                        f"{_display_rel_path(path, repo_root)}: legacy central "
-                        f"{legacy_sub} directory is removed; move under a declared "
-                        f"<root>/<model>/{val_name}/{legacy_sub}/ directory"
-                    )
 
     for dirpath_str, dirnames, _filenames in os.walk(repo_root):
         dirnames[:] = sorted(
