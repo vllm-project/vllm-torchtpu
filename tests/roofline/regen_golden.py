@@ -21,7 +21,10 @@ import contextlib
 import hashlib
 import io
 import json
+import multiprocessing
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -202,6 +205,7 @@ def run_one_scenario(
         str(eff_max_chips),
         "--concurrency",
         GOLDEN_CONCURRENCIES,
+        "--no-crossover",
         "--json",
     ]
     if mode == "disagg":
@@ -256,21 +260,36 @@ def run_one_scenario(
     }
 
 
-def build_golden_grid() -> dict[str, object]:
+def _run_grid_task(
+    task: tuple[str, str, str, int, str, str],
+) -> tuple[str, dict[str, object]]:
+    """Run one golden scenario task tuple for parallel grid generation."""
+    ckpt_id, fixture_name, slice_name, max_chips, mode, preset = task
+    key = f"{ckpt_id}__{slice_name}__{mode}__{preset}"
+    return (
+        key,
+        run_one_scenario(ckpt_id, fixture_name, slice_name, max_chips, (mode, preset)),
+    )
+
+
+def build_golden_grid(workers: int | None = None) -> dict[str, object]:
     """Compute the full 72-scenario golden grid dictionary."""
-    scenarios: dict[str, dict[str, object]] = {}
-    for ckpt_id, fixture_name in GOLDEN_CHECKPOINTS:
-        for slice_name, max_chips in GOLDEN_SLICES:
-            for mode in GOLDEN_MODES:
-                for preset in GOLDEN_PRESETS:
-                    key = f"{ckpt_id}__{slice_name}__{mode}__{preset}"
-                    scenarios[key] = run_one_scenario(
-                        ckpt_id,
-                        fixture_name,
-                        slice_name,
-                        max_chips,
-                        (mode, preset),
-                    )
+    tasks = [
+        (ckpt_id, fixture_name, slice_name, max_chips, mode, preset)
+        for ckpt_id, fixture_name in GOLDEN_CHECKPOINTS
+        for slice_name, max_chips in GOLDEN_SLICES
+        for mode in GOLDEN_MODES
+        for preset in GOLDEN_PRESETS
+    ]
+    max_workers = max(1, min(16, os.cpu_count() or 1) if workers is None else workers)
+    if max_workers == 1 or len(tasks) <= 1:
+        scenarios = dict(_run_grid_task(task) for task in tasks)
+    else:
+        mp_ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=min(max_workers, len(tasks)), mp_context=mp_ctx
+        ) as pool:
+            scenarios = dict(pool.map(_run_grid_task, tasks))
     return {
         "grid_version": 1,
         "concurrencies": GOLDEN_CONCURRENCIES,

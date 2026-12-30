@@ -61,6 +61,10 @@ from .constants import (
     ModelSpec,
     SloVerdict,
 )
+from .crossover import (
+    prune_sweep_candidates,
+    sweep_prefix_hit_crossovers,
+)
 from .emit import (
     CeilingRow,
     HfConfigDiffPayload,
@@ -313,6 +317,7 @@ __all__ = [
     "pp_stage_breakdowns",
     "pp_stage_kv_parts",
     "pp_stage_layer_scale",
+    "prune_sweep_candidates",
     "reference_layout_report",
     "register_chip",
     "render_html",
@@ -325,6 +330,7 @@ __all__ = [
     "step_floor",
     "strict_rank",
     "supports",
+    "sweep_prefix_hit_crossovers",
     "top_layout_roles",
     "top_layouts",
     "topologies_for_chip",

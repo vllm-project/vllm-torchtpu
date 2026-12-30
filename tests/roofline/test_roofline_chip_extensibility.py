@@ -695,3 +695,42 @@ def test_chips_override_and_matmul_kind_validation() -> None:
     ]
     with pytest.raises(ValueError, match="Duplicate topology name"):
         rf.load_chip_spec(dup_topo_payload)
+
+
+def test_unpadded_strict_preserves_fp4_matmul_bucket() -> None:
+    """Verify unpadded strict buckets preserve fp4 matmul work."""
+    fp4_payload = _make_base_spec_payload(name="fp4_bucket_chip")
+    fp4_payload["fp4_flops"] = _SYNTH_FP4_FLOPS
+    fp4_chip, topos = rf.load_chip_spec(fp4_payload)
+    nvfp4_config = load_locked_config("qwen3_5_397b_nvfp4.json")
+    geometry = from_hf_config(nvfp4_config)
+    dt_fp4 = rf.dtypes_from_hf_config(nvfp4_config)
+    ep_ranks = 4
+    batch_sz = 4
+    ctx_len = 256
+    parallel = Parallel(tp=1, moe="ep", ep=ep_ranks)
+    shape = StepShape(batch=batch_sz, rows_per_seq=1, context=ctx_len)
+    topology = topos["2x2"]
+
+    _hbm_s, matmul_fp4_s, _vector_s, _coll_load = rf.unpadded_strict_resource_buckets(
+        geometry,
+        fp4_chip,
+        parallel,
+        shape,
+        rf.UnpaddedFloorOptions(dtypes=dt_fp4, topology=topology),
+    )
+    no_fp4_chip, _ = rf.load_chip_spec(_make_base_spec_payload(name="bf16_fallback"))
+    (
+        _hbm_fb,
+        matmul_fb_s,
+        _vector_fb,
+        _coll_fb_load,
+    ) = rf.unpadded_strict_resource_buckets(
+        geometry,
+        no_fp4_chip,
+        parallel,
+        shape,
+        rf.UnpaddedFloorOptions(dtypes=dt_fp4, topology=topology),
+    )
+    assert matmul_fp4_s > 0.0
+    assert matmul_fp4_s < matmul_fb_s
