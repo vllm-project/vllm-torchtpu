@@ -24,6 +24,7 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, config
 
@@ -92,6 +93,29 @@ def _factored_diagonal(cfg: config.GDNConfig, block_size: int) -> bool:
     return -cfg.gate_lower_bound * ((block_size + 1) // 2) <= _MAX_DIAG_EXPONENT
 
 
+def _chunk_cumsum(x: jax.Array) -> jax.Array:
+    """Inclusive cumsum of x [H, C, K] along C.
+
+    A log-step scan inside each 8-row sublane tile, whose rolls stay within
+    one vreg, then each tile adds the running total of the tile before it.
+    A chunk that is not whole tiles takes the serial add (tiles of one row).
+    """
+    n, c, k = x.shape
+    tile = 8 if c % 8 == 0 else 1
+    tiles = x.reshape(n * c // tile, tile, k)
+    row = jax.lax.broadcasted_iota(jnp.int32, tiles.shape, 1)
+    shift = 1
+    while shift < tile:
+        rolled = pltpu.roll(tiles, shift, 1)
+        tiles = tiles + jnp.where(row >= shift, rolled, 0.0)
+        shift *= 2
+    tiles = tiles.reshape(n, c // tile, tile, k)
+    out = [tiles[:, 0]]
+    for t in range(1, c // tile):
+        out.append(tiles[:, t] + out[-1][:, tile - 1 : tile])
+    return jnp.concat(out, axis=1)
+
+
 def _forward_substitute(L: jax.Array, rhs: jax.Array) -> jax.Array:
     """Solve (I + StrictTril(L)) x = rhs for L [H, B, B], rhs [H, B, C].
 
@@ -120,16 +144,18 @@ def chunked_kda_per_seq(
     # (num_v_heads, v_head_dim, kq_head_dim) with cfg.transposed_state
     cfg: config.GDNConfig,
 ) -> tuple[jax.Array, jax.Array]:
+    block_size = min(cfg.triangular_block_size, cfg.chunk_size)
+    assert cfg.chunk_size % block_size == 0, (
+        f"chunk_size ({cfg.chunk_size}) must be divisible by "
+        f"triangular block_size ({block_size})"
+    )
     q = jnp.repeat(q_large, cfg.v_per_kq_head, axis=0)
     k = jnp.repeat(k_large, cfg.v_per_kq_head, axis=0)
 
     beta = compute_gdn.fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
     beta = beta[: cfg.num_v_heads]
 
-    g_cum_sum_list = [gating_log[:, :1]]
-    for row in range(1, cfg.chunk_size):
-        g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
-    g_cumsum = jnp.concat(g_cum_sum_list, axis=1)
+    g_cumsum = _chunk_cumsum(gating_log)
 
     # The chunk is partitioned into sub-blocks of `block_size`. For each row
     # sub-block r_b we compute the attention scores (Aqk) and Householder
@@ -171,11 +197,6 @@ def chunked_kda_per_seq(
     # A bounded gate lets the diagonal take the factored GEMM too (see
     # `_factored_diagonal`), which replaces the rank-4 [H, BC, BC, K] VPU
     # contraction and the pairwise decays of the forward substitution.
-    block_size = min(cfg.triangular_block_size, cfg.chunk_size)
-    assert cfg.chunk_size % block_size == 0, (
-        f"chunk_size ({cfg.chunk_size}) must be divisible by "
-        f"triangular block_size ({block_size})"
-    )
     num_blocks = cfg.chunk_size // block_size
     factored_diag = _factored_diagonal(cfg, block_size)
 

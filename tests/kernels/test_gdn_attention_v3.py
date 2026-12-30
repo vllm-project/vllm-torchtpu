@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import sys
 from unittest import mock
 
@@ -474,14 +475,16 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
             kda_ok_cfg = self._gdn_config(
                 8, 32, attention_mode=config.AttentionMode.KDA
             )
-            out, state = compute_kda.chunked_kda_per_seq(
+            # Jitted: the chunk cumsum's `pltpu.roll` has no eager rule.
+            out, state = jax.jit(
+                functools.partial(compute_kda.chunked_kda_per_seq, cfg=kda_ok_cfg)
+            )(
                 q_large=jnp.zeros((2, 32, 128), dtype=jnp.float32),
                 k_large=jnp.zeros((2, 32, 128), dtype=jnp.float32),
                 v_large=jnp.zeros((8, 32, 128), dtype=jnp.float32),
                 gating_log=jnp.zeros((8, 32, 128), dtype=jnp.float32),
                 beta=jnp.zeros((1, 32, 8), dtype=jnp.float32),
                 state_prev=jnp.zeros((8, 128, 128), dtype=jnp.float32),
-                cfg=kda_ok_cfg,
             )
             self.assertEqual(out.shape, (8, 32, 128))
             self.assertEqual(state.shape, (8, 128, 128))
