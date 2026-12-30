@@ -227,11 +227,11 @@ class _DenseKernel:
         lax.fori_loop(0, steps, body, None)
         self.counts[12 + slot] = steps * chunk
 
-    def load_rest(self, page_slot, slot, issued):
-        """Issue the pages past a half tile, to the last live one in whole
-        chunks; `issued` counts the pages issued before them."""
+    def load_rest(self, page_slot, slot, issued, live):
+        """Issue the pages past a half tile, to the `live` one in whole chunks;
+        `issued` counts the pages issued before them."""
         if self.rest_pages:
-            live = jnp.clip(self.counts[8 + page_slot], self.half_pages, self.tile_pages)
+            live = jnp.clip(live, self.half_pages, self.tile_pages)
             chunks = pl.cdiv(live - self.half_pages, self.rest_chunk)
             body = partial(self._load_chunk, page_slot, slot)
             lax.fori_loop(0, chunks, body, None)
@@ -464,9 +464,13 @@ class _QueryBlock:
         # Stages issue the prefetched tile's pages up to its live ones (whole
         # stages); the few dead pages issued keep their table records.
         per_stage = k.mxu_size // page_size if k.mxu_size % page_size == 0 else 1
-        if prefetch:
-            self.load_table(tile + 2, wait=True, mask=0)
+        if prefetch is not False:
+            # Traced: one body serves tiles with and without a tile two ahead
+            # (then live is 0 and the stages issue no page).
+            load = partial(self.load_table, tile + 2, wait=True, mask=0)
+            pl.when(prefetch)(load)
             live = jnp.clip(k.counts[8 + metadata], 0, k.tile_pages)
+            live = jnp.where(prefetch, live, 0)
             issued = jnp.minimum(inline_pages, pl.cdiv(live, per_stage) * per_stage)
         base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
         remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
@@ -476,7 +480,7 @@ class _QueryBlock:
             first = min(pl.cdiv(stage * k.mxu_size, page_size), inline_pages)
             last = min(pl.cdiv((stage + 1) * k.mxu_size, page_size), inline_pages)
             middle = (first + last + 1) // 2
-            if prefetch and first < middle:
+            if prefetch is not False and first < middle:
                 load = partial(k.load_pages, first, middle, metadata, following)
                 pl.when(first < live)(load)
             if stage < count:
@@ -492,10 +496,10 @@ class _QueryBlock:
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu
                 )
                 self.store(tile, fragment, values, remaining)
-            if prefetch and middle < last:
+            if prefetch is not False and middle < last:
                 load = partial(k.load_pages, middle, last, metadata, following)
                 pl.when(first < live)(load)
-        if prefetch and not split:
+        if prefetch is not False and not split:
             k.counts[12 + following] = issued
         if split:
             start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
@@ -505,8 +509,8 @@ class _QueryBlock:
                 blocks = width // k.block
                 window = pl.ds(start // k.block, blocks)
                 k.maxima[self.output_slot(tile), :, window] = fill[:, :blocks]
-            if prefetch:
-                k.load_rest(metadata, following, issued)
+            if prefetch is not False:
+                k.load_rest(metadata, following, issued, live)
 
     def score_tile(self, tile, prefetch):
         # Every tile takes the masked path: the extra selects are free next
@@ -555,14 +559,13 @@ class _QueryBlock:
             slot = self.key_slot(tile)
             self.k.wait_keys(slot, self.k.counts[12 + slot])
         pl.when(tile >= 2)(partial(self.publish, tile - 2, wait=True))
-        # One branch per tile: a per-page predicate costs scalar issue
-        # slots in every fragment stage.
+        # Streamed tiles share one emit body per score step whether or not a
+        # tile two ahead exists: a body per case doubles the program, which
+        # the TensorCore loads again at every call.
         if self.k.reuse_keys:
             self.score_tile(tile, False)
         else:
-            score = partial(self.score_tile, tile)
-            prefetch = tile + 2 < self.total_tiles
-            lax.cond(prefetch, partial(score, True), partial(score, False))
+            self.score_tile(tile, tile + 2 < self.total_tiles)
         self.publish(tile)
 
     def pad_tile(self, tile, _):
