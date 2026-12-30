@@ -1257,7 +1257,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     if not getattr(coordinator_factory, "_tpu_hybrid_pcp_coordinator_patch", False):
         original_factory = coordinator_factory
         # Bind by name: vLLM v0.35 dropped use_eagle, pcp_world_size, and
-        # num_prefill_lookahead from the factory, and v0.34 still takes them.
+        # num_prefill_lookahead from the factory.
         factory_signature = inspect.signature(original_factory)
 
         @functools.wraps(original_factory)

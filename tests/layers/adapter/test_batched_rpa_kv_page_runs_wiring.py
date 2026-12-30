@@ -168,9 +168,11 @@ def _binding(
     pool_shape=(_NUM_BLOCKS * _RUNS, 1),
     bm_layout=None,
     mamba=False,
+    empty=False,
 ):
     """`bind()` runs `bind_kv_page_runs` on one attention group of `impls`
-    (none if empty), after a GDN group when `mamba` is set."""
+    (none if empty), after a GDN group when `mamba` is set and a layerless
+    group when `empty` is set."""
     from vllm.v1.core.single_type_kv_cache_manager import (
         FullAttentionManager,
         MambaManager,
@@ -186,6 +188,17 @@ def _binding(
         tables.append(_block_table(kernel_block_size=_BLOCK))
         kernel_pages[0] = _BLOCK
         caches[gdn] = [torch.empty((_NUM_BLOCKS, 4, 64))]
+    if empty:
+        # Projected pipeline stages can carry a layerless group with no kernel
+        # page size and no pool.
+        groups.append(
+            KVCacheGroup(
+                kv_cache_specs={},
+                manager_config=FullAttentionManager.config(),
+                block_size=_BLOCK,
+            )
+        )
+        tables.append(_block_table())
     if impls:
         spec = AttentionSpec(
             block_size=_BLOCK, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
@@ -236,6 +249,21 @@ def test_binding_skips_mamba_groups(monkeypatch):
     assert rebuilt == [True]
     # Without attention groups there is nothing to copy runs for.
     bind, rebuilt = _binding(monkeypatch, {}, mamba=True)
+    with pytest.raises(NotImplementedError, match="no attention layer"):
+        bind()
+    assert not rebuilt
+
+
+def test_binding_skips_empty_groups(monkeypatch):
+    # Layerless projected groups have no pool or kernel page size to bind.
+    impl = _batched_impl()
+    bind, rebuilt = _binding(
+        monkeypatch, {"model.layers.3.attn": impl}, mamba=True, empty=True
+    )
+    bind()
+    assert impl.kv_run_pages == _RUNS
+    assert rebuilt == [True]
+    bind, rebuilt = _binding(monkeypatch, {}, empty=True)
     with pytest.raises(NotImplementedError, match="no attention layer"):
         bind()
     assert not rebuilt

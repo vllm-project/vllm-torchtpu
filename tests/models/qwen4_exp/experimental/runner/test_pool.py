@@ -258,12 +258,13 @@ def test_pool_warmup_tables_match_native_ring_padding():
             assert torch.count_nonzero(table) == 1
 
 
-@pytest.mark.parametrize("num_spec", [0, 3])
-def test_pool_warmup_state_tables_match_serving(num_spec):
+@pytest.mark.parametrize(("num_spec", "prefill_ckpt"), [(0, 0), (3, 0), (0, 1)])
+def test_pool_warmup_state_tables_match_serving(num_spec, prefill_ckpt):
     """The compiled forward keeps no guards, so warmup must trace the shapes
     serving stages. Here a mixed batch of three verify windows plus one
-    prefill: attention tables take the served shape, state groups carry no
-    prefill checkpoint (the tail fold is retired) and keep the window table."""
+    prefill: attention tables take the served shape; state groups keep the
+    window table when `num_prefill_checkpoint_blocks == 0`, and widen to the
+    served table with checkpoint tensors when `num_prefill_checkpoint_blocks > 0`."""
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -290,7 +291,10 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
             manager_config=replace(
                 g.manager_config,
                 params=replace(
-                    g.manager_config.params, num_speculative_blocks=num_spec
+                    g.manager_config.params,
+                    enable_prefix_caching=bool(prefill_ckpt),
+                    num_speculative_blocks=num_spec,
+                    num_prefill_checkpoint_blocks=prefill_ckpt,
                 ),
             ),
         )
@@ -300,7 +304,7 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
     ]
     assert any(g.manager_cls is MambaManager for g in cache.groups)
     assert all(
-        g.manager_config.params.num_prefill_checkpoint_blocks == 0
+        g.manager_config.params.num_prefill_checkpoint_blocks == prefill_ckpt
         for g in cache.groups
         if g.manager_cls is MambaManager
     )
@@ -352,9 +356,14 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
             table = item.block_tables.reshape(rows, -1)
             assert torch.equal(item.mamba_ckpt_indices, table[:, :window])
             assert torch.equal(item.mamba_state_indices, table[:, 0])
-        # The table is never read in the forward.
-        assert item.mamba_prefill_ckpt_offsets is None
-        assert item.block_tables.shape == (rows * window,)
+        if prefill_ckpt:
+            assert item.block_tables.shape == served
+            assert item.mamba_prefill_ckpt_offsets.shape == (rows,)
+            assert item.mamba_prefill_ckpt_indices.shape == (rows,)
+        else:
+            # The table is never read in the forward.
+            assert item.mamba_prefill_ckpt_offsets is None
+            assert item.block_tables.shape == (rows * window,)
 
 
 @pytest.mark.parametrize("symbolic", [False, True])

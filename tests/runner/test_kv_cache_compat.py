@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import pickle
-from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
 import torch
@@ -44,57 +42,9 @@ from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 
 def _make_kv_cache_group(
     layer_names: list[str],
-    entry_or_specs: kcc.KVCacheLayerEntry | Mapping[str, kcc.KVCacheLayerEntry],
-    **kwargs: Any,
+    entry: kcc.KVCacheLayerConfig,
 ) -> kcc.KVCacheGroupEntry:
-    if isinstance(entry_or_specs, Mapping):
-        first = next(iter(entry_or_specs.values()))
-        if kcc.is_layer_config(first):
-            return kcc.KVCacheGroup.from_layers(
-                cast(Any, dict(entry_or_specs)), **kwargs
-            )
-        first_spec = kcc.unwrap_layer_spec(first)
-        manager_config = kwargs.pop(
-            "manager_config",
-            kcc.ManagerConfig(
-                _managers.FullAttentionManager,
-                _managers.FullAttentionManager.Params(),
-            ),
-        )
-        block_size = kwargs.pop("block_size", first_spec.block_size)
-        dcp_sharded = kwargs.pop("dcp_sharded", first_spec.dcp_sharded)
-        return kcc.KVCacheGroup(
-            kv_cache_specs={
-                name: kcc.unwrap_layer_spec(entry)
-                for name, entry in entry_or_specs.items()
-            },
-            manager_config=manager_config,
-            block_size=block_size,
-            dcp_sharded=dcp_sharded,
-            **kwargs,
-        )
-    if kcc.is_layer_config(entry_or_specs):
-        return kcc.KVCacheGroup.from_layers(
-            cast(Any, {name: entry_or_specs for name in layer_names}), **kwargs
-        )
-    spec = kcc.unwrap_layer_spec(entry_or_specs)
-    mgr_cls: Any = (
-        _managers.MambaManager
-        if isinstance(spec, MambaSpec)
-        else _managers.FullAttentionManager
-    )
-    manager_config = kwargs.pop(
-        "manager_config", kcc.ManagerConfig(mgr_cls, mgr_cls.Params())
-    )
-    block_size = kwargs.pop("block_size", spec.block_size)
-    dcp_sharded = kwargs.pop("dcp_sharded", spec.dcp_sharded)
-    return kcc.KVCacheGroup(
-        kv_cache_specs={name: spec for name in layer_names},
-        manager_config=manager_config,
-        block_size=block_size,
-        dcp_sharded=dcp_sharded,
-        **kwargs,
-    )
+    return kcc.KVCacheGroup.from_layers(dict.fromkeys(layer_names, entry))
 
 
 def test_layer_entry_construction_and_predicates():
@@ -168,8 +118,6 @@ def test_layer_entry_construction_and_predicates():
         ),
         attention_chunk_size=64,
     )
-    assert kcc.get_attention_chunk_size(chunked) == 64
-    assert kcc.get_attention_chunk_size(fa) is None
     assert not kcc.is_exact_full_attention_entry(chunked)
 
 

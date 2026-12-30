@@ -653,8 +653,8 @@ def _validate_orig_to_new_renaming(
     """
     if not isinstance(renaming, (list, tuple)):
         raise NotImplementedError(
-            "hf_to_vllm_mapper.orig_to_new_renaming is not supported; "
-            "only orig_to_new_prefix can be inverted safely."
+            "hf_to_vllm_mapper.orig_to_new_renaming must be a sequence of "
+            "legacy Transformers WeightRenaming entries."
         )
     base_model = getattr(model, "model", None)
     allowed_legacy: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()

@@ -310,8 +310,8 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             **kwargs,
         )
         # Initialize with default block size at construction time;
-        # `_build_swa_entry` (via `get_kv_cache_config`) recomputes
-        # `self.block_size` from the finalized runtime config.
+        # `get_kv_cache_config` recomputes `self.block_size` from the finalized
+        # runtime config.
         self.block_size = self._swa_block_size(cache_config.block_size, window_size)
 
     @staticmethod

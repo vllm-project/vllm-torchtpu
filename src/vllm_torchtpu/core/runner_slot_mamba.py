@@ -110,7 +110,7 @@ class RunnerSlotMambaManager(MambaManager):
         # memory checks and max-concurrency estimates count attention blocks
         # only. On attention-free models every group is a Mamba group, and 0
         # across all of them makes vLLM's get_max_concurrency_for_kv_cache_config
-        # divide by zero; keep the stock count, as RunnerSlotMambaSpec does.
+        # divide by zero; keep the stock count.
         model_config = vllm_config.model_config
         if model_config is not None and model_config.is_attention_free is True:
             return super().max_allocated_blocks_per_request(
@@ -172,8 +172,7 @@ def _ineligible_reason(
             "the runner does not own the mamba slots (the unified KV pool, or "
             "compact-mamba sizing did not apply)"
         )
-    # Exact class only: a subclass may carry fields RunnerSlotMambaSpec cannot
-    # take, or be registered to a manager of its own.
+    # Exact class only: a subclass may carry extra state or a custom manager.
     if type(spec) is not MambaSpec:
         return f"its spec is {type(spec).__name__}, not MambaSpec"
     if spec.mamba_type not in _RUNNER_SLOT_MAMBA_TYPES:

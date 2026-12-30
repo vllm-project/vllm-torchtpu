@@ -27,10 +27,8 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig as _GroupOffloadConfig,
 )
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
@@ -299,14 +297,6 @@ def get_kernel_sliding_window(entry_or_group: KVCachePolicySubject) -> int | Non
     return None
 
 
-def get_attention_chunk_size(entry_or_group: KVCachePolicySubject) -> int | None:
-    """Return the attention chunk size for a group or layer config."""
-    params = _manager_params(entry_or_group)
-    if isinstance(params, ChunkedLocalAttentionManager.Params):
-        return int(params.attention_chunk_size)
-    return None
-
-
 def get_mamba_num_speculative_blocks(entry_or_group: KVCachePolicySubject) -> int:
     """Return the number of speculative Mamba blocks for a group or layer."""
     params = _manager_params(entry_or_group)
@@ -336,11 +326,11 @@ def get_mamba_prefill_checkpoint_alignment(
 
 
 def group_max_num_blocks_per_req(
-    group_or_spec: KVCacheGroupEntry | KVCacheLayerEntry,
+    group_or_spec: KVCacheGroupEntry | KVCacheLayerConfig,
     vllm_config: VllmConfig,
     max_len: int | None = None,
 ) -> int:
-    """Return max block-table entries per request for a group, layer, or spec."""
+    """Return max block-table entries per request for a group or layer config."""
     resolved_max_len = (
         vllm_config.model_config.max_model_len if max_len is None else max_len
     )
@@ -357,15 +347,10 @@ def group_max_num_blocks_per_req(
                 resolved_max_len,
             )
         )
-    # Bare KVCacheSpec (no ManagerConfig): full-attention count with DCP.
-    spec = unwrap_layer_spec(group_or_spec)
-    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-    effective_len = (
-        cdiv(resolved_max_len, dcp_world_size)
-        if spec.dcp_sharded and dcp_world_size > 1
-        else resolved_max_len
+    raise TypeError(
+        "Expected KVCacheGroup or KVCacheLayerConfig, "
+        f"got {type(group_or_spec).__name__}"
     )
-    return int(cdiv(effective_len, spec.block_size))
 
 
 def group_spec_kind(group: KVCacheGroupEntry) -> KVCacheSpecKind:

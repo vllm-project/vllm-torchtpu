@@ -273,7 +273,7 @@ class VllmDeepseekV4MLAAttention(
         spec = self.get_kv_cache_spec(vllm_config)
         if spec is None:
             return None
-        return cast(KVCacheLayerConfig, wrap_full_attention_entry(spec))
+        return wrap_full_attention_entry(spec)
 
     @property
     def attn_op(self):

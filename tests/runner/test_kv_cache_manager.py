@@ -2716,6 +2716,7 @@ def test_dsv4_layer_classification():
         "m.layers.0.attn": mla(4),
         "m.layers.1.attn": mla(128),
         "m.layers.0.attn.indexer.k_cache": mla(4, head_size=256),
+        "m.layers.2.attn.swa_cache": mla(4),
         "m.layers.0.attn.compressor.state_cache": window,
         "m.layers.0.attn.swa_cache": window,
         "m.layers.1.attn.swa_cache": window,
@@ -2723,7 +2724,12 @@ def test_dsv4_layer_classification():
     groups = [
         _dsv4_group(
             specs,
-            ["m.layers.0.attn", "m.layers.1.attn", "m.layers.0.attn.indexer.k_cache"],
+            [
+                "m.layers.0.attn",
+                "m.layers.1.attn",
+                "m.layers.0.attn.indexer.k_cache",
+                "m.layers.2.attn.swa_cache",
+            ],
         ),
         _dsv4_group(specs, ["m.layers.0.attn.compressor.state_cache"], 128),
         _dsv4_group(
@@ -2742,6 +2748,7 @@ def test_dsv4_layer_classification():
         "m.layers.0.attn",
         "m.layers.1.attn",
         "m.layers.0.attn.indexer.k_cache",
+        "m.layers.2.attn.swa_cache",
     ]
     assert state_names == ["m.layers.0.attn.compressor.state_cache"]
     # Grouped, not flattened: position within the group picks the host array.
