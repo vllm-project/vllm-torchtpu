@@ -2074,11 +2074,14 @@ DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "lrows", "tok4")
 def dcp_share_kv_rungs(topk: int, dcp_size: int) -> tuple[int, ...]:
     """`dcp_kv_rungs` at a rank's top-k share s = topk / dcp_size: s, 5s/4 and
     3s/2 (multiples of 128 below topk), since a rank holds about s live rows
-    of a row. Measured at DCP 2 only; other sizes keep the default ladder."""
+    of a row; at topk 2048 the bottom rung is 9s/8 (1152, 1280, 1536), where
+    the step's longest kv_len lands just above s. Measured at DCP 2 only;
+    other sizes keep the default ladder."""
     if dcp_size != 2:
         return ()
     share = topk // dcp_size
-    rungs = (share, share * 5 // 4, share * 3 // 2)
+    low = share * 9 // 8 if topk == 2048 else share
+    rungs = (low, share * 5 // 4, share * 3 // 2)
     return tuple(r for r in rungs if r % 128 == 0 and r < topk)
 
 

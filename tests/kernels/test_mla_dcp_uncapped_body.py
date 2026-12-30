@@ -251,8 +251,10 @@ def test_dcp_token_loop_rungs_packed_rope_rows(interpret_on_cpu):
 
 def test_dcp_share_kv_rungs():
     """TPU_DCP_MLA_KV_RUNGS=auto: the rank-share ladder at DCP 2 only."""
-    assert sparse_mla.dcp_share_kv_rungs(2048, 2) == (1024, 1280, 1536)
+    assert sparse_mla.dcp_share_kv_rungs(2048, 2) == (1152, 1280, 1536)
+    assert sparse_mla.dcp_share_kv_rungs(1024, 2) == (512, 640, 768)
     assert sparse_mla.dcp_share_kv_rungs(512, 2) == (256, 384)
+    assert sparse_mla.dcp_share_kv_rungs(4096, 2) == (2048, 2560, 3072)
     assert sparse_mla.dcp_share_kv_rungs(2048, 4) == ()
     assert sparse_mla.dcp_share_kv_rungs(2048, 8) == ()
 

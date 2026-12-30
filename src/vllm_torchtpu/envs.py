@@ -757,8 +757,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Uncapped DCP sparse MLA: the attention kernel's kv ladder below the top-k.
     # Each 16-token grid step attends the smallest rung covering its longest
-    # per-rank kv_len. "auto" = `dcp_share_kv_rungs` (at DCP 2: topk/2, 5topk/8,
-    # 3topk/4; other DCP sizes the kernel's ladder); "0" = the kernel's
+    # per-rank kv_len. "auto" = `dcp_share_kv_rungs` (at DCP 2: topk/2 --
+    # 9topk/16 at topk 2048 --, 5topk/8, 3topk/4; other DCP sizes the kernel's
+    # ladder); "0" = the kernel's
     # topk / 8 * {1, 2, 4, 8}; else a comma list of ascending multiples of 128.
     # Same outputs bit for bit.
     "TPU_DCP_MLA_KV_RUNGS": lambda: os.getenv("TPU_DCP_MLA_KV_RUNGS", "auto"),
