@@ -29,9 +29,10 @@ Three variants take less time, with the same adds in the same order:
   lane-dense to [m, h * b / m] first, and rows from the bucket on come out 0,
   the zero-tail contract of moe_tp_decode's all-reduce too.
 - Pairs (n = 4, 8, from `PAIR_MIN_BYTES`): the chip pair exchanges halves
-  (a reduce-scatter), each core runs the butterfly's cross-chip steps on its
-  half of the pair's sum, and the pair exchanges the reduced halves back. The
-  cross-chip steps carry half the bytes for one more die-to-die step.
+  (a reduce-scatter), each core exchanges its half of the pair's sum with the
+  same core on every other chip at once, and the pair exchanges the reduced
+  halves back: one cross-chip round of half the bytes per peer, for one more
+  die-to-die step.
 - Direct (n = 4 only, up to `DIRECT_MAX_BYTES`): one exchange with every
   peer at once, for one round of latency at three times the bytes, which wins
   when the partial is small (the live rows of a decode step).
@@ -64,10 +65,11 @@ _MESH = pl.DeviceIdType.MESH
 # Measured on tpu7x (chained calls, us), the pair form against the butterfly:
 # 4 ranks over 2 chips 8.3-8.5 vs 9.4-10.5 at 256 KiB, 6.5-6.6 vs 6.9-7.1 at
 # 128 KiB (inside the run-to-run spread), behind at 64 KiB; 8 ranks over 4 chips
-# 10.5 vs 12.1 at 128 KiB, 13.2 vs 18.0 at 256 KiB.
+# 8.6-10.3 vs 11.4-12.1 at 128 KiB, 12.4-12.5 vs 18.0-18.5 at 256 KiB.
 PAIR_MIN_BYTES = {4: 256 * 1024, 8: 128 * 1024}
 # The pair form's cutoff against XLA's all-reduce (same runs): ahead at 256 KiB
-# on 4 and 8 ranks (8 ranks: 13.2 vs 16.2), even at 512 KiB on 8 (19.6 vs 20.6).
+# on 4 and 8 ranks (8 ranks: 12.4-12.5 vs 15.4-16.5), and at 512 KiB on 8
+# (18.4-19.2 vs 20.7-20.9); the cutoff stays at the largest size measured on 4.
 PAIR_MAX_BYTES = 256 * 1024
 # Measured likewise (2 chips x 2 cores): the direct form 3.8 vs the butterfly's
 # 4.9 at 16 KiB, and 5.9-6.1 vs 5.5-5.7 at 64 KiB; 32 KiB is unmeasured.
@@ -149,12 +151,20 @@ def _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners):
         copy.wait_send()
 
 
-def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners):
-    """src [m, w] -> res, n >= 4: pair reduce-scatter, the cross-chip
-    butterfly steps on this core's half, pair all-gather. Core c of a chip
-    owns half c; each add is the butterfly's, so the result is bit-identical
-    to it."""
-    pair, *cross = partners
+def _pair_cross_peers(me, n: int) -> list:
+    """The same core on every other chip: the ranks the pair form's
+    cross-chip exchange writes to (n = 4: one; n = 8: three, sent at once)."""
+    return [lax.bitwise_xor(me, 2 * k) for k in range(1, n // 2)]
+
+
+def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n):
+    """src [m, w] -> res, n = 4 or 8: pair reduce-scatter, one exchange of
+    this core's half of the pair's sum with the same core on every other
+    chip, pair all-gather. Core c of a chip owns half c. The cross-chip sums
+    take the butterfly's adds (n = 8: the X neighbour's, the other two
+    chips' sum, then the two), so the result is bit-identical to it."""
+    pair = lax.bitwise_xor(me, 1)
+    cross = _pair_cross_peers(me, n)
     hw = w // 2
     half = pl.ds(0, hw)
     core = lax.bitwise_and(me, 1)
@@ -163,17 +173,24 @@ def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners):
     got_pair = recv.at[0, :, half]
     sends = [_remote(src.at[:, other], got_pair, send_sem.at[0], recv_sem.at[0], pair)]
     _wait_recv(got_pair, recv_sem.at[0])
-    total = (src[:, mine].astype(F32) + got_pair[...].astype(F32)).astype(BF16)
-    for s, peer in enumerate(cross, start=1):
-        acc = part.at[s - 1, :, half]
-        acc[...] = total
-        got = recv.at[s, :, half]
-        sends.append(_remote(acc, got, send_sem.at[s], recv_sem.at[s], peer))
-        _wait_recv(got, recv_sem.at[s])
-        total = (acc[...].astype(F32) + got[...].astype(F32)).astype(BF16)
-    res[:, mine] = total.astype(res.dtype)
+    acc = part.at[0, :, half]
+    acc[...] = (src[:, mine].astype(F32) + got_pair[...].astype(F32)).astype(BF16)
+    # Slot k holds the half of rank me ^ 2k, which writes it into the same slot
+    # here as this rank does there (the relation is symmetric).
+    slots = [recv.at[1, :, half], recv.at[1, :, pl.ds(hw, hw)], recv.at[2, :, half]]
+    for k, peer in enumerate(cross, start=1):
+        sends.append(_remote(acc, slots[k - 1], send_sem.at[k], recv_sem.at[k], peer))
+    for k in range(1, len(cross) + 1):
+        _wait_recv(slots[k - 1], recv_sem.at[k])
+    sums = [acc[...]] + [slot[...] for slot in slots[: len(cross)]]
+    while len(sums) > 1:
+        sums = [
+            (sums[i].astype(F32) + sums[i + 1].astype(F32)).astype(BF16)
+            for i in range(0, len(sums), 2)
+        ]
+    res[:, mine] = sums[0].astype(res.dtype)
     # The pair partner owns the other half: write ours straight into its res.
-    last = len(partners)
+    last = len(cross) + 1
     sends.append(
         _remote(
             res.at[:, mine], res.at[:, mine], send_sem.at[last], recv_sem.at[last], pair
@@ -237,11 +254,12 @@ def _kernel(
 
     def enter(w):
         """Signal the ranks a call of width w writes to; returns its count."""
-        peers = (
-            [jnp.int32(d) for d in range(n)]
-            if direct and _direct(n, m, w)
-            else [me, *partners]
-        )
+        if direct and _direct(n, m, w):
+            peers = [jnp.int32(d) for d in range(n)]
+        elif _pairs(n, m, w, lanes):
+            peers = [me, lax.bitwise_xor(me, 1), *_pair_cross_peers(me, n)]
+        else:
+            peers = [me, *partners]
         for d in peers:
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         return len(peers)
@@ -251,7 +269,7 @@ def _kernel(
         if direct and _direct(n, m, w):
             _direct_exchange(src, res, w, slots, send_sem, recv_sem, me, n)
         elif _pairs(n, m, w, lanes):
-            _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, partners)
+            _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n)
         else:
             _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
 
@@ -297,8 +315,9 @@ def all_reduce_call(
     scratch = [
         pltpu.VMEM((steps, m, h), BF16),
         pltpu.VMEM((max(steps - 1, 1), m, h), BF16),
-        pltpu.SemaphoreType.DMA((steps + 1,)),
-        pltpu.SemaphoreType.DMA((steps + 1,)),
+        # the butterfly's steps, or the pair form's (n = 8: pair, 3 peers, pair)
+        pltpu.SemaphoreType.DMA((steps + 2,)),
+        pltpu.SemaphoreType.DMA((steps + 2,)),
     ]
     folds = fold_rows(m, h, lanes) if live_rows else ()
     if folds:
