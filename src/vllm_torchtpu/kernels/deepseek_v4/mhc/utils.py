@@ -164,6 +164,26 @@ def mhc_pre_gates(
     return pre_mix, post_mix, comb_mix
 
 
+def stack_fn3(fn: jax.Array) -> jax.Array:
+    """``split_fn3``'s chunks as one (3 * hc_mult3, K) bf16 weight, rows
+    [hi; mid; lo]: the gated kernels' mix GEMM weight (``mixes_from_stack``).
+    """
+    return jnp.concatenate(split_fn3(fn), axis=0)
+
+
+def mixes_from_stack(x_bf16: jax.Array, fn_stack: jax.Array) -> jax.Array:
+    """``x @ fn.T`` (tb, hc_mult3) f32 from the ``stack_fn3`` weight.
+
+    One MXU pass over all three chunks: hc_mult3 columns per chunk fill a
+    small part of the MXU's width, so three chunks cost what one did. Each
+    chunk's product accumulates on its own and they add as (hi + mid) + lo.
+    """
+    m3 = fn_stack.shape[0] // 3
+    dn = (((1,), (1,)), ((), ()))
+    r = jax.lax.dot_general(x_bf16, fn_stack, dn, preferred_element_type=jnp.float32)
+    return r[:, :m3] + r[:, m3 : 2 * m3] + r[:, 2 * m3 :]
+
+
 # Rows of the lane-dense gate table the in-block gates read.
 GATE_TABLE_SCALE_ROW = 0
 GATE_TABLE_BASE_ROW = 1

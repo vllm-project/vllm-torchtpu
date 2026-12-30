@@ -733,12 +733,11 @@ class Glm5NextHyperConnection(nn.Module):
         )
         # The gated kernels' layout of fn / scale / base; not checkpoint
         # entries, filled by `process_weights_after_loading`.
-        for name in ("fn_hi", "fn_mid", "fn_lo"):
-            self.register_buffer(
-                name,
-                torch.empty((mix, hc_mult * hidden_size), dtype=torch.bfloat16),
-                persistent=False,
-            )
+        self.register_buffer(
+            "fn_stack",
+            torch.empty((3 * mix, hc_mult * hidden_size), dtype=torch.bfloat16),
+            persistent=False,
+        )
         self.register_buffer(
             "gate_table",
             torch.empty(mhc_utils.GATE_TABLE_SHAPE, dtype=torch.float32),
@@ -747,7 +746,7 @@ class Glm5NextHyperConnection(nn.Module):
         self._weights_prepared = False
 
     def process_weights_after_loading(self) -> None:
-        """Split `fn` into bf16 chunks and pack `scale` / `base`, once."""
+        """Split `fn` into stacked bf16 chunks and pack `scale` / `base`, once."""
         # Imported here: the op module needs the model wrapper context.
         from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
             deepseek_v4_mhc_op,
@@ -756,7 +755,7 @@ class Glm5NextHyperConnection(nn.Module):
         prepared = deepseek_v4_mhc_op.prepare_mhc_weights(
             self.fn, self.scale, self.base
         )
-        self.fn_hi, self.fn_mid, self.fn_lo, self.gate_table = prepared
+        self.fn_stack, self.gate_table = prepared
         self._weights_prepared = True
 
     def _prepared_weights(self) -> tuple[torch.Tensor, ...]:
@@ -765,13 +764,7 @@ class Glm5NextHyperConnection(nn.Module):
                 "Glm5NextHyperConnection weights were never prepared; "
                 "process_weights_after_loading did not run."
             )
-        return (
-            self.fn_hi,
-            self.fn_mid,
-            self.fn_lo,
-            self.gate_table,
-            self.sublayer_norm_weight,
-        )
+        return (self.fn_stack, self.gate_table, self.sublayer_norm_weight)
 
     @property
     def mhc_ops(self) -> MHCGatedOps:

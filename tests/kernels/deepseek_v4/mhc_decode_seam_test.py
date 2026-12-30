@@ -66,7 +66,7 @@ def test_operands_in_hbm_is_bit_exact_in_interpret_mode() -> None:
         arr((tokens, hc_mult * hidden), jnp.bfloat16),
         jnp.asarray(rng.uniform(0.5, 1.5, (tokens, hc_mult)), jnp.float32),
         jnp.asarray(rng.uniform(0.0, 0.5, (tokens, hc_mult * hc_mult)), jnp.float32),
-        *(arr((24, hc_mult * hidden), jnp.bfloat16, 0.01) for _ in range(3)),
+        arr((3 * 24, hc_mult * hidden), jnp.bfloat16, 0.01),
         jnp.asarray(rng.uniform(0.5, 1.5, utils.GATE_TABLE_SHAPE), jnp.float32),
         jnp.asarray(rng.uniform(0.5, 1.5, (1, hidden)), jnp.float32),
     )

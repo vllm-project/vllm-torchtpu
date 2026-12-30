@@ -600,16 +600,15 @@ def _ref_rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
 
 
 def _gated_weights(fn, hc_scale, hc_base, hidden_size, rng):
-    fn_hi, fn_mid, fn_lo = utils.split_fn3(fn)
     table = utils.gate_table(hc_scale, hc_base, HC_MULT)
     norm_w = jnp.asarray(rng.uniform(0.5, 1.5, hidden_size).astype(np.float32))
-    return fn_hi, fn_mid, fn_lo, table, norm_w
+    return utils.stack_fn3(fn), table, norm_w
 
 
 class MhcPrepareWeightsTest(absltest.TestCase):
     """The load-time torch weight prep is the kernels' JAX definition."""
 
-    def test_matches_jax_split_and_gate_table_bitwise(self):
+    def test_matches_jax_stack_and_gate_table_bitwise(self):
         from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
             deepseek_v4_mhc_op,
         )
@@ -620,7 +619,7 @@ class MhcPrepareWeightsTest(absltest.TestCase):
             torch.from_numpy(fn), torch.from_numpy(hc_scale), torch.from_numpy(hc_base)
         )
         want = (
-            *utils.split_fn3(jnp.asarray(fn)),
+            utils.stack_fn3(jnp.asarray(fn)),
             utils.gate_table(jnp.asarray(hc_scale), jnp.asarray(hc_base), HC_MULT),
         )
         for g, w in zip(got, want):

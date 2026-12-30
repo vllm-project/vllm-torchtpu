@@ -89,9 +89,7 @@ def _mixes_collapse_kernel(
 
 def _gated_pre_kernel(
     x_ref,
-    fn_hi_ref,
-    fn_mid_ref,
-    fn_lo_ref,
+    fn_ref,
     gate_ref,
     norm_w_ref,
     post_out_ref,
@@ -107,11 +105,12 @@ def _gated_pre_kernel(
     sinkhorn_repeat,
     norm_eps,
 ):
-    """The whole ``mhc_pre`` in one token block: GEMM, gates, Sinkhorn,
-    collapse and the sublayer input RMSNorm."""
+    """The whole ``mhc_pre`` in one token block: GEMM (on the
+    ``utils.stack_fn3`` weight), gates, Sinkhorn, collapse and the sublayer
+    input RMSNorm."""
     m, h = hc_mult, hidden_size
     x = x_ref[...]
-    acc = _dot3(x, fn_hi_ref, fn_mid_ref, fn_lo_ref)
+    acc = utils.mixes_from_stack(x, fn_ref[...])
     xf = x.astype(jnp.float32)
     sqr = jnp.sum(xf * xf, axis=-1, keepdims=True)
     pre_mix, post_mix, comb_mix = utils.mhc_gates_in_block(
@@ -383,9 +382,7 @@ def mhc_pre(
 )
 def mhc_pre_gated(
     residual: jax.Array,
-    fn_hi: jax.Array,
-    fn_mid: jax.Array,
-    fn_lo: jax.Array,
+    fn_stack: jax.Array,
     gate_table: jax.Array,
     norm_weight: jax.Array,
     rms_eps: float,
@@ -398,23 +395,22 @@ def mhc_pre_gated(
     token_block_size: int = 256,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``mhc_pre`` as one Pallas kernel with pre-split weights, its layer
+    """``mhc_pre`` as one Pallas kernel with prepared weights, its layer
     input RMS-normalized by ``norm_weight`` (hidden_size,).
 
-    The weights are ``utils.split_fn3(fn)`` and ``utils.gate_table``, built
+    The weights are ``utils.stack_fn3(fn)`` and ``utils.gate_table``, built
     once at load. Returns (post_mix (..., hc_mult, 1) f32, comb_mix
     (..., hc_mult, hc_mult) f32, normed layer_input (..., hidden_size) bf16).
     """
     assert residual.dtype == jnp.bfloat16, residual.dtype
-    for chunk in (fn_hi, fn_mid, fn_lo):
-        assert chunk.dtype == jnp.bfloat16, chunk.dtype
+    assert fn_stack.dtype == jnp.bfloat16, fn_stack.dtype
     assert gate_table.shape == utils.GATE_TABLE_SHAPE, gate_table.shape
 
     outer_shape = residual.shape[:-2]
     hc_mult, hidden_size = residual.shape[-2:]
     hc_hidden = hc_mult * hidden_size
-    hc_mult3 = fn_hi.shape[0]
-    assert fn_hi.shape == (hc_mult3, hc_hidden), (fn_hi.shape, residual.shape)
+    hc_mult3 = (2 + hc_mult) * hc_mult
+    assert fn_stack.shape == (3 * hc_mult3, hc_hidden), (fn_stack.shape, residual.shape)
     x2d = residual.reshape(-1, hc_hidden)
     num_tokens = x2d.shape[0]
 
@@ -448,7 +444,6 @@ def mhc_pre_gated(
         disable_bounds_checks=True,
     )
 
-    resident = pl.BlockSpec((hc_mult3, hc_hidden), lambda i: (0, 0))
     post_mix, comb_mix, layer2d = pl.pallas_call(
         functools.partial(
             _gated_pre_kernel,
@@ -464,9 +459,7 @@ def mhc_pre_gated(
         grid=(padded_tokens // tb,),
         in_specs=[
             pl.BlockSpec((tb, hc_hidden), lambda i: (i, 0)),
-            resident,
-            resident,
-            resident,
+            pl.BlockSpec(fn_stack.shape, lambda i: (0, 0)),
             pl.BlockSpec(utils.GATE_TABLE_SHAPE, lambda i: (0, 0)),
             pl.BlockSpec((1, hidden_size), lambda i: (0, 0)),
         ],
@@ -484,9 +477,7 @@ def mhc_pre_gated(
         cost_estimate=cost_estimate,
     )(
         x2d,
-        fn_hi,
-        fn_mid,
-        fn_lo,
+        fn_stack,
         gate_table,
         norm_weight.reshape(1, hidden_size).astype(jnp.float32),
     )

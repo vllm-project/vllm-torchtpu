@@ -370,15 +370,15 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
             {"reduce_fused": False, "operands_in_hbm": follows_moe},
         )
     ]
-    want = (hc.fn_hi, hc.fn_mid, hc.fn_lo, hc.gate_table, hc.sublayer_norm_weight)
+    want = (hc.fn_stack, hc.gate_table, hc.sublayer_norm_weight)
     for weights in calls:
         assert len(weights) == len(want)
         assert all(got is w for got, w in zip(weights, want))
 
 
 def test_hyper_connection_prepares_its_weights_once_at_load():
-    """`process_weights_after_loading` splits `fn` into three bf16 chunks that
-    sum back to it and packs `scale` / `base` into the gate table; a forward
+    """`process_weights_after_loading` splits `fn` into three stacked bf16
+    chunks that sum back to it and packs `scale` / `base` into the gate table; a forward
     before it refuses to run on the uninitialized buffers."""
     hc = _hc_site()
     with torch.no_grad():
@@ -389,9 +389,11 @@ def test_hyper_connection_prepares_its_weights_once_at_load():
         hc.pre(torch.randn(5, 4, 8, dtype=torch.bfloat16))
 
     hc.process_weights_after_loading()
-    for chunk in (hc.fn_hi, hc.fn_mid, hc.fn_lo):
-        assert chunk.dtype == torch.bfloat16 and chunk.shape == hc.fn.shape
-    total = hc.fn_hi.double() + hc.fn_mid.double() + hc.fn_lo.double()
+    assert hc.fn_stack.dtype == torch.bfloat16
+    chunks = hc.fn_stack.double().chunk(3)
+    for chunk in chunks:
+        assert chunk.shape == hc.fn.shape
+    total = chunks[0] + chunks[1] + chunks[2]
     torch.testing.assert_close(total, hc.fn.double(), rtol=0, atol=0)
     scale_row = hc.gate_table[0, :24]
     torch.testing.assert_close(scale_row[:4], torch.full((4,), 0.5))

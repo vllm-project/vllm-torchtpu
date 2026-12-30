@@ -143,9 +143,7 @@ def _mhc_fused_post_pre_jax(
 
 def _mhc_pre_gated_jax(
     residual: jax.Array,
-    fn_hi: jax.Array,
-    fn_mid: jax.Array,
-    fn_lo: jax.Array,
+    fn_stack: jax.Array,
     gate_table: jax.Array,
     norm_weight: jax.Array,
     *,
@@ -159,9 +157,7 @@ def _mhc_pre_gated_jax(
     """The whole pre, its output RMS-normalized, as one kernel."""
     return pre_kernel.mhc_pre_gated(
         residual,
-        fn_hi,
-        fn_mid,
-        fn_lo,
+        fn_stack,
         gate_table,
         norm_weight,
         rms_eps,
@@ -178,9 +174,7 @@ def _mhc_fused_gated_jax(
     residual: jax.Array,
     post_layer_mix: jax.Array,
     comb_res_mix: jax.Array,
-    fn_hi: jax.Array,
-    fn_mid: jax.Array,
-    fn_lo: jax.Array,
+    fn_stack: jax.Array,
     gate_table: jax.Array,
     norm_weight: jax.Array,
     *,
@@ -198,9 +192,7 @@ def _mhc_fused_gated_jax(
         residual,
         post_layer_mix,
         comb_res_mix,
-        fn_hi,
-        fn_mid,
-        fn_lo,
+        fn_stack,
         gate_table,
         norm_weight,
         rms_eps,
@@ -411,16 +403,14 @@ def get_mhc_ops(
 class MHCPreparedWeights(NamedTuple):
     """One mHC site's weights in the gated kernels' layout (``prepare_mhc_weights``)."""
 
-    fn_hi: torch.Tensor  # (hc_mult3, hc_mult * hidden_size) bf16
-    fn_mid: torch.Tensor
-    fn_lo: torch.Tensor
+    fn_stack: torch.Tensor  # (3 * hc_mult3, hc_mult * hidden_size) bf16
     gate_table: torch.Tensor  # utils.GATE_TABLE_SHAPE f32
 
 
 def prepare_mhc_weights(
     fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor
 ) -> MHCPreparedWeights:
-    """``utils.split_fn3(fn)`` and ``utils.gate_table(hc_scale, hc_base)``, once.
+    """``utils.stack_fn3(fn)`` and ``utils.gate_table(hc_scale, hc_base)``, once.
 
     Runs on the host CPU, where every f32 -> bf16 cast is a separate
     round-to-nearest-even (no compiler can fold the round trip), and returns
@@ -444,9 +434,8 @@ def prepare_mhc_weights(
     table[mhc_utils.GATE_TABLE_BASE_ROW, :hc_mult3] = hc_base.detach().to(
         "cpu", torch.float32
     )
-    return MHCPreparedWeights(
-        *(t.contiguous().to(device) for t in (fn_hi, fn_mid, fn_lo, table))
-    )
+    fn_stack = torch.cat((fn_hi, fn_mid, fn_lo), dim=0)
+    return MHCPreparedWeights(*(t.contiguous().to(device) for t in (fn_stack, table)))
 
 
 def _gated_suffix(
@@ -465,11 +454,11 @@ def _gated_suffix(
     )
 
 
-_WEIGHT_SPECS = (P(), P(), P(), P(), P())  # fn_hi, fn_mid, fn_lo, gate_table, norm
+_WEIGHT_SPECS = (P(), P(), P())  # fn_stack, gate_table, norm
 
 
 def _mhc_pre_gated_op(*consts: Any):
-    op_name = "pallas::deepseek_v4_mhc_pre_gated_v1" + _gated_suffix(*consts)
+    op_name = "pallas::deepseek_v4_mhc_pre_gated_v2" + _gated_suffix(*consts)
     op = _mhc_op_cache.get(op_name)
     if op is None:
         op = pallas.jax_op(
@@ -487,7 +476,7 @@ def _mhc_pre_gated_op(*consts: Any):
 
 
 def _mhc_fused_gated_op(*consts: Any, operands_in_hbm: bool = False):
-    op_name = "pallas::deepseek_v4_mhc_fused_gated_v1" + _gated_suffix(*consts)
+    op_name = "pallas::deepseek_v4_mhc_fused_gated_v2" + _gated_suffix(*consts)
     if operands_in_hbm:
         op_name += "_hbm"
     op = _mhc_op_cache.get(op_name)
@@ -544,7 +533,7 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
             "The mHC seam reduces its sublayer's TP-partial output over the EP "
             "mesh, so the EP group must be the TP group."
         )
-    op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v1" + _gated_suffix(*consts)
+    op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v2" + _gated_suffix(*consts)
     op = _mhc_op_cache.get(op_name)
     if op is not None:
         return op
@@ -582,9 +571,7 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
         residual: jax.Array,
         post_layer_mix: jax.Array,
         comb_res_mix: jax.Array,
-        fn_hi: jax.Array,
-        fn_mid: jax.Array,
-        fn_lo: jax.Array,
+        fn_stack: jax.Array,
         gate_table: jax.Array,
         norm_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -599,9 +586,7 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
             residual,
             post_layer_mix,
             comb_res_mix,
-            fn_hi,
-            fn_mid,
-            fn_lo,
+            fn_stack,
             gate_table,
             norm_weight,
         )
@@ -622,11 +607,11 @@ class MHCGatedOps(NamedTuple):
     """The gated mHC ops: each site's gates, Sinkhorn and sublayer-input
     RMSNorm run inside its kernel, on ``MHCPreparedWeights``.
 
-    ``pre(residual, fn_hi, fn_mid, fn_lo, gate_table, norm_weight)``
+    ``pre(residual, fn_stack, gate_table, norm_weight)``
         ``MHCOps.pre``'s outputs, the layer input RMS-normalized by
         ``norm_weight`` (hidden_size,) f32.
-    ``fused(x, residual, post_layer_mix, comb_res_mix, fn_hi, fn_mid, fn_lo,
-    gate_table, norm_weight)``
+    ``fused(x, residual, post_layer_mix, comb_res_mix, fn_stack, gate_table,
+    norm_weight)``
         ``MHCOps.fused``'s outputs, the layer input normalized likewise.
     ``post`` is ``MHCOps.post``.
     ``reduce_fused``, when asked for: ``fused`` with `x` the sublayer's
