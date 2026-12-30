@@ -30,11 +30,19 @@ from vllm_torchtpu.platforms import tpu_platform
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
+_REMOVED_ENV_VARS = (
+    REMOVED,
+    "TPU_MOE_TOPK_WEIGHTS_FLOAT32",
+    "TPU_MOE_PACKED_DISPATCH",
+    "USE_TPU_PCP_MANAGER",
+)
 
 
 @pytest.fixture
-def vllm_config():
+def vllm_config(monkeypatch):
     """A plain single-host config: nothing else in the check may reject it."""
+    for name in _REMOVED_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     config = MagicMock(spec=VllmConfig)
     config.additional_config = {}
     config.model_config.is_hybrid = False
@@ -75,12 +83,14 @@ def test_startup_accepts_the_knob_unset(
 
 
 @pytest.mark.parametrize("value", ["1", "0", ""])
-def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, value):
+@pytest.mark.parametrize(
+    "name", ["TPU_MOE_TOPK_WEIGHTS_FLOAT32", "TPU_MOE_PACKED_DISPATCH"]
+)
+def test_startup_rejects_removed_moe_env(monkeypatch, vllm_config, name, value):
     """The setting moved to additional_config; naming the old knob fails."""
-    monkeypatch.delenv(REMOVED, raising=False)
-    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", value)
+    monkeypatch.setenv(name, value)
 
-    with pytest.raises(ValueError, match='"tpu_moe_topk_weights_float32": true'):
+    with pytest.raises(ValueError, match=f'"{name.lower()}": true'):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
@@ -100,13 +110,16 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
     [
         "tpu_moe_silu_bf16",
         "tpu_moe_topk_weights_float32",
+        "tpu_moe_packed_dispatch",
         "tpu_rope_in_graph",
         "tpu_dense_sequence_parallel",
+        "tpu_fused_rmsnorm_fp8",
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
         "tpu_stage3_park_send_registration",
+        "tpu_newreq_blkarr",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
@@ -119,19 +132,31 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize(
+    ("key", "target"),
+    [
+        (
+            "tpu_emit_placement",
+            "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        ),
+        (
+            "tpu_newreq_blkarr",
+            "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ),
+    ],
+)
 def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
-    monkeypatch, vllm_config
+    monkeypatch, vllm_config, key, target
 ):
-    """The registry runs the placement patch once per process; later configs skip it."""
-    target = "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook"
+    """The registry runs each patch once per process; later configs skip it."""
     assert any(entry.target == target for entry in patch_registry.PATCHES)
     monkeypatch.setattr(patch_registry, "_applied", {*patch_registry._applied, target})
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
     monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
-    vllm_config.additional_config = {"tpu_emit_placement": "true"}
+    vllm_config.additional_config = {key: "true"}
 
-    with pytest.raises(ValueError, match="tpu_emit_placement"):
+    with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
 
 

@@ -68,6 +68,90 @@ class SharedFeatures:
     # (models/qwen3_5/README.md, "GDN kernel copy").
     gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
 
+    # Engine core: prefix hits at the hash block inside a group block D times
+    # larger, with vLLM DCP size 1 (core/internal_dcp_fine_prefix.py).
+    # Off by default: only DCP inside a model gives this layout.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    # Graph-neutral: only the scheduler reads it; the runner's copy path is unchanged.
+    internal_dcp_fine_prefix: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # With internal_dcp_fine_prefix: at free, also register the hash boundaries
+    # inside the request's last block. Needs a Mamba checkpoint at each of them
+    # (prefix_cache_retention_interval) to raise the hit; at 0 it is metadata only.
+    # Off by default: same layout as internal_dcp_fine_prefix.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): removed with it.
+    # Graph-neutral, like internal_dcp_fine_prefix.
+    internal_dcp_fine_prefix_seq_tail: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # `gdn_kernel_module` options (`gdn_attention_op.gdn_kernel_options`).
+    # Off by default: kernels/gdn/v3 takes none. TODO(yinlin09): removed once
+    # the kernel paths they select move into kernels/gdn/v3 and a same-rig
+    # decode A/B of Qwen3.5 with MTP on v7x and v6e shows no step slower with
+    # them on.
+    gdn_kernel_options: tuple = ()
+    gdn_pooled_kernel_options: tuple = ()
+
+    # GDN layers and the runner (speculative decoding of at least 2 tokens on
+    # the unified pool): keep two state blocks per request, the verify
+    # window's start state and its last state, instead of one per window
+    # position (docs/developers_guide/model_directories.md, "Two-slot GDN
+    # checkpoints"). Needs a `gdn_kernel_module` that runs them (its
+    # `two_slot_ckpts_fit`).
+    # Off by default: no kernel in kernels/gdn/v3 runs them, and they were
+    # timed only on Qwen3.8-2.4T. TODO(yinlin09): removed once two-slot
+    # checkpoints move into kernels/gdn/v3 and a same-rig decode A/B of
+    # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
+    gdn_two_slot_ckpts: bool = False
+
+    # The batched RPA kernel package whose kernel the batched RPA attention
+    # layers run (`layers/adapter/attention.batched_rpa_kernel_module`; the
+    # default, kernels/experimental/batched_rpa, is called directly). A model
+    # directory with its own copy of the kernel names the copy, which builds
+    # each layer's kernel call and its options, for the configurations it was
+    # validated on (`models/qwen3_5`, Qwen3.8-2.4T decode profile).
+    # Off by default: a copy is validated only on its own model's
+    # configurations. TODO(yinlin09): removed once that copy's changes
+    # (one-pass verify windows, one-query draft passes, interior decode blocks,
+    # page runs) are folded back into kernels/experimental/batched_rpa and the
+    # copy is deleted, after a same-rig decode A/B of Qwen3.5 with MTP on the
+    # batched RPA backend shows no slower step.
+    batched_rpa_kernel_module: str = "vllm_torchtpu.kernels.experimental.batched_rpa"
+
+    # KV cache setup (batched RPA, HND pages, unified KV layout): hand every
+    # attention layer its kernel pages per manager block
+    # (`runner/kv_page_runs.bind_kv_page_runs`), which decode steps copy with
+    # one DMA. Needs a `batched_rpa_kernel_module` whose kernel copies them.
+    # Off by default: timed only on Qwen3.8-2.4T decode. TODO(yinlin09): make
+    # it the default and delete this field once a same-rig decode A/B of a
+    # second model with HND pages shows no slower step and the page-run kernel
+    # is folded back into kernels/experimental/batched_rpa.
+    batched_rpa_kv_page_runs: bool = False
+
+    # The module of a model directory's ragged all-to-all MoE exchange ("":
+    # none; every MoE layer keeps its main path). The NVFP4 and unquantized
+    # MoE methods offer their layers to it at weight load and run the admitted
+    # ones with it, and the MoE runner hands it each layer whose owner combine
+    # it armed (its functions: "MoE exchange module" in
+    # docs/developers_guide/model_directories.md).
+    # Off by default: the exchange is validated only on Qwen3.8-2.4T decode
+    # under DP + EP. TODO(yinlin09): removed once a same-rig decode A/B of a
+    # second DP + EP MoE model (NVFP4 Qwen3.5-397B or GLM-5) shows no slower
+    # step with it; the exchange then moves into layers/ as a shared EP path
+    # and the folder's copy is deleted.
+    moe_exchange_module: str = ""
+
+    # The router top-k module that `moe_routing.select_experts` tries first ("": none).
+    # Off by default: the softmax top-k kernel was timed only on Qwen3.8-2.4T
+    # decode. TODO(yinlin09): removed once the kernel moves to
+    # kernels/router_topk.py after a same-rig decode A/B of a second
+    # softmax-scored MoE model shows no slower step with it.
+    moe_router_topk_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -83,6 +167,32 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        for name in ("gdn_kernel_options", "gdn_pooled_kernel_options"):
+            self._check_gdn_kernel_options(name, self.__dict__[name])
+
+    def _check_gdn_kernel_options(self, name: str, options: tuple) -> None:
+        """Options are (name, bool) pairs with unique names, and only for a
+        `gdn_kernel_module` other than kernels/gdn/v3."""
+        if not all(
+            isinstance(option, tuple)
+            and len(option) == 2
+            and isinstance(option[0], str)
+            and isinstance(option[1], bool)
+            for option in options
+        ):
+            raise TypeError(
+                f"shared feature {name!r} must be (name, bool) pairs, got {options!r}"
+            )
+        names = [option[0] for option in options]
+        if len(set(names)) != len(names):
+            raise ValueError(
+                f"shared feature {name!r} names an option twice: {options!r}"
+            )
+        if options and self.gdn_kernel_module == SharedFeatures.gdn_kernel_module:
+            raise ValueError(
+                f"shared feature {name!r} needs a gdn_kernel_module whose kernel "
+                f"takes it; kernels/gdn/v3 takes none, got {options!r}"
+            )
 
 
 _current = SharedFeatures()
