@@ -1326,12 +1326,10 @@ def _attend_step(
 
     live = [is_live(req) for req in step_reqs]
     # With every request of the step live, their attentions share one
-    # block, so one request's vector work fills the other's MXU waits.
-    # The first step attends them one by one instead: the later
-    # requests' pages land while the first one computes.
+    # block, so one request's vector work fills the other's MXU waits;
+    # the first step too (its wait for all of its pages measured cheaper
+    # than attending them one by one).
     every = functools.reduce(jnp.logical_and, live)
-    if group > 1:
-        every = every & (g > 0)
     if "pagemask" in opt:
         # ... and their uncached keys within the last rows.
         for req in step_reqs:
