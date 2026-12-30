@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 import sympy
 import torch
 import torch.fx as fx
+from torch._dynamo.source import ConstantSource
 
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
@@ -179,6 +180,12 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(_input_signature(value) for value in _placeholder_values(graph))
 
 
+def _root_source(source: Any) -> Any:
+    while (base := getattr(source, "base", None)) is not None:
+        source = base
+    return source
+
+
 def _inputs(graph: fx.GraphModule) -> tuple:
     """Every placeholder as (identity or None, signature).
 
@@ -207,8 +214,12 @@ def _inputs(graph: fx.GraphModule) -> tuple:
             if len(expr.free_symbols) == 1:
                 (root,) = expr.free_symbols
                 sources = shape_env.var_to_sources.get(root, ())
-                if sources:
-                    names = frozenset(s.name for s in sources)
+                names = frozenset(
+                    s.name
+                    for s in sources
+                    if not isinstance(_root_source(s), ConstantSource)
+                )
+                if names:
                     identity = ("size", names, str(expr.subs(root, root_name)))
         return (identity, _input_signature(value))
 
@@ -470,11 +481,12 @@ class BucketExecutables:
 
                 return adapted
         # A variant that uses more of the model (a sequence-parallel bucket's
-        # weight replicas) lifts more inputs: pick the handed graph's by name.
-        # Lists of one length that the checks above refused differ for real.
+        # weight replicas) lifts more inputs, and two traces of the same length
+        # can lift the same static parameter tensors in a different order: pick
+        # the handed graph's inputs by name. Genuine mismatches return None.
         picks = (
             _pick_inputs(inputs, _inputs(graph))
-            if len(new_signature) > len(signature)
+            if len(new_signature) >= len(signature)
             else None
         )
         if picks is not None:
