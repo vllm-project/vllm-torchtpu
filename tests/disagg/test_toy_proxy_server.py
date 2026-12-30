@@ -241,10 +241,11 @@ def test_decode_router_supports_kv_aware_mode_and_logs(
         "PERF PROXY decode_routing policy=kv_aware" in rec.message
         for rec in caplog.records
     )
-    router.release(idx)
-    router.release(idx)
     router.release(-1)
     router.release(2)
+    assert router.inflight == [0, 1]
+    router.release(idx)
+    router.release(idx)
     assert router.inflight == [0, 0]
 
 
