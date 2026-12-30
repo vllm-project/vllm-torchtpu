@@ -65,6 +65,25 @@ def spec_logprobs_lists(
     )
 
 
+def split_valid_token_ids(
+    token_ids_cpu: torch.Tensor,
+) -> tuple[list[list[int]], list[int]]:
+    """Each row's tokens with the INVALID_TOKEN_ID padding dropped, and their counts.
+
+    One numpy pass over the [num_reqs, 1 + K] host copy: the equivalent torch
+    mask / sum / split / per-row tolist costs ~0.3 ms per step on the host.
+    """
+    rows = token_ids_cpu.numpy()
+    valid = rows != INVALID_TOKEN_ID
+    flat = rows[valid].tolist()
+    gen_lens = valid.sum(axis=1).tolist()
+    out, start = [], 0
+    for n in gen_lens:
+        out.append(flat[start : start + n])
+        start += n
+    return out, gen_lens
+
+
 @dataclass
 class AsyncTPUCopyState:
     """Async D2H copy state for sampled tokens.
@@ -212,11 +231,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()
         else:
-            valid_mask = selected_token_ids != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in selected_token_ids[valid_mask].split(gen_lens)
-            ]
+            valid_sampled_token_ids, gen_lens = split_valid_token_ids(
+                selected_token_ids
+            )
             if self.copy_state.spec_logprobs:
                 self._model_runner_output.logprobs = spec_logprobs_lists(
                     self.copy_state.spec_logprobs, gen_lens
