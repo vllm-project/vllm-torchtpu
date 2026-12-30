@@ -718,12 +718,14 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
 def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatch):
     """With KV prefetch at the cap and its held slots full, the prefetch-aware
     hook refuses loads and counts the refusal; the telemetry must report the
-    throttle's reservation and count nothing."""
+    throttle's reservation and count nothing. With one parked load, nothing
+    running and vLLM's own reservation at 0, the throttle reserves its
+    minimum of 128 blocks, so neither 0 nor vLLM's value passes."""
     monkeypatch.setattr(Scheduler, "_inflight_prefill_reserved_blocks", lambda self: 0)
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s.running = []
     s.num_waiting_for_streaming_input = 0
-    s._decode_throttle_switch = False
+    s._decode_throttle_switch = True
     # One held load, parked as vLLM 0.34 parks it.
     s._parked_reservations = {MagicMock(status=RequestStatus.WAITING_FOR_REMOTE_KVS): 4}
     s._inflight_prefills = set()
@@ -735,7 +737,8 @@ def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatc
     assert s._inflight_prefill_reserved_blocks() == 1 << 30
     assert s._kv_prefetch_full_refusals == 1
 
-    assert "inflight_reserved=0 " in s._admission_telemetry("budget")
+    assert s._decode_inflight_reserved_blocks() == 128
+    assert "inflight_reserved=128 " in s._admission_telemetry("budget")
     assert s._kv_prefetch_full_refusals == 1
 
 
