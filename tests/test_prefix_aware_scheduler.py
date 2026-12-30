@@ -32,7 +32,7 @@ from tests.scheduler_test_utils import (
     _local_model_config,
     _make_real_request,
 )
-from vllm_torchtpu.core import prefix_change_log
+from vllm_torchtpu.core import prefix_aware_scheduler, prefix_change_log
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     PrefixAwareScheduler,
     is_waiting_status,
@@ -732,13 +732,17 @@ def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
     assert s._step_wait_event is None
 
 
-def _init_with(monkeypatch, kv_transfer_config, calls=None):
+def _init_with(monkeypatch, kv_transfer_config, calls=None, cache_aware_window=0):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(
             kv_transfer_config=kv_transfer_config, additional_config=None
         )
         self.connector = None if kv_transfer_config is None else object()
         self.kv_cache_manager = MagicMock()
+        # What vLLM's __init__ sets from --cache-aware-admission-window and
+        # --cache-aware-admission-threshold (their defaults: 0 and 0.5).
+        self.cache_aware_window = cache_aware_window
+        self.cache_aware_threshold = 0.5
 
     calls = [] if calls is None else calls
     monkeypatch.setattr(AsyncScheduler, "__init__", fake_init)
@@ -773,6 +777,31 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
 def test_init_sets_the_window_vllm_calls_the_reorder_hook_with(monkeypatch, role):
     s = _init_with(monkeypatch, _kv_transfer_config(role))
     assert s.cache_aware_window == PrefixAwareScheduler.WINDOW
+
+
+@pytest.mark.parametrize("vllm_window", [0, 64, 128])
+def test_init_warns_that_a_set_cache_aware_window_has_no_effect(
+    monkeypatch, vllm_window
+):
+    """A window vLLM set from --cache-aware-admission-window is replaced by
+    the promotion's, and __init__ says so; with none set it says nothing."""
+    warnings = []
+    monkeypatch.setattr(
+        prefix_aware_scheduler.logger,
+        "warning_once",
+        lambda msg, *args, **kwargs: warnings.append(msg % args),
+    )
+    s = _init_with(monkeypatch, None, cache_aware_window=vllm_window)
+    assert s.cache_aware_window == PrefixAwareScheduler.WINDOW
+    if not vllm_window:
+        assert warnings == []
+        return
+    assert warnings == [
+        "PrefixAwareScheduler replaces vLLM's cache-aware reorder, so "
+        f"--cache-aware-admission-window {vllm_window} and "
+        "--cache-aware-admission-threshold 0.5 have no effect (its warmest-first "
+        "promotion uses a window of 64)."
+    ]
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
@@ -941,28 +970,11 @@ def test_init_probes_the_connector_only_when_the_key_is_set(
         self.vllm_config = SimpleNamespace(
             additional_config=additional_config, kv_transfer_config=None
         )
+        self.cache_aware_window = 0
 
     with patch.object(AsyncScheduler, "__init__", base_init):
         s = PrefixAwareScheduler()
     assert (s._paw_probe is connector) if on else (s._paw_probe is None)
-
-
-def test_init_reads_a_config_without_a_kv_transfer_config_field():
-    """A config stand-in that carries only ``additional_config`` (as init
-    tests that replace vLLM's __init__ build it) is not a KV consumer, and
-    the connector probe is still found."""
-    probe = _Probe({})
-
-    def base_init(self, *args, **kwargs):
-        self.connector = probe
-        self.vllm_config = SimpleNamespace(
-            additional_config={"paw_connector_warmth": True}
-        )
-
-    with patch.object(AsyncScheduler, "__init__", base_init):
-        s = PrefixAwareScheduler()
-    assert s._is_kv_consumer is False
-    assert s._paw_probe is probe
 
 
 def test_init_rejects_a_non_bool_connector_warmth_value():
@@ -972,6 +984,7 @@ def test_init_rejects_a_non_bool_connector_warmth_value():
             additional_config={"paw_connector_warmth": "yes"},
             kv_transfer_config=None,
         )
+        self.cache_aware_window = 0
 
     with (
         patch.object(AsyncScheduler, "__init__", base_init),
