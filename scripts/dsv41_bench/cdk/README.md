@@ -39,11 +39,12 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; the two older runs agree within 0.6%):
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; a repeat agrees within 0.2%):
 
 | Tree | M tok/$, 28 chips | x | `d0` | `d1` | errors |
 |---|---|---|---|---|---|
-| e9a9dc1c1e | 1,681 | 204.0 | 1,681 at 203.1 | 1,681 at 204.9 | 0.00% |
+| e9a9dc1c1e | 1,681 | 204.1 | 1,681 at 203.1 | 1,681 at 204.9 | 0.00% |
+| e9a9dc1c1e, repeat | 1,678 | 204.1 | 1,679 at 204.7 | 1,677 at 203.8 | 0.00% |
 | 8b2e0d4306 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
 | 0d80ae8260 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
 
