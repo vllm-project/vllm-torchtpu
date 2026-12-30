@@ -406,6 +406,7 @@ def _shared_slice(runner) -> tuple | None:
     """This rank's shared-expert tensors in the kernel's layout, or None. The
     gate weight (last entry) is None for an ungated shared expert, and both
     scales are None for a bf16 one."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
     from vllm_torchtpu.layers.adapter.quantization.unquantized import (
         VllmUnquantizedLinearMethod,
     )
@@ -465,6 +466,15 @@ def _shared_slice(runner) -> tuple | None:
         or shared_w1.dtype != torch.float8_e4m3fn
     ):
         return None
+    else:
+        for lin in (gate_up, down):
+            qm = getattr(lin, "quant_method", None)
+            if (
+                isinstance(qm, VllmFp8LinearMethodTPU)
+                and qm.online_fp8
+                and qm.w8a16_max_rows > 0
+            ):
+                return None
     shared_gate_weight = None if gate is None else getattr(gate, "weight", None)
     if gate is not None and (
         shared_gate_weight is None

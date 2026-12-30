@@ -474,9 +474,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         `_forward_fused_pooled_pcp` hands `in_proj_qkvz.weight` and
         `weight_scale` straight to `gdn_pooled_pcp_op`, bypassing
         `VllmFp8LinearMethodTPU.apply` and always quantizing activations.
-        Online FP8 rejects positive `w8a16_max_rows` on this layer and
-        normalizes inherited `TPU_FP8_LINEAR_W8A16_MAX_ROWS` to 0 so startup
-        validation and logs match execution.
+        Because this marker is attached after `resolve_online_fp8`, this method
+        rejects positive `policy.w8a16_max_rows` and zeroes both
+        `method.w8a16_max_rows` and `method.linear_config.w8a16_max_rows` for
+        online-FP8 `in_proj_qkvz`; `validate_online_fp8` verifies that invariant
+        after load so startup validation and logs match execution.
         """
         if (
             not pcp_enabled

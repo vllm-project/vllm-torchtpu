@@ -849,6 +849,81 @@ def test_shared_slice_declines_bias_and_reduce_results(monkeypatch):
     assert bridge._admit(_glm_runner(mlp_reduced), 2) is None
 
 
+@pytest.mark.parametrize("proj_name", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize(
+    ("env_max_rows", "online", "policy_max_rows", "expected_rows", "admitted"),
+    [
+        (0, True, 64, 64, False),
+        (64, True, None, 64, False),
+        (64, True, 0, 0, True),
+        (64, False, None, 64, True),
+    ],
+)
+def test_shared_slice_online_fp8_w8a16_max_rows(
+    monkeypatch,
+    proj_name,
+    env_max_rows,
+    online,
+    policy_max_rows,
+    expected_rows,
+    admitted,
+):
+    import vllm.distributed
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        VllmFp8Config,
+        VllmFp8LinearMethodTPU,
+        resolve_online_fp8,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_fp8
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.delitem(vars(envs), "TPU_FP8_LINEAR_W8A16_MAX_ROWS", raising=False)
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", str(env_max_rows))
+
+    prefix = f"model.layers.0.mlp.shared_experts.{proj_name}"
+    stub = LinearBase.__new__(LinearBase)
+    torch.nn.Module.__init__(stub)
+    stub.output_size = 256 if proj_name == "gate_up_proj" else 512
+    if online:
+        cfg = VllmFp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            ignored_layers=[prefix],
+        )
+        opts = {} if policy_max_rows is None else {"w8a16_max_rows": policy_max_rows}
+        attach_online_fp8(
+            cfg,
+            SimpleNamespace(
+                additional_config={
+                    "tpu_online_fp8": {"enabled": True, "targets": [prefix], **opts}
+                }
+            ),
+        )
+        method = resolve_online_fp8(cfg, stub, prefix, UnquantizedLinearMethod())
+        assert isinstance(method, VllmFp8LinearMethodTPU)
+    else:
+        cfg = VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
+        )
+        method = VllmFp8LinearMethodTPU(cfg, cfg.get_linear_config(stub), prefix=prefix)
+    assert method.online_fp8 is online
+    assert method.w8a16_max_rows == expected_rows
+
+    mlp = DeepseekV2MLP(512, 128)
+    getattr(mlp, proj_name).quant_method = method
+    runner = _glm_runner(mlp)
+    if admitted:
+        assert bridge._shared_slice(runner) is not None
+        assert bridge._admit(runner, 2) is not None
+    else:
+        assert bridge._shared_slice(runner) is None
+        assert bridge._admit(runner, 2) is None
+
+
 def test_admission_declines_hash_routing(monkeypatch):
     """Layers with a hash-routing table are declined: stock FP8 does not pass
     input_ids to moe_routing.route, so admitting them would risk cross-cap
