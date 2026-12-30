@@ -238,7 +238,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 `--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler` admits, among the first 64 waiting requests, the one with the fewest uncached prompt tokens first (preempted requests before all others). On a decode instance (`kv_role="kv_consumer"`) it also:
 
 * **Runs decoding requests before partial prefills.** Each step moves the decoding requests (those vLLM does not mark `is_prefill_chunk`) ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
-* **Promotes in both waiting queues.** Once per step, before vLLM's waiting scan, the warmest request of `kv_holding_waiting` and of `waiting` moves to the head of its queue. `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) is not reordered.
+* **Promotes in each waiting queue.** Once per step, just before vLLM's waiting scan, the warmest request of `kv_holding_waiting`, of `waiting` and of `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) moves to the head of its queue. vLLM still picks between the heads of `waiting` and `async_kv_waiting` by arrival time, and starts loads from `async_kv_waiting` alone while no running slot is free.
 * **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's `prefix_change_log` entry keeps the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own, and when `tpu_scheduler.promote_warmest` is false.
 * **Logs telemetry** once a minute (below).
 
@@ -257,6 +257,8 @@ The `tpu_scheduler` section of `--additional-config` (`vllm_torchtpu/core/schedu
 ```bash
 --additional-config '{"tpu_scheduler": {"kv_prefetch": true, "decode_inflight_throttle": true}}'
 ```
+
+The promotion runs where vLLM runs its cache-aware reorder (`_reorder_waiting_by_cached_prefix`), which it replaces: after vLLM's `new_step_starts()` and the running requests, so a prefix the previous step computed counts as cached, as it does for the waiting scan's own lookup. `--cache-aware-admission-window` and `--cache-aware-admission-threshold` therefore have no effect with this scheduler. vLLM skips that call on a step that preempted a request, while all requests are paused, and on a step that defers prefills (DP prefill balancing or `--prefill-schedule-interval` above 1); no promotion runs on those steps.
 
 Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform then keeps the configured class and turns its pipeline chunk sizing off. Leave `--scheduler-cls` unset there, so that the platform installs its pipeline chunk scheduler.
 

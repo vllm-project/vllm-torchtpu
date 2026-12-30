@@ -39,7 +39,9 @@ def test_promote_switch(val, expect):
 
 
 @pytest.mark.parametrize("on", [True, False])
-def test_schedule_promotes_only_when_on(monkeypatch, on):
+def test_the_reorder_hook_promotes_only_when_on(monkeypatch, on):
+    """The promotion runs from _reorder_waiting_by_cached_prefix, which vLLM's
+    schedule() calls; schedule() itself does not promote."""
     calls = []
     out = SchedulerOutput.make_empty()
     monkeypatch.setattr(AsyncScheduler, "schedule", lambda self, *a, **k: out)
@@ -62,12 +64,16 @@ def test_schedule_promotes_only_when_on(monkeypatch, on):
     )
     s._select_waiting_queue_for_scheduling = lambda: calls.append(1)
     assert s.schedule() is out
+    assert calls == []
+    s._reorder_waiting_by_cached_prefix()
     assert calls == ([1] if on else [])
 
 
 @pytest.mark.parametrize("on", [True, False])
 @pytest.mark.parametrize("holding", [False, True], ids=["waiting", "kv_holding"])
-def test_schedule_off_a_decode_leg_promotes_only_when_on(monkeypatch, on, holding):
+def test_the_reorder_hook_off_a_decode_leg_promotes_only_when_on(
+    monkeypatch, on, holding
+):
     """Any other engine (no KV transfer, a KV producer, kv_both) promotes the
     first non-empty waiting queue, kv_holding_waiting before waiting as vLLM
     drains them, and the switch turns that off too."""
@@ -83,6 +89,8 @@ def test_schedule_off_a_decode_leg_promotes_only_when_on(monkeypatch, on, holdin
     s._promote_warmest_switch = on
     s._promote_warmest = promoted.append
     assert s.schedule() == "out"
+    assert promoted == []
+    s._reorder_waiting_by_cached_prefix()
     first = s.kv_holding_waiting if holding else s.waiting
     assert [q is first for q in promoted] == ([True] if on else [])
 
