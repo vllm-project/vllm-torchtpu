@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU and TPU tests for the model-agnostic greedy DFlash2 proposer."""
+"""CPU and TPU tests for the model-agnostic DFlash2 proposer."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import contextlib
+from types import MethodType, SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -29,8 +31,13 @@ from vllm.config import (
 )
 from vllm.model_executor.models.registry import ModelRegistry
 
+from vllm_torchtpu.spec_decode import dflash as dflash_module
+from vllm_torchtpu.spec_decode import dflash2 as dflash2_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
-from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer, selector_walk
+from vllm_torchtpu.spec_decode.dflash2 import (
+    DFlash2Proposer,
+    selector_walk,
+)
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
@@ -79,6 +86,24 @@ def _make_proposer(
         head_dtype=head_dtype,
         **fields,
     )
+
+
+def _enable_probabilistic(monkeypatch) -> None:
+    monkeypatch.setattr(dflash2_module, "_PROBABILISTIC_ENABLED", True)
+
+
+def _patch_super_load(monkeypatch, draft) -> None:
+    def _fake_super_load(self, target_model):
+        self.draft_model = draft
+
+    monkeypatch.setattr(DFlashProposer, "load_model", _fake_super_load)
+
+
+@contextlib.contextmanager
+def _recording_context(events: list[str]):
+    events.append("enter")
+    yield
+    events.append("exit")
 
 
 class _ToyBackbone(nn.Module):
@@ -197,13 +222,31 @@ def _reference_draft_step(
 
 def _toy_setup(
     seed: int = 0,
+    num_reqs: int = 2,
+    **spec_fields,
 ) -> tuple[DFlash2Proposer, torch.Tensor, torch.Tensor, int]:
-    proposer = _make_proposer(num_speculative_tokens=3)
+    proposer = _make_proposer(num_speculative_tokens=3, **spec_fields)
     proposer.draft_model = _build_toy_drafter(seed=seed)
     block_size = proposer.block_size
-    input_ids = torch.arange(2 * block_size, dtype=torch.int64) % VOCAB
-    positions = torch.arange(2 * block_size, dtype=torch.int64)
+    input_ids = torch.arange(num_reqs * block_size, dtype=torch.int64) % VOCAB
+    positions = torch.arange(num_reqs * block_size, dtype=torch.int64)
     return proposer, input_ids, positions, block_size
+
+
+def _walk_fixture() -> tuple[torch.Tensor, torch.Tensor]:
+    # R=1, N=3, k=3: step 0 reads row 0 -> argmax tie (10.0 at idx 1 and 2) -> idx 1.
+    # Step 1 reads row 1 -> max at idx 2. Step 2 reads row 2 -> max at idx 0
+    # (rows 0 and 1 peak at idx 2 so reading the wrong row would fail).
+    edges = torch.full((1, 3, 3, 3), -100.0)
+    edges[0, 0, 0] = torch.tensor([1.0, 10.0, 10.0])
+    edges[0, 1, 1] = torch.tensor([0.0, 2.0, 5.0])
+    edges[0, 2, 0] = torch.tensor([0.0, 0.0, 50.0])
+    edges[0, 2, 1] = torch.tensor([0.0, 0.0, 50.0])
+    edges[0, 2, 2] = torch.tensor([9.0, 3.0, 1.0])
+    cand_ids = torch.tensor(
+        [[[10, 11, 12], [20, 21, 22], [30, 31, 32]]], dtype=torch.int64
+    )
+    return edges, cand_ids
 
 
 @pytest.mark.usefixtures("tensor_parallel_group")
@@ -224,21 +267,21 @@ def test_draft_step_matches_reference_and_selector_changes_choices():
     assert not torch.equal(draft_ids, pairwise_only_ids)
 
 
-def test_selector_walk_follows_predecessor_row_and_breaks_ties_low():
-    # R=1, N=3, k=3: step 0 reads row 0 -> argmax tie (10.0 at idx 1 and 2) -> idx 1.
-    # Step 1 reads row 1 -> max at idx 2. Step 2 reads row 2 -> max at idx 0
-    # (rows 0 and 1 peak at idx 2 so reading the wrong row would fail).
-    edges = torch.full((1, 3, 3, 3), -100.0)
-    edges[0, 0, 0] = torch.tensor([1.0, 10.0, 10.0])
-    edges[0, 1, 1] = torch.tensor([0.0, 2.0, 5.0])
-    edges[0, 2, 0] = torch.tensor([0.0, 0.0, 50.0])
-    edges[0, 2, 1] = torch.tensor([0.0, 0.0, 50.0])
-    edges[0, 2, 2] = torch.tensor([9.0, 3.0, 1.0])
-    cand_ids = torch.tensor(
-        [[[10, 11, 12], [20, 21, 22], [30, 31, 32]]], dtype=torch.int64
-    )
+@pytest.mark.parametrize("mode", ["greedy", "t0_adversarial", "zero_noise"])
+def test_selector_walk_follows_predecessor_row_and_breaks_ties_low(mode):
+    edges, cand_ids = _walk_fixture()
+    if mode == "greedy":
+        temps, uniform = None, None
+    elif mode == "t0_adversarial":
+        temps = torch.zeros(1, dtype=torch.float32)
+        uniform = torch.full((1, 3, 3), 0.1)
+        uniform[:, :, 0] = 1.0 - 1e-7
+    else:
+        temps = torch.tensor([0.7], dtype=torch.float32)
+        uniform = torch.full((1, 3, 3), 0.5)
 
-    draft_ids = selector_walk(edges, cand_ids)
+    draft_ids, q = selector_walk(edges, cand_ids, temps, uniform)
+    assert (q is None) is (mode == "greedy")
     assert torch.equal(draft_ids, torch.tensor([[11, 22, 30]], dtype=torch.int64))
 
 
@@ -298,11 +341,7 @@ def test_padded_bucket_preserves_live_rows():
 )
 def test_load_model_checks_drafter_contract(monkeypatch, fake_draft, expected_msg):
     proposer = _make_proposer()
-
-    def _fake_super_load(self, target_model):
-        self.draft_model = fake_draft
-
-    monkeypatch.setattr(DFlashProposer, "load_model", _fake_super_load)
+    _patch_super_load(monkeypatch, fake_draft)
     with pytest.raises(RuntimeError, match=expected_msg):
         proposer.load_model(target_model=None)
 
@@ -311,11 +350,7 @@ def test_load_model_checks_drafter_contract(monkeypatch, fake_draft, expected_ms
 def test_load_model_accepts_valid_drafter(monkeypatch):
     proposer = _make_proposer()
     valid_draft = _build_toy_drafter()
-
-    def _fake_super_load(self, target_model):
-        self.draft_model = valid_draft
-
-    monkeypatch.setattr(DFlashProposer, "load_model", _fake_super_load)
+    _patch_super_load(monkeypatch, valid_draft)
     proposer.load_model(target_model=None)
     assert proposer.draft_model is valid_draft
 
@@ -323,7 +358,7 @@ def test_load_model_accepts_valid_drafter(monkeypatch):
 @pytest.mark.parametrize(
     "spec_override, match",
     [
-        ({"draft_sample_method": "probabilistic"}, "draft_sample_method"),
+        ({"draft_sample_method": "probabilistic"}, "verification consumes q"),
         ({"enable_adaptive_verification": True}, "enable_adaptive_verification"),
     ],
 )
@@ -333,7 +368,33 @@ def test_init_rejects_unsupported_sampling_and_av(spec_override, match):
 
 
 @pytest.mark.usefixtures("tensor_parallel_group")
-def test_draft_step_hbm_bytes_matches_formula_and_scales():
+def test_replicated_and_lockstep_drafters_fall_back_to_greedy(monkeypatch):
+    _enable_probabilistic(monkeypatch)
+    rep_warn = mock.MagicMock()
+    lock_warn = mock.MagicMock()
+    monkeypatch.setattr(dflash_module.logger, "warning", rep_warn)
+    monkeypatch.setattr(dflash2_module.logger, "warning_once", lock_warn)
+    replicated = _make_proposer(
+        draft_sample_method="probabilistic", draft_tp=1, target_tp=2
+    )
+    assert replicated.probabilistic is False
+    rep_warn.assert_called_once()
+    assert "DFlash2" in rep_warn.call_args.args[1]
+
+    lockstep = _make_proposer(
+        draft_sample_method="probabilistic", draft_tp=2, target_tp=2
+    )
+    lockstep.runner._dp_lockstep_enabled = lambda: True
+    _patch_super_load(monkeypatch, _build_toy_drafter())
+    lockstep.load_model(target_model=None)
+    assert lockstep.probabilistic is False
+    lock_warn.assert_called_once()
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_draft_step_hbm_bytes_matches_formula_and_scales(monkeypatch):
+    _enable_probabilistic(monkeypatch)
+
     def _reserve(
         bucket: int,
         n_spec: int,
@@ -342,6 +403,7 @@ def test_draft_step_hbm_bytes_matches_formula_and_scales():
         target_tp: int = 1,
         target_dtype: torch.dtype = torch.bfloat16,
         head_dtype: torch.dtype = torch.bfloat16,
+        **spec_fields,
     ) -> int:
         proposer = _make_proposer(
             num_speculative_tokens=n_spec,
@@ -349,6 +411,7 @@ def test_draft_step_hbm_bytes_matches_formula_and_scales():
             target_tp=target_tp,
             target_dtype=target_dtype,
             head_dtype=head_dtype,
+            **spec_fields,
         )
         proposer.draft_model = _build_toy_drafter()
         proposer.draft_forward_buckets = lambda: [bucket // 2, bucket]
@@ -375,6 +438,9 @@ def test_draft_step_hbm_bytes_matches_formula_and_scales():
     assert _reserve(bucket=16, n_spec=3, head_dtype=torch.float32) == (
         small + 3 * 12 * VOCAB * 2
     )
+    assert _reserve(bucket=16, n_spec=3, draft_sample_method="probabilistic") == (
+        small + 2 * 12 * TOP_K * 4
+    )
 
 
 def test_dflash2_architectures_match_upstream_registry():
@@ -383,38 +449,265 @@ def test_dflash2_architectures_match_upstream_registry():
 
 
 @pytest.mark.usefixtures("tensor_parallel_group")
-def test_draft_step_compiles_with_fullgraph():
-    proposer, input_ids, positions, block_size = _toy_setup()
+@pytest.mark.parametrize(
+    "probabilistic", [False, True], ids=["greedy", "probabilistic"]
+)
+def test_draft_step_compiles_with_fullgraph(monkeypatch, probabilistic):
+    if probabilistic:
+        _enable_probabilistic(monkeypatch)
+        proposer, input_ids, positions, block_size = _toy_setup(
+            draft_sample_method="probabilistic"
+        )
+        fn = DFlash2Proposer._dflash_forward_and_sample_probabilistic.__wrapped__
+        args = (
+            proposer,
+            input_ids,
+            positions,
+            block_size,
+            torch.tensor([0.0, 0.8], dtype=torch.float32),
+            torch.rand(2, 3, TOP_K, generator=torch.Generator().manual_seed(5)),
+        )
+    else:
+        proposer, input_ids, positions, block_size = _toy_setup()
+        fn = DFlash2Proposer._dflash_forward_and_sample.__wrapped__
+        args = (proposer, input_ids, positions, block_size)
 
-    compiled = torch.compile(
-        DFlash2Proposer._dflash_forward_and_sample.__wrapped__,
-        backend="eager",
-        fullgraph=True,
-        dynamic=False,
-    )
-    eager_ids, _ = DFlash2Proposer._dflash_forward_and_sample.__wrapped__(
-        proposer, input_ids, positions, block_size
-    )
-    comp_ids, _ = compiled(proposer, input_ids, positions, block_size)
-    assert torch.equal(comp_ids, eager_ids)
+    compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+    eager_leaves = torch.utils._pytree.tree_leaves(fn(*args))
+    comp_leaves = torch.utils._pytree.tree_leaves(compiled(*args))
+    assert len(comp_leaves) == len(eager_leaves)
+    for comp, eager in zip(comp_leaves, eager_leaves):
+        assert torch.equal(comp, eager)
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "probabilistic", [False, True], ids=["greedy", "probabilistic"]
+)
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_draft_step_on_tpu_matches_cpu(compiled, device, tensor_parallel_group):
-    proposer, input_ids, positions, block_size = _toy_setup()
-
-    cpu_ids, _ = DFlash2Proposer._dflash_forward_and_sample.__wrapped__(
-        proposer, input_ids, positions, block_size
-    )
-
-    proposer.draft_model = proposer.draft_model.to(device)
-    fn = (
-        proposer._dflash_forward_and_sample
-        if compiled
-        else DFlash2Proposer._dflash_forward_and_sample.__wrapped__.__get__(
-            proposer, DFlash2Proposer
+def test_draft_step_on_tpu_matches_cpu(
+    monkeypatch, probabilistic, compiled, device, tensor_parallel_group
+):
+    if probabilistic:
+        _enable_probabilistic(monkeypatch)
+        proposer, input_ids, positions, block_size = _toy_setup(
+            draft_sample_method="probabilistic"
         )
+        raw_fn = DFlash2Proposer._dflash_forward_and_sample_probabilistic.__wrapped__
+        bound_fn = (
+            proposer._dflash_forward_and_sample_probabilistic
+            if compiled
+            else raw_fn.__get__(proposer, DFlash2Proposer)
+        )
+        temps = torch.tensor([0.0, 0.8], dtype=torch.float32)
+        uniform = torch.rand(2, 3, TOP_K, generator=torch.Generator().manual_seed(5))
+        cpu_ids, (cpu_cands, cpu_q) = raw_fn(
+            proposer, input_ids, positions, block_size, temps, uniform
+        )
+        proposer.draft_model = proposer.draft_model.to(device)
+        tpu_ids, (tpu_cands, tpu_q) = bound_fn(
+            input_ids.to(device),
+            positions.to(device),
+            block_size,
+            temps.to(device),
+            uniform.to(device),
+        )
+        assert torch.equal(tpu_ids.cpu(), cpu_ids)
+        assert tpu_cands.dtype == torch.int32
+        assert torch.equal(tpu_cands.cpu(), cpu_cands)
+        assert tpu_q.dtype == torch.float32
+        torch.testing.assert_close(tpu_q.cpu(), cpu_q, atol=1e-5, rtol=1e-5)
+    else:
+        proposer, input_ids, positions, block_size = _toy_setup()
+        cpu_ids, _ = DFlash2Proposer._dflash_forward_and_sample.__wrapped__(
+            proposer, input_ids, positions, block_size
+        )
+        proposer.draft_model = proposer.draft_model.to(device)
+        fn = (
+            proposer._dflash_forward_and_sample
+            if compiled
+            else DFlash2Proposer._dflash_forward_and_sample.__wrapped__.__get__(
+                proposer, DFlash2Proposer
+            )
+        )
+        tpu_ids, _ = fn(input_ids.to(device), positions.to(device), block_size)
+        assert torch.equal(tpu_ids.cpu(), cpu_ids)
+
+
+def test_selector_walk_joint_frequencies_match_q():
+    # [1, 2, 4] problem with distinct step-1 rows so reading row 0 every step
+    # fails both the exact q check and the joint distribution check.
+    edge_gen = torch.Generator().manual_seed(3)
+    edges = torch.randn(1, 2, 4, 4, generator=edge_gen) * 1.5
+    edges[:, 0] = edges[:, 0, :1]
+    cand_ids = torch.tensor([[[0, 1, 2, 3], [0, 1, 2, 3]]], dtype=torch.int64)
+    temperature = 0.7
+    draws = 5000
+    uniform = torch.rand(draws, 2, 4, generator=torch.Generator().manual_seed(0))
+    temps = torch.full((draws,), temperature, dtype=torch.float32)
+
+    draft_ids, q = selector_walk(
+        edges.expand(draws, -1, -1, -1),
+        cand_ids.expand(draws, -1, -1),
+        temps,
+        uniform,
     )
-    tpu_ids, _ = fn(input_ids.to(device), positions.to(device), block_size)
-    assert torch.equal(tpu_ids.cpu(), cpu_ids)
+    assert q is not None
+
+    q0_expected = torch.softmax(edges[0, 0, 0] / temperature, dim=-1)
+    q1_expected = torch.softmax(edges[0, 1] / temperature, dim=-1)
+    torch.testing.assert_close(q[:, 0], q0_expected.expand(draws, -1))
+    torch.testing.assert_close(q[:, 1], q1_expected[draft_ids[:, 0]])
+
+    joint_expected = q0_expected[:, None] * q1_expected
+    flat_idx = draft_ids[:, 0] * 4 + draft_ids[:, 1]
+    freq = torch.bincount(flat_idx, minlength=16).float().view(4, 4) / draws
+    sigma = torch.sqrt(joint_expected * (1.0 - joint_expected) / draws)
+    mask = joint_expected >= 0.01
+    assert (torch.abs(freq - joint_expected)[mask] <= 4.0 * sigma[mask]).all()
+
+
+def _probabilistic_setup(
+    monkeypatch,
+    *,
+    temps: list[float] | None = None,
+    all_greedy: bool = False,
+    num_reqs: int = 2,
+) -> tuple[DFlash2Proposer, torch.Generator, torch.Tensor, torch.Tensor]:
+    _enable_probabilistic(monkeypatch)
+    proposer, input_ids, positions, _ = _toy_setup(
+        num_reqs=num_reqs, draft_sample_method="probabilistic"
+    )
+    assert proposer.probabilistic is True
+    proposer._dflash_forward_and_sample = MethodType(
+        DFlash2Proposer._dflash_forward_and_sample.__wrapped__, proposer
+    )
+    proposer._dflash_forward_and_sample_probabilistic = MethodType(
+        DFlash2Proposer._dflash_forward_and_sample_probabilistic.__wrapped__, proposer
+    )
+    gen = torch.Generator().manual_seed(17)
+    proposer.runner._dp_lockstep_enabled = lambda: False
+    proposer.runner._registered_h2d_sources = set()
+    proposer.runner._unfenced_h2d_sources = []
+    proposer.runner._get_sampling_generator = lambda: gen
+    temp_vals = temps if temps is not None else [0.8, 0.0]
+    proposer.runner.input_batch = SimpleNamespace(
+        all_greedy=all_greedy,
+        temperature_cpu_tensor=torch.tensor(temp_vals, dtype=torch.float32),
+    )
+    return proposer, gen, input_ids, positions
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+def test_probabilistic_draft_forward_temperatures(monkeypatch):
+    proposer, gen, input_ids, positions = _probabilistic_setup(
+        monkeypatch, temps=[0.9, 0.0, 1e-6, 0.7, 1.3], num_reqs=5
+    )
+    chunk = SimpleNamespace(start_index=1, num_reqs=3)
+    events: list[str] = []
+    prob_fn = proposer._dflash_forward_and_sample_probabilistic
+    proposer._dflash_forward_and_sample_probabilistic = lambda *a: (
+        events.append("call"),
+        prob_fn(*a),
+    )[1]
+
+    state_before = gen.get_state()
+    draft_ids, aux = proposer._draft_forward(
+        lambda: _recording_context(events), input_ids, positions, chunk
+    )
+    assert events == ["enter", "call", "exit"]
+    assert not torch.equal(gen.get_state(), state_before)
+    assert isinstance(aux, tuple)
+    cand_ids, q = aux
+    assert cand_ids.dtype == torch.int32 and cand_ids.shape == (5, 3, TOP_K)
+    assert q.dtype == torch.float32 and q.shape == (5, 3, TOP_K)
+    assert draft_ids.shape == (5, 3)
+
+    # Chunk starts at index 1 ([0.0, 1e-6, 0.7]) with 2 padding rows.
+    # Live temperatures are copied through without clamping; padding rows are 0.0.
+    staged_temps, _ = proposer.runner._unfenced_h2d_sources[-1]
+    assert torch.equal(
+        staged_temps, torch.tensor([0.0, 1e-6, 0.7, 0.0, 0.0], dtype=torch.float32)
+    )
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+@pytest.mark.parametrize(
+    "probabilistic, has_chunk, warmup, all_greedy, expected_calls",
+    [
+        (True, True, False, True, (0, 1)),
+        (True, False, False, False, (0, 1)),
+        (True, False, True, True, (0, 1)),
+        (False, True, False, False, (1, 0)),
+        (False, False, True, False, (1, 0)),
+    ],
+    ids=[
+        "all_greedy",
+        "padding",
+        "warmup",
+        "greedy_mode_live",
+        "greedy_mode_warmup",
+    ],
+)
+def test_probabilistic_greedy_and_warmup_routing(
+    monkeypatch, probabilistic, has_chunk, warmup, all_greedy, expected_calls
+):
+    temps = [0.0, 0.0] if all_greedy else [0.8, 0.0]
+    proposer, gen, input_ids, positions = _probabilistic_setup(
+        monkeypatch, temps=temps, all_greedy=all_greedy
+    )
+    proposer.probabilistic = probabilistic
+    chunk = SimpleNamespace(start_index=0, num_reqs=2) if has_chunk else None
+    greedy_spy = mock.MagicMock(wraps=proposer._dflash_forward_and_sample)
+    prob_spy = mock.MagicMock(wraps=proposer._dflash_forward_and_sample_probabilistic)
+    proposer._dflash_forward_and_sample = greedy_spy
+    proposer._dflash_forward_and_sample_probabilistic = prob_spy
+
+    state_before = gen.get_state()
+    _, aux = proposer._draft_forward(
+        contextlib.nullcontext, input_ids, positions, chunk, warmup=warmup
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    assert (greedy_spy.call_count, prob_spy.call_count) == expected_calls
+    if probabilistic:
+        _, _, _, temps_arg, uniform_arg = prob_spy.call_args.args
+        assert torch.equal(temps_arg, torch.zeros(2, dtype=torch.float32))
+        assert torch.equal(uniform_arg, torch.zeros(2, 3, TOP_K, dtype=torch.float32))
+        assert not proposer.runner._unfenced_h2d_sources
+        cached_t, cached_u = proposer._zero_sampling_inputs(2, (2, 3, TOP_K))
+        assert temps_arg is cached_t and uniform_arg is cached_u
+    else:
+        assert isinstance(aux, torch.Tensor)
+
+
+@pytest.mark.usefixtures("tensor_parallel_group")
+@pytest.mark.parametrize(
+    "sync, warmup",
+    [(True, True), (True, False), (False, False)],
+    ids=["precompile_warmup", "profile_sync", "no_sync_padding"],
+)
+def test_dummy_draft_forward_uses_single_probabilistic_program(
+    monkeypatch, sync, warmup
+):
+    proposer, gen, _, _ = _probabilistic_setup(monkeypatch, temps=[0.8, 0.0])
+    proposer.runner.mesh = None
+    proposer.runner._dp_num_tokens_across_dp = lambda num_tokens: None
+    proposer._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    greedy_spy = mock.MagicMock(wraps=proposer._dflash_forward_and_sample)
+    prob_spy = mock.MagicMock(wraps=proposer._dflash_forward_and_sample_probabilistic)
+    proposer._dflash_forward_and_sample = greedy_spy
+    proposer._dflash_forward_and_sample_probabilistic = prob_spy
+
+    state_before = gen.get_state()
+    proposer._dummy_draft_forward(
+        num_tokens=2 * proposer.block_size,
+        use_max_model_len=True,
+        sync=sync,
+        warmup=warmup,
+    )
+    assert torch.equal(gen.get_state(), state_before)
+    assert (greedy_spy.call_count, prob_spy.call_count) == (0, 1)
+    _, _, _, temps_arg, uniform_arg = prob_spy.call_args.args
+    assert torch.equal(temps_arg, torch.zeros(2, dtype=torch.float32))
+    assert torch.equal(uniform_arg, torch.zeros(2, 3, TOP_K, dtype=torch.float32))
