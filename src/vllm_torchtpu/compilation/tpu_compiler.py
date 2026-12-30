@@ -269,6 +269,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN",
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
     "VLLM_TPU_DETOK_PRIME_SUFFIX",
+    # When the engine core does its per-request work (core/admit_off.py).
+    "VLLM_TPU_ADMIT_OFF",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, offload retry and drain limits, a weight-load sync cadence, a
     # debug log switch, and the local-rank offsets, which move a worker to a

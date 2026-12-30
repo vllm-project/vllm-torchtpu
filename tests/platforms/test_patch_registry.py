@@ -225,6 +225,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_prompt_prepack",
         "install_admission_gate",
         "install",  # prefix_swa_tail
+        "install",  # admit_off
         "install_if_enabled",
         "install",  # packed_prompt_ids
         "install_if_enabled",  # draft_slots

@@ -143,6 +143,9 @@ PATCHES = (
     # Engine-core prefix hits adopt the kept sliding-window pages instead of
     # replaying them (VLLM_TPU_PREFIX_KEEP_SWA_TAIL).
     Patch("vllm_torchtpu.core.prefix_swa_tail:install", _ENGINE),
+    # After the lockstep gate, so an admission in the wait counts between two
+    # gated schedules. Inert unless VLLM_TPU_ADMIT_OFF > 0.
+    Patch("vllm_torchtpu.core.admit_off:install", ("engine_core",)),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
