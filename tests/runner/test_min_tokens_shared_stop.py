@@ -404,6 +404,7 @@ def test_sample_tokens_gates_shared_stop_where_on_logprobs(
         spec_decode_metadata_list=[md],
         mamba_state_indices_list=None,
         mamba_boundary_plans=None,
+        mamba_window_boundaries=None,
         pooler_output_list=[],
         top_tokens=False,
         distributed_sampling_modes=[],

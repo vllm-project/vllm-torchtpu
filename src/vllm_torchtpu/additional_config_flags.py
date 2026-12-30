@@ -65,6 +65,12 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype. Off by default.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
 # `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
 # `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
