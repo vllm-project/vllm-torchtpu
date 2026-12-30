@@ -918,17 +918,21 @@ def test_dequant_input_pack_pads_rows_and_slices_cols_in_bounds(
 
     def _cfg_with_tile_rows(*args, **kwargs):
         cfg = orig_cfg_create(*args, **kwargs)
+        num_tiles = -(-batch_size // tile_rows)
+        # Ensure num_active_buffers == num_tiles so the prologue executes
+        # copy_in for every tile (including tail tiles) with pl.loop stubbed.
+        num_buffers = max(cfg.plan.num_buffers, num_tiles)
         plan = SimpleNamespace(
             tile_rows=tile_rows,
-            num_buffers=cfg.plan.num_buffers,
+            num_buffers=num_buffers,
             vmem_limit_bytes=cfg.plan.vmem_limit_bytes,
         )
         return SimpleNamespace(
             spec=cfg.spec,
             plan=plan,
             tpu_info=tpu_info,
-            num_tiles=-(-batch_size // tile_rows),
-            num_active_buffers=min(cfg.plan.num_buffers, -(-batch_size // tile_rows)),
+            num_tiles=num_tiles,
+            num_active_buffers=min(num_buffers, num_tiles),
             kernel_name=cfg.kernel_name,
         )
 
@@ -955,21 +959,24 @@ def test_dequant_input_pack_pads_rows_and_slices_cols_in_bounds(
     # Check copy_in DMA slices stay strictly within padded HBM bounds and slice
     # trailing columns when in_cols != dim_size.
     class _FakeIndexedRef:
-        def __init__(self, shape, idx):
+        def __init__(self, shape, idx, name):
             self.shape = shape
             self.idx = idx
+            self.name = name
 
     class _FakeRef:
-        def __init__(self, shape):
+        def __init__(self, shape, name=""):
             self.shape = shape
+            self.name = name
 
         @property
         def at(self):
             shape = self.shape
+            name = self.name
 
             class _At:
                 def __getitem__(self, idx):
-                    return _FakeIndexedRef(shape, idx)
+                    return _FakeIndexedRef(shape, idx, name)
 
             return _At()
 
@@ -987,8 +994,8 @@ def test_dequant_input_pack_pads_rows_and_slices_cols_in_bounds(
         return _FakeCopy()
 
     cfg = captured_kernel_fn[0].keywords["cfg"]
-    in_q_ref = _FakeRef(x_q_in.shape)
-    in_s_ref = _FakeRef(x_s_2d.shape)
+    in_q_ref = _FakeRef(x_q_in.shape, name="in_q")
+    in_s_ref = _FakeRef(x_s_2d.shape, name="in_s")
     with (
         patch.object(
             routing_moe_kernels.pltpu, "make_async_copy", side_effect=_fake_async_copy
@@ -998,29 +1005,46 @@ def test_dequant_input_pack_pads_rows_and_slices_cols_in_bounds(
         captured_kernel_fn[0](
             in_q_ref,
             in_s_ref,
-            _FakeRef((batch_size,)),
-            q_scratch_ref=_FakeRef((cfg.plan.num_buffers, tile_rows, dim_size)),
-            scale_scratch_ref=_FakeRef((cfg.plan.num_buffers, tile_rows, num_lanes)),
-            out_scratch_ref=_FakeRef(
-                (cfg.plan.num_buffers, tile_rows, 1, 2, num_lanes)
+            _FakeRef((batch_size,), name="out"),
+            q_scratch_ref=_FakeRef(
+                (cfg.plan.num_buffers, tile_rows, dim_size), name="q_scratch"
             ),
-            send_sem_ref=_FakeRef((cfg.plan.num_buffers,)),
-            recv_sem_ref=_FakeRef((cfg.plan.num_buffers,)),
+            scale_scratch_ref=_FakeRef(
+                (cfg.plan.num_buffers, tile_rows, num_lanes), name="scale_scratch"
+            ),
+            out_scratch_ref=_FakeRef(
+                (cfg.plan.num_buffers, tile_rows, 1, 2, num_lanes), name="out_scratch"
+            ),
+            send_sem_ref=_FakeRef((cfg.plan.num_buffers,), name="send_sem"),
+            recv_sem_ref=_FakeRef((cfg.plan.num_buffers,), name="recv_sem"),
         )
 
-    assert len(copies) >= 2
-    for tile_idx in range(cfg.num_tiles):
-        start_row = tile_idx * tile_rows
-        rem = max(batch_size, tile_rows) - start_row
-        raw_rows = min(tile_rows, rem)
-        rounded_rows = -(-raw_rows // num_sublanes) * num_sublanes
-        assert start_row + rounded_rows <= want_rows
-    first_q_src = copies[0][0]
-    if in_cols != dim_size:
-        assert isinstance(first_q_src.idx, tuple)
-        assert first_q_src.idx[1].size == dim_size
-    else:
-        assert not isinstance(first_q_src.idx, tuple)
+    q_copies = [(src, dst) for src, dst in copies if src.name == "in_q"]
+    s_copies = [(src, dst) for src, dst in copies if src.name == "in_s"]
+    assert len(q_copies) == cfg.num_tiles
+    assert len(s_copies) == cfg.num_tiles
+    for tile_idx, ((q_src, _q_dst), (s_src, _s_dst)) in enumerate(
+        zip(q_copies, s_copies, strict=True)
+    ):
+        if in_cols != dim_size:
+            assert isinstance(q_src.idx, tuple)
+            q_row_ds, q_col_ds = q_src.idx
+            assert int(q_col_ds.start) == 0
+            assert int(q_col_ds.size) == dim_size
+        else:
+            assert not isinstance(q_src.idx, tuple)
+            q_row_ds = q_src.idx
+        s_row_ds = s_src.idx[0] if isinstance(s_src.idx, tuple) else s_src.idx
+        expected_start = tile_idx * tile_rows
+        expected_raw = min(tile_rows, max(batch_size, tile_rows) - expected_start)
+        expected_rows = -(-expected_raw // num_sublanes) * num_sublanes
+        for src, row_ds in ((q_src, q_row_ds), (s_src, s_row_ds)):
+            start = int(row_ds.start)
+            size = int(row_ds.size)
+            assert start >= 0
+            assert start + size <= src.shape[0]
+            assert start == expected_start
+            assert size == expected_rows
 
 
 @pytest.mark.parametrize(
