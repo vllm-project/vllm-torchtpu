@@ -27,6 +27,7 @@ import yaml
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BENCH_REL = pathlib.Path("scripts/vllm/benchmarking")
 _BENCH_DIR = _REPO_ROOT / _BENCH_REL
+_QWEN_VAL_REL = pathlib.Path("src/vllm_torchtpu/models/qwen3_5/validation")
 sys.path.insert(0, str(_BENCH_DIR))
 
 import validate_evals  # noqa: E402
@@ -38,8 +39,9 @@ _PILOT = "qwen3.5-35b-fp8-tp4-ep"
 def repo(tmp_path: pathlib.Path) -> pathlib.Path:
     """A copy of the shipped manifest layers that a test can edit."""
     root = tmp_path / "repo"
-    for name in ("schema", "engines", "evals", "loads", "baselines"):
+    for name in ("schema", "loads", "baselines"):
         shutil.copytree(_BENCH_DIR / name, root / _BENCH_REL / name)
+    shutil.copytree(_REPO_ROOT / _QWEN_VAL_REL, root / _QWEN_VAL_REL)
     (root / _BENCH_REL / "configs").mkdir()
     shutil.copy2(_REPO_ROOT / ".eval-contract.yaml", root / ".eval-contract.yaml")
     return root
@@ -52,7 +54,11 @@ def _edit(path: pathlib.Path, change) -> None:
 
 
 def _engine(repo: pathlib.Path) -> pathlib.Path:
-    return repo / _BENCH_REL / "engines" / f"{_PILOT}.yaml"
+    return repo / _QWEN_VAL_REL / "engines" / f"{_PILOT}.yaml"
+
+
+def _evals(repo: pathlib.Path) -> pathlib.Path:
+    return repo / _QWEN_VAL_REL / "evals"
 
 
 def _shell_values(rendered: str, names: list[str], env: dict[str, str]) -> list[str]:
@@ -176,15 +182,16 @@ def test_engine_defined_twice_or_not_at_all_is_rejected(repo):
 def test_eval_selects_the_workload(repo):
     """A second evaluation of the engine brings its own load and tolerances."""
     bench = repo / _BENCH_REL
+    evals = _evals(repo)
     load = yaml.safe_load((bench / "loads" / "bench_serve_1k1k_c64.yaml").read_text())
     load["id"] = "bench_long"
     load["params"].update(isl_osl=["8192:1024", "1024:8192"], concurrency=[8, 16])
     load["params"]["num_prompts"] = 40
     (bench / "loads" / "bench_long.yaml").write_text(yaml.safe_dump(load))
-    manifest = yaml.safe_load((bench / "evals" / f"{_PILOT}.yaml").read_text())
+    manifest = yaml.safe_load((evals / f"{_PILOT}.yaml").read_text())
     manifest["id"] = "long-context"
     manifest["checks"][1].update(load="bench_long", tolerance=0.1)
-    (bench / "evals" / "long-context.yaml").write_text(yaml.safe_dump(manifest))
+    (evals / "long-context.yaml").write_text(yaml.safe_dump(manifest))
 
     names = ["ISL_OSL_CONFIGS", "CONCURRENCY_OPTIONS", "NUM_PROMPTS", "PERF_TOLERANCE"]
     rendered = validate_evals.render_engine(
@@ -199,7 +206,7 @@ def test_eval_selects_the_workload(repo):
 
 
 def test_manifest_that_the_shell_scripts_cannot_express_is_rejected(repo):
-    path = repo / _BENCH_REL / "evals" / f"{_PILOT}.yaml"
+    path = _evals(repo) / f"{_PILOT}.yaml"
     original = path.read_text()
 
     second = repo / _BENCH_REL / "loads" / "bench_two.yaml"
@@ -254,7 +261,7 @@ def test_gate_off_checks_ignored_by_workload_settings_and_accuracy_tolerance(rep
     load = yaml.safe_load((bench / "loads" / "bench_serve_1k1k_c64.yaml").read_text())
     second_bench.write_text(yaml.safe_dump({**load, "id": "bench_off"}))
 
-    eval_path = bench / "evals" / f"{_PILOT}.yaml"
+    eval_path = _evals(repo) / f"{_PILOT}.yaml"
     _edit(
         eval_path,
         lambda d: d["checks"].extend(
@@ -285,9 +292,8 @@ def test_gate_off_checks_ignored_by_workload_settings_and_accuracy_tolerance(rep
 
 
 def test_one_tolerance_rule_applies_only_to_config_not_eval_or_serve_only(repo):
-    bench = repo / _BENCH_REL
     gsm8k_golden = _add_gsm8k_load_and_golden(repo)
-    eval_path = bench / "evals" / f"{_PILOT}.yaml"
+    eval_path = _evals(repo) / f"{_PILOT}.yaml"
     _edit(
         eval_path,
         lambda d: d["checks"].append(
@@ -319,7 +325,7 @@ def test_one_tolerance_rule_applies_only_to_config_not_eval_or_serve_only(repo):
 
 
 def test_serve_only_renders_engine_without_default_eval(repo, capsys):
-    (repo / _BENCH_REL / "evals" / f"{_PILOT}.yaml").unlink()
+    (_evals(repo) / f"{_PILOT}.yaml").unlink()
     rc = validate_evals.main(
         [
             "render-engine",
@@ -341,9 +347,10 @@ def test_serve_only_renders_engine_without_default_eval(repo, capsys):
 
 def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
     bench = repo / _BENCH_REL
+    evals = _evals(repo)
     gsm8k_golden = _add_gsm8k_load_and_golden(repo)
     # Variant eval with two active accuracy checks with different tolerances is valid.
-    default_manifest = yaml.safe_load((bench / "evals" / f"{_PILOT}.yaml").read_text())
+    default_manifest = yaml.safe_load((evals / f"{_PILOT}.yaml").read_text())
     variant_ok = {
         **default_manifest,
         "id": f"{_PILOT}.acc2",
@@ -357,7 +364,7 @@ def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
             },
         ],
     }
-    (bench / "evals" / f"{_PILOT}.acc2.yaml").write_text(yaml.safe_dump(variant_ok))
+    (evals / f"{_PILOT}.acc2.yaml").write_text(yaml.safe_dump(variant_ok))
     assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
 
     # Variant eval with two active bench_serve checks is caught by validate_repo.
@@ -372,8 +379,105 @@ def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
             {**default_manifest["checks"][1], "load": "bench_two"},
         ],
     }
-    (bench / "evals" / f"{_PILOT}.bad_perf.yaml").write_text(
-        yaml.safe_dump(variant_bad)
-    )
+    (evals / f"{_PILOT}.bad_perf.yaml").write_text(yaml.safe_dump(variant_bad))
     errors = validate_evals.validate_repo(repo, require_jsonschema=True)
     assert any("run one bench_serve check, got 2" in err for err in errors), errors
+
+
+def test_duplicate_engine_across_roots_and_cross_model_engine_ref_rejected(
+    repo, capsys
+):
+    # 1. Duplicate YAML engine across declared roots fails validate, render, and lookup.
+    dup_engine = (
+        repo
+        / _BENCH_REL
+        / "upstream"
+        / "qwen-dup"
+        / "validation"
+        / "engines"
+        / f"{_PILOT}.yaml"
+    )
+    dup_engine.parent.mkdir(parents=True)
+    shutil.copy2(_engine(repo), dup_engine)
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any(f"duplicate engine id {_PILOT!r}" in err for err in errors), errors
+    with pytest.raises(ValueError, match=f"duplicate engine id {_PILOT!r}"):
+        validate_evals.render_engine(_PILOT, repo_root=repo)
+    assert (
+        validate_evals.main(
+            ["lookup-engine", "--engine", _PILOT, "--repo-root", str(repo)]
+        )
+        == 2
+    )
+    assert f"duplicate engine id {_PILOT!r}" in capsys.readouterr().err
+    dup_engine.unlink()
+
+    # 2. Cross-model eval referencing another model's YAML engine is rejected.
+    other_evals = (
+        repo
+        / "src"
+        / "vllm_torchtpu"
+        / "models"
+        / "minimax_m3"
+        / "validation"
+        / "evals"
+    )
+    other_evals.mkdir(parents=True)
+    default_manifest = yaml.safe_load((_evals(repo) / f"{_PILOT}.yaml").read_text())
+    cross_manifest = {**default_manifest, "id": "cross-model-eval"}
+    (other_evals / "cross-model-eval.yaml").write_text(yaml.safe_dump(cross_manifest))
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("not model-local" in err for err in errors), errors
+    with pytest.raises(ValueError, match="not model-local"):
+        validate_evals.resolve_eval_manifest("cross-model-eval", repo_root=repo)
+    with pytest.raises(ValueError, match="not model-local"):
+        validate_evals.render_engine(
+            _PILOT, eval_ref="cross-model-eval", repo_root=repo
+        )
+
+
+def test_lookup_engine_and_list_engines_cli_and_legacy_engines_dir_rejected(
+    repo, capsys
+):
+    legacy = repo / _BENCH_REL / "configs" / "legacy-demo.sh"
+    legacy.write_text('MODEL="Org/Legacy"\n')
+
+    assert (
+        validate_evals.main(
+            ["lookup-engine", "--engine", _PILOT, "--repo-root", str(repo)]
+        )
+        == 0
+    )
+    assert (
+        capsys.readouterr().out.strip()
+        == f"yaml\tsrc/vllm_torchtpu/models/qwen3_5/validation/engines/{_PILOT}.yaml"
+    )
+
+    assert (
+        validate_evals.main(
+            ["lookup-engine", "--engine", "legacy-demo", "--repo-root", str(repo)]
+        )
+        == 0
+    )
+    assert (
+        capsys.readouterr().out.strip()
+        == "legacy\tscripts/vllm/benchmarking/configs/legacy-demo.sh"
+    )
+
+    assert (
+        validate_evals.main(
+            ["lookup-engine", "--engine", "missing-engine", "--repo-root", str(repo)]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    assert validate_evals.main(["list-engines", "--repo-root", str(repo)]) == 0
+    assert capsys.readouterr().out.splitlines() == sorted(["legacy-demo", _PILOT])
+
+    # Legacy central scripts/vllm/benchmarking/engines/ is rejected.
+    legacy_central = repo / _BENCH_REL / "engines" / "stray.yaml"
+    legacy_central.parent.mkdir(parents=True)
+    legacy_central.write_text("schema_version: 1\n")
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("legacy central engines directory is removed" in e for e in errors)

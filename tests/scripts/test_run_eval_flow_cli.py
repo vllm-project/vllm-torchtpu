@@ -70,8 +70,6 @@ _COPIED_DIRS = (
     "datasets",
     "schema",
     "loads",
-    "evals",
-    "engines",
 )
 _JSON_SCHEMA_PASS_RULE = "baselines/eval/json_schema.pass_rule.baseline.json"
 
@@ -182,6 +180,19 @@ class _Flow:
         self._bench_dir = self._repo / "scripts" / "vllm" / "benchmarking"
         self._configs_dir = self._bench_dir / "configs"
         self._configs_dir.mkdir(parents=True)
+        self._evals_dir = (
+            self._repo
+            / "src"
+            / "vllm_torchtpu"
+            / "models"
+            / "fixture_model"
+            / "validation"
+            / "evals"
+        )
+        self._evals_dir.mkdir(parents=True)
+        qwen_val_rel = pathlib.Path("src/vllm_torchtpu/models/qwen3_5/validation")
+        shutil.copytree(_REPO_ROOT / qwen_val_rel, self._repo / qwen_val_rel)
+        self._qwen_evals_dir = self._repo / qwen_val_rel / "evals"
         (self._bench_dir / "baselines" / "eval").mkdir(parents=True)
         (self._bench_dir / "baselines" / "perf").mkdir(parents=True)
         for name in _COPIED_DIRS:
@@ -2506,9 +2517,7 @@ def _seed_eval_manifest_fixture(
                 "    tolerance: 0.05",
             ]
         )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
-        "\n".join(lines) + "\n"
-    )
+    (flow._evals_dir / f"{config_name}.yaml").write_text("\n".join(lines) + "\n")
     flow.results_dir.mkdir(parents=True, exist_ok=True)
     fixture_dir = flow._tmp_path / "fixture_outputs"
     fixture_dir.mkdir(exist_ok=True)
@@ -2902,7 +2911,7 @@ def test_eval_manifest_clears_stale_results_and_writes_error_on_suite_failure(fl
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+    (flow._evals_dir / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
         f"engine: {config_name}\n"
@@ -2990,7 +2999,7 @@ def test_eval_manifest_passes_evalscope_and_json_schema_params(flow):
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{config_name}.yaml").write_text(
+    (flow._evals_dir / f"{config_name}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {config_name}\n"
         f"engine: {config_name}\n"
@@ -3043,7 +3052,7 @@ def test_eval_manifest_resolve_failure_clears_stale_pass(flow):
 
     # Unparseable manifest: stale PASS is deleted and no file is written.
     stale_gate.write_text(json.dumps({"verdict": "PASS"}))
-    (flow._bench_dir / "evals" / f"{eval_id}.yaml").write_text(":::not valid yaml\n")
+    (flow._evals_dir / f"{eval_id}.yaml").write_text(":::not valid yaml\n")
     proc_broken = _run_eval_manifest(
         flow, eval_id, *flow.host_args, env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
     )
@@ -3197,7 +3206,7 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     # 2b. Invalid YAML manifest in default results dir deletes stale gate without
     # writing a new file (since the manifest cannot be parsed).
     bad_eval_id = "early-stale-invalid"
-    (flow._bench_dir / "evals" / f"{bad_eval_id}.yaml").write_text(":\n  - [bad\n")
+    (flow._evals_dir / f"{bad_eval_id}.yaml").write_text(":\n  - [bad\n")
     bad_default_dir = artifacts_dir / bad_eval_id
     bad_default_dir.mkdir(parents=True)
     stale_bad = bad_default_dir / "gate_result.json"
@@ -3320,7 +3329,7 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
             }
         )
     )
-    (flow._bench_dir / "evals" / f"{eval_id}.yaml").write_text(
+    (flow._evals_dir / f"{eval_id}.yaml").write_text(
         "schema_version: 1\n"
         f"id: {eval_id}\n"
         "engine: env-isolation\n"
@@ -3463,7 +3472,7 @@ def test_run_benchmarks_eval_flag_needs_a_yaml_engine(flow):
 
 def _split_eval(flow: _Flow, kind: str) -> str:
     """Write an evaluation holding only one of the pilot's two checks."""
-    evals = flow._bench_dir / "evals"
+    evals = flow._qwen_evals_dir
     manifest = yaml.safe_load((evals / f"{_YAML_ENGINE}.yaml").read_text())
     load = {"accuracy": "mmlu_pro", "speed": "bench_serve_1k1k_c64"}[kind]
     manifest["id"] = f"{_YAML_ENGINE}.{kind}"
@@ -3538,8 +3547,8 @@ def test_benchmark_run_of_an_accuracy_only_eval_is_an_error(flow):
 
 
 def test_run_benchmarks_serve_only_boots_yaml_engine_without_default_eval(flow):
-    """--serve-only renders engine settings alone without reading evals/<id>.yaml."""
-    (flow._bench_dir / "evals" / f"{_YAML_ENGINE}.yaml").unlink()
+    """--serve-only renders engine settings alone without reading default eval YAML."""
+    (flow._qwen_evals_dir / f"{_YAML_ENGINE}.yaml").unlink()
     proc = subprocess.run(
         [
             "bash",
@@ -3600,7 +3609,7 @@ def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
         "  concurrency: [16]\n"
         "  random_range_ratio: 0.8\n"
     )
-    eval_path = flow._bench_dir / "evals" / f"{_YAML_ENGINE}.8k1k.yaml"
+    eval_path = flow._qwen_evals_dir / f"{_YAML_ENGINE}.8k1k.yaml"
     eval_path.write_text(
         "schema_version: 1\n"
         f"id: {_YAML_ENGINE}.8k1k\n"
@@ -3608,7 +3617,8 @@ def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
         "accelerator: v7x\n"
         "checks:\n"
         "  - load: bench_serve_8k1k_c16\n"
-        "    golden: null\n"
+        "    golden: scripts/vllm/benchmarking/baselines/perf/v7x/"
+        f"{_YAML_ENGINE}.bench_serve_8k1k_c16.baseline.json\n"
         "    gate: required\n"
     )
     proc = subprocess.run(
@@ -3668,7 +3678,7 @@ def test_run_eval_flow_forwards_secondary_eval_traffic_to_run_benchmarks(flow):
         "  concurrency: [16]\n"
         "  random_range_ratio: 0.8\n"
     )
-    eval_path = flow._bench_dir / "evals" / f"{_YAML_ENGINE}.8k1k.yaml"
+    eval_path = flow._qwen_evals_dir / f"{_YAML_ENGINE}.8k1k.yaml"
     eval_path.write_text(
         "schema_version: 1\n"
         f"id: {_YAML_ENGINE}.8k1k\n"
@@ -3676,7 +3686,8 @@ def test_run_eval_flow_forwards_secondary_eval_traffic_to_run_benchmarks(flow):
         "accelerator: v7x\n"
         "checks:\n"
         "  - load: bench_serve_8k1k_c16\n"
-        "    golden: null\n"
+        "    golden: scripts/vllm/benchmarking/baselines/perf/v7x/"
+        f"{_YAML_ENGINE}.bench_serve_8k1k_c16.baseline.json\n"
         "    gate: required\n"
     )
     proc = _run_eval_manifest(

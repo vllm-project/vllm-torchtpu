@@ -204,14 +204,24 @@ fi
 # Load config
 # =============================================================================
 # CONFIG_SOURCE is the shell code that sets the config's variables: a source of
-# configs/<name>.sh, or the assignments rendered from engines/<name>.yaml.
+# configs/<name>.sh, or the assignments rendered from a co-located YAML engine.
 if [ "$SERVE_ONLY" = "1" ] && [ -n "$EVAL_REF" ]; then
     echo "ERROR: --serve-only cannot be combined with --eval"
     exit 1
 fi
 
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
+_engine_lookup_rc=0
+_engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
+_engine_kind=""
+_engine_rel=""
+if [ "$_engine_lookup_rc" -eq 0 ]; then
+    IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
+fi
+
+if [ "$_engine_lookup_rc" -eq 2 ]; then
+    exit 1
+elif [ "$_engine_kind" = "yaml" ]; then
     RENDER_ARGS=(--engine "$CONFIG_NAME")
     if [ "$SERVE_ONLY" = "1" ]; then
         RENDER_ARGS+=(--serve-only)
@@ -220,19 +230,15 @@ if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
     fi
     CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
 elif [ -n "$EVAL_REF" ]; then
-    echo "ERROR: --eval needs a YAML engine, and there is no engines/${CONFIG_NAME}.yaml"
+    echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
     exit 1
-elif [ -f "$CONFIG_FILE" ]; then
+elif [ "$_engine_kind" = "legacy" ]; then
+    CONFIG_FILE="$REPO_DIR/$_engine_rel"
     CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
 else
     echo "ERROR: Config file not found: $CONFIG_FILE"
     echo "Available configs:"
-    if [ -d "$SCRIPT_DIR/engines" ]; then
-        find "$SCRIPT_DIR/engines/" -name '*.yaml' -print0 2>/dev/null | xargs -0 -r -I{} basename {} .yaml || true
-    fi
-    if [ -d "$SCRIPT_DIR/configs" ]; then
-        find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -r -I{} basename {} .sh || true
-    fi
+    python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
     exit 1
 fi
 

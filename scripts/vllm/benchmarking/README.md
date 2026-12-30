@@ -8,13 +8,15 @@ A run has three inputs: an engine, a load, and a golden file to compare with. An
 eval names all three.
 
 ```text
-engines/<engine>.yaml          how the server starts (configs/<engine>.sh until migrated, never both)
-loads/<load>.yaml              what is sent: accuracy, speed or AgentX
-evals/<engine>[.<what>].yaml   which loads run on which engine, with golden and tolerance
-baselines/eval/<engine>.<load>.baseline.json
-baselines/perf/<chip>/<engine>[.<load>].baseline.json
-schema/                        JSON Schemas for these files
-task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points to
+src/vllm_torchtpu/models/<model>/validation/engines/<engine>.yaml   how the server starts (configs/<engine>.sh until migrated, never both)
+src/vllm_torchtpu/models/<model>/validation/evals/<engine>[.<what>].yaml   which loads run on which engine, with golden and tolerance
+src/vllm_torchtpu/models/<model>/validation/baselines/              new co-located model baselines (legacy baselines stay in baselines/ until migrated)
+scripts/vllm/benchmarking/upstream/<family>/validation/             engines, evals, and baselines for upstream-only models
+scripts/vllm/benchmarking/loads/<load>.yaml                         what is sent: accuracy, speed or AgentX
+scripts/vllm/benchmarking/baselines/eval/<engine>.<load>.baseline.json
+scripts/vllm/benchmarking/baselines/perf/<chip>/<engine>[.<load>].baseline.json
+scripts/vllm/benchmarking/schema/                                   JSON Schemas for these files
+task_configs/ lm_eval_tasks/ structured_schemas/ datasets/          files a load points to
 ```
 
 - A load ID names the suite, then what differs: `bench_serve_1k1k_c64` sends
@@ -58,7 +60,8 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
      temperature: 0
    ```
 
-2. Bind it to the engine in `evals/qwen3.5-35b-fp8-tp4-ep.speed-8k1k.yaml`:
+2. Bind it to the engine in
+   `src/vllm_torchtpu/models/qwen3_5/validation/evals/qwen3.5-35b-fp8-tp4-ep.speed-8k1k.yaml`:
 
    ```yaml
    schema_version: 1
@@ -83,7 +86,8 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
    done
    ```
 
-4. Write the golden from the three runs. `0` leaves TTFT out of the gate (see
+4. Print the candidate golden JSON from the three runs, then copy it into the
+   golden file in your PR. `0` leaves TTFT out of the gate (see
    [Goldens of an eval](#goldens-of-an-eval---calibrate---eval)):
 
    ```bash
@@ -140,7 +144,8 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/   files a load points
 
 Most configs are shell files in `configs/`. Add your own by copying an existing one.
 
-`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in `engines/`. Use
+`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in
+`src/vllm_torchtpu/models/qwen3_5/validation/engines/`. Use
 `run_eval_flow.sh --eval qwen3.5-35b-fp8-tp4-ep` to run its full default eval
 manifest and write `gate_result.json`. With `--config qwen3.5-35b-fp8-tp4-ep`,
 `run_benchmarks.sh` takes the engine settings, benchmark traffic, and tolerances
@@ -149,9 +154,10 @@ selection while taking matching suite parameters); pass `--eval <eval_id>`
 alongside `--config` in `run_benchmarks.sh` to send another eval's `bench_serve`
 traffic only (see [What goes where](#what-goes-where)).
 
-An engine is either `engines/<id>.yaml` or `configs/<id>.sh`, never both:
-`validate_evals.py` rejects a name that has both. To see the shell variables an
-engine sets:
+An engine is either a co-located `<model>/validation/engines/<id>.yaml` (or
+`upstream/<family>/validation/engines/<id>.yaml`) or `configs/<id>.sh`, never
+both: `validate_evals.py` rejects a name that has both or is duplicated across
+roots. To see the shell variables an engine sets:
 
 ```bash
 python3 scripts/vllm/benchmarking/validate_evals.py render-engine --engine qwen3.5-35b-fp8-tp4-ep
@@ -402,30 +408,31 @@ that the other runs reported.
 
 ### Goldens of an eval (`--calibrate --eval`)
 
-`check_regression.py --calibrate --eval <eval>` writes the golden file of each
-check in the eval, as the median of the runs. `--load <load>` selects one check.
-Pass one `--results-dir` per run of `run_eval_flow.sh --eval`. It exits `2` and
-writes no file when a rule is broken:
+`check_regression.py --calibrate --eval <eval>` prints a single JSON object
+keyed by `load_id` to stdout (with tables and diagnostics on stderr) as the
+median of the runs, without writing any files on disk. `--load <load>` selects
+one check. Pass one `--results-dir` per run of `run_eval_flow.sh --eval`. It
+exits `2` and prints nothing to stdout when any rule is broken:
 
 - Every run has a `gate_result.json` for the same engine, chip and load without
   an `ERROR` verdict or `SKIP` check status, and its recorded parameters equal
   the load file. A run without a golden (`MISSING_GOLDEN`) counts.
 - Every run has every cell or task, with finite values, `max_concurrency`
   matching the load, the same `num_prompts`, at least 95% completed requests,
-  and passes the gate against the new golden.
-- A cell that the golden already has keeps its set of gated metrics. A new cell
-  needs `--gate-ttft-max-concurrency`, which says up to which concurrency TTFT
-  is gated. An accuracy golden keeps its rows.
+  and passes the gate against the candidate golden.
+- A cell that the existing golden already has keeps its set of gated metrics. A
+  new cell needs `--gate-ttft-max-concurrency`, which says up to which
+  concurrency TTFT is gated. An accuracy golden keeps its rows.
 - No other eval names the golden for another engine or load, or for another chip
   when it is a speed golden.
 - `agentx` and `evalscope` checks cannot be calibrated this way yet, because
   their results do not record their parameters. `json_schema` checks and checks
   with `gate: off` are skipped.
 
-The command writes `_meta`, keeps `_policy`, and drops every other `_` key
-(such as `_source`). To calibrate a frozen golden, first put the owner's new
-approval into the file (see below). The command compares the file with the
-merge base of `origin/main` and `HEAD`, as the freeze check does.
+Each emitted entry carries `_meta`, preserves any existing `_policy` from disk,
+and drops every other `_` key (such as `_source`). Contributors review and copy
+the printed JSON into the golden files in their PR; `baseline-freeze.yml`
+enforces the freeze policy on any edited frozen baseline.
 
 ### Baseline freeze policy (`--mode update`)
 
@@ -482,7 +489,9 @@ the approval there.
 
 GitHub Actions (`.github/workflows/baseline-freeze.yml`) runs
 `check_baseline_updates.py` on pull requests and merge groups to check every
-added, modified, deleted, or renamed `baselines/**/*.baseline.json` file. Run
+added, modified, deleted, or renamed `*.baseline.json` file (both under
+`scripts/vllm/benchmarking/baselines/` and co-located under
+`validation/baselines/`). Run
 it locally against `origin/main` before pushing:
 
 ```bash
@@ -786,8 +795,14 @@ In manifest `--eval` mode:
 - Outputs under `--results-dir`: per-cell serving benchmark files
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`),
   `config.json`, `gate_check.md`, and the schema-validated `gate_result.json`
-  (`PASS`, `FAIL`, `NEUTRAL`, or `ERROR` on unexpected exit, hardware mismatch,
-  unreadable chip, or load parameter mismatch). If the manifest itself cannot
+  (`PASS`, `FAIL`, or `ERROR` on unexpected exit, hardware mismatch,
+  unreadable chip, zero required checks, or load parameter mismatch). Eval
+  manifests live co-located under
+  `src/vllm_torchtpu/models/<model>/validation/evals/` (and
+  `src/vllm_torchtpu/models/vllm/<model>/validation/evals/` or
+  `scripts/vllm/benchmarking/upstream/<family>/validation/evals/`), require at
+  least one `required` check, and cap tolerances at `0.03` (accuracy), `0.20`
+  (perf), and `0.0` (`json_schema`). If the manifest itself cannot
   be parsed, any stale `gate_result.json` is removed, the script exits
   non-zero without writing a file, and external runners must treat a missing
   `gate_result.json` as `ERROR`. Manifest mode skips writing legacy per-check

@@ -14,9 +14,12 @@
 
 schema_version: 1
 manifest_root: scripts/vllm/benchmarking
-evals_dir: scripts/vllm/benchmarking/evals
+model_roots:
+  - src/vllm_torchtpu/models
+  - src/vllm_torchtpu/models/vllm
+model_validation_subdir: validation
+upstream_root: scripts/vllm/benchmarking/upstream
 loads_dir: scripts/vllm/benchmarking/loads
-engines_dir: scripts/vllm/benchmarking/engines
 legacy_configs_dir: scripts/vllm/benchmarking/configs
 baselines_dir: scripts/vllm/benchmarking/baselines
 schemas_dir: scripts/vllm/benchmarking/schema

@@ -45,6 +45,7 @@ validate_evals = _load_module("validate_evals", _BENCH_DIR / "validate_evals.py"
 check_regression = _load_module("check_regression", _BENCH_DIR / "check_regression.py")
 
 
+_DEMO_EVAL_REL = "src/vllm_torchtpu/models/demo_model/validation/evals/demo-model.yaml"
 _DEMO_EVAL_GOLDEN = (
     "scripts/vllm/benchmarking/baselines/eval/demo-model.mmlu_pro.baseline.json"
 )
@@ -58,13 +59,13 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     repo = tmp_path / "repo"
     bench = repo / "scripts" / "vllm" / "benchmarking"
     for sub in (
-        "evals",
         "loads",
         "configs",
         "baselines/eval",
         "baselines/perf/v7x",
     ):
         (bench / sub).mkdir(parents=True)
+    (repo / _DEMO_EVAL_REL).parent.mkdir(parents=True)
     shutil.copy2(_REPO_ROOT / ".eval-contract.yaml", repo / ".eval-contract.yaml")
     shutil.copytree(_BENCH_DIR / "schema", bench / "schema")
 
@@ -134,7 +135,7 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
             indent=2,
         )
     )
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -221,7 +222,10 @@ def test_resolve_shipped_qwen35_pilot_manifest():
                 "task": "mmlu_pro",
             },
         },
-        "manifest_path": "scripts/vllm/benchmarking/evals/qwen3.5-35b-fp8-tp4-ep.yaml",
+        "manifest_path": (
+            "src/vllm_torchtpu/models/qwen3_5/validation/evals/"
+            "qwen3.5-35b-fp8-tp4-ep.yaml"
+        ),
         "perf_suites": "bench_serve",
     }
 
@@ -252,7 +256,7 @@ def test_git_blob_sha1_matches_git_hash_object(tmp_path):
 
 def test_validate_rejects_yaml_anchors_and_aliases(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    eval_file = repo / "scripts" / "vllm" / "benchmarking" / "evals" / "demo-model.yaml"
+    eval_file = repo / _DEMO_EVAL_REL
     eval_file.write_text(
         "schema_version: 1\n"
         "id: &id_anchor demo-model\n"
@@ -269,7 +273,7 @@ def test_validate_rejects_yaml_anchors_and_aliases(tmp_path):
 
 def test_validate_rejects_oversized_yaml(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    eval_file = repo / "scripts" / "vllm" / "benchmarking" / "evals" / "demo-model.yaml"
+    eval_file = repo / _DEMO_EVAL_REL
     eval_file.write_text("# " + ("x" * (validate_evals.MAX_YAML_BYTES + 10)) + "\n")
     errors = validate_evals.validate_repo(repo)
     assert len(errors) == 1
@@ -289,7 +293,7 @@ def test_validate_rejects_forbidden_internal_or_registry_literals(
     tmp_path, bad_literal
 ):
     repo = _make_mini_repo(tmp_path)
-    eval_file = repo / "scripts" / "vllm" / "benchmarking" / "evals" / "demo-model.yaml"
+    eval_file = repo / _DEMO_EVAL_REL
     eval_file.write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
@@ -447,7 +451,7 @@ def test_validate_rejects_stale_golden_after_a_load_edit(tmp_path):
 
 def test_validate_reports_a_check_whose_load_does_not_exist(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    manifest = repo / "scripts/vllm/benchmarking/evals/demo-model.yaml"
+    manifest = repo / _DEMO_EVAL_REL
     manifest.write_text(
         manifest.read_text().replace("load: bench_serve", "load: no_such_load")
     )
@@ -460,7 +464,7 @@ def test_validate_requires_the_suffix_the_freeze_check_looks_for(tmp_path):
     repo = _make_mini_repo(tmp_path)
     renamed = _DEMO_PERF_GOLDEN.replace(".baseline.json", ".json")
     (repo / _DEMO_PERF_GOLDEN).rename(repo / renamed)
-    manifest = repo / "scripts/vllm/benchmarking/evals/demo-model.yaml"
+    manifest = repo / _DEMO_EVAL_REL
     manifest.write_text(manifest.read_text().replace(_DEMO_PERF_GOLDEN, renamed))
     errors = validate_evals.validate_repo(repo)
     assert len(errors) == 1
@@ -472,7 +476,7 @@ def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_r
     repo = _make_mini_repo(tmp_path)
     other_rel = golden_rel.replace(".baseline.json", ".other.baseline.json")
     (repo / golden_rel).rename(repo / other_rel)
-    evals = repo / "scripts/vllm/benchmarking/evals"
+    evals = (repo / _DEMO_EVAL_REL).parent
     text = (evals / "demo-model.yaml").read_text().replace(golden_rel, other_rel)
     (evals / "demo-model.yaml").write_text(text)
     errors = validate_evals.validate_repo(repo)
@@ -489,7 +493,7 @@ def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_r
 
 def test_evals_on_two_chips_share_an_accuracy_golden_but_not_a_speed_golden(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    evals = repo / "scripts/vllm/benchmarking/evals"
+    evals = (repo / _DEMO_EVAL_REL).parent
     text = (evals / "demo-model.yaml").read_text().replace("v7x\n", "v6e\n", 1)
     (evals / "demo-model.v6e.yaml").write_text(
         text.replace("id: demo-model\n", "id: demo-model.v6e\n")
@@ -549,11 +553,10 @@ def test_check_regression_eval_manifest_pass_and_json_schema(tmp_path, monkeypat
     assert perf_metrics["median_tpot_ms"]["allowed_drop"] == 0.05
 
 
-def test_check_regression_eval_manifest_required_vs_advisory_failure(
+def test_check_regression_eval_manifest_required_vs_off_and_rejects_advisory(
     tmp_path, monkeypatch
 ):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
     # Regress perf throughput by 20% (> 5% tolerance).
@@ -591,8 +594,8 @@ def test_check_regression_eval_manifest_required_vs_advisory_failure(
     assert check_regression.main() == 1
     assert json.loads(out_fail.read_text())["verdict"] == "FAIL"
 
-    # Switching bench_serve to advisory keeps the overall verdict PASS.
-    (bench / "evals" / "demo-model.yaml").write_text(
+    # Switching bench_serve to off skips perf while required mmlu_pro passes.
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -603,11 +606,11 @@ def test_check_regression_eval_manifest_required_vs_advisory_failure(
         "    gate: required\n"
         "    tolerance: 0.02\n"
         "  - load: bench_serve\n"
-        f"    golden: {_DEMO_PERF_GOLDEN}\n"
-        "    gate: advisory\n"
+        "    golden: null\n"
+        "    gate: off\n"
         "    tolerance: 0.05\n"
     )
-    out_advisory = tmp_path / "advisory.json"
+    out_off = tmp_path / "off.json"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -622,13 +625,36 @@ def test_check_regression_eval_manifest_required_vs_advisory_failure(
             "--accelerator",
             "v7x",
             "--output-json",
-            str(out_advisory),
+            str(out_off),
         ],
     )
     assert check_regression.main() == 0
-    advisory_payload = json.loads(out_advisory.read_text())
-    assert advisory_payload["verdict"] == "PASS"
-    assert advisory_payload["checks"][1]["status"] == "FAIL"
+    off_payload = json.loads(out_off.read_text())
+    assert off_payload["verdict"] == "PASS"
+    assert off_payload["checks"][1]["status"] == "SKIP"
+
+    # Removed gate: advisory is rejected by validator and comparator alike.
+    (repo / _DEMO_EVAL_REL).write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {_DEMO_EVAL_GOLDEN}\n"
+        "    gate: required\n"
+        "    tolerance: 0.02\n"
+        "  - load: bench_serve\n"
+        f"    golden: {_DEMO_PERF_GOLDEN}\n"
+        "    gate: advisory\n"
+        "    tolerance: 0.05\n"
+    )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("gate must be one of" in err for err in errors), errors
+    with pytest.raises(ValueError, match="gate must be one of"):
+        check_regression.evaluate_eval_manifest(
+            "demo-model", results_dir, repo_root=repo, accelerator="v7x"
+        )
 
 
 def test_check_regression_eval_manifest_missing_result_and_missing_golden(tmp_path):
@@ -660,29 +686,153 @@ def test_check_regression_eval_manifest_missing_result_and_missing_golden(tmp_pa
         assert str(empty_results) not in msg
 
 
-def test_check_regression_eval_manifest_neutral_when_no_required_checks(tmp_path):
+def test_check_regression_eval_manifest_rejects_zero_required_checks_and_neutral(
+    tmp_path, monkeypatch
+):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
-    (bench / "evals" / "demo-model.yaml").write_text(
+    schemas_dir = repo / "scripts" / "vllm" / "benchmarking" / "schema"
+    # All-off manifest is rejected by both builtin validation and eval.schema.json.
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
         "checks:\n"
         "  - load: mmlu_pro\n"
-        f"    golden: {_DEMO_EVAL_GOLDEN}\n"
-        "    gate: advisory\n"
+        "    golden: null\n"
+        "    gate: off\n"
         "  - load: bench_serve\n"
         "    golden: null\n"
         "    gate: off\n"
     )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("at least one check with gate='required'" in err for err in errors)
+    raw_all_off = validate_evals.load_yaml_mapping(repo / _DEMO_EVAL_REL)
+    with pytest.raises(ValueError, match="schema violation"):
+        validate_evals._validate_with_jsonschema(
+            raw_all_off,
+            schemas_dir / "eval.schema.json",
+            label="all-off",
+            require_jsonschema=True,
+        )
+
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
+    out_json = tmp_path / "all_off.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--eval",
+            "demo-model",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(results_dir),
+            "--output-json",
+            str(out_json),
+        ],
+    )
+    assert check_regression.main() == 2
+    assert not out_json.exists()
+
+    # Defense in depth: even if a manifest object had 0 required checks,
+    # evaluate_eval_manifest emits ERROR (exit 2), never NEUTRAL or PASS.
+    synthetic_all_off = validate_evals.EvalManifest(
+        eval_id="demo-model",
+        engine="demo-model",
+        accelerator="v7x",
+        checks=(
+            validate_evals.EvalCheckSpec(
+                load="mmlu_pro", golden=None, gate="off", tolerance=None
+            ),
+        ),
+        path=repo / _DEMO_EVAL_REL,
+    )
+    monkeypatch.setattr(
+        validate_evals,
+        "load_eval_manifest",
+        lambda *_args, **_kwargs: synthetic_all_off,
+    )
     payload = check_regression.evaluate_eval_manifest(
         "demo-model", results_dir, repo_root=repo
     )
-    assert payload["verdict"] == "NEUTRAL"
-    assert payload["checks"][0]["status"] == "PASS"
-    assert payload["checks"][1]["status"] == "SKIP"
+    assert payload["verdict"] == "ERROR"
+    assert "no required checks" in payload["message"]
+
+    # gate_result schema rejects NEUTRAL, advisory, and non-ERROR without required.
+    base_off_check = {
+        "load": "mmlu_pro",
+        "kind": "accuracy",
+        "runner": "lm_eval",
+        "gate": "off",
+        "status": "SKIP",
+        "golden_path": None,
+        "golden_blob_sha": None,
+        "tolerance": 0.015,
+        "message": "off",
+        "metrics": [],
+    }
+    for bad_payload in (
+        {
+            "schema_version": 1,
+            "eval_id": "demo-model",
+            "engine": "demo-model",
+            "accelerator": "v7x",
+            "verdict": "NEUTRAL",
+            "checks": [base_off_check],
+        },
+        {
+            "schema_version": 1,
+            "eval_id": "demo-model",
+            "engine": "demo-model",
+            "accelerator": "v7x",
+            "verdict": "PASS",
+            "checks": [],
+        },
+        {
+            "schema_version": 1,
+            "eval_id": "demo-model",
+            "engine": "demo-model",
+            "accelerator": "v7x",
+            "verdict": "PASS",
+            "checks": [base_off_check],
+        },
+        {
+            "schema_version": 1,
+            "eval_id": "demo-model",
+            "engine": "demo-model",
+            "accelerator": "v7x",
+            "verdict": "FAIL",
+            "checks": [base_off_check],
+        },
+    ):
+        with pytest.raises(ValueError):
+            validate_evals.validate_gate_result(
+                bad_payload, schemas_dir=schemas_dir, require_jsonschema=True
+            )
+        with pytest.raises(ValueError, match="schema violation"):
+            validate_evals._validate_with_jsonschema(
+                bad_payload,
+                schemas_dir / "gate_result.schema.json",
+                label="bad-gate",
+                require_jsonschema=True,
+            )
+
+    # ERROR verdict permits empty checks [].
+    validate_evals.validate_gate_result(
+        {
+            "schema_version": 1,
+            "eval_id": "demo-model",
+            "engine": "demo-model",
+            "accelerator": None,
+            "verdict": "ERROR",
+            "message": "boom",
+            "checks": [],
+        },
+        schemas_dir=schemas_dir,
+        require_jsonschema=True,
+    )
 
 
 def test_check_regression_eval_flag_validation(monkeypatch, capsys):
@@ -709,7 +859,7 @@ def test_check_regression_eval_flag_validation(monkeypatch, capsys):
 
 def test_validate_rejects_duplicate_yaml_keys(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    eval_file = repo / "scripts" / "vllm" / "benchmarking" / "evals" / "demo-model.yaml"
+    eval_file = repo / _DEMO_EVAL_REL
     eval_file.write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
@@ -775,7 +925,7 @@ def test_resolve_rejects_missing_engine_and_agentx_runner(tmp_path):
         "suite: agentx\n"
         "params: {}\n"
     )
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -791,8 +941,7 @@ def test_resolve_rejects_missing_engine_and_agentx_runner(tmp_path):
 
 def test_resolve_skips_gate_off_checks(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -898,8 +1047,7 @@ def test_check_regression_eval_fails_on_zero_compared_metrics_and_missing_perf_m
 
 def test_perf_completed_allowed_drop_uses_fixed_floor_regardless_of_tolerance(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -994,7 +1142,7 @@ def test_check_regression_eval_hardware_mismatch_and_accuracy_only_accelerator(
     assert missing_payload["accelerator"] is None
 
     # Accuracy-only eval never copies manifest.accelerator when undetected.
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -1230,7 +1378,7 @@ def test_json_schema_tolerance_defaults_to_zero_and_rejects_nonzero(tmp_path):
     (repo / js_golden_rel).write_text(json.dumps({"json_schema": {"acc,none": 1.0}}))
 
     # Non-zero tolerance is rejected by validate_repo.
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -1244,7 +1392,7 @@ def test_json_schema_tolerance_defaults_to_zero_and_rejects_nonzero(tmp_path):
     assert any("requires tolerance 0.0" in err for err in errors)
 
     # Omitted tolerance defaults to 0.0 so 0.99 FAILS and 1.0 PASSES.
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -1385,20 +1533,18 @@ def test_legacy_mode_perf_and_eval_fail_closed_on_non_finite_metrics(
     assert not out_json.exists()
 
 
-@pytest.mark.parametrize("perf_gate", ["required", "advisory"])
 def test_perf_manifest_without_accelerator_rejected_by_validator_and_gate(
-    tmp_path, monkeypatch, perf_gate
+    tmp_path, monkeypatch
 ):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
         "checks:\n"
         "  - load: bench_serve\n"
         f"    golden: {_DEMO_PERF_GOLDEN}\n"
-        f"    gate: {perf_gate}\n"
+        "    gate: required\n"
     )
     errors = validate_evals.validate_repo(repo, require_jsonschema=True)
     assert any("must specify 'accelerator'" in err for err in errors)
@@ -1522,7 +1668,7 @@ def _calibrate(repo: pathlib.Path, runs: list[pathlib.Path], **kwargs):
     )
 
 
-def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
+def test_calibrate_eval_prints_json_keyed_by_load_and_writes_zero_files(
     tmp_path, monkeypatch, capsys
 ):
     repo = _make_mini_repo(tmp_path)
@@ -1533,6 +1679,7 @@ def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
         golden.update(_policy=policy, _source={"url": "https://example.com/old"})
 
     _edit_json(repo / _DEMO_PERF_GOLDEN, before)
+    goldens_before = _goldens(repo)
     runs = [
         _write_calibration_run(repo, tmp_path / f"r{i}", throughput=t, score=s)
         for i, (t, s) in enumerate([(5200.0, 0.78), (5100.0, 0.77), (5150.0, 0.75)])
@@ -1542,8 +1689,15 @@ def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
     for run in runs:
         argv += ["--results-dir", str(run)]
     monkeypatch.setattr(sys, "argv", argv)
+    capsys.readouterr()  # Drain setup output from _write_calibration_run.
     assert check_regression.main() == 0
-    assert f"Wrote {repo / _DEMO_PERF_GOLDEN}" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    # Stdout is strictly one JSON object keyed by load_id; tables go to stderr.
+    emitted = json.loads(captured.out)
+    assert sorted(emitted) == ["bench_serve", "mmlu_pro"]
+    assert captured.err != ""
+    # Zero files modified on disk.
+    assert _goldens(repo) == goldens_before
 
     meta = {
         "schema_version": 1,
@@ -1551,7 +1705,7 @@ def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
         "accelerator": "v7x",
         "runs": 3,
     }
-    assert json.loads((repo / _DEMO_PERF_GOLDEN).read_text()) == {
+    assert emitted["bench_serve"] == {
         "_meta": {
             **meta,
             "load": "bench_serve",
@@ -1570,7 +1724,7 @@ def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
             "median_tpot_ms": 9.8,
         },
     }
-    assert json.loads((repo / _DEMO_EVAL_GOLDEN).read_text()) == {
+    assert emitted["mmlu_pro"] == {
         "_meta": {
             **meta,
             "load": "mmlu_pro",
@@ -1581,10 +1735,14 @@ def test_calibrate_eval_writes_the_median_and_keeps_the_gated_metrics(
             "exact_match_stderr,custom-extract": 0.01,
         },
     }
+
+    # Copying the printed JSON into the golden files produces a valid repo.
+    (repo / _DEMO_PERF_GOLDEN).write_text(json.dumps(emitted["bench_serve"]))
+    (repo / _DEMO_EVAL_GOLDEN).write_text(json.dumps(emitted["mmlu_pro"]))
     assert validate_evals.validate_repo(repo) == []
 
 
-def test_calibrate_eval_creates_the_first_goldens(tmp_path):
+def test_calibrate_eval_computes_first_goldens_without_writing_files(tmp_path):
     repo = _make_mini_repo(tmp_path)
     (repo / _DEMO_EVAL_GOLDEN).unlink()
     (repo / _DEMO_PERF_GOLDEN).unlink()
@@ -1594,9 +1752,10 @@ def test_calibrate_eval_creates_the_first_goldens(tmp_path):
         _calibrate(repo, runs)
     assert _goldens(repo) == [None, None]
 
-    _calibrate(repo, runs, gate_ttft_max_concurrency=32)
-    assert validate_evals.validate_repo(repo) == []
-    accuracy, perf = (json.loads(text or "") for text in _goldens(repo))
+    calibrated = _calibrate(repo, runs, gate_ttft_max_concurrency=32)
+    # Zero files created on disk.
+    assert _goldens(repo) == [None, None]
+    accuracy, perf = calibrated["mmlu_pro"], calibrated["bench_serve"]
     # New accuracy goldens gate the suite plus any DEFAULT_TASK_FILTER subtasks
     # starting with `<suite>_` (none for mmlu_pro).
     assert sorted(accuracy) == ["_meta", "mmlu_pro"]
@@ -1605,6 +1764,7 @@ def test_calibrate_eval_creates_the_first_goldens(tmp_path):
     # For mmlu_llama, DEFAULT_TASK_FILTER subtasks (`mmlu_llama_*`) are gated,
     # while non-default subtasks are excluded.
     bench = repo / "scripts/vllm/benchmarking"
+    evals_dir = (repo / _DEMO_EVAL_REL).parent
     llama_golden = (
         "scripts/vllm/benchmarking/baselines/eval/demo-model.mmlu_llama.baseline.json"
     )
@@ -1618,7 +1778,7 @@ def test_calibrate_eval_creates_the_first_goldens(tmp_path):
         "  task: mmlu_llama\n"
         "  limit: 100\n"
     )
-    (bench / "evals" / "demo-model.llama.yaml").write_text(
+    (evals_dir / "demo-model.llama.yaml").write_text(
         "schema_version: 1\n"
         "id: demo-model.llama\n"
         "engine: demo-model\n"
@@ -1650,11 +1810,15 @@ def test_calibrate_eval_creates_the_first_goldens(tmp_path):
         )
         (run_dir / "gate_result.json").write_text(json.dumps(gate))
         llama_runs.append(run_dir)
-    check_regression.calibrate_eval_manifest(
+    llama_calibrated = check_regression.calibrate_eval_manifest(
         "demo-model.llama", llama_runs, repo_root=repo
     )
-    llama_written = json.loads((repo / llama_golden).read_text())
-    assert sorted(llama_written) == ["_meta", "mmlu_llama", "mmlu_llama_stem"]
+    assert not (repo / llama_golden).exists()
+    assert sorted(llama_calibrated["mmlu_llama"]) == [
+        "_meta",
+        "mmlu_llama",
+        "mmlu_llama_stem",
+    ]
 
 
 def _drop(key):
@@ -1726,8 +1890,8 @@ _ACC = "results_mmlu_pro.json"
         ),
     ],
 )
-def test_calibrate_eval_writes_nothing_when_one_run_is_unusable(
-    tmp_path, filename, change, expected_error
+def test_calibrate_eval_writes_nothing_and_prints_no_stdout_on_failure(
+    tmp_path, monkeypatch, capsys, filename, change, expected_error
 ):
     repo = _make_mini_repo(tmp_path)
     before = _goldens(repo)
@@ -1739,9 +1903,23 @@ def test_calibrate_eval_writes_nothing_when_one_run_is_unusable(
         (runs[2] / filename).unlink()
     else:
         _edit_json(runs[2] / filename, change)
-    with pytest.raises(ValueError, match=expected_error) as exc:
-        _calibrate(repo, runs)
-    assert "--task-filter" not in str(exc.value)
+    argv = [
+        "check_regression.py",
+        "--calibrate",
+        "--eval",
+        "demo-model",
+        "--repo-root",
+        str(repo),
+    ]
+    for run in runs:
+        argv += ["--results-dir", str(run)]
+    monkeypatch.setattr(sys, "argv", argv)
+    capsys.readouterr()  # Drain setup output from _write_calibration_run.
+    assert check_regression.main() == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert expected_error in captured.err
+    assert "--task-filter" not in captured.err
     assert _goldens(repo) == before
 
 
@@ -1757,9 +1935,10 @@ def test_calibrate_eval_keeps_every_accuracy_row(tmp_path):
     run = _write_calibration_run(repo, tmp_path / "r")
     old_row = {"exact_match,custom-extract": 0.42}
     _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_law=old_row))
-    _calibrate(repo, [run], load_id="mmlu_pro")
-    golden = json.loads((repo / _DEMO_EVAL_GOLDEN).read_text())
-    assert golden["mmlu_pro_law"] == {"exact_match,custom-extract": 0.5}
+    before = _goldens(repo)
+    calibrated = _calibrate(repo, [run], load_id="mmlu_pro")
+    assert _goldens(repo) == before
+    assert calibrated["mmlu_pro"]["mmlu_pro_law"] == {"exact_match,custom-extract": 0.5}
 
     _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_math=old_row))
     with pytest.raises(ValueError, match="no run has a result for: mmlu_pro_math"):
@@ -1770,14 +1949,15 @@ def test_calibrate_eval_selects_checks(tmp_path):
     repo = _make_mini_repo(tmp_path)
     bench = repo / "scripts/vllm/benchmarking"
     run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0, score=0.77)
-    eval_before, perf_before = _goldens(repo)
+    before = _goldens(repo)
 
     # Existing cell gates TTFT (60.0), so gate_ttft_max_concurrency=0 must keep it.
-    _calibrate(repo, [run], load_id="bench_serve", gate_ttft_max_concurrency=0)
-    eval_after, perf_after = _goldens(repo)
-    assert eval_after == eval_before
-    assert perf_after != perf_before
-    assert json.loads(perf_after or "")["isl1024_osl1024_c64"]["median_ttft_ms"] == 59.0
+    calibrated = _calibrate(
+        repo, [run], load_id="bench_serve", gate_ttft_max_concurrency=0
+    )
+    assert _goldens(repo) == before
+    assert list(calibrated) == ["bench_serve"]
+    assert calibrated["bench_serve"]["isl1024_osl1024_c64"]["median_ttft_ms"] == 59.0
 
     for load, runner, suite in (
         ("agentx_replay", "agentx", "agentx"),
@@ -1789,7 +1969,7 @@ def test_calibrate_eval_selects_checks(tmp_path):
             f"schema_version: 1\nid: {load}\nkind: {kind}\nrunner: {runner}\n"
             f"suite: {suite}\nparams: {{}}\n"
         )
-    manifest = bench / "evals" / "demo-model.yaml"
+    manifest = repo / _DEMO_EVAL_REL
     head = manifest.read_text().split("checks:")[0]
     golden = "scripts/vllm/benchmarking/baselines/x.baseline.json"
     for checks, expected_error in (
@@ -1820,13 +2000,23 @@ def test_calibrate_eval_selects_checks(tmp_path):
 def test_calibrate_eval_rejects_a_golden_another_eval_uses_differently(
     tmp_path, old, new
 ):
-    """Before the first write there is no `_meta` that would show the conflict."""
+    """Contract index detects conflicts across all declared validation roots."""
     repo = _make_mini_repo(tmp_path)
     run = _write_calibration_run(repo, tmp_path / "r")
     (repo / _DEMO_PERF_GOLDEN).unlink()
-    evals = repo / "scripts/vllm/benchmarking/evals"
-    text = (evals / "demo-model.yaml").read_text()
-    (evals / "demo-model.other.yaml").write_text(
+    upstream_evals = (
+        repo
+        / "scripts"
+        / "vllm"
+        / "benchmarking"
+        / "upstream"
+        / "other-family"
+        / "validation"
+        / "evals"
+    )
+    upstream_evals.mkdir(parents=True)
+    text = (repo / _DEMO_EVAL_REL).read_text()
+    (upstream_evals / "demo-model.other.yaml").write_text(
         text.replace("id: demo-model\n", "id: demo-model.other\n").replace(old, new)
     )
     with pytest.raises(ValueError, match="demo-model.other.yaml.* also names"):
@@ -1839,68 +2029,55 @@ def test_calibrate_eval_allows_accuracy_golden_shared_across_chips(tmp_path):
     repo = _make_mini_repo(tmp_path)
     run = _write_calibration_run(repo, tmp_path / "r")
     (repo / _DEMO_EVAL_GOLDEN).unlink()
-    evals = repo / "scripts/vllm/benchmarking/evals"
+    evals = (repo / _DEMO_EVAL_REL).parent
     text = (evals / "demo-model.yaml").read_text()
     (evals / "demo-model.v6e.yaml").write_text(
         text.replace("id: demo-model\n", "id: demo-model.v6e\n").replace(
             "accelerator: v7x\n", "accelerator: v6e\n"
         )
     )
-    _calibrate(repo, [run], load_id="mmlu_pro")
-    assert (repo / _DEMO_EVAL_GOLDEN).exists()
+    calibrated = _calibrate(repo, [run], load_id="mmlu_pro")
+    assert "mmlu_pro" in calibrated
+    assert not (repo / _DEMO_EVAL_GOLDEN).exists()
 
 
-def test_calibrate_eval_follows_the_freeze_policy(tmp_path):
+def test_calibrate_eval_preserves_frozen_policy_without_writing_files(
+    tmp_path, monkeypatch, capsys
+):
+    """Print-only calibration preserves existing frozen _policy and writes nothing."""
     repo = _make_mini_repo(tmp_path)
     run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0)
     golden_path = repo / _DEMO_PERF_GOLDEN
     policy = {"state": "frozen", "owner": "owner"}
     _edit_json(golden_path, lambda d: d.update(_policy=policy))
+    before_text = golden_path.read_text()
 
-    def git(*args):
-        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
-        subprocess.run(["git", "-C", str(repo), *identity, *args], check=True)
-
-    git("init", "-q")
-    git("add", "-A")
-    git("commit", "-q", "-m", "base")
-    with pytest.raises(ValueError, match="cannot read frozen golden"):
-        _calibrate(repo, [run], load_id="bench_serve")
-
-    # A frozen golden newly added on this branch (absent at origin/main) is
-    # allowed without an approval record, matching check_baseline_updates.py.
-    saved = golden_path.read_text()
-    golden_path.unlink()
-    git("commit", "-q", "-a", "-m", "without-golden")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    golden_path.write_text(saved)
-    git("add", str(golden_path))
-    git("commit", "-q", "-m", "add-frozen-golden")
-    _calibrate(repo, [run], load_id="bench_serve")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_regression.py",
+            "--calibrate",
+            "--eval",
+            "demo-model",
+            "--load",
+            "bench_serve",
+            "--repo-root",
+            str(repo),
+            "--results-dir",
+            str(run),
+        ],
+    )
+    capsys.readouterr()  # Drain setup output from _write_calibration_run.
+    assert check_regression.main() == 0
+    captured = capsys.readouterr()
+    emitted = json.loads(captured.out)
+    assert emitted["bench_serve"]["_policy"] == policy
     assert (
-        json.loads(golden_path.read_text())["isl1024_osl1024_c64"][
-            "output_token_throughput"
-        ]
+        emitted["bench_serve"]["isl1024_osl1024_c64"]["output_token_throughput"]
         == 5100.0
     )
-
-    # Once the frozen golden is on origin/main, editing it needs owner approval.
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    run2 = _write_calibration_run(repo, tmp_path / "r2", throughput=5200.0)
-
-    before = golden_path.read_text()
-    with pytest.raises(ValueError, match="changed without a new _policy.approval"):
-        _calibrate(repo, [run2], load_id="bench_serve")
-    assert golden_path.read_text() == before
-
-    # The approval may already be committed on the branch.
-    policy["approval"] = {"approver": "owner", "reference": "https://example.com/1"}
-    _edit_json(golden_path, lambda d: d.update(_policy=policy))
-    git("commit", "-q", "-a", "-m", "approve")
-    _calibrate(repo, [run2], load_id="bench_serve")
-    golden = json.loads(golden_path.read_text())
-    assert golden["_policy"] == policy
-    assert golden["isl1024_osl1024_c64"]["output_token_throughput"] == 5200.0
+    assert golden_path.read_text() == before_text
 
 
 @pytest.mark.parametrize("missing", ["model_args", "torch_seed"])
@@ -2028,10 +2205,11 @@ def test_calibrate_eval_requires_raw_num_prompts_and_max_concurrency_to_match_lo
     with pytest.raises(ValueError, match="completed=60/64"):
         _calibrate(repo, [run], load_id="bench_serve")
     _edit_json(run / _CELL, lambda d: d.update(num_prompts=64, completed=62))
-    _calibrate(repo, [run], load_id="bench_serve")
-    written = json.loads((repo / _DEMO_PERF_GOLDEN).read_text())
-    assert written["isl1024_osl1024_c64"]["num_prompts"] == 64
-    assert written["isl1024_osl1024_c64"]["completed"] == 62
+    before = _goldens(repo)
+    calibrated = _calibrate(repo, [run], load_id="bench_serve")
+    assert _goldens(repo) == before
+    assert calibrated["bench_serve"]["isl1024_osl1024_c64"]["num_prompts"] == 64
+    assert calibrated["bench_serve"]["isl1024_osl1024_c64"]["completed"] == 62
 
     # When the load omits num_prompts, two runs recording different num_prompts
     # in both config.json and the cell JSON are rejected.
@@ -2055,8 +2233,7 @@ def test_calibrate_eval_rejects_skip_check_status(tmp_path):
 
 def test_calibrate_eval_missing_chip_error_omits_expected_chip_hint(tmp_path):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2157,7 +2334,7 @@ def test_validate_and_resolve_reject_unsupported_active_suites_and_runners(
             )
         )
 
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2173,7 +2350,7 @@ def test_validate_and_resolve_reject_unsupported_active_suites_and_runners(
         validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
 
     # Inactive (gate: off) checks are skipped by the flow and remain allowed.
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2218,7 +2395,7 @@ def test_validate_and_resolve_check_json_schema_task_config_path(
         "params:\n"
         f"  task_config: {task_config}\n"
     )
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2344,11 +2521,17 @@ def test_check_regression_eval_validates_golden_meta_at_runtime(
     [
         ("../../escape.baseline.json", False, "must not traverse"),
         ("/etc/passwd", False, "POSIX relative path"),
-        ("scripts/vllm/benchmarking/evals/demo-model.yaml", False, "must live under"),
+        (_DEMO_EVAL_REL, False, "must live under one of"),
         (
-            "scripts/vllm/benchmarking/evals/escape.baseline.json",
+            "src/vllm_torchtpu/models/demo_model/validation/evals/escape.baseline.json",
             True,
-            "must live under",
+            "must live under one of",
+        ),
+        (
+            "src/vllm_torchtpu/models/other_model/validation/baselines/"
+            "demo-model.mmlu_pro.baseline.json",
+            True,
+            "must live under one of",
         ),
     ],
 )
@@ -2356,9 +2539,9 @@ def test_check_regression_eval_rejects_golden_outside_baselines_dir(
     tmp_path, bad_golden, create_file, expected_match
 ):
     repo = _make_mini_repo(tmp_path)
-    bench = repo / "scripts" / "vllm" / "benchmarking"
     if create_file:
         escaped = repo / bad_golden
+        escaped.parent.mkdir(parents=True, exist_ok=True)
         escaped.write_text(
             json.dumps(
                 {
@@ -2373,7 +2556,7 @@ def test_check_regression_eval_rejects_golden_outside_baselines_dir(
                 }
             )
         )
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2404,7 +2587,7 @@ def test_check_regression_eval_rejects_unsupported_active_runner(tmp_path, monke
         "params:\n"
         "  concurrency: [4]\n"
     )
-    (bench / "evals" / "demo-model.yaml").write_text(
+    (repo / _DEMO_EVAL_REL).write_text(
         "schema_version: 1\n"
         "id: demo-model\n"
         "engine: demo-model\n"
@@ -2617,3 +2800,285 @@ def test_load_schema_requires_bench_serve_traffic_params(
             label=str(bad_load),
             require_jsonschema=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("acc_tol", "perf_tol", "expected_error"),
+    [
+        (0.03, 0.20, None),
+        (0.031, 0.05, "accuracy tolerance 0.031 exceeds maximum 0.03"),
+        (1.0, 0.05, "accuracy tolerance 1.0 exceeds maximum 0.03"),
+        (0.02, 0.201, "perf tolerance 0.201 exceeds maximum 0.2"),
+        (0.02, 1.0, "perf tolerance 1.0 exceeds maximum 0.2"),
+    ],
+)
+def test_validate_and_resolve_enforce_tolerance_caps(
+    tmp_path, acc_tol, perf_tol, expected_error
+):
+    repo = _make_mini_repo(tmp_path)
+    (repo / _DEMO_EVAL_REL).write_text(
+        "schema_version: 1\n"
+        "id: demo-model\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {_DEMO_EVAL_GOLDEN}\n"
+        "    gate: required\n"
+        f"    tolerance: {acc_tol}\n"
+        "  - load: bench_serve\n"
+        f"    golden: {_DEMO_PERF_GOLDEN}\n"
+        "    gate: required\n"
+        f"    tolerance: {perf_tol}\n"
+    )
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    if expected_error is None:
+        assert errors == []
+        resolved = validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+        assert resolved["eval_id"] == "demo-model"
+    else:
+        assert any(expected_error in err for err in errors), errors
+        with pytest.raises(ValueError, match=expected_error):
+            validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+
+
+def test_required_check_rejects_missing_or_null_golden(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    schemas_dir = repo / "scripts" / "vllm" / "benchmarking" / "schema"
+    for golden_line in ("    golden: null\n", ""):
+        (repo / _DEMO_EVAL_REL).write_text(
+            "schema_version: 1\n"
+            "id: demo-model\n"
+            "engine: demo-model\n"
+            "checks:\n"
+            "  - load: mmlu_pro\n"
+            f"{golden_line}"
+            "    gate: required\n"
+        )
+        errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+        assert any("non-empty golden" in err for err in errors), errors
+        raw = validate_evals.load_yaml_mapping(repo / _DEMO_EVAL_REL)
+        with pytest.raises(ValueError, match="schema violation"):
+            validate_evals._validate_with_jsonschema(
+                raw,
+                schemas_dir / "eval.schema.json",
+                label="null-golden",
+                require_jsonschema=True,
+            )
+
+
+def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp_path):
+    repo = _make_mini_repo(tmp_path)
+    bench = repo / "scripts" / "vllm" / "benchmarking"
+
+    # 1. Model under models/vllm/<model>/validation/ with model-local golden.
+    (bench / "configs" / "dsv4-demo.sh").write_text('MODEL="DS/v4"\n')
+    dsv4_val = (
+        repo
+        / "src"
+        / "vllm_torchtpu"
+        / "models"
+        / "vllm"
+        / "deepseek_v4"
+        / "validation"
+    )
+    (dsv4_val / "evals").mkdir(parents=True)
+    (dsv4_val / "baselines").mkdir(parents=True)
+    dsv4_golden_rel = (
+        "src/vllm_torchtpu/models/vllm/deepseek_v4/validation/baselines/"
+        "dsv4-demo.mmlu_pro.baseline.json"
+    )
+    (repo / dsv4_golden_rel).write_text(
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": "dsv4-demo",
+                    "load": "mmlu_pro",
+                    "accelerator": "v7x",
+                    "params": {"task": "mmlu_pro", "limit": 100},
+                },
+                "mmlu_pro": {"exact_match,custom-extract": 0.8},
+            }
+        )
+    )
+    (dsv4_val / "evals" / "dsv4-demo.yaml").write_text(
+        "schema_version: 1\n"
+        "id: dsv4-demo\n"
+        "engine: dsv4-demo\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {dsv4_golden_rel}\n"
+        "    gate: required\n"
+    )
+
+    # 2. Upstream-only model under upstream/<family>/validation/.
+    (bench / "configs" / "llama-3-8b.sh").write_text('MODEL="Meta/Llama-3-8B"\n')
+    llama_val = bench / "upstream" / "llama-3" / "validation"
+    (llama_val / "evals").mkdir(parents=True)
+    (llama_val / "baselines").mkdir(parents=True)
+    llama_golden_rel = (
+        "scripts/vllm/benchmarking/upstream/llama-3/validation/baselines/"
+        "llama-3-8b.mmlu_pro.baseline.json"
+    )
+    (repo / llama_golden_rel).write_text(
+        json.dumps(
+            {
+                "_meta": {
+                    "schema_version": 1,
+                    "engine": "llama-3-8b",
+                    "load": "mmlu_pro",
+                    "accelerator": "v7x",
+                    "params": {"task": "mmlu_pro", "limit": 100},
+                },
+                "mmlu_pro": {"exact_match,custom-extract": 0.7},
+            }
+        )
+    )
+    (llama_val / "evals" / "llama-3-8b.yaml").write_text(
+        "schema_version: 1\n"
+        "id: llama-3-8b\n"
+        "engine: llama-3-8b\n"
+        "checks:\n"
+        "  - load: mmlu_pro\n"
+        f"    golden: {llama_golden_rel}\n"
+        "    gate: required\n"
+    )
+
+    # Non-managed file under experimental/validation/ must not trigger stray error.
+    exp_val = (
+        repo
+        / "src"
+        / "vllm_torchtpu"
+        / "models"
+        / "qwen4_exp"
+        / "experimental"
+        / "validation"
+    )
+    exp_val.mkdir(parents=True)
+    (exp_val / "plan_snapshot.json").write_text("{}\n")
+
+    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    assert (
+        validate_evals.resolve_eval_manifest("dsv4-demo", repo_root=repo)[
+            "manifest_path"
+        ]
+        == "src/vllm_torchtpu/models/vllm/deepseek_v4/validation/evals/dsv4-demo.yaml"
+    )
+    assert (
+        validate_evals.resolve_eval_manifest("llama-3-8b", repo_root=repo)[
+            "manifest_path"
+        ]
+        == "scripts/vllm/benchmarking/upstream/llama-3/validation/evals/llama-3-8b.yaml"
+    )
+
+    # Duplicate eval ID across roots fails validate_repo and resolve_eval_manifest.
+    dup = llama_val / "evals" / "demo-model.yaml"
+    dup.write_text((repo / _DEMO_EVAL_REL).read_text())
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any("duplicate eval id 'demo-model'" in err for err in errors), errors
+    with pytest.raises(ValueError, match="duplicate eval id 'demo-model'"):
+        validate_evals.resolve_eval_manifest("demo-model", repo_root=repo)
+
+
+@pytest.mark.parametrize(
+    ("stray_rel", "expected_match"),
+    [
+        (
+            "src/vllm_torchtpu/models/vllm/validation/evals/stray.yaml",
+            "outside declared model_roots and upstream_root",
+        ),
+        (
+            "src/vllm_torchtpu/models/demo_model/experimental/validation/evals/stray.yaml",
+            "outside declared model_roots and upstream_root",
+        ),
+        (
+            "scripts/vllm/benchmarking/upstream/validation/baselines/stray.baseline.json",
+            "outside declared model_roots and upstream_root",
+        ),
+        (
+            "other/pkg/validation/engines/stray.yaml",
+            "outside declared model_roots and upstream_root",
+        ),
+        (
+            "scripts/vllm/benchmarking/evals/legacy.yaml",
+            "legacy central evals directory is removed",
+        ),
+    ],
+)
+def test_validate_rejects_undeclared_validation_files(
+    tmp_path, stray_rel, expected_match
+):
+    repo = _make_mini_repo(tmp_path)
+    stray = repo / stray_rel
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_text("schema_version: 1\n")
+    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    assert any(expected_match in err for err in errors), errors
+
+
+def test_wheel_excludes_validation_files(tmp_path, monkeypatch):
+    """Building a wheel from pyproject.toml includes zero /validation/ members."""
+    import contextlib
+    import io
+    import zipfile
+
+    from setuptools import build_meta
+
+    pkg_repo = tmp_path / "pkg"
+    pkg_repo.mkdir()
+    shutil.copy2(_REPO_ROOT / "pyproject.toml", pkg_repo / "pyproject.toml")
+    shutil.copy2(_REPO_ROOT / "README.md", pkg_repo / "README.md")
+    # Force package-data discovery (mirroring setuptools_scm in release builds).
+    (pkg_repo / "MANIFEST.in").write_text("recursive-include src *.yaml *.json *.md\n")
+
+    # Seed minimal package layout plus real pilot manifest & nested validation files.
+    for rel in (
+        "src/sitecustomize.py",
+        "src/vllm_torchtpu/__init__.py",
+        "src/vllm_torchtpu/models/__init__.py",
+        "src/vllm_torchtpu/models/vllm/__init__.py",
+        "src/vllm_torchtpu/models/vllm/deepseek_v4/__init__.py",
+        "src/vllm_torchtpu/models/minimax_m3/__init__.py",
+    ):
+        target = pkg_repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# test module\n")
+
+    for pilot_rel in (
+        "src/vllm_torchtpu/models/qwen3_5/validation/evals/qwen3.5-35b-fp8-tp4-ep.yaml",
+        "src/vllm_torchtpu/models/qwen3_5/validation/engines/"
+        "qwen3.5-35b-fp8-tp4-ep.yaml",
+    ):
+        (pkg_repo / pilot_rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_REPO_ROOT / pilot_rel, pkg_repo / pilot_rel)
+
+    for val_rel in (
+        "src/vllm_torchtpu/models/qwen3_5/validation/__init__.py",
+        "src/vllm_torchtpu/models/minimax_m3/validation/evals/sample.yaml",
+        "src/vllm_torchtpu/models/minimax_m3/validation/baselines/sample.baseline.json",
+        "src/vllm_torchtpu/models/vllm/deepseek_v4/validation/__init__.py",
+        "src/vllm_torchtpu/models/vllm/deepseek_v4/validation/evals/sample.yaml",
+    ):
+        target = pkg_repo / val_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n")
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    monkeypatch.setenv("SETUPTOOLS_SCM_PRETEND_VERSION", "0.0.1")
+    monkeypatch.chdir(pkg_repo)
+    with contextlib.redirect_stdout(io.StringIO()):
+        wheel_name = build_meta.build_wheel(str(dist_dir))
+
+    with zipfile.ZipFile(dist_dir / wheel_name) as zf:
+        members = zf.namelist()
+
+    assert "vllm_torchtpu/models/__init__.py" in members
+    assert "vllm_torchtpu/models/vllm/deepseek_v4/__init__.py" in members
+    validation_members = [
+        name
+        for name in members
+        if "/validation/" in name or name.startswith("validation/")
+    ]
+    assert validation_members == []

@@ -170,7 +170,7 @@ repos:
     entry: python scripts/vllm/benchmarking/validate_evals.py --require-jsonschema
     language: python
     additional_dependencies: [pyyaml, jsonschema]
-    files: ^(\.eval-contract\.yaml|scripts/vllm/benchmarking/(engines|evals|loads|configs|schema|baselines)/|scripts/vllm/benchmarking/(engine_config|eval_json_schema|validate_evals)\.py$)
+    always_run: true
     pass_filenames: false
   - id: suggestion
     name: Suggestion

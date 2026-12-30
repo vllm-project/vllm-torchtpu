@@ -28,12 +28,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
 import os
 import statistics
-import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -1366,13 +1366,31 @@ def evaluate_eval_manifest(
         )
 
     required_checks = [c for c in check_entries if c["gate"] == "required"]
+    if not required_checks:
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message="evaluation manifest has no required checks",
+            schemas_dir=contract.schemas_dir,
+        )
     if any(
         c["status"] in ("FAIL", "MISSING_RESULT", "MISSING_GOLDEN")
         for c in required_checks
     ):
         verdict = "FAIL"
-    elif not required_checks:
-        verdict = "NEUTRAL"
+    elif any(
+        c["status"] != "PASS"
+        or not any(m.get("status") in ("PASS", "FAIL") for m in c.get("metrics", []))
+        for c in required_checks
+    ):
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message="required check did not compare any gated metrics",
+            schemas_dir=contract.schemas_dir,
+        )
     else:
         verdict = "PASS"
 
@@ -1583,7 +1601,10 @@ def _check_golden_is_not_shared(
 ) -> None:
     """Raise when an eval names `golden_path` for another engine, load, or chip."""
     validate_evals = _import_validate_evals()
-    for path in sorted(contract.evals_dir.glob("*.yaml")):
+    index = validate_evals.build_validation_index(contract)
+    if index.duplicate_eval_errors:
+        raise ValueError(index.duplicate_eval_errors[0])
+    for path in sorted(index.eval_paths.values()):
         other = validate_evals.load_eval_manifest(
             path, schemas_dir=contract.schemas_dir
         )
@@ -1607,31 +1628,6 @@ def _check_golden_is_not_shared(
                 )
 
 
-def _merged_golden(repo_root: Path, golden_path: Path) -> dict[str, Any] | None:
-    """Return the golden before this branch, or None if absent at the merge base."""
-
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-
-    try:
-        base = git("merge-base", "origin/main", "HEAD").strip()
-        rel = golden_path.relative_to(repo_root).as_posix()
-        if not git("ls-tree", "--name-only", base, "--", rel).strip():
-            return None
-        return json.loads(git("show", f"{base}:{rel}"))
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        detail = getattr(exc, "stderr", None) or exc
-        raise ValueError(
-            f"cannot read frozen golden {golden_path} at the merge base with "
-            f"origin/main: {detail}"
-        ) from exc
-
-
 def _calibrate_check(
     contract: ContractPaths,
     manifest: EvalManifest,
@@ -1639,8 +1635,8 @@ def _calibrate_check(
     load_spec: LoadSpec,
     results_dirs: list[Path],
     gate_ttft_max_concurrency: int | None,
-) -> tuple[Path, dict[str, Any]]:
-    """Build one check's golden from `results_dirs`; return its path and content."""
+) -> dict[str, Any]:
+    """Build one check's candidate golden from `results_dirs` without writing files."""
     validate_evals = _import_validate_evals()
     if check.golden is None:
         raise ValueError(f"{manifest.path}: check {check.load!r} names no golden")
@@ -1664,17 +1660,18 @@ def _calibrate_check(
     tolerance = _check_tolerance(check, load_spec)
     for run_dir in results_dirs:
         rows: Sequence[PerfRow | EvalRow]
-        if load_spec.kind == "perf":
-            perf_rows = evaluate_perf_rows(
-                load_perf_results(run_dir),
-                entries,
-                tolerance,
-                fail_on_missing_metric=True,
-            )
-            print_perf_table(perf_rows, tolerance)
-            rows = perf_rows
-        else:
-            rows = check_eval(load_eval_results(run_dir), entries, tolerance).rows
+        with contextlib.redirect_stdout(sys.stderr):
+            if load_spec.kind == "perf":
+                perf_rows = evaluate_perf_rows(
+                    load_perf_results(run_dir),
+                    entries,
+                    tolerance,
+                    fail_on_missing_metric=True,
+                )
+                print_perf_table(perf_rows, tolerance)
+                rows = perf_rows
+            else:
+                rows = check_eval(load_eval_results(run_dir), entries, tolerance).rows
         failed = [f"{row[0]} {row.metric}" for row in rows if row.status == "FAIL"]
         if failed:
             raise ValueError(
@@ -1682,7 +1679,7 @@ def _calibrate_check(
                 + ", ".join(failed)
             )
 
-    golden = {
+    golden: dict[str, Any] = {
         **entries,
         "_meta": {
             "schema_version": 1,
@@ -1695,13 +1692,7 @@ def _calibrate_check(
     }
     if baseline_policy.POLICY_KEY in old:
         golden[baseline_policy.POLICY_KEY] = old[baseline_policy.POLICY_KEY]
-    if baseline_policy.parse_policy(golden).state == baseline_policy.FROZEN:
-        violation = baseline_policy.check_baseline_update(
-            _merged_golden(contract.repo_root, golden_path), golden
-        )
-        if violation:
-            raise ValueError(f"{golden_path}: {violation}")
-    return golden_path, golden
+    return golden
 
 
 def calibrate_eval_manifest(
@@ -1711,10 +1702,10 @@ def calibrate_eval_manifest(
     load_id: str | None = None,
     repo_root: Path | None = None,
     gate_ttft_max_concurrency: int | None = None,
-) -> list[Path]:
-    """Write the goldens of an eval's checks from repeated runs; return their paths.
+) -> dict[str, dict[str, Any]]:
+    """Build candidate goldens keyed by `load_id` without writing any files.
 
-    Raises ValueError, with no file written, when any run or golden breaks a rule.
+    Raises ValueError when any run or golden breaks a rule.
     """
     validate_evals = _import_validate_evals()
     if len({run_dir.resolve() for run_dir in results_dirs}) != len(results_dirs):
@@ -1724,7 +1715,7 @@ def calibrate_eval_manifest(
         validate_evals.resolve_eval_path(manifest_ref, contract),
         schemas_dir=contract.schemas_dir,
     )
-    goldens: list[tuple[Path, dict[str, Any]]] = []
+    calibrated: dict[str, dict[str, Any]] = {}
     for check in manifest.checks:
         if check.gate == "off" or load_id not in (None, check.load):
             continue
@@ -1739,21 +1730,17 @@ def calibrate_eval_manifest(
                 f"record their parameters, so check {check.load!r} cannot be "
                 "calibrated; pass --load to calibrate another check"
             )
-        goldens.append(
-            _calibrate_check(
-                contract,
-                manifest,
-                check,
-                load_spec,
-                results_dirs,
-                gate_ttft_max_concurrency,
-            )
+        calibrated[check.load] = _calibrate_check(
+            contract,
+            manifest,
+            check,
+            load_spec,
+            results_dirs,
+            gate_ttft_max_concurrency,
         )
-    if not goldens:
+    if not calibrated:
         raise ValueError(f"{manifest.path}: no check to calibrate")
-    for path, golden in goldens:
-        _atomic_write_json(path, golden)
-    return [path for path, _ in goldens]
+    return calibrated
 
 
 def _write_error_gate_json(args: argparse.Namespace) -> int:
@@ -1800,18 +1787,19 @@ def _run_eval_manifest(
         if not args.results_dir:
             parser.error("--results-dir is required with --calibrate --eval")
         try:
-            paths = calibrate_eval_manifest(
-                args.eval_manifest,
-                args.results_dir,
-                load_id=args.load,
-                repo_root=args.repo_root,
-                gate_ttft_max_concurrency=args.gate_ttft_max_concurrency,
-            )
+            with contextlib.redirect_stdout(sys.stderr):
+                calibrated = calibrate_eval_manifest(
+                    args.eval_manifest,
+                    args.results_dir,
+                    load_id=args.load,
+                    repo_root=args.repo_root,
+                    gate_ttft_max_concurrency=args.gate_ttft_max_concurrency,
+                )
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-        for path in paths:
-            print(f"Wrote {path}")
+        json.dump(calibrated, sys.stdout, indent=2, sort_keys=True, allow_nan=False)
+        sys.stdout.write("\n")
         return 0
     if args.write_error_json is not None:
         return _write_error_gate_json(args)
@@ -1857,9 +1845,6 @@ def _run_eval_manifest(
             file=sys.stderr,
         )
         return 1
-    if verdict == "NEUTRAL":
-        print(f"NEUTRAL: eval {payload['eval_id']} has no required checks.")
-        return 0
     print(f"PASS: eval {payload['eval_id']} passed all required checks.")
     return 0
 
@@ -2051,7 +2036,8 @@ def main() -> int:
         "--eval",
         dest="eval_manifest",
         default=None,
-        help="Eval manifest ID or path (evals/<id>.yaml) for unified gating.",
+        help="Eval manifest ID or path (<model>/validation/evals/<id>.yaml) "
+        "for unified gating.",
     )
     parser.add_argument(
         "--output-json",
@@ -2110,7 +2096,7 @@ def main() -> int:
         "--calibrate",
         action="store_true",
         help="Emit baseline JSON to stdout instead of checking. With --eval: "
-        "write the golden files of the manifest.",
+        "emit a JSON object keyed by load ID to stdout without writing files.",
     )
     parser.add_argument(
         "--load",
