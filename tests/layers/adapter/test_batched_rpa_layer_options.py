@@ -17,6 +17,8 @@ skip of an empty MIXED call. A layer reads both from --additional-config, and
 the batched RPA and DCP entries hand them to the kernel."""
 
 import functools
+import sys
+import types
 from types import SimpleNamespace
 
 import jax.numpy as jnp
@@ -244,6 +246,7 @@ def _entry_rpa_func(
     decode_query_size,
     tuned_tiles=False,
     skip_empty_mixed=False,
+    **entry,
 ):
     seen = {}
 
@@ -262,6 +265,7 @@ def _entry_rpa_func(
         decode_query_size=decode_query_size,
         tuned_tiles=tuned_tiles,
         skip_empty_mixed=skip_empty_mixed,
+        **entry,
     )
     return seen["rpa_func"]
 
@@ -288,6 +292,37 @@ def test_tuned_tiles_reach_the_kernel(monkeypatch):
 def test_skip_empty_mixed_reaches_the_kernel_on_its_own(monkeypatch):
     rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, skip_empty_mixed=True)
     assert rpa_func.keywords == {"decode_query_size": 4, "skip_empty_mixed": True}
+
+
+def test_a_model_kernel_module_refuses_the_options_it_would_drop(monkeypatch):
+    """A model directory's batched RPA kernel module (shared feature
+    batched_rpa_kernel_module) builds the kernel call from the decode query
+    size and its own flags only, so the entry refuses these options with it
+    instead of dropping them."""
+    module = types.ModuleType("_batched_rpa_kernel_module_stub")
+    built = []
+
+    def build_rpa_func(decode_query_size, **kwargs):
+        built.append((decode_query_size, kwargs))
+        return "stub kernel call"
+
+    module.build_rpa_func = build_rpa_func
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    run = functools.partial(
+        _entry_rpa_func,
+        monkeypatch,
+        decode_query_size=4,
+        rpa_kernel_module=module.__name__,
+    )
+    for option, argument in (
+        ("tuned_tiles", "tile_options"),
+        ("skip_empty_mixed", "skip_empty_mixed"),
+    ):
+        with pytest.raises(NotImplementedError, match=argument):
+            run(**{option: True})
+    assert built == []
+    assert run() == "stub kernel call"
+    assert built == [(4, {"kv_run_pages": None})]
 
 
 def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):

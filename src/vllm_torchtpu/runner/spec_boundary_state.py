@@ -114,6 +114,8 @@ def enabled(runner: TPUModelRunner) -> bool:
     """Whether verify steps write boundary states into the blocks they
     complete: speculative decoding on the unified pool in align mode,
     with block hashes (prefix caching or a KV connector) to reuse them.
+    Two-slot checkpoints have no per-position states to copy: their verify
+    windows write the boundary states themselves.
     """
     return (
         runner.mamba_slot_read_offsets is not None
@@ -123,6 +125,7 @@ def enabled(runner: TPUModelRunner) -> bool:
             runner.cache_config.enable_prefix_caching
             or runner.vllm_config.kv_transfer_config is not None
         )
+        and not runner._two_slot_ckpts
     )
 
 
