@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Donating write of one draft chunk's q into the DSpark q buffer."""
+"""Donating write of one draft chunk's rows into a draft-probs buffer."""
 
 import jax
 import torch
@@ -28,8 +28,8 @@ from vllm_torchtpu.compilation.decorators import tpu_compile
 def _compute_draft_probs_update(
     buffer: jax.Array, rows: jax.Array, start: jax.Array
 ) -> jax.Array:
-    # buffer: the q buffer [max_num_reqs + max_draft_rows, K, vocab].
-    # rows: one chunk's q [rows, K, vocab], rows <= max_draft_rows.
+    # buffer: [max_num_reqs + max_rows, num_steps, *row_shape].
+    # rows: one chunk's rows [n, num_steps, *row_shape], n <= max_rows.
     # start: [1] int32, the buffer row the chunk's first row goes to.
     return jax.lax.dynamic_update_slice_in_dim(buffer, rows, start[0], axis=0)
 
@@ -55,7 +55,8 @@ def _write_draft_probs_rows(
 def write_draft_probs_rows(
     buffer: torch.Tensor, rows: torch.Tensor, start: torch.Tensor
 ) -> None:
-    """Writes `rows` `[n, K, vocab]` to `buffer[start : start + n]` in place.
+    """Writes `rows` `[n, num_steps, *row_shape]` into
+    `buffer[start : start + n]` in place.
 
     One program per shape of `rows`, whatever `start`. `start` is a `[1]`
     int32 on the buffer's device; dynamic_update_slice clamps it so the rows

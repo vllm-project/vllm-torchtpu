@@ -276,7 +276,8 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
     DFLASH2_DRAFT_ARCHITECTURES,
 )
-from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
+from vllm_torchtpu.spec_decode.draft_probs_store import sampling_drafter
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -6366,7 +6367,7 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor | None:
         """The distribution each of this chunk's draft tokens was sampled
         from, `[padded_logits_length, vocab]`, when the drafter sampled
-        probabilistically (DSparkProposer.gather_draft_probs). None, which
+        probabilistically (SamplingDrafter.gather_draft_probs). None, which
         the sampler verifies as one-hot, for greedy drafting and for a
         sampling drafter's chunk with a request that has no q row."""
         drafter = sampling_drafter(self.drafter)
@@ -7460,8 +7461,8 @@ class TPUModelRunner(GPUModelRunner):
                 else 0
             ),
             draft_probs=(
-                self.drafter.probabilistic_hbm_reserve_bytes()
-                if isinstance(self.drafter, DSparkProposer)
+                drafter.probabilistic_hbm_reserve_bytes()
+                if (drafter := sampling_drafter(self.drafter)) is not None
                 else 0
             ),
             encoder_rows=mm_encoder_rows.hbm_reserve_bytes(self),

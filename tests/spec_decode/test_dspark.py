@@ -28,6 +28,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import dflash as dflash_module
+from vllm_torchtpu.spec_decode import draft_probs_store as store_module
 from vllm_torchtpu.spec_decode import dspark as dspark_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -150,7 +151,7 @@ def test_probabilistic_drafting_under_any_rejection_method(rejection_sample_meth
     assert p.probabilistic is True
     # Supported now: no "does not support" warning either way.
     log.warning.assert_not_called()
-    assert p._draft_probs_buf is None  # allocated at first use, in precompile
+    assert p._draft_probs_store is None  # allocated at first use, in precompile
 
 
 def test_greedy_drafting_is_the_default():
@@ -158,18 +159,17 @@ def test_greedy_drafting_is_the_default():
     assert p.probabilistic is False
 
 
-def test_sampling_drafter_is_a_dspark_drafter_that_samples():
-    """Only a DSpark drafter with probabilistic drafting on makes the verify
-    take q; a greedy one, another drafter or none does not."""
+def test_sampling_drafter_accepts_probabilistic_dspark():
+    """Probabilistic DSpark satisfies SamplingDrafter and is returned; greedy
+    DSpark, DFlashProposer, and None return None."""
     sampling = object.__new__(DSparkProposer)
     sampling.probabilistic = True
     greedy = object.__new__(DSparkProposer)
     greedy.probabilistic = False
-    assert dspark_module.sampling_drafter(sampling) is sampling
-    assert dspark_module.sampling_drafter(greedy) is None
-    assert dspark_module.sampling_drafter(object.__new__(DFlashProposer)) is None
-    assert dspark_module.sampling_drafter(mock.MagicMock(probabilistic=True)) is None
-    assert dspark_module.sampling_drafter(None) is None
+    assert store_module.sampling_drafter(sampling) is sampling
+    assert store_module.sampling_drafter(greedy) is None
+    assert store_module.sampling_drafter(object.__new__(DFlashProposer)) is None
+    assert store_module.sampling_drafter(None) is None
 
 
 @pytest.fixture(autouse=True)
@@ -178,16 +178,16 @@ def _host_draft_probs_write(monkeypatch):
     def write(buffer, rows, start):
         buffer[int(start[0]) : int(start[0]) + rows.shape[0]] = rows
 
-    monkeypatch.setattr(dspark_module, "write_draft_probs_rows", write)
+    monkeypatch.setattr(store_module, "write_draft_probs_rows", write)
 
 
 @pytest.fixture(autouse=True)
 def _host_draft_probs_gather(monkeypatch):
     # The q gather is a compiled TPU program; on the host, run its body.
     monkeypatch.setattr(
-        dspark_module,
+        store_module,
         "_gather_draft_probs",
-        inspect.unwrap(dspark_module._gather_draft_probs),
+        inspect.unwrap(store_module._gather_draft_probs),
     )
 
 
@@ -335,11 +335,11 @@ def test_draft_forward_samples_and_records_q_per_chunk():
         torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
         for rows in rows_per_chunk
     ]
-    buffer = p._draft_probs_buf
+    (buffer,) = p._probs_store().buffers()
     assert buffer.shape == (12 + 10, K, V)
     assert torch.equal(buffer[0:2], probs[0][:2])
     assert torch.equal(buffer[2:4], probs[1])
-    assert p._draft_probs_rows == {"r0": 0, "r1": 1, "r2": 2}
+    assert p._probs_store().request_rows == {"r0": 0, "r1": 1, "r2": 2}
 
     # Verify-time gather: request-major, the first n steps of each request,
     # in the verify chunk's order; zero-draft requests take no slots. 2 + 0
@@ -380,7 +380,7 @@ def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
     assert out is greedy_tokens
     assert events == ["enter", "exit"]
     assert p._dflash_forward_and_sample.call_args.kwargs == {"return_logits": True}
-    assert p._draft_probs_rows == {}
+    assert p._draft_probs_store is None
 
 
 def test_draft_forward_stays_greedy_for_greedy_batches():
@@ -398,7 +398,7 @@ def test_draft_forward_stays_greedy_for_greedy_batches():
     assert events == ["enter", "exit"]
     assert aux is None
     assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
-    assert p._draft_probs_rows == {}
+    assert p._draft_probs_store is None
     assert _gather(p, ["r0"], [1]) is None
 
 
@@ -441,7 +441,7 @@ def test_probabilistic_hbm_reserve_counts_buffer_q_noise_logits_and_gathered_q(
         # does not grow the buffer past what the reserve counted.
         p.runner.num_reqs_max_model_len = max_num_reqs
         p.runner.num_reqs_most_model_len = max_num_reqs
-        assert p._draft_probs_buffer().shape == (max_num_reqs + rows, K, V)
+        assert p._probs_store().buffers()[0].shape == (max_num_reqs + rows, K, V)
 
 
 def test_requests_past_the_buffer_keep_no_q():
@@ -449,14 +449,16 @@ def test_requests_past_the_buffer_keep_no_q():
     # max_num_reqs requests leave the last one's q out; it verifies one-hot.
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=10, K=K, V=V, max_num_reqs=8)
-    with mock.patch.object(dspark_module, "logger") as log:
+    with mock.patch.object(store_module, "logger") as log:
         for start_index, num_reqs in ((0, 8), (8, 1), (9, 1)):
-            p._record_draft_probs(
+            p._probs_store().record(
                 SimpleNamespace(start_index=start_index, num_reqs=num_reqs),
-                torch.ones((10, K, V)),
+                p.runner.input_batch.req_ids,
+                (torch.ones((10, K, V)),),
+                label="DSpark",
             )
     log.warning_once.assert_called_once()
-    assert p._draft_probs_rows == {f"r{i}": i for i in range(9)}
+    assert p._probs_store().request_rows == {f"r{i}": i for i in range(9)}
     assert _gather(p, ["r9"], [1]) is None
     assert _gather(p, ["r8"], [1]) is not None
 
@@ -508,7 +510,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
 
     writes = []
     monkeypatch.setattr(
-        dspark_module,
+        store_module,
         "write_draft_probs_rows",
         lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
     )
@@ -528,12 +530,12 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     if sampled:
         assert calls == precompile + ["logits-only", "sample"]
         assert writes == [(rows, [0])] * 2
-        assert p._draft_probs_rows == {f"r{r}": r for r in range(rows - 1)}
+        assert p._probs_store().request_rows == {f"r{r}": r for r in range(rows - 1)}
         warn.assert_not_called()
     else:
         assert calls == precompile + ["greedy"]
         assert writes == []
-        assert p._draft_probs_rows == {}
+        assert p._draft_probs_store is None
         # The fallback says so once, with the reserved and the largest row
         # counts, though precompile and the live step both fell back.
         warn.assert_called_once_with(mock.ANY, 10, 24, 10)
@@ -545,7 +547,7 @@ def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
     gathers = []
-    gather = dspark_module._gather_draft_probs
+    gather = store_module._gather_draft_probs
 
     def recorded(buffer, request_rows, segment_ids, group_indices):
         gathers.append(
@@ -553,14 +555,14 @@ def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
         )
         return gather(buffer, request_rows, segment_ids, group_indices)
 
-    monkeypatch.setattr(dspark_module, "_gather_draft_probs", recorded)
+    monkeypatch.setattr(store_module, "_gather_draft_probs", recorded)
     q = p.warmup_draft_probs(
         torch.zeros(16, dtype=torch.int64), torch.zeros(16, dtype=torch.int32)
     )
     assert q.shape == (16, V) and q.dtype == torch.float32
     (table, _) = p.runner._unfenced_h2d_sources[-1]
     assert table.tolist() == [0] * 13
-    p._draft_probs_rows = {"r0": 0}
+    p._probs_store().request_rows = {"r0": 0}
     assert _gather(p, ["r0"], [3]) is not None
     # The same shapes but the verify length: the same compiled program.
     assert gathers == [((12 + 10, K, V), (13,), 16), ((12 + 10, K, V), (13,), 8)]
@@ -615,7 +617,7 @@ def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
 
     writes = []
     monkeypatch.setattr(
-        dspark_module,
+        store_module,
         "write_draft_probs_rows",
         lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
     )
@@ -631,7 +633,10 @@ def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
     # Precompile also writes the bucket's q to the buffer, which compiles
     # that write; it records no q for any request.
     assert writes == ([(2, [0])] if warmup else [])
-    assert p._draft_probs_rows == {}
+    if warmup:
+        assert p._probs_store().request_rows == {}
+    else:
+        assert p._draft_probs_store is None
 
 
 # The test below runs on the chip in a spawned child, as the LoRA slot write's
@@ -652,7 +657,7 @@ def _q_buffer_compiles_per_shape_on_tpu():
             )
 
     def gather(request_rows, segment_ids, group_indices):
-        return dspark_module._gather_draft_probs(
+        return store_module._gather_draft_probs(
             buffer,
             torch.tensor(request_rows, dtype=torch.int32).to(tpu),
             torch.tensor(segment_ids, dtype=torch.int64).to(tpu),
@@ -727,7 +732,7 @@ def _q_gather_then_write_reads_the_old_rows_on_tpu():
     torch.accelerator.synchronize()
     # As a serving step does: the verify gathers q, then the next propose
     # writes over the same rows, with no sync between them.
-    q = dspark_module._gather_draft_probs(
+    q = store_module._gather_draft_probs(
         buffer, request_rows, segment_ids, group_indices
     )
     draft_probs_update_op.write_draft_probs_rows(buffer, new, start)
@@ -745,14 +750,15 @@ def test_q_gather_then_write_reads_the_old_rows_on_tpu():
 
 def test_propose_resets_q():
     p = _probabilistic_proposer(num_reqs=1, all_greedy=False)
-    p._draft_probs_rows = {"stale": 0}
-    p._draft_probs_next_row = 2
+    store = p._probs_store()
+    store.request_rows = {"stale": 0}
+    store.next_row = 2
     with mock.patch(
         "vllm_torchtpu.spec_decode.dflash.DFlashProposer.propose", return_value=[]
     ) as base:
         p.propose(None, [], None, None)
     base.assert_called_once()
-    assert p._draft_probs_rows == {} and p._draft_probs_next_row == 0
+    assert store.request_rows == {} and store.next_row == 0
 
 
 @pytest.mark.parametrize(

@@ -1125,7 +1125,9 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     assert _reserves(None).draft_step == 0
     assert _reserves(None).draft_probs == 0
     assert _reserves(None, pcp_streaming=4096).pcp_streaming == 4096
-    mock_drafter = MagicMock()
+    mock_drafter = MagicMock(
+        spec=["draft_step_hbm_bytes", "probabilistic_hbm_reserve_bytes"]
+    )
     mock_drafter.draft_step_hbm_bytes.return_value = 999
     mock_drafter.probabilistic_hbm_reserve_bytes.return_value = 777
     assert _reserves(mock_drafter).draft_step == 0
@@ -1142,9 +1144,28 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
 
     # The q buffer reserve, which the KV cache would otherwise take.
     dspark = object.__new__(DSparkProposer)
+    dspark.probabilistic = True
     dspark.probabilistic_hbm_reserve_bytes = lambda: 777
     assert _reserves(dspark).draft_probs == 777
     assert _reserves(dspark).draft_step == 0
+
+    # Any non-DSpark SamplingDrafter reserves draft_probs when probabilistic,
+    # and reserves 0 when greedy.
+    custom_sampling = SimpleNamespace(
+        probabilistic=True,
+        gather_draft_probs=lambda *args: None,
+        warmup_draft_probs=lambda *args: None,
+        probabilistic_hbm_reserve_bytes=lambda: 555,
+    )
+    assert _reserves(custom_sampling).draft_probs == 555
+    assert _reserves(custom_sampling).draft_step == 0
+    custom_greedy = SimpleNamespace(
+        probabilistic=False,
+        gather_draft_probs=lambda *args: None,
+        warmup_draft_probs=lambda *args: None,
+        probabilistic_hbm_reserve_bytes=lambda: 555,
+    )
+    assert _reserves(custom_greedy).draft_probs == 0
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
