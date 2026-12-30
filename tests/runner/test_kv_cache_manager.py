@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -57,6 +58,7 @@ from tests.runner.runner_input_test_utils import (
 )
 from vllm_torchtpu import utils
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
+from vllm_torchtpu.kv_cache_materializer import MaterializedKVCache
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -633,6 +635,61 @@ def test_available_kv_cache_hbm_leaves_room_for_encoder_rows(monkeypatch):
     monkeypatch.setattr(mm_encoder_rows, "hbm_reserve_bytes", lambda r: utils.GBYTES)
     assert runner.post_profile_hbm_reserves().encoder_rows == utils.GBYTES
     assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
+
+
+@pytest.mark.parametrize("page_runs", [False, True])
+def test_unified_kv_cache_binds_page_runs_with_the_flag(monkeypatch, page_runs):
+    """The shared feature batched_rpa_kv_page_runs hands the unified pool and
+    each group's kernel page to `bind_kv_page_runs`; off, the pool setup never
+    calls it."""
+    runner = _build_mock_cpu_runner(block_size=256)
+    # Set after the config is built: its platform check wants the served layout.
+    if page_runs:
+        turn_on(monkeypatch, batched_rpa_kv_page_runs=True)
+    runner._unified_kv_layout = True
+    runner._resolve_tpu_group_backend.return_value = PallasBatchedRPAAttentionBackend
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[SimpleNamespace(get_cpu_tensor=lambda: runner.block_table_cpu)]
+    )
+    spec = FullAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    page = spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * page,
+                layers=["attn.0"],
+                layer_stride=4 * page,
+                block_stride=page,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    )
+    pool = torch.zeros((4, page), dtype=torch.uint8)
+    materialized = MaterializedKVCache(kv_caches={"attn.0": pool}, raw_tensors=[pool])
+    bind = MagicMock()
+    manager = "vllm_torchtpu.runner.kv_cache_manager"
+    # 128-token kernel pages split the group's 256-token manager blocks.
+    monkeypatch.setattr(f"{manager}.prepare_kernel_block_sizes", lambda *_: [128])
+    monkeypatch.setattr(
+        f"{manager}.materialize_kv_cache_tensors", lambda **_: materialized
+    )
+    monkeypatch.setattr(f"{manager}.synchronize_tensors", lambda *_: None)
+    monkeypatch.setattr(f"{manager}.has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(f"{manager}.bind_kv_page_runs", bind)
+    monkeypatch.setattr(utils, "tpu_bind_kv_cache", lambda *_: None)
+
+    runner.kv_cache_manager.initialize_kv_cache(config)
+
+    if page_runs:
+        bind.assert_called_once_with(
+            runner, runner.kv_cache_config, {0: 128}, materialized
+        )
+    else:
+        bind.assert_not_called()
 
 
 @pytest.mark.tpu_test

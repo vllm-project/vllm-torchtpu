@@ -122,6 +122,7 @@ PATCHES = (
         _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
+    Patch("vllm_torchtpu.core.prefill_only_mtp:patch_prompt_end_cut", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
@@ -138,6 +139,14 @@ PATCHES = (
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
         _ENGINE,
         vllm_config=True,
+    ),
+    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
+    # provides native SpinCondition wait/read hooks, spin_until_readable
+    # integration, and EngineCoreProc init/idle hooks (replacing the
+    # EngineCoreProc.__init__ and input_queue.get wrappers in spin_wait.py).
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
@@ -224,6 +233,16 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    # With `tpu_cpu_pinning` in `core` mode or `slice` mode with `engine` set,
+    # pins each API-server process at lifespan startup.
+    # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
+    # with vLLM's startup hook once the pinned vLLM gives a platform one that
+    # needs no `VLLM_PLUGINS` entry.
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
@@ -247,6 +266,20 @@ PATCHES = (
         "vllm_torchtpu.models.qwen3_vl.patch:maybe_patch_qwen3_vl_budget_inputs",
         ("platform_activation", "model_load"),
         model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_prefill:"
+        "maybe_patch_qwen3_vl_sequence_parallel_prefill",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_vision:"
+        "maybe_patch_qwen3_vl_sequence_parallel_vision",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
     ),
     Patch(
         "vllm_torchtpu.models.vllm.qwen3_next_patch:maybe_patch_qwen3_next",
@@ -277,6 +310,12 @@ PATCHES = (
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_rmsnorm_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
     ),
 )
 
