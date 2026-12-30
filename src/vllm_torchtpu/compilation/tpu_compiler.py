@@ -335,7 +335,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
-    # Packed all_to_all DCP decode merge op (`pallas::dcp_packed_a2a_merge_*`).
+    # Packed all_to_all DCP decode merge op (`pallas::dcp_packed_a2a_merge_*`)
+    # and single-mesh Gray packed A2A jax_op behind a custom-op boundary.
     "vllm_torchtpu/distributed/dcp_comm.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.

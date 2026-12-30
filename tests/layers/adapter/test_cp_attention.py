@@ -546,6 +546,259 @@ def test_forward_with_dcp_accepts_int_or_none_dcp_rank(
     assert captured == {"dcp_rank": None, "dcp_gray_rank": None}
 
 
+def test_dcp_q_ag_dim0_prebuilds_compiles_and_matches_3d_prepare_inputs(
+    monkeypatch, cpu_vllm_config_context
+):
+    """TPU_DCP_Q_AG_DIM0=1 prebuilds the 4D op for num_kv_heads=1, gathers on
+    dim=0 under fullgraph torch.compile, keeps num_kv_heads>1 on 3D dim=1, and
+    matches 3D prepare_inputs bit-for-bit."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.experimental.batched_rpa import (
+        wrapper as batched_rpa_wrapper,
+    )
+
+    monkeypatch.setattr(attention, "_SHARED_DCP_RANK_BUFFERS", {})
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(envs, "TPU_DCP_Q_AG_DIM0", True)
+
+    built: list[tuple[str, tuple[int, ...] | None]] = []
+
+    def _build_op(op_name, fn, *, fake_fn=cp_attention._fake_dcp):
+        built.append((op_name, None))
+
+        def _kernel(_kv, q, *args):
+            built.append((op_name, tuple(q.shape)))
+            if q.ndim == 4:
+                dcp_sz, m_tok, h_loc, d_head = q.shape
+                out = q.transpose(0, 1).reshape(m_tok, dcp_sz * h_loc, d_head)
+                return out, torch.zeros(m_tok, dcp_sz * h_loc)
+            return torch.ones_like(q), torch.zeros(q.shape[:2])
+
+        return _kernel
+
+    ag_dims: list[tuple[int, tuple[int, ...]]] = []
+    dcp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=1,
+        all_gather=lambda t, dim=1: (
+            ag_dims.append((dim, tuple(t.shape))),
+            torch.cat([t, t], dim=dim),
+        )[1],
+        reduce_scatter=lambda t, dim=1: t.chunk(2, dim=dim)[1],
+    )
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", _build_op)
+
+    layer = torch.nn.Module()
+    layer._k_scale_float = 0.5
+    layer._v_scale_float = 0.25
+    layer.register_buffer("_k_scale", torch.tensor(0.5))
+    impl = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl.initialize_kernel(layer)
+
+    prebuild_names = [name for name, shape in built if shape is None]
+    assert any("_q4d_" in name for name in prebuild_names)
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2, 3], dtype=torch.int32),
+        block_tables=torch.zeros(2, 2, dtype=torch.int32),
+        query_start_loc=torch.arange(3, dtype=torch.int32),
+        request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+    )
+    q = torch.arange(2 * 8 * 128, dtype=torch.bfloat16).reshape(2, 8, 128)
+    k = torch.ones(2, 1, 128, dtype=torch.bfloat16)
+    torch._dynamo.reset()
+    compiled = torch.compile(impl._run_dcp_forward, backend="eager", fullgraph=True)
+    out = compiled(layer, q, k, k, torch.empty(1, dtype=torch.bfloat16), metadata)
+    assert out.shape == q.shape
+    assert ag_dims[0] == (0, (1, 2, 8, 128))
+    assert any(shape == (2, 2, 8, 128) for _, shape in built)
+
+    # num_kv_heads > 1 stays on 3D dim=1 all-gather even with TPU_DCP_Q_AG_DIM0=1.
+    ag_dims.clear()
+    k_multi = torch.ones(2, 2, 128, dtype=torch.bfloat16)
+    cp_attention.forward_with_dcp(
+        layer=layer,
+        query=q,
+        key=k_multi,
+        value=k_multi,
+        kv_cache=torch.empty(1, dtype=torch.bfloat16),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=128**-0.5,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=layer.dcp_rank,
+    )
+    assert ag_dims[0] == (1, (2, 8, 128))
+
+    # prepare_inputs parity between 3D [T, dcp * H_loc, D] and 4D [dcp, T, H_loc, D].
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    rng = np.random.default_rng(11)
+    q_4d = jnp.asarray(
+        rng.standard_normal((2, 4, 3, 128)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    q_3d = q_4d.transpose(1, 0, 2, 3).reshape(4, 6, 128)
+    k_j = jnp.asarray(
+        rng.standard_normal((4, 1, 128)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    v_j = jnp.asarray(
+        rng.standard_normal((4, 1, 128)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    abstract_mesh = AbstractMesh(
+        (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+    )
+    with use_abstract_mesh(abstract_mesh):
+        for layout in (KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE):
+            q_hbm_3d, kv_3d = batched_rpa_wrapper.prepare_inputs(
+                q_3d,
+                k_j,
+                v_j,
+                jnp.bfloat16,
+                jnp.bfloat16,
+                kv_layout=layout,
+                page_size=128,
+            )
+            q_hbm_4d, kv_4d = batched_rpa_wrapper.prepare_inputs(
+                q_4d,
+                k_j,
+                v_j,
+                jnp.bfloat16,
+                jnp.bfloat16,
+                kv_layout=layout,
+                page_size=128,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(q_hbm_3d.view(jnp.uint16)),
+                np.asarray(q_hbm_4d.view(jnp.uint16)),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(kv_3d.view(jnp.uint16)),
+                np.asarray(kv_4d.view(jnp.uint16)),
+            )
+
+
+def test_dcp_gray_packed_a2a_routing_and_fallbacks(
+    monkeypatch, cpu_vllm_config_context
+):
+    """initialize_kernel arms dcp_gray_packed_a2a_op only when all gates hold,
+    and forward_with_dcp falls back to comm_group + dcp_gray_rank when T > 256
+    or outside backbone."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import shape_variants
+
+    monkeypatch.setattr(attention, "_SHARED_DCP_RANK_BUFFERS", {})
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    dcp_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=2,
+        all_gather=lambda t, dim=1: torch.cat([t] * 4, dim=dim),
+    )
+    gray_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=3,
+        all_gather=lambda t, dim=1: torch.cat([t] * 4, dim=dim),
+    )
+    fake_op = object()
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(attention, "prebuild_gray_packed_a2a_op", lambda _g: fake_op)
+    monkeypatch.setattr(attention, "prebuild_packed_a2a_op", lambda _g: None)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(
+        cp_attention,
+        "_build_dcp_kernel_op",
+        lambda _n, _f: (
+            lambda _kv, q, *_a: (torch.ones_like(q), torch.zeros(q.shape[:2]))
+        ),
+    )
+    monkeypatch.setattr(envs, "TPU_DCP_GRAY_PACKED_A2A", True)
+
+    layer = torch.nn.Module()
+    layer._k_scale_float = 0.5
+    layer._v_scale_float = 0.25
+    layer.register_buffer("_k_scale", torch.tensor(0.5))
+
+    impl_off = _impl()
+    impl_off.dcp_gray_group = gray_group
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_off.initialize_kernel(layer)
+    assert impl_off.dcp_gray_packed_a2a_op is None
+
+    impl_on = _impl()
+    impl_on.dcp_gray_group = gray_group
+    impl_on.dcp_comm_packed_a2a = True
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl_on.initialize_kernel(layer)
+    assert impl_on.dcp_gray_packed_a2a_op is fake_op
+
+    routes: list[tuple[str, object, object]] = []
+    monkeypatch.setattr(
+        cp_attention,
+        "cp_lse_gray_packed_a2a",
+        lambda out, lse, grp, **kw: (
+            routes.append(("gray_a2a", grp, kw.get("fallback_group"))),
+            (out[:, :8], lse[:, :8]),
+        )[1],
+    )
+
+    def _spy_ag_out_rs(out, lse, grp, **kw):
+        routes.append(("ag_rs", grp, kw.get("rank_tensor")))
+        return out[:, :8], lse[:, :8]
+
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", _spy_ag_out_rs)
+    monkeypatch.setattr(dcp_comm, "cp_lse_ag_out_rs", _spy_ag_out_rs)
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([1, 1, 1], dtype=torch.int32),
+    )
+    k_small = torch.ones(16, 1, 128)
+    impl_on._run_dcp_forward(
+        layer, torch.ones(16, 8, 128), k_small, k_small, torch.empty(1), metadata
+    )
+    assert routes[-1] == ("gray_a2a", dcp_group, gray_group)
+
+    k_big = torch.ones(260, 1, 128)
+    impl_on._run_dcp_forward(
+        layer, torch.ones(260, 8, 128), k_big, k_big, torch.empty(1), metadata
+    )
+    assert routes[-1] == ("ag_rs", gray_group, layer.dcp_gray_rank)
+
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "drafter")
+    impl_on._run_dcp_forward(
+        layer, torch.ones(16, 8, 128), k_small, k_small, torch.empty(1), metadata
+    )
+    assert routes[-1] == ("ag_rs", gray_group, layer.dcp_gray_rank)
+
+
+def test_fake_dcp_q4d_output_shape_and_fp8_u8_dtype():
+    kv_cache = torch.empty((2, 4, 8), dtype=torch.bfloat16)
+    for q_dtype in (torch.bfloat16, torch.uint8):
+        query = torch.empty((2, 4, 2, 16), dtype=q_dtype)
+        new_kv, out, lse = cp_attention._fake_dcp_q4d(kv_cache, query)
+        assert new_kv.shape == kv_cache.shape
+        assert out.shape == (4, 4, 16)
+        assert lse.shape == (4, 4)
+        assert out.dtype == torch.bfloat16
+        assert lse.dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("gqa_rs_bf16", [False, True])
 def test_dcp_gqa_rs_bf16_switch_controls_reduce_scatter_dtype(monkeypatch, gqa_rs_bf16):
     seen = {}
@@ -1039,3 +1292,106 @@ def test_packed_a2a_fallback_forwards_rs_dtype_weight_flag_and_rank_tensor(monke
     assert calls[0]["rs_dtype"] == torch.bfloat16
     assert calls[0]["weight_in_out_dtype"] is True
     assert calls[0]["rank_tensor"] is rank_tensor
+
+
+@pytest.mark.parametrize("gqa_rs_bf16", [False, True])
+def test_forward_with_dcp_threads_bf16_and_rank_tensor_all_three_merge_paths(
+    monkeypatch, gqa_rs_bf16
+):
+    """forward_with_dcp passes rs_dtype, weight_in_out_dtype, and rank_tensor
+    to cp_lse_gray_packed_a2a, cp_lse_packed_a2a, and cp_lse_ag_out_rs."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    from vllm_torchtpu.compilation import shape_variants
+
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    def _make_spy(name: str):
+        def _spy(output, lse, group, **kwargs):
+            seen.append((name, {"group": group, **kwargs}))
+            heads = output.shape[1] // int(group.world_size)
+            return output[:, :heads], lse[:, :heads].to(torch.float32)
+
+        return _spy
+
+    monkeypatch.setattr(
+        cp_attention, "cp_lse_gray_packed_a2a", _make_spy("gray_packed")
+    )
+    monkeypatch.setattr(cp_attention, "cp_lse_packed_a2a", _make_spy("packed"))
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", _make_spy("ag_out_rs"))
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    dcp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        all_gather=lambda t, dim=1: torch.cat([t, t], dim=dim),
+    )
+    gray_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=1,
+        all_gather=lambda t, dim=1: torch.cat([t, t], dim=dim),
+    )
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(
+        cp_attention,
+        "build_dcp_kernels",
+        lambda **_kw: (
+            lambda _kv, q_ag, *_a: (
+                torch.ones_like(q_ag),
+                torch.zeros(q_ag.shape[:2], dtype=torch.bfloat16),
+            ),
+            lambda _kv, q, *_a: (
+                torch.ones_like(q),
+                torch.zeros(q.shape[:2], dtype=torch.bfloat16),
+            ),
+        ),
+    )
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+
+    dcp_rank_t = torch.tensor([0], dtype=torch.int32)
+    gray_rank_t = torch.tensor([1], dtype=torch.int32)
+    meta = SimpleNamespace(
+        seq_lens=torch.zeros(1, dtype=torch.int32),
+        block_tables=torch.zeros(1, dtype=torch.int32),
+        query_start_loc=torch.zeros(2, dtype=torch.int32),
+        request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+    q = torch.ones(16, 4, 16, dtype=torch.bfloat16)
+    k = torch.ones(16, 1, 16, dtype=torch.bfloat16)
+    layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0)
+    expected_rs = torch.bfloat16 if gqa_rs_bf16 else None
+
+    cases = [
+        ("gray_packed", gray_group, gray_rank_t, object(), True, object()),
+        ("packed", None, dcp_rank_t, None, True, object()),
+        ("ag_out_rs", None, dcp_rank_t, None, False, None),
+    ]
+    with shape_variants.warmup():
+        for expected_name, grp, exp_rank, gray_op, packed_flag, packed_op in cases:
+            seen.clear()
+            cp_attention.forward_with_dcp(
+                layer=layer,
+                query=q,
+                key=k,
+                value=k,
+                kv_cache=torch.empty(1, dtype=torch.bfloat16),
+                attn_metadata=meta,
+                sliding_window=None,
+                sm_scale=0.25,
+                logits_soft_cap=None,
+                kv_cache_quantized_dtype=None,
+                dcp_world_size=2,
+                dcp_rank=dcp_rank_t,
+                gray_group=grp,
+                dcp_gray_rank=gray_rank_t if grp is not None else None,
+                gray_packed_a2a_op=gray_op,
+                gqa_rs_bf16=gqa_rs_bf16,
+                dcp_comm_packed_a2a=packed_flag,
+                packed_a2a_op=packed_op,
+            )
+            assert len(seen) == 1
+            name, kw = seen[0]
+            assert name == expected_name
+            assert kw["rs_dtype"] == expected_rs
+            assert kw["weight_in_out_dtype"] is gqa_rs_bf16
+            assert kw["rank_tensor"] is exp_rank

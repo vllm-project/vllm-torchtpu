@@ -40,8 +40,17 @@ def prepare_inputs(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     page_size: int = 128,
 ) -> tuple[jax.Array, jax.Array]:
-    total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
     _, actual_num_kv_heads, actual_kv_head_dim = k.shape
+    if q.ndim == 4:
+        if actual_num_kv_heads != 1:
+            raise ValueError(
+                "4D DCP query [dcp, T, H_loc, D] requires num_kv_heads=1, "
+                f"got {actual_num_kv_heads}"
+            )
+        dcp_size, total_q_tokens, q_loc, actual_q_head_dim = q.shape
+        actual_num_q_heads = dcp_size * q_loc
+    else:
+        total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
     num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
 
     q_packing = utils.get_dtype_packing(q_dtype)
@@ -69,15 +78,15 @@ def prepare_inputs(
     else:
         aligned_kv_head_dim = utils.align_to(actual_kv_head_dim, num_lanes)
 
-    # queries: (T, H, D) -> (T, H_kv, G, D)
-    o_hbm_alias_q_hbm = (
-        jnp.pad(
-            q.reshape(
-                total_q_tokens,
-                actual_num_kv_heads,
-                num_q_heads_per_kv_head,
-                actual_q_head_dim,
-            ),
+    # queries: (T, H, D) -> (H_kv, T, G // pack, pack, D)
+    # For 4D DCP dim=0 gathered queries (dcp, T, H_loc, D) with H_kv=1, fold
+    # dcp directly into G here so XLA skips the standalone dim=1 transpose copy.
+    if q.ndim == 4:
+        q_4d = q.transpose(1, 0, 2, 3).reshape(
+            1, total_q_tokens, num_q_heads_per_kv_head, actual_q_head_dim
+        )
+        o_hbm_alias_q_hbm = jnp.pad(
+            q_4d,
             (
                 (0, 0),
                 (0, 0),
@@ -85,16 +94,39 @@ def prepare_inputs(
                 (0, aligned_q_head_dim - actual_q_head_dim),
             ),
             constant_values=0,
-        )
-        .reshape(
-            total_q_tokens,
+        ).reshape(
             actual_num_kv_heads,
+            total_q_tokens,
             aligned_num_q_heads_per_kv_head // q_packing,
             q_packing,
             aligned_q_head_dim,
         )
-        .swapaxes(0, 1)
-    )
+    else:
+        o_hbm_alias_q_hbm = (
+            jnp.pad(
+                q.reshape(
+                    total_q_tokens,
+                    actual_num_kv_heads,
+                    num_q_heads_per_kv_head,
+                    actual_q_head_dim,
+                ),
+                (
+                    (0, 0),
+                    (0, 0),
+                    (0, aligned_num_q_heads_per_kv_head - num_q_heads_per_kv_head),
+                    (0, aligned_q_head_dim - actual_q_head_dim),
+                ),
+                constant_values=0,
+            )
+            .reshape(
+                total_q_tokens,
+                actual_num_kv_heads,
+                aligned_num_q_heads_per_kv_head // q_packing,
+                q_packing,
+                aligned_q_head_dim,
+            )
+            .swapaxes(0, 1)
+        )
 
     # Pad keys and values head_dim
     actual_num_kv_heads_x2 = actual_num_kv_heads * 2
@@ -705,10 +737,26 @@ def ragged_paged_attention(
     else:
         page_size = kv_cache.shape[1]
 
-    num_q_heads = queries.shape[1]
-    head_dim = queries.shape[2]
     num_kv_heads = keys.shape[1]
+    if queries.ndim == 4:
+        if num_kv_heads != 1:
+            raise ValueError(
+                "4D DCP query [dcp, T, H_loc, D] requires num_kv_heads=1, "
+                f"got {num_kv_heads}"
+            )
+        total_q_tokens = queries.shape[1]
+        num_q_heads = queries.shape[0] * queries.shape[2]
+        head_dim = queries.shape[3]
+    else:
+        total_q_tokens, num_q_heads, head_dim = queries.shape
     num_page_indices = page_indices.shape[0]
+    queries_3d_spec = (
+        queries
+        if queries.ndim == 3
+        else jax.ShapeDtypeStruct(
+            (total_q_tokens, num_q_heads, head_dim), queries.dtype
+        )
+    )
 
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
@@ -740,7 +788,7 @@ def ragged_paged_attention(
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
-        total_q_tokens=queries.shape[0],
+        total_q_tokens=total_q_tokens,
         dtype_q=queries.dtype,
         dtype_kv=kv_cache.dtype,
         dtype_out=out_dtype,
@@ -778,7 +826,7 @@ def ragged_paged_attention(
         scale = None
         if use_per_token_scale:
             scale = jax.ShapeDtypeStruct(
-                (queries.shape[0], keys.shape[1]), per_token_scale_dtype
+                (total_q_tokens, keys.shape[1]), per_token_scale_dtype
             )
         expected = jax.eval_shape(
             lambda q, k, v, ks, vs: prepare_inputs(
@@ -822,7 +870,7 @@ def ragged_paged_attention(
         aligned_num_q_heads_per_kv_head = utils.align_to(
             num_q_heads_per_kv_head, q_packing
         )
-        max_tokens = queries.shape[0]
+        max_tokens = total_q_tokens
         lse_hbm_init = jnp.full(
             [
                 num_kv_heads,
@@ -877,7 +925,7 @@ def ragged_paged_attention(
             mode=mode,
         )
         cfgs.validate_inputs(
-            q=queries,
+            q=cast(jax.Array, queries_3d_spec),
             k=keys,
             v=values,
             kv_cache=kv_cache,
@@ -942,14 +990,14 @@ def ragged_paged_attention(
 
         # slice back to original shape if padded
         o_hbm = o_hbm[:, :, :num_q_heads_per_kv_head, :head_dim]
-        o_hbm = o_hbm.swapaxes(1, 0).reshape(queries.shape)
+        o_hbm = o_hbm.swapaxes(1, 0).reshape(total_q_tokens, num_q_heads, head_dim)
 
     if not return_lse:
         return o_hbm, kv_cache
 
     # Reshape LSE from [num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing
     # , num_lanes] to [max_tokens, num_q_heads].
-    max_tokens = queries.shape[0]
+    max_tokens = total_q_tokens
     # Extract first lane (scalar LSE value per token-head pair).
     lse = cast(jax.Array, lse_hbm).reshape(
         num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes

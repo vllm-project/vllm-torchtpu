@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_DCP_Q_AG_DIM0: bool = False
+    TPU_DCP_GRAY_PACKED_A2A: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
@@ -490,6 +492,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # Opt-in: all-gather DCP queries on dim=0 as [dcp, T, H_q_loc, D] and fold
+    # dcp into the head dimension inside batched_rpa prepare_inputs (for
+    # num_kv_heads=1), avoiding the standalone dim=1 transpose copy.
+    "TPU_DCP_Q_AG_DIM0": env_bool("TPU_DCP_Q_AG_DIM0", default=False),
+    # Opt-in: single-mesh Gray-ordered bidirectional 1-hop lax.ppermute packed
+    # all_to_all GQA decode merge for M <= 256 (reuses rank-ordered DCP mesh).
+    "TPU_DCP_GRAY_PACKED_A2A": env_bool("TPU_DCP_GRAY_PACKED_A2A", default=False),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

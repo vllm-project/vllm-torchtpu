@@ -65,7 +65,10 @@ from vllm_torchtpu.distributed.dcp import (
     get_or_create_dcp_mesh,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
-from vllm_torchtpu.distributed.dcp_comm import prebuild_packed_a2a_op
+from vllm_torchtpu.distributed.dcp_comm import (
+    prebuild_gray_packed_a2a_op,
+    prebuild_packed_a2a_op,
+)
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -1613,6 +1616,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             decode_query_size=self.decode_query_size,
             gray_group=gray_group,
             dcp_gray_rank=getattr(layer, "dcp_gray_rank", None),
+            gray_packed_a2a_op=getattr(self, "dcp_gray_packed_a2a_op", None),
             gqa_rs_bf16=self.dcp_gqa_rs_bf16,
             dcp_comm_packed_a2a=self.dcp_comm_packed_a2a,
             packed_a2a_op=self.dcp_packed_a2a_op,
@@ -1863,7 +1867,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     _register_shared_dcp_rank_buffer(
                         layer, "dcp_gray_rank", int(gray_group.rank_in_group)
                     )
-                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                dcp_kernel_kwargs = dict(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
                     logits_soft_cap=self.logits_soft_cap,
@@ -1873,6 +1877,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_group_size=self.dcp_world_size,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                )
+                self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
+                    **dcp_kernel_kwargs
+                )
+                if (
+                    envs.TPU_DCP_Q_AG_DIM0
+                    and self.dcp_world_size > 1
+                    and self.num_kv_heads == 1
+                ):
+                    # Pre-register the 4D dim=0 Q all-gather op before Dynamo
+                    # tracing; calling pallas.jax_op inside fullgraph compile
+                    # fails.
+                    _build_dcp_kernels(**dcp_kernel_kwargs, q_is_dcp_4d=True)
+                self.dcp_gray_packed_a2a_op = (
+                    prebuild_gray_packed_a2a_op(dcp_group)
+                    if envs.TPU_DCP_GRAY_PACKED_A2A
+                    and self.dcp_comm_packed_a2a
+                    and gray_group is not None
+                    and self.dcp_world_size > 1
+                    else None
                 )
                 self.dcp_packed_a2a_op = (
                     prebuild_packed_a2a_op(dcp_group)
