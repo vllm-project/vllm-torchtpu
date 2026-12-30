@@ -862,3 +862,35 @@ def test_gather_replicas(monkeypatch):
         assert torch.equal(s2[j], full[block, j] + 2)
     with pytest.raises(ValueError, match="FUSED_MOE_DECODE_REPLICAS"):
         bridge._gather_replicas(layer, e, me, group_rank_by_block)
+
+
+@pytest.mark.parametrize("can_branch", [True, False])
+def test_deferred_gmm_reduce_outside_warmup(monkeypatch, can_branch):
+    """A layer armed with defer_gmm_reduce returns TP-partial GMM steps only in
+    traces that branch on the token count; any other trace (vLLM's memory
+    profiling run) runs its all-reducing op and reports a reduced output."""
+    monkeypatch.setattr(
+        bridge.shape_variants, "can_branch_on_token_count", lambda: can_branch
+    )
+    runner = SimpleNamespace()
+    object.__setattr__(runner, bridge._RUNNER_GMM_PARTIAL_ABOVE_ATTR, 32)
+    big, small = torch.zeros(64, 8), torch.zeros(16, 8)
+    assert bridge.gmm_output_is_partial(runner, big) is can_branch
+    assert bridge.gmm_output_is_partial(runner, small) is False
+
+    calls = []
+    quant_method = SimpleNamespace(
+        **{
+            bridge.FUSED_MOE_DECODE_OP_ATTR: lambda *a: calls.append("partial"),
+            bridge._REDUCED_OP_ATTR: lambda *a: calls.append("reduced"),
+        }
+    )
+    layer = SimpleNamespace(
+        **{name: None for name in bridge._SHARED_BUFFERS},
+        w13_weight=None,
+        w2_weight=None,
+        w13_weight_scale_inv=None,
+        w2_weight_scale_inv=None,
+    )
+    bridge.fused_moe_decode(quant_method, layer, big, None, None, None)
+    assert calls == ["partial" if can_branch else "reduced"]

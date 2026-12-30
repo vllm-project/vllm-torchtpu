@@ -105,6 +105,10 @@ _RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_max_tokens"
 # armed on it returns the GMM path's output TP-partial.
 _RUNNER_DEFER_GMM_REDUCE_ATTR = "_fused_moe_decode_defer_gmm_reduce"
 _RUNNER_GMM_PARTIAL_ABOVE_ATTR = "_fused_moe_decode_gmm_partial_above"
+# Such a layer's op that all-reduces every step, for traces that cannot branch
+# on the token count (vLLM's memory-profiling run compiles one outside the
+# backbone warmup).
+_REDUCED_OP_ATTR = "_fused_moe_decode_reduced_op"
 # The shared expert's tensors become non-persistent buffers of the routed layer,
 # so they stay module state Dynamo traces like any weight (a tensor reached
 # through a plain attribute makes traces of the same graph disagree on inputs).
@@ -166,18 +170,12 @@ def defer_gmm_reduce(runner: Any) -> None:
 
 def gmm_output_is_partial(runner: Any, x: torch.Tensor) -> bool:
     """Whether `runner`'s output for `x` is TP-partial (`defer_gmm_reduce`,
-    armed for every step, above the token cap), in a trace that may branch on
-    the token count."""
+    armed for every step, above the token cap). Never in a trace that cannot
+    branch on the token count: `fused_moe_decode` then runs the layer's
+    all-reducing op."""
     max_tokens = getattr(runner, _RUNNER_GMM_PARTIAL_ABOVE_ATTR, None)
-    if max_tokens is None:
+    if max_tokens is None or not shape_variants.can_branch_on_token_count():
         return False
-    if not shape_variants.can_branch_on_token_count():
-        # The op still returns partial sums above the cap; a trace that
-        # cannot tell those steps apart would leave them unreduced.
-        raise RuntimeError(
-            "A MoE layer armed with defer_gmm_reduce traced outside the "
-            "backbone warmup, which cannot branch on the token count."
-        )
     return x.shape[0] > max_tokens
 
 
@@ -1161,26 +1159,24 @@ def arm_fused_moe_decode(
         route = (
             _in_kernel_route(runner, n_ranks) if replicas and not shared_gated else None
         )
+        build_op = functools.partial(
+            _build_op,
+            mesh,
+            n_ranks,
+            layer.moe_config.experts_per_token,
+            expert_parallel,
+            max_tokens,
+            shared_gated,
+            routed_scale,
+            swiglu_limit,
+            bool(replicas),
+            route[1:] if route is not None else None,
+        )
         gmm_reduce = not getattr(runner, _RUNNER_DEFER_GMM_REDUCE_ATTR, False)
         if not gmm_reduce:
             object.__setattr__(runner, _RUNNER_GMM_PARTIAL_ABOVE_ATTR, max_tokens)
-        setattr(
-            runner._quant_method,
-            FUSED_MOE_DECODE_OP_ATTR,
-            _build_op(
-                mesh,
-                n_ranks,
-                layer.moe_config.experts_per_token,
-                expert_parallel,
-                max_tokens,
-                shared_gated,
-                routed_scale,
-                swiglu_limit,
-                bool(replicas),
-                route[1:] if route is not None else None,
-                gmm_reduce,
-            ),
-        )
+            setattr(runner._quant_method, _REDUCED_OP_ATTR, build_op(True))
+        setattr(runner._quant_method, FUSED_MOE_DECODE_OP_ATTR, build_op(gmm_reduce))
         for name, tensor in zip(_SHARED_BUFFERS, shared):
             layer.register_buffer(name, tensor, persistent=False)
         if route is not None:
@@ -1266,6 +1262,9 @@ def fused_moe_decode(
         getattr(layer, name) for name in _SHARED_BUFFERS
     )
     op = getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR)
+    if not shape_variants.can_branch_on_token_count():
+        # `gmm_output_is_partial` says reduced in such a trace.
+        op = getattr(quant_method, _REDUCED_OP_ATTR, op)
     replica_slots = (
         [getattr(layer, name) for name in _REPLICA_BUFFERS]
         if hasattr(layer, _REPLICA_BUFFERS[0])
