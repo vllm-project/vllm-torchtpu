@@ -461,8 +461,49 @@ def _moe_quant_kernel(
             q32[pl.ds(t * wpr + k, rows // 4, stride=lane_blocks)] = b[t]
 
 
+def _fetch_part_tile(parts, x_buf, x_sem):
+    """This grid step's ``[block_rows, hidden]`` tile of the row-wise
+    concatenation of ``parts`` (HBM refs of equal rows), in a slot of the
+    VMEM double buffer ``x_buf``; starts the next step's fetch first. Needs a
+    sequential grid."""
+    block_rows = x_buf.shape[1]
+    per_part = parts[0].shape[0] // block_rows
+    step, steps = pl.program_id(0), pl.num_programs(0)
+
+    def start(tile, slot):
+        row = (tile % per_part) * block_rows
+        for k, part in enumerate(parts):
+
+            @pl.when(tile // per_part == k)
+            def _():
+                pltpu.make_async_copy(
+                    part.at[pl.ds(row, block_rows)], x_buf.at[slot], x_sem.at[slot]
+                ).start()
+
+    slot = step % 2
+
+    @pl.when(step == 0)
+    def _():
+        start(step, slot)
+
+    @pl.when(step + 1 < steps)
+    def _():
+        start(step + 1, 1 - slot)
+
+    pltpu.make_async_copy(
+        parts[0].at[pl.ds(0, block_rows)], x_buf.at[slot], x_sem.at[slot]
+    ).wait()
+    return x_buf.at[slot]
+
+
 def _sliced_moe_quant_kernel(
-    *refs, eps: float, q_max: float, slice_rows: int, router: bool, shared: bool
+    *refs,
+    eps: float,
+    q_max: float,
+    slice_rows: int,
+    router: bool,
+    shared: bool,
+    parts: int = 0,
 ):
     """``_moe_quant_kernel`` computed one ``slice_rows`` slice of the tile at
     a time. The quant pass after the row amax reads ``y`` back from its output
@@ -478,16 +519,27 @@ def _sliced_moe_quant_kernel(
     per-row quant of ``_sliced_quant_kernel``) to its own ``[rows, hidden]``
     output, for a second fp8 consumer of ``y`` (the shared expert). Both
     scales come from the one row amax: ``|y|`` is exact in bf16, so its f32
-    copy is the f32 amax."""
+    copy is the f32 amax.
+
+    With ``parts``, ``x`` is that many equal row blocks left in HBM (the last
+    scratch pair is their VMEM double buffer and its DMA semaphores): each
+    tile is fetched from the part that holds its rows, the next tile's fetch
+    issued before this tile's body. The values are the one-array kernel's."""
     from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel import (  # noqa: E501
         _byte_transpose4,
     )
 
-    n_in = 4 if router else 3
+    n_x = max(parts, 1)
+    n_in = n_x + (3 if router else 2)
     n_out = 4 + 2 * shared
     ins, outs, scratch = refs[:n_in], refs[n_in : n_in + n_out], refs[n_in + n_out :]
-    x_ref, r_ref, w_ref = ins[:3]
-    gate_ref = ins[3] if router else None
+    if parts:
+        *scratch, x_buf, x_sem = scratch
+        x_ref = _fetch_part_tile(ins[:parts], x_buf, x_sem)
+    else:
+        x_ref = ins[0]
+    r_ref, w_ref = ins[n_x : n_x + 2]
+    gate_ref = ins[n_x + 2] if router else None
     if router:
         q_ref, s_ref, *shared_refs, ro_ref, logits_ref = outs
         sum_ref, y_ref = scratch
@@ -683,14 +735,60 @@ def fused_add_rms_norm_quant_moe_shared(
     return y, x_q, scale, y_q, y_scale, new_res
 
 
+@functools.partial(
+    jax.jit, static_argnames=("eps", "block_rows", "slice_rows", "interpret")
+)
+def fused_add_rms_norm_quant_moe_shared_parts(
+    parts: tuple[jax.Array, ...],
+    residual: jax.Array,
+    weight: jax.Array,
+    *,
+    eps: float,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    slice_rows: int = SLICE_ROWS,
+    interpret: bool = False,
+):
+    """``fused_add_rms_norm_quant_moe_shared`` of ``x = concatenate(parts)``
+    (equal row blocks, each a multiple of ``block_rows``), reading each tile
+    from its part, so ``x`` is never assembled. Same outputs, same bits."""
+    rows = sum(p.shape[0] for p in parts)
+    part_rows, hidden = parts[0].shape
+    if (
+        len(parts) < 2
+        or any(p.shape != parts[0].shape or p.dtype != parts[0].dtype for p in parts)
+        or part_rows % block_rows
+        or residual.shape != (rows, hidden)
+        or hidden % 512
+        or not slice_rows
+    ):
+        raise ValueError(
+            f"{[p.shape for p in parts]=} {residual.shape=} {block_rows=} {slice_rows=}"
+        )
+    _check_slices(block_rows, slice_rows)
+    y, x_q, scale, y_q, y_scale, new_res, _ = _moe_quant_call(
+        tuple(parts),
+        residual,
+        weight,
+        None,
+        eps=eps,
+        block_rows=block_rows,
+        slice_rows=slice_rows,
+        shared=True,
+        interpret=interpret,
+    )
+    return y, x_q, scale, y_q, y_scale, new_res
+
+
 def _moe_quant_call(
     x, residual, weight, gate, *, eps, block_rows, slice_rows, shared, interpret
 ):
     """The sliced MoE-quant kernel's call with the router (``gate``) and the
-    shared-expert quant (``shared``) as asked. Returns ``(y | None, x_q,
-    x_scale [rows], y_q | None, y_scale | None, new_residual, logits |
-    None)``."""
-    rows, hidden = x.shape
+    shared-expert quant (``shared``) as asked; ``x`` may be a tuple of row
+    parts (``_fetch_part_tile``). Returns ``(y | None, x_q, x_scale [rows],
+    y_q | None, y_scale | None, new_residual, logits | None)``."""
+    parts = len(x) if isinstance(x, tuple) else 0
+    rows, hidden = residual.shape
+    dtype = residual.dtype
     router = gate is not None
     if not slice_rows:
         raise ValueError("the router and shared-expert outputs need slice_rows")
@@ -706,10 +804,14 @@ def _moe_quant_call(
     q_spec = pl.BlockSpec((block_rows, lane_blocks, 128), lambda i: (i, 0, 0))
     s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
-    row_out = jax.ShapeDtypeStruct((rows, hidden), x.dtype)
+    row_out = jax.ShapeDtypeStruct((rows, hidden), dtype)
     scale_out = jax.ShapeDtypeStruct((rows, 1), jnp.float32)
-    in_specs = [row_spec, row_spec, w_spec]
-    args = [x, residual, weight.reshape(1, hidden)]
+    if parts:
+        in_specs = [pl.BlockSpec(memory_space=pl.ANY)] * parts + [row_spec, w_spec]
+        args = [*x, residual, weight.reshape(1, hidden)]
+    else:
+        in_specs = [row_spec, row_spec, w_spec]
+        args = [x, residual, weight.reshape(1, hidden)]
     out_specs, out_shape = [], []
     if not router:
         out_specs.append(row_spec)
@@ -733,11 +835,17 @@ def _moe_quant_call(
         )
         args.append(gate)
         out_specs.append(pl.BlockSpec((block_rows, experts), lambda i: (i, 0)))
-        out_shape.append(jax.ShapeDtypeStruct((rows, experts), x.dtype))
-        scratch_shapes.append(pltpu.VMEM((block_rows, hidden), x.dtype))
+        out_shape.append(jax.ShapeDtypeStruct((rows, experts), dtype))
+        scratch_shapes.append(pltpu.VMEM((block_rows, hidden), dtype))
         name += f"_router_b{block_rows}_h{hidden}_e{experts}"
     else:
         name += f"_b{block_rows}_h{hidden}"
+    if parts:
+        scratch_shapes += [
+            pltpu.VMEM((2, block_rows, hidden), dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+        name += f"_p{parts}"
     tile = block_rows * hidden * 4
     outs = list(
         pl.pallas_call(
@@ -748,6 +856,7 @@ def _moe_quant_call(
                 slice_rows=slice_rows,
                 router=router,
                 shared=shared,
+                parts=parts,
             ),
             grid=(rows // block_rows,),
             in_specs=in_specs,
@@ -755,7 +864,8 @@ def _moe_quant_call(
             out_shape=out_shape,
             scratch_shapes=scratch_shapes,
             compiler_params=pltpu.CompilerParams(
-                dimension_semantics=("parallel",),
+                # The parts' fetch runs one step ahead.
+                dimension_semantics=("arbitrary",) if parts else ("parallel",),
                 vmem_limit_bytes=min(
                     100 * 1024 * 1024, max(32 * 1024 * 1024, 14 * tile)
                 ),

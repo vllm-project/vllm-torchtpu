@@ -25,6 +25,7 @@ Imported only when the flag is set, so the flag-off model builds the stock
 """
 
 import contextlib
+import inspect
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, cast
@@ -315,6 +316,161 @@ def _get_quant_moe_shared_op(eps: float):
         op.register_fake(fake)
         _quant_moe_shared_ops[key] = op
         return op
+
+
+_quant_moe_shared_parts_ops: dict[tuple[float, int], object] = {}
+
+
+def _get_quant_moe_shared_parts_op(eps: float, parts: int):
+    """``_get_quant_moe_shared_op``'s op on ``x`` given as ``parts`` equal row
+    blocks (``kernel.fused_add_rms_norm_quant_moe_shared_parts``): takes
+    ``(p0, ..., p{parts - 1}, residual, weight)``, returns the same outputs.
+    Built at arming (``arm_oproj_parts``)."""
+    key = (float(eps), parts)
+    op = _quant_moe_shared_parts_ops.get(key)
+    if op is not None:
+        return op
+    with _ops_lock:
+        op = _quant_moe_shared_parts_ops.get(key)
+        if op is not None:
+            return op
+        tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+
+        def fn(*args: jax.Array) -> tuple[jax.Array, ...]:
+            *xs, residual, weight = args
+            return kernel.fused_add_rms_norm_quant_moe_shared_parts(
+                tuple(xs),
+                residual,
+                weight,
+                eps=float(eps),
+                slice_rows=kernel.SLICE_ROWS,
+            )
+
+        def fake(*args):
+            *_, residual, _weight = args
+            x_q, x_scale, new_res = _quant_moe_fake(residual, residual)
+            return (
+                torch.empty_like(residual),
+                x_q,
+                x_scale,
+                torch.empty(
+                    residual.shape, dtype=torch.float8_e4m3fn, device=residual.device
+                ),
+                torch.empty(
+                    (residual.shape[0], 1), dtype=torch.float32, device=residual.device
+                ),
+                new_res,
+            )
+
+        # A torch custom op takes no varargs: name every part.
+        names = [f"p{i}" for i in range(parts)] + ["residual", "weight"]
+        for f, ann in ((fn, jax.Array), (fake, torch.Tensor)):
+            f.__signature__ = inspect.Signature(  # pyrefly: ignore[missing-attribute]
+                [
+                    inspect.Parameter(
+                        n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=ann
+                    )
+                    for n in names
+                ],
+                return_annotation=tuple[ann, ...],
+            )
+        op = pallas.jax_op(
+            f"pallas::fused_add_rmsnorm_quant_moe_shared_p{parts}_{tag}", fn
+        )
+        op.register_fake(fake)
+        _quant_moe_shared_parts_ops[key] = op
+        return op
+
+
+# The part counts the chunked o_proj assembles (mla_attention_op._ROWS_IN_PLACE).
+OPROJ_PARTS = (4, 8)
+
+
+class OprojPartsSlot:
+    """Hands a post-attention norm its ``x`` as the row parts the MLA's
+    chunked o_proj all-reduces (TPU_PREFILL_OPROJ_AR_CHUNKS), on the buckets
+    where the norm reads them unassembled: ``rows > min_rows``, part rows a
+    multiple of the kernel's tile (``takes``). A plain object, as
+    PrequantSlot: the attention never holds the norm."""
+
+    __slots__ = ("value", "min_rows", "hidden")
+
+    def __init__(self, min_rows: int, hidden: int) -> None:
+        self.value: tuple[torch.Tensor, ...] | None = None
+        self.min_rows = min_rows
+        self.hidden = hidden
+
+    def takes(self, rows: int, parts: int) -> bool:
+        return (
+            parts in OPROJ_PARTS
+            and rows > self.min_rows
+            and kernel.supports(rows, self.hidden)
+            and (rows // parts) % kernel.DEFAULT_BLOCK_ROWS == 0
+        )
+
+
+def arm_oproj_parts(model: torch.nn.Module) -> int:
+    """TPU_PREFILL_OPROJ_PARTS_NORM: pair each post-attention norm that emits
+    the one-core MoE and shared-expert fp8 rows (``arm_prequant_moe``) with its
+    layer's MLA wrapper whose o_proj takes the chunked V-space merge
+    (``arm_oproj_prequant``, TPU_PREFILL_OPROJ_AR_CHUNKS >= 4), so on the
+    norm's MoE-quant buckets the wrapper hands it the all-reduced o_proj parts
+    and the norm reads each tile from its part: the parts are never assembled
+    into one ``[rows, hidden]`` buffer. Call after both. Returns the pairs."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+    from vllm_torchtpu.layers.adapter.cp_mla_attention import (
+        OPROJ_PREQUANT_DTYPE_ATTR,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        OPROJ_PARTS_SLOT_ATTR,
+        VllmTPUMultiHeadLatentAttentionWrapper,
+    )
+
+    if (
+        not envs.TPU_PREFILL_OPROJ_PARTS_NORM
+        or min(OPROJ_PARTS) > envs.TPU_PREFILL_OPROJ_AR_CHUNKS
+    ):
+        return 0
+    n = 0
+    for layer in model.modules():
+        ln_post = getattr(layer, "post_attention_layernorm", None)
+        attn = getattr(layer, "self_attn", None)
+        # The attention output must reach the norm untouched, as
+        # DeepseekV2DecoderLayer passes it (except at float16, where it
+        # rescales it in between).
+        if (
+            not isinstance(layer, DeepseekV2DecoderLayer)
+            or not isinstance(ln_post, TpuRMSNorm)
+            or attn is None
+            or ln_post.weight.dtype != torch.bfloat16
+            or ln_post._prequant_moe_slot is None
+            or ln_post._prequant_shared_slot is None
+        ):
+            continue
+        wrappers = [
+            m
+            for m in attn.modules()
+            if isinstance(m, VllmTPUMultiHeadLatentAttentionWrapper)
+            and getattr(m.mla_attn, OPROJ_PREQUANT_DTYPE_ATTR, None) is not None
+        ]
+        # Without o_proj's own reduction the layer may reduce-scatter the
+        # attention output before the norm: x is then not the parts.
+        if len(wrappers) != 1 or not wrappers[0].o_proj.reduce_results:
+            continue
+        ln_post._op_quant_moe_parts = {
+            parts: _get_quant_moe_shared_parts_op(ln_post.variance_epsilon, parts)
+            for parts in OPROJ_PARTS
+        }
+        # Every bucket above this takes the norm's MoE-quant branch.
+        min_rows = max(
+            envs.bucket_gate_edge(ln_post._min_rows), ln_post._prequant_moe_cut_over
+        )
+        slot = OprojPartsSlot(min_rows, ln_post.hidden_size)
+        ln_post._oproj_parts_slot = slot
+        setattr(wrappers[0], OPROJ_PARTS_SLOT_ATTR, slot)
+        n += 1
+    return n
 
 
 def _shared_expert_linear(runner):
@@ -1045,6 +1201,9 @@ class TpuRMSNorm(RMSNorm):
         self._op_quant_moe = None
         self._router_slot = None
         self._prequant_shared_slot = None
+        # TPU_PREFILL_OPROJ_PARTS_NORM: set by arm_oproj_parts.
+        self._oproj_parts_slot: OprojPartsSlot | None = None
+        self._op_quant_moe_parts: dict[int, Any] = {}
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
         self._nq_ops: dict[Any, Any] = {}
@@ -1176,7 +1335,29 @@ class TpuRMSNorm(RMSNorm):
             return y, new_res
         return self._forward_unfused(x, residual)
 
+    def _forward_parts(
+        self, parts: tuple[torch.Tensor, ...], residual: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_forward_unfused``'s MoE-quant branch (with the shared expert's
+        rows) on ``x = concatenate(parts)``, reading each tile from its part."""
+        assert self._oproj_parts_slot is not None and residual is not None
+        assert self._oproj_parts_slot.takes(residual.shape[0], len(parts))
+        assert self._prequant_moe_slot is not None
+        assert self._prequant_shared_slot is not None
+        assert self._use_pallas(residual, residual)
+        op = self._op_quant_moe_parts[len(parts)]
+        y, x_q, x_scale, y_q, y_scale, new_res = op(*parts, residual, self.weight.data)
+        self._prequant_shared_slot.value = (y_q, y_scale)
+        self._prequant_moe_slot.value = (x_q, x_scale)
+        return y, new_res
+
     def _forward_unfused(self, x: torch.Tensor, residual: torch.Tensor | None):
+        parts_slot = self._oproj_parts_slot
+        if parts_slot is not None and parts_slot.value is not None:
+            # The MLA left x as its o_proj parts (it decided by
+            # parts_slot.takes); x itself is a placeholder nobody reads.
+            parts, parts_slot.value = parts_slot.value, None
+            return self._forward_parts(parts, residual)
         if not self._use_pallas(x, residual):
             return super().forward(x, residual)
         if self._prequant_slot is not None and residual is not None and x.dim() == 2:

@@ -170,6 +170,30 @@ def test_tpu_quant_moe_shared_bitexact(cell):
     assert all(v == 0 for v in mm.values()), mm
 
 
+@pytest.mark.parametrize("parts", [4, 8])
+@pytest.mark.parametrize("cell", ["T2048", "T4096", "zero_rows", "large_res"])
+def test_tpu_quant_moe_shared_parts_bitexact(cell, parts):
+    """TPU_PREFILL_OPROJ_PARTS_NORM: the same kernel reading x as row parts
+    (each tile fetched from its part) vs x assembled; parts in the wrong
+    order must not match (the fault control of the tile -> part map)."""
+    _require_tpu()
+    kw = dict(CELLS[cell])
+    rows = kw.pop("rows")
+    if (rows // parts) % K.DEFAULT_BLOCK_ROWS:
+        pytest.skip("parts below one tile")
+    x, r, w = _inputs(rows, seed=rows + 5, **kw)
+    xs = tuple(jnp.split(x, parts))
+    ref = K.fused_add_rms_norm_quant_moe_shared(x, r, w, eps=EPS)
+    got = K.fused_add_rms_norm_quant_moe_shared_parts(xs, r, w, eps=EPS)
+    rot = K.fused_add_rms_norm_quant_moe_shared_parts(xs[1:] + xs[:1], r, w, eps=EPS)
+    names = ("y", "x_q", "x_scale", "y_q", "y_scale", "res")
+    mm = {n: int((_bits(a) != _bits(b)).sum()) for n, a, b in zip(names, got, ref)}
+    rot_mm = sum(int((_bits(a) != _bits(b)).sum()) for a, b in zip(rot, ref))
+    print(f"BITEXACT parts={parts} {cell} mismatches={mm} rotated={rot_mm}")
+    assert all(v == 0 for v in mm.values()), mm
+    assert rot_mm > 0
+
+
 def _row_quant_body(y_ref, q_ref, s_ref):
     y = y_ref[...]
     q_max = float(jnp.finfo(FP8).max)

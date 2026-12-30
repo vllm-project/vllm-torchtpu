@@ -288,3 +288,42 @@ def test_unarmed_moe_layer_pairs_only_the_shared_expert(
         d = (got.cpu().view(torch.int16) != ref.cpu().view(torch.int16)).sum()
         print(f"SHARED-ONLY rows={rows} shared_out_mismatch={int(d)}")
         assert int(d) == 0
+
+
+@pytest.mark.parametrize("parts", [4, 8])
+def test_norm_reads_oproj_parts(vllm_config_context, one_core_armed, parts):
+    """TPU_PREFILL_OPROJ_PARTS_NORM: a norm handed x as o_proj parts (the MLA
+    filled its slot, x is a placeholder) returns and hands on the same bits
+    as the norm given x assembled, and empties the slot."""
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
+
+    layer = one_core_armed
+    ln = layer.post_attention_layernorm
+    moe_slot = getattr(layer.mlp.runner.routed_experts, PREQUANT_MOE_ATTR)
+    shared_slot = ln._prequant_shared_slot
+    ln._op_quant_moe_parts = {
+        parts: tpu_rmsnorm._get_quant_moe_shared_parts_op(ln.variance_epsilon, parts)
+    }
+    slot = tpu_rmsnorm.OprojPartsSlot(ln._prequant_moe_cut_over, H)
+    ln._oproj_parts_slot = slot
+    rows = 4096
+    assert slot.takes(rows, parts)
+    assert not slot.takes(1024, parts) and not slot.takes(rows, 2)
+    torch.manual_seed(19)
+    x = (0.7 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+    r = (4 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+
+    def run(x_in):
+        y, res = ln(x_in, r)
+        out = (y, res, *moe_slot.value, *shared_slot.value)
+        moe_slot.value = shared_slot.value = None
+        return [t.cpu() for t in out]
+
+    ref = run(x)
+    slot.value = tuple(x.chunk(parts))
+    got = run(torch.empty_like(x))
+    assert slot.value is None
+    for a, b in zip(got, ref):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        n_bad = int((a.view(torch.uint8) != b.view(torch.uint8)).sum())
+        assert n_bad == 0

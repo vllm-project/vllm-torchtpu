@@ -6549,6 +6549,14 @@ class TPUModelRunner(GPUModelRunner):
                 "V-space merge quantized",
                 arm_oproj_prequant(self.model),
             )
+            if envs.TPU_FUSED_ADD_RMSNORM:
+                from vllm_torchtpu.layers.adapter.rmsnorm import arm_oproj_parts
+
+                logger.info(
+                    "TPU_PREFILL_OPROJ_PARTS_NORM: %d post-attention norms read "
+                    "the o_proj all-reduce parts",
+                    arm_oproj_parts(self.model),
+                )
 
         # Last: after every hook above that reads the draft's MoE (the drafter
         # load, the fused MoE decode, moe_tp_decode and its nvfp4 arming, the

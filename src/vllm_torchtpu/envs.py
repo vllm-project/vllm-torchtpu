@@ -440,6 +440,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
     TPU_PREFILL_OPROJ_AR_CHUNKS: int = 1
+    TPU_PREFILL_OPROJ_PARTS_NORM: bool = True
     TPU_PREFILL_ROTATED_RS_FAST: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
@@ -3494,6 +3495,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one all-reduce, as before.
     "TPU_PREFILL_OPROJ_AR_CHUNKS": env_positive_int_or_none(
         "TPU_PREFILL_OPROJ_AR_CHUNKS", 1
+    ),
+    # With TPU_PREFILL_OPROJ_AR_CHUNKS split into parts: the post-attention
+    # add + RMSNorm + MoE quant reads each tile from its o_proj part, so the
+    # parts are never assembled into one buffer (rmsnorm.arm_oproj_parts).
+    # Same values; 0 assembles them as before.
+    "TPU_PREFILL_OPROJ_PARTS_NORM": env_bool(
+        "TPU_PREFILL_OPROJ_PARTS_NORM", default=True
     ),
     # VMEM-staged pipelined schedule for rotated_collectives.reduce_scatter:
     # stages mate-bound and own row blocks into VMEM via contiguous [r, H] HBM

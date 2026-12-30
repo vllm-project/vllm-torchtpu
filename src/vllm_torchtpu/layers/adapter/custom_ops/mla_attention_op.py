@@ -190,6 +190,9 @@ def _register_rows_in_place(parts: int):
 # TPU_PREFILL_OPROJ_AR_CHUNKS's part count -> its row assembly.
 _ROWS_IN_PLACE = {parts: _register_rows_in_place(parts) for parts in (4, 8)}
 
+# The wrapper's `rmsnorm.OprojPartsSlot` (TPU_PREFILL_OPROJ_PARTS_NORM).
+OPROJ_PARTS_SLOT_ATTR = "_oproj_parts_slot"
+
 
 def _standalone_fused_qb_absorb_jax(
     q_c: jax.Array,
@@ -5124,11 +5127,21 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 if self.o_proj.reduce_results:
                     y = tensor_model_parallel_all_reduce(y)
                 outs.append(y)
-            return _retain_buffers(
-                _ROWS_IN_PLACE[len(outs)](*outs),
+            kernel_copy = (
                 getattr(self.o_proj, FP8_PALLAS_WEIGHT, None),
                 getattr(self.o_proj, FP8_PALLAS_SCALE, None),
             )
+            rows, hidden = sum(o.shape[0] for o in outs), outs[0].shape[1]
+            parts_slot = getattr(self, OPROJ_PARTS_SLOT_ATTR, None)
+            if parts_slot is not None and parts_slot.takes(rows, len(outs)):
+                # The post-attention norm reads the parts themselves
+                # (rmsnorm.arm_oproj_parts); what this returns is a
+                # placeholder of x's shape that the norm never reads.
+                assert parts_slot.value is None, "the norm took no parts"
+                outs[-1] = _retain_buffers(outs[-1], *kernel_copy)
+                parts_slot.value = tuple(outs)
+                return outs[-1].new_empty((rows, hidden))
+            return _retain_buffers(_ROWS_IN_PLACE[len(outs)](*outs), *kernel_copy)
         if isinstance(attn_out, QuantizedMerge):
             # TPU_DCP_MERGE_VSPACE_PREQUANT: o_proj takes the merge's
             # per-token quant (arm_oproj_prequant armed its slot). It also
