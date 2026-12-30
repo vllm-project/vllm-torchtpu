@@ -69,9 +69,11 @@ def _largest_divisor(x: int, cap: int) -> int:
 
 _GATHER_PAGE_CHUNK = 128
 # From this many tokens, blocks of 64 or 128 tokens that visit only the
-# page-table chunks their ids reach win: measured on v7x, 1024 tokens x 512 ids
-# over a 4096-page table, 71.5 -> 15.1 us (16k context) and 21.7 us (172k);
-# below it, the extra max pass and the rolled loop cost more than they save.
+# page-table chunks their ids reach win. The 8-token kernel pays ~0.35 us per
+# grid step plus every chunk of the table; the max pass and rolled loop
+# (~1.5 us) repay that from ~16 steps. Measured on v7x, 512 ids over a
+# 4096-page table: 1024 tokens 71.5 -> 15.1 us (2k context) / 21.7 us (172k),
+# 128 tokens 11.0 -> 6.8 us, while 16 tokens would go 3.7 -> 5.2 us.
 _GATHER_PAGE_DYNAMIC_TOKENS = 128
 
 
@@ -137,6 +139,10 @@ def gather_page_ids(
     reached = num_tokens >= _GATHER_PAGE_DYNAMIC_TOKENS
     if block_tokens is None:
         block_tokens = (128 if num_tokens >= 512 else 64) if reached else 8
+        # Keep a block's table rows, ids and page ids within 4 MiB (4 B each):
+        # wider tables or selections take smaller blocks.
+        fit = (1 << 20) // (padded_pps + 2 * topk) // 8 * 8
+        block_tokens = max(8, min(block_tokens, fit))
     padded_tokens = align_to(num_tokens, block_tokens)
     if padded_tokens != num_tokens:
         pad = padded_tokens - num_tokens
