@@ -18,9 +18,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu import tpu_info
 
 from . import tpu_test_utils
 from .tpu_test_utils import (
+    multichip_test_world_size,
     prepare_tpu_environment,
     torchrun_worker_env,
     torchrun_worker_env_in_child,
@@ -39,6 +43,17 @@ def test_prepare_tpu_environment(monkeypatch):
 
     prepare_tpu_environment(world_size=8)
     mock_set_tpu_launch_env.assert_called_once_with(nproc_per_node=8)
+
+
+@pytest.mark.parametrize(
+    ("chip", "world_size"),
+    [(pltpu.ChipVersion.TPU_V6E, 8), (pltpu.ChipVersion.TPU_7X, 2)],
+    ids=["v6e", "tpu7x"],
+)
+def test_multichip_test_world_size_is_eight_on_v6e(monkeypatch, chip, world_size):
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: chip)
+
+    assert multichip_test_world_size() == world_size
 
 
 def test_torchrun_worker_env_skips_without_torch_tpu(monkeypatch):

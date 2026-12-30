@@ -92,6 +92,21 @@ def prepare_tpu_environment(world_size: int | None = None) -> None:
     torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=world_size)
 
 
+def multichip_test_world_size() -> int:
+    """The ranks of a test that needs more than one device.
+
+    Two, except on v6e, which has no two-device topology: there, eight, the
+    size of the multichip lane's other tests. With no TPU to read, the chip
+    lookup reports TPU7x, so this is two.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu import tpu_info
+
+    is_v6e = tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
+    return 8 if is_v6e else 2
+
+
 # Multichip tests that launch one worker per device with torchrun. The test
 # file runs as the worker script: `<file> --worker --result-dir DIR`.
 

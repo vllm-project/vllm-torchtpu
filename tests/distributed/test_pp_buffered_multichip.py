@@ -265,6 +265,10 @@ def assert_handoff_results(results: list[dict]) -> None:
 
 
 def test_two_stages_hand_off_on_real_devices(tmp_path):
+    from tests.distributed.tpu_test_utils import multichip_test_world_size
+
+    if multichip_test_world_size() != WORLD_SIZE:
+        pytest.skip(f"This TPU has no topology of {WORLD_SIZE} devices")
     result_dir = tmp_path / "pp_buffered"
     result_dir.mkdir()
     completed = _launch(result_dir)
