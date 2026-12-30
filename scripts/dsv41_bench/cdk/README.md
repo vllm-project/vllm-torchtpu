@@ -19,7 +19,8 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
   bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
 
-It takes ~2 h 25 min with a cold compile cache, ~60 min of it D's start; later runs restore the cache.
+It takes ~1 h 45 min once the nodes are up. The servers take ~23 min of it with a cold compile cache (D ~20, P ~23);
+later runs restore the cache.
 Expected (3600 s each, 1,280 users, 16 scored chips; 21 slots measured on 723467de87, 20 on badf128542, 24 on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
@@ -46,18 +47,20 @@ own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; two runs o
 | 0d80ae8260 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
 
 The older tree's errors are empty responses: a request read another request's pages, fixed in 8b2e0d4306.
-249d39c7d8 computes the shortest prompt first on P. Its hour run is not measured yet; the A/B is below.
+26027a2da9 has shorter P and D steps (merged kernels). Its hour run is not measured yet; the A/B is below.
 
-For an A/B use one D slice and 12 P ranks (14 scored chips, 1500 s, ~1 h 45 min):
+For an A/B use one D slice and 12 P ranks (14 scored chips, 1500 s, ~1 h 10 min):
 
 ```bash
 CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 P_RANKS="0 12" SYS_CHIPS=14 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' \
   SYS_USERS=1280 SYS_SLOTS=21 AGENTX_SECONDS=1500 bash scripts/dsv41_bench/cdk/pd_run.sh ab
 ```
 
-Expect 1,433 at x 173.0 on 249d39c7d8, and 1,363 at x 179.4 without its scheduler. A short run scores
-lower than an hour run because it includes more of the cache fill. Repeats of a short run differ by 0.1% to
-1.2% in M tok/$ and 1% in x. The users fill the prefill hosts' 420 GiB caches: at 360 GiB the same load gives 1,200.
+Expect 1,533 at x 197.7 on 26027a2da9 (0.00% errors), and 1,433 at x 173.0 on 249d39c7d8, before its kernels.
+A short run scores lower than an hour run because it includes more of the cache fill. Repeats of a short run differ
+by 0.1% to 1.2% in M tok/$ and 1% in x. Keep 1,280 users: they fill the prefill hosts' 420 GiB caches and D's slots
+(1,408 users gave 1,435 at x 188.1). A trace in the window (`D_TRACE_AT`) stops every stream for ~40 s: do not score
+such a run.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,

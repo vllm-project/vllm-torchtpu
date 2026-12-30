@@ -128,7 +128,7 @@ P_HOSTS=${P_HOSTS# }
 log "P hosts: $P_HOSTS"
 
 D_ADDRS=()
-for g in $D_ADDR_GLOB; do  # D starts in ~35 min (cold compile: ~70), twice if reclaimed once
+for g in $D_ADDR_GLOB; do  # D's cold start takes ~20 min, twice if reclaimed once
   for _ in $(seq 1080); do addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10; done
   [[ -n $addr ]] || { log "no D address after 180 min"; exit 5; }
   D_ADDRS+=("$(gcloud storage cat "$addr")")
