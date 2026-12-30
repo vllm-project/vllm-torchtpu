@@ -377,24 +377,30 @@ def test_v2_env_wiring_and_platform_cache_keys(monkeypatch):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
+    ("n", "topk"),
+    [(128, 8), (160, 8), (256, 8), (384, 8), (512, 10)],
+)
+@pytest.mark.parametrize(
     "mode", ["rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"]
 )
-def test_v2_tpu_matches_rowmax_topk(mode):
+def test_v2_tpu_matches_rowmax_topk(n, topk, mode):
     """Run router_topk v2 on TPU (interpret=False) with ties, poisoned rows,
-    and a partial last block against CPU rowmax_topk."""
+    and a partial last block against CPU rowmax_topk across expert counts."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU backend")
     rng = np.random.default_rng(123)
     rows = 550  # block=512 -> 1 full block + 38-row partial tail
-    scores = rng.random((rows, EXPERTS), dtype=np.float32)
-    scores[0] = 1.0 / EXPERTS  # all tied
+    scores = rng.random((rows, n), dtype=np.float32)
+    scores[0] = 1.0 / n  # all tied
     for col in (125, 127, 128, 255, 256, 383, 384, 511, 12, 13, 140, 260, 390):
-        scores[1, col] = 4.0  # cross-chunk ties
+        if col < n:
+            scores[1, col] = 4.0  # cross-chunk ties
     scores[2] = np.nan
     scores[3] = -np.inf
     scores[4] = np.finfo(np.float32).min
     scores[5, :3] = np.nan
-    scores[5, 300:310] = np.linspace(1.0, 0.1, 10)
+    tie_start = min(300, n - 10)
+    scores[5, tie_start : tie_start + 10] = np.linspace(1.0, 0.1, 10)
     # Also place tied + poisoned rows in the partial tail (>= 512).
     scores[520] = 0.5
     scores[521] = np.nan
@@ -402,7 +408,7 @@ def test_v2_tpu_matches_rowmax_topk(mode):
     fn = jax.jit(
         lambda s: select(
             s,
-            TOPK,
+            topk,
             interpret=False,
             block_rows=512,
             mode=mode,
@@ -410,7 +416,7 @@ def test_v2_tpu_matches_rowmax_topk(mode):
     )
     kw, ki = fn(jnp.asarray(scores))
     kw_np, ki_np = np.asarray(kw), np.asarray(ki)
-    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    rw, ri = rowmax_topk(torch.from_numpy(scores), topk)
     np.testing.assert_array_equal(ki_np, ri.numpy())
     poisoned = [2, 3, 4, 521]
     assert np.isnan(kw_np[poisoned]).all() and np.isnan(rw.numpy()[poisoned]).all()
