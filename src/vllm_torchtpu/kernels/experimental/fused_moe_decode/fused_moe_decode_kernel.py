@@ -261,6 +261,237 @@ def _replica_kernel(
     )
 
 
+# Clamp floor of the router's top-k (kernels/router_topk.py): below any routing
+# score and above the mask of a selected expert.
+_ROUTE_NEG = -3.0e38
+
+
+def _top_k_routes(choice, scores, topk):
+    """The routes of moe_routing.select_experts' noaux top-k: per token the
+    topk experts with the largest `choice` (ties to the lowest id, a NaN or
+    -inf choice clamped to _ROUTE_NEG, as kernels/router_topk.py picks), each
+    with its `scores` entry as the route weight.
+
+    choice, scores: [m, n] f32 (m <= 128). Picked with tokens on lanes and
+    experts on sublanes, so each route's max is a reduction over sublanes,
+    not a serial cross-lane one. Returns k ids [1, 128] int32 and k weights
+    [1, 128] f32, token t in lane t."""
+    f32 = jnp.float32
+    m, n = choice.shape
+    n_pad = -(-n // 128) * 128
+    masked = jnp.finfo(f32).min
+
+    def lanes(a, fill):  # [m, n] -> [n_pad, 128]
+        if n_pad > n:
+            a = jnp.concatenate([a, jnp.full((m, n_pad - n), fill, f32)], axis=1)
+        if m < 128:
+            a = jnp.concatenate([a, jnp.full((128 - m, n_pad), fill, f32)], axis=0)
+        return a.T
+
+    keys = lanes(jnp.where(choice > _ROUTE_NEG, choice, _ROUTE_NEG), masked)
+    vals = lanes(scores, 0.0)
+    row = lax.broadcasted_iota(jnp.int32, keys.shape, 0)
+    ids, weights = [], []
+    for _ in range(topk):
+        best = jnp.max(keys, axis=0, keepdims=True)
+        idx = jnp.min(jnp.where(keys == best, row, n - 1), axis=0, keepdims=True)
+        hit = row == idx
+        ids.append(idx)
+        weights.append(jnp.sum(jnp.where(hit, vals, 0.0), axis=0, keepdims=True))
+        keys = jnp.where(hit, masked, keys)
+    return ids, weights
+
+
+def _sublane_columns(rows, m):
+    """k arrays [1, 128] (token t in lane t) -> k columns [m, 1] (token t in
+    row t), through one transpose."""
+    k = len(rows)
+    pad = -(-k // 8) * 8 - k
+    stacked = jnp.concatenate(rows + [jnp.zeros((pad, 128), rows[0].dtype)] * bool(pad))
+    cols = stacked.T[:m]
+    return [cols[:, r : r + 1] for r in range(k)]
+
+
+def _scalar_bits(flags, lane, lo, count):
+    """flags [1, L] f32 of 0/1 -> one int32 scalar whose bit j is flags[lo + j],
+    j < count <= 16 (a vector reduces to a scalar; an element cannot be read
+    as one)."""
+    inside = (lane >= lo) & (lane < lo + count)
+    bit = jnp.left_shift(jnp.int32(1), jnp.where(inside, lane - lo, 0)).astype(
+        jnp.float32
+    )
+    return jnp.sum(jnp.where(inside, flags * bit, 0.0)).astype(jnp.int32)
+
+
+def _routed_kernel(
+    rank_hbm,
+    x_hbm,
+    scores_hbm,
+    bias_hbm,
+    *refs,
+    m,
+    experts,
+    n_ranks,
+    topk,
+    tokens,
+    renormalize,
+    route_scale,
+    routed_scale,
+    replicas=0,
+    local_experts=None,
+    **kwargs,
+):
+    """_kernel (or _replica_kernel's balanced slots) behind an in-kernel
+    router: the call takes the router's scores and correction bias as they
+    are, and picks, weighs and balances the routes itself, in place of the
+    XLA top-k, weight gather, renormalization and the scalar-prefetch and
+    route-weight operands built from them.
+
+    Inputs in HBM, each copied in by this kernel at entry: rank [2] int32
+    (mesh index, expert block); x [m, h] bf16; scores [m, n E] f32 (the
+    scoring function's output over all n E global experts); bias [1, n E] f32
+    (the noaux correction bias, zeros for none). Then _kernel's weights (with
+    replicas, the replica slots' after the experts'), output and scratch,
+    the replica scratch (active [E + R], moved [n R]; active [E] alone
+    without replicas), then x [m, h], coeff [m, slots padded to 128], shared
+    gate [m, 128] (an ungated shared expert: ones), scores, bias, rank and
+    their DMA semaphores [4].
+
+    Each route weight is moe_routing.select_experts' (the score at the pick,
+    renormalized over the token's routes when asked, times route_scale)
+    rounded to bf16 as the GMM path hands it over, then times routed_scale,
+    as fused_moe_decode folds it. Rows from `tokens` on (padding) route
+    nowhere."""
+    n_hbm = 12 if replicas else 8
+    w_hbm, out_ref, scratch = refs[:n_hbm], refs[n_hbm], refs[n_hbm + 1 :]
+    if replicas:
+        *body, active_ref, moved = scratch[:-7]
+    else:
+        *body, active_ref = scratch[:-7]
+    x_ref, coeff_ref, gate_ref, scores_ref, bias_ref, rank_ref, io_sem = scratch[-7:]
+    copies = [
+        pltpu.make_async_copy(src, dst, io_sem.at[k])
+        for k, (src, dst) in enumerate(
+            [
+                (rank_hbm, rank_ref),
+                (scores_hbm, scores_ref),
+                (bias_hbm, bias_ref),
+                (x_hbm, x_ref),
+            ]
+        )
+    ]
+    for copy in copies:
+        copy.start()
+    f32, i32 = jnp.float32, jnp.int32
+    e_local = experts - replicas
+    n_global = scores_ref.shape[1]
+
+    def prologue():
+        for copy in copies[:3]:
+            copy.wait()
+        scores = scores_ref[...]
+        ids, weights = _top_k_routes(scores + bias_ref[...], scores, topk)
+        if renormalize:
+            total = weights[0]
+            for w in weights[1:]:
+                total = total + w
+            total = jnp.maximum(total, 1e-20)
+            weights = [w / total for w in weights]
+        if route_scale != 1.0:
+            weights = [w * f32(route_scale) for w in weights]
+        valid = lax.broadcasted_iota(i32, (1, 128), 1) < tokens
+        weights = [
+            jnp.where(valid, w.astype(x_ref.dtype).astype(f32), 0.0) for w in weights
+        ]
+        if routed_scale != 1.0:
+            weights = [w * f32(routed_scale) for w in weights]
+        id_cols = _sublane_columns([i.astype(f32) for i in ids], m)
+        id_cols = [c.astype(i32) for c in id_cols]
+        w_cols = _sublane_columns(weights, m)
+
+        block = rank_ref[1]
+        lanes = lax.broadcasted_iota(i32, (1, coeff_ref.shape[1]), 1)
+        # Global expert each slot (lane) computes: own experts, then replicas.
+        target = jnp.where(lanes < e_local, block * e_local + lanes, -1)
+        for j in range(replicas):
+            source = replica_source_block(block, j, n_ranks)
+            target = jnp.where(lanes == e_local + j, source * e_local + j, target)
+        coeff = jnp.zeros((m, coeff_ref.shape[1]), f32)
+        for e, w in zip(id_cols, w_cols):
+            coeff = coeff + jnp.where(e == target, w, 0.0)
+        coeff_ref[...] = coeff
+        slot_flags = jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
+        own = [
+            _scalar_bits(slot_flags, lanes, lo, min(16, experts - lo))
+            for lo in range(0, experts, 16)
+        ]
+
+        def slot_bit(s):
+            return lax.shift_right_logical(own[s // 16], i32(s % 16)) & 1
+
+        if not replicas:
+            for s in range(experts):
+                active_ref[s] = slot_bit(s)
+            return
+        g = lax.broadcasted_iota(i32, (1, -(-n_global // 128) * 128), 1)
+        touched = jnp.zeros((m, g.shape[1]), f32)
+        for e, w in zip(id_cols, w_cols):
+            touched = jnp.maximum(touched, jnp.where((e == g) & (w != 0), 1.0, 0.0))
+        touched = jnp.max(touched, axis=0, keepdims=True)
+        loads, replicated = [], []
+        for b in range(n_ranks):
+            inside = (g >= b * e_local) & (g < (b + 1) * e_local)
+            loads.append(jnp.sum(jnp.where(inside, touched, 0.0)).astype(i32))
+            bits = [
+                _scalar_bits(touched, g, b * e_local + lo, min(16, replicas - lo))
+                for lo in range(0, replicas, 16)
+            ]
+            replicated.append(
+                [
+                    (lax.shift_right_logical(bits[j // 16], i32(j % 16)) & 1) != 0
+                    for j in range(replicas)
+                ]
+            )
+        flags = _balance_replicas(replicated, loads, n=n_ranks, r=replicas)
+        for b in range(n_ranks):
+            for j in range(replicas):
+                moved[b * replicas + j] = flags[b][j]
+        for s in range(e_local):
+            bit = slot_bit(s)
+            if s < replicas:
+                bit = jnp.where(moved[block * replicas + s] != 0, 0, bit)
+            active_ref[s] = bit
+        for j in range(replicas):
+            source = replica_source_block(block, j, n_ranks)
+            active_ref[e_local + j] = jnp.where(
+                moved[source * replicas + j] != 0, slot_bit(e_local + j), 0
+            )
+
+    def x_ready():
+        copies[3].wait()
+        gate_ref[...] = jnp.ones(gate_ref.shape, f32)
+
+    _kernel(
+        active_ref,
+        rank_ref,
+        x_ref,
+        coeff_ref,
+        gate_ref,
+        *w_hbm[:4],
+        *w_hbm[n_hbm - 4 :],
+        out_ref,
+        *body,
+        m=m,
+        experts=experts,
+        n_ranks=n_ranks,
+        replica_hbm=tuple(w_hbm[4:8]) if replicas else None,
+        local_experts=local_experts,
+        prologue=prologue,
+        x_ready=x_ready,
+        **kwargs,
+    )
+
+
 def _kernel(
     active_ref,
     rank_ref,
@@ -379,7 +610,6 @@ def _kernel(
     x_ready makes x_ref and shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
-    me = rank_ref[0]
     qmax = float(jnp.finfo(weight_dtype).max)
     chunk = h // n_ranks
     barrier = pltpu.get_barrier_semaphore()
@@ -616,6 +846,9 @@ def _kernel(
 
         last = lax.fori_loop(0, units - 1, expert_body, first_matmul(w1_ring.at[0]))
         finish(units - 1, last)
+
+    # Read here, not at entry: a prologue may fill rank_ref by DMA.
+    me = rank_ref[0]
 
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
@@ -922,25 +1155,174 @@ def fused_moe_decode(
             )
         )
         shared_gate = jnp.broadcast_to(shared_gate, (m, 128))
-    i_s = shared_w2.shape[0]
+    out = _launch(
+        _replica_kernel if replicas else _kernel,
+        scalars,
+        (hidden, coeff, shared_gate),
+        pltpu.VMEM,
+        (w1, w2, w1_scale, w2_scale),
+        replica_weights,
+        (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale),
+        [],
+        m=m,
+        rows=rows,
+        n_ranks=n_ranks,
+        i_block=i_block,
+        swiglu_limit=swiglu_limit,
+        tag="",
+        hidden_dtype=hidden.dtype,
+    )
+    if rows is not None:
+        return out[:rows].astype(hidden.dtype)
+    return out[:tokens] if pad else out
+
+
+def fused_moe_decode_routed(
+    rank,
+    hidden,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    scores,
+    score_bias,
+    *,
+    topk,
+    renormalize,
+    n_ranks,
+    expert_start,
+    route_scale=1.0,
+    routed_scale=1.0,
+    i_block=None,
+    swiglu_limit=None,
+    replica_weights=None,
+):
+    """fused_moe_decode with the router's top-k inside the kernel, for an EP
+    layer with TP attention and an ungated shared expert (GLM-5.3).
+
+    Takes the router's scores [tokens, n E] f32 over all global experts (the
+    scoring function's output, e.g. sigmoid of the logits) and score_bias
+    [n E] f32 (the noaux e_score_correction_bias; None for none) where
+    fused_moe_decode takes top-k weights and ids. The routes are
+    moe_routing.select_experts': per token the topk experts with the largest
+    scores + bias, weighted by their scores, renormalized when asked, times
+    route_scale (the routed layer's routed_scaling_factor). The rest is
+    fused_moe_decode's: weights rounded to the activation dtype, times
+    routed_scale, routed + shared experts and the all-reduce, replica slots
+    balanced per step. expert_start: the rank's first global expert (a
+    multiple of E)."""
+    tokens, h = hidden.shape
+    if h % _Q_BLOCK:
+        raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
+    experts = w2.shape[0]
+    n_global = scores.shape[1]
+    if n_global != n_ranks * experts:
+        raise ValueError(f"scores cover {n_global} experts, not {n_ranks} x {experts}")
+    if score_bias is None:
+        score_bias = jnp.zeros((n_global,), jnp.float32)
+    pad = (-tokens) % 16
+    m = tokens + pad
+    if m > 128:
+        raise ValueError(f"in-kernel routing takes at most 128 rows; got {m}")
+    if pad:
+        hidden = jnp.pad(hidden, ((0, pad), (0, 0)))
+        scores = jnp.pad(scores, ((0, pad), (0, 0)))
+    replicas = 0 if replica_weights is None else replica_weights[0].shape[0]
+    slots_total = experts + replicas
+    block = jnp.asarray(expert_start) // experts
+    rank = jnp.stack([rank.reshape(()), block]).astype(jnp.int32)
+    fold_scratch = [
+        pltpu.VMEM((m, h), hidden.dtype),
+        pltpu.VMEM((m, slots_total + (-slots_total) % 128), jnp.float32),
+        pltpu.VMEM((m, 128), jnp.float32),
+        pltpu.VMEM((m, n_global), jnp.float32),
+        pltpu.VMEM((1, n_global), jnp.float32),
+        pltpu.SMEM((2,), jnp.int32),
+        pltpu.SemaphoreType.DMA((4,)),
+    ]
+    if not replicas:
+        fold_scratch.insert(0, pltpu.SMEM((experts,), jnp.int32))
+    out = _launch(
+        _routed_kernel,
+        (),
+        (
+            rank,
+            hidden,
+            scores.astype(jnp.float32),
+            score_bias.astype(jnp.float32).reshape(1, -1),
+        ),
+        pltpu.HBM,
+        (w1, w2, w1_scale, w2_scale),
+        replica_weights,
+        (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale),
+        fold_scratch,
+        m=m,
+        rows=None,
+        n_ranks=n_ranks,
+        i_block=i_block,
+        swiglu_limit=swiglu_limit,
+        tag="_routed",
+        hidden_dtype=hidden.dtype,
+        topk=topk,
+        tokens=tokens,
+        renormalize=renormalize,
+        route_scale=route_scale,
+        routed_scale=routed_scale,
+    )
+    return out[:tokens] if pad else out
+
+
+def _launch(
+    body,
+    scalars,
+    inputs,
+    input_space,
+    experts_hbm,
+    replica_weights,
+    shared_hbm,
+    extra_scratch,
+    *,
+    m,
+    rows,
+    n_ranks,
+    i_block,
+    swiglu_limit,
+    tag,
+    hidden_dtype,
+    **body_kwargs,
+):
+    """The pallas_call of either entry point: `body` (_kernel,
+    _replica_kernel or _routed_kernel) over scalar prefetch `scalars`, the
+    token-side `inputs` in `input_space`, the experts' (w1, w2, w1 scale, w2
+    scale) HBM refs, the replica slots' (or None) and the shared expert's,
+    with _kernel's scratch, the replica scratch and then `extra_scratch`."""
+    w1 = experts_hbm[0]
+    experts, i, h = experts_hbm[1].shape
+    replicas = 0 if replica_weights is None else replica_weights[0].shape[0]
+    slots_total = experts + replicas
+    i_s = shared_hbm[2].shape[0]
     weight_dtype = w1.dtype
     # The token-side buffers hold one column / SMEM entry per slot.
     ib, nb = plan_weight_ring(m, h, i, i_s, slots_total, n_ranks, weight_dtype, i_block)
     w = i if ib is None else ib  # ring slot width
     chunk = h // n_ranks
     if rows is None:
-        out_rows, wire = m, hidden.dtype
+        out_rows, wire = m, hidden_dtype
         acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, chunk), (m, chunk)
     else:
         # BF16 packs 16 rows per tile; smaller send slices go over the wire in
         # FP32.
-        wire = hidden.dtype if rows % 16 == 0 else jnp.float32
+        wire = hidden_dtype if rows % 16 == 0 else jnp.float32
         out_rows = rows if rows % 16 == 0 else -(-rows // 8) * 8
         acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
         red_shape = (8, 128)  # unused
     clamp = "" if swiglu_limit is None else f"-clamp_{swiglu_limit:g}".replace(".", "p")
     body = functools.partial(
-        _replica_kernel if replicas else _kernel,
+        body,
         m=m,
         h=h,
         i=i,
@@ -951,6 +1333,7 @@ def fused_moe_decode(
         rows=rows,
         ib=ib,
         swiglu_limit=swiglu_limit,
+        **body_kwargs,
     )
     replica_scratch = []
     replica_operands = ()
@@ -961,12 +1344,12 @@ def fused_moe_decode(
             pltpu.SMEM((n_ranks * replicas,), jnp.int32),
         ]
         replica_operands = tuple(replica_weights)
-    out = pl.pallas_call(
+    return pl.pallas_call(
         body,
         out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
+            in_specs=[pl.BlockSpec(memory_space=input_space)] * len(inputs)
             + [pl.BlockSpec(memory_space=pltpu.HBM)] * (8 + len(replica_operands)),
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=[
@@ -992,6 +1375,7 @@ def fused_moe_decode(
                 pltpu.SemaphoreType.DMA((n_ranks,)),
                 pltpu.SemaphoreType.DMA(()),
                 *replica_scratch,
+                *extra_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1005,24 +1389,13 @@ def fused_moe_decode(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
-        name=f"fused_moe_decode{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}"
+        name=f"fused_moe_decode{'_rs' if rows else ''}{tag}-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
         f"{clamp}{f'-replicas_{replicas}' if replicas else ''}",
     )(
         *scalars,
-        hidden,
-        coeff,
-        shared_gate,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
+        *inputs,
+        *experts_hbm,
         *replica_operands,
-        shared_w1,
-        shared_w1_scale,
-        shared_w2,
-        shared_w2_scale,
+        *shared_hbm,
     )
-    if rows is not None:
-        return out[:rows].astype(hidden.dtype)
-    return out[:tokens] if pad else out

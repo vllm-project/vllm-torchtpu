@@ -15,6 +15,7 @@
 
 from .fused_moe_decode_kernel import (
     fused_moe_decode,
+    fused_moe_decode_routed,
     plan_weight_ring,
     replica_holder_block,
     replica_source_block,
@@ -23,6 +24,7 @@ from .fused_moe_decode_kernel import (
 
 __all__ = [
     "fused_moe_decode",
+    "fused_moe_decode_routed",
     "plan_weight_ring",
     "replica_holder_block",
     "replica_source_block",
