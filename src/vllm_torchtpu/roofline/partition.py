@@ -21,8 +21,8 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 
-from .collectives import CollectiveConfig, LinkCutLoad, make
-from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
+from .collectives import LinkCutLoad
+from .constants import CAUSAL_MIDPOINT_HALF
 from .geometry import (
     HostTableResidency,
     balanced_pp_stage_ranges,
@@ -37,7 +37,13 @@ from .memory import (
     hbm_breakdown_per_core_bytes,
     kv_bytes_per_core_parts,
 )
-from .modules import ModuleCost, pass_costs
+from .modules import (
+    ModuleCost,
+    _pp_handoff_mods,
+    _stage_handoff_shape,
+    _stage_uses_ced_handoff,
+    pass_costs,
+)
 from .step import (
     FloorOptions,
     SpecShape,
@@ -46,6 +52,7 @@ from .step import (
     _merge_balanced_pp_stage_floors,
     build_spec_draft_modules,
     combine_modules,
+    prefill_draft_modules,
     spec_cycle_floor,
     step_floor,
 )
@@ -60,47 +67,6 @@ if TYPE_CHECKING:
 _UNIFORM_TIE_TOL: Final[float] = 1e-6
 _PP_PREFIX_CACHE_MAXSIZE: Final[int] = 4096
 _PP_STAGE_FLOOR_CACHE_MAXSIZE: Final[int] = 131072
-
-
-def _pp_handoff_mods(
-    geometry: ModelGeometry,
-    chip: ChipSpec,
-    parallel: Parallel,
-    shape: StepShape,
-) -> list[ModuleCost]:
-    """Construct pipeline P2P handoff collective module directly from step shape."""
-    if parallel.pp <= 1:
-        return []
-    decode_rows = shape.batch * shape.rows_per_seq
-    raw_uncached = (
-        shape.prefill_tokens
-        * max(0.0, 1.0 - shape.prefix_hit_rate)
-        / max(1, parallel.pcp)
-    )
-    eff_prefill = max(1, math.ceil(raw_uncached)) if shape.prefill_tokens > 0 else 0
-    rows = decode_rows + eff_prefill
-    eff_ranks = (
-        parallel.ranks_per_chip
-        if parallel.ranks_per_chip is not None
-        else chip.cores_per_chip
-    )
-    p2p = make(
-        "pp_p2p",
-        "p2p",
-        float(rows * geometry.hidden * geometry.hc_mult) * ACTIVATION_BYTES_BF16,
-        parallel.pp,
-        CollectiveConfig(algo=parallel.ar_algo, ranks_per_chip=eff_ranks),
-    )
-    return [
-        ModuleCost(
-            name="pp_p2p",
-            hbm_bytes=0.0,
-            fp8_flops=0.0,
-            bf16_flops=0.0,
-            collectives=(p2p,),
-            unique_collectives=((p2p, 1),),
-        )
-    ]
 
 
 def binding_of_largest(*terms: tuple[float, str]) -> str:
@@ -945,17 +911,7 @@ def scale_pp_stage_floor(
     reduce = kwargs.get("reduce", "max")
     spec_k = max(0, kwargs.get("spec_k", 0))
     shape, options = workload
-    if pp_part is not None and (
-        len(pp_part) != parallel.pp
-        or sum(pp_part) != geometry.num_layers
-        or any(layer_count <= 0 for layer_count in pp_part)
-    ):
-        msg = (
-            f"Invalid pp_part {pp_part} for num_layers={geometry.num_layers}, "
-            f"pp={parallel.pp}"
-        )
-        raise ValueError(msg)
-    if pp_part is None or parallel.pp <= 1:
+    if pp_part is None:
         if spec_k > 0:
             return spec_cycle_floor(
                 geometry,
@@ -966,6 +922,34 @@ def scale_pp_stage_floor(
                     context=shape.context,
                     spec_k=spec_k,
                     shared_prefix_tokens=shape.shared_prefix_tokens,
+                    execution=shape.execution,
+                    host_table_residency=shape.host_table_residency,
+                ),
+                options,
+            )
+        return step_floor(geometry, chip, parallel, shape, options)
+    if (
+        len(pp_part) != parallel.pp
+        or sum(pp_part) != geometry.num_layers
+        or any(layer_count <= 0 for layer_count in pp_part)
+    ):
+        msg = (
+            f"Invalid pp_part {pp_part} for num_layers={geometry.num_layers}, "
+            f"pp={parallel.pp}"
+        )
+        raise ValueError(msg)
+    if parallel.pp <= 1:
+        if spec_k > 0:
+            return spec_cycle_floor(
+                geometry,
+                chip,
+                parallel,
+                SpecShape(
+                    batch=shape.batch,
+                    context=shape.context,
+                    spec_k=spec_k,
+                    shared_prefix_tokens=shape.shared_prefix_tokens,
+                    execution=shape.execution,
                     host_table_residency=shape.host_table_residency,
                 ),
                 options,
@@ -1006,8 +990,9 @@ def _cached_single_stage(
     )
     stage_mods = list(mods)
     if not is_last:
+        handoff_shape = _stage_handoff_shape(stage_geom, shape)
         stage_mods.extend(
-            _pp_handoff_mods(stage_geom, chip, parallel_for_handoff, shape)
+            _pp_handoff_mods(stage_geom, chip, parallel_for_handoff, handoff_shape)
         )
     elif draft_mods_if_last:
         stage_mods.extend(draft_mods_if_last)
@@ -1044,6 +1029,7 @@ def _scale_pp_stage_floor_cached(
                 context=shape.context,
                 spec_k=spec_k,
                 shared_prefix_tokens=shape.shared_prefix_tokens,
+                execution=shape.execution,
                 host_table_residency=shape.host_table_residency,
             ),
             options,
@@ -1051,23 +1037,30 @@ def _scale_pp_stage_floor_cached(
         if spec_k > 0
         else ()
     )
+    prefill_draft_mods: tuple[ModuleCost, ...] = (
+        tuple(prefill_draft_modules(geometry, chip, parallel, shape, options))
+        if shape.prefill_draft and shape.prefill_tokens > 0
+        else ()
+    )
+    last_stage_extra = (*prefill_draft_mods, *draft_mods)
     stage_floors: list[StepFloor] = []
-    seen_stages: dict[tuple[bool, bool, tuple[object, ...]], StepFloor] = {}
+    seen_stages: dict[tuple[bool, bool, bool, tuple[object, ...]], StepFloor] = {}
     pos = 0
     for stage_idx, layer_count in enumerate(pp_part):
         end_idx = pos + layer_count
         is_first = stage_idx == 0
         is_last = stage_idx == n_stages - 1
+        stage_geom = stage_slice_geometry(geometry, pos, end_idx)
+        uses_ced_handoff = _stage_uses_ced_handoff(stage_geom, shape)
         layer_sig = _stage_layer_signature(geometry, pos, end_idx)
-        stage_sig = (is_first, is_last, layer_sig)
+        stage_sig = (is_first, is_last, uses_ced_handoff, layer_sig)
         stage_sf = seen_stages.get(stage_sig)
         if stage_sf is None:
-            stage_geom = stage_slice_geometry(geometry, pos, end_idx)
             stage_sf = _cached_single_stage(
                 (stage_geom, chip, par_stage, parallel),
                 workload,
                 (is_first, is_last, fp8_ratio),
-                draft_mods if is_last else (),
+                last_stage_extra if is_last else (),
             )
             seen_stages[stage_sig] = stage_sf
         stage_floors.append(stage_sf)
