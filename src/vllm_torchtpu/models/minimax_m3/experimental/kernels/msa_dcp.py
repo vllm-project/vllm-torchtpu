@@ -836,6 +836,27 @@ def _send_from_picks(
     pl.when(last)(lambda: exchange.finish(steps - 1, steps))
 
 
+def _pick_steps(
+    num_cols: int, num_tokens: int, column_steps: bool, pretransposed: bool
+) -> tuple[int, int]:
+    """`local_candidates`' transposed scan ``(chunk, step)``: `_pick_chunk`,
+    and the step its widths round to. Prefill picks round their widths to
+    `_FOLD_SLOTS` columns: most row blocks see fewer than one chunk (an 8K
+    chunk at 19k context sees 19 columns at DCP 8), and every scanned column
+    costs `topk` passes over the block."""
+    chunk = _pick_chunk(num_cols, pretransposed)
+    step = (
+        _FOLD_SLOTS
+        if column_steps
+        and pretransposed
+        and num_tokens > _MIN_CANDIDATE_TOKENS
+        and chunk % _FOLD_SLOTS == 0
+        and num_cols % _FOLD_SLOTS == 0
+        else chunk
+    )
+    return chunk, step
+
+
 def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
     """`_candidates_kernel_t`'s scan step: `_PICK_CHUNK` columns, or for
     pretransposed scores the widest sublane-aligned step dividing
@@ -908,6 +929,7 @@ class KeysTo(NamedTuple):
         "keys_out",
         "peel",
         "dense",
+        "dense_cols",
         "interpret",
     ),
 )
@@ -931,6 +953,7 @@ def local_candidates(
     exchange: KeysExchange | None = None,
     peel: bool = False,
     dense: bool = False,
+    dense_cols: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
@@ -947,6 +970,9 @@ def local_candidates(
     `dense` (dcp_prefill_keys): streamed `_DENSE_ROWS`-row blocks pick with
     `_candidates_kernel_dense`; `score_bits`, `keys_out` and `exchange` apply
     to those picks only.
+    `dense_cols` (with `dense`, a multiple of the scan chunk): those picks'
+    column slots hold this many columns, not every column of the scores (the
+    caller keeps the live row blocks' widths within it).
     `score_bits`: each row's scores carry at most this many significant bits
     up to a positive factor of the row (`candidate_key_bits`); the streamed
     `_DENSE_ROWS`-row picks then insert keys, and their scores come out with
@@ -1020,20 +1046,7 @@ def local_candidates(
         # mostly past every request) it picks one as well: the same body, a
         # dynamic chunk count, so no code is added (~-10 us per layer at 128
         # and 256 decode rows, K21 mb1); row-major blocks are unchanged.
-        chunk = _pick_chunk(num_cols, pretransposed)
-        # Prefill picks round their widths to `_FOLD_SLOTS` columns: most
-        # row blocks see fewer than one chunk (an 8K chunk at 19k context
-        # sees 19 columns at DCP 8), and every scanned column costs `topk`
-        # passes over the block.
-        step = (
-            _FOLD_SLOTS
-            if column_steps
-            and pretransposed
-            and num_tokens > _MIN_CANDIDATE_TOKENS
-            and chunk % _FOLD_SLOTS == 0
-            and num_cols % _FOLD_SLOTS == 0
-            else chunk
-        )
+        chunk, step = _pick_steps(num_cols, num_tokens, column_steps, pretransposed)
         if num_tokens > _MIN_CANDIDATE_TOKENS or (
             num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
         ):
@@ -1048,6 +1061,7 @@ def local_candidates(
                 )
             else:
                 last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+            # `_widest_row` (the dense picks' cap test) counts the same.
             needed = -(-(last_pos // block_size + 1) // dcp)
             row_widths = jnp.minimum(-(-needed // step) * step, num_cols)
         else:
@@ -1064,15 +1078,20 @@ def local_candidates(
                 pltpu.VMEM((2, num_cols, block_rows), jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
-        if stream and dense and block_rows == _DENSE_ROWS:
+        dense_stream = stream and dense and block_rows == _DENSE_ROWS
+        if dense_stream:
             # Each block scans only the columns its rows see (`needed`, set
             # above: a streamed pick has more than _MIN_CANDIDATE_TOKENS
             # rows), in whole sublane groups (the copied widths stay whole
             # steps). This rank's columns below `clear_cols` hold blocks that
             # every row of the block sees and none forces.
+            slot_cols = dense_cols or num_cols
             scan_widths = jnp.minimum(
-                -(-needed // _DENSE_SUBLANES) * _DENSE_SUBLANES, num_cols
+                -(-needed // _DENSE_SUBLANES) * _DENSE_SUBLANES, slot_cols
             )
+            # With `dense_cols`, a block past the live rows (the grid runs
+            # one even with none; its picks are dropped) may see more.
+            row_widths = jnp.minimum(row_widths, slot_cols)
             first_pos = jnp.min(p.reshape(num_blocks, block_rows), axis=1)
             unforced = first_pos // block_size + 1 - local_blocks
             clear_cols = jnp.maximum(-(-(unforced - rank_array(rank)[0]) // dcp), 0)
@@ -1091,7 +1110,7 @@ def local_candidates(
                 **params,
             )
             # As many blocks in flight as fit the budget `_pick_rows` keeps.
-            slot_bytes = num_cols * block_rows * 4
+            slot_bytes = slot_cols * block_rows * 4
             depth = _DENSE_STREAM_DEPTH
             if depth * slot_bytes > msa_select._VMEM_LIMIT_BYTES // 2:
                 depth = 2
@@ -1100,7 +1119,7 @@ def local_candidates(
             if depth * slot_bytes + keys_bytes > msa_select._VMEM_LIMIT_BYTES * 3 // 4:
                 exchange = None
             scratch = [
-                pltpu.VMEM((depth, num_cols, block_rows), jnp.float32),
+                pltpu.VMEM((depth, slot_cols, block_rows), jnp.float32),
                 pltpu.SemaphoreType.DMA((depth,)),
             ]
             widths = jnp.concatenate([row_widths, scan_widths, clear_pairs])
@@ -1124,7 +1143,7 @@ def local_candidates(
             operands = (rank_array(rank), row_widths, s, p.T)
             pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
     else:
-        stream = False
+        stream = dense_stream = False
         keys_out = False
         kernel = functools.partial(_candidates_kernel, **params)
         operands = (rank_array(rank), s, p)
@@ -1133,7 +1152,11 @@ def local_candidates(
         out_spec = pl.BlockSpec((block_rows, topk), lambda i: (i, 0))
         out_dims = (num_tokens + pad, topk)
         scratch = []
-    if not (transposed and stream and dense and block_rows == _DENSE_ROWS):
+    if dense_cols is not None and not (dense_stream and dense_cols % chunk == 0):
+        raise ValueError(
+            f"dense_cols={dense_cols} needs the streamed dense picks, in whole chunks"
+        )
+    if not dense_stream:
         keys_out = False
     if not (keys_out and transposed_out):
         exchange = None
@@ -3683,6 +3706,32 @@ _MAX_WIDE_PICK_ROWS = 2048
 # Steps of more tokens than this take the whole-tile row blocks: measured at
 # 8192-token steps only, so smaller prefill buckets keep the default blocks.
 _WHOLE_TILE_PICK_MIN_TOKENS = 6144
+# idx_prefill_picks_v2 at DCP 1: the large class picks with
+# `_candidates_kernel_dense` (`_DENSE_ROWS`-row blocks, one insertion pass over
+# the columns instead of `topk` passes, the same picks) in steps whose rows see
+# at most this many columns: two column slots of it fill half the picks' VMEM
+# limit. Wider steps pick with `_candidates_kernel_t`. Served large-class shape
+# (8K-token chunk, 57344 x 8192 f32 scores; anvil tpu7x): 445 -> 271 us at 98K
+# context, 615 -> 397 us at 147K.
+_V2_DENSE_COLS = msa_select._VMEM_LIMIT_BYTES // 2 // (2 * _DENSE_ROWS * 4)
+
+
+def _dense_v2_picks(num_cols: int, num_rows: int) -> bool:
+    """Whether `local_candidates` streams the v2 large class's picks
+    (pretransposed ``[num_cols, num_rows]`` scores, `column_steps`,
+    `live_rows`) in `_DENSE_ROWS`-row blocks, which `dense` needs."""
+    chunk, step = _pick_steps(num_cols, num_rows, True, True)
+    return step != chunk and num_rows % _DENSE_ROWS == 0
+
+
+def _widest_row(
+    pos: jax.Array, live: jax.Array, block_size: int, dcp: int
+) -> jax.Array:
+    """Columns of a rank's scores that the widest of the first `live` rows
+    (positions `pos`) sees: `local_candidates`' widest row block before its
+    rounding (its `needed`)."""
+    last = jnp.max(jnp.where(jnp.arange(pos.shape[0]) < live, pos, 0))
+    return -(-(last // block_size + 1) // dcp)
 
 
 def _pick_rows(block_q: int, transposed: bool, num_cols: int, num_tokens: int) -> dict:
@@ -3896,16 +3945,39 @@ def _class_candidates_v2(
                     scores, _scheduling_group_id=group
                 )
                 in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
+            pick = functools.partial(
+                candidates,
+                scores if transposed else scores[:, None, :],
+                col_pos,
+                live_rows=live,
+                scores_in_hbm=in_hbm,
+                transposed_out=transposed,
+                column_steps=True,
+            )
+            rows = _pick_rows(block_q, transposed, scores.shape[0], num_tokens)
+            kw = candidates.keywords
             with in_group:
-                s, b = candidates(
-                    scores if transposed else scores[:, None, :],
-                    col_pos,
-                    live_rows=live,
-                    scores_in_hbm=in_hbm,
-                    transposed_out=transposed,
-                    column_steps=True,
-                    **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
-                )
+                # DCP 1 (the measured shape), not under a scheduling group,
+                # which annotates the pick's own call (sc_exchange_sched_group).
+                if (
+                    kw["dcp"] == 1
+                    and group is None
+                    and transposed
+                    and not in_hbm
+                    and _dense_v2_picks(*scores.shape)
+                ):
+                    s, b = jax.lax.cond(
+                        _widest_row(col_pos, live, kw["block_size"], kw["dcp"])
+                        <= _V2_DENSE_COLS,
+                        lambda: pick(
+                            dense=True,
+                            block_rows=_DENSE_ROWS,
+                            dense_cols=min(_V2_DENSE_COLS, scores.shape[0]),
+                        ),
+                        lambda: pick(**rows),
+                    )
+                else:
+                    s, b = pick(**rows)
         # A token's G rows are consecutive in every tile (tiles start at
         # multiples of _ROW_ALIGN rows), so its picks move as one row of G
         # lists: a gather of T rows of G * 2 * topk, already token-major,

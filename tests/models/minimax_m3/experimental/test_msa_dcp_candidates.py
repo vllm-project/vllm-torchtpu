@@ -139,6 +139,63 @@ def test_dense_rows_pick_like_the_reference(init_blocks, local_blocks, rank, dcp
         np.testing.assert_array_equal(np.asarray(g)[:live], w)
 
 
+@pytest.mark.parametrize("rank,dcp", [(0, 1), (3, 4)])
+def test_dense_cols_pick_from_narrower_slots(rank, dcp):
+    """`dense_cols`: the dense picks' column slots hold fewer columns than
+    the scores (`_class_candidates_v2`' large class); rows whose widths fit
+    them pick as the reference, the garbage past them never read."""
+    num_tokens, num_cols, dense_cols = 2048, 384, 128
+    scores, pos = _inputs(num_tokens, num_cols, dcp=dcp, seed=rank + 3)
+    # Every row sees at most `dense_cols` of this rank's columns.
+    top = (dense_cols - 1) * dcp * BLOCK_SIZE
+    pos = np.minimum(pos, top).astype(np.int32)
+    visible_cols = -(-(pos // BLOCK_SIZE + 1) // dcp)
+    assert visible_cols.max() <= dense_cols
+    scores[:, dense_cols:] = np.nan
+    kw = dict(init_blocks=1, local_blocks=1, rank=rank, dcp=dcp)
+    got = msa_dcp.local_candidates(
+        jnp.asarray(scores.T),
+        jnp.asarray(pos),
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        block_rows=msa_dcp._DENSE_ROWS,
+        live_rows=jnp.int32(num_tokens),
+        column_steps=True,
+        dense=True,
+        dense_cols=dense_cols,
+        interpret=True,
+        **kw,
+    )
+    for g, w in zip(got, _reference(scores, pos, **kw)):
+        np.testing.assert_array_equal(np.asarray(g), w)
+
+
+def test_dense_cols_need_the_dense_picks():
+    scores, pos = _inputs(2048, 384, dcp=1, seed=0)
+    with pytest.raises(ValueError, match="dense_cols"):
+        msa_dcp.local_candidates(
+            jnp.asarray(scores.T),
+            jnp.asarray(pos),
+            block_size=BLOCK_SIZE,
+            topk=TOPK,
+            init_blocks=0,
+            local_blocks=1,
+            rank=0,
+            dcp=1,
+            live_rows=jnp.int32(2048),
+            column_steps=True,
+            dense_cols=128,
+            interpret=True,
+        )
+
+
+def test_widest_row_counts_live_rows_only():
+    pos = jnp.asarray([0, 127, 128, 5000, 900_000], jnp.int32)
+    assert int(msa_dcp._widest_row(pos, jnp.int32(4), BLOCK_SIZE, 1)) == 40
+    assert int(msa_dcp._widest_row(pos, jnp.int32(4), BLOCK_SIZE, 4)) == 10
+    assert int(msa_dcp._widest_row(pos, jnp.int32(2), BLOCK_SIZE, 1)) == 1
+
+
 @pytest.mark.parametrize("init_blocks,local_blocks", [(0, 1), (1, 1), (0, 0)])
 @pytest.mark.parametrize("prefix", [0, 300_000])
 def test_dense_rows_skip_masks_of_columns_every_row_sees(
