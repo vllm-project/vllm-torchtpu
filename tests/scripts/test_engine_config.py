@@ -502,3 +502,9 @@ def test_render_engine_excludes_json_schema_from_accuracy_tolerance(repo):
     assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
     rendered = validate_evals.render_engine(_PILOT, repo_root=repo)
     assert _shell_values(rendered, ["EVAL_TOLERANCE"], {}) == ["0.02"]
+
+
+@pytest.mark.parametrize("empty_ref", ["", "   "])
+def test_render_engine_rejects_empty_eval_ref(repo, empty_ref):
+    with pytest.raises(ValueError, match="render-engine: --eval cannot be empty"):
+        validate_evals.render_engine(_PILOT, eval_ref=empty_ref, repo_root=repo)

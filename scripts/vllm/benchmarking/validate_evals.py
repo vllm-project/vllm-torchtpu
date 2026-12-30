@@ -1084,6 +1084,8 @@ def render_engine(
     """
     if serve_only and eval_ref is not None:
         raise ValueError("render-engine: --serve-only cannot be combined with --eval")
+    if eval_ref is not None and not eval_ref.strip():
+        raise ValueError("render-engine: --eval cannot be empty")
     contract = load_contract(repo_root)
     index = build_validation_index(contract)
     kind, engine_path = resolve_engine(
