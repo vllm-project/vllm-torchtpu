@@ -177,11 +177,22 @@ _GDN_PCP_FUSED_PROJECTION_HND_CASE_IDS = (
     "gqa-multiple-groups-per-shard",
     "batch-flat-owner-with-history-bf16-ssm-cache",
 )
+# Each 256-token HND page holds 256 granules. The wide FP32 states
+# require 2102 and 1578 granules, respectively, plus spare pool padding.
+_HND_POOL_BLOCK_TOKENS = {
+    "wide-z-two-tiles": 2560,
+    "wide-z-partial-tile": 2048,
+}
 _GDN_PCP_FUSED_PROJECTION_CASES = tuple(
     pytest.param(*case.values, "NHD", id=case.id)
     for case in _GDN_PCP_FUSED_PROJECTION_CASES
 ) + tuple(
-    pytest.param(*case.values, "HND", id=f"{case.id}-hnd")
+    pytest.param(
+        *case.values[:-1],
+        _HND_POOL_BLOCK_TOKENS.get(case.id, case.values[-1]),
+        "HND",
+        id=f"{case.id}-hnd",
+    )
     for case in _GDN_PCP_FUSED_PROJECTION_CASES
     if case.id in _GDN_PCP_FUSED_PROJECTION_HND_CASE_IDS
 )
