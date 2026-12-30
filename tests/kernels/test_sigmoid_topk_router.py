@@ -21,7 +21,17 @@ import pytest
 import torch
 
 from tests.utils.cost_estimates import kernel_cost_estimates
+from tests.utils.interpret import v6e_off_tpu
 from vllm_torchtpu.kernels.sigmoid_topk_router import sigmoid_topk_router
+
+
+@pytest.fixture(autouse=True)
+def _v6e_off_tpu():
+    """Off a TPU, the kernels' `row_spec` asks `pltpu.get_tpu_info()` for a
+    v6e's tiling."""
+    with v6e_off_tpu():
+        yield
+
 
 EXPERTS, TOPK, SCALE = 512, 16, 2.5
 # The layer's bias in a stack of 21 layers' biases, in its partial last tile.
