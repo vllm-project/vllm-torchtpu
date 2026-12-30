@@ -289,6 +289,10 @@ def _pin_sparse_core(node: Any, core_id: int) -> bool:
 # the gathered activation rows, their scale slab, w1, w2 and both scales.
 _PACKED_OPERANDS = 10
 _PACKED_TABLE, _PACKED_ACTIVATION = 0, 4
+# (token indices, activation rows, weight scales) of the dispatched layers:
+# the per-table ABI, and the packed ABI the chunked routing plan feeds.
+_TABLES_DISPATCH = (10, 11, (15, 16))
+_PACKED_DISPATCH = (3, _PACKED_ACTIVATION, (8, 9))
 # Router work an early activation submission may not hold back: free, copies
 # whose start the scheduler places for prefetch, and other async pieces.
 _NOT_ROUTER = _NOT_FILLERS | {"copy-start", "copy-done"}
@@ -437,8 +441,11 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 continue
             if len(kernel.operand_ids) == _PACKED_OPERANDS:
                 native = _native_layer(kernel, by_id)
-                if native is None:
-                    continue
+                dispatch = _PACKED_DISPATCH
+            else:
+                native = None
+                dispatch = _TABLES_DISPATCH
+            if native is not None:
                 kernels.append(kernel)
                 activation, metadata_start = native[0], native[1]
                 roots = _router_roots(activation, metadata_start, by_id)
@@ -469,11 +476,13 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                     if done.id not in activation_deps:
                         edge(done, activation)
                 continue
-            if len(kernel.operand_ids) < 17:
-                continue
-            kernels.append(kernel)
+            if dispatch is _TABLES_DISPATCH:
+                if len(kernel.operand_ids) < 17:
+                    continue
+                kernels.append(kernel)
+            tokens, rows, scales = dispatch
             activation = _nearest(
-                by_id[kernel.operand_ids[11]],
+                by_id[kernel.operand_ids[rows]],
                 by_id,
                 (
                     "moe_activation_ag",
@@ -484,19 +493,25 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 stop_at_other_starts=True,
             )
             metadata_done = _nearest(
-                by_id[kernel.operand_ids[10]],
+                by_id[kernel.operand_ids[tokens]],
                 by_id,
                 ("moe_metadata_ag", "all_gather"),
                 "async-done",
             )
             if activation is None or metadata_done is None:
                 continue
+            ragged = "moe_ragged_activation_ag" in activation.metadata.op_name
+            # The packed ABI is dispatched only by the ragged gather.
+            if dispatch is _PACKED_DISPATCH:
+                if not ragged:
+                    continue
+                kernels.append(kernel)
             metadata_start = by_id[metadata_done.operand_ids[0]]
             if metadata_start.opcode not in ("async-start", "async-update"):
                 continue
             layers.append((kernel, metadata_start, metadata_done, []))
             scatter = _nearest(
-                by_id[kernel.operand_ids[10]],
+                by_id[kernel.operand_ids[tokens]],
                 by_id,
                 "moe_preprocess_sc_scatter",
                 "async-start",
@@ -504,7 +519,6 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             for node, core_id in ((activation, 1), (metadata_start, 0), (scatter, 0)):
                 if node is not None and _pin_sparse_core(node, core_id):
                     comp_changed = changed = True
-            ragged = "moe_ragged_activation_ag" in activation.metadata.op_name
             if ragged:
                 _order_ragged_layer(
                     kernel, activation, metadata_start, metadata_done, by_id, edge
@@ -527,7 +541,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                     edge(activation, node)
             if not ragged:
                 edge(activation, metadata_start)
-            for index in (15, 16):
+            for index in scales:
                 copy = by_id[kernel.operand_ids[index]]
                 while (
                     copy.opcode in ("bitcast", "reshape") and len(copy.operand_ids) == 1

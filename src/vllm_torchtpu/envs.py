@@ -1034,7 +1034,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_V2_SHARDED_PLAN": env_bool("MOE_FUSED_EP_V2_SHARDED_PLAN"),
     # Build fused EP MoE v2's routing plan in one Pallas kernel
     # (fused_moe/v2/plan_kernel.py) instead of the XLA plan, where the shape
-    # fits it (the decode buckets, with the sharded plan); the expert kernel
+    # fits it (with the sharded plan: the decode buckets, and the prefill
+    # buckets the ragged activation gather dispatches); the expert kernel
     # then reads the plan kernel's packed tables.
     "MOE_FUSED_EP_V2_PLAN_KERNEL": env_bool("MOE_FUSED_EP_V2_PLAN_KERNEL"),
     # Under native preprocessing on TPU7x, submit each plan-kernel layer's

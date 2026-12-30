@@ -25,6 +25,10 @@ scatter are matmuls over 0/1 matrices with the integer operand split into
 bytes, so each product is exact in any matmul precision and every sum stays
 below 2**24, where float32 holds integers exactly.
 
+The per-pair matrices are [pairs, pairs], which outgrows the decode buckets;
+past them chunked_routing_plan builds the same integers 128 pairs at a time
+and leaves the two slab scatters to the caller (the SparseCore).
+
 Orientation: the per-expert tables are built with the expert on sublanes and
 the destination shard on lanes ([e_total, 128], lanes past ep zero), which is
 the [G, ep] layout the expert kernel reads, and the per-pair tables with the
@@ -54,6 +58,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     ROWBLK,
     act_scale_slab_rows,
     align_up,
+    off_shard_slab_row,
     pow2_shift,
     token_gather_window_rows,
 )
@@ -196,57 +201,25 @@ def _mirror_run_tiles(run_start, run_rows, shift):
     return jnp.where(run_rows > 0, (last >> shift) - (run_start >> shift) + 1, 0)
 
 
-def _plan_kernel(
-    s: PlanShape,
-    me_ref,
-    ex_hbm,
-    packed_hbm,
-    counts_hbm,
-    pos_ref,
-    gather_hbm,
-    scale_hbm,
-    rows_scratch,
-    ex_ref,
-    packed_ref,
-    counts_ref,
-    gather_ref,
-    scale_ref,
-    sems,
-):
-    ep, E, G, K, P, PL = s.ep, s.e_total, s.g_local, s.topk, s.pairs, s.pair_lanes
+class _ExpertTables(NamedTuple):
+    recv_base_t: jax.Array  # [E, 128]: receive base per (expert, shard)
+    run_start_t: jax.Array  # [E, 128]: run start per (expert, token shard)
+    my_run_start: jax.Array  # [G, 128]: this shard's experts' rows of it
+    slab_base: jax.Array  # [G, 1]
+    my_true: jax.Array  # [G, 128]: true rows of this shard's experts
+
+
+def _expert_tables(s, true_t, me, rows_scratch, write_out, counts_out, packed_out):
+    """The per-expert tables, from the [E, 128] rows-per-(expert, token shard)
+    count table: writes the count table and the packed table through their
+    (VMEM, HBM) pairs and starts each copy out as soon as it is final, and
+    returns what the per-pair tables are built from."""
+    counts_ref, counts_hbm = counts_out
+    packed_ref, packed_hbm = packed_out
+    ep, E, G, P = s.ep, s.e_total, s.g_local, s.pairs
     shift = pow2_shift(s.tile_m, "tile_m")
-    me = me_ref[0, 0]
     first = me * G
-    # The payload is read from HBM, and the tables the expert kernel reads
-    # are written to HBM, by the kernel's own DMAs: as VMEM operands each was
-    # a copy between memory spaces of its own, waited on in series.
-    pltpu.sync_copy(ex_hbm, ex_ref)
-    out_copies = []
-
-    def write_out(vm, hbm):
-        copy = pltpu.make_async_copy(vm, hbm, sems.at[len(out_copies)])
-        copy.start()
-        out_copies.append(copy)
-
-    # The payload arrives lane-dense, source shard i's row as rows
-    # [i * W, i * W + W) of 128 lanes; a strided load gathers each 128-pair
-    # chunk of every shard.
-    W = s.width // LANES
-    pairs = jnp.concatenate(
-        [ex_ref[pl.ds(c, ep, stride=W), :] for c in range(PL // LANES)], axis=1
-    )  # [ep, PL]: shard s's pairs on row s
-    valid = _iota((1, PL), 1) < P
-
-    # Rows per (expert, token shard): the gathered count table, transposed.
-    # A pair whose expert is e_total (a row that routes nowhere) is in no
-    # expert's count, as in the payload's own histogram.
-    expert_sub = _iota((E, PL), 0)
     lane_ep = _iota((E, LANES), 1)
-    true_t = jnp.zeros((E, LANES), jnp.int32)
-    for src in range(ep):
-        hit = (pairs[src : src + 1, :] == expert_sub) & valid
-        count = jnp.sum(hit.astype(jnp.int32), axis=1, keepdims=True)
-        true_t = jnp.where(lane_ep == src, count, true_t)
     aligned_t = (true_t + (ROWBLK - 1)) & jnp.int32(-ROWBLK)  # 0 past ep
     expert_rows_all = jnp.sum(aligned_t, axis=1, keepdims=True)  # [E, 1]
 
@@ -353,6 +326,71 @@ def _plan_kernel(
     packed = jnp.where(lane_g == PACKED_VISIT_LANE, visit, packed)
     packed_ref[...] = packed
     write_out(packed_ref, packed_hbm)
+    return _ExpertTables(recv_base_t, run_start_t, my_run_start, slab_base, my_true)
+
+
+def _plan_kernel(
+    s: PlanShape,
+    me_ref,
+    ex_hbm,
+    packed_hbm,
+    counts_hbm,
+    pos_ref,
+    gather_hbm,
+    scale_hbm,
+    rows_scratch,
+    ex_ref,
+    packed_ref,
+    counts_ref,
+    gather_ref,
+    scale_ref,
+    sems,
+):
+    ep, E, G, K, P, PL = s.ep, s.e_total, s.g_local, s.topk, s.pairs, s.pair_lanes
+    shift = pow2_shift(s.tile_m, "tile_m")
+    me = me_ref[0, 0]
+    first = me * G
+    # The payload is read from HBM, and the tables the expert kernel reads
+    # are written to HBM, by the kernel's own DMAs: as VMEM operands each was
+    # a copy between memory spaces of its own, waited on in series.
+    pltpu.sync_copy(ex_hbm, ex_ref)
+    out_copies = []
+
+    def write_out(vm, hbm):
+        copy = pltpu.make_async_copy(vm, hbm, sems.at[len(out_copies)])
+        copy.start()
+        out_copies.append(copy)
+
+    # The payload arrives lane-dense, source shard i's row as rows
+    # [i * W, i * W + W) of 128 lanes; a strided load gathers each 128-pair
+    # chunk of every shard.
+    W = s.width // LANES
+    pairs = jnp.concatenate(
+        [ex_ref[pl.ds(c, ep, stride=W), :] for c in range(PL // LANES)], axis=1
+    )  # [ep, PL]: shard s's pairs on row s
+    valid = _iota((1, PL), 1) < P
+
+    # Rows per (expert, token shard): the gathered count table, transposed.
+    # A pair whose expert is e_total (a row that routes nowhere) is in no
+    # expert's count, as in the payload's own histogram.
+    expert_sub = _iota((E, PL), 0)
+    lane_ep = _iota((E, LANES), 1)
+    true_t = jnp.zeros((E, LANES), jnp.int32)
+    for src in range(ep):
+        hit = (pairs[src : src + 1, :] == expert_sub) & valid
+        count = jnp.sum(hit.astype(jnp.int32), axis=1, keepdims=True)
+        true_t = jnp.where(lane_ep == src, count, true_t)
+    t = _expert_tables(
+        s,
+        true_t,
+        me,
+        rows_scratch,
+        write_out,
+        (counts_ref, counts_hbm),
+        (packed_ref, packed_hbm),
+    )
+    recv_base_t, run_start_t = t.recv_base_t, t.run_start_t
+    my_run_start, slab_base = t.my_run_start, t.slab_base
 
     # Earlier pairs with the same expert, for every pair on lanes: x @ upper.
     upper = _strict_upper(PL)
@@ -565,4 +603,393 @@ def routing_plan(exchange, rank, shape: PlanShape, *, interpret=False) -> PlanOu
         counts=counts[:, :ep],
         pos=pos[PAIR_POS, : s.pairs].reshape(s.t_local, s.topk),
         mirror_pos=pos[PAIR_MIRROR, : s.pairs].reshape(s.t_local, s.topk),
+    )
+
+
+def chunked_plan_fits(shape: PlanShape) -> bool:
+    """Whether chunked_routing_plan is built for the shape (prefill buckets)."""
+    s = shape
+    return (
+        s.ep == SUBLANES
+        and s.e_total % LANES == 0
+        # An expert id's lane tile, e_total's (routed nowhere) included, is a
+        # sublane of one tile.
+        and s.e_total // LANES < SUBLANES
+        and s.e_total % s.ep == 0
+        and s.g_local % SUBLANES == 0
+        and s.g_local <= LANES
+        and PACKED_TABLES * s.ep <= PACKED_ROWS_LANE
+        and s.t_local > LANES
+        and s.pairs % LANES == 0
+        and s.pairs // LANES <= LANES
+        and s.block % LANES == 0
+        # The mirror offset of an expert's run, tile_m added, is one byte.
+        and 2 * s.tile_m <= 256
+        and s.scale_at == s.pairs
+        and s.count_at - s.scale_at == align_up(s.t_local, LANES)
+        and s.width % LANES == 0
+        and off_shard_slab_row(s.shard_stride, s.ep) < 2**24
+    )
+
+
+def _byte_rows(value, n_bytes):
+    """[8 * n_bytes, 128] bf16: the bytes of an [8, 128] integer tile, low first."""
+    return jnp.concatenate(
+        [(value >> (8 * k)) & 255 for k in range(n_bytes)], axis=0
+    ).astype(jnp.bfloat16)
+
+
+def _chunked_plan_kernel(
+    s: PlanShape,
+    me_ref,
+    ex_hbm,
+    packed_hbm,
+    counts_hbm,
+    pair_hbm,
+    slab_hbm,
+    bits_hbm,
+    rows_scratch,
+    pairs_ref,
+    count_rows_ref,
+    scale_rows_ref,
+    own_t_ref,
+    carry_ref,
+    one_b_ref,
+    spread_ref,
+    packed_ref,
+    counts_ref,
+    flags_ref,
+    flags_sm,
+    pair_ref,
+    slab_ref,
+    bits_ref,
+    sems,
+):
+    ep, E, G, K, P = s.ep, s.e_total, s.g_local, s.topk, s.pairs
+    W = s.width // LANES
+    NC = P // LANES  # 128-pair chunks per shard
+    NCP = align_up(NC, SUBLANES)
+    NT = align_up(s.t_local, LANES) // LANES  # 128-token rows per shard
+    NA = E // LANES  # lane tiles of an expert id; e_total is tile NA, lane 0
+    tm = s.tile_m
+    me = me_ref[0, 0]
+    first = me * G
+    count_row = s.count_at // LANES
+    scale_row = s.scale_at // LANES
+    # The count sections first: the per-expert tables need only them, and
+    # are built while the pairs arrive.
+    copies_in = {}
+    for what, src_row, dst, rows, sem in (
+        ("counts", count_row, count_rows_ref, SUBLANES, 0),
+        ("pairs", 0, pairs_ref, NCP, 1),
+        ("scales", scale_row, scale_rows_ref, align_up(NT, SUBLANES), 1),
+    ):
+        n = {"counts": NA, "pairs": NC, "scales": NT}[what]
+        for src in range(ep):
+            copy = pltpu.make_async_copy(
+                ex_hbm.at[pl.ds(src * W + src_row, n)],
+                dst.at[pl.ds(src * rows, n)],
+                sems.at[sem],
+            )
+            copy.start()
+            copies_in.setdefault(what, []).append(copy)
+    for copy in copies_in["counts"]:
+        copy.wait()
+    out_copies = []
+
+    def write_out(vm, hbm):
+        copy = pltpu.make_async_copy(vm, hbm, sems.at[2 + len(out_copies)])
+        copy.start()
+        out_copies.append(copy)
+
+    # Rows per (expert, token shard), from the payload's own count section:
+    # [source, expert] transposed to [expert, source].
+    count_rows = jnp.concatenate(
+        [count_rows_ref[pl.ds(a, ep, stride=SUBLANES), :] for a in range(NA)], axis=1
+    )  # [ep, E]
+    true_t = jnp.transpose(
+        jnp.concatenate([count_rows, jnp.zeros((LANES - ep, E), jnp.int32)], axis=0)
+    )  # [E, 128]
+    t = _expert_tables(
+        s,
+        true_t,
+        me,
+        rows_scratch,
+        write_out,
+        (counts_ref, counts_hbm),
+        (packed_ref, packed_hbm),
+    )
+    # Pairs each source shard routes to this shard's experts, for the scalar
+    # core to skip the shards that route none here.
+    flags_ref[...] = jnp.broadcast_to(
+        jnp.sum(t.my_true, axis=0, keepdims=True), (SUBLANES, LANES)
+    )
+    flags_copy = pltpu.make_async_copy(flags_ref, flags_sm, sems.at[0])
+    flags_copy.start()
+
+    # This shard's own pairs: the arrival row each comes back on, its
+    # expert's receive base plus its rank among the shard's earlier pairs
+    # with that expert (a pair routed nowhere: its rank among such pairs of
+    # its routing block). Chunk by chunk, the rank within the chunk is a
+    # pair-against-pair compare and the earlier chunks are a carried count
+    # per expert, kept with the bases in an [expert // 128, expert % 128]
+    # tile; the lookup is that tile's bytes times the one-hot of
+    # expert % 128, picked at sublane expert // 128. The mirror element is the
+    # arrival row moved to the expert's mirror tile, a looked-up offset.
+    for copy in copies_in["pairs"] + copies_in["scales"]:
+        copy.wait()
+    own = pairs_ref[pl.ds(pl.multiple_of(me * NCP, SUBLANES), NCP), :]
+    own_t_ref[...] = jnp.transpose(
+        jnp.concatenate([own, jnp.zeros((LANES - NCP, LANES), jnp.int32)], axis=0)
+    )  # [128, 128]: chunk c's pairs down column c
+    # Lane `me` of the receive bases and run starts, as rows of experts:
+    # [8, 128] one-hot of lane me times each table's bytes, transposed.
+    pick_me = (_iota((SUBLANES, LANES), 1) == me).astype(jnp.bfloat16)
+
+    def lane_me(table, bound):
+        return functools.reduce(
+            lambda acc, k: acc
+            + (
+                lax.dot_general(
+                    pick_me,
+                    ((table >> (8 * k)) & 255).astype(jnp.bfloat16),
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                ).astype(jnp.int32)
+                << (8 * k)
+            ),
+            range(_bytes_for(bound)),
+            0,
+        )  # [8, E], every row the same
+
+    n_pos = _bytes_for(P + (ROWBLK - 1) * E)
+    recv_row = lane_me(t.recv_base_t, P + (ROWBLK - 1) * E)
+    # mirror - arrival row = 2 * tile_m * expert + mirror_off - tile_m.
+    off_row = lane_me(t.run_start_t & (tm - 1), tm - 1) - (recv_row & (tm - 1)) + tm
+    sub8 = _iota((SUBLANES, LANES), 0)
+    recv_tile, off_tile = (
+        functools.reduce(
+            lambda tile, a: jnp.where(
+                sub8 == a, row[:, a * LANES : (a + 1) * LANES], tile
+            ),
+            range(NA),
+            jnp.zeros((SUBLANES, LANES), jnp.int32),
+        )
+        for row in (recv_row, off_row)
+    )
+    off_bytes = _byte_rows(off_tile, 1)
+    nowhere_cell = (sub8 == NA) & (_iota((SUBLANES, LANES), 1) == 0)
+    sub128 = _iota((LANES, LANES), 0)
+    earlier = sub128 < _iota((LANES, LANES), 1)
+    # The carried counts first, so that no chunk's lookup waits on the
+    # previous chunk's count coming out of the MXU.
+    carry = jnp.zeros((SUBLANES, LANES), jnp.int32)
+    for c in range(NC):
+        if c % (s.block // LANES) == 0:
+            carry = jnp.where(nowhere_cell, 0, carry)
+        carry_ref[c] = carry
+        x = own[c : c + 1, :]
+        one_b = (sub128 == (x & (LANES - 1))).astype(jnp.bfloat16)
+        one_b_ref[c] = one_b
+        carry = carry + lax.dot_general(
+            (sub8 == (x >> LANE_SHIFT)).astype(jnp.bfloat16),
+            one_b,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+    for c in range(NC):
+        x = own[c : c + 1, :]
+        rank = jnp.sum(
+            ((own_t_ref[:, c : c + 1] == x) & earlier).astype(jnp.int32),
+            axis=0,
+            keepdims=True,
+        )
+        one_a = sub8 == (x >> LANE_SHIFT)
+        tiles = jnp.concatenate(
+            [_byte_rows(recv_tile + carry_ref[c], n_pos), off_bytes]
+        )
+        looked = jnp.dot(
+            tiles, one_b_ref[c], preferred_element_type=jnp.float32
+        ).astype(jnp.int32)
+        picked = [
+            jnp.sum(
+                jnp.where(one_a, looked[k * SUBLANES : (k + 1) * SUBLANES], 0),
+                axis=0,
+                keepdims=True,
+            )
+            for k in range(n_pos + 1)
+        ]
+        pos = functools.reduce(
+            lambda acc, k: acc + (picked[k] << (8 * k)), range(n_pos), rank
+        )
+        pair_ref[0, c : c + 1, :] = pos
+        pair_ref[1, c : c + 1, :] = jnp.where(
+            x == E, pos, pos + 2 * tm * x + picked[n_pos] - tm
+        )
+    write_out(pair_ref, pair_hbm)
+
+    # Every shard's pairs on this shard's experts: the row of this shard's
+    # slab each computes on, its expert's slab base plus the run start of its
+    # source plus its rank among the source's earlier pairs with its expert.
+    # One [G, 128] @ [128, 256] matmul per chunk gives each expert's earlier
+    # pairs in the chunk (strict upper half) and its total (ones). The pair's
+    # row + 1 is the one nonzero term of its column; 0 means another shard.
+    # Each pair also takes its token's activation scale bits, for the scale
+    # slab's scatter: K chunks are one row of 128 tokens, and the m-th chunk
+    # of a row reads it through the m-th of K fixed spreading one-hots, so
+    # one matmul per source spreads the bytes of every token row.
+    spread_ref[...] = jnp.concatenate(
+        [sub128 == ((m * LANES + _iota((LANES, LANES), 1)) // K) for m in range(K)],
+        axis=1,
+    ).astype(jnp.bfloat16)
+    flags_copy.wait()
+    sentinel = off_shard_slab_row(s.shard_stride, ep) - me * s.shard_stride
+    rank_and_count = jnp.concatenate(
+        [earlier, jnp.ones((LANES, LANES), jnp.bool_)], axis=1
+    ).astype(jnp.bfloat16)
+    sub_g = _iota((G, LANES), 0)
+    NT8 = align_up(NT, SUBLANES)
+    for src in range(ep):
+        rows = pl.ds(src * NCP, NC)
+
+        @pl.when(flags_sm[0, src] > 0)
+        def _(src=src):
+            base = (t.slab_base + _pick_lane(t.my_run_start, src) + 1).astype(
+                jnp.float32
+            )  # [G, 1]
+            carry = jnp.zeros((G, LANES), jnp.float32)
+            for c0 in range(0, NC, SUBLANES):
+                n = min(SUBLANES, NC - c0)
+                xs = pairs_ref[pl.ds(src * NCP + c0, n), :]
+                hits = jnp.concatenate(
+                    [sub_g == xs[j : j + 1, :] - first for j in range(n)], axis=0
+                )  # [n * G, 128]
+                both = jnp.dot(
+                    hits.astype(jnp.bfloat16),
+                    rank_and_count,
+                    preferred_element_type=jnp.float32,
+                )
+                out = []
+                for j in range(n):
+                    hit = hits[j * G : (j + 1) * G]
+                    part = both[j * G : (j + 1) * G]
+                    row = jnp.sum(
+                        jnp.where(hit, part[:, :LANES] + base + carry, 0.0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                    carry = carry + part[:, LANES:]
+                    out.append(
+                        jnp.where(row == 0.0, sentinel, row.astype(jnp.int32) - 1)
+                    )
+                slab_ref[pl.ds(src * NCP + c0, n), :] = jnp.concatenate(out, axis=0)
+            token_rows = scale_rows_ref[pl.ds(src * NT8, NT8), :]
+            spread = jnp.dot(
+                _byte_rows(token_rows, 4),
+                spread_ref[...],
+                preferred_element_type=jnp.float32,
+            ).astype(jnp.int32)  # [4 * NT8, K * 128]: (byte, token row) x (m, pair)
+            for m in range(K):
+                block = spread[:, m * LANES : (m + 1) * LANES]
+                bits = functools.reduce(
+                    lambda acc, k: acc | (block[k * NT8 : (k + 1) * NT8] << (8 * k)),
+                    range(1, 4),
+                    block[:NT8],
+                )  # [NT8, 128]: chunk K * q + m on row q
+                n_m = -(-(NC - m) // K)
+                bits_ref[pl.ds(src * NCP + m, n_m, stride=K), :] = bits[:n_m]
+
+        @pl.when(flags_sm[0, src] == 0)
+        def _(rows=rows):
+            slab_ref[rows, :] = jnp.full((NC, LANES), sentinel, jnp.int32)
+            bits_ref[rows, :] = jnp.zeros((NC, LANES), jnp.int32)
+
+    write_out(slab_ref, slab_hbm)
+    write_out(bits_ref, bits_hbm)
+    for copy in out_copies:
+        copy.wait()
+
+
+class ChunkedPlanOutputs(NamedTuple):
+    packed: jax.Array
+    count_lanes: jax.Array
+    slab_row: jax.Array
+    pair_scale_bits: jax.Array
+    pos: jax.Array
+    mirror_pos: jax.Array
+
+
+@functools.cache
+def _build_chunked(shape: PlanShape, interpret: bool):
+    s = shape
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    nc = s.pairs // LANES
+    ncp = align_up(nc, SUBLANES)
+    nt8 = align_up(align_up(s.t_local, LANES) // LANES, SUBLANES)
+    packed = ((s.g_local, LANES), jnp.int32)
+    counts = ((N_COUNTS, LANES), jnp.int32)
+    pair = ((2, nc, LANES), jnp.int32)
+    per_pair = ((s.ep * ncp, LANES), jnp.int32)
+    return pl.pallas_call(
+        functools.partial(_chunked_plan_kernel, s),
+        in_specs=[smem, hbm],
+        out_specs=[hbm] * 5,
+        out_shape=[
+            pltpu.HBM(*packed),
+            pltpu.HBM(*counts),
+            pltpu.HBM(*pair),
+            pltpu.HBM(*per_pair),
+            pltpu.HBM(*per_pair),
+        ],
+        scratch_shapes=[
+            pltpu.VMEM((s.e_total, LANES), jnp.int32),
+            pltpu.VMEM((s.ep * ncp, LANES), jnp.int32),
+            pltpu.VMEM((s.ep * SUBLANES, LANES), jnp.int32),
+            pltpu.VMEM((s.ep * nt8, LANES), jnp.int32),
+            pltpu.VMEM((LANES, LANES), jnp.int32),
+            pltpu.VMEM((nc, SUBLANES, LANES), jnp.int32),
+            pltpu.VMEM((nc, LANES, LANES), jnp.bfloat16),
+            pltpu.VMEM((LANES, s.topk * LANES), jnp.bfloat16),
+            pltpu.VMEM(*packed),
+            pltpu.VMEM(*counts),
+            pltpu.VMEM((SUBLANES, LANES), jnp.int32),
+            pltpu.SMEM((SUBLANES, LANES), jnp.int32),
+            pltpu.VMEM(*pair),
+            pltpu.VMEM(*per_pair),
+            pltpu.VMEM(*per_pair),
+            pltpu.SemaphoreType.DMA((7,)),
+        ],
+        interpret=interpret,
+        name="moe_routing_plan_chunked",
+    )
+
+
+def chunked_routing_plan(
+    exchange, rank, shape: PlanShape, *, interpret=False
+) -> ChunkedPlanOutputs:
+    """routing_plan's tables at the prefill buckets, where its per-pair
+    matrices do not fit: the per-expert tables, this shard's arrival and
+    mirror rows, and for every shard's pairs the slab row (local_slab_rows:
+    rebased onto this shard's slab, the off-shard sentinel elsewhere) and the
+    token's activation scale bits, for the caller's slab scatters. Every
+    integer equals the sharded XLA plan's, except the scale bits of pairs
+    off this shard, which the scatter drops.
+    """
+    s = shape
+    payload = exchange.reshape(s.ep * s.width // LANES, LANES)
+    packed, counts, pair, slab, bits = _build_chunked(s, interpret)(
+        rank, pltpu.with_memory_space_constraint(payload, pltpu.HBM)
+    )
+
+    def flat(per_pair):
+        return per_pair.reshape(s.ep, -1)[:, : s.pairs].reshape(-1)
+
+    return ChunkedPlanOutputs(
+        packed=packed,
+        count_lanes=counts,
+        slab_row=flat(slab),
+        pair_scale_bits=flat(bits),
+        pos=pair[0].reshape(s.t_local, s.topk),
+        mirror_pos=pair[1].reshape(s.t_local, s.topk),
     )

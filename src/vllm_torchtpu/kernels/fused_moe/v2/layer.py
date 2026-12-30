@@ -53,8 +53,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     shard_count_vector,
     shard_expert_slabs,
     shard_push_tables_in_rows,
-    shard_token_gather,
     shard_transport_tables_in_blocks,
+    slab_token_gather,
     token_gather_window_rows,
     weight_form,
     weight_format_of_dtype,
@@ -69,6 +69,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
 )
 from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
     PlanShape,
+    chunked_plan_fits,
+    chunked_routing_plan,
     plan_kernel_fits,
     routing_plan,
 )
@@ -734,7 +736,7 @@ def fused_ep_moe_v2(
         and plan_kernel_fits(plan_shape)
     )
     # gather_topology is only set with MOE_FUSED_EP_V2_PLAN_KERNEL on, for
-    # the scheduling pass that comes with it; the plan kernel itself never
+    # the scheduling pass that comes with it; the decode plan kernel never
     # fits these local token counts.
     ragged_dispatch = (
         gather_topology is not None
@@ -743,6 +745,15 @@ def fused_ep_moe_v2(
         and not use_split_sc
         and not use_plan_kernel
         and t_local >= RAGGED_DISPATCH_MIN_LOCAL_TOKENS
+    )
+    # Past the decode buckets the chunked plan kernel stands in for the same
+    # XLA plan where the ragged gather dispatches (the layout moe_schedule
+    # orders for it); the slab scatters stay on the SparseCore.
+    use_chunked_plan = (
+        ragged_dispatch
+        and envs.MOE_FUSED_EP_V2_PLAN_KERNEL
+        and bool(sharded_plan)
+        and chunked_plan_fits(plan_shape)
     )
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
@@ -758,7 +769,7 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
-        **({"packed_tables": True} if use_plan_kernel else {}),
+        **({"packed_tables": True} if use_plan_kernel or use_chunked_plan else {}),
         **({} if tail_barrier else {"tail_barrier": False}),
     )
 
@@ -1050,6 +1061,83 @@ def fused_ep_moe_v2(
             mesh_ep_ranks=mesh_ep_ranks,
         )
 
+    def slab_tables(slab_row, pair_scale_bits, q_g):
+        """(token gather, scale slab, q_g): the two scatters onto this shard's
+        slab through the slab row of every routed pair (local_slab_rows) of
+        its token number and, where the rows were quantized, of its token's
+        activation scale bits."""
+        # The two slab scatters and the activation all-gather are offloaded to
+        # the SAME SparseCore. Ordering the scatters behind the collective
+        # enqueues it 129 us earlier and costs them the cover they had; that
+        # trade measures +2.80% at 2048 local tokens and negative at every
+        # smaller shape, so it is taken only where the routing plan in front
+        # of the collective is longer than the scatters behind it. Same bits
+        # either way; only the queue moves.
+        # The ragged gather runs on the other SparseCore, so its scatters
+        # do not queue behind it.
+        if not use_split_sc and not ragged_dispatch and t_local >= AGQ_MIN_LOCAL_TOKENS:
+            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+        merged_scale_bits = None
+        if use_split_sc:
+            from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
+
+            token_gather, merged_scale_bits = scatter_pair(
+                slab_row,
+                pair_scale_bits,
+                ragged_stride,
+                act_scale_slab_rows(ragged_stride) * HIDDEN_LANE_BLOCK,
+                topk,
+            )
+        else:
+            token_gather = slab_token_gather(
+                slab_row, T, topk, shard_stride=ragged_stride
+            )
+        if gather_positions is not None:
+            # The rows were gathered in another order than the mesh's, so
+            # token t -- row t % t_local of shard t // t_local -- sits in the
+            # block of that shard's gather position. Only this index into
+            # q_g moves; the plan, the pushes and the combine stay in mesh
+            # order.
+            src = token_gather // t_local
+            token_gather = jnp.asarray(gather_positions, jnp.int32)[src] * t_local + (
+                token_gather - src * t_local
+            )
+        # The kernel DMA-aligns each logical expert window down by as much as
+        # 127 int32 rows and always copies a full fixed window. Pad after the
+        # scatter (rather than enlarging its destination) so the off-shard
+        # sentinel remains out of range and cannot write a live padding row.
+        token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
+        # The activation row scale, scattered onto the slab row each routed
+        # pair computes on. It exists only where the rows were quantized.
+        #
+        # The slab is built flat and handed over in the dense lane-block
+        # view, which is the same bytes in the same order and so costs
+        # nothing. A column would cost a copy of the whole slab: [rows, 1]
+        # is padded out to a full lane block on the way to the kernel, and
+        # that copy is the largest single piece of glue above a thousand
+        # rows. The kernel rebuilds the column a tile at a time instead.
+        #
+        # The scatter runs the length of the view rather than of the slab.
+        # Those extra elements are past the slab's last row, so a pair the
+        # rebase sent past the end lands on one of them instead of being
+        # dropped; nothing reads them, and the slab's own rows are the same
+        # either way.
+        if pair_scale_bits is not None:
+            scale_rows = act_scale_slab_rows(ragged_stride)
+            scale_slab = lax.bitcast_convert_type(
+                merged_scale_bits
+                if merged_scale_bits is not None
+                else (
+                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    .at[slab_row]
+                    .add(pair_scale_bits, mode="drop")
+                ),
+                jnp.float32,
+            ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+        else:
+            scale_slab = None
+        return token_gather, scale_slab, q_g
+
     def compute_local(
         q_g,
         exchange,
@@ -1102,6 +1190,33 @@ def fused_ep_moe_v2(
                 updated_load,
                 pair_table=plan.pair_table if fits_combine else None,
             )
+        if use_chunked_plan:
+            plan = chunked_routing_plan(exchange, rank_l, plan_shape)
+            token_gather, scale_slab, q_g = slab_tables(
+                plan.slab_row, plan.pair_scale_bits, q_g
+            )
+            return finish(
+                q_g,
+                (plan.packed,),
+                token_gather,
+                scale_slab,
+                None,
+                None,
+                None,
+                plan.count_lanes,
+                plan.pos,
+                plan.mirror_pos,
+                topk_weights,
+                row_routes,
+                rank_l,
+                w1_l,
+                w2_l,
+                w1s_l,
+                w2s_l,
+                bias_it,
+                out_dtype,
+                updated_load,
+            )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
@@ -1137,77 +1252,13 @@ def fused_ep_moe_v2(
         # the other shards are dropped where they are computed rather than
         # built into a replicated slab and sliced away afterwards.
         slab_row = local_slab_rows(routing, me, shard_stride=ragged_stride)
-        # The two slab scatters and the activation all-gather are offloaded to
-        # the SAME SparseCore. Ordering the scatters behind the collective
-        # enqueues it 129 us earlier and costs them the cover they had; that
-        # trade measures +2.80% at 2048 local tokens and negative at every
-        # smaller shape, so it is taken only where the routing plan in front
-        # of the collective is longer than the scatters behind it. Same bits
-        # either way; only the queue moves.
-        # The ragged gather runs on the other SparseCore, so its scatters
-        # do not queue behind it.
-        if not use_split_sc and not ragged_dispatch and t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-        merged_scale_bits = None
-        if use_split_sc:
-            from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
-
-            token_gather, merged_scale_bits = scatter_pair(
-                slab_row,
-                jnp.repeat(cast(jax.Array, scale_bits_g), topk),
-                ragged_stride,
-                act_scale_slab_rows(ragged_stride) * HIDDEN_LANE_BLOCK,
-                topk,
-            )
-        else:
-            token_gather = shard_token_gather(
-                routing, me, shard_stride=ragged_stride, rows=slab_row
-            )
-        if gather_positions is not None:
-            # The rows were gathered in another order than the mesh's, so
-            # token t -- row t % t_local of shard t // t_local -- sits in the
-            # block of that shard's gather position. Only this index into
-            # q_g moves; the plan, the pushes and the combine stay in mesh
-            # order.
-            src = token_gather // t_local
-            token_gather = jnp.asarray(gather_positions, jnp.int32)[src] * t_local + (
-                token_gather - src * t_local
-            )
-        # The kernel DMA-aligns each logical expert window down by as much as
-        # 127 int32 rows and always copies a full fixed window. Pad after the
-        # scatter (rather than enlarging its destination) so the off-shard
-        # sentinel remains out of range and cannot write a live padding row.
-        token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
-        # The activation row scale, scattered onto the slab row each routed
-        # pair computes on. It exists only where the rows were quantized.
-        #
-        # The slab is built flat and handed over in the dense lane-block
-        # view, which is the same bytes in the same order and so costs
-        # nothing. A column would cost a copy of the whole slab: [rows, 1]
-        # is padded out to a full lane block on the way to the kernel, and
-        # that copy is the largest single piece of glue above a thousand
-        # rows. The kernel rebuilds the column a tile at a time instead.
-        #
-        # The scatter runs the length of the view rather than of the slab.
-        # Those extra elements are past the slab's last row, so a pair the
-        # rebase sent past the end lands on one of them instead of being
-        # dropped; nothing reads them, and the slab's own rows are the same
-        # either way.
-        if form.quantized_activations:
-            scale_bits = jnp.repeat(cast(jax.Array, scale_bits_g), topk)
-            scale_rows = act_scale_slab_rows(ragged_stride)
-            scale_slab = lax.bitcast_convert_type(
-                merged_scale_bits
-                if merged_scale_bits is not None
-                else (
-                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-                    .at[slab_row]
-                    .add(scale_bits, mode="drop")
-                ),
-                jnp.float32,
-            ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
-        else:
-            scale_slab = None
+        token_gather, scale_slab, q_g = slab_tables(
+            slab_row,
+            None
+            if scale_bits_g is None
+            else jnp.repeat(cast(jax.Array, scale_bits_g), topk),
+            q_g,
+        )
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
         # The empty experts drop out of the visit list, so an empty
         # expert's weight slab never streams. How MANY are visited is a
@@ -1473,6 +1524,7 @@ def fused_ep_moe_v2(
         token_layout,
         bool(sharded_plan),
         use_plan_kernel,
+        use_chunked_plan,
         gather_topology,
         x.dtype,
         w1.dtype,

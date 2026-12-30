@@ -42,7 +42,12 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     token_gather_window_rows,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
+    PACKED_BASE_LANE,
+    PACKED_ROWS_LANE,
+    PACKED_VISIT_LANE,
     PlanShape,
+    chunked_plan_fits,
+    chunked_routing_plan,
     plan_kernel_fits,
     routing_plan,
 )
@@ -64,6 +69,14 @@ def _routing(kind, t_local, topk, e_total, seed):
                 hot if rng.random() < 0.7 else rng.choice(e_total, topk, replace=False)
                 for _ in range(T)
             ]
+        )
+    elif kind == "one_shard":
+        # A mixed step: one shard holds a prefill chunk, the others padding
+        # rows that route nowhere, and the chunk's own tail is padding too.
+        ids = np.full((T, topk), e_total)
+        live = t_local - t_local // 16
+        ids[:live] = np.stack(
+            [rng.choice(e_total, topk, replace=False) for _ in range(live)]
         )
     else:
         ids = np.stack([rng.choice(e_total, topk, replace=False) for _ in range(T)])
@@ -114,6 +127,7 @@ def _xla_plan(exchange, me, ids, layout, t_local, topk, e_total, block, stride):
     visit, _ = expert_visit_list(expert_rows, e_total // EP)
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_total, ep=EP)
     return dict(
+        slab_row=slab_row,
         kernel_tables=(*block_tables[:3], block_tables[5], row_tables[0]),
         token_gather=token_gather,
         scale_slab=scale_slab,
@@ -126,31 +140,32 @@ def _xla_plan(exchange, me, ids, layout, t_local, topk, e_total, block, stride):
     )
 
 
-@pytest.mark.parametrize("kind", ["uniform", "skewed", "nowhere"])
-@pytest.mark.parametrize(
-    "t_local,topk,e_total",
-    [(8, 6, 384), (16, 6, 384), (32, 6, 384), (40, 6, 384), (16, 3, 128)],
-)
-def test_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
+def _plan_shape(t_local, topk, e_total):
     T = EP * t_local
-    block = routing_block(t_local, topk)
-    stride = ragged_stride_bound(T, topk, e_total, TILE_M)
     layout = layer._exchange_layout(t_local, topk, e_total, True)
-    shape = PlanShape(
+    return PlanShape(
         ep=EP,
         e_total=e_total,
         topk=topk,
         t_local=t_local,
-        block=block,
+        block=routing_block(t_local, topk),
         tile_m=TILE_M,
-        shard_stride=stride,
+        shard_stride=ragged_stride_bound(T, topk, e_total, TILE_M),
         scale_at=layout[0],
         count_at=layout[1],
         width=layout[2],
     )
-    assert plan_kernel_fits(shape)
 
-    ids = _routing(kind, t_local, topk, e_total, seed=t_local * 31 + topk)
+
+def _exchange(ids, shape):
+    t_local, topk, e_total, block = (
+        shape.t_local,
+        shape.topk,
+        shape.e_total,
+        shape.block,
+    )
+    T = EP * t_local
+    layout = (shape.scale_at, shape.count_at, shape.width)
     rng = np.random.default_rng(7)
     scales = rng.uniform(0.01, 4.0, size=T).astype(np.float32)
     rows = []
@@ -165,7 +180,21 @@ def test_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
         rows.append(
             layer._pack_routing_exchange(local.reshape(-1), bits, hist.sum(0), layout)
         )
-    exchange = jnp.stack(rows)
+    return jnp.stack(rows)
+
+
+@pytest.mark.parametrize("kind", ["uniform", "skewed", "nowhere"])
+@pytest.mark.parametrize(
+    "t_local,topk,e_total",
+    [(8, 6, 384), (16, 6, 384), (32, 6, 384), (40, 6, 384), (16, 3, 128)],
+)
+def test_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
+    shape = _plan_shape(t_local, topk, e_total)
+    assert plan_kernel_fits(shape)
+    block, stride = shape.block, shape.shard_stride
+    layout = (shape.scale_at, shape.count_at, shape.width)
+    ids = _routing(kind, t_local, topk, e_total, seed=t_local * 31 + topk)
+    exchange = _exchange(ids, shape)
 
     for me in range(EP):
         want = _xla_plan(
@@ -189,3 +218,45 @@ def test_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
             ],
             want["scale_slab"][:stride],
         )
+
+
+@pytest.mark.parametrize("kind", ["one_shard", "uniform", "skewed", "nowhere"])
+@pytest.mark.parametrize(
+    "t_local,topk,e_total",
+    [(2048, 6, 384), (1024, 6, 384), (256, 6, 384), (192, 4, 256)],
+)
+def test_chunked_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
+    shape = _plan_shape(t_local, topk, e_total)
+    assert chunked_plan_fits(shape) and not plan_kernel_fits(shape)
+    block, stride = shape.block, shape.shard_stride
+    layout = (shape.scale_at, shape.count_at, shape.width)
+    ids = _routing(kind, t_local, topk, e_total, seed=t_local * 31 + topk)
+    exchange = _exchange(ids, shape)
+
+    for me in range(EP):
+        want = _xla_plan(
+            exchange, me, ids, layout, t_local, topk, e_total, block, stride
+        )
+        got = chunked_routing_plan(
+            exchange, jnp.full((1, 1), me, jnp.int32), shape, interpret=True
+        )
+        packed = np.asarray(got.packed)
+        for k, w in enumerate(want["kernel_tables"]):
+            np.testing.assert_array_equal(
+                packed[:, k * EP : (k + 1) * EP], w, err_msg=f"shard {me} table {k}"
+            )
+        np.testing.assert_array_equal(packed[:, PACKED_ROWS_LANE], want["expert_rows"])
+        np.testing.assert_array_equal(packed[:, PACKED_BASE_LANE], want["slab_base"])
+        np.testing.assert_array_equal(packed[:, PACKED_VISIT_LANE], want["visit"])
+        np.testing.assert_array_equal(got.count_lanes[:, :EP], want["counts"])
+        np.testing.assert_array_equal(got.pos, want["pos"], err_msg=f"shard {me}")
+        np.testing.assert_array_equal(got.mirror_pos, want["mirror_pos"])
+        np.testing.assert_array_equal(
+            got.slab_row, want["slab_row"], err_msg=f"shard {me}"
+        )
+        scale_slab = (
+            jnp.zeros_like(want["scale_slab"])
+            .at[got.slab_row]
+            .add(got.pair_scale_bits, mode="drop")
+        )
+        np.testing.assert_array_equal(scale_slab, want["scale_slab"])
