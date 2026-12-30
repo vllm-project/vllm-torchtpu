@@ -145,8 +145,10 @@ def test_selection_bitmap_matches_reference(topk_width):
     np.testing.assert_array_equal(bitmap, want.astype(np.int32))
 
 
-def test_selection_bitmap_pooled_rows():
-    """Rows of 4-token pools (the indexer's layout), truncated pools and holes."""
+@pytest.mark.parametrize("extra_rows", [28, 200])
+def test_selection_bitmap_pooled_rows(extra_rows):
+    """Rows of 4-token pools (the indexer's layout), truncated pools and holes;
+    with 200 extra rows the output rows past the top-k are zero-filled."""
     if jax.devices()[0].platform != "tpu":
         pytest.skip("SparseCore kernel requires a TPU")
     rng = np.random.default_rng(6)
@@ -160,7 +162,7 @@ def test_selection_bitmap_pooled_rows():
         holes = rng.choice(TOPK, int(rng.integers(0, 8)), replace=False)
         topk[r, holes] = -1
     bitmap = np.asarray(
-        causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + 28)
+        causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + extra_rows)
     )
     want = np.zeros((bitmap.shape[0], width // 8), np.int64)
     for r in range(rows):

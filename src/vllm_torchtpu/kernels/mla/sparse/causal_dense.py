@@ -338,22 +338,26 @@ def causal_dense_nope_attention(
 
 
 def _selection_bitmap_kernel(
-    topk_hbm_ref,  # i32[padded_tokens, topk]
+    topk_hbm_ref,  # i32[num_tokens, topk]
     out_hbm_ref,  # i32[padded_tokens, words]
     *,
     core_axis_name: str,
     subcore_axis_name: str,
     lanes: int,
 ):
-    """One bitmap row per pipeline step, rows striped across subcores."""
+    """One bitmap row per pipeline step, rows striped across subcores; rows
+    past the top-k (both counts multiples of the subcores) are zero-filled."""
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     num_owners = lax.psum(1, (core_axis_name, subcore_axis_name))
     num_rows, topk = topk_hbm_ref.shape
     words = out_hbm_ref.shape[1]
 
-    def body(idx_ref, out_ref):
+    def zero_row(out_ref):
         for c in range(words // lanes):
             out_ref[0, pl.ds(c * lanes, lanes)] = jnp.zeros((lanes,), jnp.int32)
+
+    def body(idx_ref, out_ref):
+        zero_row(out_ref)
 
         zero = jnp.zeros((lanes,), jnp.int32)
         group_start = lax.iota(jnp.int32, lanes) * BITMAP_GROUP
@@ -398,6 +402,17 @@ def _selection_bitmap_kernel(
         out_specs=pl.BlockSpec((1, words), lambda r: (r * num_owners + owner, 0)),
     )(topk_hbm_ref, out_hbm_ref)
 
+    zero_rows = out_hbm_ref.shape[0] - num_rows
+    if zero_rows:  # an empty grid does not lower
+        pltpu.emit_pipeline(
+            zero_row,
+            grid=(zero_rows // num_owners,),
+            in_specs=[],
+            out_specs=pl.BlockSpec(
+                (1, words), lambda r: (num_rows + r * num_owners + owner, 0)
+            ),
+        )(out_hbm_ref)
+
 
 @functools.partial(jax.jit, static_argnames=("width", "num_rows"))
 def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.Array:
@@ -420,9 +435,12 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
         )
     num_owners = sc_info.num_cores * sc_info.num_subcores
     padded = -(-max(num_rows, num_tokens) // num_owners) * num_owners
-    topk_indices = jnp.pad(
-        topk_indices, ((0, padded - num_tokens), (0, 0)), constant_values=-1
-    )
+    if num_tokens % num_owners:
+        # The kernel stripes whole rows over the subcores.
+        aligned = -(-num_tokens // num_owners) * num_owners
+        topk_indices = jnp.pad(
+            topk_indices, ((0, aligned - num_tokens), (0, 0)), constant_values=-1
+        )
     mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
         num_subcores=sc_info.num_subcores,
