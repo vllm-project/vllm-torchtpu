@@ -159,7 +159,11 @@ def _pallas_rpa_kernel_dcp(
             if kv_layout == _batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
             else kv_cache.shape[1]
         )
-        total_q_tokens, num_q_heads, head_dim = query.shape
+        if query.ndim == 4:
+            dcp_sz, total_q_tokens, h_loc, head_dim = query.shape
+            num_q_heads = dcp_sz * h_loc
+        else:
+            total_q_tokens, num_q_heads, head_dim = query.shape
         model_cfgs = _batched_rpa_configs.ModelConfigs(
             num_q_heads=num_q_heads,
             num_kv_heads=key.shape[1],
@@ -269,10 +273,15 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
 
 
 def _fake_dcp_fp8q(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
-    out = torch.empty(query.shape, dtype=torch.bfloat16, device=query.device)
-    lse = torch.empty(
-        query.shape[0], query.shape[1], dtype=torch.bfloat16, device=query.device
-    )
+    if query.ndim == 4:
+        dcp_sz, m_tok, h_loc, d_head = query.shape
+        out_shape = (m_tok, dcp_sz * h_loc, d_head)
+        lse_shape = (m_tok, dcp_sz * h_loc)
+    else:
+        out_shape = query.shape
+        lse_shape = (query.shape[0], query.shape[1])
+    out = torch.empty(out_shape, dtype=torch.bfloat16, device=query.device)
+    lse = torch.empty(lse_shape, dtype=torch.bfloat16, device=query.device)
     return torch.empty_like(kv_cache), out, lse
 
 

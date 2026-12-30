@@ -576,3 +576,17 @@ def test_dcp_new_decode_window_flag_and_registry_isolation(
         cfg.additional_config = {BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY: bad}
         with pytest.raises(ValueError, match=BATCHED_RPA_DCP_NEW_DECODE_WINDOW_KEY):
             _impl()
+
+
+def test_fake_dcp_fp8q_supports_3d_and_4d_queries():
+    kv_cache = torch.empty((2, 4, 8), dtype=torch.bfloat16)
+    for query in (
+        torch.empty((4, 4, 16), dtype=torch.uint8),
+        torch.empty((2, 4, 2, 16), dtype=torch.uint8),
+    ):
+        new_kv, out, lse = cp_attention._fake_dcp_fp8q(kv_cache, query)
+        assert new_kv.shape == kv_cache.shape
+        assert out.shape == (4, 4, 16)
+        assert lse.shape == (4, 4)
+        assert out.dtype == torch.bfloat16
+        assert lse.dtype == torch.bfloat16
