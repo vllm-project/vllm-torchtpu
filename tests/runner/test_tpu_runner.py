@@ -3312,6 +3312,7 @@ class TestUnifiedReadOffsetMigration:
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = block_size
         runner._mamba_ckpt_window = ckpt_window
+        runner._two_slot_ckpts = False
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
         for name in (
@@ -3658,6 +3659,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _has_mamba_state=False,
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
+        _two_slot_ckpts=False,
         _prefill_ckpt_units=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},
@@ -5719,9 +5721,56 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence(
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
     assert torch.equal(got[1:3], rows)
     assert not got[[0, *range(3, 8)]].any()
-    # Each output's row index, then the mask.
+    # Each output's row index, the padded host mask, then the merge's staged
+    # gather indices and reshaped mask.
     sources = [source for source, _ in runner._unfenced_h2d_sources]
-    assert len(sources) == outputs + 1 and sources[-1] is seen["mask"]
+    assert len(sources) == outputs + 3
+    assert sources[outputs] is seen["mask"]
+    assert sources[outputs + 1].shape == (8,)
+    assert sources[outputs + 1].dtype == torch.int64
+    assert sources[outputs + 1].is_contiguous()
+    assert sources[outputs + 2].shape == (8, 1)
+    assert sources[outputs + 2].dtype == torch.bool
+    assert sources[outputs + 2].is_contiguous()
+    assert torch.equal(sources[outputs + 2].reshape(-1), seen["mask"])
+
+
+def test_model_inputs_merge_uploads_are_staged_without_blocking(h2d_copies):
+    """On torch_tpu 0.2.1 and 0.3.0, blocking H2D copies drain all queued
+    device work. `_get_model_inputs` stages the merge's gather indices and host
+    mask through `stage_h2d_upload` with no blocking copy in
+    `multimodal_utils.py`."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner.device = torch.device("meta")
+    runner.max_num_tokens = 16
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        embeds = torch.empty(input_ids.shape[0], 4, device="meta")
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.empty(8, dtype=torch.int32, device="meta")
+    rows = torch.empty(2, 4, device="meta")
+
+    merge_copies = h2d_copies("vllm_torchtpu/layers/adapter/multimodal_utils.py")
+    runner._get_model_inputs(input_ids, ([rows], mask))
+    assert merge_copies.blocking == []
+    assert merge_copies.non_blocking == []
+
+    runner._unfenced_h2d_sources.clear()
+    runner_copies = h2d_copies("vllm_torchtpu/runner/tpu_runner.py")
+    runner._get_model_inputs(input_ids, ([rows], mask))
+    assert runner_copies.blocking == []
+    assert runner_copies.non_blocking == []
+    assert runner_copies.staged == [(8,), (8, 1)]
 
 
 @pytest.mark.parametrize("outputs", [0, 1, 2])
@@ -6231,6 +6280,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         drafter=drafter,
         _async_drafter=drafter,
         _pp_is_last=True,
+        _two_slot_ckpts=False,
         _is_async_drafter=is_async,
         _load_async_drafter=lambda: events.append("draft"),
         _relayout_tables=lambda draft_model: None,
