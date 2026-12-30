@@ -198,6 +198,8 @@ def _vllm_config_for_checks(
     use_sequence_parallel_moe: bool = False,
     prefill_context_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
+    kv_connector: str | None = None,
+    kv_offloading_size: float | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -211,7 +213,9 @@ def _vllm_config_for_checks(
             max_model_len=max_model_len,
             is_hybrid=True,
         ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_offloading_size=kv_offloading_size
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             enable_eplb=False,
@@ -227,7 +231,11 @@ def _vllm_config_for_checks(
         ),
         speculative_config=speculative_config,
         additional_config={},
-        kv_transfer_config=kv_transfer_config,
+        kv_transfer_config=(
+            kv_transfer_config
+            if kv_transfer_config is not None or kv_connector is None
+            else SimpleNamespace(kv_connector=kv_connector)
+        ),
     )
 
 
@@ -649,6 +657,61 @@ def test_config_reports_the_method_before_the_block_major_pool(
         speculative_config=speculative_config,
     )
     with pytest.raises(NotImplementedError, match="method='mtp'"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+# 2048 keys plus up to three tokens in the unfinished block still fit.
+_DENSE_LEN = 2051
+_SPARSE_LEN = 2052
+
+
+def test_config_accepts_sparse_qsa_attention_only_without_the_unified_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-hybrid sparse QSA still runs without the unified KV pool."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
+    )
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA, layer_types=["full_attention", "full_attention"]),
+        max_model_len=_SPARSE_LEN,
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("config_overrides", "max_model_len", "rejected"),
+    [
+        ({"kv_connector": "TPUConnector"}, _SPARSE_LEN, True),
+        ({"kv_connector": "TPURaidenOffloadingConnector"}, _SPARSE_LEN, True),
+        ({"kv_offloading_size": 1.0}, _SPARSE_LEN, True),
+        # DecodeBench serves synthetic KV, so its outputs are not meaningful.
+        ({"kv_connector": "DecodeBenchConnector"}, _SPARSE_LEN, False),
+        ({"kv_connector": "TPUConnector"}, _DENSE_LEN, False),
+        ({"kv_offloading_size": 1.0}, _DENSE_LEN, False),
+    ],
+    ids=[
+        "sparse_transfer",
+        "sparse_offload",
+        "sparse_offloading_size",
+        "sparse_decode_bench",
+        "dense_transfer",
+        "dense_offloading_size",
+    ],
+)
+def test_config_rejects_kv_connectors_with_sparse_qsa(
+    config_overrides: dict[str, object],
+    max_model_len: int,
+    rejected: bool,
+) -> None:
+    """A connector moves KV blocks but would leave their index keys behind."""
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA), max_model_len=max_model_len, **config_overrides
+    )
+    if not rejected:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+        return
+    with pytest.raises(NotImplementedError, match="KV transfer and offload"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
