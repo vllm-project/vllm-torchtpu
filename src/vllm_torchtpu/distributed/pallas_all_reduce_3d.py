@@ -43,7 +43,7 @@ from vllm_torchtpu.distributed.pallas_reduce_scatter_3d import (
 )
 from vllm_torchtpu.math_utils import largest_divisor
 
-_COLLECTIVE_ID = 23
+_COLLECTIVE_ID = 24
 _VMEM_LIMIT_BYTES = 96 * 1024 * 1024
 SUPPORTED_PALLAS_AR3D_SIZES = (8, 16, 32)
 _AR_OP_CACHE: dict[tuple[Any, str], Any] = {}

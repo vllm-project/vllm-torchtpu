@@ -184,6 +184,18 @@ def test_build_pallas_3d_all_reduce_op_contract(
     assert fake_out.dtype == torch.bfloat16
 
 
+def test_pallas_3d_all_reduce_collective_id_no_collision() -> None:
+    ag_ids = {
+        pag._COLLECTIVE_ID,
+        pag._COLLECTIVE_ID_BF16,
+        pag._COLLECTIVE_ID_DC_S8,
+        pag._COLLECTIVE_ID_DC_BF16,
+    }
+    rs_ids = {prs._COLLECTIVE_ID}
+    assert par._COLLECTIVE_ID == 24
+    assert par._COLLECTIVE_ID not in ag_ids | rs_ids
+
+
 def test_set_pallas_3d_ar_op_rejects_collapsed_range() -> None:
     try:
         with pytest.raises(ValueError, match="TPU_PALLAS_3D_AR_MIN_TOKENS"):
