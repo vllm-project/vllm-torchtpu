@@ -456,28 +456,48 @@ def test_a_worker_reads_a_hosts_address_from_the_rendezvous():
 
 
 def test_hosts_that_cut_the_pipeline_differently_stop_at_the_rendezvous(monkeypatch):
-    stored = {
-        "test_ip_0": b"10.0.0.1",
-        "test_sb_host_0": b"10.0.0.1",
-        "test_slices_0": b"4,4",
-        "test_xprof_session_id": b"99",
-    }
+    stored: dict[str, bytes] = {}
     store = Mock()
     store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
     store.get.side_effect = stored.__getitem__
+
+    def _wait_strict(keys, _timeout):
+        missing = [k for k in keys if k not in stored]
+        if missing:
+            raise AssertionError(f"store.wait on unset keys: {missing}")
+
+    store.wait.side_effect = _wait_strict
     monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
-    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.2")
-    # Host 1 was launched without pp_slices.
+    monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+    monkeypatch.delenv(mp._DONE_SENTINEL, raising=False)
+    monkeypatch.setattr(mp, "resolve_local_slicebuilder_host", lambda ip: ip)
+    monkeypatch.setattr(mp, "validate_slicebuilder_hosts", lambda _ips, hosts: hosts)
+
+    # Host 0 runs with pp_slices=(4, 4); host 1 omits pp_slices (layout=None).
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.1")
+    stored["tpu_mp_nnodes_ip_1"] = b"10.0.0.2"
+    stored["tpu_mp_nnodes_sb_host_1"] = b"10.0.0.2"
+    stored["tpu_mp_nnodes_slices_1"] = b""
+    stored["tpu_mp_nnodes_preset_sb_1"] = b""
     with pytest.raises(ValueError, match=r"node 0: \[4,4\], node 1: one slice"):
-        mp._rendezvous_hosts(
-            num_peers=2,
-            peer_index=1,
-            master_addr="10.0.0.1",
-            port=9001,
-            key_prefix="test",
-            slices=[],
+        mp.prepare_mp_multihost_env(
+            _sliced_config(0, 2, 4, pp=8), _layout((4, 4), 2, 4)
         )
-    assert stored["test_slices_1"] == b""
+    assert stored["tpu_mp_nnodes_slices_0"] == b"4,4"
+    assert stored["tpu_mp_nnodes_preset_sb_0"] == b""
+
+    # Host 1 now runs with layout=None against the keys host 0 actually wrote
+    # (no manual seeding of preset_sb_0): both peers wait on the same keys and
+    # hit the _check_slices mismatch instead of timing out in store.wait.
+    stored.pop("tpu_mp_nnodes_ip_1")
+    stored.pop("tpu_mp_nnodes_sb_host_1")
+    stored.pop("tpu_mp_nnodes_slices_1")
+    stored.pop("tpu_mp_nnodes_preset_sb_1")
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.2")
+    with pytest.raises(ValueError, match=r"node 1: .*\[4,4\], node 1: one slice"):
+        mp.prepare_mp_multihost_env(_sliced_config(1, 2, 4, pp=8), None)
+    assert stored["tpu_mp_nnodes_slices_1"] == b""
+    assert stored["tpu_mp_nnodes_preset_sb_1"] == b""
 
 
 def _sliced_config(rank, nnodes, local_world_size, pp):
@@ -521,7 +541,7 @@ def test_a_slice_of_two_hosts_describes_its_own_hosts(bootstrap, rank):
         port=9001,
         key_prefix="tpu_mp_nnodes",
         slices=[4, 4],
-        preset_sb=None,
+        preset_sb="",
     )
     first = rank // 2 * 2
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
@@ -717,7 +737,7 @@ def test_sliced_pipeline_overrides_preset_slicebuilder_addresses(
         port=9001,
         key_prefix="tpu_mp_nnodes",
         slices=[2, 1],
-        preset_sb=None,
+        preset_sb="",
     )
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
         f"sb-{host}:{8070 + port}" for host in (0, 1) for port in range(4)
@@ -862,3 +882,46 @@ def test_mp_preset_ipv6_skips_hostname_resolution_and_dns_validation(monkeypatch
     assert stored[f"{key_prefix}_preset_sb_0"] == preset.encode()
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == preset
     topology.assert_called_once_with(2)
+
+
+def test_rendezvous_empty_preset_sb_waits_and_validates_sb_hosts(monkeypatch):
+    stored = {
+        "test_ip_1": b"2001:db8::2",
+        "test_sb_host_1": b"pod-1.svc",
+        "test_preset_sb_1": b"",
+    }
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "2001:db8::1")
+    monkeypatch.setattr(mp.time, "time_ns", lambda: 12345)
+    resolve = Mock(return_value="pod-0.svc")
+    validate = Mock(side_effect=lambda _ips, hosts: hosts)
+    monkeypatch.setattr(mp, "resolve_local_slicebuilder_host", resolve)
+    monkeypatch.setattr(mp, "validate_slicebuilder_hosts", validate)
+
+    host_ips, sb_hosts, session = mp._rendezvous_hosts(
+        num_peers=2,
+        peer_index=0,
+        master_addr="2001:db8::1",
+        port=9001,
+        key_prefix="test",
+        preset_sb="",
+    )
+    assert host_ips == ["2001:db8::1", "2001:db8::2"]
+    assert sb_hosts == ["pod-0.svc", "pod-1.svc"]
+    assert session == "12345"
+    resolve.assert_called_once_with("2001:db8::1")
+    validate.assert_called_once_with(
+        ["2001:db8::1", "2001:db8::2"], ["pod-0.svc", "pod-1.svc"]
+    )
+    assert store.set.call_args_list == [
+        call("test_ip_0", "2001:db8::1"),
+        call("test_sb_host_0", "pod-0.svc"),
+        call("test_preset_sb_0", ""),
+        call("test_xprof_session_id", "12345"),
+    ]
+    wait_keys = store.wait.call_args.args[0]
+    assert "test_preset_sb_0" in wait_keys
+    assert "test_preset_sb_1" in wait_keys

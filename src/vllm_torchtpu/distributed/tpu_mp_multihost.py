@@ -424,8 +424,10 @@ def prepare_mp_multihost_env(
     )
 
     # Preserve a pre-set non-empty TORCH_TPU_SLICEBUILDER_ADDRESSES (e.g.
-    # launcher-assigned per-worker ports) on single-slice runs only.
-    preset_sb = _read_preset_sb() if layout is None else None
+    # launcher-assigned per-worker ports) on single-slice runs only. Always
+    # publish "" when layout is set so mismatched pp_slices peers wait on the
+    # same preset_sb keys and stop at _check_slices instead of timing out.
+    preset_sb = _read_preset_sb() if layout is None else ""
     host_ips, sb_hosts, xprof_session_id = _rendezvous_hosts(
         num_peers=nnodes,
         peer_index=node_rank,
