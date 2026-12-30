@@ -92,6 +92,24 @@ def _factored_diagonal(cfg: config.GDNConfig, block_size: int) -> bool:
     return -cfg.gate_lower_bound * ((block_size + 1) // 2) <= _MAX_DIAG_EXPONENT
 
 
+def _forward_substitute(L: jax.Array, rhs: jax.Array) -> jax.Array:
+    """Solve (I + StrictTril(L)) x = rhs for L [H, B, B], rhs [H, B, C].
+
+    Row by row with the heads on sublanes: x[i] = rhs[i] - sum_{j<i} L[i, j]
+    x[j], where each L[:, i, j] is one lane broadcast shared by all heads.
+    Only the strict lower triangle of L is read.
+    """
+    L_by_pair = jnp.transpose(L, (1, 2, 0))  # [i, j, H]
+    rhs_by_row = jnp.swapaxes(rhs, 0, 1)  # [B, H, C]
+    rows = []
+    for i in range(rhs.shape[1]):
+        x_i = rhs_by_row[i]
+        for j in range(i):
+            x_i = x_i - L_by_pair[i, j][:, None] * rows[j]
+        rows.append(x_i)
+    return jnp.swapaxes(jnp.stack(rows), 0, 1)
+
+
 def chunked_kda_per_seq(
     q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
     k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
@@ -271,35 +289,29 @@ def chunked_kda_per_seq(
             )
             target_rhs = target_rhs - prev_contribution
 
-        # Local row-by-row forward substitution within the diagonal sub-block
-        x_local_rows = []
-        for i in range(block_size):
-            rhs_row = target_rhs[:, i, :]
-            if i == 0:
-                x_row = rhs_row
-            else:
-                if factored_diag:
-                    L_row_i = diag_L[:, i, :i]  # [H, i]
-                else:
-                    # Pairwise channel decay against strictly preceding
-                    # tokens in this sub-block.
-                    delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
-                    k_decayed_prev = k_row[:, :i, :] * jnp.exp(
-                        jnp.minimum(delta_g_i, 0.0)
-                    )
+        if factored_diag:
+            t_inv_row_strips.append(_forward_substitute(diag_L, target_rhs))
+            continue
 
-                    # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
-                    L_row_i = jnp.sum(
-                        (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
-                        * k_decayed_prev,
-                        axis=-1,
-                    )  # [H, i]
+        # Unbounded gate: row-by-row forward substitution, building each L
+        # row from pairwise channel decays against the preceding tokens.
+        x_local_rows = [target_rhs[:, 0, :]]
+        for i in range(1, block_size):
+            delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
+            k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
 
-                # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
-                solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
-                x_row = rhs_row - jnp.sum(L_row_i[..., None] * solved_so_far, axis=1)
+            # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
+            L_row_i = jnp.sum(
+                (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :]) * k_decayed_prev,
+                axis=-1,
+            )  # [H, i]
 
-            x_local_rows.append(x_row)
+            # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
+            solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
+            x_local_rows.append(
+                target_rhs[:, i, :]
+                - jnp.sum(L_row_i[..., None] * solved_so_far, axis=1)
+            )
 
         t_inv_row_strips.append(jnp.stack(x_local_rows, axis=1))
 
