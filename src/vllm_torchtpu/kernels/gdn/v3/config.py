@@ -82,6 +82,12 @@ class GDNConfig:
     window_size: int = 1
     # Indicate the use of unified pool.
     is_shared: bool = False
+    # KDA only. Every kernel path keeps the recurrent state as
+    # [n_v, d_v, d_k], the transpose of the usual [n_v, d_k, d_v], in HBM and
+    # in VMEM. The per-channel decay and the key then scale state rows, which
+    # takes sublane broadcasts instead of lane broadcasts
+    # (`compute_kda.recurrent_kda_decode`).
+    transposed_state: bool = False
 
     @property
     def conv_hbm_offset(self) -> int:

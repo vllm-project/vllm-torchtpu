@@ -98,7 +98,9 @@ def glm53_kda_state_shape(
     The conv state is declared in the fused kernel's ``(taps, 1, dim)`` slot
     layout, as Kimi-K3 declares it, so the dispatched op reads the per-layer
     cache in place. The recurrent state is ``(heads, d_k, d_v)``, which is also
-    what the pooled op's SSM region holds. The model's
+    what the pooled op's SSM region holds, except that the dsa split pool
+    stores each state transposed, ``(heads, d_v, d_k)`` (d_k == d_v, so the
+    bytes have the same size; see ``kda_attention_op._pooled_kda_core``). The model's
     ``get_mamba_state_shape_from_config`` must return the same value: the
     platform sizes the unified pool from it, and vLLM allocates from the layer.
     """

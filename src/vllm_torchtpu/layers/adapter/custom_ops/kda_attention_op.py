@@ -159,6 +159,7 @@ def _build_fused_core(
     beta_scale: float = 1.0,
     paged_state_shape: tuple[int, int, int] | None = None,
     paged_state_dtypes: tuple[jnp.dtype, jnp.dtype] | None = None,
+    transposed_state: bool = False,
 ):
     """The same op, on the fused conv1d + GDN v3 kernel.
 
@@ -175,6 +176,9 @@ def _build_fused_core(
     `paged_state_dtypes` (conv, recurrent), the two state operands are uint32
     pool pages holding each state from row 0, which the kernel reads and
     writes in place through `state_indices`.
+
+    With `transposed_state` each recurrent state is stored [H, V, D]
+    (`gdn_wrapper.fused_conv1d_gdn`'s `transposed_recurrent_state`).
     """
 
     def fused_core(
@@ -267,6 +271,7 @@ def _build_fused_core(
                 attention_mode=gdn_config.AttentionMode.KDA,
                 gate_lower_bound=lower_bound,
                 beta_scale=beta_scale,
+                transposed_recurrent_state=transposed_state,
                 num_spec_tokens=num_spec_tokens,
                 batched_only=batched_only,
                 prefill_only=prefill_only,
@@ -426,8 +431,10 @@ def _pooled_kda_core(
     With `conv_pool` (the GLM-5.3 dsa pool), the SSM state is read from rows
     `[0, ssm_tokens)` of `pool` and the conv state from rows
     `[0, ceil(conv_bytes / row_bytes))` of `conv_pool`; both are indexed by
-    manager block, one pool page per block. Returns `(output, pool)`, or
-    `(output, pool, conv_pool)` when `conv_pool` is given.
+    manager block, one pool page per block. That pool stores each SSM state
+    transposed, [H, V, D], the layout the single-token decode kernel updates
+    fastest. Returns `(output, pool)`, or `(output, pool, conv_pool)` when
+    `conv_pool` is given.
     """
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
@@ -549,6 +556,7 @@ def _pooled_kda_core(
             eps,
             paged_state_shape=(num_heads, head_dim, head_dim),
             paged_state_dtypes=(conv_dtype, ssm_dtype),
+            transposed_state=True,
         )
         output, new_conv_pool, new_pool = fused_core(
             mixed_qkv,
@@ -632,7 +640,9 @@ def _pooled_kda_core(
     # and zero-length sequences are safe under identity indices because the
     # kernel gates their state DMAs to zero size rather than redirecting them
     # to the null slot.
-    fused_core = _build_fused_core(lower_bound, eps, num_spec_tokens)
+    fused_core = _build_fused_core(
+        lower_bound, eps, num_spec_tokens, transposed_state=conv_pool is not None
+    )
     output, new_conv_buf, new_ssm_buf = fused_core(
         mixed_qkv,
         raw_gate,

@@ -668,6 +668,74 @@ class KdaAttentionV3Test(parameterized.TestCase):
                 err_msg=f"recurrent checkpoint mismatch at slot {slot}",
             )
 
+    @parameterized.named_parameters(
+        # 28 one-token decodes and a 4-token chunk: the decode ring kernel
+        # with its PER_SEQ phase.
+        dict(testcase_name="decode_ring", q_lens=[1] * 28 + [4], spec=0),
+        # More tokens than requests: the pipelined BATCHED and chunked
+        # PER_SEQ kernels.
+        dict(testcase_name="mixed", q_lens=[1] * 7 + [300], spec=0),
+        # Ragged verify windows: the recurrent scan with checkpoints.
+        dict(testcase_name="verify_window", q_lens=[1, 4, 2, 4, 3, 1, 4, 2], spec=3),
+    )
+    def test_transposed_state_is_bit_exact(self, q_lens, spec) -> None:
+        """A [H, V, D] state store gives the same bits as the [H, D, V] one."""
+        n_kq = n_v = 8
+        d_k = d_v = 128
+        kernel_size = 4
+        window = spec + 1
+        num_seqs = len(q_lens)
+        q_loc = jnp.array(np.concatenate([[0], np.cumsum(q_lens)]), dtype=jnp.int32)
+        num_decodes = num_seqs if spec else sum(q == 1 for q in q_lens)
+        distribution = jnp.array([num_decodes, num_decodes, num_seqs], jnp.int32)
+        state_indices = jnp.arange(num_seqs, dtype=jnp.int32) * window + 1
+        num_blocks = 1 + num_seqs * window
+        seq_lens = jnp.array([64 + q for q in q_lens], dtype=jnp.int32)
+        dim_size = 2 * n_kq * d_k + n_v * d_v
+        rngs = iter(jax.random.split(jax.random.key(5), 8))
+        num_tokens = sum(q_lens)
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_tokens, dim_size), jnp.bfloat16),
+            b=jax.random.normal(next(rngs), (num_tokens, n_v), jnp.bfloat16),
+            a=jax.random.normal(next(rngs), (num_tokens, n_v * d_k), jnp.bfloat16),
+            conv_weight=jax.random.normal(next(rngs), (dim_size, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n_v,)),
+            dt_bias=jax.random.normal(next(rngs), (n_v, d_k)),
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=distribution,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+            gate_lower_bound=-5.0,
+            num_spec_tokens=spec,
+        )
+        if spec:
+            kwargs["read_offsets"] = jnp.zeros((num_seqs,), jnp.int32)
+            kwargs["batched_only"] = True
+        conv = jax.random.normal(next(rngs), (num_blocks, kernel_size - 1, dim_size))
+        rec = 0.1 * jax.random.normal(next(rngs), (num_blocks, n_v, d_k, d_v))
+
+        # Each call donates its caches, so each gets its own copies.
+        (ref_conv, ref_rec), ref_out = wrapper.fused_conv1d_gdn(
+            states=(conv.copy(), rec.copy()), **kwargs
+        )
+        (new_conv, new_rec), out = wrapper.fused_conv1d_gdn(
+            states=(conv.copy(), jnp.swapaxes(rec, -1, -2)),
+            transposed_recurrent_state=True,
+            **kwargs,
+        )
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(ref_out))
+        np.testing.assert_array_equal(np.asarray(new_conv), np.asarray(ref_conv))
+        np.testing.assert_array_equal(
+            np.asarray(jnp.swapaxes(new_rec, -1, -2)), np.asarray(ref_rec)
+        )
+
     def test_kda_spec_decode_dynamic_tiling_head_splits(self) -> None:
         """Verify KDA speculative verify (W=4) with dynamic tiling."""
         d_k = d_v = 128

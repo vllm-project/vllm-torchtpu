@@ -32,10 +32,11 @@ HEADS, DIM, TAPS = 2, 16, 4
 ROW_WORDS = 128
 
 
-def _fake_fused_core(lower_bound, eps, num_spec_tokens=0):
+def _fake_fused_core(lower_bound, eps, num_spec_tokens=0, transposed_state=False):
     """Deterministic stand-in: reads every state slot it is handed and
-    rewrites it, so any gather/scatter mismatch shows up in outputs or state."""
-    del lower_bound, eps
+    rewrites it, so any gather/scatter mismatch shows up in outputs or state.
+    The state layout is the kernel's business: this stand-in ignores it."""
+    del lower_bound, eps, transposed_state
 
     def core(
         mixed_qkv,
@@ -303,6 +304,8 @@ def test_uint32_owners_go_to_the_kernel_in_place(monkeypatch):
     )
     assert seen["paged_state_shape"] == (heads, dim, dim)
     assert seen["paged_state_dtypes"] == (jnp.float32, jnp.float32)
+    # Both split-pool branches must agree on the stored SSM layout.
+    assert seen["transposed_state"] is True
     assert seen["conv"] is aux and seen["rec"] is main
     assert seen["state_indices"] is state
     assert out.shape == (tokens, heads, dim)
@@ -316,7 +319,7 @@ def test_uint32_owners_are_gathered_when_tokens_exceed_requests(monkeypatch):
 
     def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
         seen.update(paged)
-        return _fake_fused_core(lower_bound, eps, num_spec_tokens)
+        return _fake_fused_core(lower_bound, eps, num_spec_tokens, **paged)
 
     def gather(*args, **kwargs):
         seen["gathered"] = True
@@ -349,3 +352,4 @@ def test_uint32_owners_are_gathered_when_tokens_exceed_requests(monkeypatch):
         conv_pool=aux.astype(jnp.uint32),
     )
     assert seen.get("gathered") and "paged_state_shape" not in seen
+    assert seen["transposed_state"] is True

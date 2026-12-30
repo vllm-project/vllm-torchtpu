@@ -320,10 +320,12 @@ def chunked_kda_per_seq(
 
     q_gated = q * jnp.exp(g_cumsum)
     wq = jnp.concat([w, q_gated], axis=1)
+    # A transposed state is [n_v, d_v, d_k] (see `recurrent_kda_decode`).
+    transposed = cfg.transposed_state
     ws_and_out = jax.lax.dot_general(
         wq,
         state_prev,
-        (((2,), (1,)), ((0,), (0,))),
+        (((2,), (2 if transposed else 1,)), ((0,), (0,))),
         preferred_element_type=jnp.float32,
     )
     ws, out_updated = jnp.split(ws_and_out, 2, axis=1)
@@ -332,14 +334,14 @@ def chunked_kda_per_seq(
 
     g_last = g_cumsum[:, -1:, :]
     k_gating_last = k * jnp.exp(g_last - g_cumsum)
+    new_factors = (u_ws, k_gating_last) if transposed else (k_gating_last, u_ws)
     state_new = jax.lax.dot_general(
-        k_gating_last,
-        u_ws,
+        *new_factors,
         (((1,), (1,)), ((0,), (0,))),
         preferred_element_type=jnp.float32,
     )
-    state_updated = state_prev * jnp.exp(g_last.swapaxes(1, 2))
-    state = state_updated + state_new
+    decay_last = jnp.exp(g_last if transposed else g_last.swapaxes(1, 2))
+    state = state_prev * decay_last + state_new
 
     out_new = jax.lax.dot(
         Aqk,
@@ -495,6 +497,8 @@ def recurrent_kda(
     # rank-3 `[B * n_v, 2, d_k] x [B * n_v, d_k, d_v]` `jax.lax.dot_general`
     # with `dimension_numbers=(((2,), (1,)), ((0,), (0,)))`, fusing
     # `[k_heads, q_heads]` along the length-2 axis.
+    # A transposed state is [d_v, d_k] (see `recurrent_kda_decode`).
+    transposed = cfg.transposed_state
     out_list = []
     state_list = []
     state = state_prev
@@ -503,7 +507,10 @@ def recurrent_kda(
         k_c = k[:, :, c_idx]
         v_heads = v[:, :, c_idx]
         beta_heads = beta[:, :, c_idx]
-        decay = gating_decay[:, :, c_idx, :, None]
+        if transposed:
+            decay = gating_decay[:, :, c_idx, None, :]
+        else:
+            decay = gating_decay[:, :, c_idx, :, None]
 
         # 1. State decay update
         state_updated = state * decay
@@ -516,11 +523,11 @@ def recurrent_kda(
             jnp.concat([k_c, q_c], axis=2), cfg.v_per_kq_head, axis=1
         )
         kq_merged_flat = kq_merged.reshape(-1, 2, cfg.kq_head_dim)
-        state_updated_flat = state_updated.reshape(-1, cfg.kq_head_dim, cfg.v_head_dim)
+        state_updated_flat = state_updated.reshape(-1, *state_updated.shape[-2:])
         kq_proj_flat = jax.lax.dot_general(
             kq_merged_flat,
             state_updated_flat,
-            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            dimension_numbers=(((2,), (2 if transposed else 1,)), ((0,), (0,))),
             preferred_element_type=jnp.float32,
         ).astype(cfg.dtypes.compute)
         kq_proj = kq_proj_flat.reshape(b_size, n_v_heads, 2, cfg.v_head_dim)
@@ -541,12 +548,16 @@ def recurrent_kda(
         out = (out_decayed + qk_dot * v_new).astype(cfg.dtypes.compute)
 
         # 4. State rank-1 update
-        k_heads_t = jnp.repeat(
-            compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2),
-            cfg.v_per_kq_head,
-            axis=1,
-        )
-        state = state_updated + k_heads_t * v_new
+        if transposed:
+            v_new_t = compute_gdn.fused_transpose_broadcast(v_new, src_dim=3, dst_dim=2)
+            state = state_updated + v_new_t * jnp.repeat(k_c, cfg.v_per_kq_head, axis=1)
+        else:
+            k_heads_t = jnp.repeat(
+                compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2),
+                cfg.v_per_kq_head,
+                axis=1,
+            )
+            state = state_updated + k_heads_t * v_new
 
         out_list.append(out[:, :, 0, :])
         # Rows past real_sizes are masked out above, so the state stops
@@ -579,6 +590,11 @@ def recurrent_kda_decode(
     state is loaded with `load_state(seq, head)`, updated with the same ops in
     the same order, and stored with `store_state(seq, head, state)`.
 
+    With `cfg.transposed_state` the states are [v_head_dim, kq_head_dim]:
+    the decay and the key are then rows (sublane broadcasts) and only the
+    delta-rule correction needs a column, where the stored layout needs two
+    (the decay and the key) of the lane-crossing work that bounds this loop.
+
     Returns the output, [seq, 1, num_v_heads, v_head_dim].
     """
     assert cfg.chunk_size == 1 and cfg.window_size == 1
@@ -598,11 +614,17 @@ def recurrent_kda_decode(
     k_c = k[:, :, 0]
     v_heads = v[:, :, 0]  # [seq, n_v, 1, d_v]
     beta_heads = beta[:, :, 0]  # [seq, n_v, 1, 1]
-    decay = gating_decay[:, :, 0, :, None]  # [seq, n_v, d_k, 1]
     qk_dot = jnp.sum(
         q_c.astype(jnp.float32) * k_c.astype(jnp.float32), axis=-1, keepdims=True
     )  # [seq, n_kq, 1, 1]
-    k_t = compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2)
+    transposed = cfg.transposed_state
+    if transposed:
+        decay = gating_decay[:, :, 0, None, :]  # [seq, n_v, 1, d_k]
+    else:
+        decay = gating_decay[:, :, 0, :, None]  # [seq, n_v, d_k, 1]
+        k_t = compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2)
+    # The contracted state axis: d_k is the rows, or the lanes when transposed.
+    state_dims = (((1,), (1 if transposed else 0,)), ((), ()))
 
     outs = []
     for seq in range(cfg.seq_tile_size):
@@ -614,13 +636,19 @@ def recurrent_kda_decode(
             kq_proj = jax.lax.dot_general(
                 kq,
                 state,
-                dimension_numbers=(((1,), (0,)), ((), ())),
+                dimension_numbers=state_dims,
                 preferred_element_type=jnp.float32,
             ).astype(cfg.dtypes.compute)
             v_new = beta_heads[seq, h] * (v_heads[seq, h] - kq_proj[:1])
             heads.append(
                 (kq_proj[1:] + qk_dot[seq, g] * v_new).astype(cfg.dtypes.compute)
             )
-            store_state(seq, h, state + k_t[seq, g] * v_new)
+            if transposed:
+                v_new_t = compute_gdn.fused_transpose_broadcast(
+                    v_new, src_dim=1, dst_dim=0
+                )  # [d_v, 1]
+                store_state(seq, h, state + v_new_t * k_c[seq, g])
+            else:
+                store_state(seq, h, state + k_t[seq, g] * v_new)
         outs.append(jnp.concat(heads, axis=0))  # [n_v, d_v]
     return jnp.stack(outs, axis=0)[:, None]

@@ -328,6 +328,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "attention_mode",
     "gate_lower_bound",
     "beta_scale",
+    "transposed_recurrent_state",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
 )
@@ -363,6 +364,7 @@ def fused_conv1d_gdn(
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     gate_lower_bound: float | None = None,
     beta_scale: float = 1.0,
+    transposed_recurrent_state: bool = False,
     recurrent_dtype: jnp.dtype | None = None,
     conv_dtype: jnp.dtype | None = None,
     num_spec_tokens: int = 0,
@@ -444,6 +446,9 @@ def fused_conv1d_gdn(
         beta_scale: KDA only. Scales the delta-rule step size,
             `beta = beta_scale * sigmoid(b)`. 1.0 (Kimi) keeps beta in
             [0, 1]; OLMo 3.5 uses 2.0 (allow_neg_eigval).
+        transposed_recurrent_state: KDA only. The recurrent state is stored
+            as [n_v, d_v, d_k] (`config.GDNConfig.transposed_state`); every
+            caller of a given state cache must agree on it.
         num_spec_tokens: Number of speculative draft tokens (0 gives the
             plain 1-token-per-sequence decode path).
         batched_only: Run only the leading decode/verify segment.
@@ -533,6 +538,8 @@ def fused_conv1d_gdn(
         )
     if beta_scale <= 0:
         raise ValueError(f"beta_scale must be positive; got {beta_scale}.")
+    if transposed_recurrent_state and not is_kda:
+        raise NotImplementedError("transposed_recurrent_state is KDA only.")
 
     num_seqs = state_indices.size
     batch_size, dim = qkv.shape
@@ -603,6 +610,13 @@ def fused_conv1d_gdn(
     if not is_shared and jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
         raise NotImplementedError(
             f"A bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
+        )
+    if transposed_recurrent_state and (
+        d_k != d_v or jnp.dtype(recurrent_dtype) != jnp.float32
+    ):
+        raise NotImplementedError(
+            "A transposed recurrent state needs d_k == d_v and an fp32 state; "
+            f"got d_k={d_k}, d_v={d_v}, {jnp.dtype(recurrent_dtype).name}."
         )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
@@ -748,6 +762,7 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            transposed_state=transposed_recurrent_state,
         )
 
     def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
