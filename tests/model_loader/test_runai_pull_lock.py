@@ -113,6 +113,7 @@ def _run_spawned_workers(ctx, targets_args: list[tuple]) -> None:
 
 
 def test_runai_pull_lock_serializes_and_deduplicates(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", "sentinel")
     monkeypatch.delenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", raising=False)
     calls: list[tuple[str, tuple | None, tuple | None]] = []
     active = 0
@@ -185,6 +186,7 @@ def test_runai_pull_lock_serializes_and_deduplicates(tmp_path, monkeypatch):
 
 
 def test_runai_pull_lock_refreshes_on_new_launch(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", "sentinel")
     monkeypatch.delenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", raising=False)
     version = {"tag": "v1"}
     calls: list[str] = []
@@ -234,8 +236,7 @@ def test_runai_pull_lock_refreshes_on_new_launch(tmp_path, monkeypatch, caplog):
 
 
 def test_runai_pull_lock_serializes_across_processes(tmp_path, monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", raising=False)
-    mlp.patch_runai_object_storage_pull_lock()
+    monkeypatch.setenv("VLLM_TPU_RUNAI_PULL_LAUNCH_ID", uuid.uuid4().hex)
 
     ctx = multiprocessing.get_context("spawn")
 
