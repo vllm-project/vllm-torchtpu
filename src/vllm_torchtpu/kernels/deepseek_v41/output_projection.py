@@ -767,8 +767,8 @@ def token_tiles(total: int, tile: int = MAX_TILE) -> tuple[int, int, int]:
 # both cores' rows, so each core streams half of the weights.
 # Rows per core: up to PAIR_MAX_ROWS, each core's in a slot of the next
 # STORE_ROWS multiple. At 16, both cores' rows fill the QUANT_ROWS accumulator
-# tile a single core's rows pad to; up to 128 (256 rows, one MXU tile of
-# activations) the split kernel stays weight-stream bound.
+# tile a single core's rows pad to; at 128 both fill one MXU tile (v7: 23.1 us
+# against the single-core kernel's 29.3).
 PAIR_MAX_ROWS = 128
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
@@ -787,6 +787,11 @@ PAIR_COLLECTIVE_ID = 3
 # XLA copies in ahead of the call (during csa2, which leaves HBM idle), so
 # the call streams that much less.
 PAIR_HEAD_GROUPS = 2
+# Rows per core up to which a call reads ``wa_head``. Past it the wo_b stream
+# that a head starts early costs more than the head saves (v7, with and without
+# the head: 11.8 and 13.8 us at 16 rows, 15.1 and 16.0 at 64, 22.4 and 19.3 at
+# 96, 26.2 and 23.1 at 128).
+PAIR_HEAD_MAX_ROWS = 64
 
 
 def pair_head_columns(half: int, features: int = 8192, groups: int = 8):
@@ -1126,6 +1131,8 @@ def fused_output_projection_pair(
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
+    if tokens > PAIR_HEAD_MAX_ROWS:
+        wa_head = None
     reduction, features = wa.shape
     k, n = wb.shape
     groups = heads // HEADS_PER_GROUP // 2

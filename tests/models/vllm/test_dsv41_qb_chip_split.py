@@ -31,11 +31,11 @@ def _on_tpu7x() -> bool:
     )
 
 
-# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the single-core
+# 160 rows per rank is past PAIR_MAX_ROWS: those steps keep the single-core
 # kernel. 8, 10 and 40 rows (the DSpark draft's) pair in 16 and 48-row slots;
 # 1, 3 and 33 copy out fewer rows (8, 8, 40) than their slots hold.
 @pytest.mark.parametrize(
-    "rows", [1, 3, 8, 10, 16, 33, 40, 48, qb_rope.PAIR_MAX_ROWS, 128]
+    "rows", [1, 3, 8, 10, 16, 33, 40, 48, qb_rope.PAIR_MAX_ROWS, 160]
 )
 def test_pairs_match_single_core(rows):
     if not _on_tpu7x():

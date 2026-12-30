@@ -30,11 +30,11 @@ def _on_tpu7x() -> bool:
     )
 
 
-# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
+# 160 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
 # kernel. 8 and 40 rows (the DSpark draft's) pair in zero-padded 16 and 48-row
 # slots.
 @pytest.mark.parametrize("staged", [True, False], ids=["staged_head", "streamed"])
-@pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 128])
+@pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 160])
 def test_pairs_match_replicated(rows, staged):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
@@ -83,9 +83,9 @@ def test_pairs_match_replicated(rows, staged):
     paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
     if staged:
         got = run(paired, x, *weights, rank, heads)
-        # The head is read: the mate's columns in its place show.
+        # The head is read at these rows: the mate's columns in its place show.
         wrong = run(paired, x, *weights, rank, pair_heads(1 - ids[:, 1]))
-        if rows <= output_projection.PAIR_MAX_ROWS:  # the paired kernel ran
+        if rows <= output_projection.PAIR_HEAD_MAX_ROWS:
             assert np.any(np.asarray(wrong) != np.asarray(want))
     else:
 
