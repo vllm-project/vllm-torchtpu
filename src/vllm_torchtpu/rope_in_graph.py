@@ -71,7 +71,17 @@ class RopeInGraphSpec:
     is_neox_style: bool = True
     is_mrope: bool = False
     dim_modalities: tuple[int, ...] | None = None
-    active_angles: int | None = None
+
+    @property
+    def active_angles(self) -> int | None:
+        """Leading non-zero `inv_freq` pairs when trailing pairs are identity."""
+        if (
+            self.dim_modalities is not None
+            or len(self.segments) != 1
+            or self.segments[0].mscale != 1.0
+        ):
+            return None
+        return active_rope_angles(self.segments[0].inv_freq)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -224,13 +234,6 @@ def _one_segment_spec(
     dim_modalities: tuple[int, ...] | None = None,
 ) -> RopeInGraphSpec:
     inv_tuple = to_f32_tuple(inv_freq)
-    # Identity shortcut (`cos == 1, sin == 0`) holds only when `mscale == 1.0`
-    # and is disabled for M-RoPE (`dim_modalities` is not None).
-    active_angles = (
-        active_rope_angles(inv_tuple)
-        if mscale == 1.0 and dim_modalities is None
-        else None
-    )
     return RopeInGraphSpec(
         segments=(CosSinSegment(0, num_rows, inv_tuple, mscale),),
         num_rows=num_rows,
@@ -240,7 +243,6 @@ def _one_segment_spec(
         is_neox_style=bool(rope.is_neox_style),
         is_mrope=is_mrope,
         dim_modalities=dim_modalities,
-        active_angles=active_angles,
     )
 
 
@@ -580,46 +582,34 @@ def rotate_fp32(
     head_size: int,
     rotary_dim: int,
     is_neox_style: bool,
-    active_angles: int | None = None,
 ) -> torch.Tensor:
-    """Rotates `x[..., :rotary_dim]` in FP32 and preserves trailing channels.
-
-    With `active_angles` set (zero-padded proportional RoPE), repeats the FP32
-    arithmetic of `ApplyRotaryEmb.forward_static(..., enable_fp32_compute=True)`
-    on the leading active pairs only, matching full-width rotation bit-for-bit
-    (identity pairs contribute `x * 1.0 - y * 0.0 == x`).
-    """
+    """Rotates `x[..., :rotary_dim]` in FP32, skipping trailing identity pairs
+    when `cos`/`sin` are narrower than `rotary_dim // 2`."""
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
-    if active_angles is None:
-        # Skip the no-op slice / cat on full-RoPE heads.
-        x_rot = x if rotary_dim == head_size else x[..., :rotary_dim]
+    active = cos.shape[-1]
+    half = rotary_dim // 2
+    if not is_neox_style or active == half:
+        # GPT-J pairs are interleaved, so active channels are a contiguous prefix.
+        width = rotary_dim if is_neox_style else 2 * active
+        x_rot = x if width == head_size else x[..., :width]
         out = ApplyRotaryEmb.forward_static(
             x_rot, cos, sin, is_neox_style, enable_fp32_compute=True
         )
-        if rotary_dim < head_size:
-            out = torch.cat((out, x[..., rotary_dim:]), dim=-1)
+        if width < head_size:
+            out = torch.cat((out, x[..., width:]), dim=-1)
         return out.reshape(shape)
 
     c = cos.unsqueeze(-2).float()
     s = sin.unsqueeze(-2).float()
-    if is_neox_style:
-        half = rotary_dim // 2
-        x1 = x[..., :active_angles].float()
-        x2 = x[..., half : half + active_angles].float()
-        o1 = (x1 * c - x2 * s).to(x.dtype)
-        o2 = (x2 * c + x1 * s).to(x.dtype)
-        out = torch.cat(
-            (o1, x[..., active_angles:half], o2, x[..., half + active_angles :]),
-            dim=-1,
-        )
-    else:  # GPT-J: pairs (2i, 2i+1), so active channels are the leading 2*active
-        width = 2 * active_angles
-        xr = x[..., :width].float()
-        o1 = xr[..., ::2] * c - xr[..., 1::2] * s
-        o2 = xr[..., 1::2] * c + xr[..., ::2] * s
-        rot = torch.stack((o1, o2), dim=-1).flatten(-2).to(x.dtype)
-        out = torch.cat((rot, x[..., width:]), dim=-1)
+    x1 = x[..., :active].float()
+    x2 = x[..., half : half + active].float()
+    o1 = (x1 * c - x2 * s).to(x.dtype)
+    o2 = (x2 * c + x1 * s).to(x.dtype)
+    out = torch.cat(
+        (o1, x[..., active:half], o2, x[..., half + active :]),
+        dim=-1,
+    )
     return out.reshape(shape)
 
 
@@ -661,13 +651,14 @@ def in_graph_spec_forward(
     if offsets is not None and not spec.is_mrope:
         positions = positions + offsets
 
-    active = spec.active_angles
     pos_for_freq, num_tokens = _prepare_in_graph_positions(
         positions, spec.dim_modalities, is_mrope=spec.is_mrope
     )
 
     target_dtype = query.dtype if spec.match_query_dtype else spec.cache_dtype
-    cos_sin = eval_spec_cos_sin(spec, pos_for_freq, target_dtype, active_angles=active)
+    cos_sin = eval_spec_cos_sin(
+        spec, pos_for_freq, target_dtype, active_angles=spec.active_angles
+    )
     cos, sin = cos_sin.chunk(2, dim=-1)
     query = rotate_fp32(
         query,
@@ -677,7 +668,6 @@ def in_graph_spec_forward(
         head_size=self.head_size,
         rotary_dim=spec.rotary_dim,
         is_neox_style=spec.is_neox_style,
-        active_angles=active,
     )
     if key is not None:
         key = rotate_fp32(
@@ -688,7 +678,6 @@ def in_graph_spec_forward(
             head_size=self.head_size,
             rotary_dim=spec.rotary_dim,
             is_neox_style=spec.is_neox_style,
-            active_angles=active,
         )
     return query, key
 

@@ -112,7 +112,6 @@ def _export_one_segment_spec(
         inv_freq = rope_in_graph.to_f32_tuple(rope._compute_inv_freq(rope.base))
     num_rows = int(cache.shape[0]) if isinstance(cache, torch.Tensor) else 0
     cache_dtype = cache.dtype if isinstance(cache, torch.Tensor) else torch.float32
-    dim_modalities = rope_in_graph.compute_mrope_dim_modalities(rope)
     return rope_in_graph.RopeInGraphSpec(
         segments=(rope_in_graph.CosSinSegment(0, num_rows, inv_freq),),
         num_rows=num_rows,
@@ -121,12 +120,7 @@ def _export_one_segment_spec(
         match_query_dtype=True,
         is_neox_style=bool(rope.is_neox_style),
         is_mrope=False,
-        dim_modalities=dim_modalities,
-        active_angles=(
-            None
-            if dim_modalities is not None
-            else rope_in_graph.active_rope_angles(inv_freq)
-        ),
+        dim_modalities=rope_in_graph.compute_mrope_dim_modalities(rope),
     )
 
 

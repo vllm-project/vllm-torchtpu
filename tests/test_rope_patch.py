@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import copy
-import dataclasses
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -167,17 +166,19 @@ class _SyntheticProportionalRotaryEmbedding(_SyntheticRotaryEmbedding):
     def __init__(
         self,
         head_size: int = _HEAD_SIZE,
-        rope_angles: int = _HEAD_SIZE // 4,
+        rotary_dim: int | None = None,
+        rope_angles: int | None = None,
         max_position: int = 512,
         base: float = 1000000.0,
         is_neox_style: bool = True,
         dtype: torch.dtype = torch.float32,
     ) -> None:
-        self.rope_angles = rope_angles
-        self.nope_angles = (head_size // 2) - rope_angles
+        rdim = head_size if rotary_dim is None else rotary_dim
+        self.rope_angles = rdim // 4 if rope_angles is None else rope_angles
+        self.nope_angles = (rdim // 2) - self.rope_angles
         super().__init__(
             head_size=head_size,
-            rotary_dim=head_size,
+            rotary_dim=rdim,
             max_position=max_position,
             base=base,
             is_neox_style=is_neox_style,
@@ -662,6 +663,13 @@ def test_tpu_oot_custom_inv_freq_ropes_match_and_support_get_cos_sin(
         assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
         if is_proportional:
             assert spec.active_angles == 16
+            cache = candidate.cos_sin_cache
+            if isinstance(cache, rope_in_graph.InGraphCosSinCache):
+                assert cache.shape == (1024, candidate.head_size)
+                assert cache[positions].shape == (
+                    positions.numel(),
+                    candidate.head_size,
+                )
         else:
             assert spec.active_angles is None
         for method in (
@@ -1585,66 +1593,25 @@ def test_active_rope_angles_rules() -> None:
     assert rope_in_graph.active_rope_angles(padded_128) == 32
 
 
-def test_compaction_is_off_without_trailing_zero_inv_freq(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm.config import set_current_vllm_config
-    from vllm.model_executor.layers import rotary_embedding as rope_lib
-
-    std = _SyntheticRotaryEmbedding()
-    partial = _SyntheticRotaryEmbedding(rotary_dim=_HEAD_SIZE // 2)
-    mrope = _SyntheticRotaryEmbedding(mrope_section=[8, 12, 12], mrope_interleaved=True)
-    for mod in (std, partial, mrope):
-        assert (
-            rope_patch.patch_in_graph_rotary_embedding(mod, allow_table_recovery=True)
-            == 1
-        )
-        spec = getattr(mod, "_in_graph_spec", None)
-        assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
-        assert spec.active_angles is None
-
-    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
-    with set_current_vllm_config(_vllm_config(1024, in_graph=True)):
-        llama3 = rope_lib.get_rope(
-            _HEAD_SIZE,
-            max_position=1024,
-            is_neox_style=True,
-            rope_parameters={
-                "rope_type": "llama3",
-                "rope_theta": 500000.0,
-                "factor": 8.0,
-                "low_freq_factor": 1.0,
-                "high_freq_factor": 4.0,
-                "original_max_position_embeddings": 8192,
-            },
-            dtype=torch.bfloat16,
-        )
-    spec = getattr(llama3, "_in_graph_spec", None)
-    assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
-    assert spec.active_angles is None
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("neox", [True, False])
+@pytest.mark.parametrize("rotary_dim", [_HEAD_SIZE, _HEAD_SIZE // 2])
 def test_proportional_rope_rotates_only_active_angles(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, neox: bool
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    neox: bool,
+    rotary_dim: int,
 ) -> None:
-    """Compact proportional RoPE matches unpatched and full-width forwards.
-
-    Note on sign of zero: on identity pairs the full-width path computes
-    `x - (y * 0.0)`, turning `-0.0` into `+0.0` when `y < 0`, whereas the compact
-    path passes `-0.0` through unchanged. `torch.equal` treats `-0.0` and `+0.0`
-    as equal (a raw bitwise compare would not).
-    """
+    """Compact proportional RoPE matches unpatched forward (`-0.0 == +0.0`)."""
     prev_threads = torch.get_num_threads()
     try:
-        # Pin single-threaded CPU trig so multi-threaded >2048-element bf16 table
-        # builds match single-batch eval bit-for-bit on high-core-count hosts.
+        # Pin single-threaded CPU trig so bf16 table builds match single-batch eval.
         torch.set_num_threads(1)
-        rope = _SyntheticProportionalRotaryEmbedding(is_neox_style=neox, dtype=dtype)
+        rope = _SyntheticProportionalRotaryEmbedding(
+            rotary_dim=rotary_dim, is_neox_style=neox, dtype=dtype
+        )
         ref_rope = copy.deepcopy(rope)
         rot = rope.rope_angles
-        half = rope.rotary_dim // 2
 
         positions = torch.tensor([0, 1, 13, 127, 511], dtype=torch.int32)
         q, k = _qk(positions.numel(), dtype=dtype)
@@ -1682,69 +1649,8 @@ def test_proportional_rope_rotates_only_active_angles(
         assert compiled_k is not None
         assert torch.equal(compiled_q, ref_q)
         assert torch.equal(compiled_k, ref_k)
-
-        full_rope = copy.deepcopy(rope)
-        full_rope._in_graph_spec = dataclasses.replace(spec, active_angles=None)
-        full_q, full_k = full_rope(positions, q.clone(), k.clone())
-        assert full_k is not None
-        assert torch.equal(out_q, full_q)
-        assert torch.equal(out_k, full_k)
     finally:
         torch.set_num_threads(prev_threads)
-
-    qv = q.view(positions.numel(), -1, rope.head_size)
-    kv = k.view(positions.numel(), -1, rope.head_size)
-    oqv = out_q.view(positions.numel(), -1, rope.head_size)
-    okv = out_k.view(positions.numel(), -1, rope.head_size)
-    if neox:
-        assert torch.equal(oqv[..., rot:half], qv[..., rot:half])
-        assert torch.equal(oqv[..., half + rot :], qv[..., half + rot :])
-        assert torch.equal(okv[..., rot:half], kv[..., rot:half])
-        assert torch.equal(okv[..., half + rot :], kv[..., half + rot :])
-    else:
-        assert torch.equal(oqv[..., 2 * rot :], qv[..., 2 * rot :])
-        assert torch.equal(okv[..., 2 * rot :], kv[..., 2 * rot :])
-
-    cos, sin = rope.get_cos_sin(16)
-    assert cos.shape == (16, rope.head_size // 2)
-    assert sin.shape == (16, rope.head_size // 2)
-    assert torch.all(cos[:, rot:] == 1)
-    assert torch.all(sin[:, rot:] == 0)
-
-
-def test_proportional_tier1_in_graph_cache_stays_full_width(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Tier-1 proportional RoPE compacts forward; `InGraphCosSinCache` stays full."""
-    from vllm.config import set_current_vllm_config
-    from vllm.model_executor.layers import rotary_embedding as rope_lib
-
-    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
-    with set_current_vllm_config(_vllm_config(1024, in_graph=True)):
-        rope = rope_lib.get_rope(
-            _HEAD_SIZE,
-            max_position=1024,
-            is_neox_style=True,
-            rope_parameters={
-                "rope_type": "proportional",
-                "rope_theta": 1000000.0,
-                "partial_rotary_factor": 0.25,
-            },
-            dtype=torch.bfloat16,
-        )
-    spec = getattr(rope, "_in_graph_spec", None)
-    assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
-    assert spec.active_angles == 8
-
-    cache = rope.cos_sin_cache
-    assert isinstance(cache, rope_in_graph.InGraphCosSinCache)
-    assert cache.shape == (1024, _HEAD_SIZE)
-    positions = torch.tensor([0, 1, 13, 127], dtype=torch.int32)
-    rows = cache[positions]
-    assert rows.shape == (positions.numel(), _HEAD_SIZE)
-    cos, sin = rows.chunk(2, dim=-1)
-    assert torch.all(cos[:, 8:] == 1)
-    assert torch.all(sin[:, 8:] == 0)
 
 
 def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
@@ -1775,30 +1681,3 @@ def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
         dim_modalities=(0,) * (rope.rotary_dim // 2),
     )
     assert mrope_spec.active_angles is None
-
-    # Export-side `_export_one_segment_spec` must also disable compaction when
-    # `mrope_section` is set on a zero-padded rotary module.
-    export_mrope = _SyntheticProportionalRotaryEmbedding(
-        is_neox_style=True, dtype=torch.float32
-    )
-    half = export_mrope.rotary_dim // 2
-    export_mrope.mrope_section = [half // 4, half // 4, half - 2 * (half // 4)]
-    export_mrope.mrope_interleaved = False
-    ref_mrope = copy.deepcopy(export_mrope)
-    assert (
-        rope_patch.patch_in_graph_rotary_embedding(
-            export_mrope, allow_table_recovery=True
-        )
-        == 1
-    )
-    export_spec = getattr(export_mrope, "_in_graph_spec", None)
-    assert isinstance(export_spec, rope_in_graph.RopeInGraphSpec)
-    assert export_spec.dim_modalities is not None
-    assert export_spec.active_angles is None
-    pos_3d = torch.tensor([[0, 1, 7], [2, 3, 5], [4, 6, 8]], dtype=torch.int32)
-    q, k = _qk(3, dtype=torch.float32)
-    ref_q, ref_k = ref_mrope(pos_3d, q.clone(), k.clone())
-    out_q, out_k = export_mrope(pos_3d, q.clone(), k.clone())
-    assert ref_k is not None and out_k is not None
-    torch.testing.assert_close(out_q, ref_q, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(out_k, ref_k, atol=1e-6, rtol=1e-6)

@@ -168,14 +168,6 @@ def _rotary_forward_fp32(
     cos_sin = cos_sin_cache.index_select(0, positions)
     cos, sin = cos_sin.chunk(2, dim=-1)
 
-    # `_maybe_compact_neox_rope_cache` narrows `cos_sin_cache` below `rotary_dim`
-    # when trailing NeoX angle pairs are exact `(cos=1, sin=0)`.
-    active_angles = (
-        cos.shape[-1]
-        if self.is_neox_style and cos.shape[-1] < self.rotary_dim // 2
-        else None
-    )
-
     query = rope_in_graph.rotate_fp32(
         query,
         cos,
@@ -184,7 +176,6 @@ def _rotary_forward_fp32(
         head_size=self.head_size,
         rotary_dim=self.rotary_dim,
         is_neox_style=self.is_neox_style,
-        active_angles=active_angles,
     )
     if key is not None:
         key = rope_in_graph.rotate_fp32(
@@ -195,7 +186,6 @@ def _rotary_forward_fp32(
             head_size=self.head_size,
             rotary_dim=self.rotary_dim,
             is_neox_style=self.is_neox_style,
-            active_angles=active_angles,
         )
     return query, key
 
