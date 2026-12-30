@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import direct_compile
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
@@ -396,6 +397,7 @@ class RejectionSampler:
             self.synthetic_conditional_rates,
             self.synthetic_mode,
             drafts,
+            envs.TPU_SPEC_VERIFY_DMA_ROW_GATHER,
         )
 
 
@@ -837,6 +839,21 @@ def _random_rejection_sample_with_segment(
     return selected_tokens[:batch_size]
 
 
+def _index_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    return torch.index_select(values, 0, rows)
+
+
+def _matmul_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """``values[rows]`` for finite ``values``, as a 0/1 matmul over every row.
+
+    A row of a [rows, vocab] array is not contiguous in HBM: gathering 32 of
+    them costs more than streaming all 128 through the MXU (35 vs 22 us)."""
+    if values.dtype != torch.bfloat16:  # the MXU would round it
+        return _index_rows(values, rows)
+    index = torch.arange(values.shape[0], dtype=rows.dtype, device=rows.device)
+    return (rows.unsqueeze(1) == index).to(values.dtype) @ values
+
+
 def _sample_one_row_per_request(
     logits: torch.Tensor,
     bonus_indices: torch.Tensor,
@@ -854,6 +871,7 @@ def _sample_one_row_per_request(
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
     drafts: SampledDrafts | None = None,
+    matmul_row_gather: bool = False,
 ) -> torch.Tensor:
     """Non-greedy verify with one vocabulary-wide sample per request.
 
@@ -971,7 +989,8 @@ def _sample_one_row_per_request(
         all_accepted, -1, at_first_rejection(draft_token_ids)
     )
 
-    row_logits = torch.index_select(logits, 0, sample_rows).to(torch.float32)
+    select = _matmul_rows if matmul_row_gather else _index_rows
+    row_logits = select(logits, sample_rows).to(torch.float32)
     is_greedy = temperatures <= SAMPLING_EPS
     safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
     masked_logits = apply_top_k_top_p(
@@ -987,9 +1006,7 @@ def _sample_one_row_per_request(
         # normalized by its emitted log q(x): q = exp(z - (z(x) - log q(x))).
         residual_rows = at_first_rejection(cached_rows)
         use_residual = ~all_accepted & (at_first_rejection(cached.to(torch.int32)) > 0)
-        draft_logits = torch.index_select(drafts.logits, 0, residual_rows).to(
-            torch.float32
-        ) / (
+        draft_logits = select(drafts.logits, residual_rows).to(torch.float32) / (
             table_lookup.take(drafts.temperatures, residual_rows) + TEMPERATURE_EPS
         ).unsqueeze(1)
         draft_lse = draft_logits.gather(
@@ -1066,6 +1083,7 @@ def _draw_and_verify(
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
     drafts: SampledDrafts | None,
+    matmul_row_gather: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     sample_u, accept_u, rng_state = uniform_draws(
         rng_state, bonus_indices.shape[0], logits.shape[-1], draft_token_ids.shape[0]
@@ -1087,6 +1105,7 @@ def _draw_and_verify(
         synthetic_conditional_rates,
         synthetic_mode,
         drafts,
+        matmul_row_gather,
     )
     return selected_tokens, rng_state
 
