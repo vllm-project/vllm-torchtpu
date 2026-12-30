@@ -91,8 +91,10 @@ _tpu_backend = TpuBackend()
 
 _PEER_POLL_S = peer_artifacts.DEFAULT_PEER_POLL_S
 # `_FP_SUFFIX` is read in this module; `wait_for_peer_artifact` is used by
-# `__init__.py` and `peer_replay.py`; `_PROCESS_START`, `_peer_wait`, and
-# `_PEER_POLL_S` are kept for existing test monkeypatches.
+# `__init__.py` and `peer_replay.py`; `_peer_wait` and `_PEER_POLL_S` are
+# kept for existing test monkeypatches; `_PROCESS_START` is read (not
+# patched) by `test_tpu_compiler.py` — patch `peer_artifacts.PROCESS_START`
+# instead since it is an immutable float.
 _FP_SUFFIX = peer_artifacts.FP_SUFFIX
 _PROCESS_START = peer_artifacts.PROCESS_START
 
