@@ -682,13 +682,22 @@ def _reshard_service_port(dp_rank: int) -> int:
     return int(tpu_envs.TPU_RAIDEN_RESHARD_PORT_BASE) + int(dp_rank)
 
 
+def _format_host_port(host: str, port: int) -> str:
+    stripped = host.strip()
+    if ":" in stripped and not stripped.startswith("["):
+        return f"[{stripped}]:{port}"
+    return f"{stripped}:{port}"
+
+
 def _reshard_service_address(dp_rank: int) -> str:
-    return f"{_reshard_advertise_host(dp_rank)}:{_reshard_service_port(dp_rank)}"
+    return _format_host_port(
+        _reshard_advertise_host(dp_rank), _reshard_service_port(dp_rank)
+    )
 
 
 def _reshard_dispatch_address(dp_rank: int) -> str:
     port = int(tpu_envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE) + int(dp_rank)
-    return f"{_reshard_advertise_host(dp_rank)}:{port}"
+    return _format_host_port(_reshard_advertise_host(dp_rank), port)
 
 
 def _resolved_reshard_controller_address(dp_rank: int) -> str:
@@ -6837,6 +6846,7 @@ class TPURaidenConnectorWorker:
         import socket
 
         host, port_str = address.rsplit(":", 1)
+        host = host.strip("[]")
         port = int(port_str)
         deadline = time.time() + timeout_s
         while True:

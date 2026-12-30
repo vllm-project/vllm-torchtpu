@@ -85,7 +85,10 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     _Stage3RegisteredSend,
     _Stage3SubmitOutcome,
     _Stage3TransferGroup,
+    _format_host_port,
     _reshard_advertise_host,
+    _reshard_dispatch_address,
+    _reshard_service_address,
     _select_committed_mamba_blocks,
     _stage3_transfer_groups,
     stage3_fa_raiden_id_fields,
@@ -9991,3 +9994,47 @@ def test_release_only_supersedes_parked_destination_wait():
     _, done_recving = worker.get_finished(set())
     assert done_recving == {"dst-1"}
     assert settled == [("dst-1", False)]
+
+
+def test_format_host_port_and_ipv6_reshard_addresses():
+    assert _format_host_port("10.0.0.1", 28000) == "10.0.0.1:28000"
+    assert _format_host_port("worker-0.local", 28000) == "worker-0.local:28000"
+    assert _format_host_port("2001:db8::1", 28000) == "[2001:db8::1]:28000"
+    assert _format_host_port("[2001:db8::1]", 28000) == "[2001:db8::1]:28000"
+
+    with (
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_ADVERTISE_HOST",
+            "2001:db8::1,2001:db8::2",
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_PORT_BASE", 27340),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE", 28400),
+    ):
+        assert _reshard_advertise_host(0) == "2001:db8::1"
+        assert _reshard_advertise_host(1) == "2001:db8::2"
+        assert _reshard_service_address(0) == "[2001:db8::1]:27340"
+        assert _reshard_service_address(1) == "[2001:db8::2]:27341"
+        assert _reshard_dispatch_address(0) == "[2001:db8::1]:28400"
+        assert _reshard_dispatch_address(1) == "[2001:db8::2]:28401"
+
+
+def test_wait_for_address_ready_strips_ipv6_brackets():
+    calls = []
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_create_connection(addr, timeout=None):
+        calls.append((addr, timeout))
+        return _FakeConn()
+
+    with patch("socket.create_connection", side_effect=_fake_create_connection):
+        TPURaidenConnectorWorker._wait_for_address_ready(
+            "[2001:db8::1]:28000", timeout_s=1.0
+        )
+
+    assert calls == [(("2001:db8::1", 28000), 0.5)]
