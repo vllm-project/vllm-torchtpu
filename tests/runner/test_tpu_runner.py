@@ -48,6 +48,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -3280,6 +3281,57 @@ def test_build_padded_sampling_params_reuses_all_one_temperatures():
     )
 
 
+@pytest.mark.parametrize("masks", [False, True])
+def test_sample_bonus_and_reject_matches_separate_calls(masks, device):
+    """The fused non-greedy verify selects the same tokens as sampling the
+    bonus token and running the rejection sampler as two programs."""
+    runner = SimpleNamespace(rejection_sampler=RejectionSampler())
+    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
+    runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
+    gen = torch.Generator().manual_seed(3)
+    num_reqs, num_tokens, vocab = 2, 6, 64
+    bonus_temps = torch.tensor([[1.0], [0.6]], dtype=torch.bfloat16)
+    bonus_k = torch.tensor([[0], [5]], dtype=torch.int32) if masks else None
+    bonus_p = torch.tensor([[0.9], [1.0]]) if masks else None
+    segment_ids = torch.tensor([0, 0, 0, 1, 1, 1])
+    bonus = dict(
+        bonus_logits=torch.randn((num_reqs, vocab), generator=gen).to(torch.bfloat16),
+        bonus_temperatures=bonus_temps,
+        bonus_u=torch.rand((num_reqs, vocab), generator=gen),
+        bonus_top_k=bonus_k,
+        bonus_top_p=bonus_p,
+    )
+    rejection = dict(
+        draft_token_ids=torch.randint(0, vocab, (num_tokens,), generator=gen).to(
+            torch.int32
+        ),
+        num_draft_tokens=torch.tensor([3, 3], dtype=torch.int32),
+        target_logits=(3 * torch.randn((num_tokens, vocab), generator=gen)).to(
+            torch.bfloat16
+        ),
+        segment_ids=segment_ids,
+        group_indices=torch.tensor([0, 1, 2, 0, 1, 2]),
+        max_draft_tokens=3,
+        temperatures=bonus_temps[segment_ids],
+        top_k=None if bonus_k is None else bonus_k[segment_ids],
+        top_p=None if bonus_p is None else bonus_p[segment_ids],
+        accept_u=torch.rand((num_tokens,), generator=gen),
+        recover_u=torch.rand((num_tokens, vocab), generator=gen),
+    )
+    bonus, rejection = (
+        {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in d.items()}
+        for d in (bonus, rejection)
+    )
+
+    fused = TPUModelRunner.sample_bonus_and_reject(runner, *bonus.values(), **rejection)
+    bonus_ids = runner.sample_from_logits_func(*bonus.values()).view(-1)
+    separate = runner.rejection_sampler(
+        bonus_token_ids=bonus_ids, do_sampling=True, **rejection
+    )
+
+    assert torch.equal(fused.cpu(), separate.cpu()), (fused, separate, bonus_ids)
+
+
 def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     """All TPUModelRunner call sites into sample_from_logits_func must draw
     uniform random noise `u` in float32 even when logits are bfloat16."""
@@ -3329,7 +3381,8 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
     seen_recover_dtypes: list[torch.dtype] = []
 
-    def fake_rejection_sampler(**kwargs):
+    def fake_sample_bonus_and_reject(bonus_logits, temps, bonus_u, k, p, **kwargs):
+        seen_u_dtypes.append(bonus_u.dtype)
         seen_recover_dtypes.append(kwargs["recover_u"].dtype)
         return torch.zeros((2, 2), dtype=torch.int32)
 
@@ -3341,11 +3394,10 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _build_padded_sampling_params=lambda start, end, logits, *_: sampling_params,
         _temperatures_all_one=lambda start, end: False,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
-        sample_from_logits_func=fake_sample_from_logits,
+        sample_bonus_and_reject=fake_sample_bonus_and_reject,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        rejection_sampler=SimpleNamespace(synthetic_mode=False),
     )
-    spec_runner.rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
-    spec_runner.rejection_sampler.synthetic_mode = False
     md = SimpleNamespace(
         bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
         target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),

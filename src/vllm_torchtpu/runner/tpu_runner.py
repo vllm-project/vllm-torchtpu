@@ -4510,7 +4510,7 @@ class TPUModelRunner(GPUModelRunner):
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
         selected tokens for the chunk.
         """
-        req_temperatures = req_top_k = req_top_p = None
+        req_temperatures = req_top_k = req_top_p = bonus_u = None
         temperatures_all_one = False
         if isinstance(logits, GreedyTokenIds):
             assert all_greedy and grammar_output is None
@@ -4582,17 +4582,11 @@ class TPUModelRunner(GPUModelRunner):
                         cur_start_idx, cur_end_idx, bonus_logits, temperatures_all_one
                     )
                 )
+                # Drawn before accept_u and recover_u, as when the bonus
+                # token was sampled here; sample_bonus_and_reject samples it.
                 bonus_u = torch.rand_like(
                     bonus_logits, dtype=torch.float32, generator=sampling_generator
                 )
-                bonus_token_ids = self.sample_from_logits_func(
-                    bonus_logits,
-                    req_temperatures,
-                    bonus_u,
-                    req_top_k,
-                    req_top_p,
-                    all_greedy=False,
-                ).view(-1)
         accept_u = None
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
@@ -4616,6 +4610,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         assert accept_u is not None
         assert req_temperatures is not None
+        assert bonus_u is not None
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
@@ -4628,17 +4623,65 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             token_temperatures = req_temperatures[md.segment_ids]
-        return self.rejection_sampler(
+        return self.sample_bonus_and_reject(
+            bonus_logits,
+            req_temperatures,
+            bonus_u,
+            req_top_k,
+            req_top_p,
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
             target_logits=target_logits,
-            bonus_token_ids=bonus_token_ids,
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
             temperatures=token_temperatures,
             top_k=None if req_top_k is None else req_top_k[md.segment_ids],
             top_p=None if req_top_p is None else req_top_p[md.segment_ids],
+            accept_u=accept_u,
+            recover_u=recover_u,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_bonus_and_reject(
+        self,
+        bonus_logits: torch.Tensor,
+        bonus_temperatures: torch.Tensor,
+        bonus_u: torch.Tensor,
+        bonus_top_k: torch.Tensor | None,
+        bonus_top_p: torch.Tensor | None,
+        *,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        target_logits: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        accept_u: torch.Tensor,
+        recover_u: torch.Tensor,
+    ) -> torch.Tensor:
+        """Non-greedy spec verify as one program: sample each request's bonus
+        token (``sample_from_logits``), then validate its drafts with the
+        rejection sampler. One compiled call instead of two saves the host a
+        dispatch and the eager reshape of the bonus ids between them."""
+        assert self.rejection_sampler is not None
+        bonus_token_ids = self.sample_from_logits_func(
+            bonus_logits, bonus_temperatures, bonus_u, bonus_top_k, bonus_top_p
+        ).view(-1)
+        return self.rejection_sampler(
+            draft_token_ids=draft_token_ids,
+            num_draft_tokens=num_draft_tokens,
+            target_logits=target_logits,
+            bonus_token_ids=bonus_token_ids,
+            segment_ids=segment_ids,
+            group_indices=group_indices,
+            max_draft_tokens=max_draft_tokens,
+            temperatures=temperatures,
+            top_k=top_k,
+            top_p=top_p,
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
@@ -6475,23 +6518,38 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens,
                         num_reqs,
                     )
+                    warm_bonus_temps = torch.ones(
+                        (num_reqs, 1), dtype=self._hidden_states_dtype
+                    ).to(self.device)
+                    warm_bonus_u = torch.zeros(
+                        (num_reqs, self.vocab_size), dtype=torch.float32
+                    ).to(self.device)
+                    warm_bonus_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
+                        self.device
+                    )
+                    warm_bonus_top_p = torch.ones(
+                        (num_reqs, 1), dtype=torch.float32
+                    ).to(self.device)
                     # top-k/top-p are None when no request uses them
                     # (_build_padded_sampling_params): warm both variants.
-                    for top_k, top_p in ((warm_top_k, warm_top_p), (None, None)):
-                        out = self.rejection_sampler(
+                    for masks in (True, False):
+                        out = self.sample_bonus_and_reject(
+                            bonus_logits_ng,
+                            warm_bonus_temps,
+                            warm_bonus_u,
+                            warm_bonus_top_k if masks else None,
+                            warm_bonus_top_p if masks else None,
                             draft_token_ids=draft_token_ids,
                             num_draft_tokens=draft_lengths,
                             target_logits=target_logits_ng,
-                            bonus_token_ids=bonus_token_ids,
                             segment_ids=segment_ids,
                             group_indices=group_indices,
                             max_draft_tokens=k,
                             temperatures=warm_temps,
-                            top_k=top_k,
-                            top_p=top_p,
+                            top_k=warm_top_k if masks else None,
+                            top_p=warm_top_p if masks else None,
                             accept_u=warm_accept_u,
                             recover_u=warm_recover_u,
-                            do_sampling=True,
                         )
                         synchronize_tensors(out)
                     logger.info(
