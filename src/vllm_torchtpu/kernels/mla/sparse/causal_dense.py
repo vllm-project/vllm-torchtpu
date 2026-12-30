@@ -48,6 +48,10 @@ BLOCK_KEYS = 1024
 # Bit `k % 8` of word `k // 8` of a bitmap row marks key `k` selected: a
 # 1024-key page is then one 128-lane row of words.
 BITMAP_WORD_BITS = 8
+# The bitmap kernel takes a row's top-k in groups of this many consecutive
+# entries, one lane each; the entries of a group in its first entry's word set
+# their bits in one scatter (a 4-token pool of the GLM-5.3 indexer is one).
+BITMAP_GROUP = 4
 # Tile row offsets into the bitmap (HBM rows tile by 8) stay aligned.
 _ROW_ALIGN = 8
 _MASK_VALUE = jnp.finfo(jnp.float32).min
@@ -351,19 +355,33 @@ def _selection_bitmap_kernel(
         for c in range(words // lanes):
             out_ref[0, pl.ds(c * lanes, lanes)] = jnp.zeros((lanes,), jnp.int32)
 
+        zero = jnp.zeros((lanes,), jnp.int32)
+        group_start = lax.iota(jnp.int32, lanes) * BITMAP_GROUP
+
         def step(k, carry):
-            idx = idx_ref[0, pl.ds(k * lanes, lanes)]
-            valid = (idx >= 0) & (idx < words * BITMAP_WORD_BITS)
-            word = jnp.where(valid, idx // BITMAP_WORD_BITS, 0)
-            bit = jnp.left_shift(jnp.int32(1), idx % BITMAP_WORD_BITS)
+            # Lane l holds group l of this block: entries [g, g + BITMAP_GROUP).
+            pos = k * BITMAP_GROUP * lanes + group_start
+            idx = [
+                plsc.load_gather(idx_ref, [zero, pos + j]) for j in range(BITMAP_GROUP)
+            ]
+            valid = [(i >= 0) & (i < words * BITMAP_WORD_BITS) for i in idx]
+            word = [jnp.where(v, i // BITMAP_WORD_BITS, 0) for i, v in zip(idx, valid)]
+            bit = [jnp.left_shift(jnp.int32(1), i % BITMAP_WORD_BITS) for i in idx]
             # Distinct keys set distinct bits, so the sums are ORs; lanes
             # hitting one word combine (addupdate_scatter adds atomically).
-            plsc.addupdate_scatter(
-                out_ref, [jnp.zeros_like(word), word], bit, mask=valid
-            )
+            first = [valid[0] & v & (w == word[0]) for v, w in zip(valid, word)]
+            bits = zero
+            for f, b in zip(first, bit):
+                bits = bits + jnp.where(f, b, 0)
+            plsc.addupdate_scatter(out_ref, [zero, word[0]], bits, mask=valid[0])
+            # Entries in another word (rare for pooled top-k): one bit each.
+            for j in range(1, BITMAP_GROUP):
+                plsc.addupdate_scatter(
+                    out_ref, [zero, word[j]], bit[j], mask=valid[j] & ~first[j]
+                )
             return carry
 
-        lax.fori_loop(0, topk // lanes, step, 0, unroll=8)
+        lax.fori_loop(0, topk // (BITMAP_GROUP * lanes), step, 0, unroll=2)
 
     pltpu.emit_pipeline(
         body,
@@ -387,10 +405,10 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
         raise ValueError("selection_bitmap requires a TPU with a SparseCore")
     lanes = sc_info.num_lanes
     words = width // BITMAP_WORD_BITS
-    if width % BITMAP_WORD_BITS or words % lanes or topk % lanes:
+    if width % BITMAP_WORD_BITS or words % lanes or topk % (BITMAP_GROUP * lanes):
         raise ValueError(
-            f"width ({width}) / {BITMAP_WORD_BITS} and topk ({topk}) must be "
-            f"multiples of {lanes}"
+            f"width ({width}) / {BITMAP_WORD_BITS} must be a multiple of {lanes} "
+            f"and topk ({topk}) of {BITMAP_GROUP * lanes}"
         )
     num_owners = sc_info.num_cores * sc_info.num_subcores
     padded = -(-max(num_rows, num_tokens) // num_owners) * num_owners

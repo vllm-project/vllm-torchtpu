@@ -141,3 +141,27 @@ def test_selection_bitmap_matches_reference():
         for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
             want[r, k // 8] |= 1 << (k % 8)
     np.testing.assert_array_equal(bitmap, want.astype(np.int32))
+
+
+def test_selection_bitmap_pooled_rows():
+    """Rows of 4-token pools (the indexer's layout), truncated pools and holes."""
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("SparseCore kernel requires a TPU")
+    rng = np.random.default_rng(6)
+    rows, width = 100, 8192
+    topk = np.full((rows, TOPK), -1, np.int32)
+    for r in range(rows):
+        pools = np.sort(rng.choice((width + 512) // 4, TOPK // 4 - 1, replace=False))
+        keys = (pools[:, None] * 4 + np.arange(4)).reshape(-1)
+        n = int(rng.integers(0, keys.size + 1))  # cuts a pool when n % 4
+        topk[r, :n] = keys[:n]
+        holes = rng.choice(TOPK, int(rng.integers(0, 8)), replace=False)
+        topk[r, holes] = -1
+    bitmap = np.asarray(
+        causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + 28)
+    )
+    want = np.zeros((bitmap.shape[0], width // 8), np.int64)
+    for r in range(rows):
+        for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
+            want[r, k // 8] |= 1 << (k % 8)
+    np.testing.assert_array_equal(bitmap, want.astype(np.int32))
