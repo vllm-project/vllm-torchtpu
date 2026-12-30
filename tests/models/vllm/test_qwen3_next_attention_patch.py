@@ -291,6 +291,42 @@ def _interpret_op(hq: int, hkv: int, d: int, eps: float, kv_dtype: torch.dtype |
     return _op
 
 
+def _assert_bf16_close_ulp(
+    got: torch.Tensor,
+    want: torch.Tensor,
+    *,
+    head_dim: int,
+    rotary_dim: int,
+    err_msg: str,
+) -> None:
+    """Assert bf16 tensors match within tight ULP + rotated-pair bounds."""
+    got_f32 = got.float().numpy()
+    want_f32 = want.float().numpy()
+    assert np.all(np.isfinite(got_f32)) and np.all(np.isfinite(want_f32)), err_msg
+
+    def _to_ordered_int(t: torch.Tensor) -> np.ndarray:
+        bits = t.contiguous().view(torch.uint16).numpy().astype(np.int32)
+        return np.where(bits < 0x8000, bits, 0x8000 - bits)
+
+    ulp = np.abs(_to_ordered_int(got) - _to_ordered_int(want))
+    diff_frac = float(np.mean(ulp > 0))
+    assert diff_frac <= 1e-3, f"{err_msg}: diff_frac={diff_frac:.6f} > 1e-3"
+    want_2d = want_f32.reshape(-1, head_dim)
+    ulp_2d = ulp.reshape(-1, head_dim)
+    abs_2d = np.abs(got_f32.reshape(-1, head_dim) - want_2d)
+    ok = ulp_2d <= 1
+    n = rotary_dim // 2
+    pair_norm = np.hypot(want_2d[:, :n], want_2d[:, n:rotary_dim])
+    pair_norm_full = np.concatenate([pair_norm, pair_norm], axis=-1)
+    ok[:, :rotary_dim] = (ulp_2d[:, :rotary_dim] <= 2) | (
+        abs_2d[:, :rotary_dim] <= (2.0**-6) * pair_norm_full
+    )
+    assert np.all(ok), (
+        f"{err_msg}: max_ulp={int(ulp.max())}, "
+        f"max_abs={float(abs_2d.max()):.3e}, diff_frac={diff_frac:.6f}"
+    )
+
+
 @pytest.mark.parametrize("rope_mode", ["table", "in_graph", "mrope_in_graph"])
 @pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn])
 def test_patched_project_qkv_gate_cpu_interpret_matches_upstream(rope_mode, kv_dtype):
@@ -334,15 +370,18 @@ def test_patched_project_qkv_gate_cpu_interpret_matches_upstream(rope_mode, kv_d
                 torch.int32
             )
 
+    gen = torch.Generator().manual_seed(7)
     with torch.no_grad():
-        attn.q_norm.weight.copy_(torch.randn(d) * 0.25)
-        attn.k_norm.weight.copy_(torch.randn(d) * 0.25)
+        attn.q_norm.weight.copy_(torch.randn(d, generator=gen) * 0.25)
+        attn.k_norm.weight.copy_(torch.randn(d, generator=gen) * 0.25)
 
     attn.tpu_qk_kv_dtype = kv_dtype
     attn.tpu_qk_norm_rope = _interpret_op(hq, hkv, d, 1e-6, kv_dtype)
     attn.attn = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=1.5)
 
-    qkv = (torch.randn(num_tokens, (2 * hq + 2 * hkv) * d) * 2.0).to(torch.bfloat16)
+    qkv = (torch.randn(num_tokens, (2 * hq + 2 * hkv) * d, generator=gen) * 2.0).to(
+        torch.bfloat16
+    )
     with (
         mock.patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=info),
         ir.ops.rms_norm.set_priority([ir_ops.TPU_IR_PROVIDER, "native"]),
@@ -359,9 +398,13 @@ def test_patched_project_qkv_gate_cpu_interpret_matches_upstream(rope_mode, kv_d
         k_ref, v_ref = attention.quantize_kv(kv_dtype, k_ref, v_ref, 0.5, 1.5)
     assert gate_got is not None and gate_ref is not None
     assert torch.equal(gate_got.view(torch.uint16), gate_ref.view(torch.uint16))
+    # CPU interpret compares PyTorch CPU rms_norm against JAX XLA:CPU rsqrt, so
+    # bound bf16 q/k by tight ULP + rotated-pair cancellation (TPU stays bit-exact).
     for name, g, r in (("q", q_got, q_ref), ("k", k_got, k_ref), ("v", v_got, v_ref)):
         assert g.dtype == r.dtype and g.shape == r.shape, name
-        if g.dtype == torch.bfloat16:
+        if name in ("q", "k") and g.dtype == torch.bfloat16:
+            _assert_bf16_close_ulp(g, r, head_dim=d, rotary_dim=rot, err_msg=name)
+        elif g.dtype == torch.bfloat16:
             assert torch.equal(g.view(torch.uint16), r.view(torch.uint16)), name
         else:
             assert torch.equal(g.view(torch.uint8), r.view(torch.uint8)), name
@@ -451,18 +494,27 @@ def test_patched_project_qkv_gate_matches_upstream_on_tpu(
                 prefix="model.layers.0.self_attn",
             ).to("tpu")
             assert getattr(attn, "tpu_qk_norm_rope", None) is not None
+            gen = torch.Generator().manual_seed(7)
             with torch.no_grad():
                 attn.q_norm.weight.copy_(
-                    (torch.randn(256) * 0.25).to(torch.bfloat16).to("tpu")
+                    (torch.randn(256, generator=gen) * 0.25)
+                    .to(torch.bfloat16)
+                    .to("tpu")
                 )
                 attn.k_norm.weight.copy_(
-                    (torch.randn(256) * 0.25).to(torch.bfloat16).to("tpu")
+                    (torch.randn(256, generator=gen) * 0.25)
+                    .to(torch.bfloat16)
+                    .to("tpu")
                 )
             attn.attn._k_scale_float = 0.5
             attn.attn._v_scale_float = 1.5
 
             num_tokens = 32
-            qkv = (torch.randn(num_tokens, 6 * 256) * 2.0).to(torch.bfloat16).to("tpu")
+            qkv = (
+                (torch.randn(num_tokens, 6 * 256, generator=gen) * 2.0)
+                .to(torch.bfloat16)
+                .to("tpu")
+            )
             pos_shape = (
                 (3, num_tokens) if rope_mode == "mrope_in_graph" else (num_tokens,)
             )
