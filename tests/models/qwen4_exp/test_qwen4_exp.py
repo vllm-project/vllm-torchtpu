@@ -642,7 +642,8 @@ def test_config_rejects_block_major_pool(
         # An explicit layout is the user's, and fails at load if it is LBHNC.
         (4096, "HND", None, False, None),
         (4096, None, "LBHNC", False, "LBHNC"),
-        # Block-major KV off the unified pool keeps FLASH_ATTN's BLNHC.
+        # Block-major KV off the unified pool keeps FLASH_ATTN's BLNHC. Hybrid
+        # KV needs the unified pool, so only a QSA-only stack gets here.
         (4096, None, None, True, None),
     ],
     ids=["sparse", "dense", "env_layout", "config_layout", "block_major"],
@@ -667,8 +668,11 @@ def test_config_pins_lbnhc_for_sparse_qsa(
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     else:
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+    text_overrides: dict[str, object] = dict(_QSA)
+    if block_major:
+        text_overrides["layer_types"] = ["full_attention"] * len(LAYER_TYPES)
     vllm_config = _vllm_config_for_checks(
-        _text_config(**_QSA), max_model_len=max_model_len
+        _text_config(**text_overrides), max_model_len=max_model_len
     )
     vllm_config.cache_config.kv_cache_layout = config_layout
     # An engine started earlier in this process caches vllm.envs reads.
