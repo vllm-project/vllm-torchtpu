@@ -989,12 +989,17 @@ def test_verify_inputs_leave_other_chunks_to_the_runner(case):
         assert torch.equal(got, _sv_verify(control, _sv_logits(), **kwargs))
 
 
+@pytest.mark.parametrize(
+    "logits_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "f32"]
+)
 @pytest.mark.parametrize("live_q", [False, True])
-def test_warm_verify_inputs_match_the_live_inputs(live_q):
+def test_warm_verify_inputs_match_the_live_inputs(live_q, logits_dtype):
     """The warm-up inputs have the live inputs' shapes and dtypes at the same
     bucket, so a program the model warms with them is the one serving runs.
     A live chunk drafted by a sampling drafter takes q, which
-    `with_draft_probs` warms."""
+    `with_draft_probs` warms. A model may compute float32 logits from its
+    bfloat16 hidden states; the runner records that dtype at warmup
+    (`_logits_dtype`), and the warm logits and temperatures follow it."""
     import dataclasses
 
     from vllm_torchtpu.runner.spec_verify_inputs import (
@@ -1003,6 +1008,10 @@ def test_warm_verify_inputs_match_the_live_inputs(live_q):
     )
 
     runner = _sv_runner()
+    if logits_dtype is torch.float32:
+        # Unrecorded (the bfloat16 case), the logits dtype is the hidden
+        # states' dtype, bfloat16 here.
+        runner._logits_dtype = logits_dtype
     if live_q:
         _sv_sampling_drafter(runner, _sv_q())
     md = _sv_md(padded_num_reqs=2)
@@ -1013,7 +1022,7 @@ def test_warm_verify_inputs_match_the_live_inputs(live_q):
     live = verify_inputs(
         runner,
         model_adapters.VerifyChunk(
-            logits=_sv_logits()[:4].to(torch.bfloat16),
+            logits=_sv_logits()[:4].to(logits_dtype),
             md=md,
             grammar_output=None,
             scheduler_output=NS(),
@@ -1028,6 +1037,7 @@ def test_warm_verify_inputs_match_the_live_inputs(live_q):
         a, b = getattr(live, field.name), getattr(warm, field.name)
         if isinstance(a, torch.Tensor):
             assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
+    assert warm.logits.dtype == warm.temperatures.dtype == logits_dtype
     assert (live.draft_probs is not None) == (warm.draft_probs is not None) == live_q
     # A sampling drafter's chunk can also verify without q, which the
     # default warms.
