@@ -40,7 +40,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+    VllmCompressedTensorsW4ANInt4MoEMethod,
     _repack_int4_to_fp4_carrier,
 )
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
@@ -814,7 +814,7 @@ def test_moe_block_wires_routing_moe_quant_method(
 
 @pytest.mark.usefixtures("cpu_model_tests")
 def test_compressed_tensors_w4_method_is_a_routing_moe_quant_method() -> None:
-    method = VllmCompressedTensorsW4A16MoEMethod(
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
         SimpleNamespace(
             num_bits=4, strategy="group", symmetric=True, actorder=None, group_size=128
         ),
@@ -1192,7 +1192,7 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
     else:
         rtol, atol, max_rel_l2 = 1e-1, 1e-1, 8e-2
 
-    method = VllmCompressedTensorsW4A16MoEMethod(
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
         SimpleNamespace(
             num_bits=4,
             strategy=strategy,

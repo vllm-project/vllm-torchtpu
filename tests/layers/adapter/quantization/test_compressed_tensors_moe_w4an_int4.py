@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 
 
@@ -168,14 +168,14 @@ class TestW4MoEUpstreamHooks:
     """Inherited hooks must not read state the skipped __init__ never set.
 
     Regression for Kimi-K2.x (compressed-tensors W4A16 MoE) on vLLM 0.29:
-        AttributeError: 'VllmCompressedTensorsW4A16MoEMethod' object has no
+        AttributeError: 'VllmCompressedTensorsW4ANInt4MoEMethod' object has no
         attribute 'wna16_backend'
     """
 
     @staticmethod
     def _make():
         layer = FakeRoutedExperts(experts_per_token=2)
-        layer.quant_method = VllmCompressedTensorsW4A16MoEMethod(
+        layer.quant_method = VllmCompressedTensorsW4ANInt4MoEMethod(
             FakeQuantArgs(), None, layer.moe_config
         )
         layer.w13_weight_scale = torch.nn.Parameter(
@@ -234,7 +234,7 @@ class TestW4MoEWeightPreprocessing:
 
         # 1. Setup parameters using create_weights
         weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=8)
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
 
@@ -254,9 +254,12 @@ class TestW4MoEWeightPreprocessing:
         }
 
         with (
-            patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
             patch.object(
-                VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+                VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"
+            ),
+            patch.object(
+                VllmCompressedTensorsW4ANInt4MoEMethod,
+                "_validate_int32_weight_carriers",
             ),
             patch(
                 "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
@@ -330,7 +333,7 @@ class TestW4MoECorrectness:
         layer.custom_routing_function = mock_routing
 
         layer.activation = "silu"
-        method = MagicMock(spec=VllmCompressedTensorsW4A16MoEMethod)
+        method = MagicMock(spec=VllmCompressedTensorsW4ANInt4MoEMethod)
         method._use_routing_moe_layout = False
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
@@ -340,7 +343,7 @@ class TestW4MoECorrectness:
             "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.fused_moe_gmm",
             return_value=x,
         ):
-            VllmCompressedTensorsW4A16MoEMethod.apply_monolithic(
+            VllmCompressedTensorsW4ANInt4MoEMethod.apply_monolithic(
                 method, layer, x, router_logits
             )
 
@@ -369,7 +372,7 @@ class TestW4MoECorrectness:
         weight_quant = FakeQuantArgs(
             num_bits=4, strategy="group", group_size=group_size
         )
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
 
@@ -509,7 +512,7 @@ class TestW4MoECorrectness:
         weight_quant = FakeQuantArgs(
             num_bits=4, strategy="group", group_size=group_size
         )
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
         method.moe = MagicMock()
@@ -605,7 +608,9 @@ def test_w4a16_requantize_block():
     layer._map_global_expert_id_to_local_expert_id = lambda x: x
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=in_group_size)
-    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, layer.moe_config)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        weight_quant, None, layer.moe_config
+    )
     method.moe = MagicMock()
     method.moe.tp_size = 1
     method.moe.tp_rank = 0
@@ -616,9 +621,9 @@ def test_w4a16_requantize_block():
     }
 
     with (
-        patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
+        patch.object(VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"),
         patch.object(
-            VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+            VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_int32_weight_carriers"
         ),
     ):
         method.create_weights(
@@ -738,7 +743,9 @@ def test_w4a16_requantize_to_fp4():
     layer._map_global_expert_id_to_local_expert_id = lambda x: x
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=in_group_size)
-    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, layer.moe_config)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        weight_quant, None, layer.moe_config
+    )
     method.moe = MagicMock()
     method.moe.tp_size = 1
     method.moe.tp_rank = 0
@@ -749,9 +756,9 @@ def test_w4a16_requantize_to_fp4():
     }
 
     with (
-        patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
+        patch.object(VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"),
         patch.object(
-            VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+            VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_int32_weight_carriers"
         ),
     ):
         method.create_weights(
@@ -883,7 +890,7 @@ def _setup_routing_moe_w4_layer(
     layer._map_global_expert_id_to_local_expert_id = lambda e: e
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=group_size)
-    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, moe_config)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(weight_quant, None, moe_config)
     method.create_weights(
         layer,
         num_experts=num_experts,

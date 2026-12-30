@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
@@ -100,7 +100,7 @@ class VllmCompressedTensorsMoEMethod(CompressedTensorsMoEMethod):
             # (e.g. 16 or 32 for DeepSeek), the kernel will automatically fallback to
             # dequantize-before-matmul (running as W4A16). If group_size >= 128, it will
             # dynamically quantize activations (running as W4A8).
-            return VllmCompressedTensorsW4A16MoEMethod(
+            return VllmCompressedTensorsW4ANInt4MoEMethod(
                 weight_quant, input_quant, quant_config.get_moe_config(layer)
             )
 

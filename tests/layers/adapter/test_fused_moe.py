@@ -25,7 +25,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     resolve_silu_bf16,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
     VllmDeepseekV4Mxfp4MoEMethod,
@@ -124,7 +124,7 @@ def test_mxfp4_methods_resolve_silu_bf16(monkeypatch, enabled):
 def test_w4a16_resolves_activation_at_weight_load():
     # Resolution reads additional_config and logs, which the compiled forward
     # must not do; the method stores the string at load like the others.
-    assert issubclass(VllmCompressedTensorsW4A16MoEMethod, TpuMoEActivationMixin)
+    assert issubclass(VllmCompressedTensorsW4ANInt4MoEMethod, TpuMoEActivationMixin)
 
 
 @pytest.mark.parametrize("limit", [4.0, 5.0, 7.0, 10.0])

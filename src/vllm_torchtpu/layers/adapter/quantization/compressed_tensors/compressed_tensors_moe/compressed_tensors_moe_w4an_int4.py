@@ -111,7 +111,7 @@ def _format_routing_moe_scale(
     )
 
 
-class VllmCompressedTensorsW4A16MoEMethod(
+class VllmCompressedTensorsW4ANInt4MoEMethod(
     TpuMoEActivationMixin, CompressedTensorsWNA16MoEMethod
 ):
     """TPU compressed-tensors packed-weight W4 MoE implementation."""

@@ -24,7 +24,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     VllmCompressedTensorsMoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
@@ -133,7 +133,7 @@ class TestCompressedTensorsConfigRouting:
         method = VllmCompressedTensorsMoEMethod.get_moe_method(
             config, layer, "model.layers.0.block"
         )
-        assert isinstance(method, VllmCompressedTensorsW4A16MoEMethod)
+        assert isinstance(method, VllmCompressedTensorsW4ANInt4MoEMethod)
 
         # 2. Test W4A8 routing (should route to the same runner)
         input_quant_8 = FakeQuantArgs(
@@ -145,7 +145,7 @@ class TestCompressedTensorsConfigRouting:
         method_w4a8 = VllmCompressedTensorsMoEMethod.get_moe_method(
             config, layer, "model.layers.0.block"
         )
-        assert isinstance(method_w4a8, VllmCompressedTensorsW4A16MoEMethod)
+        assert isinstance(method_w4a8, VllmCompressedTensorsW4ANInt4MoEMethod)
 
         # 3. Test MXFP4 routing
         weight_quant_mxfp4 = FakeQuantArgs(num_bits=4, format="mxfp4")
