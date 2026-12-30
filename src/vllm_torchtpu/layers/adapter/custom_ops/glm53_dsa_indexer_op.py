@@ -160,6 +160,15 @@ def _step_rows(
     return _StepRows(table, request, num_seqs, valid, pos, block)
 
 
+def max_ring_writes(tokens: int, num_seqs: int, layout: Glm53DsaPoolLayout) -> int:
+    """Most rows :func:`kpool.ring_write_mask` can keep in one step.
+
+    A request's rows hold consecutive positions, so ``n`` of them touch at most
+    ``n // block_size + 2`` blocks, and a block keeps at most ``ring_size`` rows.
+    """
+    return layout.ring_size * (tokens // layout.block_size + 2 * num_seqs)
+
+
 def glm53_dsa_indexer_write(
     aux: jax.Array,
     k: jax.Array,
@@ -192,8 +201,9 @@ def glm53_dsa_indexer_write(
     layout = spec.layout
     kp = spec.kpool
     num_blocks = aux.shape[0]
+    tokens = k.shape[0]
     step = _step_rows(
-        k.shape[0],
+        tokens,
         num_blocks,
         positions,
         seq_lens,
@@ -222,9 +232,21 @@ def glm53_dsa_indexer_write(
 
     # 2. Ring stash: the latest row per (block, ring entry) wins.
     write = kpool.ring_write_mask(pos, block, num_blocks, layout.ring_size)
-    ring_block = jnp.where(write, block, num_blocks)
+    ring_block = block
     ring_row = layout.ring_row0 + jnp.mod(pos, layout.ring_size)
-    aux = aux.at[ring_block, ring_row].set(_ring_rows(k, gate), mode="drop")
+    ring_words = _ring_rows(k, gate)
+    stash_rows = max_ring_writes(tokens, step.table.shape[0], layout)
+    if stash_rows < tokens:
+        # XLA scatters one update row at a time, dropped rows included: scatter
+        # only the (at most `stash_rows`) rows that write, in row order.
+        rows_idx = jnp.arange(tokens, dtype=jnp.int32)
+        picked = jnp.sort(jnp.where(write, rows_idx, tokens))[:stash_rows]
+        write = picked < tokens
+        picked = jnp.minimum(picked, tokens - 1)
+        ring_block, ring_row = ring_block[picked], ring_row[picked]
+        ring_words = ring_words[picked]
+    ring_block = jnp.where(write, ring_block, num_blocks)
+    aux = aux.at[ring_block, ring_row].set(ring_words, mode="drop")
 
     # Records go to rows [0, index_k_rows) of each block; disjoint from the ring.
     # The writer and the scorer take the uint32 owner as is: an s32 view of it
