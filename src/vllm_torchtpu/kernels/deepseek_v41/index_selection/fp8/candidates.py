@@ -604,10 +604,11 @@ def canonical_candidate_blocks(
 def _canonical_candidate_blocks_ref(
     candidates, table, block, width, cache_pages, page_size
 ):
-    """Partition each pair into three sorted segments with two Pallas sorts.
+    """Partition each pair into three sorted segments in one Pallas kernel.
 
-    The first sort finds who lists each block, the second orders the union by
-    (segment, ID); no union slot is compared with every candidate.
+    The kernel runs two bitonic sorts: the first finds who lists each block,
+    the second orders the union by (segment, ID); no union slot is compared
+    with every candidate.
     """
     rows, queries, per_query = candidates.shape
     if queries != 2:
@@ -648,8 +649,7 @@ def _canonical_candidate_blocks_ref(
     return candidate_block_ids, physical_block_ids, counts.astype(jnp.int32)
 
 
-# The sort layout assumes an (8, 128) int32 vector: one row per sublane.
-_SORT_ROWS, _SORT_LANES = 8, 128
+_SORT_ROWS = 8  # One row per sublane of an int32 vector.
 
 
 def _segment_keys(keys, *, blocks, shift):
@@ -657,10 +657,12 @@ def _segment_keys(keys, *, blocks, shift):
 
     Invalid listings are 2 * blocks. Row tiles holding no valid listing skip
     both sorts: their result is constant, so the cost follows the live pairs,
-    not the bucket.
+    not the bucket. The kernel is `paged_mqa_candidate_segments` in profiles.
     """
+    interpret = jax.default_backend() != "tpu"
+    lanes = 128 if interpret else pltpu.get_tpu_info().num_lanes
     rows, count = keys.shape
-    width = max(_SORT_LANES, 1 << (count - 1).bit_length())
+    width = max(lanes, 1 << (count - 1).bit_length())
     padded_rows = pl.cdiv(rows, _SORT_ROWS) * _SORT_ROWS
     keys = jnp.pad(
         keys,
@@ -670,7 +672,9 @@ def _segment_keys(keys, *, blocks, shift):
     live = (keys != 2 * blocks).reshape(padded_rows // _SORT_ROWS, -1).any(axis=1)
     spec = pl.BlockSpec((_SORT_ROWS, width), lambda i, _: (i, 0))
     result = pl.pallas_call(
-        functools.partial(_segment_keys_kernel, blocks=blocks, shift=shift),
+        functools.partial(
+            _segment_keys_kernel, blocks=blocks, shift=shift, lanes=lanes
+        ),
         out_shape=jax.ShapeDtypeStruct(keys.shape, jnp.int32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -679,16 +683,15 @@ def _segment_keys(keys, *, blocks, shift):
             out_specs=spec,
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        interpret=jax.default_backend() != "tpu",
+        interpret=interpret,
         name="paged_mqa_candidate_segments",
     )(live.astype(jnp.int32), keys)
     # The kernel stores sorted position l * chunks + c at column c * lanes + l.
-    result = result.reshape(padded_rows, width // _SORT_LANES, _SORT_LANES)
+    result = result.reshape(padded_rows, width // lanes, lanes)
     return result.transpose(0, 2, 1).reshape(padded_rows, width)[:rows, :count]
 
 
-def _segment_keys_kernel(live_ref, keys_ref, out_ref, *, blocks, shift):
-    lanes = _SORT_LANES
+def _segment_keys_kernel(live_ref, keys_ref, out_ref, *, blocks, shift, lanes):
     live = live_ref[pl.program_id(0)] != 0
 
     @pl.when(jnp.logical_not(live))
