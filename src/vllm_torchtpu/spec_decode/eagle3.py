@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import dataclasses
@@ -315,8 +316,6 @@ class Eagle3Proposer:
       eagle3/mtp head fully replicated on every TPU worker; target tp runs it
       sharded across the TP group.
     """
-
-    bucketed_drafts: bool = False
 
     def __init__(
         self,
@@ -1968,7 +1967,7 @@ class Eagle3Proposer:
             if chunk.draft_lengths is not None:
                 num_draft_dev = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
+                num_draft_np = np.zeros(width, dtype=np.int32)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
@@ -2478,16 +2477,18 @@ class Eagle3Proposer:
 
         Warms the wrappers across their bucket shapes so they don't recompile on
         the first real propose(): combine_hidden_states (token-count buckets),
-        seed_input_ids ((token, index) buckets), and the lm-head/argmax
-        compute_logits (num_reqs buckets). The draft forward and the per-step
-        fused propose/verify programs are warmed by a real-path lifecycle
-        warmup, not here (a zeros-precompile of those emits programs that never
-        match the runtime eager fusion).
+        seed_input_ids ((token, index) buckets), async_seed_rows ((width,
+        qsl_len, loop-bucket) shapes), and the lm-head/argmax compute_logits
+        (num_reqs buckets). The draft forward and the per-step fused
+        propose/verify programs are warmed by a real-path lifecycle warmup, not
+        here (a zeros-precompile of those emits programs that never match the
+        runtime eager fusion).
         """
         if self.runner.enforce_eager:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        self._precompile_async_seed_rows()
         self._precompile_compute_logits()
         if envs.VLLM_TPU_FUSED_DRAFT_LOOP:
             self._precompile_mtp_forward()
@@ -2733,6 +2734,52 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+
+    def _async_seed_warm_keys(self, width: int) -> list[tuple[int, int]]:
+        """`(loop bucket p, query-start width q)` pairs `_async_seed_rows` can
+        visit at request padding `width`."""
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        runner = self.runner
+        paddings = runner.num_tokens_paddings
+        reqs = sorted(runner.num_reqs_paddings)
+        qsl_widths = [c + 1 for c in runner._chunk_request_capacities()]
+        if not paddings or not reqs or not qsl_widths:
+            return []
+        max_loop_bucket = self._max_loop_bucket()
+        prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
+        if self._dp_lockstep_sharded():
+            min_p = _get_padded_token_len(paddings, min(prev + 1, paddings[-1]))
+            ps = {t for t in paddings if min_p <= t <= max_loop_bucket}
+        else:
+            upper = min(width, runner.max_num_reqs, paddings[-1])
+            if upper <= prev:
+                return []
+            ps = {
+                _get_padded_token_len(paddings, n) for n in range(prev + 1, upper + 1)
+            }
+        return [(p, q) for p in sorted(ps) for q in qsl_widths]
+
+    def _precompile_async_seed_rows(self) -> None:
+        """Warm `_async_seed_rows` at every `(width, qsl_len, p)` shape
+        reachable by spec-verify and mixed-chunk steps."""
+        runner = self.runner
+        k = self.speculative_config.num_speculative_tokens
+        with runner._precompile_timed("drafter async_seed_rows"):
+            for width in sorted(runner.num_reqs_paddings):
+                keys = self._async_seed_warm_keys(width)
+                if not keys:
+                    continue
+                nt = torch.zeros((width, k + 1), dtype=torch.int32).to(runner.device)
+                num_draft = torch.zeros(width, dtype=torch.int32).to(runner.device)
+                overrides = torch.full(
+                    (width,), INVALID_TOKEN_ID, dtype=torch.int32
+                ).to(runner.device)
+                num_reqs = torch.tensor(1, dtype=torch.int64).to(runner.device)
+                for p, q in keys:
+                    qsl = torch.zeros(q, dtype=torch.int32).to(runner.device)
+                    out = _async_seed_rows(nt, num_draft, qsl, overrides, num_reqs, p)
+                    synchronize_tensors(list(out))
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner

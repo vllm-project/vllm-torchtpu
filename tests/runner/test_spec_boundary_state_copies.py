@@ -298,3 +298,26 @@ def test_async_host_count_ahead_still_finds_the_boundary(ahead):
     start = BLOCK - 2
     _verify_step(runner, raws, [start], [NUM_SPEC], [2], [ahead])
     assert _block_value(runner, raws[0], 0, 0) == BLOCK
+
+
+@pytest.mark.parametrize("split", [1, 3])
+def test_shared_pool_groups_pad_copy_pairs_to_bucket_ladder(split):
+    # Two mamba groups sharing one raw buffer set with 8 entry rows produce
+    # 16 * split raw pairs (off the 8 * 4^k ladder); copy_states must zero-pad
+    # to runner._bucket_len(8 * 2 * split) (32 for split=1, 128 for split=3).
+    runner, raws = _make_runner(num_groups=2, split=split)
+    runner._mamba_copy_plan = [(1, [raws[0]]), (2, [raws[0]])]
+    seen_calls = []
+    real_copy = TPUModelRunner._copy_mamba_state_blocks.__get__(runner)
+
+    def record_copy(raws, src, dst):
+        seen_calls.append((tuple(src.shape), tuple(dst.shape), src.dtype, dst.dtype))
+        real_copy(raws, src, dst)
+
+    runner._copy_mamba_state_blocks = record_copy
+    _verify_step(runner, [raws[0]], [BLOCK - 3], [NUM_SPEC], [NUM_SPEC + 1], [0])
+    want = TPUModelRunner._bucket_len(8 * 2 * split)
+    assert want == (32 if split == 1 else 128)
+    assert seen_calls == [((want,), (want,), torch.int32, torch.int32)]
+    for g in range(2):
+        assert _block_value(runner, raws[0], 0, 0, group=g) == BLOCK

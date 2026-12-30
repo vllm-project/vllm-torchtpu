@@ -3933,7 +3933,10 @@ def test_propose_with_fused_loop_coexists_with_bucketed_drafts(monkeypatch, buck
         most_model_len=None,
     )
     monkeypatch.setattr(
-        type(proposer), "bucketed_drafts", property(lambda _self: bucketed)
+        type(proposer),
+        "bucketed_drafts",
+        property(lambda _self: bucketed),
+        raising=False,
     )
     monkeypatch.setattr(
         "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
@@ -4303,3 +4306,162 @@ def test_loop_padding_not_wiped_by_suspend_padding_mask(monkeypatch):
         "fused_loop:suspended=True",
         "suspend_exit",
     ]
+
+
+def test_prepare_draft_inputs_async_plain_chunk_uses_int32_num_draft(monkeypatch):
+    """Verify and plain (draft_lengths=None) chunks both pass int32 num_draft
+    into _async_seed_rows so mixed spec steps never recompile on int64."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={}, scheduled_spec_decode_tokens={}
+    )
+    seen_num_draft: list[tuple[torch.dtype, tuple[int, ...], list[int]]] = []
+    real_async_seed_rows = e3._async_seed_rows
+
+    def record_seed_rows(
+        next_tokens, num_draft, query_start_loc, overrides, num_reqs, gather_rows
+    ):
+        seen_num_draft.append(
+            (num_draft.dtype, tuple(num_draft.shape), num_draft.tolist())
+        )
+        return real_async_seed_rows(
+            next_tokens, num_draft, query_start_loc, overrides, num_reqs, gather_rows
+        )
+
+    monkeypatch.setattr(e3, "_async_seed_rows", record_seed_rows)
+    next_tokens = torch.tensor(
+        [[91, 92, 201, -1], [202, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+        dtype=torch.int32,
+        device=device,
+    )
+    verify_chunk = _make_chunk(
+        input_ids=torch.arange(8, dtype=torch.int32, device=device),
+        position_ids=torch.arange(8, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+        draft_lengths=torch.tensor([3, 3, 3, 3], dtype=torch.int32, device=device),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32)
+        ),
+    )
+    plain_chunk = _make_chunk(
+        input_ids=torch.arange(8, dtype=torch.int32, device=device),
+        position_ids=torch.arange(8, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+        draft_lengths=None,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32)
+        ),
+    )
+    proposer._prepare_draft_inputs(
+        verify_chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    _, _, _, plain_rej = proposer._prepare_draft_inputs(
+        plain_chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    assert seen_num_draft == [
+        (torch.int32, (4,), [3, 3, 3, 3]),
+        (torch.int32, (4,), [0, 0, 0, 0]),
+    ]
+    assert plain_rej.tolist() == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("dp_lockstep", [False, True])
+def test_precompile_async_seed_rows_covers_reachable_shapes(monkeypatch, dp_lockstep):
+    """_precompile_async_seed_rows sweeps every (width, K+1, qsl_len, p) shape
+    that _prepare_draft_inputs can pass to _async_seed_rows."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *_args: None)
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 3
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner_ns = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_reqs_paddings=[8, 16, 32],
+        num_tokens_paddings=[16, 32, 64],
+        max_num_reqs=20,
+        most_model_len=1024,
+        num_reqs_max_model_len=20,
+        num_reqs_most_model_len=8,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _dp_lockstep_enabled=lambda: dp_lockstep,
+    )
+    runner_ns._chunk_request_capacities = (
+        TPUModelRunner._chunk_request_capacities.__get__(runner_ns)
+    )
+    proposer.runner = runner_ns
+    proposer._dp_lockstep_sharded = lambda: dp_lockstep
+
+    seen: set[tuple[int, int, int, int]] = set()
+    real_async_seed_rows = e3._async_seed_rows
+
+    def record_seed_rows(
+        next_tokens, num_draft, query_start_loc, overrides, num_reqs, gather_rows
+    ):
+        assert next_tokens.dtype == torch.int32
+        assert num_draft.dtype == torch.int32
+        assert query_start_loc.dtype == torch.int32
+        assert overrides.dtype == torch.int32
+        assert num_reqs.dtype == torch.int64
+        seen.add(
+            (
+                int(next_tokens.shape[0]),
+                int(next_tokens.shape[1]),
+                int(query_start_loc.shape[0]),
+                gather_rows,
+            )
+        )
+        return real_async_seed_rows(
+            next_tokens, num_draft, query_start_loc, overrides, num_reqs, gather_rows
+        )
+
+    monkeypatch.setattr(e3, "_async_seed_rows", record_seed_rows)
+    proposer._precompile_async_seed_rows()
+
+    expected_base = {
+        (8, 4, 9, 16),
+        (8, 4, 21, 16),
+        (16, 4, 9, 16),
+        (16, 4, 21, 16),
+        (32, 4, 9, 32),
+        (32, 4, 21, 32),
+    }
+    if dp_lockstep:
+        expected = expected_base | {
+            (8, 4, 9, 32),
+            (8, 4, 21, 32),
+            (16, 4, 9, 32),
+            (16, 4, 21, 32),
+        }
+    else:
+        expected = expected_base
+    assert seen == expected
