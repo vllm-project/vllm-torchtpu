@@ -5,11 +5,29 @@
 import importlib.util
 import os
 import py_compile
+import shutil
 
 
 def pkg_dir(name):
     spec = importlib.util.find_spec(name)
     return os.path.dirname(spec.origin)
+
+
+# A reused pod still has an earlier run's patches: start from the installed files, so that every run
+# gets exactly this tree's patches.
+for pkg, *path in (
+    ("runai_model_streamer_gcs", "files", "files.py"),
+    ("vllm", "v1", "core", "sched", "scheduler.py"),
+    ("vllm", "v1", "engine", "detokenizer.py"),
+    ("vllm", "v1", "engine", "core.py"),
+    ("vllm", "renderers", "base.py"),
+    ("starlette", "requests.py"),
+):
+    p = os.path.join(pkg_dir(pkg), *path)
+    if os.path.exists(p + ".installed"):
+        shutil.copyfile(p + ".installed", p)
+    else:
+        shutil.copyfile(p, p + ".installed")
 
 
 # 3. runai_model_streamer_gcs: bucket() instead of get_bucket()（不需要 storage.buckets.get 权限）
