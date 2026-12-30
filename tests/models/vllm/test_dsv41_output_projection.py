@@ -245,10 +245,6 @@ def projection_ops():
         (240, "mixed"),
         (288, "mixed"),
         (256, "random"),
-        (500, "random"),
-        (1024, "random"),
-        (1024, "mixed"),
-        (1472, "random"),
         (2048, "random"),
     ],
 )
@@ -279,6 +275,42 @@ def test_output_projection_bridge_is_bitwise_equal(projection_ops, tokens, patte
         reference, actual = reference.cpu(), actual.cpu()
         assert torch.isfinite(actual).all()
         assert torch.equal(reference.view(torch.int16), actual.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    # 500: one padded large tile; 720: a large tile, then a large remainder
+    # at a static start; 1024, 2048: two and four large tiles, the later ones
+    # at a run-time start; 1504: two large tiles at run-time starts, then a
+    # static remainder. (The reference's tile_t must be the whole input or a
+    # multiple of 8.)
+    [500, 720, 1024, 1504, 2048],
+)
+def test_fused_output_projection_is_bitwise_equal_to_chain(projection_ops, tokens):
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+
+    del projection_ops
+    rng = np.random.default_rng(tokens)
+    x = rng.standard_normal((tokens, 64, 512), dtype=np.float32)
+    rows = np.arange(tokens) % 256
+    x[rows < 8] = 0
+    x[(rows >= 8) & (rows < 24)] *= 0.0001
+    x[(rows >= 40) & (rows < 64)] *= 100
+    x = jnp.asarray(x, jnp.bfloat16)
+    wa = jnp.asarray(rng.standard_normal((4096, 8192)), jnp.float8_e4m3fn)
+    wb = jnp.asarray(rng.standard_normal((8192, 5120)), jnp.float8_e4m3fn)
+    sa = jnp.asarray(rng.uniform(0.005, 0.03, 8192), jnp.float32)
+    sb = jnp.asarray(rng.uniform(0.005, 0.03, 5120), jnp.float32)
+
+    @jax.jit
+    def chain(x, wa, sa, wb, sb):
+        return xla_quantized_matmul(_reference_a(x, wa, sa), wb, sb)
+
+    expected = np.asarray(chain(x, wa, sa, wb, sb)).view(np.int16)
+    actual = np.asarray(fo.fused_output_projection(x, wa, sa, wb, sb))
+    assert np.isfinite(actual.astype(np.float32)).all()
+    np.testing.assert_array_equal(actual.view(np.int16), expected)
 
 
 @pytest.mark.parametrize(
