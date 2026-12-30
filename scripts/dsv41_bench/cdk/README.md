@@ -39,15 +39,17 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; two runs on two trees agree within 0.6%):
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; the two older runs agree within 0.6%):
 
 | Tree | M tok/$, 28 chips | x | `d0` | `d1` | errors |
 |---|---|---|---|---|---|
+| e9a9dc1c1e | 1,681 | 204.0 | 1,681 at 203.1 | 1,681 at 204.9 | 0.00% |
 | 8b2e0d4306 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
 | 0d80ae8260 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
 
-The older tree's errors are empty responses: a request read another request's pages, fixed in 8b2e0d4306.
-26027a2da9 has shorter P and D steps (merged kernels). Its hour run is not measured yet; the A/B is below.
+0d80ae8260's errors are empty responses: a request read another request's pages, fixed in 8b2e0d4306.
+e9a9dc1c1e has the merged kernels, KV in 32 pieces and the staged expert weights; it is 1.05x the GB300 NVL72
+Dynamo vLLM curve of 2026-12-23 at the same x.
 
 For an A/B use one D slice and 12 P ranks (14 scored chips, 1500 s, ~1 h 10 min):
 
