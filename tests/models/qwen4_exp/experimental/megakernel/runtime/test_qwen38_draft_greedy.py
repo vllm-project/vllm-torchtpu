@@ -14,7 +14,7 @@
 """MK draft greedy pick (VLLM_TPU_MK_DRAFT): no partition id after SPMD partitioning.
 
 The served compile (torch_tpu export, SPMD) refuses `partitionId`; `greedy_tokens` on
-the tp-sharded per-rank pairs outside shard_map partitions to one (exos a TPU run: the
+the tp-sharded per-rank pairs outside shard_map partitions to one (seen on TPU: the
 MK fused loop's first compile failed there and every retry then tripped vLLM's
 "pre_grad_custom_pass" assert on the half-configured backend).
 Run: JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 pytest <this>
@@ -91,12 +91,6 @@ def test_stock_and_mk_draft_configs_compile_two_modules(monkeypatch):
             compile_sizes=[4, 8, 8192],
         ),
     )
-    mk_cfg, sizes = mk_draft_compile_config(cfg, NS(mk_draft=NS(max_rows={1: 16})), 1)
-    assert sizes == [4, 8] and mk_cfg.compilation_config.compile_sizes == [4, 8]
-    assert cfg.compilation_config.compile_sizes == [4, 8, 8192]
-    assert (
-        "pre_grad_custom_pass" not in mk_cfg.compilation_config.inductor_compile_config
-    )
     deco = support_torch_compile(dynamic_arg_dims={"x": 0})
     stock_cls = deco(type("StockLoop", (Loop,), {}))
     mk_cls = deco(type("MkLoop", (Loop,), {}))
@@ -105,6 +99,21 @@ def test_stock_and_mk_draft_configs_compile_two_modules(monkeypatch):
         stock = stock_cls(vllm_config=cfg, prefix="mtp_fused_loop_k3")
         for _ in range(2):
             torch.testing.assert_close(stock(x), x * 3)
+    # The served (inductor) backend leaves its pre-grad pass in the shared config
+    # (vllm backends.configure_post_pass); the CPU eager backend does not, so put
+    # one there as the stock compile would.
+    stock_pass = object()
+    cfg.compilation_config.inductor_compile_config["pre_grad_custom_pass"] = stock_pass
+    mk_cfg, sizes = mk_draft_compile_config(cfg, NS(mk_draft=NS(max_rows={1: 16})), 1)
+    assert sizes == [4, 8] and mk_cfg.compilation_config.compile_sizes == [4, 8]
+    assert cfg.compilation_config.compile_sizes == [4, 8, 8192]
+    assert (
+        "pre_grad_custom_pass" not in mk_cfg.compilation_config.inductor_compile_config
+    )
+    assert (
+        cfg.compilation_config.inductor_compile_config["pre_grad_custom_pass"]
+        is stock_pass
+    )
     with set_current_vllm_config(mk_cfg):
         mk = mk_cls(vllm_config=mk_cfg, prefix="mk_mtp_fused_loop_k3")
         for _ in range(2):

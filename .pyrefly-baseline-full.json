@@ -176,11 +176,6 @@
       "concise_description": "Expected 1 positional argument, got 4"
     },
     {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/rope.py",
-      "name": "bad-override",
-      "concise_description": "Class member `CosSinRef.create` overrides parent class `BufferedRef` in an inconsistent manner"
-    },
-    {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
       "name": "bad-argument-count",
       "concise_description": "Expected 1 positional argument, got 2"
@@ -409,11 +404,6 @@
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `tuple[int, ...]` is not assignable to parameter `donate_argnums` with type `list[int] | None` in function `torch_tpu._internal.pallas.pallas.JaxCallable.__init__`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `P` is not assignable to parameter `partition_spec` with type `tuple[str | None, ...] | None` in function `torch_tpu._internal.pallas.pallas.torch_placeholder`"
     },
     {
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
@@ -726,11 +716,6 @@
       "concise_description": "Argument `Self@VllmFp8MoEMethodTPU` is not assignable to parameter `self` with type `VllmUnquantizedFusedMoEMethod` in function `vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method.UnquantizedFusedMoEMethod.create_weights`"
     },
     {
-      "path": "src/vllm_torchtpu/layers/adapter/quantization/fp8.py",
-      "name": "bad-assignment",
-      "concise_description": "`(*args: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None, **kwargs: QuantKey | dtype | str | tuple[int, int] | type[FP8ScaledMMLinearKernel] | None) -> None` is not assignable to attribute `init_fp8_linear_kernel` with type `(activation_quant_key: QuantKey, weight_quant_key: QuantKey, input_dtype: dtype, out_dtype: dtype, weight_shape: tuple[int, int], force_kernel: type[FP8ScaledMMLinearKernel] | None = None, module_name: str | None = None) -> FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel`"
-    },
-    {
       "path": "src/vllm_torchtpu/layers/adapter/quantization/nvfp4.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Self@VllmNvfp4MoEMethod` is not assignable to parameter `self` with type `ModelOptNvFp4FusedMoE` in function `vllm.model_executor.layers.quantization.modelopt.ModelOptNvFp4FusedMoE.create_weights`"
@@ -931,24 +916,9 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_qwen3_vl_vision_transformer_patch`"
     },
     {
-      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `tpu` in module `torch`"
-    },
-    {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `_tpu_kernel_reload_patch`"
     },
     {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
@@ -989,11 +959,6 @@
       "path": "src/vllm_torchtpu/runner/kv_cache_manager.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/mm_video_chunking.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(**mm_kwargs: Any) -> MultiModalEmbeddings` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
     },
     {
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",

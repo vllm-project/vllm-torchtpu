@@ -7,7 +7,7 @@ model with vLLM itself through a `register()` function in its `__init__.py`.
 `register()` runs, in order. The legacy package
 `models/vllm/` is not a model directory: `register_models()` there registers its
 models centrally, and new code does not go under it. Its entries move into the
-directories' `register()` one model at a time (Qwen4Exp first); once it is empty
+directories' `register()` one model at a time (Muse Spark first); once it is empty
 it is removed, leaving one registration API.
 
 ## When `register()` runs
@@ -111,10 +111,38 @@ an unrelated model, still blocked, and checks that it returns `{}`.
 
 ## Adding a model directory
 
+Before opening a PR that checks in a **new** model directory or scaffold under
+`src/vllm_torchtpu/models/` or `tests/models/` (new models belong in their own
+directory rather than legacy `models/vllm/`, and this rule also covers anything
+added there):
+
+- Open a GitHub issue, or track the work in a private tracking issue or bug. Do
+  not post internal links, shortlinks, or bug IDs in the PR (R-7.12 in
+  [coding_guidance.md](coding_guidance.md)); when using a private tracker, note
+  in the PR description that a private tracking issue exists and covers the
+  items below so a reviewer can verify it privately.
+- Include all three items in the tracking issue or PR description (and link a
+  public issue in the PR description):
+    - **Executable plan**: concrete implementation, testing, and rollout steps.
+    - **Target date**: the planned date for executing the plan.
+    - **DRI**: the directly responsible individual who owns the work.
+- In the PR description, ask a `models/` code owner (`@kyuyeunk`, `@qizzzh`, or
+  `@Nanfang-Li`) to add the model to the model tracker.
+- Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@kyuyeunk`,
+  `@qizzzh`, or `@Nanfang-Li` in `.github/CODEOWNERS`).
+
+PRs that add a new model without an executable plan, target date, DRI, and
+PR-description request to update the model tracker will not be merged. Moving an
+existing model already under `models/vllm/` into its own model directory does
+not require a new onboarding issue.
+
+Once the plan is tracked and shared:
+
 1. Write `register()` in `models/<model>/__init__.py`. A model that is still
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
-   the one line outside the model directory, and the shared owners review it.
+   the one line outside the model directory, and the `models/` code owners
+   (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
@@ -157,7 +185,10 @@ scheduler, the worker's warmup. Such a feature is a field of
 `vllm_torchtpu.model_features.SharedFeatures`, off by default, and a model
 directory turns it on for its configs through `shared_features(vllm_config)`, an
 optional function next to `register()` in the package `__init__.py`. It keys off
-the architectures the directory registers itself:
+the architectures the directory registers itself, or, for a directory listed
+only for its `shared_features()` before it takes over its model's registration,
+the architectures `models/vllm.register_models()` registers for that model
+(`models/qwen3_5`, whose `register()` does nothing yet):
 
 ```python
 _ARCHITECTURES = frozenset({"MyModelForCausalLM"})
@@ -205,10 +236,99 @@ that condition holds, the shared code keeps one path and the field is removed.
 Tuning values are feature values, not new
 environment variables or `additional_config` keys.
 
-The features that differ from their defaults (`model_features.non_default()`)
-are part of the TPU compile cache key (`compute_tpu_compilation_hash`), so a
-feature that changes a graph does not reuse a program compiled without it. With
-every feature at its default the key is unchanged.
+The features that differ from their defaults and are not marked
+`GRAPH_NEUTRAL` (`model_features.compile_key_features()`) are part of the TPU
+compile cache key (`compute_tpu_compilation_hash`), so a feature that changes a
+graph does not reuse a program compiled without it. With every feature at its
+default the key is unchanged.
+
+A field may be graph-neutral only when it changes no compiled program directly,
+and another named key factor hashes each downstream change (the same rule as
+`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` in `runner/utils.py`), for example a
+field that only the API server or the engine-core scheduler reads. Such a
+field is declared with `dataclasses.field(default=..., metadata=model_features.GRAPH_NEUTRAL)`,
+and its comment says why no traced program reads it and which factor hashes
+its downstream effect. `model_features.graph_neutral_fields()` lists these
+fields; every key factor that carries a shared feature leaves them out:
+`compile_key_features()`, and the `env_factors` a model directory registers
+with `register_compile_cache_key` for its own values that turn on a shared
+feature. `model_features.non_default()` still lists every field that differs
+from its default, graph-neutral or not.
+
+Two tests guard the marker. A test turns the real field on and checks that
+`compile_key_features()` stays empty, so dropping the marker fails.
+`test_cache_key_files_read_no_graph_neutral_field` in
+`tests/compilation/test_tpu_compiler.py` fails when a file whose bytes are in
+the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
+boundaries) reads a graph-neutral field, since that file builds a program.
+
+### MoE exchange module
+
+`SharedFeatures.moe_exchange_module` names a module that owns the EP token
+exchange of the MoE layers it takes. The shared MoE code calls these functions
+of it:
+
+- `offer_nvfp4(layer, method)` and `offer_unquantized(layer, method)`: whether
+  it takes the layer of the NVFP4 or the unquantized MoE method, asked before
+  the method installs the layer's weights. The NVFP4 method raises if it also
+  prebuilt a fused EP op for a layer the module takes.
+- `offers_unquantized(method)`: whether the unquantized method will offer its
+  layer, asked when the method is built. Such a layer leaves its padded tokens
+  unrouted in the module, so the method does not warn that
+  `TPU_MOE_SKIP_PADDED_TOKENS` falls back to the stock path.
+- `prebuild(layer, method, *, activation, scaled=True)`: arms a layer it took,
+  at weight load (`scaled=False`: unscaled experts).
+- `forward(layer, x, topk_weights, topk_ids, *, activation, w1_scale,
+  w2_scale)`: the MoE output of an armed layer (`None` scales for unscaled
+  experts).
+- `bind_runner(runner)`: called when a MoE runner is built.
+- `owner_combine_armed(routed_experts)`: whether the layer's op returns its
+  tokens summed over TP, shared expert included, so the runner skips its TP
+  all-reduce.
+- `apply_owner_combine(runner, *args, **kwargs)`: runs such a layer in place
+  of `MoERunner._apply_quant_method`, with that method's arguments.
+
+## Two-slot GDN checkpoints
+
+With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a
+pooled GDN layer keeps two state blocks per request instead of one per
+verify-window position: the window's start state and the state after its last
+token. A model directory's GDN kernel (`gdn_kernel_module`) runs them: it
+defines `two_slot_ckpts_fit(n_kq, n_v, d_k, d_v)`, which each layer asks about
+its heads at startup, and its `fused_conv1d_gdn` takes `two_slot_ckpts=True`,
+which the pooled op passes. The runner, the metadata builders and that kernel
+share this contract:
+
+- **Checkpoint rows.** `ckpt_indices` has four columns per request: the pair's
+  two blocks, the block that a mamba block boundary strictly inside the window
+  completes (0 if none), and the window position whose state the window's
+  boundary needs (-1 if the window completes no block). A window completes at
+  most one mamba block, so mamba blocks are at least one window long.
+- **Read codes.** `mamba_slot_read_offsets` holds a read code
+  `start + 2 * pending` per request instead of a checkpoint position. `start`
+  (0 or 1) names the block of the pair that holds the next window's start
+  state, `pending` how many leading tokens of the last window were accepted but
+  are not in that state. The kernel recomputes them from the window's tokens,
+  which each state block keeps after its conv state
+  (`gdn_pool_layout.pooled_gdn_two_slot_conv_bytes`).
+- **After a verify window.** The window read its start state from block
+  `start`, wrote its last state to the other block and kept the start one. With
+  every draft accepted, the other block starts the next window and nothing is
+  pending; otherwise the start block does, with the `accepted + 1` committed
+  tokens pending. A window whose last token completes a mamba block wrote its
+  last state to block 0, which that block boundary reuses, and its start state
+  to block 1. One-token windows and prefill chunks write their final state to
+  block 0 and leave nothing pending (`runner/gdn_two_slot.read_codes`).
+- **Crossings.** When a request's state column moves to a new block, the seed
+  copy moves the start block into block 0 of the new pair, and the new code
+  keeps the pending count; a new owner starts at 0 (`gdn_two_slot.seeded_codes`).
+- **Boundary states.** A window that completes a mamba block writes that
+  block's state itself, so prefix caching and KV connectors need no copy after
+  sampling (`runner/spec_boundary_state.py`).
+
+Startup refuses two-slot checkpoints without the unified KV pool, with the
+megakernel, with mamba blocks shorter than one verify window, and with a GDN
+kernel that has no `two_slot_ckpts_fit` or does not fit the layer's heads.
 
 ## Order and overrides
 
