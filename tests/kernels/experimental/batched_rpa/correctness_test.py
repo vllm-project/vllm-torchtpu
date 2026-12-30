@@ -25,7 +25,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import rpa_kernels
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import rpa_kernels
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     utils,
