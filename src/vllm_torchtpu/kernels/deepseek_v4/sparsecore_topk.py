@@ -94,15 +94,20 @@ def _topk_body(
     glob_vmem,  # i32[NUM_BUCKETS + LANES] (histogram, then its prefix sum)
     rowbuf_vmem,  # i32[k + LANES]          (winner indices for one row)
     keybuf_vmem,  # i32[k + LANES]          (winner score bits for one row)
+    slice_vmem,  # [buffers * slice_len]    (the scores' dtype; live prefixes)
+    limits_vmem,  # i32[num_waves * LANES] (this subcore's row lengths)
+    slice_sems,  # DMA[buffers]
     *,
     b: int,
     n: int,
     k: int,
     slice_len: int,
+    copy_chunk: int,
     num_waves: int,
     write_empty: bool,
     slices: int = 1,
 ):
+    """Indices plus each winner's score."""
     # `keys_hbm` is i32[padded_b, k]: the fp32 score bits of each winner, paired
     # slot for slot with out_hbm, so the caller need not gather the scores back.
     del write_empty
@@ -184,15 +189,60 @@ def _topk_body(
             body
         )  # pytype: disable=bad-argument-type
 
-    def pipeline_step(scores_vmem, len_slice_vmem, out_vmem, keys_vmem):
-        scores_vmem = _Bits(scores_vmem)
-        w = pl.program_id(0)
-        row = physical_row(w)
-        active = row < b
-        eff_len = jnp.minimum(vec_at(len_slice_vmem, 0), n)
-        eff_len = jnp.where(active, eff_len, 0)
+    def score_block(w):
+        # Row r's slice s of the [b // slices, slices * slice_len] scores is
+        # block (r, s).
+        slot = w * cores_per_chip + flat
+        rows = b // slices
+        return slot % rows, slot // rows
 
-        i_hi = jnp.where(eff_len > 0, jnp.minimum(slice_len, eff_len), 0)
+    def live_words(w):
+        """The scored prefix of wave `w`'s row: `i_hi` of `pipeline_step`."""
+        eff_len = jnp.minimum(vec_at(limits_vmem, w * LANES), n)
+        eff_len = jnp.where(physical_row(w) < b, eff_len, 0)
+        return jnp.where(eff_len > 0, jnp.minimum(slice_len, eff_len), 0)
+
+    def copy_live_prefix(w, start):
+        """Start (or wait for) the copy of wave `w`'s live prefix into its
+        buffer, in whole chunks. Words past the prefix are never read, so a
+        short row, a padding row or a slice past its row's length moves no
+        dead scores."""
+        buffer = w % 2 if num_waves > 1 else 0
+        if scores_hbm.ndim == 2:
+            r, s = score_block(w)
+            source = scores_hbm.at[r]
+        else:
+            source, s = scores_hbm, physical_row(w)
+
+        @pl.loop(0, pl.cdiv(live_words(w), copy_chunk))
+        def _(c):
+            copy = pltpu.make_async_copy(
+                source.at[pl.ds(s * slice_len + c * copy_chunk, copy_chunk)],
+                slice_vmem.at[pl.ds(buffer * slice_len + c * copy_chunk, copy_chunk)],
+                slice_sems.at[buffer],
+            )
+            if start:
+                copy.start()
+            else:
+                copy.wait()
+
+        return _Bits(slice_vmem.at[pl.ds(buffer * slice_len, slice_len)])
+
+    def pipeline_step(out_vmem, keys_vmem):
+        w = pl.program_id(0)
+
+        @pl.when(w == 0)
+        def _():
+            copy_live_prefix(w, start=True)
+
+        scores_vmem = copy_live_prefix(w, start=False)
+
+        @pl.when(w + 1 < num_waves)
+        def _():
+            copy_live_prefix(w + 1, start=True)
+
+        active = physical_row(w) < b
+        i_hi = live_words(w)
         walk_chunks = _cdiv_dyn(i_hi)
 
         zero_hist(NUM_BUCKETS // LANES)
@@ -351,30 +401,25 @@ def _topk_body(
 
         plsc.parallel_loop(0, k // LANES, unroll=4)(copy_out)
 
-    def score_block(w):
-        # Row r's slice s of the [b // slices, slices * slice_len] scores is
-        # block (r, s). Padding rows read any slice; they are inactive.
-        slot = w * cores_per_chip + flat
-        rows = b // slices
-        live = slot < b
-        return (
-            jnp.where(live, slot % rows, 0),
-            jnp.where(live, slot // rows, 0) if slices > 1 else 0,
-        )
+    # Every wave's row length first: a wave's scores are fetched one wave
+    # ahead, sized by its length.
+    @pl.loop(0, num_waves)
+    def _(w):
+        pltpu.make_async_copy(
+            lengths_hbm.at[pl.ds(physical_row(w) * LANES, LANES)],
+            limits_vmem.at[pl.ds(w * LANES, LANES)],
+            slice_sems.at[0],
+        ).start()
+
+    @pl.loop(0, num_waves)
+    def _(w):
+        pltpu.make_async_copy(
+            lengths_hbm.at[pl.ds(0, LANES)],
+            limits_vmem.at[pl.ds(w * LANES, LANES)],
+            slice_sems.at[0],
+        ).wait()
 
     buf_count = 1 if num_waves == 1 else 2
-    in_specs = (
-        pl.BlockSpec(
-            (None, slice_len) if scores_hbm.ndim == 2 else (slice_len,),
-            score_block if scores_hbm.ndim == 2 else lambda w: (physical_row(w),),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
-        pl.BlockSpec(
-            (LANES,),
-            lambda w: (physical_row(w),),
-            pipeline_mode=pl.Buffered(buf_count),
-        ),
-    )
     out_specs = (
         pl.BlockSpec(
             (k,),
@@ -390,45 +435,9 @@ def _topk_body(
     pltpu.emit_pipeline(
         pipeline_step,
         grid=(num_waves,),
-        in_specs=in_specs,
+        in_specs=(),
         out_specs=out_specs,
-    )(scores_hbm, lengths_hbm, out_hbm, keys_hbm)
-
-
-def _topk_kernel(
-    scores_hbm,
-    lengths_hbm,
-    out_hbm,
-    keys_hbm,
-    glob_vmem,
-    rowbuf_vmem,
-    keybuf_vmem,
-    *,
-    b: int,
-    n: int,
-    k: int,
-    slice_len: int,
-    num_waves: int,
-    write_empty: bool,
-    slices: int,
-):
-    """Indices plus each winner's score."""
-    _topk_body(
-        scores_hbm,
-        lengths_hbm,
-        out_hbm,
-        keys_hbm,
-        glob_vmem,
-        rowbuf_vmem,
-        keybuf_vmem,
-        b=b,
-        n=n,
-        k=k,
-        slice_len=slice_len,
-        num_waves=num_waves,
-        write_empty=write_empty,
-        slices=slices,
-    )
+    )(out_hbm, keys_hbm)
 
 
 def supports_topk_width(k: int) -> bool:
@@ -492,19 +501,28 @@ def _sc_topk_direct(
     slot_type = jax.ShapeDtypeStruct((padded_b * k,), jnp.int32)
     out_type = (slot_type, slot_type)
 
+    buffers = 1 if num_waves == 1 else 2
     scratch_types = (
         pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),
         pltpu.VMEM((k + LANES,), jnp.int32),
         pltpu.VMEM((k + LANES,), jnp.int32),
+        pltpu.VMEM((buffers * slice_len,), words.dtype),
+        pltpu.VMEM((num_waves * LANES,), jnp.int32),
+        pltpu.SemaphoreType.DMA((buffers,)),
+    )
+    # Live prefixes move in whole chunks of this many words.
+    copy_chunk = next(
+        c for c in (2048, 1024, 512, 256, 128, 64, 32, LANES) if slice_len % c == 0
     )
 
     out = pl.kernel(
         functools.partial(
-            _topk_kernel,
+            _topk_body,
             b=b,
             n=n,
             k=k,
             slice_len=slice_len,
+            copy_chunk=copy_chunk,
             num_waves=num_waves,
             write_empty=write_empty,
             slices=slices,
