@@ -377,3 +377,69 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch) -> Non
     assert seen_masks[1][1].all()
     assert seen_masks[2][0] == 0 and seen_masks[2][1].shape == (32,)
     assert seen_masks[2][1].tolist() == [False] * 8 + [True] * 24
+
+
+@pytest.mark.parametrize(
+    "device_mask, expected_draft_rows, expected_events",
+    [
+        (True, False, ["resolve"]),
+        (False, True, ["resolve", "bind"]),
+    ],
+)
+def test_load_model_resolves_draft_rows_before_bind_shared_selection(
+    monkeypatch, device_mask, expected_draft_rows, expected_events
+) -> None:
+    """load_model must resolve _draft_rows before bind_shared_selection and
+    skip binding when tpu_moe_device_padding_mask disables draft_rows."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3 as q4e3
+
+    proposer = _draft_rows_proposer(
+        monkeypatch,
+        skip_padded=True,
+        additional_config={MOE_DEVICE_PADDING_MASK_KEY: device_mask},
+    )
+    proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
+    proposer.runner._mtp_prefill_only = False
+
+    events: list[str] = []
+    bind_args: list[tuple[object, int]] = []
+    target_model = object()
+
+    def _bind(target, max_tokens):
+        events.append("bind")
+        bind_args.append((target, max_tokens))
+        return True
+
+    proposer.draft_model = SimpleNamespace(
+        supports_draft_rows=True,
+        bind_shared_selection=_bind,
+    )
+
+    real_resolve = proposer._resolve_draft_rows
+
+    def _spy_resolve() -> bool:
+        events.append("resolve")
+        return real_resolve()
+
+    proposer._resolve_draft_rows = _spy_resolve
+    proposer._load_draft_model = lambda _target: None
+    proposer._validate_dsa_draft = lambda *_a, **_kw: None
+    proposer._setup_gemma4_kv_sharing = lambda *_a, **_kw: None
+    proposer._validate_mtp_layer_count = lambda: None
+    proposer._init_mtp_index_sharing = lambda: None
+    proposer._build_mtp_loop_model = lambda: None
+    proposer._build_mtp_fused_loop = lambda: None
+
+    monkeypatch.setattr(q4e3, "get_layers_from_vllm_config", lambda *_a, **_kw: {})
+    monkeypatch.setattr(q4e3, "maybe_share_embeddings", lambda *_a, **_kw: None)
+    monkeypatch.setattr(q4e3, "maybe_share_lm_head", lambda *_a, **_kw: None)
+    monkeypatch.setattr(q4e3.plan, "value", lambda _k: False)
+
+    proposer.load_model(target_model)
+
+    assert proposer._draft_rows is expected_draft_rows
+    assert events == expected_events
+    if expected_draft_rows:
+        assert bind_args == [(target_model, 128)]
+    else:
+        assert bind_args == []
