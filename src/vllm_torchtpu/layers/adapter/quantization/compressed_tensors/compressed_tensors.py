@@ -280,3 +280,10 @@ class VllmCompressedTensorsKVCacheMethod(CompressedTensorsKVCacheMethod):
     def create_weights(self, layer: torch.nn.Module) -> None:
         super().create_weights(layer)
         set_kv_cache_dummy_scales(layer)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        # Keep Attention's 0-D scale buffer contract (upstream registers 1-D
+        # (1,) buffers, which breaks Qwen4Exp's 2-element torch.stack).
+        for name in ("_q_scale", "_k_scale", "_v_scale"):
+            layer.register_buffer(name, layer.get_buffer(name).reshape(()))

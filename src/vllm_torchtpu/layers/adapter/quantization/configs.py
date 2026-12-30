@@ -88,7 +88,8 @@ def set_kv_cache_dummy_scales(layer: torch.nn.Module, value: float = 1.0) -> Non
 
     TODO(https://github.com/vllm-project/vllm/pull/65562): Remove this helper
     and ``VllmFp8KVCacheMethod`` once the ``vllm`` pin includes it (keep
-    ``VllmCompressedTensorsKVCacheMethod`` for the ``attn_head`` check).
+    ``VllmCompressedTensorsKVCacheMethod`` for the ``attn_head`` check and
+    0-D scale buffer reshape).
     """
     defaults = {
         "q_scale": value,

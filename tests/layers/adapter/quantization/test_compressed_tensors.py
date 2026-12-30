@@ -534,6 +534,8 @@ class TestCompressedTensorsQuantMethod:
         method.process_weights_after_loading(attn)
         assert attn._k_scale_float == 2.0
         assert attn._v_scale_float == 0.5
+        for name in ("_q_scale", "_k_scale", "_v_scale", "_prob_scale"):
+            assert attn.get_buffer(name).shape == ()
 
     def test_get_quant_method_attention_rejects_attn_head(self):
         cfg = VllmCompressedTensorsConfig(
