@@ -289,6 +289,72 @@ def test_a_selection_without_a_head_program_stays_on_the_stock_path(monkeypatch)
     assert controller.registry == set()
 
 
+def test_dry_steps_upload_the_stock_prefill_checkpoint_offsets(monkeypatch):
+    """With GDN prefill checkpoints, each warmup device step passes the
+    offsets a stock decode step uploads: zeros over the step's `target_rows`,
+    whatever an earlier step left in the host buffer, from one upload that
+    every shape reuses."""
+    from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
+
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True, target_rows=12)
+    runner, controller = engine.runner, engine.controller
+    runner._prefill_ckpt_units = PrefillCheckpointUnits(
+        hash_block_size=runner.block_size,
+        cache_hit_alignment_tokens=runner.block_size,
+        mamba_block_size=runner.block_size,
+        alignment=64,
+        drop_eagle_block=False,
+    )
+    # What a stock prefill step can leave in the host buffer.
+    runner._prefill_ckpt_offsets_cpu = torch.full(
+        (runner.max_num_reqs,), 7, dtype=torch.int32
+    )
+    offsets = []
+
+    def record(*_args, **_kwargs):
+        offsets.append(runner._attn_metadata_builder_ctx.mamba_prefill_ckpt_offsets)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(controller_mod, "set_forward_context", record)
+    shapes = DecodeShape.all_decode_shapes(runner)
+    controller._dry_steps(shapes)
+    assert len(offsets) == len(shapes)
+    _, uploaded, _ = runner._h2d_reuse["prefill_ckpt_offsets"]
+    for shape, got in zip(shapes, offsets):
+        assert shape.target_rows == 12
+        assert got is uploaded
+        assert got.tolist() == [0] * shape.target_rows
+
+
+@pytest.mark.parametrize("sequence_parallel_moe", [False, True], ids=["off", "on"])
+def test_dry_steps_pass_the_stock_dp_token_counts(monkeypatch, sequence_parallel_moe):
+    """A device step's forward context gets the DP token counts the stock
+    forward gets (`_dp_num_tokens_across_dp`): with sequence-parallel MoE at
+    DP 1, the runner's persistent [num_tokens_padded] counts; without it,
+    none."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner, controller = engine.runner, engine.controller
+    runner.parallel_config.use_sequence_parallel_moe = sequence_parallel_moe
+    counts = []
+
+    def record(*_args, num_tokens, num_tokens_across_dp, **_kwargs):
+        counts.append((num_tokens, num_tokens_across_dp))
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(controller_mod, "set_forward_context", record)
+    shapes = DecodeShape.all_decode_shapes(runner)
+    controller._dry_steps(shapes)
+    assert [num_tokens for num_tokens, _ in counts] == [
+        shape.num_tokens_padded for shape in shapes
+    ]
+    for num_tokens, across_dp in counts:
+        assert across_dp is runner._dp_num_tokens_across_dp(num_tokens)
+        if sequence_parallel_moe:
+            assert across_dp.tolist() == [num_tokens]
+        else:
+            assert across_dp is None
+
+
 def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
     """The warmup's device steps (on TPU only) feed the backbone the metadata
     of `num_reqs` one-token requests on the null block, and leave the slots

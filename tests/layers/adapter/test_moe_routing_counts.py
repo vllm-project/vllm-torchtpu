@@ -644,6 +644,7 @@ def test_a_step_with_tokens_writes_before_its_forward(monkeypatch):
         _adaptive_verification=None,
         _update_states=lambda scheduler_output: None,
         _routed_experts=None,
+        _device_decode=None,
         scheduler_config=SimpleNamespace(async_scheduling=False),
     )
     with pytest.raises(_Written):

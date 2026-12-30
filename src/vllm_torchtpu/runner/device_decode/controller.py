@@ -600,11 +600,13 @@ class DeviceDecodeController:
                 f"{num_tokens_padded} toks",
                 num_reqs=shape.num_reqs,
             ),
+            # The DP token counts the stock forward passes: with
+            # sequence-parallel MoE at DP 1, the runner's persistent counts.
             set_forward_context(
                 attn_metadata,
                 r.vllm_config,
                 num_tokens=num_tokens_padded,
-                num_tokens_across_dp=None,
+                num_tokens_across_dp=r._dp_num_tokens_across_dp(num_tokens_padded),
             ),
             set_vllm_model_wrapper_context(
                 mesh=r.mesh,

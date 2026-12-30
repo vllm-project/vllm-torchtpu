@@ -180,20 +180,23 @@ def warm_verify_inputs(
     assert runner.speculative_config is not None
     device = runner.device
     vocab = runner.vocab_size
-    logits_dtype = runner._hidden_states_dtype
+    # In the dtype of the logits the samplers see (`_dummy_logits`), which can
+    # differ from the hidden states' (float32 logits from bfloat16 hidden
+    # states); `verify_inputs` stages the temperatures in the logits' dtype.
+    logits = runner._dummy_logits(num_tokens)
 
     def zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         return torch.zeros(shape, dtype=dtype).to(device)
 
     return SpecVerifyInputs(
-        logits=zeros((num_tokens, vocab), logits_dtype),
+        logits=logits,
         bonus_logits_indices=zeros((num_reqs,), torch.int32),
         target_logits_indices=zeros((num_tokens,), torch.int32),
         draft_token_ids=zeros((num_tokens,), torch.int32),
         num_draft_tokens=zeros((num_reqs,), torch.int32),
         segment_ids=zeros((num_tokens,), torch.int64),
         group_indices=zeros((num_tokens,), torch.int32),
-        temperatures=torch.ones((num_reqs, 1), dtype=logits_dtype).to(device),
+        temperatures=torch.ones((num_reqs, 1), dtype=logits.dtype).to(device),
         top_k=zeros((num_reqs, 1), torch.int32),
         top_p=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         bonus_u=zeros((num_reqs, vocab), torch.float32),
