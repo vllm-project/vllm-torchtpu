@@ -270,6 +270,11 @@ class DeviceDecodeController:
             # A device step returns no routed experts.
             ("routed experts", r.vllm_config.aux_output_config.enabled),
             ("enforce_eager", r.model_config.enforce_eager),
+            # A device step builds its attention metadata through the stock
+            # builders and runs the stock forward. A model adapter can answer
+            # either one itself, and a megakernel can take the forward.
+            ("model adapter", r.model_adapter is not None),
+            ("megakernel", r._megakernel is not None),
             # VLLM_TPU_DEVICE_DECODE_SAMPLERS and _LOGPROBS name no variant
             # this configuration reaches, e.g. only "top" at max_logprobs 0.
             ("no head program to compile", not self.head_variants()),
