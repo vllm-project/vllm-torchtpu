@@ -473,13 +473,15 @@ def verify_pure_temp(
     sampler does for a draft without ``draft_probs``. The draft is accepted
     iff ``accept_u[i] < p(draft)``. The row's token is a sample of ``p``
     with the draft's mass removed: the recovered token. Each shard
-    contributes the draft's scaled logit (when it holds the draft) and the
-    logsumexp of its other columns, so ``p(draft)`` needs no full-vocabulary
-    softmax. The sample is ``sample_pure_temp``'s two-level Gumbel-max over
-    the other columns (`_pick_shard_winner`). Greedy rows accept iff the
-    draft is the argmax, which is also their token. So is the token of a row
-    with no finite mass outside its draft (``p`` one-hot at the draft, or
-    every other scaled logit overflowed). A row is greedy at
+    contributes the draft's scaled logit (when it holds the draft), the max
+    of its other columns, and their logsumexp relative to that max, so
+    ``p(draft)`` needs no full-vocabulary softmax. The sample is
+    ``sample_pure_temp``'s two-level Gumbel-max over the other columns
+    (`_pick_shard_winner`). Greedy rows accept iff the draft is the argmax,
+    which is also their token. So is the token of a row with no finite mass
+    outside its draft (``p`` one-hot at the draft). A row with a scaled
+    logit past float32 rejects its draft and takes the argmax, as the
+    rejection sampler does. A row is greedy at
     ``temperatures <= SAMPLING_EPS``, as in the other sampling ops here; the
     rejection sampler tests ``temperatures == 0``.
 
@@ -495,21 +497,33 @@ def verify_pure_temp(
     is_draft = cols.unsqueeze(0) == draft - vocab_start
     neg_inf = torch.full_like(scaled, float("-inf"))
     draft_logit = torch.where(is_draft, scaled, neg_inf).amax(dim=-1, keepdim=True)
-    rest = _pad_to_blocks(torch.where(is_draft, neg_inf, scaled), CANDIDATE_BLOCK)
-    rest_lse, token_id, u_cross = _sample_within_shard(rest, vocab_start, tp_size, u)
-
-    payload = torch.cat(
-        [rest_lse.view(torch.int32), token_id, draft_logit.view(torch.int32)], dim=-1
+    rest = torch.where(is_draft, neg_inf, scaled)
+    rest_max = rest.amax(dim=-1, keepdim=True)
+    # Relative to the max, sums keep float32 precision at low temperatures.
+    rest = rest - torch.where(torch.isfinite(rest_max), rest_max, 0.0)
+    rest_lse, token_id, u_cross = _sample_within_shard(
+        _pad_to_blocks(rest, CANDIDATE_BLOCK), vocab_start, tp_size, u
     )
+
+    sums = torch.cat([rest_max, rest_lse, draft_logit], dim=-1).view(torch.int32)
+    payload = torch.cat([sums, token_id], dim=-1)
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
-    shard_lse = gathered[:, :, 0].view(torch.float32)
-    draft_logit = gathered[:, :, 2].view(torch.float32).amax(dim=-1, keepdim=True)
-    total = torch.logsumexp(torch.cat([shard_lse, draft_logit], dim=-1), dim=-1)
-    p_draft = torch.exp(draft_logit - total.unsqueeze(-1))
+    rest_max, rest_lse, draft_logit = gathered[:, :, :3].view(torch.float32).unbind(-1)
+    draft_logit = draft_logit.amax(dim=-1, keepdim=True)
+    top = torch.maximum(rest_max.amax(dim=-1, keepdim=True), draft_logit)
+    finite = torch.isfinite(top)
+    shift = torch.where(finite, top, 0.0)
+    shard_weight = rest_max - shift + rest_lse
+    draft_weight = torch.exp(draft_logit - shift)
+    p_draft = draft_weight / (
+        torch.exp(shard_weight).sum(dim=-1, keepdim=True) + draft_weight
+    )
 
     is_greedy = temperatures <= SAMPLING_EPS
     accepted = torch.where(
-        is_greedy, draft == greedy, accept_u.unsqueeze(-1) < p_draft
+        is_greedy, draft == greedy, (accept_u.unsqueeze(-1) < p_draft) & finite
     ) & (draft >= 0)
-    tokens = _pick_shard_winner(gathered, u_cross, greedy, temperatures)
+    winner = torch.stack([shard_weight.view(torch.int32), gathered[:, :, 3]], dim=-1)
+    tokens = _pick_shard_winner(winner, u_cross, greedy, temperatures)
+    tokens = torch.where(finite, tokens, greedy)
     return accepted.squeeze(-1), tokens.squeeze(-1).to(torch.int32)

@@ -1856,6 +1856,18 @@ def test_head_owners_admit_tp_heads_over_exactly_the_logits_vocab():
             assert distributed_sampling.resolve_head_owner(refused, False) is None
         messages = [r.getMessage() for r in records]
         assert any(expected_substr in m for m in messages), messages
+    assert distributed_sampling.verify_head_owner(admitted, False) is admitted
+    for refused, dp_lockstep, expected_substr in (
+        (admitted, True, "expert-parallel data parallelism"),
+        (owner(tp_size=1), False, "tp_size <= 1"),
+        (other_vocab[0][0], False, other_vocab[0][1]),
+    ):
+        with _capture_vllm_logs(logging.WARNING) as records:
+            assert distributed_sampling.verify_head_owner(refused, dp_lockstep) is None
+        messages = [r.getMessage() for r in records]
+        assert any(
+            "not the vocab shards" in m and expected_substr in m for m in messages
+        ), messages
 
 
 def _shard_pair(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -2235,30 +2247,41 @@ def test_verify_pure_temp_recovers_from_p_without_the_draft(monkeypatch, draft):
     assert tvd < 0.06
 
 
-@pytest.mark.parametrize("case", ["one_hot_at_the_draft", "scaled_logits_overflow"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "one_hot_at_the_draft",
+        "other_logits_overflow",
+        "draft_and_another_overflow",
+        "only_the_draft_overflows",
+    ],
+)
 def test_verify_pure_temp_takes_the_argmax_without_finite_mass(monkeypatch, case):
-    """A row with no finite mass outside its draft on any shard takes the
-    raw-logit argmax: `p` one-hot at a non-zero draft (every other logit
-    -inf), or every shard's other scaled logits past float32 at a tiny
-    temperature, where no shard's sample is right."""
+    """A row with no finite mass outside its draft takes the raw-logit argmax.
+    So does a row with a scaled logit past float32, which also rejects its
+    draft."""
     tp_size, vocab, hidden = 2, 3001, 16
     weight = torch.zeros(vocab, hidden)
+    temp, want_accepted = 2e-5, False
     if case == "one_hot_at_the_draft":
-        # 16 * -1e38 rounds to -inf; the draft's logit is 16.
+        # 16 * -1e38 rounds to -inf.
         weight[:] = -1e38
-        draft, temp, want = 1234, 1.0, 1234
-        weight[draft] = 1.0
+        weight[1234] = 1.0
+        draft, temp, want, want_accepted = 1234, 1.0, 1234, True
+    elif case == "only_the_draft_overflows":
+        weight[2000] = 1e35 / hidden
+        draft, want = 2000, 2000
     else:
-        # Logits 5e34 (shard 0) and 1e35 (shard 1); at T = 2e-5 both scale
-        # past float32 to +inf, and the draft's logit is 0.
+        # Token 3 is on shard 0 and token 2000 on shard 1.
         weight[3] = 5e34 / hidden
         weight[2000] = 1e35 / hidden
-        draft, temp, want = 0, 2e-5, 2000
+        draft = 0 if case == "other_logits_overflow" else 2000
+        want = 2000
     owners, width = _verify_owners(weight, tp_size)
     h = torch.ones(1, hidden)
     temps = torch.tensor([[temp]])
     drafts = torch.tensor([draft], dtype=torch.int32)
-    accept_u = torch.ones(1)  # never accepts a non-greedy draft
+    accept_u = torch.full((1,), 0.5)
     u = torch.full((1, width), 0.5)
 
     outs = _run_across_ranks(
@@ -2268,5 +2291,46 @@ def test_verify_pure_temp_takes_the_argmax_without_finite_mass(monkeypatch, case
         tp_size,
         monkeypatch,
     )
-    for _, tokens in outs:
+    for accepted, tokens in outs:
+        assert accepted.tolist() == [want_accepted]
         assert tokens.tolist() == [want]
+
+
+@pytest.mark.parametrize(
+    ("shard1_logits", "accept_u", "want_accepted"),
+    [
+        ((50.0, 0.0), 0.48, True),
+        ((50.0, 0.0), 0.52, False),
+        ((50.0, 50.0), 0.33, True),
+        ((50.0, 50.0), 0.34, False),
+    ],
+)
+def test_verify_pure_temp_keeps_float32_precision_at_low_temperature(
+    monkeypatch, shard1_logits, accept_u, want_accepted
+):
+    """At T = 2e-5 the scaled logits are 2.5e6, where float32 steps by 0.25.
+    The draft (token 0, shard 0) ties with one or two tokens on shard 1, so
+    p(draft) is 1/2 or 1/3, and a float32 logsumexp would round it to 0.47
+    or 0.29."""
+    tp_size, vocab, hidden = 2, 3001, 16
+    weight = torch.full((vocab, hidden), -1e38)
+    weight[0] = 50.0 / hidden
+    for token, logit in zip((2000, 2001), shard1_logits):
+        weight[token] = logit / hidden
+    owners, width = _verify_owners(weight, tp_size)
+    h = torch.ones(1, hidden)
+    temps = torch.tensor([[2e-5]])
+    drafts = torch.tensor([0], dtype=torch.int32)
+    u = torch.full((1, width), 0.5)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_pure_temp(
+            owners[r], h, drafts, temps, torch.tensor([accept_u]), u
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    tied = [2000 + i for i, logit in enumerate(shard1_logits) if logit == 50.0]
+    for accepted, tokens in outs:
+        assert accepted.tolist() == [want_accepted]
+        assert tokens.tolist()[0] in tied
