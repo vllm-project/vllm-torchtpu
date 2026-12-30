@@ -1383,7 +1383,9 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
         pcp_manager=None,
-        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
+        ),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,
         num_tokens_paddings=[8, 16],
@@ -1417,6 +1419,12 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
             mode_val, tp_size, v_loc
         )
     assert logprob_calls == [(torch.bfloat16, (4, 1)), (torch.bfloat16, (8, 1))]
+
+    # Non-raw_logprobs modes never dispatch logprobs=0 to the shards, so skip warmup.
+    logprob_calls.clear()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    TPUModelRunner._precompile_distributed_sampling(runner)
+    assert logprob_calls == []
 
 
 _DTYPES = pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])

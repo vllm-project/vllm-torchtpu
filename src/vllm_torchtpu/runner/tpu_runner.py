@@ -8397,10 +8397,11 @@ class TPUModelRunner(GPUModelRunner):
                         search_u,
                     )
                     synchronize_tensors(out_search)
-                out_logprobs = self.gather_distributed_sampled_logprobs(
-                    dummy_hidden, out_topk
-                )
-                synchronize_tensors(out_logprobs.logprobs)
+                if self.model_config.logprobs_mode == "raw_logprobs":
+                    out_logprobs = self.gather_distributed_sampled_logprobs(
+                        dummy_hidden, out_topk
+                    )
+                    synchronize_tensors(out_logprobs.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
