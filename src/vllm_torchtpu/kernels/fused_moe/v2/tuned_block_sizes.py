@@ -28,6 +28,29 @@ NORMALIZED_ROUTER_BLOCK_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int], int]
 INPUT_SLOTS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 3,
 }
+# The smallest per-shard slab (host.ragged_stride_bound of the token bucket)
+# at which INPUT_SLOTS applies. Three interleaved input slots pay at large
+# buckets and cost at small ones. Measured at the DeepSeek-V4.1 shape on v7x,
+# EP8, 3 slots vs 2 per MoE call, outputs bit-identical: 32..512 tokens per
+# shard +73%..+6% (even routing), 1024 -2.5%, 2048 -5.3%. 49,664 rows is the
+# 1024-tokens-per-shard bucket at EP8, top-6, 384 experts.
+INPUT_SLOTS_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 49664,
+}
 INPUT_LAYOUT_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 32,
+}
+# Tiles of one expert a single FFN pass contracts, keyed like INPUT_SLOTS.
+# A pass pushes each weight block into the matrix unit and widens it from
+# four bits once for all of its rows, so at one 128-row tile per pass the
+# weight push and the widening bound the matmuls. Two tiles per pass keep the
+# per-tile transport (commits, scale mirror, input slots) unchanged.
+FFN_TILES: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 2,
+}
+# The smallest per-shard slab at which FFN_TILES applies: the 2048-tokens-per-
+# shard bucket at EP8, top-6, 384 experts, whose experts hold two full tiles
+# and a tail on average.
+FFN_TILES_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 98816,
 }

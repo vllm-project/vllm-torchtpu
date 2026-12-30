@@ -580,26 +580,33 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         routed layer's is the shared expert's; the runner checks it again
         against the shared module before every call.
         """
-        if (
-            envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
-            or not envs.MOE_FUSED_EP_PUSH_SHARED_EXPERT
-        ):
+        # The fused EP op is v2 unless push is selected (fused_moe_ep._build_op).
+        flag = (
+            "MOE_FUSED_EP_PUSH_SHARED_EXPERT"
+            if envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+            else "MOE_FUSED_EP_V2_SHARED_ADD"
+        )
+        if not getattr(envs, flag):
             return None
         limit = getattr(layer, "swiglu_limit", None)
         if limit is None:
-            raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs a swiglu limit")
+            raise ValueError(f"{flag} needs a swiglu limit")
         return float(limit)
 
     @classmethod
     def _shared_output_scale(cls, layer) -> float | None:
         """The routed scale the layer's MoE runner applies before adding the
-        shared expert, when the op does both (MOE_FUSED_EP_PUSH_SHARED_ADD):
-        the runner records it on the layer (FUSED_MOE_EP_RUNNER_SCALE_ATTR)."""
+        shared expert, when the op does both (MOE_FUSED_EP_PUSH_SHARED_ADD, or
+        the v2 op): the runner records it on the layer
+        (FUSED_MOE_EP_RUNNER_SCALE_ATTR)."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_RUNNER_SCALE_ATTR,
         )
 
-        if cls._shared_limit(layer) is None or not envs.MOE_FUSED_EP_PUSH_SHARED_ADD:
+        if cls._shared_limit(layer) is None or (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+            and not envs.MOE_FUSED_EP_PUSH_SHARED_ADD
+        ):
             return None
         return getattr(layer, FUSED_MOE_EP_RUNNER_SCALE_ATTR, None)
 

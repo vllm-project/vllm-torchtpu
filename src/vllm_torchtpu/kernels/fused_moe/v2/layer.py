@@ -23,7 +23,10 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.fused_moe.v2.chunk_join import write_rows
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
     supports_direct_all_gather,
@@ -80,10 +83,28 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
+
+
+def _unwritten(shape, dtype, owner):
+    """A device buffer no op writes, for a caller that writes every element.
+
+    `owner` (any array of the caller's, never read) makes each call distinct:
+    identical operand-less calls are merged into one buffer across layers,
+    and every layer's in-place writes into it after the first then cost a copy
+    of the whole buffer.
+    """
+    return pl.pallas_call(
+        lambda owner_ref, out: None,
+        out_shape=jax.ShapeDtypeStruct(shape, dtype),
+        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        name="unwritten",
+    )(owner)
 
 
 def _apply_scoring_fn(logits, scoring_fn, *, specialize_softplus=False):
@@ -166,8 +187,13 @@ def _combine_arrivals(
     mirror_pos,
     topk_weights,
     out_dtype,
+    fold=None,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
+
+    `fold` = (keep [t_local, 1] bool, addend [t_local, hidden], scale) returns
+    addend + scale * (the combined rows, zero where not keep) instead, each op
+    in `out_dtype`; the kernel path does it before its rows leave VMEM.
 
     Two tables index two different objects, so each owns its own clamp.
     `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
@@ -208,8 +234,9 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            add_scale=None if fold is None else fold[2],
         )
-        return combine(arrivals, coef, rows)
+        return combine(arrivals, coef, rows, *(() if fold is None else fold[:2]))
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -219,7 +246,12 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    combined = sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    if fold is None:
+        return combined
+    keep, addend, scale = fold
+    combined = jnp.where(keep, combined, jnp.zeros_like(combined))
+    return addend + combined * jnp.asarray(scale, out_dtype)
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -316,6 +348,81 @@ def _to_slots(topk_idx, expert_slot, row_base):
     return slot.reshape(topk_idx.shape).astype(jnp.int32)
 
 
+def _to_slots_by_pair(topk_idx, expert_slot, row_base, *, tokens, slots):
+    """`_to_slots`, bit for bit, with the pairs on lanes.
+
+    The [rows * K, experts] one-hot and the [rows * K, replicas] picks of
+    `_to_slots` keep a handful of live lanes per row, padded to full tiles,
+    and its integer remainder is emulated per element. Here the table is
+    transposed so the pairs run along lanes, its entries (slot + 1, replica
+    count) go through one bfloat16 matmul as bytes (each output one byte
+    times 1.0: exact), and the replica is token - floor((token + 0.5) / n) * n
+    in float32, exact for token < 2**20 and n <= replicas (the quotient sits
+    at least 0.5 / n from an integer). n == 0 takes the token itself, as the
+    integer remainder by zero does. `tokens` bounds row_base + rows and
+    `slots` the table's entries, both static; past those ranges it is
+    `_to_slots` itself.
+    """
+    experts, replicas = expert_slot.shape
+    rows, k = topk_idx.shape
+    if tokens >= 2**20 or slots >= 2**16 - 1 or replicas >= 2**16:
+        return _to_slots(topk_idx, expert_slot, row_base)
+    pairs = rows * k
+    e = jnp.clip(topk_idx, 0, experts - 1).reshape(1, pairs)
+    token = (row_base + lax.broadcasted_iota(jnp.int32, (rows, k), 0)).reshape(1, pairs)
+    n_rep = jnp.sum(expert_slot >= 0, axis=1, dtype=jnp.int32)
+    table = jnp.concatenate([n_rep[None, :], (expert_slot + 1).T], axis=0)
+    hit = (lax.broadcasted_iota(jnp.int32, (experts, pairs), 0) == e).astype(
+        jnp.bfloat16
+    )
+    planes = jnp.concatenate([table & 255, table >> 8], axis=0).astype(jnp.bfloat16)
+    picked = jnp.dot(planes, hit, preferred_element_type=jnp.float32).astype(jnp.int32)
+    picked = picked[: replicas + 1] | (picked[replicas + 1 :] << 8)
+    n = picked[:1]
+    nf = jnp.maximum(n, 1).astype(jnp.float32)
+    quot = jnp.floor((token.astype(jnp.float32) + 0.5) / nf).astype(jnp.int32)
+    replica = jnp.where(n == 0, token, token - quot * n)
+    slot = jnp.sum(
+        jnp.where(
+            replica == lax.broadcasted_iota(jnp.int32, (replicas, pairs), 0),
+            picked[1:] - 1,
+            0,
+        ),
+        axis=0,
+    )
+    return slot.reshape(rows, k)
+
+
+def _repeat_bits(bits, repeats):
+    """jnp.repeat(bits, repeats) for i32 `bits` [n] as one one-hot matmul
+    over the four bytes of each word.
+
+    XLA spells the repeat as a [n, repeats] broadcast (one word in each
+    128-lane row) and then flattens it; this builds the lane-dense
+    [n / 128, 128 * repeats] result directly. Exact for any bit pattern: each
+    output is one byte (< 256, exact in bf16) times 1.0, summed with zeros in
+    f32.
+    """
+    (n_in,) = bits.shape
+    lanes = HIDDEN_LANE_BLOCK
+    n = align_up(n_in, lanes)
+    bits = jnp.pad(bits, (0, n - n_in))
+    shifts = 8 * jnp.arange(4, dtype=jnp.int32)[:, None, None]
+    planes = (
+        jnp.right_shift(bits.reshape(1, n // lanes, lanes), shifts) & 255
+    ).reshape(4 * n // lanes, lanes)
+    spread = (
+        jnp.arange(lanes * repeats, dtype=jnp.int32)[None, :] // repeats
+        == jnp.arange(lanes, dtype=jnp.int32)[:, None]
+    ).astype(jnp.bfloat16)
+    out = jnp.dot(
+        planes.astype(jnp.bfloat16), spread, preferred_element_type=jnp.float32
+    ).astype(jnp.int32)
+    out = out.reshape(4, n // lanes, lanes * repeats)
+    word = out[0] | (out[1] << 8) | (out[2] << 16) | (out[3] << 24)
+    return word.reshape(n * repeats)[: n_in * repeats]
+
+
 def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
     """Map selected experts from EP-rank order to device-mesh order.
 
@@ -399,11 +506,16 @@ def fused_ep_moe_v2(
     routed_scaling_factor=1.0,
     token_replica_groups=None,
     logical_intermediate_size=None,
+    tail_barrier=True,
     stage="fused",
     routed=None,
     gather_positions=None,
     preprocess_topology: PreprocessTopology | None = None,
     plan_kernel: bool = False,
+    dispatch_chunks: int = 1,
+    shared_expert=None,
+    shared_limit=None,
+    shared_output_scale=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -498,11 +610,27 @@ def fused_ep_moe_v2(
     gets the same experts and the same arithmetic, on whichever shard holds
     them. None is the identity: slot e holds expert e.
 
+    tail_barrier=False builds the kernel without its all-pairs barrier after
+    the transport drain (kernel.py's builder says when that is safe).
+
     expert_load [e_total] i32, replicated, is a routed-row accumulator: with
     it the layer returns (output, expert_load + this step's rows per physical
     slot), the counts every shard already holds from the routing exchange.
     The caller donates the operand and writes the result back (fused stage
     only). None leaves the program as it is.
+
+    dispatch_chunks splits the activation all-gather (fused stage) into that
+    many all-gathers of consecutive local row ranges, each fed by the row
+    quantization of its own range only. A producer that computes the layer
+    input range by range then has each range's gather in flight while it
+    computes the next. The chunks' gathers land end to end in one buffer and
+    only the token-gather index follows them; values are unchanged.
+
+    shared_expert (w13, s13, w2, s2), replicated, is the layer's per-channel
+    FP8 shared expert (kernels/quantized_matmul/shared_expert.fp8_swiglu_mlp)
+    with swiglu limit shared_limit: the layer computes it on its own rows and
+    returns it plus shared_output_scale times the routed output, folded into
+    the combine (fused stage, unsplit token rows).
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -699,6 +827,32 @@ def fused_ep_moe_v2(
         )
     )
 
+    dispatch_chunks = int(dispatch_chunks)
+    if dispatch_chunks > 1 and (
+        stage != "fused"
+        or use_split_sc
+        or t_local % (dispatch_chunks * U32_SUBLANE_TILE)
+    ):
+        raise ValueError(
+            f"dispatch_chunks={dispatch_chunks} needs the fused stage without "
+            f"the split-SparseCore gather and {t_local} local rows divisible "
+            f"into chunks of whole {U32_SUBLANE_TILE}-row tiles"
+        )
+    chunk_rows = t_local // dispatch_chunks
+
+    has_shared = shared_expert is not None
+    if has_shared and (
+        len(shared_expert) != 4
+        or shared_limit is None
+        or shared_output_scale is None
+        or stage != "fused"
+        or len(token_layout.groups[0]) != 1
+    ):
+        raise ValueError(
+            "shared_expert is (w13, s13, w2, s2) with a shared_limit and a "
+            "shared_output_scale, on the fused stage without token replicas"
+        )
+
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     plan_shape = PlanShape(
         ep=ep,
@@ -737,12 +891,14 @@ def fused_ep_moe_v2(
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
         **({"packed_tables": True} if use_plan_kernel else {}),
+        **({} if tail_barrier else {"tail_barrier": False}),
     )
 
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
-        """(w1 scale, w2 scale, gate, hash ids, score bias, bias iterator)."""
+        """(w1 scale, w2 scale, gate, hash ids, score bias, expert slot,
+        expert load, shared expert, bias iterator)."""
         # The scales come before the gating logits and the biases after
         # them, which is the operand order the scaled formats have always
         # had: a format that supplies no scales drops them out of the middle
@@ -765,6 +921,7 @@ def fused_ep_moe_v2(
         score_bias_l = next(operands) if has_score_bias else None
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
+        shared_l = tuple(next(operands) for _ in range(4)) if has_shared else None
         return (
             w1s_l,
             w2s_l,
@@ -773,6 +930,7 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             operands,
         )
 
@@ -795,14 +953,53 @@ def fused_ep_moe_v2(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
+        if dispatch_chunks > 1:
+            # One quantization per chunk, so a chunk's gather waits on its
+            # own rows only. Each chunk is quantized from a buffer of its own
+            # (the barrier): a slice fused into the row quantization rounds
+            # differently from the whole-batch quantization it replaces.
+            chunks = [
+                quantize_rows(
+                    lax.optimization_barrier(
+                        rows_bf16[c * chunk_rows : (c + 1) * chunk_rows]
+                    )
+                )
+                for c in range(dispatch_chunks)
+            ]
+            q_l = [q for q, _ in chunks]
+            row_scale_l = (
+                jnp.concatenate([scale for _, scale in chunks])
+                if form.quantized_activations
+                else None
+            )
+        else:
+            q_l, row_scale_l = quantize_rows(rows_bf16)
+        return gate_l, hash_l, q_l, row_scale_l
+
+    def quantize_rows(rows_bf16):
+        """Wire rows [rows, lane blocks, 128] and their row scale."""
         if form.quantized_activations:
-            q_l, row_scale_l = rowquant_fp8(rows_bf16)
+            q, row_scale = rowquant_fp8(rows_bf16)
         else:
             # The rows go on the wire as they arrived. There is no scale to
             # carry, so nothing downstream builds or ships one.
-            q_l, row_scale_l = rows_bf16, None
-        q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
-        return gate_l, hash_l, q_l, row_scale_l
+            q, row_scale = rows_bf16, None
+        q = q.reshape(-1, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+        return q, row_scale
+
+    def join_tail(q_g, q_tail):
+        """q_g with the last dispatch chunk's gathered rows written in."""
+        return lax.dynamic_update_slice_in_dim(
+            q_g, q_tail, (dispatch_chunks - 1) * ep * chunk_rows, 0
+        )
+
+    def chunk_major_rows(rows):
+        """Token numbers (shard-major) as rows of the dispatch chunks'
+        gathers taken end to end: chunk, then shard, then row in chunk."""
+        src = rows // t_local
+        t = rows - src * t_local
+        chunk = t // chunk_rows
+        return chunk * (ep * chunk_rows) + src * chunk_rows + (t - chunk * chunk_rows)
 
     def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
         """Top-k, router weights, and this shard's routing payload.
@@ -878,7 +1075,9 @@ def fused_ep_moe_v2(
                 # Selection ran on global ids; only now do they become slots. A
                 # replicated expert's rows split over its copies by global row
                 # (see _to_slots).
-                topk_idx = _to_slots(topk_idx, expert_slot_l, me * t_local)
+                topk_idx = _to_slots_by_pair(
+                    topk_idx, expert_slot_l, me * t_local, tokens=T, slots=e_total
+                )
             topk_idx = _relabel_expert_ids_to_mesh_order(
                 topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
             )
@@ -959,6 +1158,7 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         updated_load,
+        shared_out,
     ):
         """Kernel and combine from the routing plan's tables."""
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
@@ -991,10 +1191,16 @@ def fused_ep_moe_v2(
             mirror_pos,
             topk_weights,
             out_dtype,
+            fold=(
+                None
+                if shared_out is None
+                else (row_routes, shared_out, shared_output_scale)
+            ),
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if shared_out is None:
+            # A row that routed nowhere read arrival rows nobody wrote; its
+            # weight is zero, but zero times an unwritten NaN is not.
+            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
         return out if updated_load is None else (out, updated_load)
 
@@ -1028,12 +1234,25 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         expert_load_l=None,
+        q_tail=None,
+        shared_out=None,
     ):
-        """Plan, kernel and combine over the gathered rows and payload."""
+        """Plan, kernel and combine over the gathered rows and payload.
+
+        q_tail, with chunked dispatch, is the last chunk's gather, not yet
+        written into q_g. shared_out is the shared expert's output for the
+        combine to fold in.
+        """
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
+            if q_tail is not None:
+                q_g = join_tail(q_g, q_tail)
             plan = routing_plan(exchange, rank_l, plan_shape)
             token_gather = plan.token_gather
+            if dispatch_chunks > 1:
+                token_gather = token_gather.at[:ragged_stride].set(
+                    chunk_major_rows(token_gather[:ragged_stride])
+                )
             if gather_positions is not None:
                 head = token_gather[:ragged_stride]
                 src = head // t_local
@@ -1062,6 +1281,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 out_dtype,
                 updated_load,
+                shared_out,
             )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
@@ -1105,8 +1325,20 @@ def fused_ep_moe_v2(
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
+        #
+        # With chunked dispatch the barrier holds back the last chunk's gather
+        # rather than its join into q_g: the scatters still queue behind the
+        # last gather (the earlier ones are issued under the ranges after
+        # them), and the join, a TensorCore copy reading nothing they write,
+        # is left free to run inside their wait (compilation/moe_schedule.py
+        # places it there).
         if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            if q_tail is None:
+                slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            else:
+                slab_row, q_tail = lax.optimization_barrier((slab_row, q_tail))
+        if q_tail is not None:
+            q_g = join_tail(q_g, q_tail)
         merged_scale_bits = None
         if use_split_sc:
             from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
@@ -1122,6 +1354,8 @@ def fused_ep_moe_v2(
             token_gather = shard_token_gather(
                 routing, me, shard_stride=ragged_stride, rows=slab_row
             )
+        if dispatch_chunks > 1:
+            token_gather = chunk_major_rows(token_gather)
         if gather_positions is not None:
             # The rows were gathered in another order than the mesh's, so
             # token t -- row t % t_local of shard t // t_local -- sits in the
@@ -1153,7 +1387,7 @@ def fused_ep_moe_v2(
         # dropped; nothing reads them, and the slab's own rows are the same
         # either way.
         if form.quantized_activations:
-            scale_bits = jnp.repeat(cast(jax.Array, scale_bits_g), topk)
+            scale_bits = _repeat_bits(cast(jax.Array, scale_bits_g), topk)
             scale_rows = act_scale_slab_rows(ragged_stride)
             scale_slab = lax.bitcast_convert_type(
                 merged_scale_bits
@@ -1227,6 +1461,7 @@ def fused_ep_moe_v2(
             bias_it,
             out_dtype,
             updated_load,
+            shared_out,
         )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1239,9 +1474,15 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        shared_out = None
+        if shared_l is not None:
+            with jax.named_scope("moe_shared_expert"):
+                shared_out = fp8_swiglu_mlp(x_l, *shared_l, limit=shared_limit)
+        q_tail = None
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 
@@ -1266,7 +1507,25 @@ def fused_ep_moe_v2(
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
         else:
-            q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+            if dispatch_chunks > 1:
+                # Each chunk's gather is copied into its rows of one buffer as
+                # it lands, on the SparseCore; the last one's, which the
+                # kernel waits for, in compute_local. The buffer is never
+                # initialized (every row is written), and a concatenate
+                # instead would be one more copy of all of them after the last
+                # gather.
+                q_g = _unwritten(
+                    (ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype, q_l[0]
+                )
+                for c, q in enumerate(q_l[:-1]):
+                    q_g = write_rows(
+                        q_g,
+                        lax.all_gather(q, ax, axis=0, tiled=True),
+                        c * ep * chunk_rows,
+                    )
+                q_tail = lax.all_gather(q_l[-1], ax, axis=0, tiled=True)
+            else:
+                q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
@@ -1286,6 +1545,8 @@ def fused_ep_moe_v2(
             bias_it,
             x_l.dtype,
             expert_load_l,
+            q_tail,
+            shared_out,
         )
 
     def gather_exchange(packed):
@@ -1307,7 +1568,7 @@ def fused_ep_moe_v2(
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _ = unpack_operands(
+        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _, _ = unpack_operands(
             scales_gating_biases
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
@@ -1323,7 +1584,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
+        w1s_l, w2s_l, _, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
         q_g = q_g.reshape(ep, t_wire, *q_g.shape[1:])[:, :t_local].reshape(
@@ -1382,10 +1643,12 @@ def fused_ep_moe_v2(
     # Replicated for the same reason: it is indexed by global expert id.
     expert_slot_args = (expert_slot,) if has_expert_slot else ()
     expert_load_args = (expert_load,) if has_expert_load else ()
+    # Replicated: every shard computes the shared expert on its own rows.
+    shared_args = tuple(shared_expert) if has_shared else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
-        + (P(),) * (len(expert_slot_args) + len(expert_load_args))
+        + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
         + (P(ax),) * len(bias_args)
     )
     args = (
@@ -1396,6 +1659,7 @@ def fused_ep_moe_v2(
         + score_bias_args
         + expert_slot_args
         + expert_load_args
+        + shared_args
         + bias_args
     )
     if routed is not None:
@@ -1441,6 +1705,14 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        dispatch_chunks,
+        bool(tail_barrier),
+        has_shared
+        and (
+            tuple((a.shape, a.dtype) for a in shared_args),
+            float(shared_limit),
+            float(shared_output_scale),
+        ),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

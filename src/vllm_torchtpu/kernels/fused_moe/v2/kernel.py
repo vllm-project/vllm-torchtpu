@@ -57,6 +57,16 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
+# Token rows the interleaved input stream issues after one down-projection
+# output chunk's first block.
+_ISSUE_ROWS = 16
+# A multi-tile pass's input stream: its row gathers run this many tiles ahead,
+# one input slot each, and its index windows, one scalar-memory slot each,
+# _PASS_WINDOWS further. A pass covers at most two tiles, so the next pass
+# never reads the rows this one issues and every gather and window has a
+# whole pass of runway, however late in the pass the scheduler issues it.
+_PASS_ROWS_AHEAD = 4
+_PASS_WINDOWS = 4
 # How many tile heights the FFN body is emitted at, where it is emitted at
 # more than one. A tile runs the smallest rung that covers its live rows, so
 # an expert's short tail tile stops computing a full tile_m of rows nothing
@@ -199,6 +209,30 @@ def routed_rows_bound(tile_m, rows_alloc, g_local, ep):
     tile reads past the last row. Neither is a row an expert holds.
     """
     return rows_alloc - (ROWBLK - 1) * ep * g_local - tile_m
+
+
+def input_slots_for(input_key, rows_alloc):
+    """Input slots a four-bit build takes: the tuned INPUT_SLOTS for
+    `input_key` once the bucket's per-shard slab `rows_alloc` reaches its
+    INPUT_SLOTS_MIN_ROWS, else the OUT_PARITIES default.
+
+    The third, interleaved slot is a large-bucket win and a small-bucket loss
+    at the same shape, so the bucket's slab decides, not the shape alone. The
+    slab grows with the global token count, so the same minimum is a smaller
+    tokens-per-shard bucket at a wider EP.
+    """
+    slots = tuned_block_sizes.INPUT_SLOTS.get(input_key, OUT_PARITIES)
+    min_rows = tuned_block_sizes.INPUT_SLOTS_MIN_ROWS.get(input_key, 0)
+    return slots if rows_alloc >= min_rows else OUT_PARITIES
+
+
+def ffn_tiles_for(input_key, rows_alloc):
+    """Tiles per FFN pass: the tuned FFN_TILES for `input_key` once the
+    bucket's per-shard slab `rows_alloc` reaches its FFN_TILES_MIN_ROWS,
+    else one."""
+    tiles = tuned_block_sizes.FFN_TILES.get(input_key, 1)
+    min_rows = tuned_block_sizes.FFN_TILES_MIN_ROWS.get(input_key, 0)
+    return tiles if rows_alloc >= min_rows else 1
 
 
 def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
@@ -604,7 +638,13 @@ def expert_ffn_int8(
 
 
 def _all_pairs_barrier(ep):
-    """Barrier over every shard: transport peers are not only neighbours."""
+    """Barrier over every shard: transport peers are not only neighbours.
+
+    Two phases on purpose: a build without the tail barrier lets a peer that
+    finishes call N early signal the barrier semaphore for call N + 1; the
+    second phase keeps that signal from satisfying a slower shard's
+    first-phase wait of call N.
+    """
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
         pl.semaphore_signal(
@@ -632,9 +672,130 @@ def _slot_copy(src, vm, sems, slot):
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
 
 
+class _GateUpHalves:
+    """The gate and up halves of one expert's gate/up slab without their
+    padding columns, as one copy into a trimmed weight slot.
+
+    Two DMAs on the slot's semaphore; the wait counts the whole slot's bytes,
+    which is both halves.
+    """
+
+    def __init__(self, w1_hbm, w1_vm, sems, expert, slot, inter):
+        read = w1_vm.shape[-1] // 2
+        self._halves = [
+            pltpu.make_async_copy(
+                w1_hbm.at[expert, :, pl.ds(src, read)],
+                w1_vm.at[slot, :, pl.ds(dst, read)],
+                sems.at[slot],
+            )
+            for src, dst in ((0, 0), (inter, read))
+        ]
+        self._whole = pltpu.make_async_copy(
+            w1_vm.at[slot], w1_vm.at[slot], sems.at[slot]
+        )
+
+    def start(self, **kwargs):
+        for half in self._halves:
+            half.start(**kwargs)
+
+    def wait(self):
+        self._whole.wait()
+
+
 def _rows_wait(sem, ref, rows):
     """Block until `rows` rows' worth of DMAs on `sem` have landed."""
     pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
+
+
+def _transpose_bytes(v0, v1, v2, v3):
+    """The 4x4 byte transpose of four u32 word vectors: byte b of result c
+    is byte c of word b."""
+    lo8, hi8 = jnp.uint32(0x00FF00FF), jnp.uint32(0xFF00FF00)
+    a = (v0 & lo8) | ((v1 & lo8) << 8)
+    b = ((v0 >> 8) & lo8) | (v1 & hi8)
+    c = (v2 & lo8) | ((v3 & lo8) << 8)
+    d = ((v2 >> 8) & lo8) | (v3 & hi8)
+    lo16, hi16 = jnp.uint32(0x0000FFFF), jnp.uint32(0xFFFF0000)
+    return (
+        (a & lo16) | (c << 16),
+        (b & lo16) | (d << 16),
+        (a >> 16) | (c & hi16),
+        (b >> 16) | (d & hi16),
+    )
+
+
+def _relayout_staged_rows(staged, compute, src_row, dst_word_row, rows):
+    """Relay `rows` eight-bit token rows from the staging layout into the
+    compute layout.
+
+    `staged` is one input slot as [token rows * W, 128] u32, token row r's
+    lane block 4w + c in byte c of word row r * W + w (host.staged_row_words).
+    `compute` is the [rows, hidden] compute buffer as u32 [rows / 4, hidden],
+    where a word holds four consecutive token rows of one column. A word row
+    of eight token rows four apart is one strided load, so four loads and a
+    byte transpose fill four whole compute tiles: no lane or sublane moves.
+    """
+    words = compute.shape[1] // HIDDEN_LANE_BLOCK // host.PACK8
+    group = host.U32_SUBLANE_TILE * host.PACK8
+    if rows % group:
+        raise ValueError(
+            f"relayout chunks of {rows} rows are not whole {group}-row tiles"
+        )
+    for g in range(rows // group):
+        row = src_row + g * group
+        dst = pl.ds(dst_word_row + g * host.U32_SUBLANE_TILE, host.U32_SUBLANE_TILE)
+        for w in range(words):
+            parts = [
+                staged[
+                    pl.ds(
+                        (row + b) * words + w,
+                        host.U32_SUBLANE_TILE,
+                        stride=host.PACK8 * words,
+                    ),
+                    :,
+                ]
+                for b in range(host.PACK8)
+            ]
+            for c, part in enumerate(_transpose_bytes(*parts)):
+                lane_block = host.PACK8 * w + c
+                compute[
+                    dst, pl.ds(lane_block * HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+                ] = part
+
+
+def _stage_wire_rows(staged, words, rows):
+    """Stage `rows` eight-bit result rows from the compute layout into the
+    wire staging layout: the inverse of _relayout_staged_rows.
+
+    `words` is the [rows, hidden] result value as u32 [rows / 4, hidden];
+    `staged` is one out_vm parity as [token rows * W, 128] u32. The byte
+    transpose of four compute tiles gives one word row of eight token rows
+    four apart each, which is one strided store.
+    """
+    words_per_row = words.shape[1] // HIDDEN_LANE_BLOCK // host.PACK8
+    group = host.U32_SUBLANE_TILE * host.PACK8
+    if rows % group:
+        raise ValueError(f"wire staging of {rows} rows is not whole {group}-row tiles")
+    for g in range(rows // group):
+        top = g * host.U32_SUBLANE_TILE
+        for w in range(words_per_row):
+            parts = [
+                words[
+                    top : top + host.U32_SUBLANE_TILE,
+                    (host.PACK8 * w + c) * HIDDEN_LANE_BLOCK : (host.PACK8 * w + c + 1)
+                    * HIDDEN_LANE_BLOCK,
+                ]
+                for c in range(host.PACK8)
+            ]
+            for b, part in enumerate(_transpose_bytes(*parts)):
+                staged[
+                    pl.ds(
+                        (g * group + b) * words_per_row + w,
+                        host.U32_SUBLANE_TILE,
+                        stride=host.PACK8 * words_per_row,
+                    ),
+                    :,
+                ] = part
 
 
 def _and_nonempty(pred, rows):
@@ -682,12 +843,28 @@ def _build_fused_ep_moe_kernel(
     pad_scale_rows=False,
     logical_intermediate_size=None,
     packed_tables=False,
+    ffn_tiles=None,
+    tail_barrier=True,
 ):
     """Build the pallas_call and the function that invokes it.
 
     packed_tables: the routing tables arrive as the routing plan kernel's
     packed [G, 128] output (plan_kernel.py) and its [N_COUNTS, 128] count
     table, two scalar-memory copies at the kernel's head instead of eight.
+    ffn_tiles: consecutive tiles of one expert one FFN pass contracts; None
+    takes the tuned choice (ffn_tiles_for). More than one needs the
+    interleaved input stream, the compute-layout buffer, the contribution
+    slab and a single tile height, and keeps every transport per tile.
+
+    tail_barrier=False drops the all-pairs barrier after the transport
+    drain. Every write a peer makes into this shard during the call is
+    counted by an exact wait in the drain (arrival rows, mirror sublanes,
+    own-destination hops) and this shard's own sends are drained, so the
+    barrier waits for nothing the call still owes. A peer that leaves first
+    writes here again only from the next call, whose entry barrier holds it
+    until this shard has entered that call too, or from a kernel behind an
+    XLA collective. Only a caller that knows no barrier-less remote-DMA
+    kernel (pcp_streaming_rpa's round 0) can follow directly may drop it.
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -842,12 +1019,19 @@ def _build_fused_ep_moe_kernel(
     input_key = (pltpu.get_tpu_info().chip_version, tile_m, hidden, inter, rhs_qb)
     interleave_inputs = (
         rhs_packed4
-        and tuned_block_sizes.INPUT_SLOTS.get(input_key, OUT_PARITIES) == 3
+        and input_slots_for(input_key, ragged_rows_alloc) == 3
         and host.TOKEN_GATHER_TILES_PER_WINDOW == 1
     )
     layout_rows = tuned_block_sizes.INPUT_LAYOUT_ROWS.get(input_key)
+    # The relayout moves whole 32-row tiles of rows that pack four lane
+    # blocks to a word (_relayout_staged_rows).
     if not rhs_packed4 or (
-        layout_rows is not None and any(height % layout_rows for height in height_rungs)
+        layout_rows is not None
+        and (
+            any(height % layout_rows for height in height_rungs)
+            or layout_rows % (host.U32_SUBLANE_TILE * host.PACK8)
+            or host.row_lane_blocks(hidden) % host.PACK8
+        )
     ):
         layout_rows = None
     input_slots = 3 if interleave_inputs else OUT_PARITIES
@@ -892,6 +1076,92 @@ def _build_fused_ep_moe_kernel(
             input_slots=input_slots,
             cache_layout_rows=layout_rows,
         )
+    # The contribution slab exists for one reason: to give the push an HBM
+    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
+    # read straight back out of it by the push that ships it -- two local
+    # passes and, at the small buckets, about a quarter of the visit's DMA
+    # enqueues, for a buffer nothing else reads. Where a build's slab is
+    # within one tile per local expert on every shard -- the first bound
+    # tile_height_rungs checks; a short-tile build is over it by its slab
+    # padding and keeps the slab -- the tile can be shipped from `out_vm`
+    # itself, deleting the commits, the drain that gates them and the slab's
+    # traffic.
+    # It costs a staging buffer that stays live until the wire has read it,
+    # which is why a build whose visits carry several tiles keeps the slab:
+    # there the wire is the busy resource and the round trip is what keeps
+    # the tile loop off it.
+    #
+    # This subsumes the deferred commit drain the same bound used to select:
+    # deferring a wait one visit is worth nothing once the wait is gone.
+    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+    # A pass over several tiles reads them from the compute-layout buffer and
+    # issues their successors' rows from the interleaved stream, a row group
+    # per down-projection output chunk; it stages each tile in its own out_vm
+    # parity, so a tile has to commit through the slab and be full height.
+    pass_fits_build = (
+        interleave_inputs
+        and layout_rows is not None
+        and not push_from_vmem
+        and height_rungs == (tile_m,)
+    )
+    requested_ffn_tiles = ffn_tiles
+    if ffn_tiles is None:
+        ffn_tiles = (
+            ffn_tiles_for(input_key, ragged_rows_alloc) if pass_fits_build else 1
+        )
+    if ffn_tiles < 1 or (
+        ffn_tiles > 1
+        and (
+            not pass_fits_build
+            or ffn_tiles > OUT_PARITIES
+            or ffn_tiles * (tile_m // _ISSUE_ROWS) > hidden // FP4_OUTPUT_CHUNK
+        )
+    ):
+        raise ValueError(
+            f"an FFN pass over {ffn_tiles} tiles needs the interleaved input "
+            "stream, the compute-layout buffer, the contribution slab, a single "
+            f"tile height, at most {OUT_PARITIES} tiles (one per out_vm parity) "
+            "and a down-projection output chunk per issued row group"
+        )
+    # A pass build's weight slots hold only the gate/up columns and down rows
+    # the FFN reads, which is what makes room for its taller tile body.
+    slot_inter = None
+    if ffn_tiles > 1:
+        pass_inter = effective_inter if trim_gate_up_padding else None
+        pass_slots = host.fit_weight_slots(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            input_slots=_PASS_ROWS_AHEAD,
+            cache_layout_rows=layout_rows,
+            ffn_tiles=ffn_tiles,
+            logical_intermediate_size=pass_inter,
+        )
+        pass_nbuf = pass_slots.nbuf if pass_slots.fits else 0
+        # A taller pass is not worth a shorter weight runway.
+        if pass_nbuf >= slots.nbuf:
+            slots, slot_inter = pass_slots, pass_inter
+            input_slots = _PASS_ROWS_AHEAD
+        elif requested_ffn_tiles is not None:
+            raise ValueError(
+                f"an FFN pass over {ffn_tiles} tiles leaves VMEM for "
+                f"{pass_nbuf} weight slots, fewer than the {slots.nbuf} a "
+                "one-tile pass keeps"
+            )
+        else:
+            logger.info(
+                "fused EP MoE: an FFN pass over %d tiles leaves VMEM for %d "
+                "weight slots, fewer than %d; passing one tile at a time",
+                ffn_tiles,
+                pass_nbuf,
+                slots.nbuf,
+            )
+            ffn_tiles = 1
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
     # The relation the whole schedule rests on: a refill writes its slot
@@ -962,25 +1232,12 @@ def _build_fused_ep_moe_kernel(
             slots.limit / 2**20,
             host.MAX_WEIGHT_PREFETCH_DISTANCE,
         )
-    # The contribution slab exists for one reason: to give the push an HBM
-    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
-    # read straight back out of it by the push that ships it -- two local
-    # passes and, at the small buckets, about a quarter of the visit's DMA
-    # enqueues, for a buffer nothing else reads. Where a build's slab is
-    # within one tile per local expert on every shard -- the first bound
-    # tile_height_rungs checks; a short-tile build is over it by its slab
-    # padding and keeps the slab -- the tile can be shipped from `out_vm`
-    # itself, deleting the commits, the drain that gates them and the slab's
-    # traffic.
-    # It costs a staging buffer that stays live until the wire has read it,
-    # which is why a build whose visits carry several tiles keeps the slab:
-    # there the wire is the busy resource and the round trip is what keeps
-    # the tile loop off it.
-    #
-    # This subsumes the deferred commit drain the same bound used to select:
-    # deferring a wait one visit is worth nothing once the wait is gone.
-    tile_plan_capacity = ragged_rows_alloc // tile_m + g_local + 3
-    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+    # Every tile, plus the ones the interleaved stream reads past the last.
+    if ffn_tiles > 1:
+        stream_ahead, gather_windows = _PASS_ROWS_AHEAD + _PASS_WINDOWS, _PASS_WINDOWS
+    else:
+        stream_ahead, gather_windows = 3, 2
+    tile_plan_capacity = ragged_rows_alloc // tile_m + g_local + stream_ahead
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -999,7 +1256,28 @@ def _build_fused_ep_moe_kernel(
         input_slots=input_slots,
         cache_layout_rows=layout_rows,
         pad_scale_rows=pad_scale_rows,
+        ffn_tiles=ffn_tiles,
+        logical_intermediate_size=slot_inter,
     )
+
+    # The result staging is word rows too where the tile ships from the
+    # contribution slab: shipping from out_vm itself takes the row layout.
+    wire_words = layout_rows is not None and not push_from_vmem
+
+    def _vmem_buffer(name, shape, dtype):
+        """(shape, dtype) a declared VMEM array is allocated as: the input and
+        result staging of a build with the compute-layout buffer are word
+        rows."""
+        if not (
+            (name == "lhs_vm" and layout_rows is not None)
+            or (name == "out_vm" and wire_words)
+        ):
+            return shape, dtype
+        if jnp.dtype(dtype).itemsize != 1:
+            raise ValueError(f"{name} stages eight-bit rows as words, not {dtype}")
+        slots, rows = shape[:2]
+        words = (slots, rows * host.staged_row_words(hidden), HIDDEN_LANE_BLOCK)
+        return words, jnp.uint32
 
     def kernel(*refs):
         it = iter(refs)
@@ -1132,6 +1410,47 @@ def _build_fused_ep_moe_kernel(
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
         lhs_compute_vm = next(it) if layout_rows is not None else None
+        # With the compute-layout buffer the staging is word rows
+        # (_vmem_buffer), and a token row moves as its words.
+        if layout_rows is not None:
+            row_words = host.staged_row_words(hidden)
+            lhs_rows_hbm = lhs_hbm.bitcast(jnp.uint32)
+
+            def lhs_row(slot, row):
+                return lhs_vm.at[slot, pl.ds(row * row_words, row_words)]
+
+            def lhs_rows(slot, rows):
+                return lhs_vm.at[slot, pl.ds(0, rows * row_words)]
+
+        else:
+            lhs_rows_hbm = lhs_hbm
+
+            def lhs_row(slot, row):
+                return lhs_vm.at[slot, row]
+
+            def lhs_rows(slot, rows):
+                return lhs_vm.at[slot, pl.ds(0, rows)]
+
+        if wire_words:
+            out_words = host.staged_row_words(hidden)
+            contrib_words = contrib_hbm.bitcast(jnp.uint32).reshape(
+                contrib_hbm.shape[0] * out_words, HIDDEN_LANE_BLOCK
+            )
+
+            def out_rows(parity, row, rows):
+                return out_vm.at[parity, pl.ds(row * out_words, rows * out_words)]
+
+            def contrib_rows(row, rows):
+                return contrib_words.at[pl.ds(row * out_words, rows * out_words)]
+
+        else:
+
+            def out_rows(parity, row, rows):
+                return out_vm.at[parity, pl.ds(row, rows)]
+
+            def contrib_rows(row, rows):
+                return contrib_hbm.at[pl.ds(row, rows)]
+
         if interleave_inputs:
             token_gather_sems = next(it)
             token_gather_sem0, token_gather_sem1 = (
@@ -1175,6 +1494,8 @@ def _build_fused_ep_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if slot_inter is not None:
+                return _GateUpHalves(w1_hbm, w1_vm, w1_sems, expert, slot, inter)
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
@@ -1310,11 +1631,16 @@ def _build_fused_ep_moe_kernel(
                 # N.B. b is the contraction-block index.
                 if wait_slab is not None and n_start == 0:
                     wait_slab(w1_copy, b)
+                # A trimmed slot holds the up half right after the gate half's
+                # read columns.
+                slot_column = n_start
+                if slot_inter is not None and n_start >= inter:
+                    slot_column = n_start - (inter - slot_inter)
                 block = pltpu.bitcast(
                     w1_vm[
                         slot,
                         pl.ds(b * packed_rows, packed_rows),
-                        pl.ds(n_start, n_end - n_start),
+                        pl.ds(slot_column, n_end - n_start),
                     ],
                     FP4,
                 ).astype(FP8)
@@ -1453,8 +1779,8 @@ def _build_fused_ep_moe_kernel(
                             )
                         token = gather_smem[gather_offset + source_row]
                         pltpu.make_async_copy(
-                            lhs_hbm.at[token],
-                            lhs_vm.at[slot, i * ROWBLK + r],
+                            lhs_rows_hbm.at[token],
+                            lhs_row(slot, i * ROWBLK + r),
                             lhs_sems.at[slot],
                         ).start()
                     return _
@@ -1490,8 +1816,8 @@ def _build_fused_ep_moe_kernel(
             # Sems count bytes, so the split wait is exact under any landing
             # order.
             pltpu.make_async_copy(
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
+                lhs_rows(slot, live_rows),
+                lhs_rows(slot, live_rows),
                 lhs_sems.at[slot],
             ).wait()
             if has_act_scale:
@@ -1499,6 +1825,60 @@ def _build_fused_ep_moe_kernel(
                 pltpu.make_async_copy(
                     ls_vm.at[slot], ls_vm.at[slot], lhs_sems.at[slot]
                 ).wait()
+
+        def stream_tile(k):
+            """(slab base, rows, input slot, index offset) of tile k of a
+            multi-tile pass's stream."""
+            base = tile_plan_sm[k * 3 + 0]
+            _, offset = gather_dma_coords(base)
+            window = lax.rem(k, jnp.int32(gather_windows))
+            return (
+                base,
+                tile_plan_sm[k * 3 + 1],
+                tile_plan_sm[k * 3 + 2],
+                window * gather_window_rows + offset,
+            )
+
+        def issue_stream_rows(tile, group):
+            """Gather row group `group` of a stream tile into its input slot."""
+            _, n_rows, input_slot, index_at = tile
+            for r in range(_ISSUE_ROWS):
+                dst_row = group * _ISSUE_ROWS + r
+                src_row = jnp.minimum(jnp.int32(dst_row), n_rows - 1)
+                pltpu.make_async_copy(
+                    lhs_rows_hbm.at[token_gather_sm[index_at + src_row]],
+                    lhs_row(input_slot, dst_row),
+                    lhs_sems.at[input_slot],
+                ).start()
+
+        def issue_stream_scales(tile):
+            """Start a stream tile's row-scale window."""
+            base, _, input_slot, _ = tile
+            if has_act_scale:
+                assert ls_hbm is not None and ls_vm is not None
+                pltpu.make_async_copy(
+                    ls_hbm.at[pl.ds(base // HIDDEN_LANE_BLOCK, ls_window_rows)],
+                    ls_vm.at[input_slot],
+                    lhs_sems.at[input_slot],
+                ).start()
+
+        def issue_live_rows(k):
+            """Gather only the row groups stream tile k's live rows reach.
+
+            The rows past them are never shipped; the FFN computes them on
+            whatever the slot holds, which is safe while every one of its
+            steps is per row. The tile plan's row count becomes what the
+            tile's wait owes."""
+            tile = stream_tile(k)
+            groups = -(-tile[1] // _ISSUE_ROWS)
+
+            def issue_group(group, unused):
+                issue_stream_rows(tile, group)
+                return unused
+
+            lax.fori_loop(0, groups, issue_group, jnp.int32(0))
+            issue_stream_scales(tile)
+            tile_plan_sm[k * 3 + 1] = groups * _ISSUE_ROWS
 
         def _mirror_base(e):
             """Sublane expert e's tiles start at in the contribution mirror.
@@ -1677,10 +2057,8 @@ def _build_fused_ep_moe_kernel(
                         parity=parity,
                     ):
                         pltpu.make_async_copy(
-                            out_vm.at[
-                                parity, pl.ds(src_block * ROWBLK, overlap * ROWBLK)
-                            ],
-                            contrib_hbm.at[pl.ds(dst_block * ROWBLK, overlap * ROWBLK)],
+                            out_rows(parity, src_block * ROWBLK, overlap * ROWBLK),
+                            contrib_rows(dst_block * ROWBLK, overlap * ROWBLK),
                             commit_sems.at[parity],
                         ).start()
 
@@ -1892,8 +2270,8 @@ def _build_fused_ep_moe_kernel(
                                 copy_slot * gather_window_rows + copy_offset + src_row
                             ]
                             pltpu.make_async_copy(
-                                lhs_hbm.at[token],
-                                lhs_vm.at[copy_input_slot, dst_row],
+                                lhs_rows_hbm.at[token],
+                                lhs_row(copy_input_slot, dst_row),
                                 lhs_sems.at[copy_input_slot],
                             ).start()
                         if column == 0 and has_act_scale:
@@ -1937,11 +2315,13 @@ def _build_fused_ep_moe_kernel(
                         # the final-layout Ref instead of loading a full SSA tile.
                         def convert_rows(block, unused):
                             assert layout_rows is not None
-                            row = block * layout_rows
-                            raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
                             assert lhs_compute_vm is not None
-                            lhs_compute_vm[pl.ds(row, layout_rows), :] = raw.reshape(
-                                layout_rows, hidden
+                            _relayout_staged_rows(
+                                lhs_vm.at[input_slot],
+                                lhs_compute_vm.bitcast(jnp.uint32),
+                                block * layout_rows,
+                                block * (layout_rows // host.PACK8),
+                                layout_rows,
                             )
                             return unused
 
@@ -2071,14 +2451,24 @@ def _build_fused_ep_moe_kernel(
                         wire_dtype=form.wire_dtype,
                         tile_m=height,
                     )
-                    wire_rows_staged = wire_rows.reshape(
-                        height, lane_blocks, HIDDEN_LANE_BLOCK
-                    )
                     wire_scales_staged = wire_scales.reshape(1, height)
 
                     def store_parity(static_parity):
                         """Stage the tile's rows and scales in one out_vm
                         slot."""
+                        if wire_words:
+                            _stage_wire_rows(
+                                out_vm.at[static_parity],
+                                pltpu.bitcast(wire_rows, jnp.uint32),
+                                height,
+                            )
+                            oscl_vm[static_parity, :, pl.ds(0, height)] = (
+                                wire_scales_staged
+                            )
+                            return
+                        wire_rows_staged = wire_rows.reshape(
+                            height, lane_blocks, HIDDEN_LANE_BLOCK
+                        )
                         if full:
                             out_vm[static_parity] = wire_rows_staged
                             oscl_vm[static_parity] = wire_scales_staged
@@ -2132,7 +2522,236 @@ def _build_fused_ep_moe_kernel(
                     wslot,
                 )
 
-            carry = lax.fori_loop(0, n_tiles, tile_body, carry)
+            def bias_rows():
+                """This expert's (gate/up bias, down bias) rows, or None each
+                where the model carries none."""
+                return (
+                    cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None,
+                    cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :] if has_w2_bias else None,
+                )
+
+            def relayout_rows(input_slot, row0, height):
+                """Copy `height` raw rows of input slot `input_slot` into the
+                compute-layout buffer from row `row0`, a row chunk at a time:
+                a real row loop bounds the relayout temporaries, and the gate/up
+                matmul reads K slices from the final-layout Ref instead of
+                loading a full SSA tile."""
+                assert layout_rows is not None and lhs_compute_vm is not None
+
+                def convert_rows(block, unused):
+                    _relayout_staged_rows(
+                        lhs_vm.at[input_slot],
+                        lhs_compute_vm.bitcast(jnp.uint32),
+                        block * layout_rows - row0,
+                        block * (layout_rows // host.PACK8),
+                        layout_rows,
+                    )
+                    return unused
+
+                first = row0 // layout_rows
+                lax.fori_loop(
+                    first, first + height // layout_rows, convert_rows, jnp.int32(0)
+                )
+
+            def fp4_ffn(act_rows, act_scales, first_tile, last_tile, after_down_dot):
+                """The four-bit FFN on `act_rows`, through to the wire rows
+                and their scales.
+
+                The block scales apply inside expert_ffn_blockscale, so the
+                wire epilogue must not apply w2s again.
+                """
+                assert w1s_vm is not None and w2s_vm is not None
+                w1b_row, w2b_row = bias_rows()
+                if pad_scale_rows:
+                    # The slot holds the padded table; the rows past the last
+                    # block are padding.
+                    w1s_blocks = w1s_vm[slot, pl.ds(0, hidden // rhs_qb), :]
+                    w2s_blocks = w2s_vm[slot, pl.ds(0, inter // rhs_qb), :]
+                else:
+                    w1s_blocks = w1s_vm[slot]  # [nb1, 2*inter] f32
+                    w2s_blocks = w2s_vm[slot]  # [nb2, hidden] f32
+                w1_block, w2_block = _fp4_block_readers(
+                    slot,
+                    wait_slab=(
+                        _slab_waiter(e, slot, first_tile) if streams_weights else None
+                    ),
+                    slab_retired=(
+                        _start_next_gate_up(visit_i, slot, last_tile)
+                        if starts_next_weights
+                        else None
+                    ),
+                )
+                acc2, mid_scale = expert_ffn_blockscale(
+                    act_rows,
+                    act_scales,
+                    w1_block,
+                    w2_block,
+                    w1s_blocks,
+                    w2s_blocks,
+                    qb=rhs_qb,
+                    act_fn=act_fn,
+                    w1b=w1b_row,
+                    after_down_dot=after_down_dot,
+                    logical_intermediate_size=(
+                        effective_inter if trim_gate_up_padding else None
+                    ),
+                )
+                return wire_row_and_scale(
+                    acc2,
+                    mid_scale,
+                    w2b=w2b_row,
+                    wire_dtype=form.wire_dtype,
+                    tile_m=act_rows.shape[0],
+                )
+
+            def stream_pass(carried, first, span):
+                """One FFN pass over this expert's `span` tiles from tile
+                `first`, on the interleaved input stream.
+
+                The pass consumes the stream's tiles tile_count .. +span-1;
+                the stream has issued the rows of the _PASS_ROWS_AHEAD tiles
+                from tile_count and the index windows of the _PASS_WINDOWS
+                after those. The pass waits the windows of the `span` tiles
+                _PASS_ROWS_AHEAD ahead at its head, gathers their rows into the
+                input slots its own tiles leave, and starts the windows
+                _PASS_WINDOWS further on at its end.
+                Each tile keeps its own input slot, out_vm parity, commits and
+                scale-mirror sublane.
+                """
+                assert lhs_compute_vm is not None
+                tile_count = carried[0]
+                tiles = [tile_count + j for j in range(span)]
+                parities = [lax.rem(k, jnp.int32(OUT_PARITIES)) for k in tiles]
+                live_rows = [
+                    jnp.minimum(rows - (first + j) * tile_m, tile_m)
+                    for j in range(span)
+                ]
+                for k in tiles:
+                    lhs_ready_tile(tile_plan_sm[k * 3 + 1], tile_plan_sm[k * 3 + 2])
+                ahead = [tile_count + _PASS_ROWS_AHEAD + j for j in range(span)]
+                for k in ahead:
+                    wait_gather_window(
+                        tile_plan_sm[k * 3 + 0], lax.rem(k, jnp.int32(gather_windows))
+                    )
+                # A full pass gathers whole tiles, static slices with no branch
+                # that hide in its down projection. A short one ends an expert
+                # of few rows, and the visit list runs from most rows to fewest:
+                # the tiles ahead have few too, and their dead rows' descriptors
+                # would slow the weight stream that bounds such visits.
+                issue_input_chunk = None
+                if span == ffn_tiles:
+                    issued = [stream_tile(k) for k in ahead]
+                    tile_columns = tile_m // _ISSUE_ROWS
+                    for k in ahead:
+                        tile_plan_sm[k * 3 + 1] = jnp.int32(tile_m)
+
+                    def issue_input_chunk(column):
+                        # Tile j's rows go out after down-projection output
+                        # chunks j * tile_columns onward.
+                        j, group = divmod(column, tile_columns)
+                        if j < span:
+                            issue_stream_rows(issued[j], group)
+                            if group == 0:
+                                issue_stream_scales(issued[j])
+
+                # Read the row scales before the relayout loops: the stream
+                # refills a slot this pass has consumed.
+                act_scales = None
+                if has_act_scale:
+                    act_scales = jnp.concatenate(
+                        [
+                            _tile_row_scales(
+                                cast(jax.Ref, ls_vm)[tile_plan_sm[k * 3 + 2]],
+                                slab_base + (first + j) * tile_m,
+                                tile_m,
+                            )
+                            for j, k in enumerate(tiles)
+                        ],
+                        axis=0,
+                    )
+                for j, k in enumerate(tiles):
+                    relayout_rows(tile_plan_sm[k * 3 + 2], j * tile_m, tile_m)
+                if issue_input_chunk is None:
+                    for k in ahead:
+                        issue_live_rows(k)
+                wire_rows, wire_scales = fp4_ffn(
+                    lhs_compute_vm.at[pl.ds(0, span * tile_m), :],
+                    act_scales,
+                    first == 0,
+                    first + span == n_tiles,
+                    issue_input_chunk,
+                )
+                if wire_words:
+                    wire_rows = pltpu.bitcast(wire_rows, jnp.uint32)
+                else:
+                    wire_rows = wire_rows.reshape(
+                        span * tile_m, lane_blocks, HIDDEN_LANE_BLOCK
+                    )
+
+                # out_vm reuse guards, as late as the stores they guard: the
+                # commits they wait were issued a pass ago.
+                for parity in parities:
+                    pending = jnp.where(parity == 0, carried[1], carried[2])
+
+                    @pl.when(pending > 0)
+                    def _(parity=parity, pending=pending):
+                        wait_commits(parity, pending)
+
+                for j, parity in enumerate(parities):
+                    if wire_words:
+                        quarter = tile_m // host.PACK8
+                        _stage_wire_rows(
+                            out_vm.at[parity],
+                            wire_rows[j * quarter : (j + 1) * quarter],
+                            tile_m,
+                        )
+                    else:
+                        out_vm[parity] = wire_rows[j * tile_m : (j + 1) * tile_m]
+                    oscl_vm[parity] = wire_scales[
+                        j * tile_m : (j + 1) * tile_m
+                    ].reshape(1, tile_m)
+
+                for j, parity in enumerate(parities):
+                    commit_tile(
+                        parity,
+                        first + j,
+                        (first + j) * tile_blocks,
+                        live_rows[j] // ROWBLK,
+                    )
+                for k in (
+                    tile_count + _PASS_ROWS_AHEAD + _PASS_WINDOWS + j
+                    for j in range(span)
+                ):
+                    issue_gather_window(
+                        tile_plan_sm[k * 3 + 0], lax.rem(k, jnp.int32(gather_windows))
+                    )
+
+            def stream_step(s, carried):
+                """Pass s over this expert's tiles: ffn_tiles of them, or the
+                ones left."""
+                tile_count = carried[0]
+                first = s * ffn_tiles
+                span = jnp.minimum(n_tiles - first, ffn_tiles)
+                for static_span in range(1, ffn_tiles + 1):
+                    pl.when(span == static_span)(
+                        functools.partial(stream_pass, carried, first, static_span)
+                    )
+                # What each parity owes once the pass has committed: its last
+                # tile's live blocks.
+                pending = [carried[1], carried[2]]
+                for j in range(ffn_tiles):
+                    parity = lax.rem(tile_count + j, jnp.int32(OUT_PARITIES))
+                    blocks = jnp.minimum(rows - (first + j) * tile_m, tile_m) // ROWBLK
+                    for p in range(OUT_PARITIES):
+                        pending[p] = jnp.where(
+                            jnp.logical_and(j < span, parity == p), blocks, pending[p]
+                        )
+                return (tile_count + span, *pending, wslot)
+
+            if ffn_tiles > 1:
+                carry = lax.fori_loop(0, -(-n_tiles // ffn_tiles), stream_step, carry)
+            else:
+                carry = lax.fori_loop(0, n_tiles, tile_body, carry)
 
             if starts_next_weights:
                 # What the tile loop was still reading to its last block: the
@@ -2209,12 +2828,24 @@ def _build_fused_ep_moe_kernel(
                     tile_plan_sm[(total_tiles - 1) * 3 + 0],
                     tile_plan_sm[(total_tiles - 1) * 3 + 1],
                 )
-                for j in range(3):
+                # The tiles the stream runs ahead past the last one read a
+                # real window and rows that nothing consumes.
+                for j in range(stream_ahead):
                     tile_plan_sm[(total_tiles + j) * 3 + 0] = last_base
                     tile_plan_sm[(total_tiles + j) * 3 + 1] = last_rows
                     tile_plan_sm[(total_tiles + j) * 3 + 2] = lax.rem(
                         total_tiles + j, jnp.int32(input_slots)
                     )
+                if ffn_tiles > 1:
+                    for j in range(_PASS_ROWS_AHEAD):
+                        issue_gather_window(tile_plan_sm[j * 3 + 0], jnp.int32(j))
+                        wait_gather_window(tile_plan_sm[j * 3 + 0], jnp.int32(j))
+                        issue_live_rows(jnp.int32(j))
+                    for j in range(_PASS_ROWS_AHEAD, stream_ahead):
+                        issue_gather_window(
+                            tile_plan_sm[j * 3 + 0], jnp.int32(j % gather_windows)
+                        )
+                    return
                 for j in range(2):
                     base_row = tile_plan_sm[(j) * 3 + 0]
                     issue_gather_window(base_row, jnp.int32(j))
@@ -2349,6 +2980,16 @@ def _build_fused_ep_moe_kernel(
 
             @pl.when(n_visit > 0)
             def drain_last_input():
+                if ffn_tiles > 1:
+                    for k in (total_tiles + j for j in range(_PASS_ROWS_AHEAD)):
+                        lhs_ready_tile(tile_plan_sm[k * 3 + 1], tile_plan_sm[k * 3 + 2])
+                    for j in range(_PASS_ROWS_AHEAD, stream_ahead):
+                        k = total_tiles + j
+                        wait_gather_window(
+                            tile_plan_sm[k * 3 + 0],
+                            lax.rem(k, jnp.int32(gather_windows)),
+                        )
+                    return
                 for j in range(2):
                     lhs_ready_tile(tile_m, tile_plan_sm[(total_tiles + j) * 3 + 2])
                 wait_gather_window(
@@ -2356,7 +2997,8 @@ def _build_fused_ep_moe_kernel(
                     lax.rem(carry_end[0], jnp.int32(2)),
                 )
 
-        _all_pairs_barrier(ep)
+        if tail_barrier:
+            _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The VMEM buffers come from the same list the VMEM accounting sums, in
@@ -2369,7 +3011,7 @@ def _build_fused_ep_moe_kernel(
             # Input3 uses two views of one allocation plus a flat tile plan.
             *(
                 [
-                    pltpu.SMEM((2 * gather_window_rows,), jnp.int32),
+                    pltpu.SMEM((gather_windows * gather_window_rows,), jnp.int32),
                     pltpu.SMEM((tile_plan_capacity * 3,), jnp.int32),
                 ]
                 if interleave_inputs
@@ -2379,10 +3021,13 @@ def _build_fused_ep_moe_kernel(
                 ]
             ),
         ]
-        + [pltpu.VMEM(shape, dtype) for _, shape, dtype in declared_vmem_arrays]
+        + [
+            pltpu.VMEM(*_vmem_buffer(name, shape, dtype))
+            for name, shape, dtype in declared_vmem_arrays
+        ]
         + [
             *(
-                [pltpu.SemaphoreType.DMA((2,))]
+                [pltpu.SemaphoreType.DMA((gather_windows,))]
                 if interleave_inputs
                 else [
                     pltpu.SemaphoreType.DMA,
@@ -2488,6 +3133,7 @@ def _build_fused_ep_moe_kernel(
             f"_g{g_local}_c{capacity}_nb{nbuf}"
             f"{'_i3' if interleave_inputs else ''}"
             f"{f'_lhscache{layout_rows}' if layout_rows is not None else ''}"
+            f"{f'_ffn{ffn_tiles}' if ffn_tiles > 1 else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -2650,15 +3296,12 @@ def build_fused_ep_moe_kernel(**kwargs):
 # Here each arrival row lands in VMEM as one DMA and is reduced where it lands,
 # so the combine moves the rows in and the tokens out and nothing else.
 #
-# The row DMAs are emitted BESIDE the reduction rather than in a loop of their
-# own: they are scalar-unit work against a body that runs the vector unit, so
-# in one basic block the scheduler packs them into slots the reduction leaves
-# empty, and in a block of their own they are 20480 serial descriptor issues.
-#
-# What the schedule costs is the DESCRIPTOR, not the arithmetic: the body holds
-# at ~7.8 bundles per 4 KiB row however much vector work is taken out of it, so
-# the two things worth doing to it are shortening the scalar sequence a row
-# needs and keeping both DMA queues fed.
+# A row DMA is scalar-unit work (address arithmetic and issue, ~4 bundles a
+# descriptor) and the reduction is vector work, yet in one block the
+# scheduler issues the whole descriptor chain first and the reduction's own
+# scalar inputs (its coefficients) wait behind it. The output relayout at the
+# end of a step needs no scalar work at all, so part of the next rows are
+# started there instead (COMBINE_TAIL_SLOTS).
 # --------------------------------------------------------------------------- #
 # Tokens one combine step stages: the staging buffer is this many times topk
 # arrival rows, double-buffered against the step in flight.
@@ -2680,17 +3323,27 @@ COMBINE_MIN_TOKENS = 256
 COMBINE_PARITIES = 4
 # Steps of row lead. A step's rows are waited at its head, so at one step of
 # lead the DMA queue drains to empty at every boundary and refills from cold;
-# more lead keeps descriptors in flight across it. Must divide the rotation:
+# more lead keeps descriptors in flight across it.
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
-COMBINE_LEAD = 2
+COMBINE_LEAD = 3
+# Slots of each token whose row is started beside the step's output relayout;
+# the rest are started beside the reduction. Any value is correct for any
+# topk (it is capped at topk). Both knobs were tuned together on one shape --
+# one v7x core, bf16 rows of 6144, topk 4, t_local=1024 (us):
+#   lead 2: 0 / 1 / 2 / 3 slots  27.1 / 26.1 / 26.6 / 27.9
+#   lead 3: 0 / 1 / 2 / 3 slots  26.4 / 25.1 / 24.4 / 24.1; side by side,
+#           3 slots is 0.35 us faster than 2 but 876 bundles larger.
+COMBINE_TAIL_SLOTS = 2
 
 
 def combine_step_tokens(t_local):
     """Tokens a combine step stages, or 0 where this path does not apply.
 
-    The step loop is unrolled by parity so that every VMEM store has a static
-    buffer index, which needs an even step count; the group width has to divide
-    the step; and the fixed cost is only worth paying above COMBINE_MIN_TOKENS.
+    The steady-state loop is unrolled over whole rotations of COMBINE_PARITIES
+    steps (static buffer indices) and the last COMBINE_LEAD steps run apart,
+    which needs steps % COMBINE_PARITIES == 0 and steps > COMBINE_LEAD; the
+    group width has to divide the step; and the fixed cost is only worth
+    paying above COMBINE_MIN_TOKENS.
     """
     if t_local < COMBINE_MIN_TOKENS:
         return 0
@@ -2709,7 +3362,9 @@ def combine_step_tokens(t_local):
     return 0
 
 
-def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype):
+def _build_combine_kernel(
+    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, add_scale=None
+):
     """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
@@ -2724,6 +3379,11 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     therefore runs in the ROW's layout and only its bf16 result is relaid out,
     so the sublane shuffle sees one bf16 token per group instead of topk
     packed-f8 rows, and the live accumulator is one token wide.
+
+    With `add_scale`, the call also takes a token mask and an addend of the
+    output's shape and returns addend + out * add_scale, out zero on masked
+    tokens: what the layer's caller makes of the two, each op in `out_dtype`,
+    without writing the combined rows to HBM and reading them back.
     """
     tb = combine_step_tokens(t_local)
     steps = t_local // tb
@@ -2731,9 +3391,22 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
 
-    def kernel(
-        pos_sm, coef_sm, arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems
-    ):
+    fold = add_scale is not None
+
+    def kernel(pos_sm, coef_sm, *refs):
+        if fold:
+            keep_sm, arr_hbm, add_hbm, *refs, add_vm, add_sems = refs
+        else:
+            arr_hbm, *refs = refs
+        out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems = refs
+
+        def add_copy(step, parity):
+            return pltpu.make_async_copy(
+                add_hbm.at[pl.ds(step * tb, tb)],
+                add_vm.at[parity],
+                add_sems.at[parity],
+            )
+
         def start_row(base, parity, i, k):
             # Alternate queues by slot: this kernel is one 4 KiB descriptor per
             # arrival row and an in-order queue retires descriptors at a fixed
@@ -2755,20 +3428,24 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                     * coef_sm[(base + i) * topk + k]
                 )
                 acc = term if acc is None else acc + term
+            if fold:
+                acc = jnp.where(keep_sm[base + i] != 0, acc, jnp.zeros_like(acc))
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
 
-        def one_step(step, parity):
-            # The step's rows were started a step ago; the next step's are
-            # started beside this one's reduction, so their descriptor issue
-            # rides in slots the vector work leaves empty. The last step
-            # re-starts its own rows rather than branching -- the copy is never
-            # read and is drained below.
-            nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
+        def one_step(step, parity, starts):
+            # The step's rows were started COMBINE_LEAD steps ago; with
+            # `starts`, the rows COMBINE_LEAD steps ahead are started during
+            # this one (the last COMBINE_LEAD steps have none to start).
+            nxt = (step + COMBINE_LEAD) * tb
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
             pltpu.make_async_copy(
                 rows_vm.at[parity], rows_vm.at[parity], row_sems.at[parity]
             ).wait()
+            if fold:
+                add_copy(0, parity).wait()
+                if starts:
+                    add_copy(step + COMBINE_LEAD, npar).start()
 
             @pl.when(step >= COMBINE_PARITIES)
             def _():
@@ -2776,37 +3453,59 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                     out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
                 ).wait()
 
+            tail_slots = min(COMBINE_TAIL_SLOTS, topk) if starts else 0
+            chunk_slots = range(tail_slots, topk) if starts else ()
+
             def one_chunk(chunk, carry):
                 for u in range(COMBINE_CHUNK):
                     i = chunk * COMBINE_CHUNK + u
-                    for k in range(topk):
+                    for k in chunk_slots:
                         start_row(nxt, npar, i, k)
                     reduce_token(base, parity, i)
                 return carry
 
             lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
             for g in range(groups):
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
-                )
+                for i in range(g * gt, (g + 1) * gt):
+                    for k in range(tail_slots):
+                        start_row(nxt, npar, i, k)
+                tokens = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+                if fold:
+                    tokens = add_vm[parity, pl.ds(g * gt, gt)] + tokens * jnp.asarray(
+                        add_scale, out_dtype
+                    )
+                out_vm[parity, pl.ds(g * gt, gt)] = tokens
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
 
-        def step_pair(pair, carry):
-            for parity in range(COMBINE_PARITIES):
-                one_step(pair * COMBINE_PARITIES + parity, parity)
-            return carry
-
-        for p in range(COMBINE_LEAD):
+        def first(p, carry):
+            if fold:
+                add_copy(p, p).start()
             for i in range(tb):
                 for k in range(topk):
                     start_row(p * tb, p, i, k)
-        lax.fori_loop(0, steps // COMBINE_PARITIES, step_pair, jnp.int32(0))
-        # The last COMBINE_LEAD steps re-start the final step's rows into the
-        # buffers the loop no longer reads; drain them, and the stores.
-        for p in range(COMBINE_LEAD):
-            pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
+            return carry
+
+        def rotation(r, carry):
+            for parity in range(COMBINE_PARITIES):
+                one_step(r * COMBINE_PARITIES + parity, parity, True)
+            return carry
+
+        def last(step, carry):
+            one_step(step, step % COMBINE_PARITIES, False)
+            return carry
+
+        # Every step body is traced once: whole rotations that start rows, the
+        # final rotation's steps that still do, then the last COMBINE_LEAD
+        # (steps % COMBINE_PARITIES == 0) with nothing to start, whose parity
+        # is a loop index rather than a constant -- they only reduce.
+        rotations = steps // COMBINE_PARITIES
+        lax.fori_loop(0, COMBINE_LEAD, first, jnp.int32(0))
+        lax.fori_loop(0, rotations - 1, rotation, jnp.int32(0))
+        for parity in range(COMBINE_PARITIES - COMBINE_LEAD):
+            one_step((rotations - 1) * COMBINE_PARITIES + parity, parity, True)
+        lax.fori_loop(steps - COMBINE_LEAD, steps, last, jnp.int32(0))
         for p in range(COMBINE_PARITIES):
             pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
 
@@ -2814,8 +3513,8 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
-            in_specs=[hbm],
+            num_scalar_prefetch=2 + fold,
+            in_specs=[hbm] * (1 + fold),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM(
@@ -2825,6 +3524,14 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                *(
+                    (
+                        pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
+                        pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                    )
+                    if fold
+                    else ()
+                ),
             ),
             grid=(),
         ),
@@ -2832,10 +3539,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
-        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
+        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}" + ("_add" if fold else ""),
     )
 
-    def fn(arrivals, coef, pos):
+    def fn(arrivals, coef, pos, keep=None, addend=None):
         # Both tables flatten TOKEN-major, so a token's topk entries are one
         # contiguous SMEM run and its 2 * topk scalar reads share a single
         # address computation. That is also the order the plan builds them in,
@@ -2846,7 +3553,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"[{t_local}, {topk}] tables, got pos "
                 f"{pos.shape} and coef {coef.shape}"
             )
-        return call(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
+        tables = pos.astype(jnp.int32).reshape(-1), coef.reshape(-1)
+        if not fold:
+            return call(*tables, arrivals)
+        return call(*tables, keep.astype(jnp.int32).reshape(-1), arrivals, addend)
 
     return fn
 

@@ -1606,9 +1606,10 @@ class TestModelInitAndWeights:
             mock_pack.assert_called_once_with([])
 
     @patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate")
+    @patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_ffn_entry")
     @patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_shifted_mhc")
     def test_model_init_validation_and_ced_setup(
-        self, _mock_shifted_mhc, _mock_engram_gate
+        self, _mock_shifted_mhc, _mock_ffn_entry, _mock_engram_gate
     ) -> None:
         def fake_super_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
             torch.nn.Module.__init__(self)

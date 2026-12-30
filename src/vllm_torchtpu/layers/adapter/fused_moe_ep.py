@@ -42,7 +42,6 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
-import functools
 from enum import StrEnum
 from typing import Any
 
@@ -127,11 +126,13 @@ _RANK_BUFFER: Any = None
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
 # Set beside the op when it was built with the layer's shared expert inside
-# (MOE_FUSED_EP_PUSH_SHARED_EXPERT): the swiglu limit it closed over.
+# (MOE_FUSED_EP_PUSH_SHARED_EXPERT, MOE_FUSED_EP_V2_SHARED_ADD): the swiglu
+# limit it closed over.
 FUSED_MOE_EP_SHARED_LIMIT_ATTR = "_fused_moe_ep_shared_limit"
 # Set beside it when the op also scales the routed output and adds the shared
-# expert's (MOE_FUSED_EP_PUSH_SHARED_ADD): the scale it applies. The op then
-# returns that one sum, and the MoE runner neither scales nor adds.
+# expert's (MOE_FUSED_EP_PUSH_SHARED_ADD, MOE_FUSED_EP_V2_SHARED_ADD): the
+# scale it applies. The op then returns that one sum, and the MoE runner
+# neither scales nor adds.
 FUSED_MOE_EP_SHARED_SCALE_ATTR = "_fused_moe_ep_shared_scale"
 # Set on a layer's routed experts by the TPU MoE runner that owns them: the
 # routed scale that runner applies to the routed output before the shared add.
@@ -147,6 +148,23 @@ DSPARK_DRAFT_MOE_ATTR = "_dspark_draft_moe"
 # exchange around the shared expert (MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE), by
 # `mark_split_exchange_moe`.
 SPLIT_EXCHANGE_MOE_ATTR = "_split_exchange_moe"
+
+
+def prefill_dispatch_chunks(tokens: int) -> int:
+    """All-gathers fused EP v2 splits its activation dispatch into at this many
+    tokens per device (1 = one): MOE_FUSED_EP_V2_DISPATCH_CHUNKS from
+    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges.
+    The split-SparseCore activation gather (a topology preprocessing backend
+    for a few hundred rows per device) takes no chunks; a token floor low
+    enough to reach it is refused by fused_ep_moe_v2."""
+    chunks = envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS
+    if (
+        chunks <= 1
+        or tokens < envs.MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS
+        or tokens % (chunks * 128)
+    ):
+        return 1
+    return chunks
 
 
 def mark_split_exchange_moe(experts) -> None:
@@ -230,6 +248,7 @@ def _build_op(
     split_exchange=False,
     shared_limit: float | None = None,
     shared_output_scale: float | None = None,
+    tail_barrier=True,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -247,8 +266,8 @@ def _build_op(
     replicated operand (expert_placement.py): the table's values are data, so
     every placed layer of a model shares this one op and one exported program
     per shape. A `shared_limit` adds the layer's FP8 shared expert (w13, s13,
-    w2, s2; replicated) as four trailing operands, computed inside the op
-    (push only), and the op returns (routed, shared); with
+    w2, s2; replicated) as four trailing operands, computed inside the op,
+    and the op returns (routed, shared) (push only); with
     `shared_output_scale` as well it returns the one output shared + routed *
     shared_output_scale, the MoE runner's combine of the two.
     """
@@ -258,6 +277,8 @@ def _build_op(
     moe_layer = fused_ep_moe_v2
     # v2's own knob, read here like the push build's below.
     v2_kw: dict[str, Any] = {"plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL}
+    if not tail_barrier:
+        v2_kw["tail_barrier"] = False
     impl_kw, v2_min_tokens = v2_kw, 0
     if envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
         v2_min_tokens = envs.MOE_FUSED_EP_PUSH_V2_MIN_TOKENS
@@ -306,6 +327,11 @@ def _build_op(
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
+    if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
+        from vllm_torchtpu.compilation.moe_schedule import install_moe_schedule
+
+        # Places the last dispatch chunk's join inside the slab scatters' wait.
+        install_moe_schedule()
 
     key = (
         preprocess_topology,
@@ -346,52 +372,42 @@ def _build_op(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
     )
 
-    if shared_limit is not None and envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
-        raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs the push kernel")
+    if (
+        shared_limit is not None
+        and shared_output_scale is None
+        and (moe_layer is fused_ep_moe_v2 or v2_min_tokens)
+    ):
+        raise ValueError(
+            "a separate shared output needs the push kernel at every size; v2 adds it "
+            "to its own (MOE_FUSED_EP_V2_SHARED_ADD) at the MoE runner's scale"
+        )
     if shared_output_scale is not None and shared_limit is None:
         raise ValueError("shared_output_scale needs the shared expert in the op")
     returns_shared = shared_limit is not None and shared_output_scale is None
 
-    def add_shared(out, x, weights):
-        """v2's outputs plus the shared expert v2 has no operands for, laid
-        out and rounded like push's."""
-        from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
-            fold_scaled_add,
-        )
-        from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
-
-        routed, *load = out if isinstance(out, tuple) else (out,)
-        rows = PartitionSpec(EP_AXIS_NAME)
-        shared = jax.shard_map(
-            functools.partial(fp8_swiglu_mlp, limit=shared_limit),
-            mesh=mesh,
-            in_specs=(rows,) + (PartitionSpec(),) * len(weights),
-            out_specs=rows,
-            check_vma=False,
-        )(x, *weights)
-        if shared_output_scale is None:
-            return (routed, *load, shared)
-        routed = fold_scaled_add(routed, shared, shared_output_scale)
-        return (routed, *load) if load else routed
+    def dispatch_kw(x):
+        """fused_ep_moe_v2's dispatch_chunks for this call, where chunked."""
+        if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS <= 1:
+            return {}
+        chunks = prefill_dispatch_chunks(x.shape[0] // mesh.size)
+        return {"dispatch_chunks": chunks} if chunks > 1 else {}
 
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
+        run, run_kw = moe_layer, impl_kw
         if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
             # Prefill-sized: v2's all-gather beats the push there.
             run, run_kw = fused_ep_moe_v2, v2_kw
-        else:
-            run, run_kw = moe_layer, impl_kw
-        shared_weights = ()
+        if run is fused_ep_moe_v2:
+            bias_kw.update(dispatch_kw(x))
         if shared_limit is not None:
-            shared_weights = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
-            if run is moe_layer:
-                bias_kw["shared_expert"] = shared_weights
-                bias_kw["shared_limit"] = shared_limit
-                bias_kw["shared_output_scale"] = shared_output_scale
+            bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
+            bias_kw["shared_limit"] = shared_limit
+            bias_kw["shared_output_scale"] = shared_output_scale
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
         # softmax runs in f32 on this path anyway.
-        out = run(
+        return run(
             x,
             w1,
             w2,
@@ -417,9 +433,6 @@ def _build_op(
             **bias_kw,
             **routing_kw,
         )
-        if shared_weights and run is not moe_layer:
-            out = add_shared(out, x, shared_weights)
-        return out
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.
@@ -1138,6 +1151,9 @@ def prebuild_fused_moe_ep(
         split_exchange=bool(getattr(layer, SPLIT_EXCHANGE_MOE_ATTR, False)),
         shared_limit=shared_limit,
         shared_output_scale=shared_output_scale,
+        # Under PCP the attention's streaming kernel can follow this op with no
+        # collective in between and opens with no barrier of its own.
+        tail_barrier=pcp > 1,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "

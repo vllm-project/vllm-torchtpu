@@ -23,6 +23,7 @@ from vllm.models.deepseek_v41 import attention as upstream
 from vllm.models.deepseek_v41 import compressor as compressor_upstream
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.mla import paged_swa
@@ -32,6 +33,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.utils import synchronize_tensors
 
+from ..common.mhc import DeferredOutputProjection
 from . import csa2_adapter, preprocess_ops
 from .attention_kernels import (
     gathered_kv_cache_scope,
@@ -652,6 +654,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"local heads divisible by 8, got {self.n_local_heads}"
             )
         self._fused_wo_b = False
+        self._defer_o_proj = False
         # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
         self._oproj_pairs_op = None
         # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
@@ -784,6 +787,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self._prepare_and_attn_fn(*args)
         o = o_padded[:, : self.n_local_heads, :]
+        if getattr(self, "_defer_o_proj", False):
+            # The layer's FFN mHC projects o, range by range where the token
+            # count takes ranges (common/mhc.py); no branch on it here.
+            return DeferredOutputProjection(
+                o,
+                self.wo_a.weight,
+                self.wo_a.weight_scale,
+                self.wo_b.weight,
+                self.wo_b.weight_scale,
+            )
         return self._o_proj(o, positions)
 
     def _run_parallel_input_projections(self, hidden_states):
@@ -2241,6 +2254,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and wo_b_scale is not None
             and wo_b_scale.dtype == torch.float32
             and wo_b_scale.shape == (self.hidden_size,)
+        )
+        # With the fused EP v2 dispatch chunked, the FFN-side mHC takes over
+        # this projection so it can run range by range (forward).
+        self._defer_o_proj = (
+            self._fused_wo_b and envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1
         )
 
     def pair_output_projection(self) -> None:
