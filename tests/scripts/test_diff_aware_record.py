@@ -224,9 +224,18 @@ class RecordEnvTest(unittest.TestCase):
     def test_each_upload_first_lists_the_files_it_sends(self) -> None:
         # build_map.py trusts a folder only when a manifest lists what it sent,
         # so the manifest must be there when the upload starts. The agent stub
-        # counts the manifests it sees then.
-        seen = self.tmp / "seen.txt"
+        # counts the manifests it sees then. The manifest is named by the job's
+        # retry, which build_map.py checks against the recordings' own
+        # BUILDKITE_RETRY_COUNT; both read an unset one as 0.
         self._stub("python3", "echo /fake/vllm_torchtpu")
+        for retry, prefix in (("2", "manifest.2."), (None, "manifest.0.")):
+            with self.subTest(retry=retry):
+                self._check_upload_lists_its_files(retry, prefix)
+
+    def _check_upload_lists_its_files(self, retry: str | None, prefix: str) -> None:
+        cwd = self.tmp / f"lists{retry}"
+        cwd.mkdir()
+        seen = cwd / "seen.txt"
         self._stub(
             "buildkite-agent",
             f'ls "$FNREC_OUT" | grep -c "^manifest\\." >> "{seen}"\nexit 0',
@@ -239,14 +248,12 @@ class RecordEnvTest(unittest.TestCase):
             'touch "$FNREC_OUT/fn.h.b.2.txt"\n'
             "diff_aware_upload_recordings\n"
         )
-        env = {
-            **self.base_env,
-            "CI_DIFF_AWARE_RECORD": "1",
-            "BUILDKITE_RETRY_COUNT": "2",
-        }
+        env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
+        if retry is not None:
+            env["BUILDKITE_RETRY_COUNT"] = retry
         proc = subprocess.run(
             ["bash", "-c", script],
-            cwd=self.tmp,
+            cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
@@ -256,11 +263,9 @@ class RecordEnvTest(unittest.TestCase):
         self.assertNotIn("WARNING", proc.stderr)
         # None for the empty folder, then one more per upload.
         self.assertEqual(seen.read_text(encoding="utf-8").split(), ["0", "1", "2"])
-        out = self.tmp / "diff_aware_recordings/fnrec/step/0"
+        out = cwd / "diff_aware_recordings/fnrec/step/0"
         manifests = sorted(out.glob("manifest.*.txt"))
-        # Named by the job's retry, which build_map.py checks against the
-        # recordings' own BUILDKITE_RETRY_COUNT.
-        self.assertTrue(all(p.name.startswith("manifest.2.") for p in manifests))
+        self.assertTrue(all(p.name.startswith(prefix) for p in manifests), manifests)
         self.assertEqual(
             sorted(p.name for p in out.iterdir() if p not in manifests),
             ["fn.h.a.1.txt", "fn.h.b.2.txt", "pytest.1.jsonl"],
@@ -272,6 +277,33 @@ class RecordEnvTest(unittest.TestCase):
                 ["fn.h.a.1.txt", "pytest.1.jsonl"],
             ],
         )
+
+    def test_a_failed_manifest_write_leaves_no_temp_file_and_still_uploads(
+        self,
+    ) -> None:
+        uploads = self.tmp / "uploads.log"
+        self._stub("python3", "echo /fake/vllm_torchtpu")
+        self._stub("buildkite-agent", _log_stub(uploads))
+        self._stub("mv", "exit 1")
+        script = (
+            f". {_REPO_ROOT / _RECORD_ENV}\n"
+            'touch "$FNREC_OUT/fn.h.a.1.txt"\n'
+            "diff_aware_upload_recordings\n"
+            'echo "rc=$?"\n'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.tmp,
+            env={**self.base_env, "CI_DIFF_AWARE_RECORD": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.stdout.splitlines()[-1], "rc=0", proc.stderr)
+        self.assertIn("could not list the diff-aware recordings", proc.stderr)
+        self.assertIn(_UPLOAD, uploads.read_text(encoding="utf-8"))
+        out = self.tmp / "diff_aware_recordings/fnrec/step/0"
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["fn.h.a.1.txt"])
 
 
 class WiringTest(unittest.TestCase):

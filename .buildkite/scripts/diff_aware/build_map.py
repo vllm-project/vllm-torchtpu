@@ -194,7 +194,8 @@ def upload_complete(files: list[pathlib.Path], retries: set[int]) -> bool:
         for path in files
         if path.name.startswith(_MANIFEST_PREFIX) and path.suffix == ".txt"
     ]
-    # manifest.<retry>.<host>.<pid>.<random>.txt
+    # manifest.<retry>.<host>.<pid>.<random>.txt. A retry field that doesn't
+    # parse is None, which vouches for no retry.
     manifest_retries = {_int(path.name.split(".")[1]) for path in manifests}
     listed = {
         name

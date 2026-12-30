@@ -681,6 +681,27 @@ class BuildMapTest(unittest.TestCase):
         (folder / "manifest.1.h.2.2.txt").write_text("fn.h.b.2.txt\n")
         self.assertEqual(thin(), [])
 
+    def test_the_retry_rule_applies_to_each_folder_on_its_own(self) -> None:
+        # Job 0 was retried and job 1 was not: job 1 needs no retry-1 manifest.
+        self.seal = False
+        step = "v7x_unit_tests_general_nightly"
+        base = self.download / "diff_aware_recordings/fnrec" / step
+        for job, retry, name in ((0, 0, "a.1"), (0, 1, "b.2"), (1, 0, "c.3")):
+            self._write(
+                step,
+                job,
+                _process(
+                    jobs=2, job=job, retry=retry, functions=[(_POD_ROOT + "a.py", "f")]
+                ),
+                name=f"fn.h.{name}.txt",
+            )
+            (base / str(job) / f"manifest.{retry}.h.{name}.txt").write_text(
+                f"fn.h.{name}.txt\n"
+            )
+        row = self._row({step: "passed"}, "unit_tests_general_pr")
+        self.assertEqual(row["health"]["retries"], [0, 1])
+        self.assertEqual(row["health"]["thin"], [])
+
     def test_a_half_written_manifest_is_not_read(self) -> None:
         # record_env.sh writes manifest.*.txt.tmp and then renames it; a
         # leftover .tmp is neither a manifest nor a list to check.
