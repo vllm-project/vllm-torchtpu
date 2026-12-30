@@ -401,3 +401,30 @@ def test_unchanged_walk_reuses_products(builders, monkeypatch):
     want = _reference(builders, 1, [5, 0, 0, 0], 4, 0)
     assert all(torch.equal(fourth[g], want[g]) for g in want)
     assert all(torch.equal(first[g], second[g]) for g in first)
+
+
+def test_delta_upload_is_staged_without_blocking(builders, monkeypatch):
+    monkeypatch.setenv("TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD", "1")
+    monkeypatch.setenv("TPU_VERIFY_INCREMENTAL_BLOCK_TABLE", "0")
+    import vllm_torchtpu.layers.core.attention_metadata as am
+
+    uploads = []
+    real = am.stage_h2d_upload
+
+    def recorded(runner, host):
+        uploads.append(host)
+        return real(runner, host)
+
+    monkeypatch.setattr(am, "stage_h2d_upload", recorded)
+    runner = _make_runner(builders)
+    for b in builders:
+        b.bt.append_row([7], 0)
+    _stage(runner, 1, [3, 0, 0, 0], 4)  # full upload
+    builders[1].bt.append_row([9], 0)
+    got = _stage(runner, 1, [9, 0, 0, 0], 4)  # delta
+    delta = uploads[-1]
+    assert len(uploads) == 2 and delta.shape[0] == 2
+    # Kept alive until the runner's next input-staging fence.
+    assert any(host is delta for host, _ in runner._unfenced_h2d_sources)
+    want = _reference(builders, 1, [9, 0, 0, 0], 4, 0)
+    assert all(torch.equal(got[g], want[g]) for g in want)
