@@ -476,11 +476,15 @@ def verify_pure_temp(
     contributes the draft's scaled logit (when it holds the draft) and the
     logsumexp of its other columns, so ``p(draft)`` needs no full-vocabulary
     softmax. The sample is ``sample_pure_temp``'s two-level Gumbel-max over
-    the other columns. Temperature-0 rows accept iff the draft is the
-    argmax, which is also their token. So is the token of a row whose ``p``
-    is one-hot at its draft.
+    the other columns (`_pick_shard_winner`). Greedy rows accept iff the
+    draft is the argmax, which is also their token. So is the token of a row
+    with no finite mass outside its draft (``p`` one-hot at the draft, or
+    every other scaled logit overflowed). A row is greedy at
+    ``temperatures <= SAMPLING_EPS``, as in the other sampling ops here; the
+    rejection sampler tests ``temperatures == 0``.
 
-    Returns ``(accepted [N] bool, tokens [N] int32)``.
+    ``draft_token_ids`` and ``accept_u`` are ``[N]``; ``temperatures`` is
+    ``[N, 1]``. Returns ``(accepted [N] bool, tokens [N] int32)``.
     """
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
@@ -499,19 +503,13 @@ def verify_pure_temp(
     )
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
     shard_lse = gathered[:, :, 0].view(torch.float32)
-    rest_total = torch.logsumexp(shard_lse, dim=-1, keepdim=True)
     draft_logit = gathered[:, :, 2].view(torch.float32).amax(dim=-1, keepdim=True)
     total = torch.logsumexp(torch.cat([shard_lse, draft_logit], dim=-1), dim=-1)
     p_draft = torch.exp(draft_logit - total.unsqueeze(-1))
-    winner = torch.argmax(
-        shard_lse + gumbel_noise_from_uniform(u_cross), dim=-1, keepdim=True
-    )
-    sampled = _select_column(gathered[:, :, 1], winner)
 
     is_greedy = temperatures <= SAMPLING_EPS
     accepted = torch.where(
         is_greedy, draft == greedy, accept_u.unsqueeze(-1) < p_draft
     ) & (draft >= 0)
-    no_rest = rest_total == float("-inf")
-    tokens = torch.where(is_greedy | no_rest, greedy, sampled)
+    tokens = _pick_shard_winner(gathered, u_cross, greedy, temperatures)
     return accepted.squeeze(-1), tokens.squeeze(-1).to(torch.int32)
